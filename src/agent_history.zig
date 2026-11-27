@@ -1060,7 +1060,18 @@ fn callWithAdapterOnce(
     }
     defer if (current_reporter != null) common.setGlobalRetryStatusCallback(null);
 
-    if (!interactive or !cfg.interactive_streaming) {
+    // cli-headless-07: a headless `--include-partial-messages` run supplies a
+    // reporter that explicitly asks for the provider's per-chunk deltas
+    // (`stream_chunks_requested`); without honoring it here the flag could
+    // never emit a single real `stream_event`, because a non-interactive turn
+    // always took `adapter.send`. Keyed on the explicit request, NOT on the
+    // mere presence of `emit_stream_chunk`, so an interactive session that
+    // turned `interactive_streaming` off still gets the non-streaming path.
+    const chunks_requested = if (current_reporter) |r|
+        r.stream_chunks_requested and r.emit_stream_chunk != null
+    else
+        false;
+    if ((!interactive or !cfg.interactive_streaming) and !chunks_requested) {
         const response = try adapter.send(allocator, request);
         debugLlmLog(allocator, adapter.name, request, &response);
         return response;

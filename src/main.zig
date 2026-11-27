@@ -1344,7 +1344,7 @@ fn dispatch(
             // routed into the SDK serializers / control protocol instead of the
             // legacy text/encodeExecJson rendering. Plain `run`/`--print` with
             // no transport flags keeps the legacy path below.
-            if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode)) return;
+            if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode, null)) return;
             const run_prompt = opts.prompt orelse {
                 try std_io.stderrWriter().writeAll(
                     "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
@@ -1377,12 +1377,17 @@ fn dispatch(
                 );
                 std.process.exit(2);
             }
+            // cli-headless-01: the legacy (no --output-format) headless paths
+            // emit no SDK `result` message, so the turn's terminal reason is
+            // the only exit-code signal. A run that never reached the model
+            // must fail the step that invoked it.
+            if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) std.process.exit(1);
         },
         .exec => {
             // sdk-headless: same transport routing as `.run`. With a transport
             // flag, `exec` emits SDK-shaped messages; without one it keeps the
             // legacy encodeExecJson blob below.
-            if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode)) return;
+            if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode, null)) return;
             const exec_prompt = opts.prompt orelse {
                 try std_io.stderrWriter().writeAll(
                     "error: exec without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
@@ -1405,6 +1410,11 @@ fn dispatch(
                 );
                 std.process.exit(2);
             }
+            // cli-headless-01: the legacy (no --output-format) headless paths
+            // emit no SDK `result` message, so the turn's terminal reason is
+            // the only exit-code signal. A run that never reached the model
+            // must fail the step that invoked it.
+            if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) std.process.exit(1);
         },
         .models_list => try session_mgmt.cmdModelsList(allocator, cfg, stdout),
         .models_test => blk: {
@@ -1695,19 +1705,16 @@ fn dispatch(
                     try std_io.stderrWriter().writeAll("error: --resume requires a session id when used with --print.\n");
                     std.process.exit(2);
                 };
-                const prompt = opts.prompt orelse {
-                    try std_io.stderrWriter().writeAll(
-                        "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
-                    );
-                    std.process.exit(2);
-                };
                 store.active_cwd = cwd;
                 const session_id = session_mgmt.session_cmds.resolveResumeSubject(allocator, store, opts.all_projects, subject) catch |err| switch (err) {
                     error.SessionNotFound => std.process.exit(2),
                     else => return err,
                 };
                 defer allocator.free(session_id);
-                try runResumeOrContinuePrint(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, yolo_mode, stdout);
+                // cli-headless-05: the "--print needs a prompt" check moved
+                // into runResumeOrContinuePrint, which only applies it when
+                // the prompt is NOT arriving over stdin as stream-json.
+                try runResumeOrContinuePrint(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, session_id, auto_approve_high, yolo_mode, stdout);
                 break :blk;
             }
 
@@ -1726,13 +1733,7 @@ fn dispatch(
                 const maybe_id = try session_mgmt.session_cmds.resolveContinueTarget(allocator, store, opts.all_projects);
                 if (maybe_id) |session_id| {
                     defer allocator.free(session_id);
-                    const prompt = opts.prompt orelse {
-                        try std_io.stderrWriter().writeAll(
-                            "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
-                        );
-                        std.process.exit(2);
-                    };
-                    try runResumeOrContinuePrint(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, yolo_mode, stdout);
+                    try runResumeOrContinuePrint(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, session_id, auto_approve_high, yolo_mode, stdout);
                     break :blk;
                 }
                 // No previous session: matches the interactive
@@ -1740,8 +1741,20 @@ fn dispatch(
                 // new session" fallback, except this stays headless -- the
                 // interactive REPL would block forever reading stdin for a
                 // --print caller.
-                try stdout.writeAll("no previous sessions, starting new session\n");
-                if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode)) break :blk;
+                //
+                // cli-headless-02: this notice is prose. On a fresh HOME it
+                // is the commonest `--continue --print --output-format json`
+                // case of all, and writing it to stdout put a bare line of
+                // English in front of the JSON result object.
+                {
+                    const continue_transport = sdk_headless.resolve(opts.output_format, opts.input_format) catch sdk_headless.Transport{
+                        .output_format = .text,
+                        .input_format = .text,
+                    };
+                    const notices = NoticeWriter{ .to_stderr = noticesGoToStderr(continue_transport) };
+                    try notices.writeAll("no previous sessions, starting new session\n");
+                }
+                if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode, null)) break :blk;
                 const prompt = opts.prompt orelse {
                     try std_io.stderrWriter().writeAll(
                         "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
@@ -1753,6 +1766,9 @@ fn dispatch(
                 defer allocator.free(one_shot.session_id);
                 if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
                 try renderOneShotText(allocator, stdout, one_shot.body);
+                // cli-headless-01: same terminal-reason exit code as the
+                // plain `.run`/`.exec` legacy paths above.
+                if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) std.process.exit(1);
                 break :blk;
             }
             try session_mgmt.cmdSessionContinue(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent, opts.all_projects, opts.fork_session);
@@ -2131,17 +2147,61 @@ fn renderOneShotText(allocator: std.mem.Allocator, stdout: anytype, body: []cons
     if (!std.mem.endsWith(u8, rendered, "\n")) try stdout.writeByte('\n');
 }
 
-/// sessions-storage-12: answer `prompt` against an already-resolved
-/// `session_id` in one headless shot (applying `--fork-session` first via
-/// `session_cmds.runResumePrint`) and render the result -- `--output-format
+/// cli-headless-02: whether the headless resume/continue notices must leave
+/// stdout alone. Under any SDK transport stdout carries NDJSON only (the
+/// `result` object, or the init/assistant/result stream), so prose goes to
+/// stderr; a plain-text run keeps its notices on stdout exactly as before.
+fn noticesGoToStderr(transport: sdk_headless.Transport) bool {
+    return sdk_headless.isSdkShaped(transport);
+}
+
+/// cli-headless-02: a prose writer for the human-readable notices the
+/// headless resume/continue paths print ("resumed session <id>", the
+/// cross-project warning, the coordinator-mode note, `--fork-session`'s fork
+/// note, "no previous sessions, starting new session"). Duck-typed to match
+/// what `session_cmds` expects of a writer (`print`/`writeAll`/`writeByte`),
+/// and routed by `noticesGoToStderr` above.
+const NoticeWriter = struct {
+    to_stderr: bool,
+
+    pub fn writeAll(self: NoticeWriter, bytes: []const u8) !void {
+        if (self.to_stderr) {
+            try std_io.stderrWriter().writeAll(bytes);
+        } else {
+            try std_io.stdoutWriter().writeAll(bytes);
+        }
+    }
+
+    pub fn print(self: NoticeWriter, comptime fmt: []const u8, args: anytype) !void {
+        if (self.to_stderr) {
+            try std_io.stderrWriter().print(fmt, args);
+        } else {
+            try std_io.stdoutWriter().print(fmt, args);
+        }
+    }
+
+    pub fn writeByte(self: NoticeWriter, b: u8) !void {
+        try self.writeAll(&.{b});
+    }
+};
+
+/// sessions-storage-12: answer `opts.prompt` against an already-resolved
+/// `session_id` in one headless shot (applying `--fork-session` first) and
+/// render the result -- `--output-format
 /// json` as a single SDK `result` object (matching a brand-new `--print
 /// --output-format json` run), anything else as plain/markdown text
-/// (matching a brand-new plain `--print` run). `--output-format
-/// stream-json` and `--input-format stream-json` are not supported on the
-/// resume/continue path yet (building the full `system:init` line needs the
-/// same tool/MCP enumeration `sdk_headless.runTurn` does for a fresh
-/// session; left to a follow-on) and report a clear error instead of
-/// emitting the wrong shape.
+/// (matching a brand-new plain `--print` run).
+///
+/// cli-headless-05: every SDK transport -- `--output-format json`,
+/// `--output-format stream-json` and `--input-format stream-json` -- now
+/// resolves the session id + fork target here and hands the resolved session
+/// to the SAME live transport entry a fresh run uses
+/// (`runHeadlessDispatch`), instead of this path keeping its own non-SDK
+/// runner. stream-json used to be refused outright with exit 2, which locked
+/// the whole multi-turn Agent SDK pattern (resume, stream deltas, answer
+/// `can_use_tool` over the control protocol) out of resumed sessions; json
+/// got a thinner `result` object than a fresh run did. Only plain text still
+/// uses the single-turn `session_cmds.runResumePrint` runner.
 fn runResumeOrContinuePrint(
     allocator: std.mem.Allocator,
     opts: *cli.CliOptions,
@@ -2153,7 +2213,6 @@ fn runResumeOrContinuePrint(
     mcp: *mcp_client.Client,
     browser: ?*browser_bridge_mod.BrowserBridge,
     session_id: []const u8,
-    prompt: []const u8,
     auto_approve_high: bool,
     yolo_mode: bool,
     stdout: anytype,
@@ -2161,30 +2220,50 @@ fn runResumeOrContinuePrint(
     const transport = sdk_headless.resolve(opts.output_format, opts.input_format) catch {
         std.process.exit(2);
     };
-    if (transport.output_format == .stream_json or transport.input_format != .text) {
-        try std_io.stderrWriter().writeAll(
-            "error: --resume/--continue --print does not yet support --output-format stream-json or --input-format stream-json.\n",
-        );
-        std.process.exit(2);
+    // cli-headless-02: under any SDK transport stdout carries NDJSON only, so
+    // the resume notices ("resumed session <id>", the cross-project warning,
+    // the coordinator-mode note, `--fork-session`'s fork note) must go to
+    // stderr. Writing them into the same stdout as the result object is what
+    // made `--print --continue --output-format json` fail `jq`.
+    const notices = NoticeWriter{ .to_stderr = noticesGoToStderr(transport) };
+
+    if (sdk_headless.isSdkShaped(transport)) {
+        try session_mgmt.session_cmds.printResumeNotices(allocator, store, session_id, cwd, notices);
+        const effective_session_id = try session_mgmt.session_cmds.resolveForkTarget(allocator, store, session_id, opts.fork_session, notices);
+        defer allocator.free(effective_session_id);
+        if (transport.input_format == .text and opts.prompt == null) {
+            try std_io.stderrWriter().writeAll(
+                "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
+            );
+            std.process.exit(2);
+        }
+        _ = try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode, effective_session_id);
+        return;
     }
 
-    var result = try session_mgmt.session_cmds.runResumePrint(allocator, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, opts.strict, yolo_mode, opts.fork_session, stdout);
+    // Plain-text resume: the legacy single-turn runner. It builds no SDK run
+    // context, so cli-headless-03's external authorizer cannot be installed
+    // here -- refuse the flag rather than ignore it.
+    sdk_output.validatePermissionPromptToolGate(transport.output_format, false, opts.permission_prompt_tool) catch {
+        std.process.exit(2);
+    };
+
+    const prompt = opts.prompt orelse {
+        try std_io.stderrWriter().writeAll(
+            "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
+        );
+        std.process.exit(2);
+    };
+
+    var result = try session_mgmt.session_cmds.runResumePrint(allocator, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, opts.strict, yolo_mode, opts.fork_session, notices);
     defer session_mgmt.freeHeadlessResult(allocator, &result);
 
     if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, result.session_id);
 
-    if (transport.output_format == .json) {
-        const uuid_mod = @import("core/uuid.zig");
-        result.uuid = try uuid_mod.allocV4(allocator);
-        defer allocator.free(result.uuid);
-        const line = try sdk_output.serializeResult(allocator, result, &.{});
-        defer allocator.free(line);
-        try stdout.writeAll(line);
-        if (!std.mem.endsWith(u8, line, "\n")) try stdout.writeByte('\n');
-        return;
-    }
-
     try renderOneShotText(allocator, stdout, result.result_text);
+    // cli-headless-01: the resumed turn's exit code follows its outcome,
+    // exactly as a fresh `--print` run's does.
+    if (result.subtype.isError()) std.process.exit(1);
 }
 
 /// sdk-headless LIVE wiring entry. Routes a `.run`/`.exec` invocation into the
@@ -2212,9 +2291,25 @@ fn runHeadlessDispatch(
     browser: ?*browser_bridge_mod.BrowserBridge,
     auto_approve_high: bool,
     yolo_mode: bool,
+    /// cli-headless-05: when non-null, the run continues this EXISTING
+    /// session (already resolved, and already forked if `--fork-session` was
+    /// given) instead of minting a fresh one -- which is what lets
+    /// `--resume`/`--continue` use the stream-json transports and the
+    /// `can_use_tool` control relay at all.
+    resume_session_id: ?[]const u8,
 ) !bool {
     const transport = sdk_headless.resolve(opts.output_format, opts.input_format) catch {
         // The format parser already printed a usage line; exit non-zero.
+        std.process.exit(2);
+    };
+    // cli-headless-03: checked BEFORE the non-SDK early return below, so a
+    // legacy plain-text `--print --permission-prompt-tool ...` run is refused
+    // instead of running with the named authorizer never consulted.
+    sdk_output.validatePermissionPromptToolGate(
+        transport.output_format,
+        transport.input_format == .stream_json,
+        opts.permission_prompt_tool,
+    ) catch {
         std.process.exit(2);
     };
     if (!sdk_headless.isSdkShaped(transport)) return false;
@@ -2255,6 +2350,7 @@ fn runHeadlessDispatch(
         .strict = opts.strict,
         .yolo_mode = yolo_mode,
         .initial_agent = opts.agent,
+        .resume_session_id = resume_session_id,
         .caps = .{
             .max_turns = opts.max_turns,
             .max_budget_usd = opts.max_budget_usd,
@@ -2265,6 +2361,13 @@ fn runHeadlessDispatch(
             .forward_subagent_text = opts.forward_subagent_text,
             .prompt_suggestions = opts.prompt_suggestions,
             .enable_auth_status = opts.enable_auth_status,
+            // cli-headless-03: the flag was parsed and then never read; this
+            // is the line that makes the named MCP tool actually authorize
+            // the run's tool calls.
+            .permission_prompt_tool = opts.permission_prompt_tool,
+            // cli-headless-07: both flags were parsed and read by nothing.
+            .include_partial_messages = opts.include_partial_messages,
+            .include_hook_events = opts.include_hook_events,
         },
     };
 
@@ -2293,6 +2396,7 @@ fn runHeadlessDispatch(
 
     // Paths 1+2: text input, single turn, SDK output. stream-json goes through
     // the stdout guard so any stray non-JSON write is diverted to stderr.
+    var subtype: sdk_output.ResultSubtype = .success;
     if (out_fmt == .stream_json) {
         var guard = sdk_stdout_guard.Guard(@TypeOf(stdout), @TypeOf(stderr)).init(allocator, stdout, stderr);
         defer guard.deinit();
@@ -2302,10 +2406,16 @@ fn runHeadlessDispatch(
                 try self.g.write(bytes);
             }
         };
-        try sdk_headless.runOutput(rc, .stream_json, opts.prompt orelse "", GuardWriter{ .g = &guard });
+        subtype = try sdk_headless.runOutput(rc, .stream_json, opts.prompt orelse "", GuardWriter{ .g = &guard });
     } else {
-        try sdk_headless.runOutput(rc, .json, opts.prompt orelse "", stdout);
+        subtype = try sdk_headless.runOutput(rc, .json, opts.prompt orelse "", stdout);
     }
+    // cli-headless-01: the exit code now follows the result message. A run
+    // that reported `is_error:true` (hard provider failure, max-turns,
+    // max-budget, abort) must fail the CI step that invoked it instead of
+    // exiting 0 with the failure text sitting in the `error` field. Done
+    // after the stdout guard's scope above so the emitted lines are flushed.
+    if (subtype.isError()) std.process.exit(1);
     return true;
 }
 
@@ -2617,4 +2727,23 @@ const testing = std.testing;
 
 test "main module compiles and version is available" {
     try testing.expect(build_options.app_version.len > 0);
+}
+
+test "cli-headless-02: resume notices leave stdout to the NDJSON under every SDK transport" {
+    // The regression: `--print --continue --output-format json` wrote
+    // `resumed session <id>` (and, on a fresh HOME, `no previous sessions,
+    // starting new session`) into the SAME stdout as the result object, so
+    // the output was not parseable JSON.
+    try testing.expect(noticesGoToStderr(.{ .output_format = .json, .input_format = .text }));
+    try testing.expect(noticesGoToStderr(.{ .output_format = .stream_json, .input_format = .text }));
+    // An input-only transport still emits a `result` object on stdout.
+    try testing.expect(noticesGoToStderr(.{ .output_format = .text, .input_format = .stream_json }));
+    // Plain text keeps the notices on stdout, exactly as before.
+    try testing.expect(!noticesGoToStderr(.{ .output_format = .text, .input_format = .text }));
+
+    // And the writer the resume path is handed follows that decision.
+    const json_notices = NoticeWriter{ .to_stderr = noticesGoToStderr(.{ .output_format = .json, .input_format = .text }) };
+    try testing.expect(json_notices.to_stderr);
+    const text_notices = NoticeWriter{ .to_stderr = noticesGoToStderr(.{ .output_format = .text, .input_format = .text }) };
+    try testing.expect(!text_notices.to_stderr);
 }

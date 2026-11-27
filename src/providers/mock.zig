@@ -44,6 +44,7 @@ const vtable = types.ProviderAdapter.VTable{
     .send = send,
     .stream = stream,
     .healthcheck = healthcheck,
+    .stream_live = streamLive,
 };
 
 fn deinit(ctx: *anyopaque, allocator: std.mem.Allocator) void {
@@ -75,8 +76,33 @@ fn mockReasoningText(allocator: std.mem.Allocator) []const u8 {
     return @import("../core/env.zig").getOwned(allocator, "ZCODE_MOCK_THINKING") catch "";
 }
 
+/// cli-headless-01: `ZCODE_MOCK_ERROR`, when it names one of the provider
+/// error kinds `common.describeProviderError` recognises, makes this adapter
+/// fail the call instead of answering it. Without it there is no way at all
+/// to exercise a HARD provider failure end to end (every other adapter needs
+/// a real endpoint or real credentials to fail in a realistic way), which is
+/// exactly why the "a failed turn still reports success" bug could ship.
+/// An unset or unrecognised value changes nothing.
+fn injectedProviderError(allocator: std.mem.Allocator) ?anyerror {
+    const name = @import("../core/env.zig").getOwned(allocator, "ZCODE_MOCK_ERROR") catch return null;
+    defer allocator.free(name);
+    const table = [_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "MissingApiKey", .err = error.MissingApiKey },
+        .{ .name = "AuthenticationFailed", .err = error.AuthenticationFailed },
+        .{ .name = "ConnectionRefused", .err = error.ConnectionRefused },
+        .{ .name = "RateLimited", .err = error.RateLimited },
+        .{ .name = "InsufficientBalance", .err = error.InsufficientBalance },
+    };
+    for (table) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return entry.err;
+    }
+    return null;
+}
+
 fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) !types.ModelResponse {
     const self: *MockAdapter = @ptrCast(@alignCast(ctx));
+
+    if (injectedProviderError(allocator)) |err| return err;
 
     if (self.scripted_responses.len > 0) {
         const idx = nextScriptedResponseIndex(self.scripted_hash, self.scripted_responses.len);
@@ -117,7 +143,31 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
 fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) ![]const u8 {
     const response = try send(ctx, allocator, request);
     allocator.free(response.raw);
+    if (response.reasoning_text.len > 0) allocator.free(response.reasoning_text);
     return response.text;
+}
+
+/// cli-headless-07: the live-streaming variant. Emits the canned reply to
+/// `chunk_cb` in two halves before returning it, so a chunk consumer (the
+/// `--include-partial-messages` collector) sees real, ordered deltas whose
+/// concatenation is exactly the response text. Without this the mock adapter
+/// fell back to `stream`, which never calls the callback at all and left the
+/// whole streaming path untestable without a live provider.
+fn streamLive(
+    ctx: *anyopaque,
+    allocator: std.mem.Allocator,
+    request: types.ModelRequest,
+    chunk_cb: ?common.StreamChunkCallback,
+) ![]const u8 {
+    const text = try stream(ctx, allocator, request);
+    if (chunk_cb) |cb| {
+        if (text.len > 0) {
+            const split = text.len / 2;
+            if (split > 0) cb.emit(text[0..split]);
+            cb.emit(text[split..]);
+        }
+    }
+    return text;
 }
 
 fn healthcheck(ctx: *anyopaque, allocator: std.mem.Allocator) !void {

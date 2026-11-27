@@ -340,6 +340,32 @@ pub fn resolveContinueTarget(
     return @as(?[]u8, try allocator.dupe(u8, sessions[0].id));
 }
 
+/// cli-headless-02/05: the three human-readable notices every resume prints
+/// -- `resumed session <id>`, the cross-project warning, and the
+/// coordinator-mode reconciliation note. Factored out of `runResumePrint` so
+/// the stream-json resume path (which hands the session to the live
+/// transport runner rather than answering the turn here) prints exactly the
+/// same notices, and so a caller can route them to a writer that is NOT the
+/// NDJSON stdout. `writer` is prose-only: never pass it the same writer the
+/// SDK `result`/`system:init` lines go to.
+pub fn printResumeNotices(
+    allocator: std.mem.Allocator,
+    store: *session_store.Store,
+    session_id: []const u8,
+    cwd: []const u8,
+    writer: anytype,
+) !void {
+    try writer.print("resumed session {s}\n", .{session_id});
+    try warnIfCrossProjectResume(store, session_id, cwd, writer);
+
+    const stored_mode = store.readMode(session_id) catch null;
+    defer if (stored_mode) |m| allocator.free(m);
+    const stored = stored_mode orelse coordinator_mode.MODE_NORMAL;
+    if (coordinator_mode.matchSessionMode(stored)) |warning| {
+        try writer.print("{s}\n", .{warning});
+    }
+}
+
 /// sessions-storage-12: the `--print` analogue of `resumeSessionInteractive`
 /// -- answers exactly one more prompt against an already-resolved
 /// `session_id` (applying `--fork-session` first, so a fork leaves the
@@ -350,6 +376,12 @@ pub fn resolveContinueTarget(
 /// reconciliation note, and `--fork-session`'s "forked ... into ..." note)
 /// before the caller renders the returned result. Caller owns the result
 /// (free via `session_mgmt.freeHeadlessResult`).
+///
+/// cli-headless-02: `writer` is for PROSE only. Passing it the same stdout
+/// the `--output-format json` result object is written to is what made
+/// `--print --continue --output-format json` emit `resumed session <id>`
+/// ahead of the object and fail `jq`. Under any SDK transport the caller
+/// must pass a stderr-backed writer.
 pub fn runResumePrint(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -369,17 +401,7 @@ pub fn runResumePrint(
 ) !sdk_output.Result {
     store.active_cwd = cwd;
 
-    try writer.print("resumed session {s}\n", .{session_id});
-    try warnIfCrossProjectResume(store, session_id, cwd, writer);
-
-    {
-        const stored_mode = store.readMode(session_id) catch null;
-        defer if (stored_mode) |m| allocator.free(m);
-        const stored = stored_mode orelse coordinator_mode.MODE_NORMAL;
-        if (coordinator_mode.matchSessionMode(stored)) |warning| {
-            try writer.print("{s}\n", .{warning});
-        }
-    }
+    try printResumeNotices(allocator, store, session_id, cwd, writer);
 
     // sessions-storage-12: `--fork-session` branches into a NEW session id
     // BEFORE the prompt is answered, so the answer lands on the fork and the

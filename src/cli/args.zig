@@ -890,19 +890,33 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 options.headless = true;
             } else if (std.mem.eql(u8, arg, "--permission-prompt-tool") or std.mem.startsWith(u8, arg, "--permission-prompt-tool=")) {
                 // sdk-headless-14 (Task K2): route permission prompts to a named
-                // MCP tool. The value is the canonical mcp__server__tool name;
-                // the runtime parses + invokes it via sdk/permission_prompt_tool.
+                // MCP tool. The value is the canonical mcp__server__tool name.
+                // cli-headless-03: this is carried into
+                // `sdk_headless.RunCaps.permission_prompt_tool` by main.zig
+                // and invoked via sdk/permission_prompt_tool's
+                // PromptToolDispatcher on every SDK-transport headless run.
+                // On the legacy plain-text `--print` path, where no SDK run
+                // context exists to install it, the flag is REFUSED (exit 2)
+                // rather than silently ignored.
                 options.permission_prompt_tool = try parseFlagValue(argv, &i, arg, "--permission-prompt-tool");
                 try rejectControlChars("--permission-prompt-tool", options.permission_prompt_tool.?);
                 options.headless = true;
             } else if (std.mem.eql(u8, arg, "--include-partial-messages")) {
                 // sdk-headless-12: emit per-chunk stream_event messages in
                 // stream-json output. Bool flag; implies the headless gate.
+                // cli-headless-07: carried into
+                // `sdk_headless.RunCaps.include_partial_messages` by main.zig
+                // and consumed by the headless run's chunk collector; it used
+                // to be parsed here and read by nothing.
                 options.include_partial_messages = true;
                 options.headless = true;
             } else if (std.mem.eql(u8, arg, "--include-hook-events")) {
                 // sdk-headless-12: emit hook-lifecycle system events in
                 // stream-json output. Bool flag; implies the headless gate.
+                // cli-headless-07: carried into
+                // `sdk_headless.RunCaps.include_hook_events` by main.zig and
+                // consumed via the `core/hooks.setEventObserver` seam; it used
+                // to be parsed here and read by nothing.
                 options.include_hook_events = true;
                 options.headless = true;
             } else if (std.mem.eql(u8, arg, "--replay-user-messages")) {
