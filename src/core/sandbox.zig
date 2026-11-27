@@ -2,6 +2,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const builtin = @import("builtin");
 const env_mod = @import("env.zig");
+const arg_parse = @import("../tools/arg_parse.zig");
 
 pub const Decision = struct {
     allowed: bool,
@@ -215,60 +216,20 @@ fn validateWorkspacePaths(cwd: []const u8, extra_dirs: []const []const u8, args:
     return true;
 }
 
+/// Read one tool argument out of the serialized `key=value` blob.
+///
+/// Delegates to `tools/arg_parse.getArg`, which is the ONLY decoder that
+/// understands every form the serializer emits. This used to be a private
+/// copy of that scanner, and the copy went stale the moment values gained a
+/// length-prefixed form (`key#<len>=<len raw bytes>`, added so `Write` content
+/// containing `;`/`,`/newline stops being truncated). A path argument that
+/// forces the prefixed form -- any path containing `,` or `;` -- was invisible
+/// to this scanner, so `validateWorkspacePaths` saw no path at all and allowed
+/// the call.
+///
+/// Two decoders for one encoding is the bug. There is now one.
 fn extractArg(args: []const u8, key: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < args.len) {
-        while (i < args.len and (args[i] == ';' or args[i] == ',' or args[i] == '\n' or std.ascii.isWhitespace(args[i]))) : (i += 1) {}
-        if (i >= args.len) break;
-
-        const start = i;
-        var depth: usize = 0;
-        var in_string = false;
-        var quote: u8 = 0;
-        scan: while (i < args.len) : (i += 1) {
-            const ch = args[i];
-            if (in_string) {
-                if (ch == '\\' and i + 1 < args.len) {
-                    i += 1;
-                    continue;
-                }
-                if (ch == quote) {
-                    in_string = false;
-                    quote = 0;
-                }
-                continue;
-            }
-            switch (ch) {
-                '"', '\'' => {
-                    in_string = true;
-                    quote = ch;
-                },
-                '[', '{', '(' => depth += 1,
-                ']', '}', ')' => {
-                    if (depth > 0) depth -= 1;
-                },
-                ';', ',', '\n' => {
-                    if (depth == 0) break :scan;
-                },
-                else => {},
-            }
-        }
-
-        const pair = std.mem.trim(u8, args[start..i], " \t");
-        const sep = std.mem.indexOfScalar(u8, pair, '=') orelse std.mem.indexOfScalar(u8, pair, ':') orelse {
-            if (i < args.len) i += 1;
-            continue;
-        };
-        const k = std.mem.trim(u8, pair[0..sep], " \t\"'");
-        var v = std.mem.trim(u8, pair[sep + 1 ..], " \t");
-        if (v.len >= 2 and ((v[0] == '"' and v[v.len - 1] == '"') or (v[0] == '\'' and v[v.len - 1] == '\''))) {
-            v = v[1 .. v.len - 1];
-        }
-        if (std.mem.eql(u8, k, key)) return v;
-
-        if (i < args.len and (args[i] == ';' or args[i] == ',' or args[i] == '\n')) i += 1;
-    }
-    return null;
+    return arg_parse.getArg(args, key);
 }
 
 /// In-bounds when the path resolves within `cwd` OR within any directory in
@@ -770,4 +731,24 @@ test "yolo mode allows mkdir outside workspace (the reported bug)" {
         true,
     );
     try testing.expect(d.allowed);
+}
+
+test "containment sees a path whose value forced the length-prefixed form" {
+    // Regression: `extractArg` used to be a private copy of the arg scanner
+    // that predated the `key#<len>=` encoding. A path containing `,` or `;`
+    // forces that form, and the stale copy returned null for it -- so
+    // validateWorkspacePaths found NO path to check and allowed the call.
+    // Both spellings must resolve to the same bytes.
+    const escaping = "/etc/cron.d/a,b";
+    const prefixed = "path#15=" ++ escaping ++ ";content=x";
+    try testing.expectEqualStrings(escaping, extractArg(prefixed, "path").?);
+
+    // And the plain form still works, so this is not a one-way swap.
+    try testing.expectEqualStrings("/tmp/f.txt", extractArg("path=/tmp/f.txt;content=hello", "path").?);
+    try testing.expect(extractArg("path=/tmp/f.txt", "missing") == null);
+
+    // The whole point: an out-of-workspace path in the prefixed form is now
+    // refused by containment rather than sailing through unseen.
+    try testing.expect(!validateWorkspacePaths("/workspace", &.{}, prefixed));
+    try testing.expect(validateWorkspacePaths("/workspace", &.{}, "path#18=/workspace/a,b.txt"));
 }

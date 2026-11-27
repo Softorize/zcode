@@ -147,8 +147,12 @@ fn appendXmlToolCallFromTag(allocator: std.mem.Allocator, out: *std.array_list.M
             name = next_name;
         } else {
             if (wrote_arg) try arg_buf.writer().writeByte(';');
-            wrote_arg = true;
-            try arg_buf.writer().print("{s}={s}", .{ key, value });
+            // Same encoder as the JSON path. Emitting a raw `{s}={s}` here
+            // truncated any value containing `;`, `,` or a newline when
+            // arg_parse re-read it -- an <invoke name="Write"> whose content
+            // held a semicolon silently lost everything after it.
+            const self_sep = try helpers.writeKvPair(allocator, arg_buf.writer(), key, value);
+            wrote_arg = !self_sep;
         }
     }
 
@@ -252,8 +256,12 @@ fn appendInvokeToolCallFromBlock(
             name = next_name;
         } else {
             if (wrote_arg) try arg_buf.writer().writeByte(';');
-            wrote_arg = true;
-            try arg_buf.writer().print("{s}={s}", .{ key, value });
+            // Same encoder as the JSON path. Emitting a raw `{s}={s}` here
+            // truncated any value containing `;`, `,` or a newline when
+            // arg_parse re-read it -- an <invoke name="Write"> whose content
+            // held a semicolon silently lost everything after it.
+            const self_sep = try helpers.writeKvPair(allocator, arg_buf.writer(), key, value);
+            wrote_arg = !self_sep;
         }
     }
 
@@ -320,8 +328,9 @@ fn appendInvokeBodyArgs(
         defer allocator.free(value);
 
         if (wrote_arg.*) try arg_buf.writer().writeByte(';');
-        wrote_arg.* = true;
-        try arg_buf.writer().print("{s}={s}", .{ key, value });
+        // See the note in the sibling emit sites: the raw form truncates.
+        const self_sep = try helpers.writeKvPair(allocator, arg_buf.writer(), key, value);
+        wrote_arg.* = !self_sep;
 
         cursor = value_end + close_tag.len;
     }
@@ -336,4 +345,42 @@ test "parseXmlToolCallTags extracts tool" {
 }
 test "parseXmlToolCallTags null for text" {
     try testing.expect((try parseXmlToolCallTags(testing.allocator, "plain text")) == null);
+}
+
+test "XML tool call preserves content containing separators" {
+    // Regression: the three arg emit sites wrote a raw `key=value` into the
+    // args blob, so arg_parse ended the pair at the first top-level `;`, `,`
+    // or newline. An <invoke> whose content held a semicolon produced a
+    // truncated Write that still reported success -- the same defect the JSON
+    // path had, left live on the text-mode fallback model_output.parse uses.
+    //
+    // Note the dialect: appendInvokeBodyArgs takes the ARGUMENT NAME FROM THE
+    // TAG (`<content>...</content>`), not from a `name=` attribute, and trims
+    // surrounding whitespace off the value.
+    const arg_parse = @import("../tools/arg_parse.zig");
+    const alloc = testing.allocator;
+    const content = "const std = @import(\"std\");\npub fn main() void {}";
+
+    var out = std.array_list.Managed(ToolCall).init(alloc);
+    defer {
+        for (out.items) |c| {
+            alloc.free(c.name);
+            alloc.free(c.args);
+        }
+        out.deinit();
+    }
+
+    const body =
+        "<invoke name=\"Write\">" ++
+        "<file_path>src/foo.zig</file_path>" ++
+        "<content>" ++ content ++ "</content>" ++
+        "</invoke>";
+
+    try testing.expect(try appendToolCallsFromInvokeTags(alloc, &out, body));
+    try testing.expect(out.items.len == 1);
+    try testing.expectEqualStrings("Write", out.items[0].name);
+    // Before the fix this came back as `const std = @import("std")` -- cut at
+    // the first `;` -- and `file_path` was the only other recoverable key.
+    try testing.expectEqualStrings(content, arg_parse.getArg(out.items[0].args, "content").?);
+    try testing.expectEqualStrings("src/foo.zig", arg_parse.getArg(out.items[0].args, "file_path").?);
 }

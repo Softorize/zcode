@@ -490,7 +490,12 @@ test "mock scripted repeated reads trigger action-only stall guard" {
 
     const written = try tmp.dir.readFileAlloc(rt.io(), "workspace/output.txt", testing.allocator, .limited(1024));
     defer testing.allocator.free(written);
-    try testing.expectEqualStrings("implemented after stall guard", written);
+    // The scripted Write asks for a trailing newline. This assertion used to
+    // read `"implemented after stall guard"` with no `\n`, because the flat
+    // tool-arg encoding truncated every value at its first top-level newline
+    // -- it was pinning the corruption, not the request. The length-prefixed
+    // value form delivers the bytes the model actually sent.
+    try testing.expectEqualStrings("implemented after stall guard\n", written);
 }
 
 test "mock scripted repeated next-step text after edit forces tool call" {

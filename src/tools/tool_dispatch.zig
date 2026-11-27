@@ -2331,6 +2331,92 @@ test "handleFileEdit accepts reference-schema synonyms file_path/old_string/new_
     try testing.expectEqualStrings("alpha\nBETA\n", on_disk);
 }
 
+test "Anthropic tool_use Write lands on disk byte-identically" {
+    // End-to-end regression for the tool-arg flattening corruption: a
+    // realistic native tool-call envelope (exactly the shape
+    // providers/extractors.extractAnthropicToolUse builds from a
+    // `tool_use` content block -- the `input` object serialized into the
+    // `args` *string*) driven through parse_json.parseNativeToolCallsJson
+    // and into the real Write handler.
+    //
+    // Before the length-prefixed encoding, the `;` inside `@import("std");`
+    // ended the flattened `content=` pair: 26 of 50 bytes reached disk and
+    // the tool still reported "created src/foo.zig".
+    if (@import("builtin").os.tag == .windows) return;
+
+    const parse_json = @import("../core/parse_json.zig");
+
+    const native_tool_calls =
+        \\[{"name":"Write","args":"{\"file_path\":\"foo.zig\",\"content\":\"const std = @import(\\\"std\\\");\\npub fn main() void {}\\n\"}"}]
+    ;
+    const calls = (try parse_json.parseNativeToolCallsJson(testing.allocator, native_tool_calls)).?;
+    defer parse_helpers.freeToolCalls(testing.allocator, calls);
+
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("Write", calls[0].name);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try handleFileWrite(testing.allocator, null, .{
+        .name = calls[0].name,
+        .args = calls[0].args,
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "created foo.zig") != null);
+
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "foo.zig");
+    defer testing.allocator.free(abs);
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4 * 1024));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("const std = @import(\"std\");\npub fn main() void {}\n", on_disk);
+    try testing.expectEqual(@as(usize, 50), on_disk.len);
+}
+
+test "Anthropic tool_use Edit applies the edit the model actually asked for" {
+    // The Edit half of the same defect: `old_string` carried `;` and a
+    // newline, so the flattened pair was cut to `a = 1` and the handler
+    // applied a *different* substitution than the model requested, while
+    // reporting "edit ok: 1 replacement(s)".
+    if (@import("builtin").os.tag == .windows) return;
+
+    const parse_json = @import("../core/parse_json.zig");
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "demo.zig", .data = "a = 1;\nb = 2;\ntail\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "demo.zig");
+    defer testing.allocator.free(abs);
+    file_tool.trackerRecordRead(testing.allocator, abs);
+
+    const native_tool_calls =
+        \\[{"name":"Edit","args":"{\"file_path\":\"demo.zig\",\"old_string\":\"a = 1;\\nb = 2;\",\"new_string\":\"a = 3;\\nb = 4;\"}"}]
+    ;
+    const calls = (try parse_json.parseNativeToolCallsJson(testing.allocator, native_tool_calls)).?;
+    defer parse_helpers.freeToolCalls(testing.allocator, calls);
+
+    const result = try handleFileEdit(testing.allocator, null, .{
+        .name = calls[0].name,
+        .args = calls[0].args,
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "edit ok") != null);
+
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4 * 1024));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("a = 3;\nb = 4;\ntail\n", on_disk);
+}
+
 fn renderResourceList(allocator: std.mem.Allocator, resources: []const mcp_client.ResourceInfo) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
