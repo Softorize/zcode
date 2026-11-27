@@ -23,6 +23,7 @@ const destructive_warning = @import("core/destructive_warning.zig");
 const path_safety_mod = @import("core/path_safety.zig");
 const arg_parse = @import("tools/arg_parse.zig");
 const tool_registry = @import("tools/registry.zig");
+const auto_checkpoint = @import("session/auto_checkpoint.zig");
 pub const web_summarize = @import("tools/web_summarize.zig");
 pub const ask_question = @import("tools/ask_question.zig");
 const agent_tool = @import("tools/agent.zig");
@@ -1991,6 +1992,14 @@ fn runApprovedToolTrace(
         // surface (theme, model, approval_mode, output_style).
         .config_ctx = @constCast(ctx.cfg),
     };
+    // repl-slash-01 / sessions-memory-06: take the turn's automatic
+    // checkpoint, if this is the first tool of the turn that can change files
+    // on disk. Placed here -- after every gate has decided the call may run,
+    // immediately before dispatch -- so a blocked or denied call does not
+    // snapshot, and so the snapshot is of the tree as it was before the first
+    // real mutation. Never fails the call.
+    auto_checkpoint.beforeTool(ctx.allocator, name, effective_args);
+
     // Execution-layer gates (empty-workspace, bash_security) then dispatch,
     // run here as the tail of the single gate sequence so the whole path --
     // policy, permission rules, approval, plugins, hooks, execution gates,

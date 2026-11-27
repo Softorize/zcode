@@ -24,6 +24,7 @@ const policy_mod = @import("policy/policy.zig");
 const tool_registry = @import("tools/registry.zig");
 
 const session_store = @import("session/store.zig");
+const auto_checkpoint = @import("session/auto_checkpoint.zig");
 const mcp_client = @import("mcp/client.zig");
 const browser_bridge_mod = @import("mcp/browser_bridge.zig");
 const preprocessor = @import("core/preprocessor.zig");
@@ -1868,9 +1869,25 @@ pub const AgentRuntime = struct {
             }
             break :blk prompt;
         };
+        // repl-slash-01 / sessions-memory-06: the history position of the user
+        // prompt that opens this turn, captured BEFORE it is appended. It is
+        // what the rewind picker selects on, and what an automatic checkpoint
+        // records, so "restore the code to before this prompt" can resolve to
+        // a real snapshot.
+        const user_turn_index = self.history.len();
         if (!std.mem.eql(u8, prompt_for_history, "__ALREADY_APPENDED__")) {
             try self.appendHistoryTurn(.user, prompt_for_history);
         }
+
+        // Arm automatic pre-edit checkpointing for this turn. Nothing is
+        // written until the turn actually reaches a tool that can change
+        // files, and then only once per turn. Root agent only: a sub-agent
+        // shares the parent's session, and the parent's arm already covers
+        // anything the sub-agent edits.
+        if (self.depth == 0 and self.interactive) {
+            auto_checkpoint.arm(self.store, self.cwd, self.session_id, user_turn_index);
+        }
+        defer if (self.depth == 0 and self.interactive) auto_checkpoint.disarm();
 
         // Phase 19 (lsp-01): passive diagnostics injection. Diagnostics captured
         // by the persistent LSP server reader threads since the last turn are
