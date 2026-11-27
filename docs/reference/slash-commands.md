@@ -62,6 +62,7 @@ default `/help` screen to keep it scannable.
 | `Ctrl+X M / F / G / T / P / B` | Leader actions: model, files, search, tasks, theme, density |
 | `Tab Tab` | Toggle clean/full density when no picker or completion is active |
 | `Shift+Enter` | Insert newline (multiline compose) |
+| `Ctrl+J` | Insert newline -- works in every terminal with no setup |
 | `Shift+Tab` | Cycle mode: execution / planning / brainstorm |
 | `Tab` | Autocomplete slash commands and @file references (fullscreen) |
 | `Ctrl+R` | Search previous prompts for the current workspace (fullscreen) |

@@ -65,6 +65,7 @@ Usage:
   zcode mcp prompt <server> <name> [json-args]
   zcode mcp auth login|status|logout [server]
   zcode policy show|validate
+  zcode audit verify [path]        Verify the tamper-evident audit log chain
   zcode api schema|serve
   zcode review [working|commit <sha>|branch <base>]
   zcode update | upgrade           Check for updates and self-update
