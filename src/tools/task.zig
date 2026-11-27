@@ -6,6 +6,7 @@ const std_io = @import("../core/std_io.zig");
 const backoff = @import("../core/backoff.zig");
 const task_list_id = @import("../core/task_list_id.zig");
 const hooks = @import("../core/hooks.zig");
+const mini_regex = @import("../core/mini_regex.zig");
 const helpers = @import("helpers.zig");
 
 const TASKS_SUBPATH = helpers.TASKS_SUBPATH;
@@ -36,6 +37,13 @@ const TaskRecord = struct {
     run_pid: i64,
     output_path: []u8,
     exit_path: []u8,
+    /// Byte offset in `output_path` that has already been handed to the
+    /// caller by `taskOutput`. Polling a background shell used to re-read a
+    /// fixed 16 KiB tail on every call, so each poll re-injected the same
+    /// bytes, the model could not tell new output from old, and anything a
+    /// chatty process emitted beyond that window between two polls was
+    /// unreachable. The cursor makes a poll incremental.
+    output_cursor: i64,
     started_ts: i64,
     finished_ts: i64,
     progress: u8,
@@ -61,6 +69,7 @@ const TaskRecord = struct {
             .run_pid = 0,
             .output_path = try allocator.dupe(u8, ""),
             .exit_path = try allocator.dupe(u8, ""),
+            .output_cursor = 0,
             .started_ts = 0,
             .finished_ts = 0,
             .progress = 0,
@@ -420,7 +429,20 @@ pub fn taskStop(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) !
     defer rec.deinit(allocator);
 
     if (rec.run_pid > 0) {
-        _ = try killProcessByPid(allocator, cwd, rec.run_pid);
+        const survivor_pid = rec.run_pid;
+        if (!try killProcessTree(allocator, cwd, survivor_pid)) {
+            // The process is still there. Saying "stopped" here is how a
+            // dev server kept serving while the agent believed it had been
+            // shut down -- so the record is left alone and the caller is
+            // told the truth, with the pid to chase.
+            const formatted = try formatTaskRecord(allocator, &rec);
+            defer allocator.free(formatted);
+            return std.fmt.allocPrint(
+                allocator,
+                "{s}\nstop failed: process {d} (and its process group) is still running after SIGTERM and SIGKILL. The task was NOT stopped; its status is unchanged. Inspect it with `ps -o pid,ppid,pgid,command -p {d}`.",
+                .{ formatted, survivor_pid, survivor_pid },
+            );
+        }
         rec.run_pid = 0;
     }
     rec.finished_ts = clock.nowSeconds();
@@ -432,7 +454,123 @@ pub fn taskStop(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) !
     return formatTaskRecord(allocator, &rec);
 }
 
-pub fn taskOutput(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8, new_output: ?[]const u8) ![]u8 {
+/// How much of a background task's log one poll may return.
+const TASK_OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
+
+/// One poll's worth of a background task's log.
+const OutputChunk = struct {
+    /// The bytes to show. Owned by the caller.
+    bytes: []u8,
+    /// Offset to store back on the record.
+    next_cursor: i64,
+    /// Bytes between the old cursor and `bytes` that did not fit in this
+    /// poll, so the caller can say so instead of silently losing them.
+    skipped: u64,
+    /// The log got shorter than the cursor (truncated or rotated), so the
+    /// cursor was reset to 0 and this chunk starts from the beginning.
+    restarted: bool,
+};
+
+/// Read the part of `output_path` the caller has not seen yet.
+///
+/// `from` is the stored cursor; `full` ignores it and re-reads the tail of
+/// the whole log. `next_cursor` is where an incremental poll would resume;
+/// whether it is actually stored back is `taskOutput`'s decision, and a
+/// `full` read deliberately does NOT store it (see there).
+fn readOutputChunk(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    output_path: []const u8,
+    from: i64,
+    full: bool,
+) !OutputChunk {
+    const abs = try helpers.resolvePathAlloc(allocator, cwd, output_path);
+    defer allocator.free(abs);
+
+    const file = try std.Io.Dir.cwd().openFile(rt.io, abs, .{});
+    defer file.close(rt.io);
+    const size: u64 = (try file.stat(rt.io)).size;
+
+    var cursor: u64 = if (from <= 0) 0 else @intCast(from);
+    var restarted = false;
+    if (full) {
+        cursor = 0;
+    } else if (cursor > size) {
+        // The log was truncated or rotated under us. Starting over is the
+        // only honest option -- the alternative is reporting "no new
+        // output" forever.
+        cursor = 0;
+        restarted = true;
+    }
+
+    const available = size - cursor;
+    const take: usize = @intCast(@min(available, @as(u64, TASK_OUTPUT_CHUNK_BYTES)));
+    const skipped: u64 = available - take;
+    // When more is pending than one poll carries, show the NEWEST bytes --
+    // a watcher cares about the latest lines -- and report the gap.
+    const start: u64 = cursor + skipped;
+
+    if (take == 0) {
+        return .{ .bytes = try allocator.alloc(u8, 0), .next_cursor = @intCast(size), .skipped = 0, .restarted = restarted };
+    }
+
+    const buf = try allocator.alloc(u8, take);
+    errdefer allocator.free(buf);
+    const n = try file.readPositionalAll(rt.io, buf, start);
+    if (n == buf.len) {
+        return .{ .bytes = buf, .next_cursor = @intCast(start + n), .skipped = skipped, .restarted = restarted };
+    }
+    const clipped = try allocator.alloc(u8, n);
+    @memcpy(clipped, buf[0..n]);
+    allocator.free(buf);
+    return .{ .bytes = clipped, .next_cursor = @intCast(start + n), .skipped = skipped, .restarted = restarted };
+}
+
+/// Keep only the lines of `text` that match `pattern`, and report how many
+/// of how many survived. An invalid pattern is a hard error so a typo does
+/// not silently filter everything away.
+fn filterLinesAlloc(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    pattern: []const u8,
+    matched: *usize,
+    total: *usize,
+) !?[]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    matched.* = 0;
+    total.* = 0;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        total.* += 1;
+        const hit = mini_regex.matchesChecked(pattern, line) catch {
+            out.deinit();
+            return null;
+        };
+        if (!hit) continue;
+        matched.* += 1;
+        try out.appendSlice(line);
+        try out.append('\n');
+    }
+    return try out.toOwnedSlice();
+}
+
+/// Render one task record plus the part of its log the caller has not seen.
+///
+/// Cursor contract: an ordinary poll (`full=false`, no filter or a valid
+/// one) consumes what it shows and advances the stored cursor. A `full`
+/// read is a peek -- it shows the log from the start and leaves the cursor
+/// alone, so a human-facing viewer cannot eat an agent's pending output. An
+/// invalid `filter` shows nothing and therefore consumes nothing.
+pub fn taskOutput(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    id: []const u8,
+    new_output: ?[]const u8,
+    filter: ?[]const u8,
+    full: bool,
+) ![]u8 {
     if (new_output) |out| return taskUpdate(allocator, cwd, id, null, null, "done", out, null);
     const task_path = try taskPathAlloc(allocator, cwd, id);
     defer allocator.free(task_path);
@@ -445,12 +583,68 @@ pub fn taskOutput(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8,
     const formatted = try formatTaskRecord(allocator, &rec);
     defer allocator.free(formatted);
     try out.appendSlice(formatted);
+
     if (rec.output_path.len > 0) {
-        const tail = helpers.readFileTailAlloc(allocator, cwd, rec.output_path, 16 * 1024) catch null;
-        if (tail) |chunk| {
-            defer allocator.free(chunk);
-            try out.writer().writeAll("\n\noutput_tail:\n");
-            try out.appendSlice(chunk);
+        const chunk = readOutputChunk(allocator, cwd, rec.output_path, rec.output_cursor, full) catch null;
+        if (chunk) |c| {
+            defer allocator.free(c.bytes);
+            const w = out.writer();
+
+            // A `full` read is a PEEK, not a poll: it re-reads the log from
+            // the start and must leave the incremental cursor where it was.
+            // The REPL's task overlay renders every task with `full=true` on
+            // every frame (see repl_commands.renderTasksOverlayData), so
+            // advancing here meant a human opening the overlay silently
+            // consumed every running task's pending output -- the agent's
+            // next poll answered "no new output" for bytes it had never been
+            // shown, and nothing short of another `full=true` could get them
+            // back. It also rewrote every task record once per frame.
+            var advance_cursor = !full;
+
+            if (c.restarted) {
+                try w.writeAll("\n\noutput_note: the log is shorter than the last poll's position (truncated or rotated); reading from the start again.");
+            }
+            if (c.skipped > 0) {
+                try w.print(
+                    "\n\noutput_note: {d} byte(s) of new output did not fit in this poll and were skipped; the newest {d} byte(s) follow. Poll more often, or use `full=true` to re-read the log from the start.",
+                    .{ c.skipped, c.bytes.len },
+                );
+            }
+
+            if (filter) |pattern| {
+                var matched: usize = 0;
+                var total: usize = 0;
+                const kept = try filterLinesAlloc(allocator, c.bytes, pattern, &matched, &total);
+                if (kept) |lines| {
+                    defer allocator.free(lines);
+                    try w.print("\n\noutput_new (filter={s}, {d}/{d} line(s) matched):\n", .{ pattern, matched, total });
+                    try out.appendSlice(lines);
+                } else {
+                    // The pattern never ran, so these bytes were never
+                    // shown. Leaving the cursor alone is the whole fix: the
+                    // advance below used to run regardless, which moved the
+                    // cursor to EOF and made the polled output unreachable
+                    // for the rest of the session while telling the model
+                    // "no output was filtered out".
+                    advance_cursor = false;
+                    try w.print("\n\noutput_error: filter '{s}' is not a valid regular expression, so nothing was read. This output was NOT consumed -- re-issue the poll with a valid `filter` or without one and the same bytes will be returned.", .{pattern});
+                }
+            } else if (c.bytes.len == 0) {
+                try w.writeAll("\n\noutput_new: (no new output since the last poll)");
+            } else {
+                try w.writeAll("\n\noutput_new:\n");
+                try out.appendSlice(c.bytes);
+            }
+
+            // Advance the cursor so the next poll continues where this one
+            // stopped. Persisted even when a valid filter dropped every
+            // line -- the bytes WERE delivered, they just did not match.
+            // NOT persisted for a `full` peek, or when an invalid filter
+            // meant the bytes were never shown at all.
+            if (advance_cursor and c.next_cursor != rec.output_cursor) {
+                rec.output_cursor = c.next_cursor;
+                try writeTaskRecord(allocator, task_path, &rec);
+            }
         }
     }
     return out.toOwnedSlice();
@@ -1123,11 +1317,69 @@ fn isProcessRunning(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) boo
     return result.term == .exited and result.term.exited == 0;
 }
 
-fn killProcessByPid(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) !bool {
+/// Stop a background task's WHOLE process tree and report whether it is
+/// actually gone.
+///
+/// The old implementation was a bare `kill <pid>`: one SIGTERM to the
+/// wrapper shell, no group, no escalation and no verification, with the
+/// caller discarding the result. The command the wrapper had started -- and
+/// anything it had started in turn -- survived, reparented to pid 1, while
+/// the task record claimed `stopped`.
+///
+/// `spawnDetachedScript` runs the wrapper under `set -m`, so its pid is
+/// also its process group id and `-<pid>` addresses the whole tree. The
+/// plain pid is signalled as well, which covers a task recorded before that
+/// change (a non-leader pid simply has no group of that id, so the group
+/// signal is a no-op ESRCH and cannot stray onto another group).
+///
+/// Returns true only when the whole GROUP is gone -- not merely the wrapper.
+///
+/// Verifying the bare pid was the remaining half of the original bug. A
+/// wrapper shell exits on its first SIGTERM essentially always, so as soon
+/// as it was gone the wait loop broke, the SIGKILL escalation was skipped
+/// and the function reported success -- even with a grandchild still in the
+/// group, still serving, and still ignoring SIGTERM (a dev server doing a
+/// "graceful" shutdown that never finishes, or anything with
+/// `trap '' TERM`). `taskStop` then wrote `status=stopped` over a live
+/// process tree. Every probe below asks about the group AND the pid, so the
+/// TERM -> KILL escalation and the honest "stop failed" report both trigger
+/// while any group member survives.
+fn killProcessTree(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) !bool {
     if (pid <= 0) return false;
-    const cmd = try std.fmt.allocPrint(allocator, "kill {d} >/dev/null 2>&1", .{pid});
+    // TERM the group, then the process; wait up to ~2s for a clean exit;
+    // then KILL both and wait again for the group to drain (a KILLed
+    // process is visible to `kill -0` until its parent or init reaps it).
+    // `exit 0` means "nothing in the tree is left".
+    const cmd = try std.fmt.allocPrint(allocator,
+        \\pid={d}
+        \\alive() {{
+        \\  kill -0 -- -"$pid" 2>/dev/null && return 0
+        \\  kill -0 "$pid" 2>/dev/null && return 0
+        \\  return 1
+        \\}}
+        \\kill -TERM -- -"$pid" 2>/dev/null
+        \\kill -TERM "$pid" 2>/dev/null
+        \\i=0
+        \\while [ "$i" -lt 20 ]; do
+        \\  alive || break
+        \\  sleep 0.1 2>/dev/null || sleep 1
+        \\  i=$((i+1))
+        \\done
+        \\if alive; then
+        \\  kill -KILL -- -"$pid" 2>/dev/null
+        \\  kill -KILL "$pid" 2>/dev/null
+        \\  i=0
+        \\  while [ "$i" -lt 20 ]; do
+        \\    alive || break
+        \\    sleep 0.1 2>/dev/null || sleep 1
+        \\    i=$((i+1))
+        \\  done
+        \\fi
+        \\alive && exit 1
+        \\exit 0
+    , .{pid});
     defer allocator.free(cmd);
-    const argv = [_][]const u8{ "/bin/sh", "-lc", cmd };
+    const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
     const result = try std.process.run(allocator, rt.io, .{
         .argv = &argv,
         .cwd = .{ .path = cwd },
@@ -1323,6 +1575,8 @@ fn writeTaskRecord(allocator: std.mem.Allocator, path: []const u8, rec: *const T
     try w.writeAll(",\n  ");
     try writeJsonStringField(w, "exit_path", rec.exit_path);
     try w.writeAll(",\n  ");
+    try w.print("\"output_cursor\": {d}", .{rec.output_cursor});
+    try w.writeAll(",\n  ");
     try w.print("\"started_ts\": {d}", .{rec.started_ts});
     try w.writeAll(",\n  ");
     try w.print("\"finished_ts\": {d}", .{rec.finished_ts});
@@ -1441,6 +1695,7 @@ fn parseJsonTaskRecord(allocator: std.mem.Allocator, data: []const u8) !TaskReco
     }
 
     if (jsonGetInt(obj, "run_pid")) |n| rec.run_pid = n;
+    if (jsonGetInt(obj, "output_cursor")) |n| rec.output_cursor = @max(@as(i64, 0), n);
     if (jsonGetInt(obj, "started_ts")) |n| rec.started_ts = n;
     if (jsonGetInt(obj, "finished_ts")) |n| rec.finished_ts = n;
     if (jsonGetInt(obj, "created_ts")) |n| rec.created_ts = n;
@@ -1520,6 +1775,8 @@ fn parseLegacyTaskRecord(allocator: std.mem.Allocator, data: []const u8) !TaskRe
             try helpers.replaceOwned(allocator, &rec.exit_path, value);
         } else if (std.mem.eql(u8, key, "run_pid")) {
             rec.run_pid = std.fmt.parseInt(i64, value, 10) catch 0;
+        } else if (std.mem.eql(u8, key, "output_cursor")) {
+            rec.output_cursor = @max(@as(i64, 0), std.fmt.parseInt(i64, value, 10) catch 0);
         } else if (std.mem.eql(u8, key, "started_ts")) {
             rec.started_ts = std.fmt.parseInt(i64, value, 10) catch rec.started_ts;
         } else if (std.mem.eql(u8, key, "finished_ts")) {
@@ -1644,9 +1901,21 @@ fn spawnDetachedScript(allocator: std.mem.Allocator, cwd: []const u8, script_pat
     defer allocator.free(script_q);
     const output_q = try helpers.shellQuoteAlloc(allocator, output_path);
     defer allocator.free(output_q);
+    // `set -m` (monitor mode) is what makes the task killable. POSIX
+    // requires a shell with job control enabled to place each background
+    // job in its OWN process group, so the recorded `$!` is both the
+    // wrapper shell's pid AND its pgid, and `kill -- -<pid>` reaches the
+    // command and every grandchild it started.
+    //
+    // Without it the backgrounded wrapper inherited the launcher's process
+    // group (ultimately zcode's own), so stopping a task could only TERM
+    // the wrapper: `Bash(command="npm run dev", run_in_background=true)`
+    // left the dev server and its children alive, reparented to pid 1,
+    // while TaskStop reported `status=stopped`. Signalling the inherited
+    // group was never an option -- that group is zcode's.
     const launch = try std.fmt.allocPrint(
         allocator,
-        "nohup /bin/sh {s} > {s} 2>&1 & echo $!",
+        "set -m; nohup /bin/sh {s} > {s} 2>&1 & echo $!",
         .{ script_q, output_q },
     );
     defer allocator.free(launch);
@@ -2425,4 +2694,436 @@ test "Task 14: a 137 (SIGKILL) shell exit is marked stopped with no failure noti
     const log = std.Io.Dir.cwd().readFileAlloc(rt.io, note_abs, allocator, .limited(64 * 1024)) catch try allocator.dupe(u8, "");
     defer allocator.free(log);
     try testing.expect(std.mem.indexOf(u8, log, "event=failed") == null);
+}
+
+test "taskStop kills the whole process tree, not just the wrapper shell" {
+    // Regression: the wrapper shell inherited the launcher's process group
+    // and taskStop sent a bare `kill <wrapper-pid>`. A background task's real
+    // command -- and anything it started -- survived, reparented to pid 1,
+    // while the record reported `status=stopped`. A dev server or test
+    // watcher started with run_in_background could not be stopped at all.
+    if (@import("builtin").os.tag == .windows) return;
+
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    // The wrapper shell starts a grandchild and waits on it. Both must die.
+    const run_result = try taskRun(
+        allocator,
+        cwd,
+        null,
+        "long runner",
+        "sleep 120 & echo $! > grandchild.pid; wait",
+        "",
+        "",
+        "normal",
+        "",
+    );
+    defer allocator.free(run_result);
+
+    const task_id = extractFieldValue(run_result, "id") orelse return error.MissingTaskId;
+    const id_owned = try allocator.dupe(u8, task_id);
+    defer allocator.free(id_owned);
+    const wrapper_pid_text = extractFieldValue(run_result, "pid") orelse return error.MissingPid;
+    const wrapper_pid = try std.fmt.parseInt(i64, wrapper_pid_text, 10);
+    try testing.expect(wrapper_pid > 0);
+
+    // Wait for the grandchild to publish its pid.
+    const pid_path = try std.fs.path.join(allocator, &.{ cwd, "grandchild.pid" });
+    defer allocator.free(pid_path);
+    var grandchild_pid: i64 = 0;
+    var attempts: usize = 0;
+    while (attempts < 100) : (attempts += 1) {
+        const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, pid_path, allocator, .limited(64)) catch {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        };
+        defer allocator.free(raw);
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        }
+        grandchild_pid = std.fmt.parseInt(i64, trimmed, 10) catch {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        };
+        break;
+    }
+    try testing.expect(grandchild_pid > 0);
+    try testing.expect(isProcessRunning(allocator, cwd, grandchild_pid));
+
+    const stop_result = try taskStop(allocator, cwd, id_owned);
+    defer allocator.free(stop_result);
+    try testing.expect(std.mem.indexOf(u8, stop_result, "stop failed") == null);
+    try testing.expect(std.mem.indexOf(u8, stop_result, "stopped") != null);
+
+    // The grandchild -- the process the user actually cared about -- is gone.
+    try testing.expect(!isProcessRunning(allocator, cwd, grandchild_pid));
+    try testing.expect(!isProcessRunning(allocator, cwd, wrapper_pid));
+}
+
+test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {
+    // Regression (tools-04): the stop script signalled the GROUP but
+    // verified and escalated against the bare wrapper pid. A wrapper shell
+    // exits on its first SIGTERM, so the wait loop broke immediately, the
+    // SIGKILL escalation was skipped, and the stop reported success with a
+    // grandchild still alive in the group -- exactly the case that matters
+    // (a server that traps TERM and "gracefully" hangs). The previous test
+    // used a plain `sleep`, which dies on the first TERM and so never
+    // exercised the escalation at all.
+    if (@import("builtin").os.tag == .windows) return;
+
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    // The grandchild installs `trap '' TERM` and loops forever: it survives
+    // the group TERM and only SIGKILL can stop it.
+    const run_result = try taskRun(
+        allocator,
+        cwd,
+        null,
+        "stubborn server",
+        "/bin/sh -c 'trap \"\" TERM; echo $$ > grandchild.pid; while :; do sleep 0.2; done' & wait",
+        "",
+        "",
+        "normal",
+        "",
+    );
+    defer allocator.free(run_result);
+
+    const task_id = extractFieldValue(run_result, "id") orelse return error.MissingTaskId;
+    const id_owned = try allocator.dupe(u8, task_id);
+    defer allocator.free(id_owned);
+    const wrapper_pid_text = extractFieldValue(run_result, "pid") orelse return error.MissingPid;
+    const wrapper_pid = try std.fmt.parseInt(i64, wrapper_pid_text, 10);
+    try testing.expect(wrapper_pid > 0);
+
+    const pid_path = try std.fs.path.join(allocator, &.{ cwd, "grandchild.pid" });
+    defer allocator.free(pid_path);
+    var grandchild_pid: i64 = 0;
+    var attempts: usize = 0;
+    while (attempts < 200) : (attempts += 1) {
+        const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, pid_path, allocator, .limited(64)) catch {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        };
+        defer allocator.free(raw);
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        }
+        grandchild_pid = std.fmt.parseInt(i64, trimmed, 10) catch {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        };
+        break;
+    }
+    try testing.expect(grandchild_pid > 0);
+    try testing.expect(isProcessRunning(allocator, cwd, grandchild_pid));
+
+    const stop_result = try taskStop(allocator, cwd, id_owned);
+    defer allocator.free(stop_result);
+    try testing.expect(std.mem.indexOf(u8, stop_result, "stop failed") == null);
+    try testing.expect(std.mem.indexOf(u8, stop_result, "stopped") != null);
+
+    // The TERM-ignoring grandchild is what the escalation exists for.
+    try testing.expect(!isProcessRunning(allocator, cwd, grandchild_pid));
+    try testing.expect(!isProcessRunning(allocator, cwd, wrapper_pid));
+}
+
+test "killProcessTree reports false when the pid is gone or invalid" {
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // A non-positive pid is never signalled (a bare `kill -- -0` would hit
+    // the caller's own process group).
+    try testing.expect(!try killProcessTree(allocator, cwd, 0));
+    try testing.expect(!try killProcessTree(allocator, cwd, -1));
+
+    // An unused pid is already "gone", which is a successful stop.
+    try testing.expect(try killProcessTree(allocator, cwd, 2147483646));
+}
+
+/// Create a task with an attached log file and return its id. The caller owns
+/// the id. `log_rel` is workspace-relative, as `output_path` always is.
+fn seedTaskWithLog(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    log_rel: []const u8,
+    initial: []const u8,
+) ![]u8 {
+    const create = try taskCreateWithOptions(allocator, cwd, "poller", "", "", "normal", "", null, "", "");
+    defer allocator.free(create);
+    const id = extractFieldValue(create, "id") orelse return error.MissingTaskId;
+    const id_owned = try allocator.dupe(u8, id);
+    errdefer allocator.free(id_owned);
+
+    const log_abs = try helpers.resolvePathAlloc(allocator, cwd, log_rel);
+    defer allocator.free(log_abs);
+    if (std.fs.path.dirname(log_abs)) |parent| {
+        std.Io.Dir.cwd().createDirPath(rt.io, parent) catch {};
+    }
+    {
+        const file = try std.Io.Dir.cwd().createFile(rt.io, log_abs, .{ .truncate = true });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, initial);
+    }
+
+    const task_path = try taskPathAlloc(allocator, cwd, id_owned);
+    defer allocator.free(task_path);
+    var rec = try readTaskRecord(allocator, task_path);
+    defer rec.deinit(allocator);
+    try helpers.replaceOwned(allocator, &rec.output_path, log_rel);
+    try writeTaskRecord(allocator, task_path, &rec);
+    return id_owned;
+}
+
+fn appendToLog(allocator: std.mem.Allocator, cwd: []const u8, log_rel: []const u8, extra: []const u8) !void {
+    const log_abs = try helpers.resolvePathAlloc(allocator, cwd, log_rel);
+    defer allocator.free(log_abs);
+    const existing = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_abs, allocator, .limited(1024 * 1024));
+    defer allocator.free(existing);
+    const file = try std.Io.Dir.cwd().createFile(rt.io, log_abs, .{ .truncate = true });
+    defer file.close(rt.io);
+    try file.writeStreamingAll(rt.io, existing);
+    try file.writeStreamingAll(rt.io, extra);
+}
+
+test "taskOutput returns only what is new since the previous poll" {
+    // Regression: every poll re-read the same fixed 16 KiB tail with no
+    // cursor, so each call re-injected output the model already had and it
+    // could not tell new lines from old.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const id = try seedTaskWithLog(allocator, cwd, "server.log", "listening on 3000\n");
+    defer allocator.free(id);
+
+    const first = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "listening on 3000") != null);
+
+    // Nothing new: the first poll's bytes are NOT repeated.
+    const idle = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(idle);
+    try testing.expect(std.mem.indexOf(u8, idle, "no new output") != null);
+    try testing.expect(std.mem.indexOf(u8, idle, "listening on 3000") == null);
+
+    try appendToLog(allocator, cwd, "server.log", "GET /health 200\n");
+    const second = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(second);
+    try testing.expect(std.mem.indexOf(u8, second, "GET /health 200") != null);
+    try testing.expect(std.mem.indexOf(u8, second, "listening on 3000") == null);
+
+    // full=true is the escape hatch back to the whole log.
+    const whole = try taskOutput(allocator, cwd, id, null, null, true);
+    defer allocator.free(whole);
+    try testing.expect(std.mem.indexOf(u8, whole, "listening on 3000") != null);
+    try testing.expect(std.mem.indexOf(u8, whole, "GET /health 200") != null);
+}
+
+test "taskOutput reports skipped bytes instead of losing them silently" {
+    // A chatty process can emit more between two polls than one poll
+    // carries. The newest bytes are shown and the gap is stated, rather than
+    // the old behaviour of a fixed tail with no indication anything was lost.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    var noisy = std_io.StringBuilder.init(allocator);
+    defer noisy.deinit();
+    var n: usize = 0;
+    while (noisy.items().len < TASK_OUTPUT_CHUNK_BYTES * 2) : (n += 1) {
+        try noisy.writer().print("chatter line {d}\n", .{n});
+    }
+    try noisy.writer().writeAll("FINAL MARKER\n");
+
+    const id = try seedTaskWithLog(allocator, cwd, "noisy.log", noisy.items());
+    defer allocator.free(id);
+
+    const polled = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(polled);
+    try testing.expect(std.mem.indexOf(u8, polled, "did not fit in this poll") != null);
+    // The newest bytes are what we show.
+    try testing.expect(std.mem.indexOf(u8, polled, "FINAL MARKER") != null);
+    try testing.expect(std.mem.indexOf(u8, polled, "chatter line 0\n") == null);
+}
+
+test "taskOutput filter keeps only matching lines and rejects a bad pattern" {
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const id = try seedTaskWithLog(
+        allocator,
+        cwd,
+        "build.log",
+        "compiling foo\ncompiling bar\nERROR: bar failed\ncompiling baz\n",
+    );
+    defer allocator.free(id);
+
+    const filtered = try taskOutput(allocator, cwd, id, null, "ERROR", false);
+    defer allocator.free(filtered);
+    try testing.expect(std.mem.indexOf(u8, filtered, "ERROR: bar failed") != null);
+    try testing.expect(std.mem.indexOf(u8, filtered, "compiling foo") == null);
+    try testing.expect(std.mem.indexOf(u8, filtered, "1/") != null);
+
+    // An invalid pattern says so rather than quietly filtering everything out.
+    try appendToLog(allocator, cwd, "build.log", "tail line\n");
+    const bad = try taskOutput(allocator, cwd, id, null, "a[", false);
+    defer allocator.free(bad);
+    try testing.expect(std.mem.indexOf(u8, bad, "not a valid regular expression") != null);
+    try testing.expect(std.mem.indexOf(u8, bad, "tail line") == null);
+
+    // ...and it must not CONSUME the bytes it refused to show. The cursor
+    // advance used to run regardless of the filter result, so the polled
+    // chunk was pushed past the cursor and became unreachable for the rest
+    // of the session while the message claimed "no output was filtered
+    // out". Re-polling without a filter has to still deliver it.
+    const recovered = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(recovered);
+    try testing.expect(std.mem.indexOf(u8, recovered, "tail line") != null);
+    try testing.expect(std.mem.indexOf(u8, recovered, "no new output") == null);
+
+    // And once it HAS been delivered, it is consumed as usual.
+    const after = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "no new output") != null);
+}
+
+test "a full read is a peek: it does not consume the incremental cursor" {
+    // Regression (tools-05): `renderTasksOverlayData` calls taskOutput with
+    // `full=true` for every task on every REPL frame, and the cursor was
+    // persisted unconditionally. A human opening the tasks overlay silently
+    // advanced every running task's cursor to EOF, so the agent's next poll
+    // answered "no new output" for bytes it had never been shown.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const id = try seedTaskWithLog(allocator, cwd, "peek.log", "boot line\n");
+    defer allocator.free(id);
+
+    // The agent consumes the first line.
+    const first = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "boot line") != null);
+
+    // New output accumulates, then a human opens the overlay (full=true).
+    try appendToLog(allocator, cwd, "peek.log", "pending line\n");
+    const overlay = try taskOutput(allocator, cwd, id, null, null, true);
+    defer allocator.free(overlay);
+    try testing.expect(std.mem.indexOf(u8, overlay, "boot line") != null);
+    try testing.expect(std.mem.indexOf(u8, overlay, "pending line") != null);
+
+    // The agent's poll still gets the bytes the overlay merely displayed.
+    const poll = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(poll);
+    try testing.expect(std.mem.indexOf(u8, poll, "pending line") != null);
+    try testing.expect(std.mem.indexOf(u8, poll, "boot line") == null);
+}
+
+test "taskOutput restarts from the beginning when the log is truncated" {
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const id = try seedTaskWithLog(allocator, cwd, "rot.log", "aaaaaaaaaaaaaaaaaaaaaaaa\n");
+    defer allocator.free(id);
+
+    const first = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "aaaa") != null);
+
+    // Rotation: the file is replaced with something shorter.
+    const log_abs = try helpers.resolvePathAlloc(allocator, cwd, "rot.log");
+    defer allocator.free(log_abs);
+    {
+        const file = try std.Io.Dir.cwd().createFile(rt.io, log_abs, .{ .truncate = true });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, "fresh\n");
+    }
+
+    const after = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "truncated or rotated") != null);
+    try testing.expect(std.mem.indexOf(u8, after, "fresh") != null);
 }

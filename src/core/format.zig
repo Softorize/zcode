@@ -644,6 +644,18 @@ fn writeLineNumberPrefix(writer: anytype, line_no: usize) !void {
 /// unchanged when no prefix is present so callers can map this over
 /// every line without a separate "is this prefixed" check.
 pub fn stripLineNumberPrefix(line: []const u8) []const u8 {
+    return stripLineNumberPrefixOpts(line, true);
+}
+
+/// As `stripLineNumberPrefix`, but `allow_tab` controls whether the
+/// `N<TAB>` spelling counts as a gutter.
+///
+/// `addLineNumbers` -- the only thing that produces these prefixes -- emits
+/// the U+2192 form, so the TAB form exists purely to tolerate a model that
+/// reformats the gutter. It also matches ordinary tab-separated DATA, which
+/// is why the caller gets to turn it off: `1<TAB>Alice` in a .tsv is a row,
+/// not a gutter, and stripping it silently dropped the row's first field.
+pub fn stripLineNumberPrefixOpts(line: []const u8, allow_tab: bool) []const u8 {
     var i: usize = 0;
     // Optional leading whitespace.
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
@@ -654,7 +666,7 @@ pub fn stripLineNumberPrefix(line: []const u8) []const u8 {
     if (i + 3 <= line.len and line[i] == 0xe2 and line[i + 1] == 0x86 and line[i + 2] == 0x92) {
         return line[i + 3 ..];
     }
-    if (i < line.len and line[i] == '\t') {
+    if (allow_tab and i < line.len and line[i] == '\t') {
         return line[i + 1 ..];
     }
     return line;

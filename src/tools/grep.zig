@@ -1,6 +1,7 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const helpers = @import("helpers.zig");
+const search_fallback = @import("search_fallback.zig");
 
 const testing = std.testing;
 
@@ -41,6 +42,25 @@ pub const OutputMode = enum {
         // Everything else (including empty, "content", "-n", ...)
         // falls back to content mode so old callers keep working.
         return .content;
+    }
+
+    /// True when `s` is a spelling `fromString` actually recognises.
+    ///
+    /// `fromString` coerces anything unknown to `.content`, so a model that
+    /// sent `output_mode:"-n"` got content mode by accident rather than
+    /// being told its value was not a mode. The handler uses this to reject
+    /// an unknown value instead of silently answering a different question.
+    pub fn isKnown(s: []const u8) bool {
+        if (s.len == 0) return true; // omitted / empty takes the default
+        const known = [_][]const u8{
+            "content",            "-n",    "files_with_matches",
+            "files-with-matches", "files", "-l",
+            "count",              "-c",
+        };
+        for (known) |k| {
+            if (std.ascii.eqlIgnoreCase(s, k)) return true;
+        }
+        return false;
     }
 };
 
@@ -102,15 +122,25 @@ test "grep files_with_matches mode returns paths only" {
     }
 }
 
+/// Drop the trailing `[search engine: ...]` line the builtin fallback
+/// appends, so a test can assert on the rows themselves whether ripgrep or
+/// the in-process engine answered. Returns a borrowed sub-slice.
+fn rowsOnly(result: []const u8) []const u8 {
+    const marker = "\n[search engine:";
+    const cut = std.mem.lastIndexOf(u8, result, marker) orelse return result;
+    return result[0..cut];
+}
+
 test "grep count mode returns file:count pairs" {
     const result = try grep(testing.allocator, ".", "pub fn", "src", 5, false, false, 0, "", "", .count, 0, 0, 0, 0);
     defer testing.allocator.free(result);
     try testing.expect(result.len > 0);
-    if (std.mem.indexOf(u8, result, "unavailable") == null and
-        std.mem.indexOf(u8, result, "no matches") == null)
+    const rows = rowsOnly(result);
+    if (std.mem.indexOf(u8, rows, "unavailable") == null and
+        std.mem.indexOf(u8, rows, "no matches") == null)
     {
         // Each non-empty line should match "<path>:<integer>".
-        var line_iter = std.mem.splitScalar(u8, result, '\n');
+        var line_iter = std.mem.splitScalar(u8, rows, '\n');
         while (line_iter.next()) |line| {
             if (line.len == 0) continue;
             const colon = std.mem.lastIndexOfScalar(u8, line, ':') orelse continue;
@@ -403,7 +433,26 @@ pub fn grep(
         .stdout_limit = .limited(512 * 1024),
         .stderr_limit = .limited(512 * 1024),
     }) catch |err| switch (err) {
-        error.FileNotFound => return allocator.dupe(u8, "grep unavailable: ripgrep (rg) is not installed"),
+        // No ripgrep on this host. Search still has to work: fall back to
+        // the in-process engine instead of handing the model a sentence.
+        // (Bash("grep -rn ...") is not an escape hatch -- bash_security
+        // routes it straight back to this tool.)
+        error.FileNotFound => return grepWithoutRipgrep(
+            allocator,
+            cwd,
+            pattern,
+            expanded_search_path,
+            max_results,
+            case_insensitive,
+            glob,
+            type_filter,
+            output_mode,
+            before_lines,
+            after_lines,
+            context_lines,
+            head_limit,
+            offset,
+        ),
         else => return err,
     };
     defer allocator.free(result.stderr);
@@ -421,6 +470,69 @@ pub fn grep(
     if (head_limit == 0 and offset == 0) return result.stdout;
     defer allocator.free(result.stdout);
     return paginateLines(allocator, result.stdout, offset, head_limit);
+}
+
+/// Content search without ripgrep, via `tools/search_fallback`.
+///
+/// Shapes its result exactly like the ripgrep path above -- the same
+/// `no matches` sentinel and the same pagination -- plus a one-line note
+/// saying which engine answered, so the caller can tell a builtin answer
+/// from a ripgrep one.
+fn grepWithoutRipgrep(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    pattern: []const u8,
+    expanded_search_path: []const u8,
+    max_results: usize,
+    case_insensitive: bool,
+    glob_filter: []const u8,
+    type_filter: []const u8,
+    output_mode: OutputMode,
+    before_lines: usize,
+    after_lines: usize,
+    context_lines: usize,
+    head_limit: usize,
+    offset: usize,
+) ![]u8 {
+    const root_abs = try helpers.resolvePathAlloc(allocator, cwd, expanded_search_path);
+    defer allocator.free(root_abs);
+
+    // -A/-B win over -C, the same precedence the rg argv above applies.
+    const before = if (before_lines > 0 or after_lines > 0) before_lines else context_lines;
+    const after = if (before_lines > 0 or after_lines > 0) after_lines else context_lines;
+
+    const result = try search_fallback.grepContent(allocator, .{
+        .root_abs = root_abs,
+        .display_root = expanded_search_path,
+        .pattern = pattern,
+        .max_results = max_results,
+        .case_insensitive = case_insensitive,
+        .glob = glob_filter,
+        .type_filter = type_filter,
+        .before_lines = if (output_mode == .content) before else 0,
+        .after_lines = if (output_mode == .content) after else 0,
+        .output_mode = switch (output_mode) {
+            .content => .content,
+            .files_with_matches => .files_with_matches,
+            .count => .count,
+        },
+    });
+
+    switch (result) {
+        .unsupported => |message| return message,
+        .rows => |rows| {
+            defer allocator.free(rows);
+            if (rows.len == 0) {
+                return std.fmt.allocPrint(allocator, "no matches\n{s}", .{search_fallback.engine_note});
+            }
+            if (head_limit == 0 and offset == 0) {
+                return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ rows, search_fallback.engine_note });
+            }
+            const paged = try paginateLines(allocator, rows, offset, head_limit);
+            defer allocator.free(paged);
+            return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ paged, search_fallback.engine_note });
+        },
+    }
 }
 
 /// tools-20: skip `offset` lines, then keep at most `head_limit` of the
@@ -467,7 +579,7 @@ test "tools-20: head_limit and offset paginate the combined output" {
     if (std.mem.indexOf(u8, all, "unavailable") != null) return; // rg not installed
 
     var all_lines: usize = 0;
-    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, all, "\n"), '\n');
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, rowsOnly(all), "\n"), '\n');
     while (it.next()) |_| all_lines += 1;
     try testing.expectEqual(@as(usize, 5), all_lines);
 
@@ -475,7 +587,7 @@ test "tools-20: head_limit and offset paginate the combined output" {
     const limited = try grep(testing.allocator, cwd, "match", "many.txt", 10, false, false, 0, "", "", .content, 0, 0, 2, 0);
     defer testing.allocator.free(limited);
     var limited_lines: usize = 0;
-    var it2 = std.mem.splitScalar(u8, std.mem.trimEnd(u8, limited, "\n"), '\n');
+    var it2 = std.mem.splitScalar(u8, std.mem.trimEnd(u8, rowsOnly(limited), "\n"), '\n');
     while (it2.next()) |_| limited_lines += 1;
     try testing.expectEqual(@as(usize, 2), limited_lines);
     try testing.expect(std.mem.indexOf(u8, limited, "match 1") != null);

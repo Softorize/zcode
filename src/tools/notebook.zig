@@ -36,9 +36,40 @@ pub const EditMode = enum {
     }
 };
 
+/// Which cell an edit targets.
+///
+/// zcode's own `cell_number` has always been a 0-based position, while
+/// `cell_id` in the reference schema is the notebook's OWN cell
+/// identifier -- the nbformat 4.5 `id` string. Both spellings arrive in
+/// the same argument slot, so the target is kept as a tagged value and
+/// resolved against the notebook instead of being forced through
+/// `parseUsize(..., 0)`, which turned `cell_id:"bbb222"` into "cell 0"
+/// and destroyed an unrelated cell while reporting success.
+pub const CellTarget = union(enum) {
+    /// No cell_number / cell_id was supplied at all. A destructive mode
+    /// refuses rather than guessing a position.
+    unspecified,
+    /// A 0-based cell position.
+    index: usize,
+    /// An nbformat cell identifier, looked up against each cell's `id`.
+    id: []const u8,
+
+    /// Classify a raw argument value. Anything that parses as a
+    /// non-negative integer is a position; any other non-empty text is
+    /// treated as a cell identifier.
+    pub fn parse(raw: ?[]const u8) CellTarget {
+        const text = std.mem.trim(u8, raw orelse return .unspecified, " \t\r\n");
+        if (text.len == 0) return .unspecified;
+        if (std.fmt.parseInt(usize, text, 10)) |n| {
+            return .{ .index = n };
+        } else |_| {}
+        return .{ .id = text };
+    }
+};
+
 /// Back-compat entry point: append-only signature for callers that
 /// haven't been updated to pass cell_number / edit_mode. Equivalent
-/// to `notebookEditAt(..., cell_number=0, edit_mode=.append)`.
+/// to `notebookEditAt(..., target=.{ .index = 0 }, edit_mode=.append)`.
 pub fn notebookEdit(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -46,7 +77,36 @@ pub fn notebookEdit(
     source: []const u8,
     cell_type: []const u8,
 ) ![]u8 {
-    return notebookEditAt(allocator, cwd, notebook_path, source, cell_type, 0, .append);
+    return notebookEditAt(allocator, cwd, notebook_path, source, cell_type, .{ .index = 0 }, .append);
+}
+
+/// Outcome of one cell-level edit attempt.
+///
+/// Both edit helpers used to return a plain `![]u8` that was *either* the
+/// new notebook bytes or a human-readable diagnostic, and `notebookEditAt`
+/// renamed that payload over the user's file in both cases. So an
+/// unparseable notebook (one truncated byte from a crashed kernel) became a
+/// one-cell stub, and the very common `cell_number N is out of range`
+/// message was written verbatim over a 300-cell notebook -- both reported
+/// as `notebook updated: X`. Splitting the two cases into distinct tags
+/// makes that unrepresentable: only `.ok` is ever written to disk.
+const EditOutcome = union(enum) {
+    /// Complete replacement contents for the notebook file. Produced only
+    /// by a successful edit of successfully-parsed input.
+    ok: []u8,
+    /// Human-readable diagnostic. Nothing is written when this is set; the
+    /// file on disk stays byte-identical.
+    failure: []u8,
+};
+
+/// Build a `.failure` outcome. Keeps the message style of the other
+/// notebook error paths ("notebook edit failed: ...").
+fn editFailure(
+    allocator: std.mem.Allocator,
+    comptime fmt: []const u8,
+    args: anytype,
+) !EditOutcome {
+    return .{ .failure = try std.fmt.allocPrint(allocator, fmt, args) };
 }
 
 /// Full-featured notebook editor. Dispatches to the byte-splicing
@@ -78,7 +138,7 @@ pub fn notebookEditAt(
     notebook_path: []const u8,
     source: []const u8,
     cell_type: []const u8,
-    cell_number: usize,
+    target: CellTarget,
     edit_mode: EditMode,
 ) ![]u8 {
     const abs = try helpers.normalizePath(allocator, cwd, notebook_path);
@@ -128,36 +188,93 @@ pub fn notebookEditAt(
     const cell_json = try buildNotebookCellJson(allocator, source, cell_type);
     defer allocator.free(cell_json);
 
+    // An existing file with nothing in it (0 bytes, or only whitespace)
+    // has no content to lose, so it is treated exactly like a missing file
+    // and gets a fresh notebook. Anything holding real bytes is a file we
+    // must never replace with a stub -- see `EditOutcome`.
+    const existing_notebook: ?[]const u8 = blk: {
+        const bytes = maybe_existing orelse break :blk null;
+        if (std.mem.trim(u8, bytes, " \t\r\n").len == 0) break :blk null;
+        break :blk bytes;
+    };
+
+    // Resolve the caller's cell target to a concrete 0-based position
+    // BEFORE anything is written. A destructive mode with no usable
+    // target is refused outright: the old code ran the target through
+    // `parseUsize(..., 0)`, so an nbformat `cell_id` string -- which is
+    // what a model following the reference schema sends -- silently
+    // became "cell 0" and overwrote an unrelated cell.
+    const cell_number: usize = switch (edit_mode) {
+        // append ignores the target entirely.
+        .append => 0,
+        .replace, .insert, .delete => switch (target) {
+            .index => |n| n,
+            .unspecified => return std.fmt.allocPrint(
+                allocator,
+                "notebook edit failed: {s} needs an explicit target -- pass cell_number (0-indexed) or cell_id (the cell's nbformat `id`). Refusing to guess cell 0.",
+                .{@tagName(edit_mode)},
+            ),
+            .id => |wanted| id_blk: {
+                const existing = existing_notebook orelse break :id_blk 0; // handled below
+                if (try resolveCellId(allocator, existing, wanted)) |idx| break :id_blk idx;
+                const available = try listCellIds(allocator, existing);
+                defer allocator.free(available);
+                return std.fmt.allocPrint(
+                    allocator,
+                    "notebook edit failed: no cell with id '{s}' in '{s}'. Available cell ids: {s}",
+                    .{ wanted, notebook_path, available },
+                );
+            },
+        },
+    };
+
     // For append mode, stick with the existing byte-splicing path
     // so we preserve nbformat's formatting. For the other modes we
     // need cell-level surgery that's easier with a full parse.
-    const final_json = blk: {
+    const outcome: EditOutcome = blk: {
         switch (edit_mode) {
             .append => {
-                if (maybe_existing) |existing| {
+                if (existing_notebook) |existing| {
                     break :blk try appendNotebookCell(allocator, existing, cell_json);
                 }
-                break :blk try createNotebookJson(allocator, cell_json);
+                break :blk .{ .ok = try createNotebookJson(allocator, cell_json) };
             },
             .replace, .insert, .delete => {
-                if (maybe_existing) |existing| {
+                if (existing_notebook) |existing| {
                     break :blk try applyIndexedEdit(allocator, existing, source, cell_type, cell_number, edit_mode);
+                }
+                // A cell id can never resolve against a file that does not
+                // exist, so this is a hard failure for every mode -- not
+                // even `insert` may invent a fresh notebook from it.
+                if (target == .id) {
+                    break :blk try editFailure(
+                        allocator,
+                        "notebook edit failed: cannot {s} cell id '{s}' in '{s}' -- file does not exist",
+                        .{ @tagName(edit_mode), target.id, notebook_path },
+                    );
                 }
                 // No existing notebook. replace on a missing file is
                 // nonsense (no cell at that index); insert at 0 and
                 // delete at 0 are both satisfied by "the file now
                 // has one cell" or "the file now has zero cells".
                 if (edit_mode == .replace or edit_mode == .delete) {
-                    return std.fmt.allocPrint(
+                    break :blk try editFailure(
                         allocator,
                         "notebook edit failed: cannot {s} cell {d} in '{s}' -- file does not exist",
                         .{ @tagName(edit_mode), cell_number, notebook_path },
                     );
                 }
                 // insert at any index into an empty notebook = single-cell notebook
-                break :blk try createNotebookJson(allocator, cell_json);
+                break :blk .{ .ok = try createNotebookJson(allocator, cell_json) };
             },
         }
+    };
+
+    const final_json = switch (outcome) {
+        // The edit failed. Return the diagnostic and touch nothing: the
+        // notebook on disk is still exactly the bytes we read.
+        .failure => |message| return message,
+        .ok => |bytes| bytes,
     };
     defer allocator.free(final_json);
 
@@ -176,6 +293,56 @@ pub fn notebookEditAt(
     };
 }
 
+/// Find the 0-based position of the cell whose nbformat `id` equals
+/// `wanted`, or null when no cell carries that id (including when the
+/// notebook does not parse -- the caller then refuses, and the
+/// re-serialize path reports the parse failure in its own words).
+fn resolveCellId(allocator: std.mem.Allocator, notebook: []const u8, wanted: []const u8) !?usize {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const cells = parsed.value.object.get("cells") orelse return null;
+    if (cells != .array) return null;
+    for (cells.array.items, 0..) |cell, idx| {
+        if (cell != .object) continue;
+        const id_value = cell.object.get("id") orelse continue;
+        if (id_value != .string) continue;
+        if (std.mem.eql(u8, id_value.string, wanted)) return idx;
+    }
+    return null;
+}
+
+/// Comma-separated list of the notebook's cell ids, for the
+/// "no such cell id" diagnostic. A cell without an id is listed as
+/// `<index N: no id>` so the model can fall back to cell_number.
+fn listCellIds(allocator: std.mem.Allocator, notebook: []const u8) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch {
+        try out.writer().writeAll("(the notebook does not parse as JSON)");
+        return out.toOwnedSlice();
+    };
+    defer parsed.deinit();
+
+    const cells: ?std.json.Value = if (parsed.value == .object) parsed.value.object.get("cells") else null;
+    if (cells == null or cells.? != .array or cells.?.array.items.len == 0) {
+        try out.writer().writeAll("(none)");
+        return out.toOwnedSlice();
+    }
+
+    for (cells.?.array.items, 0..) |cell, idx| {
+        if (idx > 0) try out.writer().writeAll(", ");
+        const id_value: ?std.json.Value = if (cell == .object) cell.object.get("id") else null;
+        if (id_value != null and id_value.? == .string) {
+            try out.writer().print("{s}", .{id_value.?.string});
+        } else {
+            try out.writer().print("<index {d}: no id>", .{idx});
+        }
+    }
+    return out.toOwnedSlice();
+}
+
 /// Re-serialize path for replace/insert/delete. Parses the full
 /// notebook, manipulates the cells array by index, and emits a
 /// fresh JSON document. Some original formatting is lost but the
@@ -188,9 +355,9 @@ fn applyIndexedEdit(
     cell_type: []const u8,
     cell_number: usize,
     edit_mode: EditMode,
-) ![]u8 {
+) !EditOutcome {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch {
-        return std.fmt.allocPrint(
+        return editFailure(
             allocator,
             "notebook edit failed: existing file is not valid JSON. Read the file and fix it manually before editing.",
             .{},
@@ -199,7 +366,7 @@ fn applyIndexedEdit(
     defer parsed.deinit();
 
     if (parsed.value != .object) {
-        return std.fmt.allocPrint(
+        return editFailure(
             allocator,
             "notebook edit failed: root value is not an object -- does not look like a Jupyter notebook.",
             .{},
@@ -208,14 +375,14 @@ fn applyIndexedEdit(
     var root = &parsed.value.object;
 
     const cells_value = root.get("cells") orelse {
-        return std.fmt.allocPrint(
+        return editFailure(
             allocator,
             "notebook edit failed: existing file has no `cells` array.",
             .{},
         );
     };
     if (cells_value != .array) {
-        return std.fmt.allocPrint(
+        return editFailure(
             allocator,
             "notebook edit failed: `cells` is not an array.",
             .{},
@@ -229,7 +396,7 @@ fn applyIndexedEdit(
     switch (edit_mode) {
         .replace, .delete => {
             if (cell_number >= existing_cells.len) {
-                return std.fmt.allocPrint(
+                return editFailure(
                     allocator,
                     "notebook edit failed: cell_number {d} is out of range (notebook has {d} cells, valid indices are 0..{d})",
                     .{ cell_number, existing_cells.len, if (existing_cells.len == 0) @as(usize, 0) else existing_cells.len - 1 },
@@ -238,7 +405,7 @@ fn applyIndexedEdit(
         },
         .insert => {
             if (cell_number > existing_cells.len) {
-                return std.fmt.allocPrint(
+                return editFailure(
                     allocator,
                     "notebook edit failed: cell_number {d} is out of range for insert (valid inserts are 0..{d}, where {d} appends)",
                     .{ cell_number, existing_cells.len, existing_cells.len },
@@ -271,7 +438,29 @@ fn applyIndexedEdit(
         .replace => {
             for (existing_cells, 0..) |cell, idx| {
                 if (idx == cell_number) {
-                    try next_cells.append(new_cell.?);
+                    // nbformat_minor >= 5 REQUIRES an `id` on every cell, and
+                    // the cell's metadata (tags, collapsed state, slide
+                    // settings) describes the cell, not the source text we
+                    // are swapping in. Emitting a fresh cell dropped both and
+                    // left the notebook invalid for nbformat 4.5 readers, so
+                    // carry them over from the cell being overwritten.
+                    //
+                    // The put() goes through new_cell_parsed's OWN arena --
+                    // that is the allocator that allocated this map's
+                    // storage -- and the pointer form avoids the stale
+                    // entries pointer a value copy would keep after a
+                    // reallocation.
+                    if (cell == .object) {
+                        const cell_arena = new_cell_parsed.?.arena.allocator();
+                        const replacement = &new_cell_parsed.?.value.object;
+                        if (cell.object.get("id")) |id_value| {
+                            try replacement.put(cell_arena, "id", id_value);
+                        }
+                        if (cell.object.get("metadata")) |metadata_value| {
+                            try replacement.put(cell_arena, "metadata", metadata_value);
+                        }
+                    }
+                    try next_cells.append(new_cell_parsed.?.value);
                 } else {
                     try next_cells.append(cell);
                 }
@@ -309,35 +498,71 @@ fn applyIndexedEdit(
     errdefer out.deinit();
     try out.writer().print("{f}", .{std.json.fmt(parsed.value, .{ .whitespace = .indent_2 })});
     try out.append('\n');
-    return out.toOwnedSlice();
+    return .{ .ok = try out.toOwnedSlice() };
 }
 
-fn appendNotebookCell(allocator: std.mem.Allocator, notebook: []const u8, cell_json: []const u8) ![]u8 {
+fn appendNotebookCell(allocator: std.mem.Allocator, notebook: []const u8, cell_json: []const u8) !EditOutcome {
     // Parse the existing notebook via std.json rather than scanning for a
     // literal "cells" substring. The previous implementation could match
     // an earlier unescaped "cells" value embedded in notebook metadata
     // (e.g. `{"kernelspec":{"name":"cells"}}` appearing before the real
     // cells key) and corrupt the file by splicing into the wrong array.
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch {
-        // Malformed existing file — start from scratch rather than
-        // compounding the corruption.
-        return createNotebookJson(allocator, cell_json);
+        // A notebook that does not parse -- one truncated byte from a
+        // crashed kernel is enough -- is NOT an invitation to replace it
+        // with a fresh one-cell notebook. That silently destroyed every
+        // cell in the file and still reported success. Refuse instead and
+        // leave the bytes alone so the user can repair them.
+        return editFailure(
+            allocator,
+            "notebook edit failed: existing file is not valid JSON. Read the file and fix it manually before editing.",
+            .{},
+        );
     };
     defer parsed.deinit();
 
-    if (parsed.value != .object) return createNotebookJson(allocator, cell_json);
+    // Same reasoning as the parse failure above: a file that is not shaped
+    // like a notebook is some other file the user cares about, and
+    // overwriting it with a one-cell stub is data loss, not a fallback.
+    if (parsed.value != .object) {
+        return editFailure(
+            allocator,
+            "notebook edit failed: root value is not an object -- does not look like a Jupyter notebook.",
+            .{},
+        );
+    }
     const root = parsed.value.object;
-    const cells_value = root.get("cells") orelse return createNotebookJson(allocator, cell_json);
-    if (cells_value != .array) return createNotebookJson(allocator, cell_json);
+    const cells_value = root.get("cells") orelse return editFailure(
+        allocator,
+        "notebook edit failed: existing file has no `cells` array -- does not look like a Jupyter notebook.",
+        .{},
+    );
+    if (cells_value != .array) return editFailure(
+        allocator,
+        "notebook edit failed: `cells` is not an array.",
+        .{},
+    );
     const cells = cells_value.array;
 
     // Locate the real `cells` key in the raw bytes so we can splice the new
     // cell in without fully re-serializing the notebook (which would drop
     // formatting that tools like nbformat produce). We use the parser only
     // to tell us whether the array exists and whether it is empty.
-    const key_idx = findTopLevelKey(notebook, "cells") orelse return createNotebookJson(allocator, cell_json);
-    const array_start = std.mem.indexOfScalarPos(u8, notebook, key_idx, '[') orelse return createNotebookJson(allocator, cell_json);
-    const array_end = helpers.findMatchingBracket(notebook, array_start, '[', ']') orelse return createNotebookJson(allocator, cell_json);
+    const key_idx = findTopLevelKey(notebook, "cells") orelse return editFailure(
+        allocator,
+        "notebook edit failed: could not locate the `cells` array in the raw file bytes.",
+        .{},
+    );
+    const array_start = std.mem.indexOfScalarPos(u8, notebook, key_idx, '[') orelse return editFailure(
+        allocator,
+        "notebook edit failed: could not locate the start of the `cells` array in the raw file bytes.",
+        .{},
+    );
+    const array_end = helpers.findMatchingBracket(notebook, array_start, '[', ']') orelse return editFailure(
+        allocator,
+        "notebook edit failed: the `cells` array is unterminated in the raw file bytes.",
+        .{},
+    );
 
     const has_cells = cells.items.len > 0;
 
@@ -349,7 +574,35 @@ fn appendNotebookCell(allocator: std.mem.Allocator, notebook: []const u8, cell_j
     try out.appendSlice(cell_json);
     try w.writeAll("\n");
     try out.appendSlice(notebook[array_end..]);
-    return out.toOwnedSlice();
+    const spliced = try out.toOwnedSlice();
+    errdefer allocator.free(spliced);
+
+    // Post-splice guard: the scanner above works on raw text, so a
+    // top-level decoy (`{"note":"cells","x":[1],"cells":[]}`) could in
+    // principle point it at the wrong `[`. Re-parse and require exactly one
+    // more cell than we started with -- the caller renames this payload over
+    // the user's notebook, so it must be a notebook we actually appended to.
+    if (!hasCellCount(allocator, spliced, cells.items.len + 1)) {
+        allocator.free(spliced);
+        return editFailure(
+            allocator,
+            "notebook edit failed: internal consistency check failed (the new cell did not land in the `cells` array). Nothing was written.",
+            .{},
+        );
+    }
+    return .{ .ok = spliced };
+}
+
+/// Re-parse `notebook` and report whether its top-level `cells` array holds
+/// exactly `expected` entries. Any parse or shape problem answers `false`,
+/// which the caller treats as "do not write this".
+fn hasCellCount(allocator: std.mem.Allocator, notebook: []const u8, expected: usize) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, notebook, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const cells = parsed.value.object.get("cells") orelse return false;
+    if (cells != .array) return false;
+    return cells.array.items.len == expected;
 }
 
 /// Return the byte offset of the top-level JSON object key `name` within
@@ -471,6 +724,21 @@ fn buildNotebookSourceArray(allocator: std.mem.Allocator, source: []const u8) ![
 }
 
 const testing = std.testing;
+
+/// Assert an edit refused to produce a payload and hand back its message.
+/// A regression that starts returning `.ok` again fails the test instead of
+/// panicking on the union access -- which matters because a `.ok` here is
+/// exactly the bug that overwrites the user's notebook.
+fn expectEditFailure(allocator: std.mem.Allocator, outcome: EditOutcome) ![]u8 {
+    switch (outcome) {
+        .failure => |message| return message,
+        .ok => |bytes| {
+            allocator.free(bytes);
+            return error.ExpectedEditFailure;
+        },
+    }
+}
+
 test "createNotebookJson structure" {
     const alloc = testing.allocator;
     const r = try createNotebookJson(alloc, "{}");
@@ -512,7 +780,7 @@ test "appendNotebookCell survives metadata containing cells string" {
         \\}
     ;
     const cell = "{\"cell_type\":\"code\",\"metadata\":{},\"source\":[\"print(1)\"]}";
-    const result = try appendNotebookCell(alloc, notebook, cell);
+    const result = (try appendNotebookCell(alloc, notebook, cell)).ok;
     defer alloc.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "print(1)") != null);
     try testing.expect(std.mem.indexOf(u8, result, "this contains cells text") != null);
@@ -544,7 +812,7 @@ test "applyIndexedEdit replace overwrites the target cell" {
         \\  "nbformat_minor": 5
         \\}
     ;
-    const result = try applyIndexedEdit(alloc, notebook, "print('replaced')", "code", 0, .replace);
+    const result = (try applyIndexedEdit(alloc, notebook, "print('replaced')", "code", 0, .replace)).ok;
     defer alloc.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "replaced") != null);
     try testing.expect(std.mem.indexOf(u8, result, "print(2)") != null);
@@ -564,7 +832,7 @@ test "applyIndexedEdit insert splices a new cell at the index" {
         \\  "nbformat_minor": 5
         \\}
     ;
-    const result = try applyIndexedEdit(alloc, notebook, "MIDDLE", "code", 1, .insert);
+    const result = (try applyIndexedEdit(alloc, notebook, "MIDDLE", "code", 1, .insert)).ok;
     defer alloc.free(result);
     const a_idx = std.mem.indexOf(u8, result, "\"A\"") orelse return error.MissingA;
     const mid_idx = std.mem.indexOf(u8, result, "MIDDLE") orelse return error.MissingMiddle;
@@ -584,7 +852,7 @@ test "applyIndexedEdit insert at the end appends" {
         \\  "nbformat": 4
         \\}
     ;
-    const result = try applyIndexedEdit(alloc, notebook, "NEW", "code", 1, .insert);
+    const result = (try applyIndexedEdit(alloc, notebook, "NEW", "code", 1, .insert)).ok;
     defer alloc.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "\"A\"") != null);
     try testing.expect(std.mem.indexOf(u8, result, "NEW") != null);
@@ -603,7 +871,7 @@ test "applyIndexedEdit delete drops the target cell" {
         \\  "nbformat": 4
         \\}
     ;
-    const result = try applyIndexedEdit(alloc, notebook, "", "code", 1, .delete);
+    const result = (try applyIndexedEdit(alloc, notebook, "", "code", 1, .delete)).ok;
     defer alloc.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "keep_1") != null);
     try testing.expect(std.mem.indexOf(u8, result, "keep_2") != null);
@@ -615,7 +883,7 @@ test "applyIndexedEdit rejects out-of-range replace" {
     const notebook =
         \\{"cells":[{"cell_type":"code","metadata":{},"outputs":[],"source":["x"]}],"metadata":{},"nbformat":4}
     ;
-    const result = try applyIndexedEdit(alloc, notebook, "new", "code", 5, .replace);
+    const result = (try applyIndexedEdit(alloc, notebook, "new", "code", 5, .replace)).failure;
     defer alloc.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "out of range") != null);
 }
@@ -625,7 +893,7 @@ test "applyIndexedEdit rejects out-of-range delete on empty notebook" {
     const notebook =
         \\{"cells":[],"metadata":{},"nbformat":4}
     ;
-    const result = try applyIndexedEdit(alloc, notebook, "", "code", 0, .delete);
+    const result = (try applyIndexedEdit(alloc, notebook, "", "code", 0, .delete)).failure;
     defer alloc.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "out of range") != null);
 }
@@ -635,7 +903,7 @@ test "applyIndexedEdit insert accepts index 0 on an empty notebook" {
     const notebook =
         \\{"cells":[],"metadata":{},"nbformat":4}
     ;
-    const result = try applyIndexedEdit(alloc, notebook, "first", "code", 0, .insert);
+    const result = (try applyIndexedEdit(alloc, notebook, "first", "code", 0, .insert)).ok;
     defer alloc.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "first") != null);
 }
@@ -645,8 +913,336 @@ test "applyIndexedEdit handles markdown cell type" {
     const notebook =
         \\{"cells":[],"metadata":{},"nbformat":4}
     ;
-    const result = try applyIndexedEdit(alloc, notebook, "# Title", "markdown", 0, .insert);
+    const result = (try applyIndexedEdit(alloc, notebook, "# Title", "markdown", 0, .insert)).ok;
     defer alloc.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "markdown") != null);
     try testing.expect(std.mem.indexOf(u8, result, "# Title") != null);
+}
+
+test "appendNotebookCell refuses an unparseable notebook instead of stubbing it" {
+    const alloc = testing.allocator;
+    // A real notebook with one trailing byte lopped off -- exactly what a
+    // crashed kernel or an interrupted save leaves behind. The old code
+    // answered `createNotebookJson`, and notebookEditAt renamed that
+    // one-cell stub over the whole file.
+    const truncated =
+        \\{"cells":[{"cell_type":"code","metadata":{},"outputs":[],"source":["print(1)"]}],"metadata":{},"nbformat":4
+    ;
+    const cell = "{\"cell_type\":\"code\",\"metadata\":{},\"source\":[\"new\"]}";
+    const message = try expectEditFailure(alloc, try appendNotebookCell(alloc, truncated, cell));
+    defer alloc.free(message);
+    try testing.expect(std.mem.indexOf(u8, message, "not valid JSON") != null);
+}
+
+test "appendNotebookCell refuses a JSON file that is not a notebook" {
+    const alloc = testing.allocator;
+    const not_a_notebook =
+        \\{"name":"my-package","version":"1.0.0","dependencies":{"left-pad":"1.3.0"}}
+    ;
+    const cell = "{\"cell_type\":\"code\",\"metadata\":{},\"source\":[\"new\"]}";
+    const message = try expectEditFailure(alloc, try appendNotebookCell(alloc, not_a_notebook, cell));
+    defer alloc.free(message);
+    try testing.expect(std.mem.indexOf(u8, message, "no `cells` array") != null);
+}
+
+test "appendNotebookCell rejects a splice that lands in the wrong array" {
+    const alloc = testing.allocator;
+    // The raw-byte scanner treats a top-level string VALUE of "cells" as a
+    // key candidate, so it points at the `[1,2]` array here rather than at
+    // the real (empty) cells array. The post-splice cell-count check is what
+    // stops that mis-spliced payload from reaching the file.
+    const decoy =
+        \\{"note":"cells","x":[1,2],"cells":[],"nbformat":4}
+    ;
+    const cell = "{\"cell_type\":\"code\",\"metadata\":{},\"source\":[\"new\"]}";
+    const message = try expectEditFailure(alloc, try appendNotebookCell(alloc, decoy, cell));
+    defer alloc.free(message);
+    try testing.expect(std.mem.indexOf(u8, message, "consistency check failed") != null);
+}
+
+/// Fixture for the notebookEditAt file-level tests below: three cells with
+/// content we can assert survived, plus metadata nbformat would emit.
+const three_cell_notebook =
+    \\{
+    \\  "cells": [
+    \\    {"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":["keep_1"]},
+    \\    {"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":["keep_2"]},
+    \\    {"cell_type":"markdown","metadata":{},"source":["keep_3"]}
+    \\  ],
+    \\  "metadata": {"kernelspec": {"name": "python3"}},
+    \\  "nbformat": 4,
+    \\  "nbformat_minor": 5
+    \\}
+;
+
+test "notebookEditAt append on an unparseable notebook writes nothing" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Drop the final `}` -- one truncated byte is all it takes.
+    const damaged = three_cell_notebook[0 .. three_cell_notebook.len - 1];
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "analysis.ipynb", .data = damaged });
+
+    const result = try notebookEditAt(alloc, cwd, "analysis.ipynb", "print('new')", "code", .{ .index = 0 }, .append);
+    defer alloc.free(result);
+
+    // Hard error, not "notebook updated".
+    try testing.expect(std.mem.indexOf(u8, result, "notebook edit failed") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook updated") == null);
+
+    // And the file is byte-identical: every cell survived.
+    const after = try tmp.dir.readFileAlloc(rt.io, "analysis.ipynb", alloc, .limited(64 * 1024));
+    defer alloc.free(after);
+    try testing.expectEqualStrings(damaged, after);
+}
+
+test "notebookEditAt out-of-range cell_number writes nothing" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "analysis.ipynb", .data = three_cell_notebook });
+
+    // Cell 42 does not exist. The old code wrote the "out of range"
+    // diagnostic string over the notebook and reported success.
+    const result = try notebookEditAt(alloc, cwd, "analysis.ipynb", "print('new')", "code", .{ .index = 42 }, .replace);
+    defer alloc.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "out of range") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook updated") == null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "analysis.ipynb", alloc, .limited(64 * 1024));
+    defer alloc.free(after);
+    try testing.expectEqualStrings(three_cell_notebook, after);
+}
+
+test "notebookEditAt delete out of range writes nothing" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "analysis.ipynb", .data = three_cell_notebook });
+
+    const result = try notebookEditAt(alloc, cwd, "analysis.ipynb", "", "code", .{ .index = 3 }, .delete);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "out of range") != null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "analysis.ipynb", alloc, .limited(64 * 1024));
+    defer alloc.free(after);
+    try testing.expectEqualStrings(three_cell_notebook, after);
+}
+
+test "notebookEditAt append adds one cell and keeps the prior ones" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "analysis.ipynb", .data = three_cell_notebook });
+
+    const result = try notebookEditAt(alloc, cwd, "analysis.ipynb", "print('new')", "code", .{ .index = 0 }, .append);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook updated") != null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "analysis.ipynb", alloc, .limited(64 * 1024));
+    defer alloc.free(after);
+
+    // Exactly four cells now, in order, with the metadata intact.
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer parsed.deinit();
+    const cells = parsed.value.object.get("cells").?.array;
+    try testing.expectEqual(@as(usize, 4), cells.items.len);
+    try testing.expectEqualStrings("keep_1", cells.items[0].object.get("source").?.array.items[0].string);
+    try testing.expectEqualStrings("keep_2", cells.items[1].object.get("source").?.array.items[0].string);
+    try testing.expectEqualStrings("keep_3", cells.items[2].object.get("source").?.array.items[0].string);
+    try testing.expectEqualStrings("print('new')", cells.items[3].object.get("source").?.array.items[0].string);
+    try testing.expect(parsed.value.object.get("metadata") != null);
+}
+
+test "notebookEditAt creates a fresh notebook for an empty existing file" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // A 0-byte file has no cells to lose, so it is initialized rather than
+    // refused -- the refusal above is specifically about destroying content.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "blank.ipynb", .data = "" });
+
+    const result = try notebookEditAt(alloc, cwd, "blank.ipynb", "print('first')", "code", .{ .index = 0 }, .append);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook updated") != null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "blank.ipynb", alloc, .limited(64 * 1024));
+    defer alloc.free(after);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.value.object.get("cells").?.array.items.len);
+}
+
+/// Fixture for the cell_id tests: two code cells carrying real nbformat 4.5
+/// identifiers, so an id lookup has something to resolve against.
+const identified_notebook =
+    \\{
+    \\  "cells": [
+    \\    {"cell_type":"code","execution_count":null,"id":"aaa111","metadata":{"tags":["keep-me"]},"outputs":[],"source":["print(1)"]},
+    \\    {"cell_type":"code","execution_count":null,"id":"bbb222","metadata":{},"outputs":[],"source":["print(2)"]}
+    \\  ],
+    \\  "metadata": {"kernelspec": {"name": "python3"}},
+    \\  "nbformat": 4,
+    \\  "nbformat_minor": 5
+    \\}
+;
+
+test "CellTarget.parse separates positions from nbformat ids" {
+    try testing.expect(CellTarget.parse(null) == .unspecified);
+    try testing.expect(CellTarget.parse("") == .unspecified);
+    try testing.expect(CellTarget.parse("  ") == .unspecified);
+    try testing.expectEqual(@as(usize, 0), CellTarget.parse("0").index);
+    try testing.expectEqual(@as(usize, 7), CellTarget.parse(" 7 ").index);
+    try testing.expectEqualStrings("bbb222", CellTarget.parse("bbb222").id);
+    // A negative number is not a position; treating it as an id means it
+    // fails the lookup rather than wrapping to a huge index.
+    try testing.expectEqualStrings("-1", CellTarget.parse("-1").id);
+}
+
+test "notebookEditAt replace by cell_id targets that cell and keeps its id" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "nb.ipynb", .data = identified_notebook });
+
+    // Regression: `cell_id` used to go through `parseUsize(..., 0)`, so this
+    // reported "replaced cell 0", destroyed cell aaa111's source AND dropped
+    // its `id` (leaving the notebook invalid for nbformat_minor 5), while
+    // bbb222 -- the actual target -- kept `print(2)`.
+    const result = try notebookEditAt(alloc, cwd, "nb.ipynb", "print(99)", "code", .{ .id = "bbb222" }, .replace);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook updated") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "replaced cell 1") != null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "nb.ipynb", alloc, .limited(64 * 1024));
+    defer alloc.free(after);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer parsed.deinit();
+    const cells = parsed.value.object.get("cells").?.array;
+    try testing.expectEqual(@as(usize, 2), cells.items.len);
+
+    // Cell 0 untouched, id and metadata intact.
+    try testing.expectEqualStrings("aaa111", cells.items[0].object.get("id").?.string);
+    try testing.expectEqualStrings("print(1)", cells.items[0].object.get("source").?.array.items[0].string);
+    try testing.expectEqualStrings(
+        "keep-me",
+        cells.items[0].object.get("metadata").?.object.get("tags").?.array.items[0].string,
+    );
+
+    // Cell 1 got the new source and KEPT its nbformat id.
+    try testing.expectEqualStrings("bbb222", cells.items[1].object.get("id").?.string);
+    try testing.expectEqualStrings("print(99)", cells.items[1].object.get("source").?.array.items[0].string);
+}
+
+test "notebookEditAt replace by index preserves the target cell's id and metadata" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "nb.ipynb", .data = identified_notebook });
+
+    const result = try notebookEditAt(alloc, cwd, "nb.ipynb", "print(0)", "code", .{ .index = 0 }, .replace);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook updated") != null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "nb.ipynb", alloc, .limited(64 * 1024));
+    defer alloc.free(after);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer parsed.deinit();
+    const cells = parsed.value.object.get("cells").?.array;
+    try testing.expectEqualStrings("aaa111", cells.items[0].object.get("id").?.string);
+    try testing.expectEqualStrings("print(0)", cells.items[0].object.get("source").?.array.items[0].string);
+    try testing.expectEqualStrings(
+        "keep-me",
+        cells.items[0].object.get("metadata").?.object.get("tags").?.array.items[0].string,
+    );
+}
+
+test "notebookEditAt refuses an unknown cell_id and lists the real ones" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "nb.ipynb", .data = identified_notebook });
+
+    const result = try notebookEditAt(alloc, cwd, "nb.ipynb", "x", "code", .{ .id = "nope" }, .delete);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "no cell with id 'nope'") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "aaa111") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "bbb222") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook updated") == null);
+
+    // Nothing was written.
+    const after = try tmp.dir.readFileAlloc(rt.io, "nb.ipynb", alloc, .limited(64 * 1024));
+    defer alloc.free(after);
+    try testing.expectEqualStrings(identified_notebook, after);
+}
+
+test "notebookEditAt refuses a destructive mode with no target instead of guessing cell 0" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "nb.ipynb", .data = identified_notebook });
+
+    for ([_]EditMode{ .replace, .insert, .delete }) |mode| {
+        const result = try notebookEditAt(alloc, cwd, "nb.ipynb", "x", "code", .unspecified, mode);
+        defer alloc.free(result);
+        try testing.expect(std.mem.indexOf(u8, result, "needs an explicit target") != null);
+        try testing.expect(std.mem.indexOf(u8, result, "notebook updated") == null);
+    }
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "nb.ipynb", alloc, .limited(64 * 1024));
+    defer alloc.free(after);
+    try testing.expectEqualStrings(identified_notebook, after);
+
+    // append has no target to need, so it still works.
+    const appended = try notebookEditAt(alloc, cwd, "nb.ipynb", "print(3)", "code", .unspecified, .append);
+    defer alloc.free(appended);
+    try testing.expect(std.mem.indexOf(u8, appended, "notebook updated") != null);
+}
+
+test "notebookEditAt refuses a cell_id against a missing file" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // insert on a missing file is allowed by index (it creates a one-cell
+    // notebook), but a cell id can never resolve against a file that is not
+    // there -- inventing a notebook would silently ignore the target.
+    const result = try notebookEditAt(alloc, cwd, "absent.ipynb", "x", "code", .{ .id = "aaa111" }, .insert);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "file does not exist") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "notebook updated") == null);
+
+    const abs = try std.fs.path.join(alloc, &.{ cwd, "absent.ipynb" });
+    defer alloc.free(abs);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(rt.io, abs, .{}));
 }

@@ -58,6 +58,32 @@ var read_tracker_mutex: std.Io.Mutex = .init;
 const ReadEntry = struct {
     mtime: i128,
     recency: u64,
+    /// What the recorded Read actually handed to the model. Only a
+    /// `.complete` delivery licenses the "file unchanged" stub below;
+    /// see `Delivery`.
+    delivery: Delivery = .{},
+};
+
+/// What a recorded Read delivered.
+///
+/// The tracker used to store only {mtime, recency}, so it could not tell a
+/// full read from a three-line slice or from a read cut short by
+/// `max_bytes`. The unchanged-file short-circuit trusted that entry, so
+/// `Read(offset=20, limit=3)` on a 30-line file made every later full read
+/// of that file return "unchanged since your earlier Read tool result" --
+/// the model was told it already had a file it had seen 3 lines of, for the
+/// rest of the session. Same for the truncation path, which explicitly
+/// tells the model to retry with a larger `max_bytes` and then answered the
+/// retry with the stub.
+const Delivery = struct {
+    /// True only when the entire file content reached the model: no
+    /// offset/limit window, no `max_bytes` truncation, and the result was
+    /// actually returned (not swapped for a token-cap error).
+    complete: bool = false,
+    /// File size, in bytes, that the complete delivery covered.
+    bytes: u64 = 0,
+    /// The `max_bytes` the complete delivery was made under.
+    max_bytes: usize = 0,
 };
 
 /// Maps absolute paths to their `ReadEntry`. Ported from
@@ -104,6 +130,14 @@ pub fn trackerRecordRead(alloc: std.mem.Allocator, abs_path: []const u8) void {
     // mtime and the second Read's recording was dropped. Bumping
     // `recency` on every read also re-promotes a re-read file to
     // the front of the post-compact restoration ordering.
+    //
+    // `delivery` resets to "not complete" here. Every caller of this
+    // function either delivered only part of the file (a sliced or
+    // truncated Read) or delivered none of it (the post-Edit and
+    // post-Write records), so the unchanged-file stub must not fire off
+    // the back of it. The full-file read path upgrades the entry itself
+    // via `trackerRecordCompleteDelivery` once the content is on its way
+    // to the model.
     if (read_tracker.?.getPtr(abs_path)) |slot| {
         slot.* = .{ .mtime = mtime_ns, .recency = recency };
         return;
@@ -113,6 +147,18 @@ pub fn trackerRecordRead(alloc: std.mem.Allocator, abs_path: []const u8) void {
         owner.free(dup);
         return;
     };
+}
+
+/// Mark the tracker entry for `abs_path` as a COMPLETE delivery: the whole
+/// file, unsliced and untruncated, on its way to the model under
+/// `max_bytes`. Called only from the full-file success path of
+/// `readRange`, right before the content is returned.
+fn trackerRecordCompleteDelivery(abs_path: []const u8, bytes: u64, max_bytes: usize) void {
+    read_tracker_mutex.lock(rt.io) catch {};
+    defer read_tracker_mutex.unlock(rt.io);
+    if (read_tracker == null) return;
+    const slot = read_tracker.?.getPtr(abs_path) orelse return;
+    slot.delivery = .{ .complete = true, .bytes = bytes, .max_bytes = max_bytes };
 }
 
 fn trackerWasRead(abs_path: []const u8) bool {
@@ -136,6 +182,34 @@ fn trackerMtimeMatches(abs_path: []const u8, current_mtime: i128) bool {
     // as no-match so we always do a real read for those entries.
     if (recorded.mtime == 0) return false;
     return recorded.mtime == current_mtime;
+}
+
+/// True when the model has already been handed this file's ENTIRE content
+/// and nothing observable about the file has changed since. This -- not a
+/// bare mtime match -- is what licenses the unchanged-file stub: a stub
+/// after a partial delivery tells the model to refer back to a result that
+/// never contained the bytes it is now asking for.
+///
+/// Requires, on top of the mtime match: the recorded delivery was complete,
+/// the size still matches what that delivery covered (an in-place edit that
+/// preserves mtime still changes the size), and the caller is asking under
+/// the same `max_bytes`, so a retry with a different cap always does a real
+/// read.
+fn trackerCompleteDeliveryMatches(
+    abs_path: []const u8,
+    current_mtime: i128,
+    current_size: u64,
+    max_bytes: usize,
+) bool {
+    read_tracker_mutex.lock(rt.io) catch {};
+    defer read_tracker_mutex.unlock(rt.io);
+    if (read_tracker == null) return false;
+    const recorded = read_tracker.?.get(abs_path) orelse return false;
+    if (recorded.mtime == 0 or recorded.mtime != current_mtime) return false;
+    if (!recorded.delivery.complete) return false;
+    if (recorded.delivery.bytes != current_size) return false;
+    if (recorded.delivery.max_bytes != max_bytes) return false;
+    return true;
 }
 
 /// Check whether the file at `abs_path` has been modified since
@@ -813,7 +887,16 @@ pub fn readRange(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
         // the full path because the model may be asking for a
         // different slice of the same file, and we don't track
         // per-slice cache state.
-        if (offset == 0 and limit == 0 and trackerMtimeMatches(abs, st.mtime.toNanoseconds())) {
+        //
+        // The gate is a COMPLETE prior delivery, not a bare mtime match.
+        // A bare mtime match fired after a sliced read, after a
+        // `max_bytes`-truncated read and after an Edit, so the rest of
+        // the file became unreachable for the whole session: the model
+        // was told to "refer to that earlier result" for bytes that
+        // result never carried.
+        if (offset == 0 and limit == 0 and
+            trackerCompleteDeliveryMatches(abs, st.mtime.toNanoseconds(), st.size, max_bytes))
+        {
             return std.fmt.allocPrint(
                 allocator,
                 "<system-reminder>\nFile '{s}' unchanged since your earlier Read tool result in this conversation. Refer to that earlier result for the current contents instead of re-reading -- the file on disk has the same mtime, so nothing has changed.\n</system-reminder>",
@@ -980,8 +1063,14 @@ pub fn readRange(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
         const numbered = try format.addLineNumbers(allocator, text, 1);
         if (!was_truncated) {
             if (try enforceReadTokenCap(allocator, path, numbered)) |err_msg| {
+                // The content was swapped for an error, so nothing was
+                // delivered -- leave the entry marked incomplete.
                 return err_msg;
             }
+            // The whole file is on its way to the model. This is the only
+            // delivery that may be answered with the unchanged-file stub
+            // later on.
+            trackerRecordCompleteDelivery(abs, raw.len, max_bytes);
             return numbered;
         }
         // Append a footer telling the model the content is truncated.
@@ -1674,14 +1763,18 @@ pub fn edit(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, fin
 
     // Now that read() returns content wrapped in `   N→` line-number
     // prefixes, the model frequently echoes those prefixes back as the
-    // find_text and replace_text args. Strip them per-line so the
-    // resulting find_text matches the actual file bytes -- otherwise
+    // find_text and replace_text args, so they have to be stripped or
     // every Edit on a freshly-read file would fail with "no match".
-    // The helper is a no-op when no prefixes are present, so passing
-    // raw text still works.
-    const find_clean = try stripLineNumberPrefixesAlloc(allocator, find_text);
+    //
+    // Which spelling to strip is decided by the FILE, not assumed: see
+    // `GutterMode`. Stripping unconditionally also ate the first field of
+    // tab-separated replacement text, which is real data, not a gutter.
+    // Whatever the find string needed, the replacement gets the same
+    // treatment, so an echoed gutter is still tolerated on both sides.
+    const gutter_mode = try chooseGutterMode(allocator, original, find_text);
+    const find_clean = try stripGutterAlloc(allocator, find_text, gutter_mode);
     defer allocator.free(find_clean);
-    const replace_clean = try stripLineNumberPrefixesAlloc(allocator, replace_text);
+    const replace_clean = try stripGutterAlloc(allocator, replace_text, gutter_mode);
     defer allocator.free(replace_clean);
     const find_used = find_clean;
     const replace_used = replace_clean;
@@ -1937,11 +2030,14 @@ pub fn multiEdit(
         };
 
         // Strip line-number prefixes just like the single Edit path, so
-        // models that round-trip through line-numbered Read output
-        // don't silently miss every match.
-        const old_stripped = try stripLineNumberPrefixesAlloc(allocator, old_raw);
+        // models that round-trip through line-numbered Read output don't
+        // silently miss every match -- and, as there, in the spelling the
+        // CURRENT buffer actually contains, so tab-separated data is not
+        // mistaken for a gutter (see `GutterMode`).
+        const gutter_mode = try chooseGutterMode(allocator, buffer, old_raw);
+        const old_stripped = try stripGutterAlloc(allocator, old_raw, gutter_mode);
         defer allocator.free(old_stripped);
-        const new_stripped = try stripLineNumberPrefixesAlloc(allocator, new_raw);
+        const new_stripped = try stripGutterAlloc(allocator, new_raw, gutter_mode);
         defer allocator.free(new_stripped);
 
         if (old_stripped.len == 0) {
@@ -2032,7 +2128,37 @@ pub fn multiEdit(
 /// were found so the caller's free() works uniformly. Empty input
 /// returns an empty allocated slice.
 fn stripLineNumberPrefixesAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
-    if (text.len == 0) return allocator.dupe(u8, "");
+    return stripGutterAlloc(allocator, text, .full);
+}
+
+/// Which spelling of an edit's find/replace text to use.
+///
+/// Read wraps content in a `   N→` gutter and models echo it back, so the
+/// gutter has to be stripped or every Edit on a freshly-read file would miss.
+/// But the stripper also accepts `N<TAB>`, which is what a row of a
+/// tab-separated file looks like, and it ran unconditionally on BOTH sides:
+/// `Edit(old_string="9\tBob", new_string="1\tAlice")` on `id\tname\n9\tBob\n`
+/// matched (the find string was stripped too) and wrote `9\tAlice` -- the
+/// row's id silently kept its old value, and the printed diff showed only
+/// `Bob -> Alice`, so the loss was invisible.
+///
+/// So the mode is no longer assumed: it is chosen by what the file actually
+/// contains (`chooseGutterMode`), and the replacement is then stripped the
+/// same way the find string had to be. Text that matches the file as written
+/// is used as written.
+const GutterMode = enum {
+    /// Use the text verbatim.
+    raw,
+    /// Strip only the U+2192 gutter `addLineNumbers` emits.
+    arrow,
+    /// Also strip the `N<TAB>` spelling.
+    full,
+};
+
+/// Apply the chosen gutter stripping to every line of `text`. A no-op for
+/// `.raw`, and for text that carries no gutter at all.
+fn stripGutterAlloc(allocator: std.mem.Allocator, text: []const u8, mode: GutterMode) ![]u8 {
+    if (text.len == 0 or mode == .raw) return allocator.dupe(u8, text);
 
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
@@ -2042,9 +2168,30 @@ fn stripLineNumberPrefixesAlloc(allocator: std.mem.Allocator, text: []const u8) 
     while (iter.next()) |line| {
         if (!first) try out.append('\n');
         first = false;
-        try out.appendSlice(format.stripLineNumberPrefix(line));
+        try out.appendSlice(format.stripLineNumberPrefixOpts(line, mode == .full));
     }
     return out.toOwnedSlice();
+}
+
+/// Pick the least invasive spelling of `find_text` that `haystack` actually
+/// contains: verbatim if possible, then arrow-stripped, then fully stripped.
+///
+/// Nothing found means nothing matches anyway; `.arrow` is returned so the
+/// "no match" diagnostic quotes the readable form rather than a TSV row with
+/// its first field removed.
+fn chooseGutterMode(allocator: std.mem.Allocator, haystack: []const u8, find_text: []const u8) !GutterMode {
+    if (find_text.len == 0) return .raw;
+    if (std.mem.indexOf(u8, haystack, find_text) != null) return .raw;
+
+    const arrow = try stripGutterAlloc(allocator, find_text, .arrow);
+    defer allocator.free(arrow);
+    if (!std.mem.eql(u8, arrow, find_text) and std.mem.indexOf(u8, haystack, arrow) != null) return .arrow;
+
+    const full = try stripGutterAlloc(allocator, find_text, .full);
+    defer allocator.free(full);
+    if (!std.mem.eql(u8, full, find_text) and std.mem.indexOf(u8, haystack, full) != null) return .full;
+
+    return .arrow;
 }
 
 fn normalizePath(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
@@ -4177,4 +4324,232 @@ test "write clears delivered LSP diagnostics for the file via the registry" {
     defer testing.allocator.free(after);
     try testing.expect(std.mem.indexOf(u8, after, "type mismatch") != null);
     try testing.expect(std.mem.indexOf(u8, after, "foo.zig") != null);
+}
+
+test "readRange full read after a sliced read returns the real content, not the stub" {
+    // Regression: the tracker recorded only {mtime, recency}, so a sliced
+    // read licensed the unchanged-file stub for every later FULL read of the
+    // same file. On a 30-line file, Read(offset=20, limit=3) followed by
+    // Read(file_path) returned only "unchanged since your earlier Read tool
+    // result ... refer to that earlier result" -- the model was told it
+    // already had a file it had seen 3 lines of, for the rest of the session.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    for (1..31) |n| try body.writer().print("line{d}\n", .{n});
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const sliced = try readRange(testing.allocator, cwd, "big.txt", 4096, 20, 3);
+    defer testing.allocator.free(sliced);
+    try testing.expect(std.mem.indexOf(u8, sliced, "line20") != null);
+    try testing.expect(std.mem.indexOf(u8, sliced, "line1\n") == null);
+
+    const full = try readRange(testing.allocator, cwd, "big.txt", 4096, 0, 0);
+    defer testing.allocator.free(full);
+    try testing.expect(std.mem.indexOf(u8, full, "unchanged since") == null);
+    try testing.expect(std.mem.indexOf(u8, full, "line1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "line30") != null);
+}
+
+test "readRange retry after a truncated read is not answered with the stub" {
+    // The truncation footer tells the model to re-issue with a larger
+    // max_bytes. That retry used to hit the mtime-only stub, so the rest of
+    // the file was unreachable no matter what the model did.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    for (1..41) |n| try body.writer().print("row{d}\n", .{n});
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "wide.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const truncated = try readRange(testing.allocator, cwd, "wide.txt", 40, 0, 0);
+    defer testing.allocator.free(truncated);
+    try testing.expect(std.mem.indexOf(u8, truncated, "showing first") != null);
+
+    const retried = try readRange(testing.allocator, cwd, "wide.txt", 64 * 1024, 0, 0);
+    defer testing.allocator.free(retried);
+    try testing.expect(std.mem.indexOf(u8, retried, "unchanged since") == null);
+    try testing.expect(std.mem.indexOf(u8, retried, "row40") != null);
+}
+
+test "readRange full read after an Edit returns the real content" {
+    // Edit records the path in the tracker so the read-before-edit gate
+    // keeps passing, but it delivers no content. The stub used to fire off
+    // that record, hiding the edited file from the model.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "code.txt", .data = "alpha\nbeta\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const first = try readRange(testing.allocator, cwd, "code.txt", 4096, 0, 0);
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "beta") != null);
+
+    const edited = try edit(testing.allocator, cwd, "code.txt", "beta", "GAMMA", false);
+    defer testing.allocator.free(edited);
+    try testing.expect(std.mem.indexOf(u8, edited, "edit ok") != null);
+
+    const after = try readRange(testing.allocator, cwd, "code.txt", 4096, 0, 0);
+    defer testing.allocator.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "unchanged since") == null);
+    try testing.expect(std.mem.indexOf(u8, after, "GAMMA") != null);
+}
+
+test "readRange with a different max_bytes does a real read" {
+    // A caller asking under a different cap than the recorded delivery gets
+    // the content, not a claim that it already has it.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "doc.md", .data = "# Title\nbody\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const first = try readRange(testing.allocator, cwd, "doc.md", 4096, 0, 0);
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "body") != null);
+
+    const other_cap = try readRange(testing.allocator, cwd, "doc.md", 8192, 0, 0);
+    defer testing.allocator.free(other_cap);
+    try testing.expect(std.mem.indexOf(u8, other_cap, "unchanged since") == null);
+    try testing.expect(std.mem.indexOf(u8, other_cap, "body") != null);
+
+    // ...and the same cap still short-circuits, so the optimization is intact.
+    const same_cap = try readRange(testing.allocator, cwd, "doc.md", 8192, 0, 0);
+    defer testing.allocator.free(same_cap);
+    try testing.expect(std.mem.indexOf(u8, same_cap, "unchanged since") != null);
+}
+
+test "edit keeps a tab-separated replacement's first field" {
+    // Regression: the line-number gutter stripper also accepted `N<TAB>`,
+    // which is exactly what a .tsv row looks like, and ran unconditionally
+    // on BOTH sides. `old_string="9\tBob"` / `new_string="1\tAlice"` on
+    // `id\tname\n9\tBob\n` matched (the find string was stripped too) and
+    // wrote `9\tAlice`: the row's id silently kept its old value, and the
+    // printed diff showed only `Bob -> Alice`, so the loss was invisible.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "d.tsv", .data = "id\tname\n9\tBob\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "d.tsv");
+    defer testing.allocator.free(abs);
+    trackerRecordRead(testing.allocator, abs);
+
+    const result = try edit(testing.allocator, cwd, "d.tsv", "9\tBob", "1\tAlice", false);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "edit ok") != null);
+
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4096));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("id\tname\n1\tAlice\n", on_disk);
+}
+
+test "edit still tolerates an echoed Read line-number gutter" {
+    // The tolerance the stripper exists for must survive the fix: a model
+    // that pastes `     2\u{2192}beta` straight out of Read output on both
+    // sides still edits the right line, and the gutter does not reach disk.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "g.txt", .data = "alpha\nbeta\ngamma\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "g.txt");
+    defer testing.allocator.free(abs);
+    trackerRecordRead(testing.allocator, abs);
+
+    const result = try edit(
+        testing.allocator,
+        cwd,
+        "g.txt",
+        "     2\xe2\x86\x92beta",
+        "     2\xe2\x86\x92BETA",
+        false,
+    );
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "edit ok") != null);
+
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4096));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("alpha\nBETA\ngamma\n", on_disk);
+}
+
+test "multiEdit keeps a tab-separated replacement's first field" {
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "m.tsv", .data = "id\tname\n9\tBob\n7\tCarol\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "m.tsv");
+    defer testing.allocator.free(abs);
+    trackerRecordRead(testing.allocator, abs);
+
+    const edits =
+        \\[{"old_string":"9\tBob","new_string":"1\tAlice"},{"old_string":"7\tCarol","new_string":"2\tDan"}]
+    ;
+    const result = try multiEdit(testing.allocator, cwd, "m.tsv", edits);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "failed") == null);
+
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4096));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("id\tname\n1\tAlice\n2\tDan\n", on_disk);
+}
+
+test "chooseGutterMode prefers the spelling the file actually contains" {
+    const alloc = testing.allocator;
+    // Present verbatim: never strip.
+    try testing.expectEqual(GutterMode.raw, try chooseGutterMode(alloc, "id\tname\n9\tBob\n", "9\tBob"));
+    // Only matches once the arrow gutter comes off.
+    try testing.expectEqual(GutterMode.arrow, try chooseGutterMode(alloc, "alpha\nbeta\n", "     2\xe2\x86\x92beta"));
+    // Only matches once the TAB gutter comes off -- still supported, just
+    // no longer assumed.
+    try testing.expectEqual(GutterMode.full, try chooseGutterMode(alloc, "alpha\nbeta\n", "2\tbeta"));
+    // No spelling matches: the readable default, so the diagnostic quotes
+    // the arrow-stripped form rather than a row with a field removed.
+    try testing.expectEqual(GutterMode.arrow, try chooseGutterMode(alloc, "alpha\n", "9\tBob"));
 }

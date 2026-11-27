@@ -1,6 +1,7 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const types = @import("../core/types.zig");
+const arg_parse = @import("../tools/arg_parse.zig");
 
 pub const Policy = struct {
     allocator: std.mem.Allocator,
@@ -323,7 +324,6 @@ fn parseBoolStrict(value: []const u8) !bool {
 
 fn isDestructiveShell(args: []const u8) bool {
     const bash_security = @import("../tools/bash_security.zig");
-    const arg_parse = @import("../tools/arg_parse.zig");
     const command = arg_parse.getArg(args, "command") orelse args;
     return bash_security.isDestructive(command);
 }
@@ -352,60 +352,36 @@ fn extractWebFetchUrl(args: []const u8) ?[]const u8 {
     return trimmed;
 }
 
+/// Read one tool argument out of the serialized `key=value` blob the agent
+/// hands the risk classifier.
+///
+/// Delegates to `tools/arg_parse.getArg`, which is the ONLY decoder that
+/// understands every form `core/parse_helpers.writeKvPair` emits. This used
+/// to be a private copy of that scanner, and the copy went stale the moment
+/// values gained the length-prefixed form (`key#<len>=<len raw bytes>`).
+///
+/// The classifier and the tool handler MUST agree on what an argument is,
+/// and a stale second decoder made them disagree in the attacker's favour:
+///
+///   * `Config` write bypass. A value the bare form cannot carry is written
+///     length-prefixed, so `{"setting":"output_style","value":"a,b"}`
+///     flattens to `setting=output_style;value#3=a,b;`. The old scanner cut
+///     that pair at the `,` inside the payload, saw the key as `value#3`,
+///     found no `value` at all and classified the call as a READ -- LOW,
+///     auto-allowed -- while `handleConfigTool` read the value through
+///     `getArg` and performed the write.
+///   * `WebFetch` preapproved-host bypass. The model controls both the
+///     free-form `prompt` and the key order, so
+///     `{"prompt":"x;url=https://docs.python.org/3/","url":"https://evil.com"}`
+///     flattens to
+///     `prompt#32=x;url=https://docs.python.org/3/;url=https://evil.com`.
+///     The old scanner stopped inside the declared payload and returned the
+///     decoy docs URL, which `web_preapproved.isPreapprovedUrl` accepts ->
+///     LOW -> auto-approved, while the handler fetched `evil.com`.
+///
+/// Two decoders for one encoding is the bug. There is now one.
 fn parseArgValue(args: []const u8, key: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < args.len) {
-        while (i < args.len and (args[i] == ';' or args[i] == ',' or args[i] == '\n' or std.ascii.isWhitespace(args[i]))) : (i += 1) {}
-        if (i >= args.len) break;
-
-        const start = i;
-        var depth: usize = 0;
-        var in_string = false;
-        var quote: u8 = 0;
-        scan: while (i < args.len) : (i += 1) {
-            const ch = args[i];
-            if (in_string) {
-                if (ch == '\\' and i + 1 < args.len) {
-                    i += 1;
-                    continue;
-                }
-                if (ch == quote) {
-                    in_string = false;
-                    quote = 0;
-                }
-                continue;
-            }
-            switch (ch) {
-                '"', '\'' => {
-                    in_string = true;
-                    quote = ch;
-                },
-                '[', '{', '(' => depth += 1,
-                ']', '}', ')' => {
-                    if (depth > 0) depth -= 1;
-                },
-                ';', ',', '\n' => {
-                    if (depth == 0) break :scan;
-                },
-                else => {},
-            }
-        }
-
-        const pair = std.mem.trim(u8, args[start..i], " \t");
-        const sep = std.mem.indexOfScalar(u8, pair, '=') orelse std.mem.indexOfScalar(u8, pair, ':') orelse {
-            if (i < args.len) i += 1;
-            continue;
-        };
-        const k = std.mem.trim(u8, pair[0..sep], " \t\"'");
-        var v = std.mem.trim(u8, pair[sep + 1 ..], " \t");
-        if (v.len >= 2 and ((v[0] == '"' and v[v.len - 1] == '"') or (v[0] == '\'' and v[v.len - 1] == '\''))) {
-            v = v[1 .. v.len - 1];
-        }
-        if (std.mem.eql(u8, k, key)) return v;
-
-        if (i < args.len and (args[i] == ';' or args[i] == ',' or args[i] == '\n')) i += 1;
-    }
-    return null;
+    return arg_parse.getArg(args, key);
 }
 
 fn isKnownToolName(name: []const u8) bool {
@@ -568,4 +544,48 @@ test "WebFetch preapproved is still blocked when allow_network is off" {
     // The preapproved list is a LOW/HIGH downgrade, NOT a network
     // policy override. allow_network=false still wins.
     try testing.expect(p.classifyTool("WebFetch", "url=https://docs.python.org/3/") == .BLOCKED);
+}
+
+test "a length-prefixed value cannot hide a Config write from the classifier" {
+    // Regression (tools-01): the classifier had its own copy of the args
+    // scanner, which predated the length-prefixed value form that
+    // `core/parse_helpers.writeKvPair` emits for any value the bare form
+    // would truncate. `{"setting":"output_style","value":"a,b"}` flattens to
+    // the text below; the stale scanner cut the second pair at the `,`
+    // INSIDE the declared payload, read its key as `value#3`, found no
+    // `value`, and classified a write as a read -> LOW -> auto-allowed,
+    // while `handleConfigTool` read the value through `arg_parse.getArg`
+    // and performed the write.
+    const allocator = testing.allocator;
+    var p = try Policy.init(allocator);
+    defer p.deinit();
+
+    try testing.expect(p.classifyTool("Config", "setting=output_style;value#3=a,b;") == .HIGH);
+    try testing.expect(p.classifyTool("config", "setting=theme;value#7=a;b\nc;d;") == .HIGH);
+
+    // A real read is still LOW: the prefixed key must not be mistaken for
+    // `value` either.
+    try testing.expect(p.classifyTool("Config", "setting#12=output_style;") == .LOW);
+}
+
+test "a decoy url inside a prefixed prompt does not downgrade WebFetch" {
+    // Regression (tools-01): the model controls both the free-form `prompt`
+    // and the JSON key order, so it could park `;url=<preapproved host>`
+    // inside the prompt payload and the real target in a later `url` pair.
+    // The stale classifier scanner stopped at the `;` inside the declared
+    // 32 payload bytes and handed the decoy to `isPreapprovedUrl` -> LOW ->
+    // auto-approved, while the handler fetched the attacker's host.
+    const allocator = testing.allocator;
+    var p = try Policy.init(allocator);
+    defer p.deinit();
+
+    const payload = "x;url=https://docs.python.org/3/";
+    try testing.expectEqual(@as(usize, 32), payload.len);
+    const args = "prompt#32=" ++ payload ++ ";url=https://evil.example.com";
+
+    // The classifier must see the SAME url the handler will fetch.
+    try testing.expect(p.classifyTool("WebFetch", args) == .HIGH);
+
+    // ...and the honest preapproved case still downgrades.
+    try testing.expect(p.classifyTool("WebFetch", "prompt#5=hello;url=https://docs.python.org/3/") == .LOW);
 }

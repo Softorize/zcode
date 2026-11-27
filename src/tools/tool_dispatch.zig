@@ -142,8 +142,14 @@ const dispatch_table = [_]DispatchEntry{
     .{ .names = &.{ "TaskGet", "task_get", "task_poll" }, .handler = handleTaskGet },
     .{ .names = &.{ "TaskUpdate", "task_update" }, .handler = handleTaskUpdate },
     .{ .names = &.{ "TaskList", "task_list" }, .handler = handleTaskList },
-    .{ .names = &.{ "TaskStop", "task_stop" }, .handler = handleTaskStop },
-    .{ .names = &.{ "TaskOutput", "task_output" }, .handler = handleTaskOutput },
+    // `KillShell`/`KillBash` and `BashOutput`/`BashOutputTool` are the
+    // reference-facing names for stopping and polling a background shell.
+    // They were listed only in core/tool_name_map.zig, which nothing
+    // consults for dispatch, so a model that used them got
+    // `unknown tool 'BashOutput'` and had no way to reach a background
+    // shell it had started without discovering zcode's own Task* names.
+    .{ .names = &.{ "TaskStop", "task_stop", "KillShell", "KillBash", "kill_shell" }, .handler = handleTaskStop },
+    .{ .names = &.{ "TaskOutput", "task_output", "BashOutput", "BashOutputTool", "bash_output" }, .handler = handleTaskOutput },
     .{ .names = &.{ "TaskRun", "task_run" }, .handler = handleTaskRun },
     .{ .names = &.{ "TaskClaim", "task_claim" }, .handler = handleTaskClaim },
     .{ .names = &.{ "EnterPlanMode", "enter_plan_mode" }, .handler = handleEnterPlanMode },
@@ -557,9 +563,15 @@ fn handleGrep(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExe
     const pattern = getArg(req.args, "pattern") orelse return missingArg(allocator, "pattern");
     const search_path = getArg(req.args, "path") orelse ".";
     const max_results = parseUsize(getArg(req.args, "max_results"), 200);
-    const ignore_case = parseBool(getArg(req.args, "ignore_case") orelse "false");
+    // `-i` is the reference's spelling of case-insensitivity, in the same
+    // style as the `-A`/`-B` this handler already accepts. Reading only
+    // `ignore_case` meant `{"pattern":"Foo","-i":true}` ran a case-SENSITIVE
+    // search with no error, so the model concluded the symbol did not exist.
+    const ignore_case = parseBool(getArg(req.args, "ignore_case") orelse
+        getArg(req.args, "-i") orelse "false");
     const multiline = parseBool(getArg(req.args, "multiline") orelse "false");
-    const context_lines = parseUsize(getArg(req.args, "context"), 0);
+    // `-C` likewise: the symmetric-context flag's reference spelling.
+    const context_lines = parseUsize(getArg(req.args, "context") orelse getArg(req.args, "-C"), 0);
     // Args ported from claude-code-main/src/tools/GrepTool:
     //   glob        -- rg --glob filter ("*.zig", "*.{ts,tsx}")
     //   type        -- rg --type filter ("zig", "py", "rust")
@@ -575,6 +587,16 @@ fn handleGrep(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExe
     // An explicit "content" (or any other recognized spelling) still works
     // unchanged -- only the omitted-field default flipped.
     const output_mode_raw = getArg(req.args, "output_mode") orelse "files_with_matches";
+    // An unrecognised value used to be coerced to content mode, so a typo
+    // (or `output_mode:"-n"`) silently answered a different question than
+    // the one asked. Say so instead.
+    if (!@import("grep.zig").OutputMode.isKnown(output_mode_raw)) {
+        return std.fmt.allocPrint(
+            allocator,
+            "error: unknown output_mode '{s}'. Use 'content' (matching lines), 'files_with_matches' (paths only, the default) or 'count' (per-file match counts).",
+            .{output_mode_raw},
+        );
+    }
     const output_mode = @import("grep.zig").OutputMode.fromString(output_mode_raw);
     // tools-20: -A/-B (asymmetric context) take priority over the symmetric
     // `context` (-C) when either is set; head_limit/offset paginate the
@@ -662,13 +684,17 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
         return missingArg(allocator, "source");
     };
     const cell_type = getArg(req.args, "cell_type") orelse "code";
-    // `cell_id` is the reference's field name; accept as synonym for
-    // `cell_number`. Both are 0-indexed.
-    const cell_number = parseUsize(
+    // `cell_number` is zcode's 0-based position; `cell_id` is the
+    // reference's field, which carries the notebook's OWN nbformat cell
+    // identifier (a string). Both land here, so the value is classified
+    // rather than forced through `parseUsize(..., 0)` -- that fallback
+    // turned `cell_id:"bbb222"` into "cell 0" and destroyed an unrelated
+    // cell while reporting success. An unresolvable target is refused by
+    // notebookEditAt; nothing is written.
+    const target = notebook_tool.CellTarget.parse(
         getArg(req.args, "cell_number") orelse getArg(req.args, "cell_id"),
-        0,
     );
-    return notebook_tool.notebookEditAt(allocator, req.cwd, path, source, cell_type, cell_number, edit_mode);
+    return notebook_tool.notebookEditAt(allocator, req.cwd, path, source, cell_type, target, edit_mode);
 }
 
 // --- Task handlers ---
@@ -837,13 +863,49 @@ fn applyDependencyEdges(
 }
 
 fn taskStop(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
-    const id = getArg(req.args, "taskId") orelse getArg(req.args, "id") orelse return missingArg(allocator, "taskId");
+    // `shell_id`/`bash_id` are the reference's field names for the
+    // background shell to kill; they name the same thing as zcode's `id`.
+    const id = getArg(req.args, "taskId") orelse
+        getArg(req.args, "id") orelse
+        getArg(req.args, "shell_id") orelse
+        getArg(req.args, "bash_id") orelse
+        return missingArg(allocator, "taskId");
     return ext_tool.taskStop(allocator, req.cwd, id);
 }
 
+/// True for the reference-facing shell-polling spellings of TaskOutput.
+/// Those are read-only by contract, so a `output=` argument on one of them
+/// is a mistake -- honouring it would force the task to `done`.
+fn isBashOutputAlias(name: []const u8) bool {
+    return matchesName(name, &.{ "BashOutput", "BashOutputTool", "bash_output" });
+}
+
 fn taskOutput(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
-    const id = getArg(req.args, "taskId") orelse getArg(req.args, "id") orelse return missingArg(allocator, "taskId");
-    return ext_tool.taskOutput(allocator, req.cwd, id, getArg(req.args, "output"));
+    // `bash_id` is the reference's field name for the background shell to
+    // poll; it names the same thing as zcode's `id`.
+    const id = getArg(req.args, "taskId") orelse
+        getArg(req.args, "id") orelse
+        getArg(req.args, "bash_id") orelse
+        return missingArg(allocator, "taskId");
+    const new_output = getArg(req.args, "output");
+    if (new_output != null and isBashOutputAlias(req.name)) {
+        // Writing through this name would force the task to `done` (see
+        // task.taskOutput), silently ending a background shell the caller
+        // only meant to read. Refuse instead of mutating.
+        return std.fmt.allocPrint(
+            allocator,
+            "error: {s} is read-only -- it polls a background shell's output and cannot set it. Drop the `output` argument (or use TaskOutput/TaskUpdate if you really meant to record a result and mark the task done).",
+            .{req.name},
+        );
+    }
+    return ext_tool.taskOutput(
+        allocator,
+        req.cwd,
+        id,
+        new_output,
+        getArg(req.args, "filter"),
+        parseBool(getArg(req.args, "full") orelse "false"),
+    );
 }
 
 fn taskRun(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
@@ -2331,6 +2393,92 @@ test "handleFileEdit accepts reference-schema synonyms file_path/old_string/new_
     try testing.expectEqualStrings("alpha\nBETA\n", on_disk);
 }
 
+test "Anthropic tool_use Write lands on disk byte-identically" {
+    // End-to-end regression for the tool-arg flattening corruption: a
+    // realistic native tool-call envelope (exactly the shape
+    // providers/extractors.extractAnthropicToolUse builds from a
+    // `tool_use` content block -- the `input` object serialized into the
+    // `args` *string*) driven through parse_json.parseNativeToolCallsJson
+    // and into the real Write handler.
+    //
+    // Before the length-prefixed encoding, the `;` inside `@import("std");`
+    // ended the flattened `content=` pair: 26 of 50 bytes reached disk and
+    // the tool still reported "created src/foo.zig".
+    if (@import("builtin").os.tag == .windows) return;
+
+    const parse_json = @import("../core/parse_json.zig");
+
+    const native_tool_calls =
+        \\[{"name":"Write","args":"{\"file_path\":\"foo.zig\",\"content\":\"const std = @import(\\\"std\\\");\\npub fn main() void {}\\n\"}"}]
+    ;
+    const calls = (try parse_json.parseNativeToolCallsJson(testing.allocator, native_tool_calls)).?;
+    defer parse_helpers.freeToolCalls(testing.allocator, calls);
+
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("Write", calls[0].name);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try handleFileWrite(testing.allocator, null, .{
+        .name = calls[0].name,
+        .args = calls[0].args,
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "created foo.zig") != null);
+
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "foo.zig");
+    defer testing.allocator.free(abs);
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4 * 1024));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("const std = @import(\"std\");\npub fn main() void {}\n", on_disk);
+    try testing.expectEqual(@as(usize, 50), on_disk.len);
+}
+
+test "Anthropic tool_use Edit applies the edit the model actually asked for" {
+    // The Edit half of the same defect: `old_string` carried `;` and a
+    // newline, so the flattened pair was cut to `a = 1` and the handler
+    // applied a *different* substitution than the model requested, while
+    // reporting "edit ok: 1 replacement(s)".
+    if (@import("builtin").os.tag == .windows) return;
+
+    const parse_json = @import("../core/parse_json.zig");
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "demo.zig", .data = "a = 1;\nb = 2;\ntail\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "demo.zig");
+    defer testing.allocator.free(abs);
+    file_tool.trackerRecordRead(testing.allocator, abs);
+
+    const native_tool_calls =
+        \\[{"name":"Edit","args":"{\"file_path\":\"demo.zig\",\"old_string\":\"a = 1;\\nb = 2;\",\"new_string\":\"a = 3;\\nb = 4;\"}"}]
+    ;
+    const calls = (try parse_json.parseNativeToolCallsJson(testing.allocator, native_tool_calls)).?;
+    defer parse_helpers.freeToolCalls(testing.allocator, calls);
+
+    const result = try handleFileEdit(testing.allocator, null, .{
+        .name = calls[0].name,
+        .args = calls[0].args,
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "edit ok") != null);
+
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4 * 1024));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("a = 3;\nb = 4;\ntail\n", on_disk);
+}
+
 fn renderResourceList(allocator: std.mem.Allocator, resources: []const mcp_client.ResourceInfo) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
@@ -2838,4 +2986,114 @@ test "tools-13: ReadMcpResourceDirTool lists only direct children of a directory
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "dir://a/one") != null);
     try testing.expect(std.mem.indexOf(u8, out, "dir://a/two") != null and std.mem.indexOf(u8, out, "dir://a/two/deep") == null);
+}
+
+test "BashOutput and KillShell are routable and BashOutput refuses to write" {
+    // Regression: these reference-facing names existed only in
+    // core/tool_name_map.zig, which nothing consults for dispatch, so a
+    // model that had started a background shell got
+    // `unknown tool 'BashOutput'` and could not poll or kill it without
+    // discovering zcode's own Task* names.
+    if (@import("builtin").os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Routable: a missing task reports "task not found", not "unknown tool".
+    const polled = try dispatch(testing.allocator, null, .{
+        .name = "BashOutput",
+        .args = "bash_id=no-such-task",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(polled);
+    try testing.expect(std.mem.indexOf(u8, polled, "unknown tool") == null);
+    try testing.expect(std.mem.indexOf(u8, polled, "task not found") != null);
+
+    const killed = try dispatch(testing.allocator, null, .{
+        .name = "KillShell",
+        .args = "shell_id=no-such-task",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(killed);
+    try testing.expect(std.mem.indexOf(u8, killed, "unknown tool") == null);
+    try testing.expect(std.mem.indexOf(u8, killed, "task not found") != null);
+
+    // Read-only: `output` through this name would force the task to `done`,
+    // ending a background shell the caller only meant to read.
+    const refused = try dispatch(testing.allocator, null, .{
+        .name = "BashOutput",
+        .args = "bash_id=no-such-task;output=whatever",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "read-only") != null);
+}
+
+test "Grep accepts the reference -i and -C spellings" {
+    // Regression: only `ignore_case` was read, so
+    // `{"pattern":"foobar","-i":true}` ran a case-SENSITIVE search with no
+    // error and the model concluded the symbol did not exist. `-C` had the
+    // same problem for symmetric context.
+    if (@import("builtin").os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "g.txt", .data = "one\nFooBar here\nthree\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const sensitive = try dispatch(testing.allocator, null, .{
+        .name = "Grep",
+        .args = "pattern=foobar;path=g.txt;output_mode=content",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(sensitive);
+    try testing.expect(std.mem.indexOf(u8, sensitive, "FooBar") == null);
+
+    const insensitive = try dispatch(testing.allocator, null, .{
+        .name = "Grep",
+        .args = "pattern=foobar;path=g.txt;output_mode=content;-i=true",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(insensitive);
+    try testing.expect(std.mem.indexOf(u8, insensitive, "FooBar here") != null);
+
+    // -C pulls in the neighbouring lines, exactly as `context` does.
+    const with_context = try dispatch(testing.allocator, null, .{
+        .name = "Grep",
+        .args = "pattern=FooBar;path=g.txt;output_mode=content;-C=1",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(with_context);
+    try testing.expect(std.mem.indexOf(u8, with_context, "one") != null);
+    try testing.expect(std.mem.indexOf(u8, with_context, "three") != null);
+}
+
+test "Grep rejects an unknown output_mode instead of silently using content" {
+    if (@import("builtin").os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "g.txt", .data = "needle\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const bad = try dispatch(testing.allocator, null, .{
+        .name = "Grep",
+        .args = "pattern=needle;path=g.txt;output_mode=paths",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(bad);
+    try testing.expect(std.mem.indexOf(u8, bad, "unknown output_mode 'paths'") != null);
+
+    // The recognised spellings, including the rg flag forms, still work.
+    for ([_][]const u8{ "content", "-n", "files_with_matches", "-l", "count", "-c" }) |mode| {
+        const call_args = try std.fmt.allocPrint(testing.allocator, "pattern=needle;path=g.txt;output_mode={s}", .{mode});
+        defer testing.allocator.free(call_args);
+        const ok = try dispatch(testing.allocator, null, .{ .name = "Grep", .args = call_args, .cwd = cwd });
+        defer testing.allocator.free(ok);
+        try testing.expect(std.mem.indexOf(u8, ok, "unknown output_mode") == null);
+    }
 }
