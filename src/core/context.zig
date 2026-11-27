@@ -66,7 +66,22 @@ pub fn gather(
     capture_cache: ?*GitCaptureCache,
 ) ![]types.ContextBlock {
     var blocks = std.array_list.Managed(types.ContextBlock).init(allocator);
-    errdefer freeBlocks(allocator, blocks.items);
+    // NOT `freeBlocks(allocator, blocks.items)`: `freeBlocks` ends in
+    // `allocator.free(blocks)`, and `.items` is sized to `len` while the
+    // ArrayList's allocation is sized to `capacity` (>= len once the list
+    // has grown past its first append). Freeing the shorter slice hands
+    // the allocator a size that does not match the tracked allocation:
+    // the debug allocator reports "Invalid free" and aborts, ReleaseSafe
+    // performs the mis-sized free silently against a live bucket. Free the
+    // ELEMENTS and let the ArrayList free its own backing buffer. Same
+    // reasoning as `core/agents.zig:list`.
+    errdefer {
+        for (blocks.items) |block| {
+            allocator.free(block.id);
+            allocator.free(block.content);
+        }
+        blocks.deinit();
+    }
 
     const now = clock.nowSeconds();
     const include_repo_context = shouldIncludeRepoContext(user_prompt);

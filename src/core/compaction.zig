@@ -886,8 +886,16 @@ pub fn extractDiscoveredToolNames(
     history: []const types.HistoryTurn,
 ) ![]const []const u8 {
     var names = std.array_list.Managed([]const u8).init(allocator);
-    errdefer freeDiscoveredTools(allocator, names.items);
     defer names.deinit();
+    // Free only the ELEMENTS; the `defer` above releases the list's own
+    // buffer. `freeDiscoveredTools(allocator, names.items)` would end in
+    // `allocator.free(names.items)` -- a `len`-sized free of a
+    // `capacity`-sized allocation, which the debug allocator aborts on and
+    // ReleaseSafe performs silently. Declared AFTER the `defer` on purpose:
+    // defers unwind in reverse declaration order, so this runs first and
+    // reads `.items` while it is still valid (`deinit()` leaves the list
+    // `undefined`). See `core/agents.zig:list`.
+    errdefer for (names.items) |name| allocator.free(name);
 
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
@@ -978,8 +986,11 @@ pub fn parseCompactBoundary(
     var tail: ?usize = null;
 
     var tools = std.array_list.Managed([]const u8).init(allocator);
-    errdefer freeDiscoveredTools(allocator, tools.items);
     defer tools.deinit();
+    // See `extractDiscoveredToolNames` above: free the ELEMENTS only, and
+    // declare this after the `defer` so it unwinds before the list's buffer
+    // is released.
+    errdefer for (tools.items) |tool| allocator.free(tool);
 
     var fields = std.mem.tokenizeScalar(u8, trimmed[COMPACT_BOUNDARY_PREFIX.len..], ' ');
     while (fields.next()) |field| {
@@ -2076,4 +2087,66 @@ test "buildPartialCompactPrompt uses direction-specific framing and instructions
         // No instructions section when empty.
         try testing.expect(std.mem.indexOf(u8, out, "Compact Instructions") == null);
     }
+}
+
+// Regression: both tool-name collectors guarded their partially built list
+// with `errdefer freeDiscoveredTools(allocator, x.items)`. That helper ends
+// in `allocator.free(tools)`, so it freed a `len`-sized slice of a
+// `capacity`-sized allocation -- and because it was declared *before* the
+// `defer x.deinit()`, it also ran after the buffer had already been
+// released. These drive every allocation failure point in turn.
+test "parseCompactBoundary unwinds a partial tool list cleanly" {
+    const StrictFreeAllocator = @import("test_helpers.zig").StrictFreeAllocator;
+    const line = "compact_boundary trigger=manual pre_tokens=120 " ++
+        "tools=Read,Write,Edit,Bash,Grep,Glob,ToolSearch head=0 anchor=1 tail=3";
+
+    var saw_error = false;
+    var fail_index: usize = 0;
+    while (fail_index < 48) : (fail_index += 1) {
+        var strict = StrictFreeAllocator.init(testing.allocator);
+        defer strict.deinit();
+        strict.fail_index = fail_index;
+        const a = strict.allocator();
+
+        if (parseCompactBoundary(a, line)) |maybe| {
+            if (maybe) |boundary| freeDiscoveredTools(a, boundary.discovered_tools);
+        } else |_| {
+            saw_error = true;
+        }
+
+        try testing.expectEqual(@as(usize, 0), strict.mismatches);
+        try testing.expectEqual(@as(usize, 0), strict.liveAllocations());
+    }
+    try testing.expect(saw_error);
+}
+
+test "extractDiscoveredToolNames unwinds a partial tool list cleanly" {
+    const StrictFreeAllocator = @import("test_helpers.zig").StrictFreeAllocator;
+    const history = [_]types.HistoryTurn{
+        .{ .role = .tool, .content = "Tool: Read\nok", .timestamp = 0 },
+        .{ .role = .tool, .content = "Tool: Write\nok", .timestamp = 0 },
+        .{ .role = .tool, .content = "Tool: Edit\nok", .timestamp = 0 },
+        .{ .role = .tool, .content = "Tool: Bash\nok", .timestamp = 0 },
+        .{ .role = .tool, .content = "Tool: Grep\nok", .timestamp = 0 },
+        .{ .role = .tool, .content = "Tool: Glob\nok", .timestamp = 0 },
+    };
+
+    var saw_error = false;
+    var fail_index: usize = 0;
+    while (fail_index < 48) : (fail_index += 1) {
+        var strict = StrictFreeAllocator.init(testing.allocator);
+        defer strict.deinit();
+        strict.fail_index = fail_index;
+        const a = strict.allocator();
+
+        if (extractDiscoveredToolNames(a, &history)) |names| {
+            freeDiscoveredTools(a, names);
+        } else |_| {
+            saw_error = true;
+        }
+
+        try testing.expectEqual(@as(usize, 0), strict.mismatches);
+        try testing.expectEqual(@as(usize, 0), strict.liveAllocations());
+    }
+    try testing.expect(saw_error);
 }

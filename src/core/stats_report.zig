@@ -52,9 +52,19 @@ pub fn collect(
     defer store.freeSessionEntries(entries);
 
     var out = std.array_list.Managed(SessionSummary).init(allocator);
+    // NOT `freeSummaries(allocator, out.items)`: that helper ends in
+    // `allocator.free(items)`, which frees `len` elements' worth of bytes
+    // against a `capacity`-sized allocation -- the debug allocator aborts
+    // ("Invalid free") and ReleaseSafe performs it silently. Clearing
+    // `out.items.len` without a `deinit()` then leaked the buffer outright.
+    // Free the ELEMENTS and let the ArrayList release its own buffer. See
+    // `core/agents.zig:list`.
     errdefer {
-        freeSummaries(allocator, out.items);
-        out.items.len = 0;
+        for (out.items) |*summary| {
+            var mut = summary.*;
+            mut.deinit(allocator);
+        }
+        out.deinit();
     }
 
     for (entries) |entry| {

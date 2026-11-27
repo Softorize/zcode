@@ -132,7 +132,21 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
     }
 
     var list = std.array_list.Managed(types.InstructionEntry).init(allocator);
-    errdefer freeEntries(allocator, list.items);
+    // NOT `freeEntries(allocator, list.items)`: that helper ends in
+    // `allocator.free(entries)`, and `.items` is `len`-sized while the
+    // ArrayList's allocation is `capacity`-sized -- a size mismatch the
+    // debug allocator aborts on ("Invalid free") and ReleaseSafe performs
+    // silently. Reached whenever a later file in the scan errors out after
+    // an earlier entry was already appended. Free the ELEMENTS and let the
+    // ArrayList release its own buffer. See `core/agents.zig:list`.
+    errdefer {
+        for (list.items) |entry| {
+            allocator.free(entry.source);
+            allocator.free(entry.content);
+            freeGlobs(allocator, entry.globs);
+        }
+        list.deinit();
+    }
 
     var seen_sources = std.StringHashMap(void).init(allocator);
     defer freeMapKeys(allocator, &seen_sources);

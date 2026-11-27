@@ -182,7 +182,17 @@ fn parseItemsJson(allocator: std.mem.Allocator, raw: []const u8) ![]TodoItem {
     if (parsed.value != .array) return error.InvalidTodoItems;
 
     var items = std.array_list.Managed(TodoItem).init(allocator);
-    errdefer freeItems(allocator, items.items);
+    // NOT `freeItems(allocator, items.items)`: that helper ends in
+    // `allocator.free(items)`, and `.items` is `len`-sized while the
+    // ArrayList's allocation is `capacity`-sized once the list has grown
+    // past its first append -- a size mismatch the debug allocator aborts
+    // on ("Invalid free") and ReleaseSafe performs silently against a live
+    // bucket. Free the ELEMENTS and let the ArrayList release its own
+    // buffer. See `core/agents.zig:list`.
+    errdefer {
+        for (items.items) |*item| item.deinit(allocator);
+        items.deinit();
+    }
 
     for (parsed.value.array.items) |value| {
         switch (value) {
@@ -213,7 +223,12 @@ fn parseItemsJson(allocator: std.mem.Allocator, raw: []const u8) ![]TodoItem {
 
 fn parseItemsChecklist(allocator: std.mem.Allocator, raw: []const u8) ![]TodoItem {
     var items = std.array_list.Managed(TodoItem).init(allocator);
-    errdefer freeItems(allocator, items.items);
+    // See `parseItemsJson` above: free the ELEMENTS, not a `len`-sized
+    // slice of a `capacity`-sized allocation.
+    errdefer {
+        for (items.items) |*item| item.deinit(allocator);
+        items.deinit();
+    }
 
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line| {
@@ -622,4 +637,55 @@ test "write ignores activeForm on pending items" {
     defer testing.allocator.free(output);
 
     try testing.expectEqualStrings("- [ ] Run tests", snapshot.open_tasks[0]);
+}
+
+// Regression: both item parsers used to guard their partially built list
+// with `errdefer freeItems(allocator, items.items)`. `freeItems` ends in
+// `allocator.free(items)`, and `.items` is `len`-sized while the
+// ArrayList's allocation is `capacity`-sized once the list has grown past
+// its first append -- so any error raised after an earlier append handed
+// the allocator a mis-matched size. These drive every allocation failure
+// point in turn and assert the unwind is both correctly sized and
+// leak-free.
+const StrictFreeAllocator = @import("test_helpers.zig").StrictFreeAllocator;
+
+fn expectCleanUnwind(
+    comptime parse: fn (std.mem.Allocator, []const u8) anyerror![]TodoItem,
+    raw: []const u8,
+) !void {
+    var saw_error = false;
+    var fail_index: usize = 0;
+    while (fail_index < 48) : (fail_index += 1) {
+        var strict = StrictFreeAllocator.init(testing.allocator);
+        defer strict.deinit();
+        strict.fail_index = fail_index;
+        const a = strict.allocator();
+
+        if (parse(a, raw)) |items| {
+            // `toOwnedSlice` result: exactly sized, so the helper is right here.
+            freeItems(a, items);
+        } else |_| {
+            saw_error = true;
+        }
+
+        try testing.expectEqual(@as(usize, 0), strict.mismatches);
+        try testing.expectEqual(@as(usize, 0), strict.liveAllocations());
+    }
+    // Guard against the loop silently never reaching the errdefer.
+    try testing.expect(saw_error);
+}
+
+test "parseItemsChecklist unwinds a partial list without a mis-sized free" {
+    try expectCleanUnwind(
+        parseItemsChecklist,
+        "- [ ] alpha\n- [ ] beta\n- [x] gamma\n- [-] delta\n- [ ] epsilon\n- [ ] zeta\n",
+    );
+}
+
+test "parseItemsJson unwinds a partial list without a mis-sized free" {
+    try expectCleanUnwind(
+        parseItemsJson,
+        \\["alpha","beta",{"content":"gamma","activeForm":"Gamma-ing","status":"in_progress"},"delta","epsilon","zeta"]
+        ,
+    );
 }
