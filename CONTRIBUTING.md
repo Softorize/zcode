@@ -21,18 +21,50 @@ npm ci
 npm run compile
 ```
 
-Recommended pre-push checks from the repo root:
+## Pre-push checks
+
+This is the full gate set CI runs, in CI's order. Running a shorter list is
+how branches go red on checks they never saw locally.
 
 ```bash
-zig fmt --check src/
+# --- security scan job ---------------------------------------------------
+bash scripts/ci/zig_sast.sh src
+bash scripts/ci/check_dependency_pin.sh build.zig.zon scripts/ci/allowed_dependencies.txt
+bash scripts/ci/check_workflow_pins.sh
+bash scripts/ci/check_ci_gates.sh
+gitleaks detect --source .                # if installed locally
+
+# --- build-and-test job (this order matters) -----------------------------
+zig fmt --check build.zig src tests tools
+bash -n install.sh && find scripts -name '*.sh' -print0 | xargs -0 -n1 bash -n
 zig build -Doptimize=ReleaseSafe
+bash scripts/ci/cli_smoke.sh              # asserts exit codes against the
+                                          # ReleaseSafe build shape
+bash scripts/ci/gen_man.sh --check        # regenerate: drop --check
+bash scripts/ci/check_docs_commands.sh    # regenerate:
+                                          # scripts/generate_docs_reference.sh
 zig build test
+zig build test-integration
 
 cd extensions/vscode
 npm ci
 npm run compile
 npm run package
 ```
+
+**`cli_smoke.sh` must run immediately after the ReleaseSafe build.** It
+asserts exit codes against the shipped build shape, and `zig build test`
+reinstalls a *Debug* binary over `zig-out/bin/zcode`; run it after that and
+assertions fail for reasons unrelated to your change.
+
+Two gates drift silently as you work and need regenerating rather than just
+checking: `scripts/ci/gen_man.sh` (after any `--help` change) and
+`scripts/generate_docs_reference.sh` (after touching the help table or
+`src/cli/repl_help.zig`).
+
+`scripts/ci/check_ci_gates.sh` is the meta-gate: it fails if a documented gate
+script is missing, if no workflow runs it, if a workflow skips tests per OS, or
+if a `setup-zig` pin drifts from `minimum_zig_version` in `build.zig.zon`.
 
 ## Change scope
 

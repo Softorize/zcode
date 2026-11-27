@@ -22,7 +22,12 @@ Stage 4 of the 0.16 migration plan will retire this singleton by threading `io` 
 - `core/test_helpers.zig` — `tmpDirCwd` / `tmpDirPath` resolve a `testing.TmpDir` to a real absolute path. **Do not pass `"."` or `"repo"` as cwd to code that walks the filesystem — it's relative to the test process CWD, not the tmp dir.**
 
 ## Custom test runner
-Tests run under `tools/test_runner.zig` (configured via `build.zig` `test_runner` option). It installs `rt.io`/`rt.gpa`, prints `RUN: <name>` before each test for hang diagnostics, and stubs out `testing.fuzz` to a corpus-skip no-op.
+Tests run under `tools/test_runner.zig` (configured via `build.zig` `test_runner` option). It installs `rt.io`/`rt.gpa`, prints `RUN: <name>` before each test for hang diagnostics, and implements `testing.fuzz`: the seed corpus is always replayed, and with `ZCODE_FUZZ_DURATION_SECONDS` set it keeps generating inputs until that budget is spent (`src/core/fuzz_budget.zig` holds the arithmetic; `zig build fuzz-core|fuzz-mcp|fuzz-tools` are the per-target steps `.github/workflows/fuzz.yml` calls).
+
+**Never build a fuzz harness with a bare `zig test src/<dir>/fuzz_tests.zig`.** That roots the module at `src/<dir>/`, so every `@import("../core/...")` is an "import of file outside module path" error, and the `zcode_runtime` module is never configured. Go through `zig build`.
+
+## Before you push
+`CONTRIBUTING.md`'s "Pre-push checks" section is the full gate set, in the order CI runs it. `scripts/ci/check_ci_gates.sh` is the meta-gate that fails when a documented gate script is missing, unwired, skipped per-OS, or pinned to the wrong Zig version.
 
 ## 0.17 gotchas hit during migration
 Full detail and the migration rules live in `docs/MIGRATION_0.17.md`. The short list:

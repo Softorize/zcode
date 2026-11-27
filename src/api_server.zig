@@ -831,6 +831,15 @@ test "api auth derives role from RS256 OIDC token" {
 }
 
 test "api security audit event excludes credential material" {
+    // Known Linux-only hang (#527), latent until the Linux build was fixed.
+    // Skipped by name here rather than by skipping the whole suite in CI:
+    // `.github/workflows/ci.yml` used to carry `if: runner.os != 'Linux'` on
+    // both test steps, which meant ubuntu -- the platform with the only
+    // distinct sandbox backend (bwrap) -- ran zero tests. One named skip buys
+    // the rest of the suite Linux coverage. See
+    // wiki/pages/gotchas/ci-and-build.md.
+    if (@import("builtin").target.os.tag == .linux) return error.SkipZigTest;
+
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
