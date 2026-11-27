@@ -263,7 +263,6 @@ const updates_and_feedback = [_]HelpEntry{
     .{ .usage = "/changelog", .desc = "Show the project changelog" },
     .{ .usage = "/feedback", .desc = "Send feedback to the maintainers" },
     .{ .usage = "/issue [title]", .desc = "Open a GitHub issue for the project", .is_hidden = true },
-    .{ .usage = "/stickers", .desc = "Open the stickers redemption page" },
 };
 
 pub const GROUPS = [_]HelpGroup{
@@ -1007,6 +1006,31 @@ test "help plaintext opens with the app description and closes with a docs link"
     try testing.expect(std.mem.indexOf(u8, plaintext, "https://github.com/Softorize/zcode") != null);
     // The description names zcode, never Claude Code / Anthropic.
     try testing.expect(std.mem.indexOf(u8, plaintext, "Claude") == null);
+}
+
+test "no advertised slash command carries another vendor's branding" {
+    // Regression guard for docs-oss-12. `/stickers` used to sit in the
+    // "Updates & feedback" group and open https://www.stickermule.com/claudecode
+    // -- a competing product's merch page -- from zcode's own help catalogue.
+    // The command is gone; this keeps a similarly-branded one from landing in
+    // the advertised surface by accident. Dispatchable-but-unadvertised
+    // commands are deliberately out of scope here: this asserts on what the
+    // help screen offers users.
+    const banned = [_][]const u8{ "sticker", "claude", "anthropic" };
+    for (GROUPS) |group| {
+        for (group.entries) |entry| {
+            for (banned) |needle| {
+                if (std.ascii.findIgnoreCase(entry.usage, needle) != null) {
+                    std.debug.print("help entry usage carries banned branding: {s}\n", .{entry.usage});
+                    return error.BrandedHelpEntry;
+                }
+                if (std.ascii.findIgnoreCase(entry.desc, needle) != null) {
+                    std.debug.print("help entry desc carries banned branding: {s}\n", .{entry.usage});
+                    return error.BrandedHelpEntry;
+                }
+            }
+        }
+    }
 }
 
 test "help groups cover core commands" {
