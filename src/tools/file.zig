@@ -1763,14 +1763,18 @@ pub fn edit(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, fin
 
     // Now that read() returns content wrapped in `   N→` line-number
     // prefixes, the model frequently echoes those prefixes back as the
-    // find_text and replace_text args. Strip them per-line so the
-    // resulting find_text matches the actual file bytes -- otherwise
+    // find_text and replace_text args, so they have to be stripped or
     // every Edit on a freshly-read file would fail with "no match".
-    // The helper is a no-op when no prefixes are present, so passing
-    // raw text still works.
-    const find_clean = try stripLineNumberPrefixesAlloc(allocator, find_text);
+    //
+    // Which spelling to strip is decided by the FILE, not assumed: see
+    // `GutterMode`. Stripping unconditionally also ate the first field of
+    // tab-separated replacement text, which is real data, not a gutter.
+    // Whatever the find string needed, the replacement gets the same
+    // treatment, so an echoed gutter is still tolerated on both sides.
+    const gutter_mode = try chooseGutterMode(allocator, original, find_text);
+    const find_clean = try stripGutterAlloc(allocator, find_text, gutter_mode);
     defer allocator.free(find_clean);
-    const replace_clean = try stripLineNumberPrefixesAlloc(allocator, replace_text);
+    const replace_clean = try stripGutterAlloc(allocator, replace_text, gutter_mode);
     defer allocator.free(replace_clean);
     const find_used = find_clean;
     const replace_used = replace_clean;
@@ -2026,11 +2030,14 @@ pub fn multiEdit(
         };
 
         // Strip line-number prefixes just like the single Edit path, so
-        // models that round-trip through line-numbered Read output
-        // don't silently miss every match.
-        const old_stripped = try stripLineNumberPrefixesAlloc(allocator, old_raw);
+        // models that round-trip through line-numbered Read output don't
+        // silently miss every match -- and, as there, in the spelling the
+        // CURRENT buffer actually contains, so tab-separated data is not
+        // mistaken for a gutter (see `GutterMode`).
+        const gutter_mode = try chooseGutterMode(allocator, buffer, old_raw);
+        const old_stripped = try stripGutterAlloc(allocator, old_raw, gutter_mode);
         defer allocator.free(old_stripped);
-        const new_stripped = try stripLineNumberPrefixesAlloc(allocator, new_raw);
+        const new_stripped = try stripGutterAlloc(allocator, new_raw, gutter_mode);
         defer allocator.free(new_stripped);
 
         if (old_stripped.len == 0) {
@@ -2121,7 +2128,37 @@ pub fn multiEdit(
 /// were found so the caller's free() works uniformly. Empty input
 /// returns an empty allocated slice.
 fn stripLineNumberPrefixesAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
-    if (text.len == 0) return allocator.dupe(u8, "");
+    return stripGutterAlloc(allocator, text, .full);
+}
+
+/// Which spelling of an edit's find/replace text to use.
+///
+/// Read wraps content in a `   N→` gutter and models echo it back, so the
+/// gutter has to be stripped or every Edit on a freshly-read file would miss.
+/// But the stripper also accepts `N<TAB>`, which is what a row of a
+/// tab-separated file looks like, and it ran unconditionally on BOTH sides:
+/// `Edit(old_string="9\tBob", new_string="1\tAlice")` on `id\tname\n9\tBob\n`
+/// matched (the find string was stripped too) and wrote `9\tAlice` -- the
+/// row's id silently kept its old value, and the printed diff showed only
+/// `Bob -> Alice`, so the loss was invisible.
+///
+/// So the mode is no longer assumed: it is chosen by what the file actually
+/// contains (`chooseGutterMode`), and the replacement is then stripped the
+/// same way the find string had to be. Text that matches the file as written
+/// is used as written.
+const GutterMode = enum {
+    /// Use the text verbatim.
+    raw,
+    /// Strip only the U+2192 gutter `addLineNumbers` emits.
+    arrow,
+    /// Also strip the `N<TAB>` spelling.
+    full,
+};
+
+/// Apply the chosen gutter stripping to every line of `text`. A no-op for
+/// `.raw`, and for text that carries no gutter at all.
+fn stripGutterAlloc(allocator: std.mem.Allocator, text: []const u8, mode: GutterMode) ![]u8 {
+    if (text.len == 0 or mode == .raw) return allocator.dupe(u8, text);
 
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
@@ -2131,9 +2168,30 @@ fn stripLineNumberPrefixesAlloc(allocator: std.mem.Allocator, text: []const u8) 
     while (iter.next()) |line| {
         if (!first) try out.append('\n');
         first = false;
-        try out.appendSlice(format.stripLineNumberPrefix(line));
+        try out.appendSlice(format.stripLineNumberPrefixOpts(line, mode == .full));
     }
     return out.toOwnedSlice();
+}
+
+/// Pick the least invasive spelling of `find_text` that `haystack` actually
+/// contains: verbatim if possible, then arrow-stripped, then fully stripped.
+///
+/// Nothing found means nothing matches anyway; `.arrow` is returned so the
+/// "no match" diagnostic quotes the readable form rather than a TSV row with
+/// its first field removed.
+fn chooseGutterMode(allocator: std.mem.Allocator, haystack: []const u8, find_text: []const u8) !GutterMode {
+    if (find_text.len == 0) return .raw;
+    if (std.mem.indexOf(u8, haystack, find_text) != null) return .raw;
+
+    const arrow = try stripGutterAlloc(allocator, find_text, .arrow);
+    defer allocator.free(arrow);
+    if (!std.mem.eql(u8, arrow, find_text) and std.mem.indexOf(u8, haystack, arrow) != null) return .arrow;
+
+    const full = try stripGutterAlloc(allocator, find_text, .full);
+    defer allocator.free(full);
+    if (!std.mem.eql(u8, full, find_text) and std.mem.indexOf(u8, haystack, full) != null) return .full;
+
+    return .arrow;
 }
 
 fn normalizePath(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
@@ -4389,4 +4447,109 @@ test "readRange with a different max_bytes does a real read" {
     const same_cap = try readRange(testing.allocator, cwd, "doc.md", 8192, 0, 0);
     defer testing.allocator.free(same_cap);
     try testing.expect(std.mem.indexOf(u8, same_cap, "unchanged since") != null);
+}
+
+test "edit keeps a tab-separated replacement's first field" {
+    // Regression: the line-number gutter stripper also accepted `N<TAB>`,
+    // which is exactly what a .tsv row looks like, and ran unconditionally
+    // on BOTH sides. `old_string="9\tBob"` / `new_string="1\tAlice"` on
+    // `id\tname\n9\tBob\n` matched (the find string was stripped too) and
+    // wrote `9\tAlice`: the row's id silently kept its old value, and the
+    // printed diff showed only `Bob -> Alice`, so the loss was invisible.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "d.tsv", .data = "id\tname\n9\tBob\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "d.tsv");
+    defer testing.allocator.free(abs);
+    trackerRecordRead(testing.allocator, abs);
+
+    const result = try edit(testing.allocator, cwd, "d.tsv", "9\tBob", "1\tAlice", false);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "edit ok") != null);
+
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4096));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("id\tname\n1\tAlice\n", on_disk);
+}
+
+test "edit still tolerates an echoed Read line-number gutter" {
+    // The tolerance the stripper exists for must survive the fix: a model
+    // that pastes `     2\u{2192}beta` straight out of Read output on both
+    // sides still edits the right line, and the gutter does not reach disk.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "g.txt", .data = "alpha\nbeta\ngamma\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "g.txt");
+    defer testing.allocator.free(abs);
+    trackerRecordRead(testing.allocator, abs);
+
+    const result = try edit(
+        testing.allocator,
+        cwd,
+        "g.txt",
+        "     2\xe2\x86\x92beta",
+        "     2\xe2\x86\x92BETA",
+        false,
+    );
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "edit ok") != null);
+
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4096));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("alpha\nBETA\ngamma\n", on_disk);
+}
+
+test "multiEdit keeps a tab-separated replacement's first field" {
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "m.tsv", .data = "id\tname\n9\tBob\n7\tCarol\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "m.tsv");
+    defer testing.allocator.free(abs);
+    trackerRecordRead(testing.allocator, abs);
+
+    const edits =
+        \\[{"old_string":"9\tBob","new_string":"1\tAlice"},{"old_string":"7\tCarol","new_string":"2\tDan"}]
+    ;
+    const result = try multiEdit(testing.allocator, cwd, "m.tsv", edits);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "failed") == null);
+
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4096));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("id\tname\n1\tAlice\n2\tDan\n", on_disk);
+}
+
+test "chooseGutterMode prefers the spelling the file actually contains" {
+    const alloc = testing.allocator;
+    // Present verbatim: never strip.
+    try testing.expectEqual(GutterMode.raw, try chooseGutterMode(alloc, "id\tname\n9\tBob\n", "9\tBob"));
+    // Only matches once the arrow gutter comes off.
+    try testing.expectEqual(GutterMode.arrow, try chooseGutterMode(alloc, "alpha\nbeta\n", "     2\xe2\x86\x92beta"));
+    // Only matches once the TAB gutter comes off -- still supported, just
+    // no longer assumed.
+    try testing.expectEqual(GutterMode.full, try chooseGutterMode(alloc, "alpha\nbeta\n", "2\tbeta"));
+    // No spelling matches: the readable default, so the diagnostic quotes
+    // the arrow-stripped form rather than a row with a field removed.
+    try testing.expectEqual(GutterMode.arrow, try chooseGutterMode(alloc, "alpha\n", "9\tBob"));
 }
