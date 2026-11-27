@@ -602,11 +602,35 @@ const TurnEventLog = struct {
         hook: struct { event_name: []const u8, tool_name: []u8, blocked: bool },
     };
 
-    fn deinit(self: *TurnEventLog) void {
+    /// Free every entry and empty the list. The caller must already hold
+    /// `lock` -- `reset` and `deinit` are the two holders.
+    fn clearLocked(self: *TurnEventLog) void {
         for (self.entries.items) |entry| switch (entry) {
             .delta => |d| self.allocator.free(d),
             .hook => |h| self.allocator.free(h.tool_name),
         };
+        self.entries.clearRetainingCapacity();
+    }
+
+    /// hl-rev-02: drop the previous turn's entries so ONE session-owned log
+    /// can be reused across turns, instead of publishing a fresh per-turn
+    /// stack address to the process-wide hook observer. Takes `lock` for the
+    /// same reason the appenders do: a background sub-agent thread spawned by
+    /// an earlier turn is joined at runtime teardown, not at turn end, so it
+    /// can still be appending here while the next turn starts.
+    fn reset(self: *TurnEventLog) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        self.clearLocked();
+    }
+
+    /// hl-rev-02: takes `lock` before touching `entries`. It used to free the
+    /// backing store with no lock at all, unlike every appender, so a late
+    /// hook firing on a background sub-agent thread raced the free.
+    fn deinit(self: *TurnEventLog) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        self.clearLocked();
         self.entries.deinit(self.allocator);
     }
 
@@ -751,6 +775,33 @@ const PromptToolGate = struct {
     }
 };
 
+/// hl-rev-01: fire the `SessionStart` plugin event for a headless session,
+/// exactly once, from the single place every live transport builds its runtime.
+///
+/// The legacy runners all fire it (`session_mgmt.runOneShot`,
+/// `runHeadlessResult`, `runHeadlessResumeResult`), and `--resume`/`--continue
+/// --print --output-format json` used to go through one of them. Routing every
+/// SDK-shaped transport through `runHeadlessDispatch` (cli-headless-05) moved
+/// that path off the legacy runner, which silently dropped the event: a plugin
+/// hooking SessionStart stopped running for a resumed headless turn. Firing it
+/// here puts the fresh and the resumed SDK paths back on a par with the legacy
+/// runner rather than only patching the resumed one.
+///
+/// Silent by construction: under any SDK transport stdout carries NDJSON only,
+/// so a plugin's prose must never be written there (cli-headless-02). A
+/// blocking SessionStart plugin aborts the session, which is what the legacy
+/// runners' `try runPluginEventSilent(...)` does too -- a plugin that vetoes
+/// the session must not be downgraded to a warning just because the transport
+/// changed.
+fn firePluginSessionStart(rc: RunContext) !void {
+    var result = try plugins_mod.run(rc.allocator, .{
+        .event = .session_start,
+        .cwd = rc.cwd,
+    });
+    defer result.deinit(rc.allocator);
+    if (result.blocked) return error.PluginBlocked;
+}
+
 /// cli-headless-05: build the session runtime for a headless run -- loaded
 /// from `rc.resume_session_id` when the caller is continuing an EXISTING
 /// session, brand-new otherwise. Shared by the one-shot `runTurn` and the
@@ -759,6 +810,11 @@ const PromptToolGate = struct {
 /// `can_use_tool` control relay) instead of needing its own non-SDK runner.
 /// The caller resolves the id and applies `--fork-session` beforehand.
 fn buildRuntime(rc: RunContext) !AgentRuntime {
+    // hl-rev-01: before the runtime exists, so a vetoing plugin aborts with
+    // nothing yet to tear down. Both callers (`runTurn` and
+    // `StreamSession.ensureRuntime`) build exactly one runtime per session, so
+    // this fires once per session on every live transport.
+    try firePluginSessionStart(rc);
     if (rc.resume_session_id) |sid| {
         var loaded = try rc.store.load(sid);
         defer loaded.deinit(rc.allocator);
@@ -1514,9 +1570,34 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
         /// resolve to a real point in the conversation. Owned; freed on
         /// deinit.
         known_user_messages: std.ArrayList(UserMessageRecord) = .empty,
+        /// cli-headless-07/hl-rev-02: the session's ONE hook-event / stream-delta
+        /// log, reset per turn.
+        ///
+        /// It lives here, not on the per-turn `onUser` frame, because
+        /// `hooks.setEventObserver` publishes its address to a process-wide
+        /// global that background sub-agent threads read: those threads are
+        /// joined when the runtime is torn down (session end), never at turn
+        /// end, so a per-turn stack log left a window in which a late hook
+        /// called into a dead frame. Stored inline (like `prompt_tool_gate`,
+        /// and for the same reason) so the published address is stable, and
+        /// deliberately outliving `runtime` -- `deinit` destroys the runtime,
+        /// which joins those threads, before this log is torn down.
+        event_log: TurnEventLog,
+        /// Whether this session's `event_log` is the installed process-wide
+        /// hook observer. Installed lazily on the first turn that wants hook
+        /// events and cleared exactly once, in `deinit`, after the runtime
+        /// (and therefore every background thread that could still fire a
+        /// hook) is gone.
+        event_observer_installed: bool = false,
 
         pub fn init(rc: RunContext, reader: Reader, writer: Writer, out_format: output.OutputFormat) Self {
-            return .{ .rc = rc, .reader = reader, .writer = writer, .out_format = out_format };
+            return .{
+                .rc = rc,
+                .reader = reader,
+                .writer = writer,
+                .out_format = out_format,
+                .event_log = .{ .allocator = rc.allocator },
+            };
         }
 
         pub fn deinit(self: *Self) void {
@@ -1562,6 +1643,17 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 self.rc.allocator.destroy(runtime);
                 self.runtime = null;
             }
+
+            // hl-rev-02: LAST, and in this order. `runtime.deinit()` above
+            // joins every background sub-agent thread (agent_runtime.deinit)
+            // and fires SessionEnd, so only once it has returned is no other
+            // thread able to reach the observer. Uninstall the global first,
+            // then free the log it pointed at.
+            if (self.event_observer_installed) {
+                hooks_mod.setEventObserver(null);
+                self.event_observer_installed = false;
+            }
+            self.event_log.deinit();
         }
 
         /// Lazily build the per-session runtime on the first turn and install the
@@ -1795,19 +1887,28 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             const history_index_before = runtime.history.len();
 
             // cli-headless-07: same collect-then-emit discipline as the
-            // one-shot path, per turn.
-            var event_log = TurnEventLog{ .allocator = allocator };
-            defer event_log.deinit();
+            // one-shot path, per turn -- but against the session-owned
+            // `event_log` (hl-rev-02), cleared here rather than created and
+            // destroyed per turn. The one-shot `runOutput` path can keep a
+            // frame-local log because `runTurn` deinits (and so joins) its
+            // runtime before the log dies; a stream-json session's runtime
+            // outlives every individual turn, so its log has to as well.
+            self.event_log.reset();
             const log_hook_events = self.out_format == .stream_json and self.rc.caps.include_hook_events;
             const log_deltas = self.out_format == .stream_json and self.rc.caps.include_partial_messages;
-            if (log_hook_events) hooks_mod.setEventObserver(event_log.observer());
-            defer if (log_hook_events) hooks_mod.setEventObserver(null);
+            // Installed once for the session, never re-pointed per turn, and
+            // uninstalled in `deinit` once the runtime's background threads
+            // are joined.
+            if (log_hook_events and !self.event_observer_installed) {
+                hooks_mod.setEventObserver(self.event_log.observer());
+                self.event_observer_installed = true;
+            }
 
-            const result = try self.runTurnOnRuntime(runtime, prompt, if (log_deltas) event_log.reporter() else null);
+            const result = try self.runTurnOnRuntime(runtime, prompt, if (log_deltas) self.event_log.reporter() else null);
             const denials = try buildPermissionDenials(allocator, self.last_tool_events);
             defer allocator.free(denials);
 
-            if (self.out_format == .stream_json) try event_log.emit(self, result.session_id);
+            if (self.out_format == .stream_json) try self.event_log.emit(self, result.session_id);
 
             if (message_uuid.len > 0) {
                 for (runtime.history.view()[history_index_before..], history_index_before..) |turn, idx| {
@@ -3186,6 +3287,170 @@ test "cli-headless-07: the hook-event channel serializes a real observation" {
     const post = lines.next().?;
     try testing.expect(std.mem.indexOf(u8, post, "\"hook_event_name\":\"PostToolUse\"") != null);
     try testing.expect(lines.next() == null);
+}
+
+// hl-rev-01: every live SDK transport must fire the `SessionStart` plugin
+// event, on a fresh run AND on a resumed one. The resumed `--print
+// --output-format json` path used to run through
+// `session_mgmt.runHeadlessResumeResult`, which fires it; re-routing that path
+// through `runHeadlessDispatch` -> `runOutput` -> `runTurn` (cli-headless-05)
+// moved it onto a code path that fired nothing, so a plugin hooking
+// SessionStart silently stopped running for a resumed headless turn.
+//
+// Observed through a real plugin child process writing a marker file, because
+// the headless runners dispatch the event silently (stdout is NDJSON-only
+// under an SDK transport) -- there is no output channel to assert on.
+test "hl-rev-01: LIVE a headless SDK turn fires the SessionStart plugin event, fresh and resumed" {
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // A user-scope plugin under a pinned HOME: those load enabled with no
+    // trust gate, and pinning HOME into the tmp tree also keeps the developer's
+    // own installed plugins out of the test entirely. The cwd stays `root`, so
+    // the workspace plugin root (`<cwd>/.zcode/plugins`) is a different,
+    // nonexistent directory and this manifest is discovered exactly once.
+    try tmp.dir.createDirPath(rt.io, "home/.zcode/plugins/sessionprobe");
+    const home = try test_helpers.tmpDirPath(alloc, &tmp, "home");
+    defer alloc.free(home);
+    try env_mod.setOverride("HOME", home);
+    // A deterministic, tool-free reply keeps the turn to one round.
+    try env_mod.setOverride("ZCODE_MOCK_RESPONSE", "ok");
+    defer env_mod.clearOverrides();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "home/.zcode/plugins/sessionprobe/plugin.json",
+        .data =
+        \\{
+        \\  "name": "sessionprobe",
+        \\  "version": "1.0.0",
+        \\  "description": "records that SessionStart fired",
+        \\  "entrypoint": "run.sh",
+        \\  "compatibility": "zcode-plugin-api/v1",
+        \\  "events": ["session-start"]
+        \\}
+        ,
+    });
+    {
+        // The entrypoint is executed directly, so it needs the exec bit.
+        const script = try tmp.dir.createFile(rt.io, "home/.zcode/plugins/sessionprobe/run.sh", .{
+            .truncate = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o755),
+        });
+        defer script.close(rt.io);
+        // Names the event it was invoked with, so a marker can only come from
+        // a real SessionStart dispatch.
+        try script.writeStreamingAll(rt.io, "#!/bin/sh\n: > \"$CLAUDE_PLUGIN_ROOT/fired-$ZCODE_PLUGIN_EVENT\"\n");
+    }
+
+    const plugin_root = try test_helpers.tmpDirPath(alloc, &tmp, "home/.zcode/plugins/sessionprobe");
+    defer alloc.free(plugin_root);
+    const marker = try std.fs.path.join(alloc, &.{ plugin_root, "fired-session-start" });
+    defer alloc.free(marker);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(rt.io, marker, .{}));
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+
+    // A fresh `--print --output-format json` run fires it.
+    var first = std_io.StringBuilder.init(alloc);
+    defer first.deinit();
+    _ = try runOutput(h.runContext(), .json, "hello", Sink{ .sb = &first });
+    _ = try std.Io.Dir.cwd().statFile(rt.io, marker, .{});
+
+    var first_parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, first.items(), " \t\r\n"), .{});
+    defer first_parsed.deinit();
+    const session_id = try alloc.dupe(u8, first_parsed.value.object.get("session_id").?.string);
+    defer alloc.free(session_id);
+    try testing.expect(session_id.len > 0);
+
+    // Clear the marker, then resume that same session: this is the path the
+    // regression was on, and it must fire the event too.
+    try std.Io.Dir.cwd().deleteFile(rt.io, marker);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(rt.io, marker, .{}));
+
+    var second = std_io.StringBuilder.init(alloc);
+    defer second.deinit();
+    var rc = h.runContext();
+    rc.resume_session_id = session_id;
+    _ = try runOutput(rc, .json, "again", Sink{ .sb = &second });
+    _ = try std.Io.Dir.cwd().statFile(rt.io, marker, .{});
+}
+
+// hl-rev-02: the hook-event observer is a process-wide global, and the
+// background sub-agent threads that can fire hooks into it are joined when the
+// AgentRuntime is torn down -- at session end, not at turn end. A stream-json
+// session therefore may not publish a per-turn stack address there: once
+// `onUser` returns, a late hook would call into a destroyed frame.
+//
+// The observable invariant, asserted below: after a turn has finished and
+// while the runtime is still alive, the installed observer still points at
+// storage owned by the SESSION, and firing a hook into it (exactly what a late
+// background thread does) is recorded rather than written into dead memory.
+// Before the fix the per-turn `defer` had already uninstalled the observer by
+// this point, so there was nothing left to check -- and the address it had
+// been holding belonged to a frame that was gone.
+test "hl-rev-02: LIVE the stream-json hook observer outlives the turn frame, pointing at session-owned storage" {
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+
+    try env_mod.setOverride("ZCODE_MOCK_RESPONSE", "ok");
+    defer env_mod.clearOverrides();
+
+    var host = ScriptedHost.init(alloc);
+    defer host.deinit();
+    try host.queue("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}");
+
+    var rc = h.runContext();
+    rc.caps.include_hook_events = true;
+
+    const Session = StreamSession(*ScriptedHost, *ScriptedHost);
+    {
+        var session = Session.init(rc, &host, &host, .stream_json);
+        // Not `defer`: the uninstall assertion below needs deinit to have
+        // already run, and running it twice is not supported.
+        errdefer session.deinit();
+        try session.run();
+
+        // The turn is over; the runtime (and so every background thread it
+        // would join) is not.
+        try testing.expect(session.runtime != null);
+        const obs = hooks_mod.eventObserver() orelse return error.HookObserverUninstalledAfterTurn;
+        try testing.expect(obs.ctx == @as(*anyopaque, @ptrCast(&session.event_log)));
+
+        // What a late sub-agent thread does: fire a hook after the turn
+        // returned. It lands in live, session-owned storage.
+        const before = session.event_log.entries.items.len;
+        obs.onEvent(obs.ctx, .{
+            .event = .pre_tool_use,
+            .tool_name = "Bash",
+            .ran = true,
+            .blocked = false,
+        });
+        try testing.expectEqual(before + 1, session.event_log.entries.items.len);
+
+        // `deinit` frees that entry under the lock, after destroying the
+        // runtime (which joins the threads). The testing allocator's leak
+        // check covers the entry; the assertion after the scope covers the
+        // global, so nothing outlives the session still holding its address.
+        session.deinit();
+    }
+    try testing.expect(hooks_mod.eventObserver() == null);
 }
 
 test "LIVE: --session-id overrides the session id and --no-session-persistence removes the session file" {

@@ -523,6 +523,14 @@ pub fn setEventObserver(observer: ?EventObserver) void {
     event_observer = observer;
 }
 
+/// The currently installed observer, or null. Lets the installer assert what
+/// the global actually points at -- hl-rev-02's regression test uses it to
+/// prove a stream-json session's observer still references session-owned
+/// storage after a turn has finished, instead of a destroyed per-turn frame.
+pub fn eventObserver() ?EventObserver {
+    return event_observer;
+}
+
 /// Outcome of a `TaskCreated` hook gate (swarm-tasks-15). `blocked` is true when
 /// a configured TaskCreated hook returned a blocking error (exit 2 or a
 /// `decision:"block"` stdout); `message` is the owned block reason (empty when
