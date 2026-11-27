@@ -344,6 +344,15 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
                 for (list.items) |*c| {
                     if (c.index != null and c.index.? == want) return c;
                 }
+                // A gateway that named the call in an index-less frame and then
+                // indexed its argument fragments would otherwise lose every
+                // fragment. Adopt the one un-indexed slot -- safe because a
+                // stream with SEVERAL parallel calls always indexes them, so
+                // this can only ever be the single-call case.
+                if (list.items.len == 1 and list.items[0].index == null) {
+                    list.items[0].index = want;
+                    return &list.items[0];
+                }
                 return null;
             }
             if (list.items.len == 0) return null;
@@ -520,6 +529,11 @@ fn openSlot(
                 return true;
             }
         }
+        // Deliberately NO "adopt the un-indexed slot" here, unlike
+        // Slots.find: a frame carrying a NAME is a new call, so merging it
+        // into an existing slot would silently lose one of two distinct tool
+        // calls. An extra slot at worst produces one call with empty
+        // arguments, which the dispatcher rejects visibly.
     }
     if (calls.items.len >= MAX_STREAM_TOOL_CALLS) return false;
     const name_owned = allocator.dupe(u8, name) catch return true;
@@ -1224,6 +1238,28 @@ test "parseSseToolCalls reassembles Anthropic tool_use blocks by index" {
     try testing.expectEqualStrings("Read", arr[0].object.get("name").?.string);
     try testing.expectEqualStrings("toolu_01", arr[0].object.get("id").?.string);
     try testing.expectEqualStrings("{\"file_path\":\"/tmp/x.zig\"}", arr[0].object.get("args").?.string);
+}
+
+test "parseSseToolCalls keeps a single call whose name frame carried no index" {
+    // Some OpenAI-compatible gateways omit `index` on the chunk that names the
+    // call and then put it on the argument fragments. Keying strictly on the
+    // index would drop every fragment, so the single un-indexed slot is
+    // adopted -- unambiguous, because a stream with several parallel calls
+    // always indexes them.
+    const allocator = testing.allocator;
+    const raw =
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"Bash\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}\n";
+
+    const out = parseSseToolCalls(allocator, raw);
+    defer allocator.free(out);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.array.items;
+    try testing.expectEqual(@as(usize, 1), arr.len);
+    try testing.expectEqualStrings("Bash", arr[0].object.get("name").?.string);
+    try testing.expectEqualStrings("{\"command\":\"ls\"}", arr[0].object.get("args").?.string);
 }
 
 test "parseSseToolCalls returns nothing for a stream with no tool calls" {
