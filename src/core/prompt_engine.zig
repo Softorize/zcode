@@ -7,6 +7,7 @@ const types = @import("types.zig");
 const instructions = @import("instructions.zig");
 const context = @import("context.zig");
 const compaction = @import("compaction.zig");
+const autocompact_threshold = @import("autocompact_threshold.zig");
 const tokenizer = @import("tokenizer.zig");
 const policy_mod = @import("../policy/policy.zig");
 const prompt_helpers = @import("prompt_helpers.zig");
@@ -23,6 +24,45 @@ const CHARS_PER_TOKEN: usize = 4;
 const SKILL_BUDGET_CONTEXT_PERCENT_NUM: usize = 1; // 0.01 == 1/100
 const SKILL_BUDGET_CONTEXT_PERCENT_DEN: usize = 100;
 const DEFAULT_CHAR_BUDGET: usize = 8000;
+
+/// sessions-memory-02: reconcile the two auto-compaction threshold models
+/// into the single percent-of-input-budget knob `compaction.maybeCompact`
+/// consumes.
+///
+/// zcode grew two of them. `BudgetPlan.CompactionThresholds.compact_percent`
+/// (60) is the one the live per-turn trigger reads. `autocompact_threshold`'s
+/// absolute buffer math (effective context window minus a 13k buffer) is what
+/// `--autocompact`, `/autocompact`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
+/// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` and the `auto_compact_window` setting all
+/// feed -- and it reached nothing but printed text, so every one of those
+/// knobs changed a displayed number and nothing else.
+///
+/// Expressing the buffer threshold as a percentage of the input budget and
+/// taking the TIGHTER of the two means whichever model says "compact" first
+/// wins. On stock settings the buffer threshold lands well above 60%, so the
+/// default trigger point does not move; lowering the autocompact window now
+/// genuinely lowers it.
+///
+/// Clamped to at least 1: a 0 percent threshold would compact an empty
+/// history on every build.
+pub fn reconciledCompactPercent(
+    input_budget: usize,
+    default_percent: u8,
+    auto_threshold_tokens: usize,
+) u8 {
+    if (input_budget == 0 or auto_threshold_tokens == 0) return default_percent;
+    const pct = (auto_threshold_tokens * 100) / input_budget;
+    const clamped: u8 = if (pct == 0) 1 else if (pct >= 100) 100 else @intCast(pct);
+    return @min(default_percent, clamped);
+}
+
+/// sessions-memory-01: share of `BudgetPlan.input_budget` the conversation
+/// history may occupy before the window starts dropping its oldest turns.
+/// Deliberately ABOVE `BudgetPlan.CompactionThresholds.compact_percent` (60)
+/// so compaction always gets the first word: by the time the window would
+/// drop a turn, `maybeCompact` has already replaced the dropped prefix with a
+/// summary, instead of turns vanishing with nothing standing in for them.
+const HISTORY_BUDGET_PERCENT: usize = 75;
 
 /// Compute the model-awareness skill listing character budget (skills-09).
 /// PURE: the env override is resolved by the caller and passed in so this
@@ -143,13 +183,54 @@ pub fn build(
     // only produced from the explicit `forceCompaction` (manual `/compact`)
     // path -- and from a future dedicated auto-compaction threshold trigger
     // (Task 2) that fires the LLM once at the boundary, not per turn.
-    var compact_result = try compaction.maybeCompact(allocator, history, budget, null, "");
+    //
+    // sessions-memory-02: two things the config comments used to admit were
+    // broken are fixed here. `auto_compact_enabled = false` now actually stops
+    // the per-turn auto compaction instead of only re-wording a warning; and
+    // the `autocompact_threshold` buffer model -- which `--autocompact`,
+    // `/autocompact` and `auto_compact_window` all feed -- is folded into the
+    // trigger via `reconciledCompactPercent` instead of being display-only.
+    var effective_budget = budget;
+    {
+        // CLI/env wins over the settings.json value: `--autocompact` is a
+        // per-run override of a persisted preference.
+        const window_override = autocompact_threshold.windowOverrideFromEnv() orelse
+            (if (cfg.auto_compact_window > 0) @as(usize, cfg.auto_compact_window) else null);
+        const effective_window = autocompact_threshold.effectiveContextWindow(
+            cfg.model_context_window,
+            cfg.reserved_output_tokens,
+            window_override,
+        );
+        const auto_threshold = autocompact_threshold.autoCompactThreshold(
+            effective_window,
+            autocompact_threshold.pctOverrideFromEnv(),
+        );
+        effective_budget.compaction_thresholds.compact_percent = reconciledCompactPercent(
+            budget.input_budget,
+            budget.compaction_thresholds.compact_percent,
+            auto_threshold,
+        );
+    }
+    var compact_result = if (cfg.auto_compact_enabled)
+        try compaction.maybeCompact(allocator, history, effective_budget, null, "")
+    else
+        try compaction.withoutCompaction(allocator, history, budget);
     defer compact_result.deinit(allocator);
 
+    // sessions-memory-01: the history window is primarily a TOKEN budget, not
+    // a turn count. `HISTORY_BUDGET_PERCENT` of the input budget is what the
+    // conversation may occupy; the rest of `input_budget` is the system
+    // prompt, tool schemas, instruction files and the prompt-context blocks,
+    // which this function is in the middle of building and so cannot measure
+    // yet. Deriving the share instead of measuring it keeps the window
+    // deterministic (same history, same window) and keeps `maybeCompact`'s
+    // 60%-of-input-budget gate strictly tighter, so compaction still fires
+    // before the window itself starts dropping turns.
+    const history_token_budget = (budget.input_budget * HISTORY_BUDGET_PERCENT) / 100;
     const base_history = if (compact_result.did_compact)
-        try prompt_helpers.buildCompactedHistory(a, history, compact_result.conversation_summary, cfg.max_history_turns)
+        try prompt_helpers.buildCompactedHistory(a, history, compact_result.conversation_summary, cfg.max_history_turns, history_token_budget)
     else
-        try prompt_helpers.cloneHistoryTail(a, history, cfg.max_history_turns);
+        try prompt_helpers.cloneHistoryTail(a, history, cfg.max_history_turns, history_token_budget);
     // compaction-10: time-based (cache-staleness) microcompaction. When the gap
     // since the last assistant turn crosses the configured threshold (default
     // 60min == the server prompt-cache TTL), clear all but the most-recent few
@@ -181,6 +262,25 @@ pub fn build(
     // discovery altogether rather than discover-then-filter, so a broken or
     // malicious instruction file can't even be stat'd/read while
     // troubleshooting under --safe-mode.
+    // sessions-memory-08: the paths a conditional `.claude/rules/*.md` file's
+    // `paths:`/`globs:` frontmatter is matched against. Production used to
+    // pass none at all, and with an empty set `ruleMatchesTargets` matches the
+    // rules file's own base directory as the relative path "" -- so EVERY rule
+    // carrying a non-trivial glob was gated out on every turn, even with cwd
+    // sitting inside the globbed subtree. The feature, its glob matcher and
+    // its tests all existed; only the wire was missing.
+    //
+    // cwd comes first (a `src/api/**` rule should load when you are working in
+    // `src/api`), then the session's file focus -- the files recently read or
+    // edited, which is the "explicitly-edited paths" case the option was
+    // written for. The discovery cache hashes this set, so a change to it
+    // invalidates the cached gate decision rather than serving a stale one.
+    const rule_targets = blk: {
+        const targets = try a.alloc([]const u8, 1 + snapshot.file_focus.len);
+        targets[0] = cwd;
+        for (snapshot.file_focus, 0..) |p, i| targets[i + 1] = p;
+        break :blk targets;
+    };
     const instruction_stack = if (cfg.safe_mode)
         try a.alloc(types.InstructionEntry, 0)
     else
@@ -194,6 +294,7 @@ pub fn build(
                 .import_max_depth = cfg.instruction_import_max_depth,
                 .cache = instruction_cache,
                 .axis_epoch = instruction_axis_epoch,
+                .target_paths = rule_targets,
             },
         );
 
@@ -1286,6 +1387,177 @@ test "context budget adds overflow marker" {
     try testing.expectEqual(@as(usize, 2), selected.len);
     try testing.expectEqualStrings("a", selected[0].id);
     try testing.expectEqualStrings("context-overflow", selected[1].id);
+}
+
+test "a path-scoped .claude/rules file loads when the session is inside its subtree" {
+    // sessions-memory-08: production passed NO target_paths, and with an empty
+    // set the gate matches the rules file's own base directory as the relative
+    // path "" -- so every rule with a non-trivial `paths:` glob was excluded
+    // on every turn, including when cwd was inside the globbed subtree.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo/.claude/rules");
+    try tmp.dir.createDirPath(rt.io, "repo/src/api");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.claude/rules/api.md",
+        .data = "---\npaths: src/api/**\n---\nAPI_SCOPED_RULE_MARKER\n",
+    });
+
+    const repo = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(repo);
+    const api_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "repo/src/api");
+    defer allocator.free(api_dir);
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    cfg.model_context_window = 8192;
+    cfg.reserved_output_tokens = 512;
+    cfg.reserved_reasoning_tokens = 256;
+    cfg.instruction_file_cap_bytes = 4096;
+    cfg.instruction_total_cap_bytes = 16384;
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    const empty_snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    // cwd inside the globbed subtree: the rule loads.
+    {
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, api_dir, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false);
+        defer built.envelope.deinit();
+        const rendered = try renderPromptText(allocator, &built.envelope.envelope);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "API_SCOPED_RULE_MARKER") != null);
+    }
+
+    // cwd at the repo root with no file focus: still gated out, which is the
+    // documented behaviour ("a src/api-scoped rule does not load at a bare
+    // directory level").
+    {
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false);
+        defer built.envelope.deinit();
+        const rendered = try renderPromptText(allocator, &built.envelope.envelope);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "API_SCOPED_RULE_MARKER") == null);
+    }
+
+    // ...but a session whose file focus names a file under src/api does load
+    // it, even from the repo root.
+    {
+        const focus = [_][]const u8{"src/api/handler.zig"};
+        const focused_snapshot = types.SessionSnapshot{
+            .facts = &.{},
+            .decisions = &.{},
+            .open_tasks = &.{},
+            .file_focus = &focus,
+            .recent_tool_outcomes = &.{},
+            .handoff_summary = "",
+        };
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &focused_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false);
+        defer built.envelope.deinit();
+        const rendered = try renderPromptText(allocator, &built.envelope.envelope);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "API_SCOPED_RULE_MARKER") != null);
+    }
+}
+
+test "reconciledCompactPercent takes the tighter of the two threshold models" {
+    // Stock 200k window: effective = 200k - min(16384, 20000) = 183_616,
+    // autocompact threshold = 170_616, input_budget = 200k - 16384 - 2048 =
+    // 181_568. 170_616/181_568 = 93%, which is looser than the 60% band, so
+    // the default trigger point does NOT move.
+    try testing.expectEqual(@as(u8, 60), reconciledCompactPercent(181_568, 60, 170_616));
+
+    // `--autocompact 100k` clamps the effective window to 100k - 16384 =
+    // 83_616, threshold 70_616 = 38% of the same input budget: the flag now
+    // genuinely lowers the trigger instead of only changing a printed number.
+    try testing.expectEqual(@as(u8, 38), reconciledCompactPercent(181_568, 60, 70_616));
+
+    // An input budget or threshold of 0 leaves the default alone rather than
+    // producing a degenerate always-compact or never-compact gate.
+    try testing.expectEqual(@as(u8, 60), reconciledCompactPercent(0, 60, 70_616));
+    try testing.expectEqual(@as(u8, 60), reconciledCompactPercent(181_568, 60, 0));
+    // A threshold below 1% of the budget still never reaches 0.
+    try testing.expectEqual(@as(u8, 1), reconciledCompactPercent(181_568, 60, 10));
+}
+
+test "auto_compact_enabled = false actually stops the per-turn auto compaction" {
+    // The setting used to change only the wording of a footer warning: the
+    // live trigger never read it, so turning auto-compaction off still
+    // replaced the conversation with a summary stub on every build.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(cwd);
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    // A history that is unambiguously over the 60%-of-input-budget band:
+    // input_budget is 832 tokens and each turn costs 250.
+    const big = @import("comptime_str.zig").repeat("x", 1000);
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = big, .timestamp = 1 },
+        .{ .role = .assistant, .content = big, .timestamp = 2 },
+        .{ .role = .user, .content = "UNIQUE_LAST_TURN_MARKER", .timestamp = 3 },
+    };
+
+    const compacted_marker = "ran out of context";
+
+    {
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        cfg.model_context_window = 1024;
+        cfg.reserved_output_tokens = 128;
+        cfg.reserved_reasoning_tokens = 64;
+        cfg.safe_mode = true;
+        cfg.auto_compact_enabled = true;
+
+        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false);
+        defer built.envelope.deinit();
+        const rendered = try renderPromptText(allocator, &built.envelope.envelope);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, compacted_marker) != null);
+    }
+
+    {
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        cfg.model_context_window = 1024;
+        cfg.reserved_output_tokens = 128;
+        cfg.reserved_reasoning_tokens = 64;
+        cfg.safe_mode = true;
+        cfg.auto_compact_enabled = false;
+
+        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false);
+        defer built.envelope.deinit();
+        const rendered = try renderPromptText(allocator, &built.envelope.envelope);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, compacted_marker) == null);
+        // The newest turn survives either way -- the window's always-keep floor.
+        try testing.expect(std.mem.indexOf(u8, rendered, "UNIQUE_LAST_TURN_MARKER") != null);
+    }
 }
 
 test "prompt fixture preserves instruction precedence" {

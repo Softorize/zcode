@@ -65,13 +65,65 @@ pub fn buildContinuationDirective(
     return out.toOwnedSlice();
 }
 
+/// Index of the oldest history turn that still belongs in the prompt's
+/// history window.
+///
+/// The window used to be a flat turn count (`max_history_turns`, default
+/// 24) with no relation to the context window, which made it the wrong
+/// primitive twice over. Tool results are history turns, so ONE agentic
+/// round of a dozen tool calls filled the window and silently dropped the
+/// earlier conversation -- and below the 60%-of-input-budget compaction
+/// threshold (`compaction.maybeCompact`) nothing summarised what was
+/// dropped, so turns disappeared while the context window sat nearly
+/// empty.
+///
+/// So the primary bound is `token_budget`: walk newest to oldest adding up
+/// `types.estimateTokens` (the SAME estimator the compaction threshold
+/// consumes, so the two agree about what "full" means) and stop before the
+/// turn that would overflow it. `max_history_turns` is now an optional
+/// user override on top: 0 means "token budget only", which is the default.
+///
+/// A `token_budget` of 0 means unbounded by tokens, so a caller that has no
+/// budget to offer (tests, tooling) gets the pure turn-count behaviour.
+///
+/// The newest turn is always kept even when it alone overflows: a window of
+/// zero turns hands the model no conversation at all, which is strictly
+/// worse than one oversized turn that the provider will either accept or
+/// reject with a 413 the reactive path already handles.
+pub fn historyWindowStart(
+    history: []const types.HistoryTurn,
+    max_history_turns: usize,
+    token_budget: usize,
+) usize {
+    if (history.len == 0) return 0;
+
+    var start = history.len;
+    var tokens: usize = 0;
+    while (start > 0) {
+        const idx = start - 1;
+        const kept = history.len - idx;
+        if (max_history_turns > 0 and kept > max_history_turns) break;
+        if (token_budget > 0) {
+            const cost = types.estimateTokens(history[idx].content);
+            // `kept == 1` is the always-keep-the-newest floor.
+            if (kept > 1 and tokens + cost > token_budget) break;
+            tokens += cost;
+        }
+        start = idx;
+    }
+    // Never return an empty window for a non-empty history.
+    if (start == history.len) start = history.len - 1;
+    return start;
+}
+
 pub fn buildCompactedHistory(
     allocator: std.mem.Allocator,
     history: []const types.HistoryTurn,
     summary: []const u8,
     max_history_turns: usize,
+    token_budget: usize,
 ) ![]types.HistoryTurn {
-    const tail = history[@max(@as(usize, 0), history.len - @min(history.len, max_history_turns))..];
+    const tail = history[historyWindowStart(history, max_history_turns, token_budget)..];
 
     const out = try allocator.alloc(types.HistoryTurn, tail.len + 1);
     // Phase 8 (compaction-16): the inserted summary turn now carries the full
@@ -97,8 +149,13 @@ pub fn buildCompactedHistory(
     return out;
 }
 
-pub fn cloneHistoryTail(allocator: std.mem.Allocator, history: []const types.HistoryTurn, max_history_turns: usize) ![]types.HistoryTurn {
-    const tail = history[@max(@as(usize, 0), history.len - @min(history.len, max_history_turns))..];
+pub fn cloneHistoryTail(
+    allocator: std.mem.Allocator,
+    history: []const types.HistoryTurn,
+    max_history_turns: usize,
+    token_budget: usize,
+) ![]types.HistoryTurn {
+    const tail = history[historyWindowStart(history, max_history_turns, token_budget)..];
     const out = try allocator.alloc(types.HistoryTurn, tail.len);
     for (tail, 0..) |turn, idx| {
         out[idx] = .{
@@ -1694,13 +1751,61 @@ test "buildContinuationDirective includes transcript pointer only when path supp
     try testing.expect(std.mem.indexOf(u8, without_path, "read the full transcript at") == null);
 }
 
+test "historyWindowStart: a flat turn count no longer drops a conversation that fits the budget" {
+    // sessions-memory-01: 40 turns of ~8 tokens each is 320 tokens. Under the
+    // old flat 24-turn cap the first 16 were dropped with nothing summarising
+    // them, even though a 200k-token context window was 99.8% empty.
+    var turns: [40]types.HistoryTurn = undefined;
+    for (&turns, 0..) |*t, i| {
+        t.* = .{ .role = if (i % 2 == 0) .user else .assistant, .content = "thirty-two bytes of turn content", .timestamp = @intCast(i) };
+    }
+
+    // max_history_turns = 0 (the default) + a real budget keeps everything.
+    try testing.expectEqual(@as(usize, 0), historyWindowStart(turns[0..], 0, 150_000));
+
+    // A user who explicitly asks for a 24-turn cap still gets one.
+    try testing.expectEqual(@as(usize, 16), historyWindowStart(turns[0..], 24, 150_000));
+}
+
+test "historyWindowStart: the token budget bounds the window once the history is genuinely large" {
+    // estimateTokens is len/4, so each of these turns costs 10 tokens.
+    var turns: [10]types.HistoryTurn = undefined;
+    for (&turns, 0..) |*t, i| {
+        t.* = .{ .role = .user, .content = "0123456789012345678901234567890123456789", .timestamp = @intCast(i) };
+    }
+
+    // 35 tokens of budget fits exactly three turns, newest first.
+    try testing.expectEqual(@as(usize, 7), historyWindowStart(turns[0..], 0, 35));
+    // 100 tokens fits all ten.
+    try testing.expectEqual(@as(usize, 0), historyWindowStart(turns[0..], 0, 100));
+    // A budget smaller than one turn still keeps the newest turn: a window of
+    // zero turns hands the model no conversation at all.
+    try testing.expectEqual(@as(usize, 9), historyWindowStart(turns[0..], 0, 1));
+    // An empty history has an empty window, not an underflow.
+    try testing.expectEqual(@as(usize, 0), historyWindowStart(&[_]types.HistoryTurn{}, 0, 100));
+}
+
+test "historyWindowStart: whichever of the two bounds is tighter wins" {
+    var turns: [10]types.HistoryTurn = undefined;
+    for (&turns, 0..) |*t, i| {
+        t.* = .{ .role = .user, .content = "0123456789012345678901234567890123456789", .timestamp = @intCast(i) };
+    }
+
+    // Turn cap tighter than the budget.
+    try testing.expectEqual(@as(usize, 8), historyWindowStart(turns[0..], 2, 1000));
+    // Budget tighter than the turn cap.
+    try testing.expectEqual(@as(usize, 8), historyWindowStart(turns[0..], 100, 25));
+    // token_budget = 0 means "no token bound", for callers with no budget.
+    try testing.expectEqual(@as(usize, 5), historyWindowStart(turns[0..], 5, 0));
+}
+
 test "buildCompactedHistory wraps the summary in the continuation directive" {
     const allocator = testing.allocator;
     const history = [_]types.HistoryTurn{
         .{ .role = .user, .content = "do the thing", .timestamp = 1 },
         .{ .role = .assistant, .content = "did the thing", .timestamp = 2 },
     };
-    const out = try buildCompactedHistory(allocator, history[0..], "Summary:\n1. did X", 8);
+    const out = try buildCompactedHistory(allocator, history[0..], "Summary:\n1. did X", 8, 0);
     defer {
         for (out) |turn| allocator.free(turn.content);
         allocator.free(out);

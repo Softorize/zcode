@@ -139,6 +139,15 @@ pub const Config = struct {
     preferred_notif_channel: []u8,
     output_style: []u8,
     append_system_prompt: []u8,
+    /// Optional hard cap on how many conversation turns reach the model.
+    /// 0 (the default) means "no turn-count cap": the history window is
+    /// driven by the token budget in `prompt_helpers.historyWindowStart`
+    /// instead. A turn count is the wrong primitive on its own -- tool
+    /// results are history turns, so one agentic round of a dozen tool
+    /// calls used to exhaust the old flat default of 24 and silently drop
+    /// the earlier conversation while the context window sat nearly empty.
+    /// Set a non-zero value only to deliberately keep the prompt shorter
+    /// than the budget allows.
     max_history_turns: usize,
     /// Time-based (cache-staleness) microcompaction (compaction-10). When
     /// enabled, an aggressive tool-result clear fires once the gap since the
@@ -162,9 +171,12 @@ pub const Config = struct {
     /// token-count auto-compaction target ("auto", or a raw/shorthand count
     /// like "500k" / 200000), overriding the percentage-based default
     /// threshold. 0 means "auto" (unset; the existing percent-based default
-    /// in `types.BudgetPlan.CompactionThresholds` applies). Round-trippable;
-    /// not yet threaded into the live compaction-trigger math (a separate,
-    /// larger wiring across agent_history.zig/compaction.zig).
+    /// in `types.BudgetPlan.CompactionThresholds` applies). Honoured by the
+    /// live trigger: `prompt_engine.build` feeds it to
+    /// `autocompact_threshold.effectiveContextWindow` and folds the resulting
+    /// buffer threshold into the percentage gate via
+    /// `prompt_engine.reconciledCompactPercent`. `--autocompact` (which sets
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`) overrides this value for the run.
     auto_compact_window: u32 = 0,
     /// repl-ux-missed-128/130: settings.json `autoCompactEnabled` (default
     /// true) -- whether auto-compaction is allowed to fire at all. Round-
@@ -172,10 +184,12 @@ pub const Config = struct {
     /// the proactive "Context low" footer warning (repl_render.zig) to
     /// pick the reference's "auto-compact is off · /config to turn it on"
     /// wording instead of suggesting `/compact` when it will not
-    /// self-trigger. Like `auto_compact_window` above, NOT YET threaded
-    /// into the live compaction-trigger math itself (reactive_compaction.zig/
-    /// compaction.zig, outside this package) -- setting it false today
-    /// changes the warning's wording, not whether compaction still fires.
+    /// self-trigger. Honoured by the live trigger: when false,
+    /// `prompt_engine.build` takes `compaction.withoutCompaction` instead of
+    /// `maybeCompact`, so the per-turn auto path really does not fire. It
+    /// does NOT disable the explicit `/compact` command, the model-initiated
+    /// compact control action, or the reactive 413 recovery -- none of those
+    /// are "auto-compaction" in the sense this setting names.
     auto_compact_enabled: bool = true,
     /// config-layout-17: settings.json `includeCoAuthoredBy` (default true).
     /// Gates the `Co-Authored-By: zcode <noreply@zcode.dev>` trailer
@@ -534,7 +548,7 @@ pub const Config = struct {
             .preferred_notif_channel = try allocator.dupe(u8, "auto"),
             .output_style = try allocator.dupe(u8, "default"),
             .append_system_prompt = try allocator.dupe(u8, ""),
-            .max_history_turns = 24,
+            .max_history_turns = 0,
             .max_tool_rounds = 30,
             .tool_output_artifact_threshold_bytes = @import("tool_artifacts.zig").DEFAULT_THRESHOLD_BYTES,
             .mcp_tool_bridge_enabled = true,
@@ -696,7 +710,10 @@ pub const Config = struct {
         if (self.reserved_output_tokens > self.model_context_window) return error.InvalidReservedOutput;
         if (self.reserved_reasoning_tokens > self.model_context_window) return error.InvalidReservedReasoning;
         if (self.reserved_output_tokens + self.reserved_reasoning_tokens > self.model_context_window) return error.InvalidReservedOutput;
-        if (self.max_history_turns == 0) return error.InvalidMaxHistoryTurns;
+        // max_history_turns = 0 is valid and is the default: it means "no
+        // turn-count cap, the token budget is the window" (see
+        // prompt_helpers.historyWindowStart). Rejecting 0 used to make the
+        // flat 24-turn cap impossible to opt out of.
         if (self.max_tool_rounds == 0) return error.InvalidMaxToolRounds;
         if (self.instruction_file_cap_bytes == 0) return error.InvalidInstructionFileCap;
         if (self.provider_timeout_ms == 0) return error.InvalidProviderTimeout;

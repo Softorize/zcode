@@ -629,9 +629,14 @@ fn callWithAdapter(
     // 400 carrying "prompt is too long: N > M"), reduce the request's history
     // and retry instead of failing the turn. The reduction is request-scoped:
     // we mutate a local copy of the request, not the caller's durable history.
-    // The durable history is compacted by the proactive forceCompaction path on
-    // the next turn. Cap reactive retries so a model that always 413s cannot
-    // loop forever.
+    // The durable history is NOT compacted as a side effect of this recovery,
+    // and no proactive path truncates it either: `forceCompaction` records a
+    // summary snapshot and a `compact_boundary` marker but leaves the turns in
+    // place, and the per-turn `maybeCompact` shapes the prompt VIEW only. What
+    // keeps the next turn's request inside the budget is that prompt-view
+    // compaction plus the token-budget history window
+    // (`prompt_helpers.historyWindowStart`). Cap reactive retries so a model
+    // that always 413s cannot loop forever.
     var current_request = request;
     var reactive_retries: u8 = 0;
     const MAX_REACTIVE_RETRIES: u8 = 2;
