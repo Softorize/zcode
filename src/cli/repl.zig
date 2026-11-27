@@ -42,6 +42,7 @@ pub const repl_prompt_editor_mod = @import("repl_prompt_editor.zig");
 pub const repl_text_paste_mod = @import("repl_text_paste.zig");
 pub const repl_interactive_shell_mod = @import("repl_interactive_shell.zig");
 pub const bash_input_framing_mod = @import("../core/bash_input_framing.zig");
+pub const streaming_child_mod = @import("../core/streaming_child.zig");
 pub const repl_vim_mod = @import("repl_vim.zig");
 pub const keybindings_mod = @import("keybindings.zig");
 pub const repl_footer_mod = @import("repl_footer.zig");
@@ -3491,8 +3492,12 @@ fn collectCommandSuggestionsWith(
     var keys: [MAX_CANDIDATES]CommandRankKey = undefined;
     var count: usize = 0;
 
-    const builtin = collectSlashSuggestions(input_text);
-    for (builtin.visible()) |command| {
+    // repl-slash-03: the FULL builtin match set, not the five-entry inline
+    // preview window -- this menu ranks and scrolls, so clipping the builtin
+    // half to five made most commands unreachable here.
+    var builtin_buf: [MAX_CANDIDATES][]const u8 = undefined;
+    const builtin = repl_input_mod.collectAllSlashSuggestions(input_text, builtin_buf[0..]);
+    for (builtin) |command| {
         if (count >= MAX_CANDIDATES) break;
         keys[count] = .{
             .suggestion = .{
@@ -4741,7 +4746,63 @@ const BashInputCapture = struct {
     }
 };
 
-fn runBashInputCommand(allocator: std.mem.Allocator, cwd: []const u8, command: []const u8) !BashInputCapture {
+/// repl-slash-04: stream a chunk of the `!cmd` child's output straight to the
+/// terminal as it arrives. Written with `write(2)` rather than through the
+/// renderer's writer because this runs from inside the poll loop, outside the
+/// alt screen, and the bytes are the child's own -- they must not be buffered
+/// until the command finishes, which was the whole complaint.
+fn bashInputEmitChunk(_: ?*anyopaque, _: streaming_child_mod.Stream, bytes: []const u8) void {
+    const handle = std.Io.File.stdout().handle;
+    _ = std.c.write(handle, bytes.ptr, bytes.len);
+}
+
+/// repl-slash-04: Ctrl+C / Esc probe for the `!cmd` child.
+///
+/// Raw mode clears ISIG, so Ctrl+C at the prompt is delivered as a 0x03 BYTE
+/// rather than SIGINT -- and with the old blocking `std.process.run` nobody
+/// read that byte until the command had already finished. Here the poll loop
+/// consults this between reads, so Ctrl+C (or Esc) terminates the child's
+/// process group. Keystrokes that are not an interrupt are dropped: during a
+/// `!cmd` run there is nothing else listening for them.
+fn bashInputCancelProbe(_: ?*anyopaque) bool {
+    const fd = std.Io.File.stdin().handle;
+    if (std.c.isatty(fd) == 0) return false;
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = std.posix.poll(&poll_fds, 0) catch return false;
+    if (ready == 0) return false;
+    var byte: [1]u8 = undefined;
+    const n = std.posix.read(fd, &byte) catch return false;
+    if (n == 0) return false;
+    return byte[0] == 0x03 or byte[0] == 0x1b;
+}
+
+/// Wall-clock bound for a `!cmd` run, in seconds. `!`-prefix shell mode had
+/// none at all, so `! tail -f log` wedged the session permanently.
+fn bashInputTimeoutSeconds() u64 {
+    const raw = @import("../core/env.zig").getenv("ZCODE_BASH_INPUT_TIMEOUT_SECONDS") orelse return 300;
+    const parsed = std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return 300;
+    return @max(@as(u64, 1), @min(parsed, 3600));
+}
+
+/// repl-slash-04: run a `!cmd` with the sandbox disabled, streaming its output
+/// to the terminal while it runs and staying interruptible.
+///
+/// `raw_mode` stays ENABLED on purpose: the interrupt probe needs to read the
+/// 0x03 byte itself (ISIG is off), so handing the tty back would lose the one
+/// mechanism that makes this cancellable. The alt screen IS left for the
+/// duration, so streamed output lands in normal scrollback instead of being
+/// painted over by the next full-screen render.
+fn runBashInputCommand(
+    allocator: std.mem.Allocator,
+    writer: anytype,
+    fullscreen_active: *bool,
+    cwd: []const u8,
+    command: []const u8,
+) !BashInputCapture {
     const shell_path = @import("../core/env.zig").getenv("SHELL") orelse "/bin/sh";
     const shell_name = std.fs.path.basename(shell_path);
     const shell_flag = if (std.mem.eql(u8, shell_name, "bash") or
@@ -4751,18 +4812,46 @@ fn runBashInputCommand(allocator: std.mem.Allocator, cwd: []const u8, command: [
     else
         "-c";
 
-    const result = std.process.run(allocator, rt.io, .{
+    const had_fullscreen = fullscreen_active.*;
+    if (had_fullscreen) {
+        try leaveAltScreen(writer);
+        fullscreen_active.* = false;
+    }
+    defer if (had_fullscreen) {
+        enterAltScreen(writer) catch {};
+        fullscreen_active.* = true;
+    };
+
+    var result = streaming_child_mod.run(allocator, .{
         .argv = &.{ shell_path, shell_flag, command },
-        .cwd = .{ .path = cwd },
-        .stdout_limit = .limited(256 * 1024),
-        .stderr_limit = .limited(256 * 1024),
+        .cwd = cwd,
+        .max_bytes = 256 * 1024,
+        .timeout_ns = bashInputTimeoutSeconds() * std.time.ns_per_s,
+        .cancel = bashInputCancelProbe,
+        .on_chunk = bashInputEmitChunk,
     }) catch |err| {
         return .{
             .stdout = try allocator.dupe(u8, ""),
             .stderr = try std.fmt.allocPrint(allocator, "[bash-input error: {s}]", .{@errorName(err)}),
         };
     };
-    return .{ .stdout = result.stdout, .stderr = result.stderr };
+    defer result.deinit(allocator);
+
+    const stdout_copy = try allocator.dupe(u8, result.stdout);
+    errdefer allocator.free(stdout_copy);
+
+    // Fold the outcome into the captured stderr so the transcript framing --
+    // and therefore the next model turn -- records that the command was cut
+    // short rather than silently showing partial output.
+    const suffix: []const u8 = switch (result.outcome) {
+        .exited => "",
+        .timed_out => "\n[bash-input timed out; the command and its children were terminated]\n",
+        .cancelled => "\n[bash-input interrupted; the command and its children were terminated]\n",
+    };
+    const stderr_copy = try std.fmt.allocPrint(allocator, "{s}{s}", .{ result.stderr, suffix });
+    if (suffix.len > 0) bashInputEmitChunk(null, .stderr, suffix);
+
+    return .{ .stdout = stdout_copy, .stderr = stderr_copy };
 }
 
 fn runInteractiveShellCommandUi(
@@ -8760,7 +8849,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             };
             defer allocator.free(bash_cwd);
 
-            const capture = try runBashInputCommand(allocator, bash_cwd, bash_command);
+            const capture = try runBashInputCommand(allocator, writer, &fullscreen_active, bash_cwd, bash_command);
             defer capture.deinit(allocator);
 
             const framing = try bash_input_framing_mod.buildBashInputFraming(
@@ -8775,8 +8864,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try appendTranscriptSectionText(allocator, &transcript, "Bash Input", framing);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                if (capture.stdout.len > 0) try writer.writeAll(capture.stdout);
-                if (capture.stderr.len > 0) try writer.writeAll(capture.stderr);
+                // repl-slash-04: the output was already streamed to the
+                // terminal as it arrived, so only the framing is printed here
+                // -- re-printing the capture would show everything twice.
                 try writer.print("{s}\n", .{framing});
             }
             continue;
@@ -10644,6 +10734,67 @@ test "computeInlineGhostText returns slash and reference completion suffixes" {
     defer dynamic.deinit(testing.allocator);
     const reference_suggestions = collectReferenceSuggestions(items[0..], &dynamic, "@src/ma", "@src/ma".len);
     try testing.expectEqualStrings("in.zig ", computeInlineGhostText(ghost_buf[0..], "@src/ma", "@src/ma".len, 0, false, &reference_suggestions, 0, false));
+}
+
+test "repl-slash-04: !cmd streams and still captures output for the transcript framing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var fullscreen = false;
+
+    const capture = try runBashInputCommand(
+        testing.allocator,
+        buf.writer(),
+        &fullscreen,
+        ".",
+        "echo hello; echo oops 1>&2",
+    );
+    defer capture.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("hello\n", capture.stdout);
+    try testing.expectEqualStrings("oops\n", capture.stderr);
+    // Not fullscreen, so the alt screen was never toggled.
+    try testing.expect(!fullscreen);
+    try testing.expectEqualStrings("", buf.items());
+}
+
+test "repl-slash-04: !cmd is interrupted at its timeout instead of wedging the session" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    const setenv = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = setenv.setenv("ZCODE_BASH_INPUT_TIMEOUT_SECONDS", "1", 1);
+    defer _ = setenv.unsetenv("ZCODE_BASH_INPUT_TIMEOUT_SECONDS");
+    try testing.expectEqual(@as(u64, 1), bashInputTimeoutSeconds());
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var fullscreen = false;
+
+    const started = @import("../core/clock.zig").nowNanos();
+    const capture = try runBashInputCommand(
+        testing.allocator,
+        buf.writer(),
+        &fullscreen,
+        ".",
+        "sleep 600",
+    );
+    defer capture.deinit(testing.allocator);
+
+    try testing.expect(std.mem.indexOf(u8, capture.stderr, "timed out") != null);
+    const elapsed_ms = @divTrunc(@import("../core/clock.zig").nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 30_000);
+}
+
+test "repl-slash-04: the !cmd timeout falls back to a bounded default" {
+    const setenv = struct {
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = setenv.unsetenv("ZCODE_BASH_INPUT_TIMEOUT_SECONDS");
+    try testing.expectEqual(@as(u64, 300), bashInputTimeoutSeconds());
 }
 
 test "shouldShowBypassGate fires only in bypass mode with the skip flag unset" {
