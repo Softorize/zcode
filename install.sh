@@ -125,15 +125,37 @@ install -m 0755 "$asset_path" "$install_dir/zcode"
 
 echo "Installed zcode to $install_dir/zcode"
 
-# Man page. The release ships docs/man/zcode.1 as a flat asset; place it next
-# to the binary's prefix so `man zcode` works for an installed user. Nothing
-# used to install it, so the shipped page was unreachable. Best-effort: an
-# older release without the asset, or an unwritable man directory, must not
-# fail the install.
+# Man page. The release ships zcode.1 as a release asset; place it next to the
+# binary's prefix so `man zcode` works for an installed user. Nothing used to
+# install it, so the shipped page was unreachable.
+#
+# It goes through the same checksum gate as the binary. man(1)/groff input is
+# not inert (`.so` includes, preprocessor escapes), it lands in a shared man
+# directory, and this script's whole contract -- the one
+# docs/security/VERIFY_RELEASE.md describes to operators -- is
+# verify-before-install. So, fail closed:
+#
+#   - hash mismatch against SHA256SUMS  -> abort the install
+#   - no zcode.1 entry in SHA256SUMS    -> skip the page, warn, keep going
+#     (that is every release cut before zcode.1 was hashed into SHA256SUMS;
+#     skipping loses `man zcode`, installing would land unverified bytes)
+#   - unwritable man directory          -> skip the page, warn, keep going
 man_prefix="${ZCODE_MAN_DIR:-${install_dir%/bin}/share/man/man1}"
 man_tmp="$tmpdir/zcode.1"
 if curl -fsSL -o "$man_tmp" "$base_url/zcode.1" 2>/dev/null; then
-  if mkdir -p "$man_prefix" 2>/dev/null && install -m 0644 "$man_tmp" "$man_prefix/zcode.1" 2>/dev/null; then
+  expected_man_sha="$(awk '
+    $2 == "zcode.1" { print $1; exit }
+    $2 == "*zcode.1" { print $1; exit }
+  ' "$checksums_path")"
+  actual_man_sha="$(sha256_file "$man_tmp")"
+  if [ -z "$expected_man_sha" ]; then
+    echo "Warning: SHA256SUMS has no entry for zcode.1; skipping man page." >&2
+  elif [ "$actual_man_sha" != "$expected_man_sha" ]; then
+    echo "checksum mismatch for zcode.1" >&2
+    echo "expected: $expected_man_sha" >&2
+    echo "actual:   $actual_man_sha" >&2
+    exit 1
+  elif mkdir -p "$man_prefix" 2>/dev/null && install -m 0644 "$man_tmp" "$man_prefix/zcode.1" 2>/dev/null; then
     echo "Installed man page to $man_prefix/zcode.1"
   else
     echo "Warning: could not write $man_prefix/zcode.1; skipping man page." >&2

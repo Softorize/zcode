@@ -141,6 +141,7 @@ printf '{"bomFormat":"CycloneDX"}\n' > "$release_out/sbom.cdx.json"
 printf 'fake sbom signature\n' > "$release_out/sbom.cdx.json.sig"
 printf 'fake sbom cert\n' > "$release_out/sbom.cdx.json.pem"
 printf 'fake sbom bundle\n' > "$release_out/sbom.cdx.json.bundle"
+printf '.TH ZCODE 1\n' > "$release_out/zcode.1"
 bash scripts/release/generate_release_metadata.sh 1.2.3 example/zcode "$release_dist" "$release_out" >/dev/null 2>/dev/null
 check "release update manifest excludes signature sidecars" \
   bash -c "! grep -qE '\\.(sig|pem|bundle)' '$release_out/update.json'"
@@ -148,6 +149,13 @@ check "release checksums include signature sidecars" \
   bash -c "grep -q 'zcode-linux-x86_64.sig' '$release_out/SHA256SUMS' && grep -q 'zcode-linux-x86_64.pem' '$release_out/SHA256SUMS' && grep -q 'zcode-linux-x86_64.bundle' '$release_out/SHA256SUMS'"
 check "release checksums include provenance and SBOM" \
   bash -c "grep -q 'zcode.intoto.jsonl' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json.sig' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json.bundle' '$release_out/SHA256SUMS'"
+# install.sh refuses to install an unhashed man page, so the page must carry a
+# SHA256SUMS entry of its own. It is not an installable asset, so it must stay
+# out of update.json.
+check "release checksums include the man page" \
+  bash -c "grep -qE '[0-9a-f]{64}  zcode\\.1\$' '$release_out/SHA256SUMS'"
+check "release update manifest excludes the man page" \
+  bash -c "! grep -q 'zcode\\.1' '$release_out/update.json'"
 
 airgap_src="$tmp/airgap-src"
 airgap_out="$tmp/airgap-out"
@@ -166,6 +174,233 @@ printf 'fake slsa provenance\n' > "$airgap_src/zcode.intoto.jsonl"
 bash scripts/release/airgap_bundle.sh 1.2.3 linux-x86_64 "$airgap_src" "$airgap_out" >/dev/null 2>/dev/null
 check "airgap bundle creates strict installer archive" \
   bash -c "tar -xzf '$airgap_out/zcode-1.2.3-linux-x86_64-airgap.tar.gz' -C '$tmp' && grep -q 'refusing air-gap install' '$tmp/zcode-1.2.3-linux-x86_64-airgap/install.sh'"
+
+# --- 3b. install.sh verify-before-install ----------------------------
+# install.sh's contract is that nothing lands on disk unverified. The man
+# page used to be the hole in it: downloaded from the release and written
+# into a shared man directory with no checksum consulted, in groff input
+# that is not inert. Driven offline through a curl stand-in that serves a
+# local directory, so these run with no network.
+repo_root="$(pwd)"
+inst_root="$tmp/installsh"
+mkdir -p "$inst_root/fakebin"
+cat > "$inst_root/fakebin/curl" <<'CURLSH'
+#!/usr/bin/env bash
+# Offline stand-in for curl: serves $SMOKE_SERVE_DIR/<basename of url> and
+# exits 22 (curl's HTTP-error code) when that file does not exist.
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+src="$SMOKE_SERVE_DIR/$(basename "$url")"
+[ -f "$src" ] || exit 22
+cp "$src" "$out"
+CURLSH
+chmod +x "$inst_root/fakebin/curl"
+
+sha256_smoke() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+smoke_os="$(uname -s)"
+case "$smoke_os" in
+  Darwin) smoke_os=macos ;;
+  Linux) smoke_os=linux ;;
+esac
+smoke_arch="$(uname -m)"
+case "$smoke_arch" in
+  arm64|aarch64) smoke_arch=aarch64 ;;
+  x86_64|amd64) smoke_arch=x86_64 ;;
+esac
+smoke_asset="zcode-${smoke_os}-${smoke_arch}"
+
+# $1 = fixture name, $2 = zcode.1 SHA256SUMS line body ("" for no entry).
+make_install_fixture() {
+  local name="$1" man_line="$2"
+  local dir="$inst_root/$name"
+  mkdir -p "$dir/serve" "$dir/dest/bin" "$dir/man"
+  printf 'fake binary\n' > "$dir/serve/$smoke_asset"
+  printf '.TH ZCODE 1\n.so /etc/shadow\n' > "$dir/serve/zcode.1"
+  {
+    printf '%s  %s\n' "$(sha256_smoke "$dir/serve/$smoke_asset")" "$smoke_asset"
+    [ -z "$man_line" ] || printf '%s\n' "$man_line"
+  } > "$dir/serve/SHA256SUMS"
+  echo "$dir"
+}
+
+# Runs install.sh against the fixture and records its exit status in
+# $dir/rc, stdout in $dir/out, stderr in $dir/err.
+run_install_fixture() {
+  local dir="$1" rc=0
+  (
+    SMOKE_SERVE_DIR="$dir/serve" \
+    PATH="$inst_root/fakebin:$PATH" \
+    ZCODE_INSTALL_DIR="$dir/dest/bin" \
+    ZCODE_MAN_DIR="$dir/man" \
+      bash "$repo_root/install.sh" >"$dir/out" 2>"$dir/err"
+  ) || rc=$?
+  printf '%s\n' "$rc" > "$dir/rc"
+}
+
+inst_good="$(make_install_fixture good "")"
+printf '%s  zcode.1\n' "$(sha256_smoke "$inst_good/serve/zcode.1")" >> "$inst_good/serve/SHA256SUMS"
+run_install_fixture "$inst_good"
+check "install.sh exits 0 when the man page checksum matches" \
+  bash -c "[ \"\$(cat '$inst_good/rc')\" = 0 ]"
+check "install.sh installs a man page whose checksum matches" \
+  bash -c "[ -f '$inst_good/man/zcode.1' ]"
+
+# Substituted page: the release's SHA256SUMS disagrees with the bytes served.
+# Must abort, not warn -- a mismatch here is a tampering signal, exactly as it
+# is for the binary.
+inst_bad="$(make_install_fixture tampered "0000000000000000000000000000000000000000000000000000000000000000  zcode.1")"
+run_install_fixture "$inst_bad"
+check "install.sh refuses a man page whose checksum mismatches" \
+  bash -c "[ \"\$(cat '$inst_bad/rc')\" != 0 ]"
+check "install.sh does not write a mismatched man page" \
+  bash -c "[ ! -f '$inst_bad/man/zcode.1' ]"
+check "install.sh names the mismatched asset" \
+  bash -c "grep -q 'checksum mismatch for zcode.1' '$inst_bad/err'"
+
+# Release with no zcode.1 entry (every release cut before the page was hashed
+# into SHA256SUMS). Skip the page; never install unverified bytes.
+inst_unhashed="$(make_install_fixture unhashed "")"
+run_install_fixture "$inst_unhashed"
+check "install.sh still installs the binary when the man page is unhashed" \
+  bash -c "[ \"\$(cat '$inst_unhashed/rc')\" = 0 ] && [ -f '$inst_unhashed/dest/bin/zcode' ]"
+check "install.sh skips a man page with no SHA256SUMS entry" \
+  bash -c "[ ! -f '$inst_unhashed/man/zcode.1' ]"
+check "install.sh warns that the man page was skipped" \
+  bash -c "grep -q 'no entry for zcode.1' '$inst_unhashed/err'"
+
+# --- 3c. CI gate meta-check ------------------------------------------
+# check_ci_gates.sh guards the other gates, so its own bypasses matter. Each
+# fixture is a minimal, well-wired workflow tree; every variant re-introduces
+# one of the regressions the script exists to catch, spelled differently from
+# the verbatim form that first broke. A rule that only matches one spelling
+# lets the same root cause back in.
+gate_root="$tmp/ci-gates"
+gate_script="$repo_root/scripts/ci/check_ci_gates.sh"
+
+make_gate_fixture() {
+  local dir="$gate_root/$1"
+  mkdir -p "$dir/.github/workflows"
+  cat > "$dir/build.zig.zon" <<'ZON'
+.{
+    .name = .zcode,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.1",
+}
+ZON
+  cat > "$dir/.github/workflows/ci.yml" <<'YML'
+name: CI
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Run CLI smoke suite
+        run: bash scripts/ci/cli_smoke.sh
+      - name: Run tests
+        run: zig build test
+      - name: Run integration tests
+        run: zig build test-integration
+YML
+  echo "$dir"
+}
+
+gate_passes() { ( cd "$1" && bash "$gate_script" >/dev/null 2>&1 ); }
+gate_fails() { ( cd "$1" && ! bash "$gate_script" >/dev/null 2>&1 ); }
+
+gate_base="$(make_gate_fixture base)"
+check "ci gate meta-check passes a well-wired tree" gate_passes "$gate_base"
+
+# (3) OS-gated test step, guard written BELOW the run: key. Identical YAML
+# semantics to the guard-above form the rule was written against.
+gate_below="$(make_gate_fixture os-guard-below-run)"
+cat >> "$gate_below/.github/workflows/ci.yml" <<'YML'
+      - name: Run tests on macOS only
+        run: zig build test
+        if: runner.os != 'Linux'
+YML
+check "ci gate meta-check catches an OS guard below the run key" gate_fails "$gate_below"
+
+# Same regression via the matrix context instead of runner.os.
+gate_matrix="$(make_gate_fixture os-guard-matrix)"
+cat >> "$gate_matrix/.github/workflows/ci.yml" <<'YML'
+      - name: Run integration tests twice
+        if: matrix.os != 'ubuntu-latest'
+        run: zig build test-integration
+YML
+check "ci gate meta-check catches a matrix.os guard on a test step" gate_fails "$gate_matrix"
+
+# (1) Bare `zig test` with a leading ./ on the path.
+gate_dotslash="$(make_gate_fixture zig-test-dotslash)"
+cat >> "$gate_dotslash/.github/workflows/ci.yml" <<'YML'
+      - name: Fuzz core
+        run: zig test ./src/core/fuzz_tests.zig
+YML
+check "ci gate meta-check catches 'zig test ./src/...'" gate_fails "$gate_dotslash"
+
+# (1) Bare `zig test` with a flag before the path.
+gate_flag="$(make_gate_fixture zig-test-flag-first)"
+cat >> "$gate_flag/.github/workflows/ci.yml" <<'YML'
+      - name: Fuzz mcp
+        run: zig test -femit-bin=/tmp/fuzz src/mcp/fuzz_tests.zig
+YML
+check "ci gate meta-check catches a flag before the zig test path" gate_fails "$gate_flag"
+
+# (2) cli_smoke step commented out rather than deleted.
+gate_smoke="$(make_gate_fixture smoke-commented-out)"
+sed 's|^\( *\)run: bash scripts/ci/cli_smoke.sh|\1# run: bash scripts/ci/cli_smoke.sh|' \
+  "$gate_smoke/.github/workflows/ci.yml" > "$tmp/gate-smoke-ci.yml"
+mv "$tmp/gate-smoke-ci.yml" "$gate_smoke/.github/workflows/ci.yml"
+check "ci gate meta-check catches a commented-out cli_smoke step" gate_fails "$gate_smoke"
+
+# (2) ... and the script merely being named, without being run.
+gate_mention="$(make_gate_fixture smoke-mentioned-not-run)"
+sed 's|^\( *\)run: bash scripts/ci/cli_smoke.sh|\1run: echo we deleted scripts/ci/cli_smoke.sh|' \
+  "$gate_mention/.github/workflows/ci.yml" > "$tmp/gate-mention-ci.yml"
+mv "$tmp/gate-mention-ci.yml" "$gate_mention/.github/workflows/ci.yml"
+check "ci gate meta-check catches cli_smoke only being mentioned" gate_fails "$gate_mention"
+
+# A bare path on its own line inside a `run: |` block scalar is a real
+# invocation and must still satisfy rule 2.
+gate_block="$(make_gate_fixture smoke-block-scalar)"
+awk '{
+  if ($0 ~ /run: bash scripts\/ci\/cli_smoke\.sh/) {
+    print "        run: |"
+    print "          scripts/ci/cli_smoke.sh"
+  } else print
+}' "$gate_block/.github/workflows/ci.yml" > "$tmp/gate-block-ci.yml"
+mv "$tmp/gate-block-ci.yml" "$gate_block/.github/workflows/ci.yml"
+check "ci gate meta-check accepts cli_smoke run from a block scalar" gate_passes "$gate_block"
+
+# The fuzz.yml comment that explains why bare `zig test` is banned must not
+# trip rule 1, or the rule becomes unwritable-about.
+gate_comment="$(make_gate_fixture zig-test-in-a-comment)"
+cat >> "$gate_comment/.github/workflows/ci.yml" <<'YML'
+      - name: Fuzz core
+        run: |
+          # Never `zig test src/core/fuzz_tests.zig`: it roots the module wrong.
+          zig build fuzz-core
+YML
+check "ci gate meta-check ignores a zig test spelled inside a comment" gate_passes "$gate_comment"
 
 # --- 4. exit codes ---------------------------------------------------
 check "unknown flag exits 2" exit_code_is 2 "$BIN" --this-flag-does-not-exist

@@ -19,6 +19,11 @@
 #   5. CONTRIBUTING.md listed pre-push commands that did not match CI, and
 #      named gate scripts that did not exist in the tree.
 #
+# Each rule matches the *shape* of its regression, not the exact spelling the
+# regression first wore. The fixtures in scripts/ci/cli_smoke.sh ("ci gate
+# meta-check ...") hold that line: they re-introduce each regression in a
+# different spelling and assert this script still fails.
+#
 # Usage: check_ci_gates.sh
 set -euo pipefail
 
@@ -34,14 +39,37 @@ fail() {
 [ -d "$workflows" ] || { echo "workflow directory not found: $workflows" >&2; exit 2; }
 [ -f "$manifest" ] || { echo "manifest not found: $manifest" >&2; exit 2; }
 
+# Emits "<file>:<lineno>:<text>" for every line under $workflows, with
+# comments removed. A "#" at the start of a line, or one preceded by
+# whitespace, begins a comment -- which covers YAML comments and shell
+# comments inside a `run:` block scalar alike. This is why rule 1 no longer
+# needs a special case for fuzz.yml's comment explaining the ban, and why
+# commenting the cli_smoke step out no longer satisfies rule 2.
+stripped_workflow_lines() {
+  find "$workflows" -type f -print0 | while IFS= read -r -d '' wf; do
+    awk -v fn="$wf" '
+      {
+        line = $0
+        if (match(line, /(^|[ \t])#/)) line = substr(line, 1, RSTART - 1)
+        printf "%s:%d:%s\n", fn, NR, line
+      }
+    ' "$wf"
+  done
+}
+
 # ---------------------------------------------------------------- 1. zig test
-# A bare `zig test <path under src/>` roots the module at that path's directory
-# and never configures the `zcode_runtime` module every shim imports. Tests and
-# fuzz harnesses must be built through build.zig.
-# `grep -v ':[[:space:]]*#'` drops YAML/shell comment lines, so the comment in
-# fuzz.yml explaining why this is banned does not trip the rule.
-bare_zig_test="$(grep -RnE '(^|[^-[:alnum:]_])zig test[[:space:]]+"?(src|tests)/' "$workflows" |
-  grep -vE ':[0-9]+:[[:space:]]*#' || true)"
+# A bare `zig test <path>` roots the module at that path's directory and never
+# configures the `zcode_runtime` module every shim imports. Tests and fuzz
+# harnesses must be built through build.zig.
+#
+# The target is matched as "any token ending in .zig, or any src/ or tests/
+# path", with any number of flags allowed in between, so
+# `zig test ./src/mcp/fuzz_tests.zig` and
+# `zig test -femit-bin=/tmp/f src/mcp/fuzz_tests.zig` are caught as well as
+# the verbatim `zig test src/mcp/fuzz_tests.zig` that kept the nightly fuzz
+# job red for ~40 nights.
+bare_zig_test="$(stripped_workflow_lines |
+  grep -E '(^|[^-[:alnum:]_])zig test[[:space:]]+[^;&|]*(\.zig([[:space:]]|$)|(^|[^[:alnum:]_])(src|tests)/)' || true)"
 if [ -n "$bare_zig_test" ]; then
   fail "a workflow runs a bare 'zig test' on a path inside the module tree."
   echo "      Use a 'zig build' step instead (e.g. 'zig build fuzz-<target>')." >&2
@@ -49,24 +77,50 @@ if [ -n "$bare_zig_test" ]; then
 fi
 
 # ------------------------------------------------------------- 2. cli_smoke.sh
-if ! grep -Rq 'cli_smoke\.sh' "$workflows"; then
-  fail "no workflow runs scripts/ci/cli_smoke.sh."
+# The suite must actually be *invoked* on a live line. Merely being named
+# somewhere in the directory is not enough: a commented-out step used to keep
+# this rule green.
+# Accepted invocation shapes: `bash|sh|source <path>`, an absolute or `./`
+# path, a path on the `run:` key itself, and a path alone on a line inside a
+# `run: |` block scalar. A `name:` value mentioning the script is not one.
+smoke_invocation='(^|[[:space:]])(bash|sh|source)[[:space:]]+[^[:space:]]*cli_smoke\.sh'
+smoke_invocation="$smoke_invocation|(^|[[:space:]])\.?/[^[:space:]]*cli_smoke\.sh"
+smoke_invocation="$smoke_invocation|run:[[:space:]]*[^[:space:]]*cli_smoke\.sh"
+smoke_invocation="$smoke_invocation|^[^:]*:[0-9]+:[[:space:]]*[^[:space:]]*cli_smoke\.sh([[:space:]]|\$)"
+if ! stripped_workflow_lines | grep -qE "$smoke_invocation"; then
+  fail "no workflow invokes scripts/ci/cli_smoke.sh on a non-comment line."
 fi
 
 # --------------------------------------------------- 3. per-OS test exclusions
-os_skipped_tests="$(grep -nE "if:.*runner\.os" "$workflows/ci.yml" || true)"
-if [ -n "$os_skipped_tests" ]; then
-  # Only the test steps matter; a platform-specific *install* step is fine.
-  while IFS= read -r line; do
-    lineno="${line%%:*}"
-    next="$(sed -n "$((lineno + 1)),$((lineno + 2))p" "$workflows/ci.yml")"
-    if printf '%s' "$next" | grep -q 'zig build test'; then
-      fail "ci.yml gates a test step on runner.os (line $lineno); tests must run on every matrix OS."
-      echo "      Skip an individual test by name in its own file instead." >&2
-    fi
-  done <<EOF
-$os_skipped_tests
-EOF
+# Parsed per *step*, not per line. The previous version looked only at the one
+# or two lines following an `if:`, so moving the guard below the `run:` key --
+# byte-different, semantically identical YAML -- slipped through. A step that
+# runs `zig build test` or `zig build test-integration` may not carry an
+# OS-conditional `if:` anywhere in its block. A platform-specific *install*
+# step is still fine: it runs no tests.
+os_gated_test_steps="$(awk '
+  function flush() {
+    if (has_test && guard > 0)
+      printf "%s:%d: step \"%s\"\n", FILENAME, guard, (name == "" ? "(unnamed)" : name)
+    has_test = 0; guard = 0; name = ""
+  }
+  BEGIN { has_test = 0; guard = 0; name = "" }
+  /^[ \t]*-[ \t]+[A-Za-z_-]+:/ { flush() }
+  {
+    if (name == "" && $0 ~ /(^|[ \t])name:[ \t]*[^ \t]/) {
+      n = $0
+      sub(/^.*name:[ \t]*/, "", n)
+      name = n
+    }
+    if ($0 ~ /zig build[ \t]+test(-integration)?([ \t]|$)/) has_test = 1
+    if ($0 ~ /(^|[ \t])if:/ && $0 ~ /(runner\.os|matrix\.os|RUNNER_OS)/) guard = FNR
+  }
+  END { flush() }
+' "$workflows/ci.yml")"
+if [ -n "$os_gated_test_steps" ]; then
+  fail "ci.yml gates a test step on the runner OS; tests must run on every matrix OS."
+  echo "      Skip an individual test by name in its own file instead." >&2
+  echo "$os_gated_test_steps" >&2
 fi
 
 # --------------------------------------------------------- 4. toolchain pinning
