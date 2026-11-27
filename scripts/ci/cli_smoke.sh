@@ -239,6 +239,18 @@ make_install_fixture() {
 
 # Runs install.sh against the fixture and records its exit status in
 # $dir/rc, stdout in $dir/out, stderr in $dir/err.
+#
+# ZCODE_ALLOW_UNSIGNED_INSTALL=1 isolates the gate under test. Signature
+# verification is REQUIRED by default, so without the opt-out every fixture
+# below aborts at the signature gate ("no Sigstore bundle published ...
+# refusing to install") before the man-page block is ever reached -- the
+# fixtures serve no .bundle, because what they exercise is the man page's
+# SHA256SUMS gate, not the signature gate. The signature gate keeps its own
+# coverage in scripts/ci/check_install_sh.sh ("missing bundle refuses with the
+# documented message" / "ZCODE_ALLOW_UNSIGNED_INSTALL=1 installs with a
+# warning"). The man-page checksum gate is independent of this flag: a
+# mismatching page still aborts the install, which is what the tampered
+# fixture asserts.
 run_install_fixture() {
   local dir="$1" rc=0
   (
@@ -246,6 +258,7 @@ run_install_fixture() {
     PATH="$inst_root/fakebin:$PATH" \
     ZCODE_INSTALL_DIR="$dir/dest/bin" \
     ZCODE_MAN_DIR="$dir/man" \
+    ZCODE_ALLOW_UNSIGNED_INSTALL=1 \
       bash "$repo_root/install.sh" >"$dir/out" 2>"$dir/err"
   ) || rc=$?
   printf '%s\n' "$rc" > "$dir/rc"
