@@ -1,5 +1,12 @@
 # Fleet deployment
 
+> **Status: no release published yet.** This repository has no tags, so every
+> `https://github.com/Softorize/zcode/releases/...` URL on this page returns
+> 404 today. The packaging, checksum, cosign, SLSA and air-gap paths described
+> here are implemented and will work from the first tag onwards. Until then,
+> build from source -- see
+> [getting started](../getting-started.md).
+
 zcode supports fleet-wide configuration via a read-only managed config
 file that an MDM, configuration-management tool, or group-policy
 equivalent pushes to each macOS/Linux machine.

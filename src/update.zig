@@ -70,7 +70,17 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
     const asset_name = comptime "zcode-" ++ os_str ++ "-" ++ arch_str;
 
     var release_info = fetchPreferredReleaseInfo(allocator, asset_name) catch {
-        try writer.writeAll("Failed to check for updates. Ensure curl is available and you have internet access.\n");
+        // Both the update manifest and the GitHub releases API return 404
+        // while the repository has no published release, which is
+        // indistinguishable here from a genuine network failure (neither
+        // fetch helper surfaces the HTTP status). Say so, rather than
+        // blaming the user's connectivity for a release that does not exist.
+        try writer.writeAll(
+            "Failed to check for updates: no release info available.\n" ++
+                "  - No zcode release has been published yet, or\n" ++
+                "  - curl is unavailable / the network is unreachable.\n" ++
+                "Build from source in the meantime: see docs/getting-started.md.\n",
+        );
         return;
     };
     defer release_info.deinit(allocator);

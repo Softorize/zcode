@@ -1,5 +1,12 @@
 # Verifying a zcode release
 
+> **Status: no release published yet.** This repository has no tags, so every
+> `https://github.com/Softorize/zcode/releases/...` URL on this page returns
+> 404 today. The packaging, checksum, cosign, SLSA and air-gap paths described
+> here are implemented and will work from the first tag onwards. Until then,
+> build from source -- see
+> [getting started](../getting-started.md).
+
 Every tagged zcode release ships with two independent supply-chain
 proofs. Enterprise deployments should verify both before installing.
 
