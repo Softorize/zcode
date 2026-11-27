@@ -1221,15 +1221,17 @@ fn finishMerged(
         // different operator situations, and the old single message said
         // neither clearly. Split them, and in the pending case name the command
         // that resolves it -- a server that silently fails to appear after this
-        // fix would otherwise look like a zcode bug. The status is recomputed
-        // from the name alone (it is a pure function of the settings + mode),
-        // since `filterProjectServers` has already freed the dropped configs.
-        for (drop.dropped) |name| {
-            const pending = mcp_approval.getProjectMcpServerStatus(
-                name,
-                ap.project_settings,
-                ap.mode,
-            ) == .pending;
+        // fix would otherwise look like a zcode bug.
+        //
+        // The reason comes from the filter itself (`drop.reasons`), never
+        // recomputed from the name: `getProjectMcpServerStatus` cannot see
+        // `disabledMcpServers`, so recomputing reported every toggle-disabled
+        // server (user scope included) as "from .mcp.json is pending approval;
+        // allow it with `zcode mcp approve <name>`" -- a wrong provenance and a
+        // remedy that writes `enabledMcpjsonServers` without clearing the
+        // toggle, leaving the server exactly as dropped.
+        for (drop.dropped, drop.reasons, drop.scopes) |name, reason, scope| {
+            const pending = reason == .pending_approval;
             const msg = if (pending)
                 try std.fmt.allocPrint(
                     allocator,
@@ -1242,7 +1244,7 @@ fn finishMerged(
                     "mcp server '{s}' is disabled; not connecting",
                     .{name},
                 );
-            try appendServerWarning(allocator, &result, .project, name, msg);
+            try appendServerWarning(allocator, &result, scope, name, msg);
             try recordDrops(
                 allocator,
                 input.dropped_out,
@@ -1791,6 +1793,52 @@ test "mergeScopes: approval filter drops pending project server, keeps approved"
     try testing.expectEqual(@as(usize, 1), merged.errors.len);
     try testing.expectEqual(Severity.warning, merged.errors[0].severity);
     try testing.expectEqualStrings("pending", merged.errors[0].server_name.?);
+}
+
+test "mcp-ide-04: a toggle-disabled user server is reported disabled, not pending approval" {
+    const allocator = testing.allocator;
+
+    // `zcode mcp add slow-server ...` followed by `disabledMcpServers`, in an
+    // interactive run. Recomputing the reason from the name made this
+    // "pending approval; allow it with `zcode mcp approve slow-server`" --
+    // wrong provenance, wrong scope label, and a remedy that writes
+    // `enabledMcpjsonServers` without clearing the toggle.
+    var user = try parseMcpJson(allocator,
+        \\{ "mcpServers": { "slow-server": { "command": "s" } } }
+    , .user, false);
+    user.errors = &.{};
+
+    const project_settings = mcp_approval.ProjectApprovalSettings{};
+    const toggles = mcp_approval.ToggleSettings{ .disabled_mcp_servers = &.{"slow-server"} };
+
+    var dropped = std.array_list.Managed(DroppedServer).init(allocator);
+    defer {
+        for (dropped.items) |d| allocator.free(d.name);
+        dropped.deinit();
+    }
+
+    var merged = try mergeScopes(allocator, .{
+        .user = user.servers,
+        .approval = .{
+            .project_settings = &project_settings,
+            .toggles = &toggles,
+            .mode = .interactive,
+        },
+        .dropped_out = &dropped,
+    });
+    defer merged.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), merged.servers.len);
+    try testing.expectEqual(@as(usize, 1), dropped.items.len);
+    try testing.expectEqual(DropReason.rejected_or_disabled, dropped.items[0].reason);
+
+    try testing.expectEqual(@as(usize, 1), merged.errors.len);
+    try testing.expectEqualStrings("slow-server", merged.errors[0].server_name.?);
+    try testing.expect(std.mem.indexOf(u8, merged.errors[0].message, "is disabled") != null);
+    try testing.expect(std.mem.indexOf(u8, merged.errors[0].message, ".mcp.json") == null);
+    try testing.expect(std.mem.indexOf(u8, merged.errors[0].message, "approve") == null);
+    // And the warning is labelled with the scope the server really came from.
+    try testing.expectEqual(ConfigScope.user, merged.errors[0].scope);
 }
 
 test "importLegacyRegistry: {name, transport} -> structured (url => remote, else stdio)" {

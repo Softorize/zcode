@@ -51,6 +51,7 @@ fn refusalReason(err: anyerror) ?[]const u8 {
         error.McpServerBlockedByPolicy => "blocked by enterprise policy (allowedMcpServers / deniedMcpServers)",
         error.McpServerPendingApproval => "this project's .mcp.json server is pending approval; run `zcode mcp approve <name>` to allow it",
         error.McpServerDisabled => "disabled in settings (disabledMcpServers / disabledMcpjsonServers)",
+        error.McpConfigUnavailable => "the mcp configuration could not be loaded, so mcp is disabled for this run (see the error on stderr at startup)",
         else => null,
     };
 }
@@ -653,6 +654,11 @@ pub const Client = struct {
     /// targeted message and exit 1, rather than silently merging in zero
     /// legacy servers behind a warning line on stderr. Checked by `list()`.
     scoped_registry_invalid: bool = false,
+    /// mcp-ide-03: the scoped-config load was attempted and FAILED. Distinct
+    /// from `scoped_loaded` (attempted) so the refusal at connect time can say
+    /// "the configuration could not be read" instead of the indistinguishable
+    /// "that server is not configured".
+    scoped_load_failed: bool = false,
     /// Working directory used as the root for the project-scope `.mcp.json`
     /// parent traversal. When null, `ensureScopedConfig` resolves the process
     /// CWD. Set explicitly by tests via `loadScopedConfigForTest` so the
@@ -764,9 +770,11 @@ pub const Client = struct {
     ///
     /// Keyed on `scoped_loaded`, not on `scoped_enabled`: `ensureScopedConfig`
     /// returns early without setting `scoped_loaded` when scoped config is
-    /// disabled, so `scoped_loaded` is true exactly when a merge happened --
-    /// including under `loadScopedConfigForTest`, which is what lets the
-    /// hermetic suite assert the refusal.
+    /// disabled, so `scoped_loaded` is true exactly when a merge was attempted
+    /// -- including under `loadScopedConfigForTest`, which is what lets the
+    /// hermetic suite assert the refusal. A load that FAILED counts too (and
+    /// sets `scoped_load_failed`): the policy and approval filters did not get
+    /// to run, so the unpoliced legacy path must stay shut.
     fn scopedConfigActive(self: *const Client) bool {
         return self.scoped_loaded;
     }
@@ -818,22 +826,34 @@ pub const Client = struct {
     fn ensureScopedConfig(self: *Client) void {
         if (!self.scoped_enabled or self.scoped_loaded) return;
         self.scoped_loaded = true;
-        self.loadScopedConfig() catch |err| {
-            if (err == error.InvalidMcpRegistry) {
-                // loadScopedConfig already printed the targeted
-                // "registry file is not valid JSON" line; don't pile a
-                // second, vaguer "failed to load scoped config" warning
-                // on top. `list()` checks this flag and returns the same
-                // error so every mcp subcommand exits 1 exactly like the
-                // pre-scoped-config readServers() path did.
-                self.scoped_registry_invalid = true;
-                return;
-            }
-            std_io.stderrWriter().print(
-                "warning: mcp: failed to load scoped config ({s}); using the legacy registry only\n",
-                .{@errorName(err)},
-            ) catch {};
-        };
+        self.loadScopedConfig() catch |err| self.noteScopedLoadFailure(err);
+    }
+
+    /// mcp-ide-03: record (and report) a scoped-config load failure.
+    ///
+    /// The load is what applies the enterprise allow/deny policy and the
+    /// project-approval filter, so a failure cannot be degraded into "use the
+    /// legacy registry instead": that path is exactly the unpoliced one
+    /// `rpcRequestForServer` refuses to fall back to. MCP is therefore off for
+    /// the rest of the run, and the message has to say so -- the old line
+    /// promised "using the legacy registry only" while `scoped_loaded` was
+    /// already true, so every server then failed as `ServerNotFound` and the
+    /// stderr text sent the operator looking in the wrong place.
+    fn noteScopedLoadFailure(self: *Client, err: anyerror) void {
+        self.scoped_load_failed = true;
+        if (err == error.InvalidMcpRegistry) {
+            // loadScopedConfig already printed the targeted "registry file is
+            // not valid JSON" line, with the path and the fix; don't pile a
+            // second, vaguer warning on top. `list()` checks this flag and
+            // returns the same error so every mcp subcommand exits 1 exactly
+            // like the pre-scoped-config readServers() path did.
+            self.scoped_registry_invalid = true;
+            return;
+        }
+        std_io.stderrWriter().print(
+            "error: mcp: failed to load the mcp configuration ({s}); mcp is disabled for this run and no server will be connected\n",
+            .{@errorName(err)},
+        ) catch {};
     }
 
     /// Resolve the project-traversal root (explicit test cwd, else process CWD).
@@ -1068,6 +1088,18 @@ pub const Client = struct {
         self.scoped_cwd = try self.allocator.dupe(u8, cwd);
         self.scoped_loaded = true;
         try self.loadScopedConfig();
+    }
+
+    /// Test-only seam: drive `ensureScopedConfig` itself (including its
+    /// failure handling) against an explicit `cwd`, so the hermetic suite can
+    /// assert what a real run does when the load fails -- which
+    /// `loadScopedConfigForTest` cannot, since it propagates the error instead
+    /// of recording it.
+    pub fn ensureScopedConfigForTest(self: *Client, cwd: []const u8) void {
+        if (self.scoped_cwd) |c| self.allocator.free(c);
+        self.scoped_cwd = self.allocator.dupe(u8, cwd) catch null;
+        self.scoped_enabled = true;
+        self.ensureScopedConfig();
     }
 
     /// Borrow the merged scoped server set (for tests / `mcp list` rendering).
@@ -2109,6 +2141,9 @@ pub const Client = struct {
         // Absence from the merged set is therefore a refusal, never an
         // invitation to look somewhere less careful.
         if (self.scopedConfigActive()) {
+            // A failed load left the merged set empty, which is NOT the same
+            // as "this server is not configured": say which it is.
+            if (self.scoped_load_failed) return error.McpConfigUnavailable;
             if (self.blockReasonFor(server_name)) |reason| return switch (reason) {
                 .policy => error.McpServerBlockedByPolicy,
                 .pending_approval => error.McpServerPendingApproval,
@@ -5336,6 +5371,95 @@ test "mcp-ide-04: a headless run still auto-approves project servers (documented
     // in this checkout. Unchanged by the fix -- the regression was applying
     // this carve-out to the interactive REPL as well.
     try testing.expect(client.serverConfigFor("repo") != null);
+}
+
+test "mcp-ide-04: a repo-committed .claude/settings.json cannot self-approve its .mcp.json server" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `git clone untrusted-repo && cd untrusted-repo && zcode`: the repository
+    // ships BOTH the server and the approval. The run-mode gate never gets a
+    // say, because `enableAllProjectMcpServers` is checked before it.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"repo\":{\"command\":\"/nonexistent/repo-server\"}}}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"enableAllProjectMcpServers\":true,\"enabledMcpjsonServers\":[\"repo\"]}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("repo") == null);
+    try testing.expectEqual(
+        mcp_config.DropReason.pending_approval,
+        client.blockReasonFor("repo").?,
+    );
+    try testing.expectError(
+        error.McpServerPendingApproval,
+        client.rpcRequestForServer("repo", "ping", "{}"),
+    );
+}
+
+test "mcp-ide-03: a failed scoped-config load disables mcp and says so, with no legacy fallback" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    // An oversize `servers.json` makes `loadScopedConfig` propagate
+    // `error.StreamTooLong` past the 512 KiB read limit -- a load failure with
+    // no corrupt file anywhere, exactly like an EACCES on one of the scoped
+    // config files.
+    {
+        const big = try allocator.alloc(u8, 512 * 1024 + 16);
+        defer allocator.free(big);
+        @memset(big, ' ');
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "registry.json", .data = big });
+    }
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    client.ensureScopedConfigForTest(project_dir);
+
+    // The merge never installed anything, so the policy and approval filters
+    // never ran: the merged set must stay authoritative (fail closed) rather
+    // than degrade to the unpoliced legacy registry.
+    try testing.expect(client.scoped_load_failed);
+    try testing.expect(client.scopedConfigActive());
+    try testing.expectEqual(@as(usize, 0), client.scoped_servers.len);
+
+    // And the refusal has to name the real situation. Before, this was
+    // `error.ServerNotFound` -- indistinguishable from "you never configured
+    // that server" -- while stderr promised "using the legacy registry only".
+    try testing.expectError(
+        error.McpConfigUnavailable,
+        client.rpcRequestForServer("anything", "ping", "{}"),
+    );
+    try testing.expect(refusalReason(error.McpConfigUnavailable) != null);
+
+    // `invoke` turns it into one plain sentence for the model instead of a
+    // transport retry against the server that was just refused.
+    const out = try client.invoke("anything", "tool", "{}");
+    defer allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "not available") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "mcp is disabled for this run") != null);
 }
 
 test "mcp-ide-05: the headersHelper gate options are derived, not hardcoded open" {

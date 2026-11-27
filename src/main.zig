@@ -1204,8 +1204,13 @@ pub fn main(init: std.process.Init) !void {
     // there) but NOT for the interactive REPL, where cloning an untrusted
     // repository would otherwise be enough to get its committed
     // `command`/`args` spawned with the full parent environment on the first
-    // MCP call. Same predicate as the managed-settings prompt above.
-    const mcp_interactive = opts.command == .repl and
+    // MCP call. Same TTY predicate as the managed-settings prompt above.
+    //
+    // `entersInteractiveRepl()` (args.zig) enumerates EVERY command that
+    // reaches the REPL -- `-c`/`--continue`, `-r`/`--resume`/`session resume`
+    // and `attach` as well as the bare `.repl` -- because testing
+    // `command == .repl` here left those three on the headless carve-out.
+    const mcp_interactive = opts.entersInteractiveRepl() and
         !opts.quiet and
         !opts.json and
         std.c.isatty(std.posix.STDERR_FILENO) != 0 and

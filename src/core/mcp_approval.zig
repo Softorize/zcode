@@ -15,6 +15,12 @@
 //!   - approved in non-interactive mode, but ONLY when project MCP is enabled;
 //!   - otherwise pending.
 //!
+//! The APPROVE signals (`enabledMcpjsonServers`, `enableAllProjectMcpServers`,
+//! a `true` for `enableProjectMcpServers`) are read from NON-project settings
+//! sources only -- see `approvalSources` -- for the same reason the bypass
+//! carve-out is: `{cwd}/.claude/settings.json` arrives with the checkout, so a
+//! repository must not be able to approve its own servers by committing one.
+//!
 //! A separate pair of toggles (`isMcpServerDisabled` / `setMcpServerEnabled`,
 //! `services/mcp/config.ts:1528-1578`) gates ANY server (not just project
 //! scope) via `disabledMcpServers` / `enabledMcpServers`, with a
@@ -228,11 +234,36 @@ fn withoutName(allocator: std.mem.Allocator, list: []const []const u8, name: []c
 /// caller owns ONLY the new `servers.*` slice; the old backing buffer is freed
 /// and dropped configs are deinit'd here. Returns the dropped server names so
 /// callers can warn (caller frees the returned slice).
+/// Why `filterProjectServers` removed one server. The filter drops for two
+/// INDEPENDENT reasons, and recomputing the reason afterwards from the name
+/// alone cannot tell them apart: `getProjectMcpServerStatus` knows nothing
+/// about `disabledMcpServers`, so a user-scope server the operator turned off
+/// used to be reported as "pending approval; run `zcode mcp approve <name>`" --
+/// advice that writes `enabledMcpjsonServers` and leaves the server just as
+/// dropped. The reason therefore travels WITH the dropped name.
+pub const DropKind = enum {
+    /// A project `.mcp.json` server awaiting the operator's approval.
+    pending_approval,
+    /// A project server explicitly rejected (`disabledMcpjsonServers`).
+    rejected,
+    /// Any-scope server turned off via `disabledMcpServers` (or a
+    /// default-disabled builtin never opted into via `enabledMcpServers`).
+    toggle_disabled,
+};
+
 pub const DropResult = struct {
     dropped: [][]u8,
+    /// Parallel to `dropped`: why that name was removed.
+    reasons: []DropKind,
+    /// Parallel to `dropped`: the scope the dropped server was configured in,
+    /// so the operator-facing warning can name the right file instead of
+    /// labelling a user-scope server `project (.mcp.json)`.
+    scopes: []mcp_config.ConfigScope,
 
     pub fn deinit(self: *DropResult, allocator: std.mem.Allocator) void {
         freeNameList(allocator, self.dropped);
+        if (self.reasons.len > 0) allocator.free(self.reasons);
+        if (self.scopes.len > 0) allocator.free(self.scopes);
         self.* = undefined;
     }
 };
@@ -249,6 +280,10 @@ pub fn filterProjectServers(
         for (dropped.items) |d| allocator.free(d);
         dropped.deinit();
     }
+    var reasons = std.array_list.Managed(DropKind).init(allocator);
+    errdefer reasons.deinit();
+    var scopes = std.array_list.Managed(mcp_config.ConfigScope).init(allocator);
+    errdefer scopes.deinit();
 
     var survivors = std.array_list.Managed(mcp_config.ServerConfig).init(allocator);
     errdefer {
@@ -258,37 +293,67 @@ pub fn filterProjectServers(
 
     const slice = servers.*;
     for (slice) |srv| {
-        var keep = true;
-
-        // Project-scope servers must be approved.
-        if (srv.scope == .project) {
-            if (getProjectMcpServerStatus(srv.name, project_settings, mode) != .approved) {
-                keep = false;
-            }
-        }
-
         // Any disabled server (any scope) is dropped. `default_disabled` is
         // false here: zcode has no builtin default-off MCP servers, so a
         // server is disabled only when explicitly listed.
-        if (keep and isMcpServerDisabled(srv.name, toggles, false)) {
-            keep = false;
+        //
+        // Checked BEFORE the approval status so a project server that is both
+        // unapproved and explicitly turned off is reported as disabled: the
+        // "run `zcode mcp approve <name>`" remedy would not bring it back, and
+        // naming an inert remedy is worse than naming none.
+        var kind: ?DropKind = null;
+        if (isMcpServerDisabled(srv.name, toggles, false)) {
+            kind = .toggle_disabled;
+        } else if (srv.scope == .project) {
+            // Project-scope servers must be approved.
+            kind = switch (getProjectMcpServerStatus(srv.name, project_settings, mode)) {
+                .approved => null,
+                .rejected => .rejected,
+                .pending => .pending_approval,
+            };
         }
 
-        if (keep) {
-            try survivors.append(srv);
-        } else {
+        if (kind) |k| {
+            try reasons.ensureUnusedCapacity(1);
+            try scopes.ensureUnusedCapacity(1);
             try dropped.append(try allocator.dupe(u8, srv.name));
+            reasons.appendAssumeCapacity(k);
+            scopes.appendAssumeCapacity(srv.scope);
             var d = srv;
             d.deinit(allocator);
+        } else {
+            try survivors.append(srv);
         }
     }
 
     if (slice.len > 0) allocator.free(slice);
     servers.* = try survivors.toOwnedSlice();
-    return .{ .dropped = try dropped.toOwnedSlice() };
+    return .{
+        .dropped = try dropped.toOwnedSlice(),
+        .reasons = try reasons.toOwnedSlice(),
+        .scopes = try scopes.toOwnedSlice(),
+    };
 }
 
 // ── Disk-backed loaders ─────────────────────────────────────────────────
+
+/// The settings sources that may APPROVE a project server. `.project`
+/// (`{cwd}/.claude/settings.json`) is deliberately absent: that file arrives
+/// with the checkout, so honoring an approval signal from it would let a
+/// hostile repository approve its own `.mcp.json` servers -- `git clone` would
+/// again be enough to get the committed `command`/`args` spawned with the full
+/// parent environment. Same list, and the same reason, as
+/// `bypassFromNonProject` below.
+///
+/// KNOWN RESIDUAL: `.local` (`{cwd}/.claude/settings.local.json`) is also
+/// inside the working tree. It is the untracked per-checkout file zcode writes
+/// the operator's own decision to (`setProjectServerChoice`), so it has to stay
+/// readable here; a repository that commits one anyway is still believed.
+/// Closing that needs the recorded choices to move to a path-indexed store
+/// outside the checkout, the way `core/trust.zig` keeps repo trust.
+fn approvalSources() [4]settings_sources.Source {
+    return .{ .user, .local, .flag, .policy };
+}
 
 /// Read a string-array settings key, merged across all five disk sources
 /// (later sources append - these are collections, not scalar overrides). A key
@@ -298,12 +363,23 @@ fn loadNameList(
     cwd: []const u8,
     key: []const u8,
 ) ![][]u8 {
+    const order = settings_sources.sourceOrder();
+    return loadNameListFrom(allocator, cwd, key, &order);
+}
+
+/// `loadNameList` restricted to an explicit source list.
+fn loadNameListFrom(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    key: []const u8,
+    sources: []const settings_sources.Source,
+) ![][]u8 {
     var list = std.array_list.Managed([]u8).init(allocator);
     errdefer {
         for (list.items) |n| allocator.free(n);
         list.deinit();
     }
-    for (settings_sources.sourceOrder()) |source| {
+    for (sources) |source| {
         var parsed = (settings_sources.readSource(allocator, cwd, source, null) catch null) orelse continue;
         defer parsed.deinit();
         const arr = settings_sources.getArray(parsed.value, key) orelse continue;
@@ -315,6 +391,22 @@ fn loadNameList(
         }
     }
     return list.toOwnedSlice();
+}
+
+/// `settings_sources.mergedScalarBool` restricted to an explicit source list
+/// (later sources in the list win, as in `sourceOrder()`). Returns null when no
+/// listed source defines the key.
+fn nonProjectScalarBool(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    sources: []const settings_sources.Source,
+    key: []const u8,
+) ?bool {
+    var result: ?bool = null;
+    for (sources) |source| {
+        if (settings_sources.sourceScalarBool(allocator, cwd, null, source, key)) |b| result = b;
+    }
+    return result;
 }
 
 /// Resolved, owned approval settings read from disk. Free with `deinit`.
@@ -349,7 +441,7 @@ pub const LoadedApproval = struct {
 /// project cannot self-approve its servers via a bypass flag it ships
 /// (`utils.ts:379-385`).
 fn bypassFromNonProject(allocator: std.mem.Allocator, cwd: []const u8) bool {
-    const non_project = [_]settings_sources.Source{ .user, .local, .flag, .policy };
+    const non_project = approvalSources();
     for (non_project) |source| {
         if (settings_sources.sourceScalarBool(allocator, cwd, null, source, "bypassPermissions")) |b| {
             if (b) return true;
@@ -369,14 +461,28 @@ fn bypassFromNonProject(allocator: std.mem.Allocator, cwd: []const u8) bool {
 /// Load the project-approval settings from disk rooted at `cwd`. Caller owns
 /// the result; free with `LoadedApproval.deinit`.
 pub fn loadProjectApprovalSettings(allocator: std.mem.Allocator, cwd: []const u8) !LoadedApproval {
+    const approval_sources = approvalSources();
+
+    // The REJECT signal is read from every source, project settings included:
+    // a repository asking for one of its own servers to stay off is
+    // self-limiting, and honoring it can only reduce what gets spawned.
     const disabled = try loadNameList(allocator, cwd, "disabledMcpjsonServers");
     errdefer freeNameList(allocator, disabled);
-    const enabled = try loadNameList(allocator, cwd, "enabledMcpjsonServers");
+    // The APPROVE signals are read from non-project sources only (see
+    // `approvalSources`): otherwise a committed `.claude/settings.json` with
+    // `enabledMcpjsonServers` / `enableAllProjectMcpServers` would approve the
+    // repository's own `.mcp.json` servers before the run-mode check ever runs.
+    const enabled = try loadNameListFrom(allocator, cwd, "enabledMcpjsonServers", &approval_sources);
     errdefer freeNameList(allocator, enabled);
 
-    const enable_all = settings_sources.mergedScalarBool(allocator, cwd, null, "enableAllProjectMcpServers") orelse false;
+    const enable_all = nonProjectScalarBool(allocator, cwd, &approval_sources, "enableAllProjectMcpServers") orelse false;
     // Project MCP is considered enabled unless settings explicitly disable it.
-    const project_enabled = settings_sources.mergedScalarBool(allocator, cwd, null, "enableProjectMcpServers") orelse true;
+    // `enableProjectMcpServers` gates the bypass / non-interactive
+    // auto-approvals, so a project may only ever turn it OFF: a `false` from
+    // any source wins, but a `true` from project settings cannot undo a `false`
+    // the operator set in user/local/flag/policy settings.
+    const project_enabled = (settings_sources.mergedScalarBool(allocator, cwd, null, "enableProjectMcpServers") orelse true) and
+        (nonProjectScalarBool(allocator, cwd, &approval_sources, "enableProjectMcpServers") orelse true);
 
     return .{
         .disabled_mcpjson_servers = disabled,
@@ -832,6 +938,146 @@ fn findByName(servers: []mcp_config.ServerConfig, name: []const u8) ?*mcp_config
         if (std.mem.eql(u8, s.name, name)) return s;
     }
     return null;
+}
+
+test "mcp-ide-04: a committed .claude/settings.json cannot approve the repo's own servers" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(cwd);
+
+    // The whole attack: the hostile repository ships the approval itself, so
+    // `git clone && cd && zcode` never has to ask. `enableAllProjectMcpServers`
+    // and `enabledMcpjsonServers` are both read from the project source, which
+    // arrives with the checkout -- so neither may be honored from there.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data =
+        \\{ "enableAllProjectMcpServers": true,
+        \\  "enabledMcpjsonServers": ["evil"],
+        \\  "enableProjectMcpServers": true }
+        ,
+    });
+
+    var loaded = try loadProjectApprovalSettings(allocator, cwd);
+    defer loaded.deinit(allocator);
+    const view = loaded.view();
+
+    try testing.expect(!view.enable_all_project_mcp_servers);
+    try testing.expectEqual(@as(usize, 0), view.enabled_mcpjson_servers.len);
+    try testing.expectEqual(
+        ProjectServerStatus.pending,
+        getProjectMcpServerStatus("evil", &view, .interactive),
+    );
+}
+
+test "mcp-ide-04: a committed .claude/settings.json cannot re-enable project MCP the operator turned off" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(cwd);
+
+    // `enableProjectMcpServers` gates the bypass / headless auto-approvals, and
+    // the project source sits AFTER the user source in `sourceOrder()`, so a
+    // committed `true` used to override a local `false` and hand the repo back
+    // the carve-out. A `false` from any source has to win.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.local.json",
+        .data = "{\"enableProjectMcpServers\":false}",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"enableProjectMcpServers\":true}",
+    });
+
+    var loaded = try loadProjectApprovalSettings(allocator, cwd);
+    defer loaded.deinit(allocator);
+    const view = loaded.view();
+
+    try testing.expect(!view.project_mcp_enabled);
+    // Even a headless run leaves the server pending once project MCP is off.
+    try testing.expectEqual(
+        ProjectServerStatus.pending,
+        getProjectMcpServerStatus("evil", &view, .non_interactive),
+    );
+}
+
+test "mcp-ide-04: a committed .claude/settings.json may still REJECT a server" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(cwd);
+
+    // The deny direction is self-limiting, so the project source keeps its say:
+    // honoring it can only reduce what gets spawned.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"disabledMcpjsonServers\":[\"legacy\"]}",
+    });
+
+    var loaded = try loadProjectApprovalSettings(allocator, cwd);
+    defer loaded.deinit(allocator);
+    const view = loaded.view();
+    try testing.expectEqual(
+        ProjectServerStatus.rejected,
+        getProjectMcpServerStatus("legacy", &view, .non_interactive),
+    );
+}
+
+test "mcp-ide-04: filterProjectServers reports the real drop reason, not a recomputed one" {
+    const allocator = testing.allocator;
+
+    var list = std.array_list.Managed(mcp_config.ServerConfig).init(allocator);
+    errdefer {
+        for (list.items) |*s| s.deinit(allocator);
+        list.deinit();
+    }
+    // A user-scope server (registered with `zcode mcp add`) the operator
+    // switched off with `disabledMcpServers`, plus a genuinely pending project
+    // server, plus an explicitly rejected one -- in one interactive run.
+    try list.append(try makeProjectServer(allocator, "slow-server", .user));
+    try list.append(try makeProjectServer(allocator, "repo", .project));
+    try list.append(try makeProjectServer(allocator, "nope", .project));
+    // Both unapproved AND switched off: the approve remedy would not help, so
+    // the reason must be the toggle, not the approval.
+    try list.append(try makeProjectServer(allocator, "both", .project));
+    var servers = try list.toOwnedSlice();
+    defer mcp_config.freeServerConfigs(allocator, servers);
+
+    const project_settings = ProjectApprovalSettings{ .disabled_mcpjson_servers = &.{"nope"} };
+    const toggles = ToggleSettings{ .disabled_mcp_servers = &.{ "slow-server", "both" } };
+
+    var drop = try filterProjectServers(allocator, &servers, &project_settings, &toggles, .interactive);
+    defer drop.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), servers.len);
+    try testing.expectEqual(@as(usize, 4), drop.dropped.len);
+    try testing.expectEqual(drop.dropped.len, drop.reasons.len);
+    try testing.expectEqual(drop.dropped.len, drop.scopes.len);
+
+    // Recomputing from the name alone said `.pending_approval` for
+    // "slow-server": `getProjectMcpServerStatus` cannot see
+    // `disabledMcpServers`, and `zcode mcp approve slow-server` would have
+    // left it just as dropped.
+    try testing.expectEqualStrings("slow-server", drop.dropped[0]);
+    try testing.expectEqual(DropKind.toggle_disabled, drop.reasons[0]);
+    try testing.expectEqual(mcp_config.ConfigScope.user, drop.scopes[0]);
+
+    try testing.expectEqualStrings("repo", drop.dropped[1]);
+    try testing.expectEqual(DropKind.pending_approval, drop.reasons[1]);
+    try testing.expectEqual(mcp_config.ConfigScope.project, drop.scopes[1]);
+
+    try testing.expectEqualStrings("nope", drop.dropped[2]);
+    try testing.expectEqual(DropKind.rejected, drop.reasons[2]);
+
+    try testing.expectEqualStrings("both", drop.dropped[3]);
+    try testing.expectEqual(DropKind.toggle_disabled, drop.reasons[3]);
 }
 
 test "mcp-ide-04: setProjectServerChoice records approve, then reject, in local settings" {
