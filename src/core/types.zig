@@ -488,6 +488,14 @@ pub const ModelResponse = struct {
     text: []const u8,
     usage_input_tokens: usize,
     usage_output_tokens: usize,
+    /// Anthropic prompt-cache accounting, straight off the response's `usage`
+    /// object (`cache_read_input_tokens` / `cache_creation_input_tokens`).
+    /// `usage_input_tokens` EXCLUDES both, and they bill at different rates
+    /// (0.1x for a read, 1.25x for a write), so cost tracking that ignores them
+    /// understates a long cached session by the entire cache-write premium.
+    /// Zero for providers that report no cache usage.
+    usage_cache_read_tokens: usize = 0,
+    usage_cache_creation_tokens: usize = 0,
     /// JSON string of native tool_calls from the API response (OpenAI format).
     /// Empty string if the model returned no native tool calls.
     tool_calls_json: []const u8 = "",

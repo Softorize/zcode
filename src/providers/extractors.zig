@@ -64,6 +64,75 @@ pub fn extractTokenUsage(allocator: std.mem.Allocator, response_json: []const u8
     return .{};
 }
 
+/// Pull the authoritative token usage out of a RAW SSE / JSONL stream body.
+///
+/// Streaming providers report usage in frames, not in a single response object:
+/// Anthropic puts the prompt-side counts (including the cache read/creation
+/// split) on `message_start`'s nested `message.usage` and the final output count
+/// on `message_delta`'s top-level `usage`; OpenAI-compatible servers with
+/// `stream_options.include_usage` emit one trailing chunk with a top-level
+/// `usage`. The interactive path used to have no access to any of it -- the raw
+/// frames were discarded before it ran -- and fell back to a tokenizer
+/// estimate, which made `/cost`, the context meter and the budget cap guesses.
+///
+/// Fields are merged by maximum across frames: every one of these counters is
+/// monotonic within a single response (Anthropic's `message_start` reports
+/// `output_tokens: 1` and `message_delta` the final total), so the max is the
+/// final value and frame ordering does not matter. A counter no frame reported
+/// stays null, so the caller can tell "provider sent no usage" from "zero".
+pub fn extractSseTokenUsage(allocator: std.mem.Allocator, raw: []const u8) TokenUsage {
+    var out: TokenUsage = .{};
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        // SSE frames are `data: {...}`; Ollama-style JSONL is a bare object.
+        const data = if (std.mem.startsWith(u8, trimmed, "data:"))
+            std.mem.trim(u8, trimmed["data:".len..], " \t")
+        else
+            trimmed;
+        if (data.len == 0 or data[0] != '{') continue;
+        // Cheap pre-filter: the vast majority of frames are text deltas.
+        if (std.mem.indexOf(u8, data, "usage") == null) continue;
+
+        _ = arena.reset(.retain_capacity);
+        var parsed = parse_helpers.parseJsonBounded(std.json.Value, arena.allocator(), data) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const root = parsed.value.object;
+
+        mergeUsageFrom(root, &out);
+        // Anthropic `message_start` nests the real usage one level down.
+        if (root.get("message")) |msg| {
+            if (msg == .object) mergeUsageFrom(msg.object, &out);
+        }
+    }
+
+    return out;
+}
+
+fn mergeUsageFrom(obj: std.json.ObjectMap, out: *TokenUsage) void {
+    const usage = obj.get("usage") orelse return;
+    if (usage != .object) return;
+    var frame: TokenUsage = .{};
+    frame.input_tokens = getIntField(usage.object, "prompt_tokens") orelse getIntField(usage.object, "input_tokens");
+    frame.output_tokens = getIntField(usage.object, "completion_tokens") orelse getIntField(usage.object, "output_tokens");
+    extractAnthropicCacheFields(usage.object, &frame);
+    mergeMax(&out.input_tokens, frame.input_tokens);
+    mergeMax(&out.output_tokens, frame.output_tokens);
+    mergeMax(&out.cache_read_input_tokens, frame.cache_read_input_tokens);
+    mergeMax(&out.cache_creation_input_tokens, frame.cache_creation_input_tokens);
+    mergeMax(&out.web_search_requests, frame.web_search_requests);
+}
+
+fn mergeMax(dst: *?usize, src: ?usize) void {
+    const v = src orelse return;
+    dst.* = if (dst.*) |existing| @max(existing, v) else v;
+}
+
 /// Pull Anthropic cache-token and web-search counts out of a `usage` object.
 /// `cache_read_input_tokens` / `cache_creation_input_tokens` sit directly on
 /// the usage object; `web_search_requests` is nested under `server_tool_use`.
@@ -180,6 +249,19 @@ pub fn parseSseText(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
             defer allocator.free(piece);
             try out.writer().writeAll(piece);
         } else {
+            // A mid-stream `event: error` frame means the generation failed;
+            // it carries no text, so it used to fall into the
+            // "json payload without extractable text" bucket below and vanish.
+            // The turn then just ended short -- empty or truncated, with no
+            // indication of failure -- and none of the retry / fallback stack
+            // could react. Surface it as the typed error instead.
+            if (sseErrorFrameError(allocator, data)) |stream_err| {
+                std.log.warn("provider stream error frame ({s}): {s}", .{
+                    @errorName(stream_err),
+                    data[0..@min(data.len, 512)],
+                });
+                return stream_err;
+            }
             if (looksLikeJsonPayload(data)) {
                 saw_json_payload_without_text = true;
                 continue;
@@ -329,6 +411,78 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
     }
     out.writer().writeByte(']') catch {};
     return out.toOwnedSlice() catch allocator.dupe(u8, "") catch "";
+}
+
+/// Classify one SSE `data:` payload as a provider error frame, returning the
+/// typed error it maps to (or null when the payload is not an error frame).
+///
+/// Anthropic can abort a stream at any point with
+///   event: error
+///   data: {"type":"error","error":{"type":"overloaded_error","message":"..."}}
+/// and OpenAI-compatible gateways emit a bare `{"error":{...}}` frame for the
+/// same situation. Both arrive with HTTP 200 already on the wire, so the status
+/// check cannot catch them -- this is the only place the failure is visible.
+///
+/// The mapping targets the errors the retry stack already understands, so a
+/// mid-stream overload behaves exactly like a 529 (retry, then fallback_model)
+/// and a mid-stream rate limit exactly like a 429. Anything unrecognized
+/// becomes `error.StreamErrorEvent`: not retriable, but at least reported.
+///
+/// Pre-filters on the literal `"error"` before parsing, so the ordinary frames
+/// that dominate a stream cost one substring scan and no allocation.
+pub fn sseErrorFrameError(allocator: std.mem.Allocator, data: []const u8) ?anyerror {
+    if (data.len == 0 or data[0] != '{') return null;
+    if (std.mem.indexOf(u8, data, "\"error\"") == null) return null;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var parsed = parse_helpers.parseJsonBounded(std.json.Value, arena.allocator(), data) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const root = parsed.value.object;
+
+    // Anthropic: {"type":"error","error":{"type":"overloaded_error",...}}.
+    // Require either the top-level type marker or a populated `error` field, so
+    // a frame that merely carries `"error":null` (how some gateways mark
+    // success) is not mistaken for a failure.
+    const err_field = root.get("error");
+    const err_obj: ?std.json.ObjectMap = if (err_field) |e|
+        (if (e == .object) e.object else null)
+    else
+        null;
+    const has_error_payload = err_obj != null or
+        (if (err_field) |e| e == .string and e.string.len > 0 else false);
+    const typed_error_frame = if (root.get("type")) |t|
+        t == .string and std.mem.eql(u8, t.string, "error")
+    else
+        false;
+    if (!has_error_payload and !typed_error_frame) return null;
+
+    const err_type: []const u8 = if (err_obj) |o| blk: {
+        // Anthropic uses `error.type`; OpenAI-style gateways use `error.code`.
+        if (o.get("type")) |t| {
+            if (t == .string) break :blk t.string;
+        }
+        if (o.get("code")) |c| {
+            if (c == .string) break :blk c.string;
+        }
+        break :blk "";
+    } else "";
+
+    return mapSseErrorType(err_type);
+}
+
+fn mapSseErrorType(err_type: []const u8) anyerror {
+    if (std.mem.eql(u8, err_type, "overloaded_error")) return error.ServerOverloaded;
+    if (std.mem.eql(u8, err_type, "rate_limit_error") or
+        std.mem.eql(u8, err_type, "rate_limit_exceeded")) return error.RateLimited;
+    if (std.mem.eql(u8, err_type, "authentication_error") or
+        std.mem.eql(u8, err_type, "permission_error")) return error.AuthenticationFailed;
+    // `api_error` / `timeout_error` are Anthropic's transient server-side
+    // classes; HttpTransport is the retriable bucket in shouldRetryHttpError.
+    if (std.mem.eql(u8, err_type, "api_error") or
+        std.mem.eql(u8, err_type, "timeout_error")) return error.HttpTransport;
+    return error.StreamErrorEvent;
 }
 
 fn looksLikeJsonPayload(data: []const u8) bool {
@@ -877,6 +1031,98 @@ test "parseSseText returns empty for json payloads without extractable text" {
     defer allocator.free(parsed);
 
     try testing.expectEqualStrings("", parsed);
+}
+
+test "parseSseText surfaces a mid-stream Anthropic error frame as ServerOverloaded" {
+    // Anthropic aborts a 200 stream with `event: error`. The frame carries no
+    // text, so it used to be filed as "json payload without extractable text"
+    // and dropped: the turn ended with the partial preamble (or nothing) and
+    // no retry, fallback or user-visible failure. It must map onto the same
+    // typed error a 529 produces so the existing overload -> fallback_model
+    // path fires.
+    const allocator = testing.allocator;
+    const raw =
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Let me \"}}\n" ++
+        "\n" ++
+        "event: error\n" ++
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n";
+
+    try testing.expectError(error.ServerOverloaded, parseSseText(allocator, raw));
+}
+
+test "parseSseText maps stream error frames onto the retry stack's typed errors" {
+    const allocator = testing.allocator;
+    const cases = [_]struct { data: []const u8, expected: anyerror }{
+        .{ .data = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}", .expected = error.RateLimited },
+        .{ .data = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}", .expected = error.AuthenticationFailed },
+        .{ .data = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"internal\"}}", .expected = error.HttpTransport },
+        // OpenAI-compatible gateways send a bare error object with a `code`.
+        .{ .data = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}", .expected = error.RateLimited },
+        // Unrecognized class: still reported rather than silently swallowed.
+        .{ .data = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"nope\"}}", .expected = error.StreamErrorEvent },
+    };
+    for (cases) |c| {
+        const raw = try std.fmt.allocPrint(allocator, "data: {s}\n", .{c.data});
+        defer allocator.free(raw);
+        try testing.expectError(c.expected, parseSseText(allocator, raw));
+    }
+}
+
+test "sseErrorFrameError ignores ordinary frames" {
+    const allocator = testing.allocator;
+    // No `error` key at all.
+    try testing.expect(sseErrorFrameError(allocator, "{\"type\":\"message_stop\"}") == null);
+    // `error: null` is how some gateways mark success -- must not trip.
+    try testing.expect(sseErrorFrameError(allocator, "{\"error\":null,\"choices\":[]}") == null);
+    // The word appears only inside content, and the frame is not an error frame.
+    try testing.expect(sseErrorFrameError(allocator, "{\"choices\":[{\"delta\":{\"content\":\"an \\\"error\\\" occurred\"}}]}") == null);
+    // Not JSON at all.
+    try testing.expect(sseErrorFrameError(allocator, "[DONE]") == null);
+}
+
+test "extractSseTokenUsage reads real usage out of Anthropic stream frames" {
+    // The interactive path used to estimate token usage with the tokenizer
+    // because the raw frames were discarded before anything could read them,
+    // so /cost, the context meter and --max-budget-usd were all guesses and
+    // the cache read/creation split (which bills at 0.1x / 1.25x) was lost
+    // entirely. message_start carries the prompt side, message_delta the
+    // final output count.
+    const allocator = testing.allocator;
+    const raw =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":37,\"cache_read_input_tokens\":8192,\"cache_creation_input_tokens\":1024,\"output_tokens\":1}}}\n" ++
+        "\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n" ++
+        "\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":412}}\n";
+
+    const usage = extractSseTokenUsage(allocator, raw);
+    try testing.expectEqual(@as(?usize, 37), usage.input_tokens);
+    try testing.expectEqual(@as(?usize, 412), usage.output_tokens);
+    try testing.expectEqual(@as(?usize, 8192), usage.cache_read_input_tokens);
+    try testing.expectEqual(@as(?usize, 1024), usage.cache_creation_input_tokens);
+}
+
+test "extractSseTokenUsage reads an OpenAI include_usage trailer and stays null otherwise" {
+    const allocator = testing.allocator;
+    const openai =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n" ++
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5}}\n" ++
+        "data: [DONE]\n";
+    const usage = extractSseTokenUsage(allocator, openai);
+    try testing.expectEqual(@as(?usize, 11), usage.input_tokens);
+    try testing.expectEqual(@as(?usize, 5), usage.output_tokens);
+    // No cache fields on this provider: null, not a misleading zero.
+    try testing.expectEqual(@as(?usize, null), usage.cache_read_input_tokens);
+
+    // A stream with no usage frame at all leaves everything null so the caller
+    // knows to fall back to its estimate.
+    const none = extractSseTokenUsage(allocator, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n");
+    try testing.expectEqual(@as(?usize, null), none.input_tokens);
+    try testing.expectEqual(@as(?usize, null), none.output_tokens);
 }
 
 test "parseSseText keeps non-json token streams" {

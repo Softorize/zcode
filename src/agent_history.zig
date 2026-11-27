@@ -1066,6 +1066,13 @@ fn callWithAdapterOnce(
         }
     }
 
+    // Drop any frames stashed by an earlier round of THIS turn before handing
+    // control to the adapter. beginNewRequest only fires once per turn, and an
+    // adapter whose streamLive never reaches the curl transport (a `stream`
+    // vtable fallback, a mock) would otherwise leave the previous round's
+    // stash in place and we would re-parse its tool calls.
+    common.clearLastStreamRaw();
+
     const stream_text = adapter.streamLive(allocator, request, chunk_cb) catch |err| switch (err) {
         error.MissingApiKey => return err,
         // Do NOT silently fall back to a fresh non-streaming request on
@@ -1097,7 +1104,24 @@ fn callWithAdapterOnce(
     // produced no content (all thinking tokens, or content that our
     // extractor missed), the agent loop will notice an empty reply and
     // retry via its own visible logic.
-    //
+
+    // The bytes the adapter actually received. `streamLive` returns text that
+    // has ALREADY been through parseSseText, so the SSE frames -- and with them
+    // every native tool_use / delta.tool_calls block, the finish_reason and the
+    // reasoning deltas -- are gone from `stream_text`. Running the frame parsers
+    // over that extracted text found nothing, so on any provider with reliable
+    // native tools (anthropic/openai/openrouter/groq, where the JSON response
+    // contract is suppressed) EVERY interactive tool call was dropped: a
+    // tool-only turn arrived as empty text and burned the empty-response retry
+    // cascade, and a text+tool turn returned only the preamble while the agent
+    // narrated work it never performed. The transport stashes the raw body
+    // (common.lastStreamRaw) precisely so the frame parsers below run over the
+    // same bytes the text came from. Empty stash = a provider that never went
+    // through the streaming transport (or a `stream` vtable fallback); parsing
+    // the extracted text then is exactly the old behavior.
+    const raw_stream = common.lastStreamRaw();
+    const frames = if (raw_stream.len > 0) raw_stream else stream_text;
+
     // Detect truncation from TWO signals so auto-continue kicks in:
     //   1. An explicit `"finish_reason":"length"` in the raw SSE body
     //      (some providers emit it, most don't)
@@ -1108,21 +1132,39 @@ fn callWithAdapterOnce(
     // Without this the agent_runtime truncation_continuations branch
     // never fires for streaming responses and the user sees dangling
     // replies that only recover when they manually prompt "continue".
-    const stream_truncated = common.isStreamingResponseTruncated(stream_text) or
+    // Signal 1 reads the frames (that is where finish_reason lives); signal 2
+    // reads the visible text, since it judges the prose shape.
+    const stream_truncated = common.isStreamingResponseTruncated(frames) or
         common.looksLikeMidSentenceTruncation(stream_text);
 
     // Extract tool calls from the SSE stream. Both Anthropic's
     // content_block_start/input_json_delta and OpenAI's delta.tool_calls
     // patterns are handled. Previously tool calls in SSE were dropped
     // entirely, making streaming incompatible with native tool use.
-    const sse_tool_calls = common.parseSseToolCalls(allocator, stream_text);
-    const reasoning_text = @import("providers/extractors.zig").extractReasoningText(allocator, stream_text) catch try allocator.dupe(u8, "");
+    const sse_tool_calls = common.parseSseToolCalls(allocator, frames);
+    const reasoning_text = @import("providers/extractors.zig").extractReasoningText(allocator, frames) catch try allocator.dupe(u8, "");
+
+    // Real usage, when the provider sent it. The stream's `message_start` /
+    // `message_delta` frames carry the authoritative counts (input, output and
+    // the cache read/creation split); the tokenizer estimate is only a fallback
+    // for providers that stream no usage at all. Before this the interactive
+    // path always estimated -- and passed `stream_text` where the MODEL ID
+    // belongs, so even the estimate used the wrong tokenizer profile.
+    const stream_usage = common.extractStreamUsage(allocator, frames);
+    const est_input = tokenizer.estimateText(adapter.name, request.model, request.system_prompt) +
+        tokenizer.estimateText(adapter.name, request.model, request.prompt);
+    const est_output = tokenizer.estimateText(adapter.name, request.model, stream_text);
 
     const response = types.ModelResponse{
-        .raw = try allocator.dupe(u8, stream_text),
+        // The verbatim frames, not the extracted text: ZCODE_DEBUG_LLM records
+        // `raw` so stop_reason / content blocks can be inspected when a turn
+        // comes back empty, and the extracted text shows neither.
+        .raw = try allocator.dupe(u8, frames),
         .text = stream_text,
-        .usage_input_tokens = tokenizer.estimateText(adapter.name, request.model, request.system_prompt) + tokenizer.estimateText(adapter.name, request.model, request.prompt),
-        .usage_output_tokens = tokenizer.estimateText(adapter.name, stream_text, stream_text),
+        .usage_input_tokens = stream_usage.input_tokens orelse est_input,
+        .usage_output_tokens = stream_usage.output_tokens orelse est_output,
+        .usage_cache_read_tokens = stream_usage.cache_read_input_tokens orelse 0,
+        .usage_cache_creation_tokens = stream_usage.cache_creation_input_tokens orelse 0,
         .tool_calls_json = sse_tool_calls,
         .truncated = stream_truncated,
         .reasoning_text = reasoning_text,
@@ -2592,6 +2634,144 @@ test "callWithAdapter: fallback identical to active model does not swap" {
     const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
     try testing.expectError(error.ServerOverloaded, result);
     try testing.expect(fb_out == null);
+}
+
+// --- Interactive streaming (native tool-call recovery) ---
+//
+// A fake adapter that behaves exactly like a real one on the streaming path:
+// stream_live stashes the raw SSE frames where the curl transport stashes them
+// (common.setLastStreamRaw, via its test seam) and returns the
+// parseSseText-extracted text, which is all the vtable can carry. Its send()
+// deliberately fails so a regression that routes an interactive turn back to
+// the non-streaming path is loud instead of silently passing.
+//
+// Every other callWithAdapter test in this file sets `interactive_streaming =
+// false`, which is precisely why the dropped-tool-call bug survived: the
+// default interactive path (runInteractive passes interactive = true and
+// `interactive_streaming` defaults to true) was never exercised.
+const StreamingTestAdapter = struct {
+    sse: []const u8,
+
+    fn make(self: *StreamingTestAdapter) types.ProviderAdapter {
+        return .{ .name = "fake-stream", .ctx = @ptrCast(self), .vtable = &vtable };
+    }
+
+    const vtable = types.ProviderAdapter.VTable{
+        .deinit = deinitImpl,
+        .listModels = listModelsImpl,
+        .send = sendImpl,
+        .stream = streamImpl,
+        .healthcheck = healthcheckImpl,
+        .stream_live = streamLiveImpl,
+    };
+
+    fn deinitImpl(_: *anyopaque, _: std.mem.Allocator) void {}
+
+    fn listModelsImpl(_: *anyopaque, _: std.mem.Allocator) anyerror![]types.ModelInfo {
+        return &.{};
+    }
+
+    fn sendImpl(_: *anyopaque, _: std.mem.Allocator, _: types.ModelRequest) anyerror!types.ModelResponse {
+        return error.TestUnexpectedResult;
+    }
+
+    fn streamImpl(_: *anyopaque, _: std.mem.Allocator, _: types.ModelRequest) anyerror![]const u8 {
+        return error.TestUnexpectedResult;
+    }
+
+    fn streamLiveImpl(ctx: *anyopaque, allocator: std.mem.Allocator, _: types.ModelRequest, _: ?common.StreamChunkCallback) anyerror![]const u8 {
+        const self: *StreamingTestAdapter = @ptrCast(@alignCast(ctx));
+        common.setLastStreamRawForTest(self.sse);
+        return common.parseSseText(allocator, self.sse);
+    }
+
+    fn healthcheckImpl(_: *anyopaque, _: std.mem.Allocator) anyerror!void {}
+};
+
+test "callWithAdapterOnce: an interactive streaming turn keeps its native tool calls" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    // The shipped default, and the whole point of this test: with
+    // provider_caps.nativeToolsReliable providers the JSON tool contract is
+    // suppressed and the model answers with native tool_use blocks, so dropping
+    // them meant the agent narrated work it never performed.
+    cfg.interactive_streaming = true;
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+
+    const sse =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":51,\"cache_read_input_tokens\":4096,\"cache_creation_input_tokens\":128,\"output_tokens\":1}}}\n" ++
+        "\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n" ++
+        "\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Reading the file.\"}}\n" ++
+        "\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"Read\",\"input\":{}}}\n" ++
+        "\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/tmp/x.zig\\\"}\"}}\n" ++
+        "\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":77}}\n" ++
+        "\n" ++
+        "event: message_stop\n" ++
+        "data: {\"type\":\"message_stop\"}\n";
+
+    var fake = StreamingTestAdapter{ .sse = sse };
+    var adapter = fake.make();
+
+    const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+        alloc.free(response.tool_calls_json);
+        alloc.free(response.reasoning_text);
+    }
+
+    // The preamble is still the visible text ...
+    try testing.expectEqualStrings("Reading the file.", response.text);
+    // ... and the tool call survives, with its accumulated input_json_delta.
+    try testing.expect(response.tool_calls_json.len > 0);
+    try testing.expect(std.mem.indexOf(u8, response.tool_calls_json, "\"name\":\"Read\"") != null);
+    try testing.expect(std.mem.indexOf(u8, response.tool_calls_json, "/tmp/x.zig") != null);
+    // `raw` carries the frames, not the extracted text, so ZCODE_DEBUG_LLM can
+    // show stop_reason / content blocks when a turn looks empty.
+    try testing.expect(std.mem.indexOf(u8, response.raw, "message_stop") != null);
+    // The provider's own usage numbers replace the tokenizer estimate, cache
+    // split included -- these drive /cost and the budget cap.
+    try testing.expectEqual(@as(usize, 51), response.usage_input_tokens);
+    try testing.expectEqual(@as(usize, 77), response.usage_output_tokens);
+    try testing.expectEqual(@as(usize, 4096), response.usage_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 128), response.usage_cache_creation_tokens);
+}
+
+test "callWithAdapterOnce: a non-interactive turn ignores a stale stream stash" {
+    // The stash is process-global, so a non-streaming turn must not inherit
+    // tool calls from whatever streamed last.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    common.setLastStreamRawForTest(
+        "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"Bash\"}}\n",
+    );
+    defer common.beginNewRequest();
+
+    var fake = FallbackTestAdapter{ .script = &.{} };
+    var adapter = fake.make();
+
+    const response = try callWithAdapterOnce(alloc, &cfg, false, null, &adapter, fallbackTestRequest());
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expectEqualStrings("ok", response.text);
+    try testing.expectEqualStrings("", response.tool_calls_json);
 }
 
 test "reactiveKeepWindow drops more aggressively on a large overflow" {

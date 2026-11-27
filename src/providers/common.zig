@@ -21,6 +21,9 @@ pub const CancelReason = cancel_reason_mod.CancelReason;
 // Re-export response parsing functions from extractors.zig
 pub const TokenUsage = extractors.TokenUsage;
 pub const extractTokenUsage = extractors.extractTokenUsage;
+/// Usage counters read off a RAW SSE body (the streaming path's authoritative
+/// numbers; `extractTokenUsage` only understands a single response object).
+pub const extractStreamUsage = extractors.extractSseTokenUsage;
 pub const parseSseText = extractors.parseSseText;
 pub const parseSseToolCalls = extractors.parseSseToolCalls;
 pub const extractFirstText = extractors.extractFirstText;
@@ -148,6 +151,58 @@ fn clearLastErrorBody() void {
 pub fn deinitRequestGlobals() void {
     clearLastResponseHeaders();
     clearLastErrorBody();
+    clearLastStreamRaw();
+}
+
+/// The verbatim bytes of the most recent streaming response body -- the SSE /
+/// JSONL frames exactly as they came off the wire, with curl's status marker
+/// stripped.
+///
+/// Why this exists: `ProviderAdapter.streamLive` returns a single `[]const u8`,
+/// and every adapter fills it with `parseSseText`-extracted *text*. The frames
+/// carrying native `tool_use` / `delta.tool_calls` blocks are gone by the time
+/// the interactive path in `agent_history.callWithAdapterOnce` sees the result,
+/// so its `parseSseToolCalls` call found nothing and every native tool call on
+/// an interactive turn was silently dropped. The vtable signature cannot carry
+/// both halves, so the raw body is stashed here by the two functions that own
+/// it and read back with `lastStreamRaw()` immediately after streamLive returns.
+///
+/// Duped with `rt.gpa`, NOT the caller's allocator: the caller is frequently a
+/// per-turn arena that is torn down long before the next stash replaces this
+/// one, which would turn the free below into a use-after-free of dead arena
+/// state. Bounded by the streaming path's `max_stream_bytes` cap. Single
+/// threaded w.r.t. a top-level model call (one curl in flight at a time), so no
+/// lock is needed. Cleared by `beginNewRequest` and at the start of each
+/// streaming call so a stale body can never be read as this turn's frames.
+var last_stream_raw: []const u8 = "";
+
+fn setLastStreamRaw(raw: []const u8) void {
+    clearLastStreamRaw();
+    // Best-effort: on OOM the stash stays empty and the interactive path falls
+    // back to the extracted text, i.e. exactly the old (tool-call-less)
+    // behavior rather than a failed turn.
+    last_stream_raw = rt.gpa.dupe(u8, raw) catch "";
+}
+
+/// The raw streamed body of the most recent streaming call, or an empty slice
+/// when none has been captured this turn. Borrowed; valid until the next
+/// `setLastStreamRaw` / `clearLastStreamRaw` call.
+pub fn lastStreamRaw() []const u8 {
+    return last_stream_raw;
+}
+
+pub fn clearLastStreamRaw() void {
+    if (last_stream_raw.len > 0) rt.gpa.free(last_stream_raw);
+    last_stream_raw = "";
+}
+
+/// Test-only seam: stash a raw streamed body as if a live streaming call had
+/// just produced it, so the fake-adapter tests in agent_history.zig can drive
+/// the interactive streaming path (native tool-call recovery) without a live
+/// provider. Production code sets this from `callHttpStreamingWithPolicy` /
+/// `callHttpJsonStream`; this wrapper only widens visibility for tests.
+pub fn setLastStreamRawForTest(raw: []const u8) void {
+    setLastStreamRaw(raw);
 }
 
 const is_windows = @import("builtin").os.tag == .windows;
@@ -177,6 +232,9 @@ pub fn beginNewRequest() void {
     // Likewise drop any stale error body so a prior turn's "prompt is too
     // long" text cannot mis-size this turn's reactive reduction.
     clearLastErrorBody();
+    // And the previous turn's streamed frames, so a turn whose provider never
+    // reaches the streaming path cannot recover tool calls from stale bytes.
+    clearLastStreamRaw();
 }
 
 /// Return true if the user has asked to cancel the current request.
@@ -658,28 +716,31 @@ pub fn callHttpStreamingWithPolicy(
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.UrlPolicyDenied,
     }
 
-    // Use curl for streaming since std.http.Client.fetch() buffers everything.
-    // The tools/http.zig module already uses curl as a pattern.
-    var argv = std.array_list.Managed([]const u8).init(allocator);
-    defer argv.deinit();
+    // A stale raw body from an earlier turn must never be mistaken for this
+    // request's frames: `agent_history.callWithAdapterOnce` reads the stash
+    // right after streamLive returns and cannot tell the two apart.
+    clearLastStreamRaw();
 
-    try argv.append("curl");
-    try argv.append("--no-buffer");
-    try argv.append("-sS");
-    try argv.append("-X");
-    try argv.append("POST");
-    try argv.append("-H");
-    try argv.append("Content-Type: application/json");
+    // Write the request body, the URL and every header (Authorization / api-key
+    // among them) to private 0600 tempfiles and hand curl a `-K` config, exactly
+    // like the non-streaming callHttpWithHeadersAndPolicy path. Previously the
+    // streaming path put the API key AND the entire prompt on curl's argv, where
+    // `ps auxww` / /proc/<pid>/cmdline exposed both to every process running as
+    // the same user -- and a prompt past the ~128 KiB ARG_MAX ceiling failed to
+    // spawn at all (E2BIG). writeCurlRequestFiles supplies the
+    // `Content-Type: application/json` default for POST, so the old explicit
+    // `-H` for it is no longer needed.
+    const secrets = try writeCurlRequestFiles(allocator, "POST", url, headers, body, .POST);
+    defer secrets.cleanup(allocator);
 
-    // Add custom headers
-    for (headers) |h| {
-        try argv.append("-H");
-        try argv.append(h);
-    }
-
-    if (body) |b| {
-        try argv.append("-d");
-        try argv.append(b);
+    // Dump inbound response headers to a private 0600 tempfile (same rationale
+    // as the non-streaming path: never `-D -`, which would interleave headers
+    // with the streamed body). Read only on the >= 400 path, where the retry
+    // stack needs `retry-after` / `x-should-retry`.
+    const header_dump_path = try uniqueTempPath(allocator, "zcode-http-hdr", ".hdr");
+    defer {
+        std.Io.Dir.deleteFileAbsolute(rt.io, header_dump_path) catch {};
+        allocator.free(header_dump_path);
     }
 
     // Timeout in seconds (round up). Same overflow guard as the
@@ -689,21 +750,59 @@ pub fn callHttpStreamingWithPolicy(
     // streaming sessions instead of the long wait the operator
     // asked for, plus the streaming path has no `@max(1, ...)`
     // safety on the cur output so the wrap could even produce a 0.
-    var timeout_buf: [16]u8 = undefined;
+    var stall_buf: [16]u8 = undefined;
     // Cap at one hour. Provider HTTP calls take seconds, not hours;
     // a u32::max value (~50 days) is operator misconfiguration. Cap
     // chosen well within u32 to keep the `+ 999` add safe.
     const ONE_HOUR_MS: u32 = 60 * 60 * 1000;
     const safe_timeout_ms: u32 = if (timeout_ms > ONE_HOUR_MS) ONE_HOUR_MS else timeout_ms;
     const timeout_secs = @max(@as(u32, 1), (safe_timeout_ms + 999) / 1000);
-    const timeout_str = std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_secs}) catch "60";
-    try argv.append("--max-time");
-    try argv.append(timeout_str);
+    // `provider_timeout_ms` is a *stall* budget on the streaming path, not a
+    // total-transfer budget. `--max-time` bounds the whole transfer, so a long
+    // but perfectly healthy generation (a big refactor, a 60s reasoning burst)
+    // was killed mid-stream once it outlived the configured timeout, and the
+    // user lost everything already on screen. `--speed-time` + `--speed-limit`
+    // instead abort only when the connection produces less than a byte per
+    // second for the whole window -- i.e. when the provider has actually gone
+    // quiet -- which is what the operator means by "timeout" here.
+    const stall_str = std.fmt.bufPrint(&stall_buf, "{d}", .{timeout_secs}) catch "60";
+    var ceiling_buf: [16]u8 = undefined;
+    // Absolute ceiling so a provider that dribbles one byte per second forever
+    // cannot pin a curl (and its pipe reader) for the life of the process.
+    // Deliberately generous: 10x the stall budget, never under 30 minutes and
+    // never over 6 hours. Saturating multiply -- timeout_secs is already capped
+    // at one hour, but keep the arithmetic total.
+    const ceiling_secs: u32 = @min(@max(timeout_secs *| 10, 30 * 60), 6 * 60 * 60);
+    const ceiling_str = std.fmt.bufPrint(&ceiling_buf, "{d}", .{ceiling_secs}) catch "1800";
 
-    try argv.append(url);
+    var connect_timeout_buf: [16]u8 = undefined;
+    const connect_timeout_secs = @max(@as(u32, 1), @min(timeout_secs, 10));
+    const connect_timeout_str = std.fmt.bufPrint(&connect_timeout_buf, "{d}", .{connect_timeout_secs}) catch "10";
+
+    // Use curl for streaming since std.http.Client.fetch() buffers everything.
+    // The tools/http.zig module already uses curl as a pattern.
+    //
+    // `--write-out` appends the status marker to stdout after the transfer so
+    // the streamed body can be split from the HTTP status; without it a 401 /
+    // 429 / 529 error payload was returned as the assistant's reply and
+    // appended to history, and none of mapHttpStatusError / retry-after /
+    // fallback_model / the circuit breaker could ever fire on this path.
+    //
+    // `--max-redirs` / `--proto-redir` bound redirect handling. This path does
+    // not pass `-L`, but curl still reads ~/.curlrc, so an operator (or a
+    // hostile one) who enabled `location` there must not be able to bounce a
+    // request carrying the API key through an unbounded chain or downgrade it
+    // to plaintext http:// on the way.
+    const argv = streamingCurlArgv(
+        secrets.config_path,
+        header_dump_path,
+        connect_timeout_str,
+        stall_str,
+        ceiling_str,
+    );
 
     var child = try std.process.spawn(rt.io, .{
-        .argv = argv.items,
+        .argv = &argv,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -824,20 +923,136 @@ pub fn callHttpStreamingWithPolicy(
     // happens AFTER wait() using a non-blocking read so it cannot
     // block even if there is no data.
     const term = child.wait(rt.io) catch return error.HttpTransport;
-    switch (term) {
-        .exited => |code| {
-            if (code != 0) {
-                // No stderr here (reading it after the stdout loop was a deadlock
-                // hazard, see the comment above), so classify by exit code alone.
-                const classified = classifyCurlExit(code, "");
-                std.log.warn("streaming request failed (curl exit {d} -> {s}): {s}", .{ code, @errorName(classified), url });
-                return classified;
-            }
-        },
+    const exit_code: u8 = switch (term) {
+        .exited => |code| code,
         else => return error.HttpTransport,
+    };
+
+    switch (classifyStreamResult(exit_code, result_buf.items())) {
+        .transport => |err| {
+            std.log.warn("streaming request failed (curl exit {d} -> {s}): {s}", .{ exit_code, @errorName(err), url });
+            return err;
+        },
+        .http_error => |e| {
+            // Same treatment as the non-streaming path: reduce CDN HTML error
+            // pages to their title before logging and substring classification.
+            const sanitized = sanitizeHtmlPayload(e.body);
+            if (sanitized.len > 0) {
+                const preview_len = @min(sanitized.len, 512);
+                std.log.warn("HTTP {d} from {s}: {s}", .{ e.status_code, url, sanitized[0..preview_len] });
+            } else if (e.body.len > 0) {
+                std.log.warn("HTTP {d} from {s}: (HTML error page with no usable title)", .{ e.status_code, url });
+            }
+            // Feed the same stashes the non-streaming path fills so the retry
+            // stack works identically here: headers for retry-after /
+            // x-should-retry, body for the reactive-compaction token gap.
+            setLastResponseHeaders(allocator, readAndParseHeaderDump(allocator, header_dump_path));
+            setLastErrorBody(allocator, sanitized);
+            return mapHttpStatusError(e.status_code, sanitized);
+        },
+        .partial => |partial_body| {
+            std.log.warn("streaming response stalled after {d} bytes (curl exit {d}), keeping partial output: {s}", .{ partial_body.len, exit_code, url });
+            setLastStreamRaw(partial_body);
+            return allocator.dupe(u8, partial_body);
+        },
+        .ok => |stream_body| {
+            // Stash the verbatim frames so the interactive path can recover
+            // native tool calls from the same bytes the text came from.
+            setLastStreamRaw(stream_body);
+            return allocator.dupe(u8, stream_body);
+        },
+    }
+}
+
+/// The streaming curl's complete argv. Split out of
+/// `callHttpStreamingWithPolicy` and kept pure so the invariant that matters
+/// -- no credential, no URL and no prompt byte ever reaches argv, where
+/// `ps auxww` / /proc/<pid>/cmdline would publish it to every process running
+/// as this user -- is enforced by a unit test instead of by code review. All
+/// secret-bearing values travel through the 0600 `-K` config file instead.
+pub fn streamingCurlArgv(
+    config_path: []const u8,
+    header_dump_path: []const u8,
+    connect_timeout_str: []const u8,
+    stall_str: []const u8,
+    ceiling_str: []const u8,
+) [21][]const u8 {
+    return .{
+        "curl",
+        "--no-buffer",
+        "-sS",
+        "-K",
+        config_path,
+        "-D",
+        header_dump_path,
+        "--write-out",
+        stream_status_marker ++ "%{http_code}",
+        "--connect-timeout",
+        connect_timeout_str,
+        "--speed-limit",
+        "1",
+        "--speed-time",
+        stall_str,
+        "--max-time",
+        ceiling_str,
+        "--max-redirs",
+        "3",
+        "--proto-redir",
+        "=https",
+    };
+}
+
+/// The marker curl's `--write-out` appends to the streamed stdout so the HTTP
+/// status can be recovered from a body we consumed incrementally. Same shape as
+/// the non-streaming path's marker, and deliberately the same literal so
+/// `parseCurlResponseWithStatus` can be shared.
+pub const stream_status_marker = "\n__ZCODE_HTTP_STATUS__:";
+
+/// What a finished streaming curl produced, decided purely from its exit code
+/// and the bytes it wrote. Pure so the status/partial/transport policy is unit
+/// testable without spawning curl (same rationale as `classifyCurlExit`); all
+/// slices borrow from `stdout_bytes`.
+pub const StreamResult = union(enum) {
+    /// Transfer completed with a status below 400 (or no marker at all, e.g. a
+    /// caller that did not pass `--write-out`). Body has the marker stripped.
+    ok: []const u8,
+    /// curl gave up mid-transfer (exit 28: stalled below `--speed-limit` for
+    /// the whole `--speed-time` window, or past the absolute `--max-time`
+    /// ceiling) but frames had already arrived.
+    partial: []const u8,
+    /// The provider answered with a >= 400 status; `body` is its error payload.
+    http_error: struct { status_code: u16, body: []const u8 },
+    /// curl failed independently of any HTTP status (DNS, refused, TLS, ...).
+    transport: anyerror,
+};
+
+pub fn classifyStreamResult(exit_code: u8, stdout_bytes: []const u8) StreamResult {
+    // curl still emits the --write-out marker when the transfer fails, so strip
+    // it first and reason about the real body in every branch below.
+    var body = stdout_bytes;
+    var status: ?u16 = null;
+    if (parseCurlResponseWithStatus(stdout_bytes, stream_status_marker)) |parsed| {
+        body = parsed.body;
+        // A failed transfer reports http_code 000; that is not a status.
+        if (parsed.status_code != 0) status = parsed.status_code;
     }
 
-    return allocator.dupe(u8, result_buf.items());
+    if (exit_code != 0) {
+        // Exit 28 now means "the stream went quiet", not "the response took too
+        // long" -- everything already received is valid SSE, and throwing it
+        // away loses a partial answer the user watched arrive. Hand it back and
+        // let the agent loop's truncation-continuation path take over. An empty
+        // partial carries nothing, so surface the timeout instead.
+        if (exit_code == 28 and body.len > 0) return .{ .partial = body };
+        // No stderr here (reading it after the stdout loop was a deadlock
+        // hazard, see callHttpStreamingWithPolicy), so classify by code alone.
+        return .{ .transport = classifyCurlExit(exit_code, "") };
+    }
+
+    if (status) |code| {
+        if (code >= 400) return .{ .http_error = .{ .status_code = code, .body = body } };
+    }
+    return .{ .ok = body };
 }
 
 pub fn callHttpJsonStreamWithCallback(
@@ -1460,6 +1675,11 @@ pub fn callHttpJsonStream(
     const raw = try callHttpJson(allocator, url, headers, body, timeout_ms);
     defer allocator.free(raw);
 
+    // Stash the frames for the same reason callHttpStreamingWithPolicy does:
+    // an interactive turn whose reporter exposes no chunk callback still routes
+    // streamLive through here, and its native tool calls only exist in the raw
+    // SSE that parseSseText is about to collapse into plain text.
+    setLastStreamRaw(raw);
     return parseSseText(allocator, raw);
 }
 
@@ -1946,6 +2166,117 @@ test "extractCurrentUserTurn finds USER section" {
 test "extractCurrentUserTurn returns full prompt when no markers" {
     const prompt = "just a plain prompt";
     try testing.expectEqualStrings(prompt, extractCurrentUserTurn(prompt));
+}
+
+test "the streaming curl argv carries no credential, url or prompt byte" {
+    // The regression: the streaming path used to append `-H <header>` for every
+    // provider header and `-d <body>`, so the API key AND the whole prompt were
+    // visible in `ps auxww` / /proc/<pid>/cmdline to any process running as this
+    // user -- and a prompt past the per-argument ARG_MAX ceiling failed to spawn
+    // at all. Everything secret now travels through the 0600 `-K` config file.
+    const allocator = testing.allocator;
+    const url = "https://api.anthropic.com/v1/messages";
+    const secret = "sk-ant-TESTKEYDONOTUSE";
+    const headers = [_][]const u8{
+        "x-api-key: " ++ secret,
+        "anthropic-version: 2023-06-01",
+    };
+    const body = "{\"model\":\"claude-sonnet-4-6\",\"messages\":[{\"role\":\"user\",\"content\":\"SECRET_PROMPT_TEXT\"}]}";
+
+    const secrets = try writeCurlRequestFiles(allocator, "POST", url, &headers, body, .POST);
+    defer secrets.cleanup(allocator);
+
+    const argv = streamingCurlArgv(secrets.config_path, "/tmp/zcode-test.hdr", "10", "60", "1800");
+    for (argv) |arg| {
+        try testing.expect(std.mem.indexOf(u8, arg, secret) == null);
+        try testing.expect(std.mem.indexOf(u8, arg, "x-api-key") == null);
+        try testing.expect(std.mem.indexOf(u8, arg, "uthorization") == null);
+        try testing.expect(std.mem.indexOf(u8, arg, "SECRET_PROMPT_TEXT") == null);
+        try testing.expect(std.mem.indexOf(u8, arg, url) == null);
+        // The body never reaches argv either -- not inline, and not as a `-d`.
+        try testing.expect(!std.mem.eql(u8, arg, "-d"));
+        try testing.expect(!std.mem.eql(u8, arg, "--data"));
+        try testing.expect(!std.mem.eql(u8, arg, "-H"));
+    }
+    // ... and the config file is where the header actually went.
+    const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+    defer allocator.free(conf);
+    try testing.expect(std.mem.indexOf(u8, conf, "header = \"x-api-key: " ++ secret ++ "\"") != null);
+}
+
+test "classifyStreamResult strips the status marker and passes a 2xx body through" {
+    const stdout = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\ndata: [DONE]\n" ++
+        stream_status_marker ++ "200";
+    switch (classifyStreamResult(0, stdout)) {
+        .ok => |body| try testing.expectEqualStrings(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\ndata: [DONE]\n",
+            body,
+        ),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "classifyStreamResult routes a >= 400 stream body to http_error" {
+    // The regression this locks down: the streaming path used to return the
+    // 401/429/529 error payload to the caller as the assistant's reply (and
+    // append it to conversation history) because it never looked at the status.
+    // Every retry/fallback/circuit-breaker branch keys off the mapped error, so
+    // the status has to survive the streamed body.
+    const stdout = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}" ++
+        stream_status_marker ++ "429";
+    switch (classifyStreamResult(0, stdout)) {
+        .http_error => |e| {
+            try testing.expectEqual(@as(u16, 429), e.status_code);
+            try testing.expectEqualStrings("{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}", e.body);
+            try testing.expect(mapHttpStatusError(e.status_code, e.body) == error.RateLimited);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "classifyStreamResult keeps partial output when the stream stalls" {
+    // curl exit 28 under --speed-time/--max-time means the stream went quiet,
+    // not that the answer was invalid: the frames already received are still
+    // usable, so they must come back instead of being thrown away as an error.
+    const stalled = "data: {\"choices\":[{\"delta\":{\"content\":\"half an ans\"}}]}\n" ++
+        stream_status_marker ++ "000";
+    switch (classifyStreamResult(28, stalled)) {
+        .partial => |body| try testing.expectEqualStrings(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half an ans\"}}]}\n",
+            body,
+        ),
+        else => return error.TestUnexpectedResult,
+    }
+    // Nothing received at all: there is no partial answer to salvage, so the
+    // timeout is surfaced as before.
+    switch (classifyStreamResult(28, stream_status_marker ++ "000")) {
+        .transport => |err| try testing.expect(err == error.ConnectionTimeout),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "classifyStreamResult reports non-timeout curl failures as transport errors" {
+    switch (classifyStreamResult(6, "")) {
+        .transport => |err| try testing.expect(err == error.DnsResolutionFailed),
+        else => return error.TestUnexpectedResult,
+    }
+    // A marker-less stream (no --write-out, e.g. an old-style caller) is still
+    // handed back verbatim rather than being treated as a failure.
+    switch (classifyStreamResult(0, "data: hello\n")) {
+        .ok => |body| try testing.expectEqualStrings("data: hello\n", body),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "lastStreamRaw hands the verbatim frames to the interactive path" {
+    // The stash is what lets agent_history run parseSseToolCalls over the same
+    // bytes the text came from; beginNewRequest must drop it so one turn's
+    // frames can never be read as the next turn's.
+    const frames = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"Read\"}}\n";
+    setLastStreamRawForTest(frames);
+    try testing.expectEqualStrings(frames, lastStreamRaw());
+    beginNewRequest();
+    try testing.expectEqualStrings("", lastStreamRaw());
 }
 
 test "mapHttpStatusError classifies overloaded as ServerOverloaded" {
