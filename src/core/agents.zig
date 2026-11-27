@@ -351,6 +351,16 @@ pub fn renderDetail(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []c
     return out.toOwnedSlice();
 }
 
+/// Wrap an agent's `hooks:` frontmatter (a bare hooks map, as stored in
+/// `hooks_json`) in the settings.json envelope `hook_config.parse` expects, so
+/// the agent's hooks can be registered as session hooks. Returns null when the
+/// agent declares none. Caller owns the result. Mirrors
+/// `skill_types.hooksSettingsJson` for the skill side.
+pub fn hooksSettingsJson(allocator: std.mem.Allocator, spec: *const AgentSpec) !?[]u8 {
+    if (spec.hooks_json.len == 0) return null;
+    return try std.fmt.allocPrint(allocator, "{{\"hooks\":{s}}}", .{spec.hooks_json});
+}
+
 pub fn allowsAllTools(agent: *const AgentSpec) bool {
     if (agent.tools.len == 0) return false;
     for (agent.tools) |tool| {

@@ -866,6 +866,13 @@ pub const AgentRuntime = struct {
     preferred_language: []u8,
     max_tool_rounds_override: ?usize,
     active_agent: ?agents_mod.AgentSpec,
+    /// Session-hook registry mark taken just before the active agent's
+    /// `hooks:` frontmatter was registered, so activating another agent (or
+    /// clearing the agent) rolls those hooks back instead of leaving every
+    /// agent ever activated firing for the rest of the session. Null when no
+    /// agent hooks are currently registered. Same LIFO discipline as
+    /// `registerSkillHooks`.
+    agent_hooks_mark: ?usize = null,
     agent_previous_provider: ?[]u8,
     agent_previous_model: ?[]u8,
     /// Per-session reasoning effort override, set via /effort. `.auto`
@@ -1461,15 +1468,68 @@ pub const AgentRuntime = struct {
         const msg = try agent_history.activateAgentByNameImpl(self.allocator, self.cwd, raw_name, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model, &self.permission_rules);
         // Apply the agent's frontmatter effort / maxTurns overrides
         // (swarm-tasks-12). Best-effort: an empty/unparseable value leaves the
-        // session default untouched. mcpServers / hooks / skills / permissionMode
-        // application are wired separately.
+        // session default untouched. mcpServers / permissionMode application
+        // are wired separately.
         if (self.active_agent) |spec| {
             if (spec.effort.len > 0) {
                 if (types.ReasoningEffort.fromString(spec.effort)) |eff| self.reasoning_effort = eff;
             }
             if (spec.max_turns) |mt| self.max_tool_rounds_override = mt;
+            self.registerAgentHooks(&spec);
+            warnUnwiredAgentFrontmatter(&spec);
         }
         return msg;
+    }
+
+    /// Register the active agent's `hooks:` frontmatter as session hooks, with
+    /// agent event remapping (`Stop` -> `SubagentStop`, so an agent's stop hook
+    /// does not fire on the top-level Stop).
+    ///
+    /// `AgentSpec.hooks_json` was parsed, cloned and freed but never consumed:
+    /// the `.agent` arm of `session_hooks.FrontmatterKind` had no caller at all,
+    /// so an agent's hooks silently never ran. Any previously-registered agent
+    /// hooks are rolled back first, so switching agents mid-session replaces
+    /// them rather than accumulating them. Best-effort: a malformed hooks block
+    /// leaves the registry untouched rather than failing the activation.
+    fn registerAgentHooks(self: *AgentRuntime, spec: *const agents_mod.AgentSpec) void {
+        const session_hooks = @import("core/session_hooks.zig");
+        const hook_config = @import("core/hook_config.zig");
+
+        if (self.agent_hooks_mark) |mark| {
+            session_hooks.instance.restoreCount(mark);
+            self.agent_hooks_mark = null;
+        }
+        const settings = (agents_mod.hooksSettingsJson(self.allocator, spec) catch return) orelse return;
+        defer self.allocator.free(settings);
+
+        var parsed = hook_config.parse(self.allocator, settings) catch return;
+        defer parsed.deinit();
+        if (parsed.defs.len == 0) return;
+
+        const mark = session_hooks.instance.markCount();
+        // The registry deep-copies each def's strings, so `parsed` can be freed
+        // immediately after.
+        session_hooks.registerFrontmatter(self.allocator, .agent, parsed.defs) catch return;
+        self.agent_hooks_mark = mark;
+    }
+
+    /// Say so when an agent declares frontmatter zcode parses but does not act
+    /// on yet. A field that is read, cloned, freed and ignored is worse than an
+    /// unsupported one: the author has no way to tell. Both of these are
+    /// reported as gaps rather than silently dropped.
+    fn warnUnwiredAgentFrontmatter(spec: *const agents_mod.AgentSpec) void {
+        if (spec.skills.len > 0) {
+            std_io.stderrWriter().print(
+                "zcode: warning: agent '{s}' declares skills: -- zcode does not preload agent skills yet, so the field has no effect.\n",
+                .{spec.name},
+            ) catch {};
+        }
+        if (spec.memory.len > 0) {
+            std_io.stderrWriter().print(
+                "zcode: warning: agent '{s}' declares memory: '{s}' -- zcode has no agent-memory scopes yet, so the field has no effect.\n",
+                .{ spec.name, spec.memory },
+            ) catch {};
+        }
     }
 
     /// Strict variant for CLI `--agent <name>`: returns
@@ -1491,6 +1551,12 @@ pub const AgentRuntime = struct {
     }
 
     pub fn clearActiveAgent(self: *AgentRuntime) ![]u8 {
+        // The agent's frontmatter hooks go with it: leaving them registered
+        // would keep running an agent's hooks after the user switched away.
+        if (self.agent_hooks_mark) |mark| {
+            @import("core/session_hooks.zig").instance.restoreCount(mark);
+            self.agent_hooks_mark = null;
+        }
         return agent_history.clearActiveAgentImpl(self.allocator, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model);
     }
 
@@ -8020,6 +8086,77 @@ test "skills-11: inline skill registers its frontmatter hooks on invocation" {
     try testing.expectEqual(hook_event_mod.Event.pre_tool_use, registered[0].event);
     try testing.expectEqualStrings("Bash(*)", registered[0].matcher);
     try testing.expectEqualStrings("echo SKILL_HOOK_SENTINEL", registered[0].body);
+}
+
+// An agent's `hooks:` frontmatter was parsed, cloned and freed but never
+// consumed: the `.agent` arm of `session_hooks.FrontmatterKind`, including its
+// `Stop` -> `SubagentStop` remap, had no caller, so an agent's hooks silently
+// never ran. Same HOME-pinning + harness pattern as the skills-11 test above.
+test "agent frontmatter hooks register on activation, remap Stop, and roll back" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const session_hooks = @import("core/session_hooks.zig");
+    const hook_event_mod = @import("core/hook_event.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    session_hooks.instance.clearSession();
+    defer session_hooks.instance.clearSession();
+
+    // A workspace agent declaring a Stop hook. `skills: []` is declared too, to
+    // exercise the "parsed but not wired" warning path.
+    try skillGuardWriteFile(tmp.dir, ".zcode/agents/guard.json",
+        \\{
+        \\  "name": "guard",
+        \\  "prompt": "guarding",
+        \\  "skills": ["tdd"],
+        \\  "hooks": {"Stop":[{"matcher":"*","hooks":[{"type":"command","command":"echo AGENT_HOOK_SENTINEL"}]}]}
+        \\}
+    );
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    try testing.expectEqual(@as(usize, 0), session_hooks.instance.all().len);
+
+    const msg = try h.runtime.activateAgentByName("guard");
+    alloc.free(msg);
+    try testing.expect(h.runtime.active_agent != null);
+
+    const registered = session_hooks.instance.all();
+    try testing.expectEqual(@as(usize, 1), registered.len);
+    // An agent's `Stop` hook fires on the SUB-agent's stop, not the top-level
+    // Stop -- the remap the dead `.agent` arm carried.
+    try testing.expectEqual(hook_event_mod.Event.subagent_stop, registered[0].event);
+    try testing.expectEqualStrings("echo AGENT_HOOK_SENTINEL", registered[0].body);
+
+    // Switching away takes the agent's hooks with it, rather than leaving every
+    // agent ever activated firing for the rest of the session.
+    const cleared = try h.runtime.clearActiveAgent();
+    alloc.free(cleared);
+    try testing.expectEqual(@as(usize, 0), session_hooks.instance.all().len);
 }
 
 // bundled-skills-03/17: allowed-tools/disallowed-tools are enforced by the run
