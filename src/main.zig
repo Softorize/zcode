@@ -340,6 +340,29 @@ comptime {
     _ = @import("core/import_agent_config.zig");
 }
 
+const RETENTION_SUMMARY_FMT = "session retention: deleted={d} errors={d} dirs_scanned={d} retention_days={d}";
+
+const RetentionLogLevel = enum { info, warn };
+
+/// What to log, if anything, after a session-retention sweep.
+///
+/// sessions-memory-04: the summary used to be gated on
+/// `deleted > 0 or errors > 0`, which hid the one state the
+/// `dirs_scanned` counter was added to expose -- a sweep that deleted
+/// nothing, errored on nothing, and looked in no directory at all.
+///
+///   * `dirs_scanned == 0` is reported unconditionally, at warn level: the
+///     user asked for retention, nothing was swept, and no directory was
+///     even readable. `Store.init` creates `sessions_dir`, so this cannot
+///     happen on a healthy install.
+///   * under verbose, every sweep reports, including the all-zeroes one.
+///   * otherwise nothing: a successful prune is not news.
+fn retentionSweepLogLevel(verbose: bool, result: session_store.Store.CleanupResult) ?RetentionLogLevel {
+    if (result.dirs_scanned == 0) return .warn;
+    if (verbose) return .info;
+    return null;
+}
+
 fn verboseLogsEnabled(opts: *const cli.CliOptions) bool {
     if (opts.verbose) return true;
     // Centralised in core/env.zig so this stays consistent with every
@@ -1365,11 +1388,19 @@ pub fn main(init: std.process.Init) !void {
             std.log.warn("session retention sweep failed: {s}", .{@errorName(err)});
             break :blk session_store.Store.CleanupResult{};
         };
-        if (verboseLogsEnabled(&opts) and (cleanup_result.deleted > 0 or cleanup_result.errors > 0)) {
-            std.log.info(
-                "session retention: deleted={d} errors={d} retention_days={d}",
-                .{ cleanup_result.deleted, cleanup_result.errors, loaded_cfg.config.session_retention_days },
-            );
+        // `dirs_scanned` exists so `deleted=0` can be told apart from "the
+        // sweep never looked where sessions actually live" -- the latter is
+        // what it silently did for every install with per-project session
+        // buckets. That state is `deleted=0 errors=0 dirs_scanned=0`, so the
+        // log line must NOT be gated on `deleted > 0 or errors > 0`, which is
+        // exactly the case it has to report. See `retentionSweepLogLevel`.
+        if (retentionSweepLogLevel(verboseLogsEnabled(&opts), cleanup_result)) |level| {
+            const args = .{ cleanup_result.deleted, cleanup_result.errors, cleanup_result.dirs_scanned, loaded_cfg.config.session_retention_days };
+            switch (level) {
+                .info => std.log.info(RETENTION_SUMMARY_FMT, args),
+                .warn => std.log.warn(RETENTION_SUMMARY_FMT ++
+                    " -- no session directory was readable, so nothing could have been pruned", args),
+            }
         }
     }
 
@@ -2996,4 +3027,40 @@ test "reliability-03: a fault signal is handed back to its previous owner" {
     // Every signal the installer covers must be resolvable by the handler.
     for (fault_signals) |signo| try testing.expect(faultSignalIndex(signo) != null);
     try testing.expect(faultSignalIndex(std.posix.SIG.INT) == null);
+}
+
+test "the retention sweep summary is visible in the deleted=0 errors=0 case" {
+    // sessions-memory-04: `dirs_scanned` was added so a sweep that pruned
+    // nothing could be told apart from a sweep that never looked -- but the
+    // log line carrying it was still gated on `deleted > 0 or errors > 0`,
+    // so the all-zeroes state printed nothing at all.
+
+    // The silent-failure state: nothing deleted, nothing failed, nowhere
+    // looked. Reported even without --verbose, because the user asked for
+    // retention and did not get it.
+    try testing.expectEqual(
+        @as(?RetentionLogLevel, .warn),
+        retentionSweepLogLevel(false, .{ .deleted = 0, .errors = 0, .dirs_scanned = 0 }),
+    );
+    try testing.expectEqual(
+        @as(?RetentionLogLevel, .warn),
+        retentionSweepLogLevel(true, .{ .deleted = 0, .errors = 0, .dirs_scanned = 0 }),
+    );
+
+    // A sweep that looked and found nothing expired is still reported under
+    // verbose -- this is the case the old guard dropped.
+    try testing.expectEqual(
+        @as(?RetentionLogLevel, .info),
+        retentionSweepLogLevel(true, .{ .deleted = 0, .errors = 0, .dirs_scanned = 2 }),
+    );
+    try testing.expectEqual(
+        @as(?RetentionLogLevel, .info),
+        retentionSweepLogLevel(true, .{ .deleted = 3, .errors = 1, .dirs_scanned = 2 }),
+    );
+
+    // Quiet mode stays quiet once the sweep actually ran.
+    try testing.expectEqual(
+        @as(?RetentionLogLevel, null),
+        retentionSweepLogLevel(false, .{ .deleted = 3, .errors = 0, .dirs_scanned = 2 }),
+    );
 }

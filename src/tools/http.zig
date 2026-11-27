@@ -2,8 +2,39 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const http_common = @import("../providers/common.zig");
 const egress = @import("../core/egress.zig");
+const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 
+/// Issue an HTTP request and hand back bytes that are safe to put in front of
+/// the model.
+///
+/// Same wrapper shape as `tools/web.zig::webFetch`, for the same reason: the
+/// response body is untrusted remote content, and it reached the context
+/// verbatim while Read, Grep, MCP results and deep links were all filtered
+/// through `core/unicode_sanitize.zig`. HttpRequest is gated harder than
+/// WebFetch -- the policy classifier keeps it at HIGH with no preapproved-host
+/// downgrade, so every call prompts -- but the approval is about issuing the
+/// request, not about whether the reply may carry instructions the terminal
+/// renders as nothing.
+///
+/// Filtering at the boundary rather than at each `return` keeps the error-body
+/// path (`http_request failed (status=...)`) covered too, since a 4xx page is
+/// as attacker-controlled as a 200.
 pub fn request(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    method: []const u8,
+    url: []const u8,
+    headers: ?[]const u8,
+    body: ?[]const u8,
+    timeout_seconds: usize,
+    max_bytes: usize,
+) ![]u8 {
+    const raw = try requestUnsanitized(allocator, cwd, method, url, headers, body, timeout_seconds, max_bytes);
+    defer allocator.free(raw);
+    return unicode_sanitize.stripDangerousUnicode(allocator, raw);
+}
+
+fn requestUnsanitized(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     method: []const u8,

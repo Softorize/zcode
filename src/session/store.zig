@@ -211,6 +211,7 @@ pub const Store = struct {
         file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
             std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
         };
+        healTornTail(path, file);
 
         var minted: [36]u8 = undefined;
         const effective_uuid: []const u8 = if (turn_uuid.len > 0) turn_uuid else blk: {
@@ -304,6 +305,7 @@ pub const Store = struct {
         file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
             std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
         };
+        healTornTail(path, file);
 
         const timestamp = try formatIso8601(self.allocator, clock.nowSeconds());
         defer self.allocator.free(timestamp);
@@ -1599,50 +1601,208 @@ pub const Store = struct {
     pub const CleanupResult = struct {
         deleted: usize = 0,
         errors: usize = 0,
+        /// How many session directories the sweep actually opened: the
+        /// legacy flat `sessions_dir` plus every per-project bucket that
+        /// exists. Zero means the sweep found nowhere to look, which is
+        /// the state the sweep silently sat in while live sessions were
+        /// being written to `<zcode_home>/projects/<slug>/` and it only
+        /// ever read `<zcode_home>/sessions/`.
+        dirs_scanned: usize = 0,
     };
 
-    /// Delete session files older than `retention_days` based on
-    /// mtime. Returns the number of files removed and any errors
-    /// encountered. retention_days = 0 disables cleanup (no-op) so
-    /// the caller can wire this up unconditionally and let the user
-    /// opt in via config. Ported from cleanup.ts cleanupOldSessionFiles
-    /// -- the reference walks a per-project directory tree, but
-    /// zcode stores everything in a flat sessions_dir so we only
-    /// need one readdir loop.
+    /// Every `<id>.<suffix>` metadata file written next to a session's
+    /// `.jsonl`. ONE list: the retention sweep has to delete all of them,
+    /// and a suffix that is added to `sidecarPath`'s callers but forgotten
+    /// here is a file that outlives its session forever. `.firstprompt`
+    /// holds verbatim user prompt text and is written in plaintext even
+    /// when per-record session encryption is on, so leaving it behind is
+    /// cleartext PII that retention claimed to have removed.
+    pub const SIDECAR_SUFFIXES = [_][]const u8{
+        ".label",
+        ".aititle",
+        ".tags",
+        ".branch",
+        ".mode",
+        ".color",
+        ".firstprompt",
+        ".prlinks",
+        ".origin",
+        ".parent",
+    };
+
+    /// Delete sessions older than `retention_days` based on the `.jsonl`
+    /// mtime, together with every sidecar and checkpoint bundle belonging
+    /// to them. Returns how many sessions were removed, how many failed,
+    /// and how many directories were scanned. `retention_days = 0`
+    /// disables cleanup (no-op) so the caller can wire this up
+    /// unconditionally and let the user opt in via config.
+    ///
+    /// Scans the SAME set of directories `listAllProjects` does: the
+    /// legacy flat `sessions_dir` plus every `<zcode_home>/projects/<slug>/`
+    /// bucket. It used to read only `sessions_dir`, which is not where a
+    /// live session goes -- `sessionPath` prefers the per-project bucket
+    /// whenever `active_cwd` is set, and production always sets it -- so on
+    /// any install created after per-project sharding landed the sweep
+    /// scanned an empty legacy directory and reported `deleted=0` forever
+    /// while nothing was ever pruned.
     pub fn cleanupOldSessions(self: *Store, retention_days: u32) !CleanupResult {
         if (retention_days == 0) return .{};
 
         const days_ns: i128 = @as(i128, retention_days) * @as(i128, std.time.ns_per_s) * 24 * 60 * 60;
         const cutoff_ns: i128 = clock.nowNanos() - days_ns;
 
-        var dir = std.Io.Dir.cwd().openDir(rt.io, self.sessions_dir, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound => return .{},
+        var result: CleanupResult = .{};
+
+        // Legacy flat layout first: a session sitting there predates
+        // sharding (or was written by a caller that never set `active_cwd`).
+        try self.cleanupSessionDir(self.sessions_dir, cutoff_ns, &result);
+
+        const projects_root = try std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects" });
+        defer self.allocator.free(projects_root);
+        var dir = std.Io.Dir.cwd().openDir(rt.io, projects_root, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return result,
             else => return err,
         };
         defer dir.close(rt.io);
 
-        var result: CleanupResult = .{};
         var it = dir.iterate();
         while (try it.next(rt.io)) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
-
-            const file_path = try std.fs.path.join(self.allocator, &.{ self.sessions_dir, entry.name });
-            defer self.allocator.free(file_path);
-
-            const stat = std.Io.Dir.cwd().statFile(rt.io, file_path, .{}) catch {
+            if (entry.kind != .directory) continue;
+            const sub_dir = try std.fs.path.join(self.allocator, &.{ projects_root, entry.name });
+            defer self.allocator.free(sub_dir);
+            // One unreadable bucket must not abort the whole sweep.
+            self.cleanupSessionDir(sub_dir, cutoff_ns, &result) catch {
                 result.errors += 1;
-                continue;
             };
-            if (stat.mtime.toNanoseconds() >= cutoff_ns) continue;
+        }
+        return result;
+    }
 
-            std.Io.Dir.cwd().deleteFile(rt.io, file_path) catch {
+    /// Sweep one session directory. Collects the expired ids first and only
+    /// then deletes, because unlinking entries out from under an open
+    /// `iterate()` is exactly the shape that makes a readdir loop skip
+    /// files -- and the sweep now unlinks up to eleven files per session,
+    /// not one.
+    fn cleanupSessionDir(self: *Store, dir_path: []const u8, cutoff_ns: i128, result: *CleanupResult) !void {
+        var dir = std.Io.Dir.cwd().openDir(rt.io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        result.dirs_scanned += 1;
+
+        var expired = std.array_list.Managed([]u8).init(self.allocator);
+        defer {
+            for (expired.items) |id| self.allocator.free(id);
+            expired.deinit();
+        }
+
+        {
+            defer dir.close(rt.io);
+            var it = dir.iterate();
+            while (try it.next(rt.io)) |entry| {
+                if (entry.kind != .file) continue;
+                if (!std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+
+                // The id is a readdir filename -- attacker-influenceable
+                // input -- and it is about to be joined into a path that
+                // `deleteSessionArtifacts` hands to `deleteTree`.
+                // `std.fs.path.join` does not normalise and `deleteTree` has
+                // no `..` guard, so a file literally named `...jsonl` yields
+                // the id ".." and would have the sweep recursively delete
+                // `<zcode_home>/checkpoints/..`, i.e. all of `<zcode_home>`.
+                // `validateSessionId` is the repo's existing guard for
+                // exactly this (it rejects a leading '.' and anything outside
+                // [A-Za-z0-9._:-]); fail CLOSED here, before the name can
+                // reach any destructive call.
+                const id = entry.name[0 .. entry.name.len - ".jsonl".len];
+                validateSessionId(id) catch continue;
+
+                const file_path = try std.fs.path.join(self.allocator, &.{ dir_path, entry.name });
+                defer self.allocator.free(file_path);
+
+                const stat = std.Io.Dir.cwd().statFile(rt.io, file_path, .{}) catch {
+                    result.errors += 1;
+                    continue;
+                };
+                if (stat.mtime.toNanoseconds() >= cutoff_ns) continue;
+
+                try expired.append(try self.allocator.dupe(u8, id));
+            }
+        }
+
+        for (expired.items) |id| {
+            const jsonl_name = try std.fmt.allocPrint(self.allocator, "{s}.jsonl", .{id});
+            defer self.allocator.free(jsonl_name);
+            const jsonl_path = try std.fs.path.join(self.allocator, &.{ dir_path, jsonl_name });
+            defer self.allocator.free(jsonl_path);
+
+            std.Io.Dir.cwd().deleteFile(rt.io, jsonl_path) catch {
                 result.errors += 1;
                 continue;
             };
             result.deleted += 1;
+            // Sidecars and bundles are secondary: a failure to remove one
+            // is counted but does not un-delete the transcript.
+            self.deleteSessionArtifacts(dir_path, id, result);
         }
-        return result;
+    }
+
+    /// Remove every non-transcript artifact belonging to `session_id`: the
+    /// `SIDECAR_SUFFIXES` files next to its `.jsonl` in `dir_path`, and the
+    /// checkpoint-bundle directory `<zcode_home>/checkpoints/<id>/` that
+    /// `session/bundles.zig` writes into. Best-effort per file: a missing
+    /// one is the normal case (most sessions have two or three sidecars),
+    /// anything else bumps `result.errors`.
+    ///
+    /// The paths are built from `dir_path` rather than through
+    /// `sidecarPath`, because that resolver runs `sessionPath`, which
+    /// prefers the CURRENT project bucket -- for a session being pruned out
+    /// of some other project's bucket it would resolve to the wrong
+    /// directory (and, since the `.jsonl` is already gone, to a
+    /// not-yet-existing path).
+    fn deleteSessionArtifacts(self: *Store, dir_path: []const u8, session_id: []const u8, result: *CleanupResult) void {
+        // Second, independent check of the same invariant the caller already
+        // enforces. This function joins `session_id` into a path it then
+        // `deleteTree`s, so it must not rely on its caller having validated:
+        // a future caller that forgets would otherwise get a path-traversal
+        // primitive for free.
+        validateSessionId(session_id) catch {
+            result.errors += 1;
+            return;
+        };
+
+        for (SIDECAR_SUFFIXES) |suffix| {
+            const name = std.fmt.allocPrint(self.allocator, "{s}{s}", .{ session_id, suffix }) catch {
+                result.errors += 1;
+                continue;
+            };
+            defer self.allocator.free(name);
+            const path = std.fs.path.join(self.allocator, &.{ dir_path, name }) catch {
+                result.errors += 1;
+                continue;
+            };
+            defer self.allocator.free(path);
+            std.Io.Dir.cwd().deleteFile(rt.io, path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => result.errors += 1,
+            };
+        }
+
+        // `session/bundles.zig` roots checkpoints at
+        // `dirname(sessions_dir)/checkpoints/<session_id>`, which is
+        // `self.zcode_home` by construction (see `Store.init`). The bundle
+        // JSON embeds the full transcript, so a surviving bundle keeps the
+        // whole conversation that retention was asked to delete.
+        const checkpoints = std.fs.path.join(self.allocator, &.{ self.zcode_home, "checkpoints", session_id }) catch {
+            result.errors += 1;
+            return;
+        };
+        defer self.allocator.free(checkpoints);
+        // `deleteTree` already treats a missing path as success, so every
+        // error it can return is a real one.
+        std.Io.Dir.cwd().deleteTree(rt.io, checkpoints) catch {
+            result.errors += 1;
+        };
     }
 
     fn appendRecordLine(self: *Store, file: std.Io.File, record_json: []const u8) !void {
@@ -1655,16 +1815,32 @@ pub const Store = struct {
         const safe = try parse_helpers.ndjsonSafeEscape(self.allocator, record_json);
         defer self.allocator.free(safe);
 
+        // sessions-memory-07: ONE write per record, newline included.
+        //
+        // The record and its newline used to be two separate
+        // `writeStreamingAll` calls. The file is opened O_APPEND precisely so
+        // two zcode processes on the same session cannot interleave (see
+        // `openAppendFile`), but that is a per-write() guarantee, not a
+        // per-pair one -- so a second writer could land a whole record between
+        // a record and its newline, merging two lines into one that `load()`
+        // then discards as unparseable, losing BOTH turns. A crash between the
+        // two writes left the same torn tail, which `lastRecordField` (whose
+        // tail walk assumes "the file always ends with '\n'") then computed the
+        // `parentUuid` chain from.
         if (self.encryption_key) |key| {
+            // Encrypt the record, not the newline: the newline is the record
+            // SEPARATOR that `load()` splits on and must stay cleartext.
             const encrypted = try encryptRecord(self.allocator, key, safe);
             defer self.allocator.free(encrypted);
-            try file.writeStreamingAll(rt.io, encrypted);
-            try file.writeStreamingAll(rt.io, "\n");
+            const enc_line = try std.mem.concat(self.allocator, u8, &.{ encrypted, "\n" });
+            defer self.allocator.free(enc_line);
+            try file.writeStreamingAll(rt.io, enc_line);
             return;
         }
 
-        try file.writeStreamingAll(rt.io, safe);
-        try file.writeStreamingAll(rt.io, "\n");
+        const line = try std.mem.concat(self.allocator, u8, &.{ safe, "\n" });
+        defer self.allocator.free(line);
+        try file.writeStreamingAll(rt.io, line);
     }
 
     fn decodeRecordLine(self: *Store, line: []const u8) ![]u8 {
@@ -2160,10 +2336,41 @@ fn readTrimmedSidecar(allocator: std.mem.Allocator, path: []const u8, limit: usi
     return copy;
 }
 
-/// Open `path` for appending. On POSIX we use O_APPEND so concurrent writers
-/// from two zcode processes on the same session file cannot interleave bytes
-/// (each write() is atomic up to PIPE_BUF on POSIX). On Windows we fall back
-/// to createFile + seekFromEnd; it is still best-effort there.
+/// Heal a torn tail before appending (sessions-memory-07).
+///
+/// A record is now written as one `write()` including its newline, so the
+/// record/newline pair can no longer be split by another writer or by a crash
+/// between two syscalls. What remains possible is a crash PART WAY THROUGH one
+/// write: that leaves a truncated record with no trailing newline, and the
+/// next append would concatenate onto it, producing a single unparseable line
+/// that `load()` drops -- taking the following good record down with it, and
+/// leaving `lastRecordField`'s tail walk (which assumes the file ends with
+/// '\n') reading a merged line to compute the `parentUuid` chain from.
+///
+/// So: if the file does not end with a newline, write one first. The torn
+/// record then stands alone as the only line `load()` discards.
+///
+/// Best-effort by design -- a stat or read failure means we append exactly as
+/// before, which is no worse than the behaviour this replaces.
+fn healTornTail(path: []const u8, file: std.Io.File) void {
+    const stat = std.Io.Dir.cwd().statFile(rt.io, path, .{}) catch return;
+    if (stat.size == 0) return;
+    const reader = std.Io.Dir.cwd().openFile(rt.io, path, .{}) catch return;
+    defer reader.close(rt.io);
+    var last: [1]u8 = undefined;
+    var bufs = [_][]u8{last[0..]};
+    const n = reader.readPositional(rt.io, &bufs, stat.size - 1) catch return;
+    if (n != 1 or last[0] == '\n') return;
+    file.writeStreamingAll(rt.io, "\n") catch {};
+}
+
+/// Open `path` for appending. On POSIX we use O_APPEND so a write from another
+/// zcode process on the same session file cannot land in the middle of ours:
+/// the offset is taken and the bytes placed in one atomic step, so two
+/// appenders cannot interleave at RECORD granularity now that a record and its
+/// newline are a single write (`appendRecordLine`). (The PIPE_BUF bound this
+/// comment used to cite applies to pipes, not regular files.) On Windows we
+/// fall back to createFile + seekFromEnd; it is still best-effort there.
 fn openAppendFile(path: []const u8) !std.Io.File {
     if (@import("builtin").os.tag == .windows) {
         const file = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .read = true, .truncate = false });
@@ -3388,7 +3595,226 @@ test "cleanupOldSessions skips non-jsonl files" {
     try tmp.dir.access(rt.io, "notes.txt", .{});
 }
 
+test "cleanupOldSessions prunes the per-project buckets, not just the legacy dir" {
+    // The sweep used to read ONLY `<zcode_home>/sessions`, but `sessionPath`
+    // puts a live session in `<zcode_home>/projects/<slug>/` whenever
+    // `active_cwd` is set -- and production always sets it. So on any install
+    // created after per-project sharding landed, retention reported
+    // `deleted=0` forever while pruning nothing at all.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/sessions");
+    try tmp.dir.createDirPath(rt.io, "home/projects/some-project");
+    try tmp.dir.createDirPath(rt.io, "home/checkpoints/bucketed");
+
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home/sessions");
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    // One expired session in the project bucket, with the sidecars and the
+    // checkpoint bundle a real session accumulates, plus one fresh neighbour.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/projects/some-project/bucketed.jsonl", .data = "{}\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/projects/some-project/bucketed.label", .data = "Refactor auth\n" });
+    // .firstprompt is verbatim user text, written in plaintext even under
+    // per-record encryption: the whole reason sidecars must not outlive the
+    // transcript.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/projects/some-project/bucketed.firstprompt", .data = "deploy the prod database\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/checkpoints/bucketed/1700000000-wip.json", .data = "{}\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/projects/some-project/fresh.jsonl", .data = "{}\n" });
+
+    {
+        const ancient = try tmp.dir.openFile(rt.io, "home/projects/some-project/bucketed.jsonl", .{ .mode = .read_write });
+        defer ancient.close(rt.io);
+        const sixty_days_ago_ns: i128 = clock.nowNanos() - 60 * std.time.ns_per_s * 24 * 60 * 60;
+        ancient.setTimestamps(rt.io, .{ .access_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } }, .modify_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } } }) catch {};
+    }
+
+    const result = try store.cleanupOldSessions(30);
+    try testing.expectEqual(@as(usize, 1), result.deleted);
+    try testing.expectEqual(@as(usize, 0), result.errors);
+    // The legacy flat dir AND the one project bucket were both visited.
+    try testing.expectEqual(@as(usize, 2), result.dirs_scanned);
+
+    // The transcript is gone...
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "home/projects/some-project/bucketed.jsonl", .{}));
+    // ...and so is every sidecar, including the cleartext prompt text...
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "home/projects/some-project/bucketed.label", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "home/projects/some-project/bucketed.firstprompt", .{}));
+    // ...and the checkpoint bundle, which embeds the whole conversation.
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "home/checkpoints/bucketed/1700000000-wip.json", .{}));
+    // The fresh neighbour in the same bucket is untouched.
+    try tmp.dir.access(rt.io, "home/projects/some-project/fresh.jsonl", .{});
+}
+
+test "cleanupOldSessions refuses a traversal-shaped id instead of deleting the tree" {
+    // sessions-memory-04. The sweep derives the session id from a readdir
+    // filename (`<id>.jsonl`) and joins it into
+    // `<zcode_home>/checkpoints/<id>`, which it then `deleteTree`s.
+    // `std.fs.path.join` does not normalise and `deleteTree` has no `..`
+    // guard, so a file named `...jsonl` (id "..") pointed that recursive
+    // delete at `<zcode_home>` itself -- every session, every project
+    // bucket, every sidecar -- and `..jsonl` (id ".") at the whole
+    // checkpoints tree. Neither is reported: `deleteTree` returns success.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/sessions");
+    try tmp.dir.createDirPath(rt.io, "home/projects/some-project");
+    try tmp.dir.createDirPath(rt.io, "home/checkpoints/keepme");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/checkpoints/keepme/1700000000-wip.json", .data = "{}\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/projects/some-project/keepme.jsonl", .data = "{}\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/sessions/legacy.jsonl", .data = "{}\n" });
+
+    // The two hostile names, both aged past the cutoff. "...jsonl" -> id
+    // ".."; "..jsonl" -> id ".".
+    const hostile = [_][]const u8{ "home/sessions/...jsonl", "home/projects/some-project/..jsonl" };
+    const sixty_days_ago_ns: i128 = clock.nowNanos() - 60 * std.time.ns_per_s * 24 * 60 * 60;
+    for (hostile) |sub_path| {
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = sub_path, .data = "{}\n" });
+        const f = try tmp.dir.openFile(rt.io, sub_path, .{ .mode = .read_write });
+        defer f.close(rt.io);
+        f.setTimestamps(rt.io, .{
+            .access_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } },
+            .modify_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } },
+        }) catch {};
+    }
+
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home/sessions");
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const result = try store.cleanupOldSessions(30);
+
+    // Nothing was deleted: neither name is a session id, so neither is
+    // eligible, and the sweep must say so rather than silently doing
+    // something destructive.
+    try testing.expectEqual(@as(usize, 0), result.deleted);
+    // Both directories were still visited.
+    try testing.expectEqual(@as(usize, 2), result.dirs_scanned);
+
+    // The checkpoint bundle of an unrelated, live session survives...
+    try tmp.dir.access(rt.io, "home/checkpoints/keepme/1700000000-wip.json", .{});
+    // ...as does every live transcript, in both layouts...
+    try tmp.dir.access(rt.io, "home/projects/some-project/keepme.jsonl", .{});
+    try tmp.dir.access(rt.io, "home/sessions/legacy.jsonl", .{});
+    // ...and the odd files themselves are left alone, not swept.
+    try tmp.dir.access(rt.io, "home/sessions/...jsonl", .{});
+    try tmp.dir.access(rt.io, "home/projects/some-project/..jsonl", .{});
+}
+
+test "deleteSessionArtifacts rejects a traversal id on its own" {
+    // Defence in depth: the guard lives in the caller AND here, because this
+    // is the function that owns the `deleteTree` call.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/sessions");
+    try tmp.dir.createDirPath(rt.io, "home/checkpoints/keepme");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/checkpoints/keepme/1700000000-wip.json", .data = "{}\n" });
+
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home/sessions");
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    var result: Store.CleanupResult = .{};
+    store.deleteSessionArtifacts(sessions_dir, "..", &result);
+    try testing.expectEqual(@as(usize, 1), result.errors);
+    try tmp.dir.access(rt.io, "home/checkpoints/keepme/1700000000-wip.json", .{});
+}
+
+test "cleanupOldSessions reports zero scanned directories when there is nowhere to look" {
+    // `dirs_scanned` is what tells a caller (and `zcode doctor`) apart a
+    // sweep that found nothing expired from a sweep that never looked at the
+    // directory sessions actually live in.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/sessions");
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home/sessions");
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const result = try store.cleanupOldSessions(30);
+    try testing.expectEqual(@as(usize, 0), result.deleted);
+    // The legacy dir exists (Store.init creates it); no project buckets do.
+    try testing.expectEqual(@as(usize, 1), result.dirs_scanned);
+}
+
 // ── sessions-storage-01: Claude-Code-shaped JSONL schema ───────────────────
+
+test "a record and its newline are one append, and a torn tail does not swallow the next turn" {
+    // sessions-memory-07. Two properties, one test:
+    //
+    // (1) Every record ends with exactly one newline and no record is ever
+    //     left without one, because the record and its newline are now a
+    //     single `write()` rather than two.
+    // (2) A tail torn by a crash mid-write (a partial record with no trailing
+    //     newline) costs exactly that one record. It used to merge with the
+    //     next append into a single unparseable line, so `load()` dropped
+    //     BOTH, and `lastRecordField` computed the parentUuid chain off the
+    //     merged line.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+    store.encryption_key = null;
+
+    try store.appendTurn("sess-torn", .user, "first turn", "");
+    try store.appendTurn("sess-torn", .assistant, "second turn", "");
+
+    const path = try store.sessionPath("sess-torn");
+    defer testing.allocator.free(path);
+
+    {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, testing.allocator, .limited(1024 * 1024));
+        defer testing.allocator.free(bytes);
+        // No record was written without its newline, and none got two.
+        try testing.expect(std.mem.endsWith(u8, bytes, "\n"));
+        try testing.expect(std.mem.indexOf(u8, bytes, "\n\n") == null);
+    }
+
+    // Simulate the crash: graft a truncated record with no trailing newline
+    // onto the end of the file, the way a partial write would leave it.
+    {
+        const torn = try std.Io.Dir.cwd().openFile(rt.io, path, .{ .mode = .read_write });
+        defer torn.close(rt.io);
+        const stat = try torn.stat(rt.io);
+        try torn.writePositionalAll(rt.io, "{\"type\":\"user\",\"mes", stat.size);
+    }
+
+    try store.appendTurn("sess-torn", .user, "third turn", "");
+
+    var loaded = try store.load("sess-torn");
+    defer loaded.deinit(testing.allocator);
+
+    // The torn fragment is the only casualty: the turn written after it is
+    // readable, and so are the two that preceded it.
+    var saw_first = false;
+    var saw_second = false;
+    var saw_third = false;
+    for (loaded.history) |turn| {
+        if (std.mem.eql(u8, turn.content, "first turn")) saw_first = true;
+        if (std.mem.eql(u8, turn.content, "second turn")) saw_second = true;
+        if (std.mem.eql(u8, turn.content, "third turn")) saw_third = true;
+    }
+    try testing.expect(saw_first);
+    try testing.expect(saw_second);
+    try testing.expect(saw_third);
+}
 
 test "appendTurn writes the Claude-Code-shaped record with all required keys" {
     var tmp = testing.tmpDir(.{});
