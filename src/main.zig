@@ -1157,9 +1157,13 @@ pub fn main(init: std.process.Init) !void {
             break :blk session_store.Store.CleanupResult{};
         };
         if (verboseLogsEnabled(&opts) and (cleanup_result.deleted > 0 or cleanup_result.errors > 0)) {
+            // `dirs_scanned` is reported because `deleted=0` alone cannot tell
+            // "nothing was expired" from "the sweep never looked where
+            // sessions actually live" -- the latter is what it silently did
+            // for every install with per-project session buckets.
             std.log.info(
-                "session retention: deleted={d} errors={d} retention_days={d}",
-                .{ cleanup_result.deleted, cleanup_result.errors, loaded_cfg.config.session_retention_days },
+                "session retention: deleted={d} errors={d} dirs_scanned={d} retention_days={d}",
+                .{ cleanup_result.deleted, cleanup_result.errors, cleanup_result.dirs_scanned, loaded_cfg.config.session_retention_days },
             );
         }
     }
