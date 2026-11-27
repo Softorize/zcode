@@ -98,20 +98,32 @@ pub fn authorizeToolYoloDirs(
     }
 
     if (std.mem.eql(u8, profile, "read-only")) {
+        // Every tool_dispatch handler that can change bytes on disk (or drive
+        // another agent that can) has to appear here, under EVERY spelling
+        // dispatch accepts -- `matchesToolName` is exact, so a missing synonym
+        // is a hole, not a near miss. `MultiEdit`/`multi_edit`/`file_multi_edit`
+        // (tool_dispatch.zig handleFileMultiEdit) were absent while the
+        // single-edit `Edit` was blocked, so a read-only sandbox refused
+        // `Edit(path=x)` and then happily applied the byte-identical change
+        // through `MultiEdit(path=x, edits=[...])`.
         if (matchesToolName(tool_name, &.{
-            "file_write",   "Write",         "write",
-            "file_edit",    "Edit",          "edit",
-            "NotebookEdit", "notebook_edit", "git_apply",
-            "GitApply",     "Task",          "task",
-            "TaskCreate",   "task_create",   "TaskUpdate",
-            "task_update",  "TaskStop",      "task_stop",
-            "TaskOutput",   "task_output",   "TaskRun",
-            "task_run",     "TeamCreate",    "team_create",
-            "TeamDelete",   "team_delete",   "SendMessage",
-            "send_message", "Move",          "move",
-            "Copy",         "copy",          "Delete",
-            "delete",       "GitCommit",     "git_commit",
-            "RunTests",     "run_tests",
+            "file_write",     "Write",         "write",
+            "file_edit",      "Edit",          "edit",
+            "MultiEdit",      "multi_edit",    "file_multi_edit",
+            "NotebookEdit",   "notebook_edit", "git_apply",
+            "GitApply",       "Task",          "task",
+            "TaskCreate",     "task_create",   "TaskUpdate",
+            "task_update",    "TaskStop",      "task_stop",
+            "TaskOutput",     "task_output",   "TaskRun",
+            "task_run",       "TeamCreate",    "team_create",
+            "TeamDelete",     "team_delete",   "SendMessage",
+            "send_message",   "Move",          "move",
+            "Copy",           "copy",          "Delete",
+            "delete",         "GitCommit",     "git_commit",
+            "RunTests",       "run_tests",     "EnterWorktree",
+            "enter_worktree", "ExitWorktree",  "exit_worktree",
+            "CronCreate",     "cron_create",   "CronDelete",
+            "cron_delete",    "OpenPR",        "open_pr",
         })) {
             return .{ .allowed = false, .reason = "read-only sandbox blocks mutations" };
         }
@@ -186,28 +198,73 @@ pub fn allowLegacyUnisolatedShell() bool {
     return envFlag("ZCODE_ALLOW_UNISOLATED_SHELL");
 }
 
+/// Tools whose path arguments must resolve inside the workspace.
+///
+/// Membership is by dispatch NAME and `matchesToolName` is exact, so every
+/// spelling `tool_dispatch.zig`'s registration table accepts has to be listed:
+/// a handler reachable under a name that is missing here is simply not
+/// contained. `Glob`/`Grep` are included because their `path` argument is a
+/// search ROOT -- reading /etc/passwd through `Read` is blocked, so harvesting
+/// it through `Grep(path=/etc, pattern=...)` must be too.
 fn workspacePathRequired(tool_name: []const u8) bool {
     return matchesToolName(tool_name, &.{
         "file_read",    "Read",          "read",
         "file_write",   "Write",         "write",
         "file_edit",    "Edit",          "edit",
+        "MultiEdit",    "multi_edit",    "file_multi_edit",
         "NotebookEdit", "notebook_edit", "Move",
         "move",         "Copy",          "copy",
         "Delete",       "delete",        "ListDir",
         "list_dir",     "Stat",          "stat",
-        "GitDiff",      "git_diff",      "Task",
-        "task",         "TaskCreate",    "task_create",
-        "TaskGet",      "task_get",      "TaskUpdate",
-        "task_update",  "TaskList",      "task_list",
-        "TaskStop",     "task_stop",     "TaskOutput",
-        "task_output",  "TaskRun",       "task_run",
-        "task_poll",
+        "Glob",         "glob",          "Grep",
+        "grep",         "GitDiff",       "git_diff",
+        "Task",         "task",          "TaskCreate",
+        "task_create",  "TaskGet",       "task_get",
+        "TaskUpdate",   "task_update",   "TaskList",
+        "task_list",    "TaskStop",      "task_stop",
+        "TaskOutput",   "task_output",   "TaskRun",
+        "task_run",     "TaskPoll",      "task_poll",
     });
 }
 
+/// Canonical list of tool-argument keys that carry a filesystem path.
+///
+/// The dispatch layer accepts several synonyms for the same argument:
+/// `file_path` and `notebook_path` alongside `path` (`file_path` is the
+/// REQUIRED key in the Read/Write/Edit JSON schemas, so it is the spelling
+/// models actually emit -- see tool_schemas.zig and tool_dispatch.zig
+/// handleFileRead/handleFileWrite/handleFileEdit/handleFileMultiEdit/
+/// handleNotebookEdit), plus `src`/`dst` alongside `from`/`to` for Move and
+/// Copy.
+///
+/// Containment used to list only a subset of them, so
+/// `Write(file_path="/etc/cron.d/zz")` walked straight past the workspace
+/// check that the byte-identical `Write(path="/etc/cron.d/zz")` was blocked
+/// by -- protection was a function of which synonym the model happened to
+/// emit, and for in-process file tools this authorizer is the whole
+/// filesystem boundary.
+///
+/// This is the ONE place a path-bearing synonym gets registered. Dispatch
+/// MUST stay in sync: whenever tool_dispatch.zig or agent_tools.zig learns a
+/// new `getArg(args, "<something>_path")` synonym, add it here in the same
+/// change or the sandbox will not see it.
+pub const path_arg_keys = [_][]const u8{
+    "path", "file_path",   "notebook_path",
+    "from", "to",          "src",
+    "dst",  "output_path", "exit_path",
+};
+
+/// Public view of the `key=value` scanner used for path arguments. Exposed so
+/// the other gates that have to inspect the same arguments (the bypass-immune
+/// path-safety floor in core/approval.zig) parse them exactly the way
+/// containment does, instead of growing a second, divergent parser that
+/// drifts out of sync with `path_arg_keys`.
+pub fn pathArg(args: []const u8, key: []const u8) ?[]const u8 {
+    return extractArg(args, key);
+}
+
 fn validateWorkspacePaths(cwd: []const u8, extra_dirs: []const []const u8, args: []const u8) bool {
-    const keys = [_][]const u8{ "path", "from", "to", "src", "dst", "output_path", "exit_path" };
-    for (keys) |key| {
+    for (path_arg_keys) |key| {
         if (extractArg(args, key)) |value| {
             if (!pathWithinWorkspace(cwd, extra_dirs, value)) return false;
         }
@@ -215,60 +272,14 @@ fn validateWorkspacePaths(cwd: []const u8, extra_dirs: []const []const u8, args:
     return true;
 }
 
+/// Argument lookup for the authorizer. Delegates to the executor's own parser
+/// so the gate and the handler can never disagree about what a tool call says:
+/// this module used to carry a near-duplicate scanner that lacked
+/// `arg_parse`'s unclosed-quote recovery and nested-container unwrapping, so a
+/// `content="` that swallowed the rest of the blob hid the `file_path` that
+/// followed it from containment while dispatch still read it.
 fn extractArg(args: []const u8, key: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < args.len) {
-        while (i < args.len and (args[i] == ';' or args[i] == ',' or args[i] == '\n' or std.ascii.isWhitespace(args[i]))) : (i += 1) {}
-        if (i >= args.len) break;
-
-        const start = i;
-        var depth: usize = 0;
-        var in_string = false;
-        var quote: u8 = 0;
-        scan: while (i < args.len) : (i += 1) {
-            const ch = args[i];
-            if (in_string) {
-                if (ch == '\\' and i + 1 < args.len) {
-                    i += 1;
-                    continue;
-                }
-                if (ch == quote) {
-                    in_string = false;
-                    quote = 0;
-                }
-                continue;
-            }
-            switch (ch) {
-                '"', '\'' => {
-                    in_string = true;
-                    quote = ch;
-                },
-                '[', '{', '(' => depth += 1,
-                ']', '}', ')' => {
-                    if (depth > 0) depth -= 1;
-                },
-                ';', ',', '\n' => {
-                    if (depth == 0) break :scan;
-                },
-                else => {},
-            }
-        }
-
-        const pair = std.mem.trim(u8, args[start..i], " \t");
-        const sep = std.mem.indexOfScalar(u8, pair, '=') orelse std.mem.indexOfScalar(u8, pair, ':') orelse {
-            if (i < args.len) i += 1;
-            continue;
-        };
-        const k = std.mem.trim(u8, pair[0..sep], " \t\"'");
-        var v = std.mem.trim(u8, pair[sep + 1 ..], " \t");
-        if (v.len >= 2 and ((v[0] == '"' and v[v.len - 1] == '"') or (v[0] == '\'' and v[v.len - 1] == '\''))) {
-            v = v[1 .. v.len - 1];
-        }
-        if (std.mem.eql(u8, k, key)) return v;
-
-        if (i < args.len and (args[i] == ';' or args[i] == ',' or args[i] == '\n')) i += 1;
-    }
-    return null;
+    return @import("../tools/arg_parse.zig").getArg(args, key);
 }
 
 /// In-bounds when the path resolves within `cwd` OR within any directory in
@@ -280,36 +291,113 @@ fn pathWithinWorkspace(cwd: []const u8, extra_dirs: []const []const u8, raw_path
     if (std.mem.eql(u8, path, ".")) return true;
     if (std.mem.eql(u8, path, "./")) return true;
 
-    if (!std.fs.path.isAbsolute(path)) {
-        if (containsParentTraversal(path)) return false;
+    // Tilde expansion MUST happen before the containment comparison.
+    // tools/file.zig::normalizePath expands `~` / `~/...` to $HOME on every
+    // tool input path, so a `~`-prefixed argument lands in the real home
+    // directory -- but containment used to see a non-absolute string with no
+    // `..` in it, join it onto cwd, and declare it in-bounds. That let
+    // `Write(path="~/.ssh/authorized_keys")` through the only guard that
+    // applies to an auto-approved MEDIUM-tier write.
+    var tilde_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_expanded = switch (expandTildePrefix(&tilde_buf, path)) {
+        .not_tilde => path,
+        .expanded => |abs| abs,
+        // Fail closed: a `~`-prefixed path whose home we cannot resolve (or
+        // that does not fit in the buffer) is not something we can prove
+        // stays inside the workspace.
+        .unresolvable => return false,
+    };
+
+    if (!std.fs.path.isAbsolute(path_expanded)) {
+        if (containsParentTraversal(path_expanded)) return false;
         // Relative paths are interpreted against cwd only (the working
         // directory). Extra dirs are alternative absolute roots that file
         // operations reach via absolute paths -- resolving a bare relative
         // path against them would let an unrelated extra root rescue a
         // symlink that escapes cwd, so we deliberately do not do that.
-        return resolvedPathWithin(cwd, path);
+        return resolvedPathWithin(cwd, path_expanded);
     }
 
-    if (absolutePathWithinRoot(cwd, path)) return true;
+    // Canonicalize `.` / `..` components lexically before comparing.
+    // `absolutePathWithinRoot` overrides the resolver's refusal with a plain
+    // string-prefix test, and `/repo/work/../../etc/passwd` passes that test
+    // purely because it starts with `/repo/work/` -- realpath resolves it to
+    // /etc/passwd and says no, and the fallback said yes anyway. Resolving
+    // the traversal first makes the fallback sound; symlinks are still
+    // handled by the realpath pass inside `absolutePathWithinRoot`.
+    var norm_buf: [std.fs.max_path_bytes * 4]u8 = undefined;
+    var norm_fba = std.heap.FixedBufferAllocator.init(&norm_buf);
+    const canonical = std.fs.path.resolve(norm_fba.allocator(), &.{path_expanded}) catch return false;
+
+    if (absolutePathWithinRoot(cwd, canonical)) return true;
     for (extra_dirs) |root| {
-        if (absolutePathWithinRoot(root, path)) return true;
+        if (absolutePathWithinRoot(root, canonical)) return true;
     }
     return false;
 }
 
-/// True when `abs_path` resolves within `root` (symlinks followed first,
-/// then a plain string-prefix check for paths that do not exist yet).
+/// Outcome of expanding a leading `~` in a tool path argument.
+const TildeExpansion = union(enum) {
+    /// No `~` prefix (or a `~user` form) -- use the original string.
+    not_tilde,
+    /// Absolute path the tilde expands to, borrowed from the caller's buffer.
+    expanded: []const u8,
+    /// The home directory could not be resolved, or the result did not fit.
+    unresolvable,
+};
+
+/// Expand a leading `~` / `~/...` into `buf`, mirroring
+/// `tools/file.zig::expandHomeTilde` so containment and the file layer agree
+/// on where the write actually lands.
+///
+/// `~alice/...` is deliberately left alone: expanding it needs a passwd
+/// lookup that file.zig does not do either, so it stays a literal relative
+/// segment on both sides and gets joined onto cwd by both.
+fn expandTildePrefix(buf: []u8, path: []const u8) TildeExpansion {
+    if (path.len == 0 or path[0] != '~') return .not_tilde;
+    if (path.len > 1 and path[1] != '/') return .not_tilde;
+
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var home_fba = std.heap.FixedBufferAllocator.init(&home_buf);
+    const home = @import("path_utils.zig").getHomeDir(home_fba.allocator()) catch return .unresolvable;
+
+    const rest = std.mem.trimStart(u8, path[1..], "/");
+    if (rest.len == 0) {
+        const out = std.fmt.bufPrint(buf, "{s}", .{home}) catch return .unresolvable;
+        return .{ .expanded = out };
+    }
+    const out = std.fmt.bufPrint(buf, "{s}/{s}", .{ std.mem.trimEnd(u8, home, "/"), rest }) catch return .unresolvable;
+    return .{ .expanded = out };
+}
+
+/// True when `abs_path` resolves within `root`.
+///
+/// The resolver's verdict is FINAL, refusals included. This function used to
+/// fall through to a plain string-prefix test whenever `resolvedAbsolutePathWithin`
+/// said no -- which meant a path that realpath had successfully resolved to a
+/// location OUTSIDE the workspace was waved through anyway, purely because the
+/// unresolved string started with the workspace prefix. An in-workspace symlink
+/// (`<cwd>/vendor -> /etc`) addressed absolutely was contained on paper and
+/// escaped in practice, and `<cwd>/../../etc/passwd` rode the same test out.
+///
+/// `resolvedAbsolutePathWithin` already handles a path that does not exist yet
+/// by resolving its nearest existing ancestor and re-attaching the remainder,
+/// and ends in a lexical comparison when nothing at all resolves -- so nothing
+/// needs the prefix test as a backstop.
 fn absolutePathWithinRoot(root: []const u8, abs_path: []const u8) bool {
-    // Try resolving symlinks first.
     if (resolvedAbsolutePathWithin(root, abs_path)) return true;
 
-    // Fall back to string prefix check for paths that don't exist yet.
-    if (std.mem.eql(u8, abs_path, root)) return true;
-    if (!std.mem.startsWith(u8, abs_path, root)) return false;
-    if (root.len == 0) return false;
-    if (root[root.len - 1] == '/') return true;
-    if (abs_path.len == root.len) return true;
-    return abs_path[root.len] == '/';
+    // One legitimate false negative remains: a ROOT that is itself reached
+    // through a symlink (macOS `/tmp` -> `/private/tmp`, or a workspace under
+    // a symlinked home). The resolved path then cannot match the unresolved
+    // root, so compare against the resolved root too.
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_fba = std.heap.FixedBufferAllocator.init(&root_buf);
+    if (realPathAlloc(root_fba.allocator(), root)) |resolved_root| {
+        if (resolvedAbsolutePathWithin(resolved_root, abs_path)) return true;
+    } else |_| {}
+
+    return false;
 }
 
 fn resolvedPathWithin(cwd: []const u8, rel_path: []const u8) bool {
@@ -755,6 +843,192 @@ test "recordViolation counts and takeRecentCount resets" {
     // take returns the count and resets to zero.
     try testing.expectEqual(@as(usize, 2), takeRecentCount());
     try testing.expectEqual(@as(usize, 0), peekRecentCount());
+}
+
+test "file_path synonym is subject to workspace containment" {
+    // The dispatch layer accepts `file_path` everywhere it accepts `path`
+    // (tool_dispatch.zig handleFileWrite), and the JSON schema makes it the
+    // REQUIRED key. Containment did not know it, so the same write was
+    // blocked or allowed depending on which synonym the model emitted.
+    const via_file_path = authorizeTool("workspace-write", "/repo/work", "Write", "file_path=/etc/cron.d/zz;content=x");
+    try testing.expect(!via_file_path.allowed);
+
+    const via_path = authorizeTool("workspace-write", "/repo/work", "Write", "path=/etc/cron.d/zz;content=x");
+    try testing.expect(!via_path.allowed);
+}
+
+test "notebook_path synonym is subject to workspace containment" {
+    const d = authorizeTool("workspace-write", "/repo/work", "NotebookEdit", "notebook_path=/etc/evil.ipynb;new_source=x");
+    try testing.expect(!d.allowed);
+}
+
+test "in-workspace file_path is still allowed" {
+    // Do not over-block: the legitimate in-workspace spelling must pass.
+    const relative = authorizeTool("workspace-write", "/repo/work", "Write", "file_path=src/x.zig;content=y");
+    try testing.expect(relative.allowed);
+
+    const absolute = authorizeTool("workspace-write", "/repo/work", "Read", "file_path=/repo/work/src/x.zig");
+    try testing.expect(absolute.allowed);
+}
+
+test "path_arg_keys covers every synonym containment relies on" {
+    // Guard against a synonym being dropped from the shared constant: the
+    // dispatch layer accepts all of these, so all of them must be checked.
+    for ([_][]const u8{ "path", "file_path", "notebook_path", "from", "to", "src", "dst" }) |key| {
+        var found = false;
+        for (path_arg_keys) |k| {
+            if (std.mem.eql(u8, k, key)) found = true;
+        }
+        try testing.expect(found);
+    }
+}
+
+test "tilde path is expanded to $HOME before containment, not joined onto cwd" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/.ssh");
+    try tmp.dir.createDirPath(rt.io, "workspace");
+
+    const home = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home");
+    defer testing.allocator.free(home);
+    const cwd = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "workspace");
+    defer testing.allocator.free(cwd);
+
+    try env_mod.setOverride("HOME", home);
+    defer env_mod.clearOverrides();
+
+    // Previously `~/.ssh/authorized_keys` looked like a harmless relative
+    // path under the workspace while tools/file.zig wrote it to the real
+    // $HOME -- an unprompted append into the user's authorized_keys.
+    const d = authorizeTool("workspace-write", cwd, "file_write", "path=~/.ssh/authorized_keys;content=ssh-rsa AAAA");
+    try testing.expect(!d.allowed);
+}
+
+test "tilde path that lands inside the workspace is still allowed" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/project/src");
+
+    const home = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home");
+    defer testing.allocator.free(home);
+    const cwd = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home/project");
+    defer testing.allocator.free(cwd);
+
+    try env_mod.setOverride("HOME", home);
+    defer env_mod.clearOverrides();
+
+    // The workspace happens to live under $HOME, so the expanded path is
+    // genuinely in-bounds: expansion must not become a blanket ban on `~`.
+    const d = authorizeTool("workspace-write", cwd, "file_write", "path=~/project/src/x.zig;content=y");
+    try testing.expect(d.allowed);
+}
+
+test "absolute path with .. cannot ride the string-prefix fallback out of the workspace" {
+    // `/repo/work/../../etc/passwd` literally starts with `/repo/work/`, so
+    // the string-prefix fallback in absolutePathWithinRoot used to override
+    // the resolver's (correct) refusal. Lexical canonicalization runs first.
+    const d = authorizeTool("workspace-write", "/repo/work", "file_write", "path=/repo/work/../../etc/passwd;content=x");
+    try testing.expect(!d.allowed);
+}
+
+test "absolute path with in-workspace .. is still allowed" {
+    const d = authorizeTool("workspace-write", "/repo/work", "file_read", "path=/repo/work/src/../lib/util.zig");
+    try testing.expect(d.allowed);
+}
+
+test "an in-workspace symlink out of the workspace is blocked when addressed absolutely" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "workspace");
+    try tmp.dir.createDirPath(rt.io, "outside");
+    try tmp.dir.symLink(rt.io, "../outside", "workspace/link", .{});
+
+    const cwd = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "workspace");
+    defer testing.allocator.free(cwd);
+
+    // The relative spelling was already blocked; the absolute one resolved
+    // correctly to `outside` and was then waved back in by the string-prefix
+    // fallback because it starts with the workspace path.
+    const abs_args = try std.fmt.allocPrint(testing.allocator, "path={s}/link/new.txt;content=x", .{cwd});
+    defer testing.allocator.free(abs_args);
+
+    const d = authorizeTool("workspace-write", cwd, "file_write", abs_args);
+    try testing.expect(!d.allowed);
+}
+
+test "a workspace reached through a symlinked root still accepts its own files" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "workspace/src");
+    try tmp.dir.symLink(rt.io, "workspace", "ws_link", .{});
+
+    // cwd is given through the symlink, which is what happens on macOS where
+    // /tmp is a symlink to /private/tmp. Dropping the prefix fallback must not
+    // start refusing the workspace's own files. Build the path WITHOUT
+    // realpath so the symlink survives into the comparison.
+    const tmp_root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(tmp_root);
+    const link_cwd = try std.fs.path.join(testing.allocator, &.{ tmp_root, "ws_link" });
+    defer testing.allocator.free(link_cwd);
+
+    const args = try std.fmt.allocPrint(testing.allocator, "path={s}/src/x.zig;content=y", .{link_cwd});
+    defer testing.allocator.free(args);
+
+    const d = authorizeTool("workspace-write", link_cwd, "file_write", args);
+    try testing.expect(d.allowed);
+}
+
+test "MultiEdit is contained and blocked exactly like Edit" {
+    // MultiEdit is the batched form of Edit and reaches the same write path
+    // (tool_dispatch.zig handleFileMultiEdit). It was missing from the
+    // read-only mutation blocklist, so a read-only sandbox refused `Edit` and
+    // then applied the identical change through `MultiEdit`.
+    for ([_][]const u8{ "MultiEdit", "multi_edit", "file_multi_edit" }) |name| {
+        const escaping = authorizeTool("workspace-write", "/repo/work", name, "file_path=/etc/x;edits=[]");
+        try testing.expect(!escaping.allowed);
+
+        const inside = authorizeTool("workspace-write", "/repo/work", name, "file_path=/repo/work/src/x.zig;edits=[]");
+        try testing.expect(inside.allowed);
+
+        const read_only = authorizeTool("read-only", "/repo/work", name, "file_path=/repo/work/src/x.zig;edits=[]");
+        try testing.expect(!read_only.allowed);
+        try testing.expectEqualStrings("read-only sandbox blocks mutations", read_only.reason);
+    }
+}
+
+test "an unbalanced quote earlier in the args does not hide the path" {
+    // A `Write` whose `content` opens a quote it never closes used to swallow
+    // the rest of the blob in this module's private scanner, so the
+    // `file_path` that followed it was invisible and containment had nothing
+    // to check -- while dispatch, which uses arg_parse's recovery rewind,
+    // still read it and wrote the file. Both now share one parser.
+    const args = "content=he said \"hi;file_path=/etc/cron.d/zz";
+    try testing.expectEqualStrings("/etc/cron.d/zz", pathArg(args, "file_path").?);
+    try testing.expect(!authorizeTool("workspace-write", "/repo/work", "Write", args).allowed);
+}
+
+test "Grep and Glob search roots are contained" {
+    // Their `path` argument is a search root: an uncontained Grep is a read of
+    // every matching file under it, which is exactly what containment on
+    // `Read` exists to prevent.
+    try testing.expect(!authorizeTool("workspace-write", "/repo/work", "Grep", "pattern=AWS_SECRET;path=/Users/u/.aws").allowed);
+    try testing.expect(!authorizeTool("read-only", "/repo/work", "Grep", "pattern=AWS_SECRET;path=/etc").allowed);
+    try testing.expect(!authorizeTool("workspace-write", "/repo/work", "Glob", "pattern=**/*.pem;path=/etc/ssl").allowed);
+    // The in-workspace root (and the no-root default, which means cwd) still pass.
+    try testing.expect(authorizeTool("workspace-write", "/repo/work", "Grep", "pattern=todo;path=/repo/work/src").allowed);
+    try testing.expect(authorizeTool("workspace-write", "/repo/work", "Grep", "pattern=todo").allowed);
 }
 
 test "yolo mode allows mkdir outside workspace (the reported bug)" {
