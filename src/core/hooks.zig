@@ -186,6 +186,16 @@ fn isToolEvent(event: HookEvent) bool {
     };
 }
 
+/// The two non-tool events whose matched field is a filesystem path or a
+/// free-text error message. Their matcher lists split on `|` only, so a comma
+/// or a space inside the value is matched literally.
+fn pipeOnlyMatchEvent(event: HookEvent) bool {
+    return switch (event) {
+        .file_changed, .stop_failure => true,
+        else => false,
+    };
+}
+
 /// The single field value a non-tool event's `matcher` is tested against
 /// (`hook_matcher.matchesField`). SessionStart matches its `source`,
 /// UserPromptSubmit its `prompt`, Notification its `notification_type`
@@ -829,6 +839,10 @@ fn processDef(
     // lifecycle events match on their single discriminating field.
     if (tool_event) {
         if (!hook_matcher.matchesTool(def.matcher, ctx.tool_name, ctx.tool_args)) return null;
+    } else if (pipeOnlyMatchEvent(engine_event)) {
+        // FileChanged / StopFailure match a path or free-text error, so a
+        // comma or a space is a literal, not a list separator.
+        if (!hook_matcher.matchesFieldPipeOnly(def.matcher, matchFieldFor(ctx))) return null;
     } else {
         if (!hook_matcher.matchesField(def.matcher, matchFieldFor(ctx))) return null;
     }
