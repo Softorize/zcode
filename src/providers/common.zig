@@ -10,6 +10,7 @@ const reactive_compaction = @import("../core/reactive_compaction.zig");
 const max_tokens_overflow = @import("../core/max_tokens_overflow.zig");
 const cancel_reason_mod = @import("../core/cancel_reason.zig");
 const retry_policy = @import("../core/retry_policy.zig");
+const model_alias = @import("../core/model_alias.zig");
 /// cli-flags-14: `-d, --debug api,...` category filtering only has real
 /// effect on `std.log.scoped` call sites -- this file's HTTP retry trace is
 /// the shared client used by every provider, so tagging it `.api` gives the
@@ -30,6 +31,28 @@ pub const extractFirstText = extractors.extractFirstText;
 pub const extractNativeToolCalls = extractors.extractNativeToolCalls;
 pub const CurlResponseWithStatus = extractors.CurlResponseWithStatus;
 pub const parseCurlResponseWithStatus = extractors.parseCurlResponseWithStatus;
+
+/// The model id as it may appear on the wire: `request.model` with any trailing
+/// `[1m]` stripped.
+///
+/// `[1m]` is a zcode-side session modifier, never part of a model id. It rides
+/// inside `request.model` because `model_alias.resolve` carries it through
+/// verbatim on non-alias names, so `/model anthropic/claude-sonnet-4.5[1m]`
+/// reaches an adapter with the suffix attached. Every provider rejects the
+/// result as an unknown model -- a gateway (OpenRouter, an OpenAI-compatible
+/// proxy, vLLM/Ollama) has no idea what `[1m]` means, and for the URL-shaped
+/// APIs it corrupts the request path outright. Anthropic's adapter additionally
+/// turns the suffix into the `context-1m-*` beta header, which is why it keeps
+/// its own `wireModel`; every other adapter only needs the id cleaned, which is
+/// what this does.
+///
+/// Returns a borrowed slice of `model`. A suffix-free id is returned untouched
+/// (not even whitespace-trimmed) so this is a no-op on the overwhelmingly
+/// common path.
+pub fn wireModelId(model: []const u8) []const u8 {
+    if (!model_alias.endsWithOneM(model)) return model;
+    return model_alias.stripOneM(model);
+}
 
 pub const StreamChunkCallback = struct {
     ctx: *anyopaque,
@@ -194,6 +217,47 @@ pub fn lastStreamRaw() []const u8 {
 pub fn clearLastStreamRaw() void {
     if (last_stream_raw.len > 0) rt.gpa.free(last_stream_raw);
     last_stream_raw = "";
+    last_stream_stalled = false;
+}
+
+/// True when the frames currently in `last_stream_raw` are a *stalled* stream --
+/// curl gave up mid-transfer (exit 28) and the transport salvaged what had
+/// already arrived instead of failing the turn.
+///
+/// Why this needs its own out-of-band channel: `ProviderAdapter.streamLive`
+/// returns a bare `[]const u8`, so a salvaged partial is indistinguishable from
+/// a complete answer at the seam. Neither truncation signal can see a stall
+/// either -- `isStreamingResponseTruncated` scans for `"finish_reason":"length"`
+/// (a stalled stream never contains it) and `looksLikeMidSentenceTruncation`
+/// needs a specific prose shape, so a stall that happens to land on a sentence
+/// boundary came back as a *successful, complete* reply: half an answer
+/// presented as whole and appended to history / the session JSONL, where the old
+/// `--max-time` behavior at least produced a retriable `error.ConnectionTimeout`.
+/// `agent_history.callWithAdapterOnce` ORs this into `ModelResponse.truncated`
+/// so the agent loop's truncation-continuation path actually fires.
+///
+/// Same lifecycle as `last_stream_raw`: cleared by `clearLastStreamRaw` (and so
+/// by `beginNewRequest` and at the start of every streaming call) and by every
+/// `setLastStreamRaw`, then re-raised only on the salvage branch.
+var last_stream_stalled: bool = false;
+
+/// Mark the stash as a salvaged partial. Called immediately after the
+/// `setLastStreamRaw` that stores the stalled frames (set order matters:
+/// `setLastStreamRaw` clears the flag).
+fn noteStreamStalled() void {
+    last_stream_stalled = true;
+}
+
+/// Did the most recent streaming call end in a salvaged stall? Valid until the
+/// next `setLastStreamRaw` / `clearLastStreamRaw`.
+pub fn lastStreamStalled() bool {
+    return last_stream_stalled;
+}
+
+/// Test-only seam: pretend the stash came from a stalled stream, so the
+/// fake-adapter tests can drive the truncation plumbing without a live provider.
+pub fn setLastStreamStalledForTest(stalled: bool) void {
+    last_stream_stalled = stalled;
 }
 
 /// Test-only seam: stash a raw streamed body as if a live streaming call had
@@ -1037,6 +1101,10 @@ pub fn callHttpStreamingWithPolicy(
         .partial => |partial_body| {
             std.log.warn("streaming response stalled after {d} bytes (curl exit {d}), keeping partial output: {s}", .{ partial_body.len, exit_code, url });
             setLastStreamRaw(partial_body);
+            // Must follow setLastStreamRaw, which clears the flag. Without this
+            // the salvaged half-answer reaches the caller as an ordinary
+            // success with `truncated = false` and is presented as complete.
+            noteStreamStalled();
             return allocator.dupe(u8, partial_body);
         },
         .ok => |stream_body| {
@@ -1121,6 +1189,20 @@ pub fn classifyStreamResult(exit_code: u8, stdout_bytes: []const u8) StreamResul
         if (parsed.status_code != 0) status = parsed.status_code;
     }
 
+    // Status FIRST, before the exit code. curl reports the real HTTP status in
+    // `--write-out` even when the transfer later failed, and a >= 400 body is an
+    // error payload however the transfer ended: a 429/529 whose JSON (or CDN
+    // HTML) error page dribbles out slowly enough to trip `--speed-time` exits
+    // 28 with a non-empty body. Classifying that as `.partial` handed the error
+    // payload back as the assistant's reply and skipped every branch that keys
+    // off the mapped error -- retry, fallback, circuit breaker, `retry-after`
+    // capture and the credential-helper invalidation in `noteAuthFailure`. Fail
+    // closed: an error status outranks any salvageable bytes, so the partial
+    // salvage below only ever applies to a 2xx/3xx (or marker-less) transfer.
+    if (status) |code| {
+        if (code >= 400) return .{ .http_error = .{ .status_code = code, .body = body } };
+    }
+
     if (exit_code != 0) {
         // Exit 28 now means "the stream went quiet", not "the response took too
         // long" -- everything already received is valid SSE, and throwing it
@@ -1133,9 +1215,6 @@ pub fn classifyStreamResult(exit_code: u8, stdout_bytes: []const u8) StreamResul
         return .{ .transport = classifyCurlExit(exit_code, "") };
     }
 
-    if (status) |code| {
-        if (code >= 400) return .{ .http_error = .{ .status_code = code, .body = body } };
-    }
     return .{ .ok = body };
 }
 
@@ -2398,6 +2477,131 @@ test "classifyStreamResult keeps partial output when the stream stalls" {
         .transport => |err| try testing.expect(err == error.ConnectionTimeout),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "classifyStreamResult prefers a >= 400 status over the partial salvage" {
+    // Regression (reliability-02): the exit-28 salvage used to be evaluated
+    // BEFORE the status check, so a >= 400 whose error page dribbles out slowly
+    // enough to trip --speed-time came back as `.partial` -- i.e. the provider's
+    // error payload was returned as the assistant's reply, and the branches that
+    // key off the mapped error (retry, fallback, circuit breaker, retry-after
+    // capture, noteAuthFailure's credential-helper invalidation) all went
+    // unvisited. An error status outranks any salvageable bytes.
+    const overloaded = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}" ++
+        stream_status_marker ++ "529";
+    switch (classifyStreamResult(28, overloaded)) {
+        .http_error => |e| {
+            try testing.expectEqual(@as(u16, 529), e.status_code);
+            try testing.expectEqualStrings("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}", e.body);
+            try testing.expect(mapHttpStatusError(e.status_code, e.body) == error.ServerOverloaded);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // A stalled 401 has to reach the http_error branch too, or noteAuthFailure
+    // never runs and the credential-helper cache keeps serving the dead token.
+    const unauthorized = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\"}}" ++
+        stream_status_marker ++ "401";
+    switch (classifyStreamResult(28, unauthorized)) {
+        .http_error => |e| try testing.expectEqual(@as(u16, 401), e.status_code),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Any other non-zero exit with a real error status is an http_error as well,
+    // not a bare transport error that loses the status.
+    switch (classifyStreamResult(56, "rate limited" ++ stream_status_marker ++ "429")) {
+        .http_error => |e| try testing.expectEqual(@as(u16, 429), e.status_code),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // And the salvage still applies to a stalled 2xx, which is the case it was
+    // added for: a real answer that went quiet mid-stream.
+    switch (classifyStreamResult(28, "data: {\"delta\":{\"text\":\"half\"}}\n" ++ stream_status_marker ++ "200")) {
+        .partial => |body| try testing.expectEqualStrings("data: {\"delta\":{\"text\":\"half\"}}\n", body),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "lastStreamStalled rides alongside the stream stash" {
+    // The flag is the only out-of-band signal that a stream was salvaged rather
+    // than completed, so it must share the stash's lifecycle exactly: a stale
+    // `true` would mark an unrelated complete turn as truncated.
+    defer clearLastStreamRaw();
+
+    clearLastStreamRaw();
+    try testing.expect(!lastStreamStalled());
+
+    setLastStreamRawForTest("data: {}\n");
+    noteStreamStalled();
+    try testing.expect(lastStreamStalled());
+
+    // A fresh (complete) stash clears it -- setLastStreamRaw goes through
+    // clearLastStreamRaw, which is why the production salvage branch must call
+    // noteStreamStalled *after* stashing.
+    setLastStreamRawForTest("data: {}\n");
+    try testing.expect(!lastStreamStalled());
+
+    noteStreamStalled();
+    beginNewRequest();
+    try testing.expect(!lastStreamStalled());
+    try testing.expectEqualStrings("", lastStreamRaw());
+}
+
+test "wireModelId keeps the [1m] session modifier off the wire" {
+    // Regression (providers-auth-05): `[1m]` is a zcode-side modifier that
+    // model_alias.resolve carries through verbatim on non-alias names, so a
+    // concrete id typed with the suffix reached every non-Anthropic adapter
+    // intact and the gateway rejected it as an unknown model.
+    try testing.expectEqualStrings("anthropic/claude-sonnet-4.5", wireModelId("anthropic/claude-sonnet-4.5[1m]"));
+    try testing.expectEqualStrings("claude-sonnet-4-6", wireModelId("claude-sonnet-4-6[1m]"));
+    // Case-insensitive, matching model_alias.endsWithOneM.
+    try testing.expectEqualStrings("gpt-4o", wireModelId("gpt-4o[1M]"));
+    // A suffix-free id is returned untouched, whitespace and case included:
+    // Azure deployment names and local model tags are case-sensitive.
+    try testing.expectEqualStrings("My-Deployment_01", wireModelId("My-Deployment_01"));
+    try testing.expectEqualStrings("llama3.1:70b", wireModelId("llama3.1:70b"));
+    // `[1m]` in the middle is part of the name, not a suffix.
+    try testing.expectEqualStrings("weird[1m]name", wireModelId("weird[1m]name"));
+}
+
+test "every sibling adapter routes its wire model id through wireModelId" {
+    // The emission sites live inline in each adapter's send/stream/streamLive,
+    // so there is no pure body builder to assert against without a live HTTP
+    // call. This locks the invariant at the source instead -- the same tactic
+    // `streamingCurlArgv`'s test uses for "no secret on argv".
+    //
+    // Regression (providers-auth-05): only anthropic.zig stripped `[1m]` (via
+    // its own `wireModel`, which also turns the suffix into the context-1m beta
+    // header). Every sibling wrote `request.model` verbatim, so reaching a
+    // Claude model through OpenRouter / an OpenAI-compatible gateway -- or
+    // setting any concrete id with the suffix while a non-Anthropic provider is
+    // active -- put `"model":"...[1m]"` on the wire and the gateway rejected it.
+    const adapters = [_]struct { name: []const u8, src: []const u8 }{
+        .{ .name = "openai.zig", .src = @embedFile("openai.zig") },
+        .{ .name = "openrouter.zig", .src = @embedFile("openrouter.zig") },
+        .{ .name = "groq.zig", .src = @embedFile("groq.zig") },
+        .{ .name = "deepseek.zig", .src = @embedFile("deepseek.zig") },
+        .{ .name = "local.zig", .src = @embedFile("local.zig") },
+        // gemini and azure interpolate the id into the request PATH, where the
+        // suffix is a 404 rather than an "unknown model" JSON error.
+        .{ .name = "gemini.zig", .src = @embedFile("gemini.zig") },
+        .{ .name = "azure.zig", .src = @embedFile("azure.zig") },
+    };
+    for (adapters) |a| {
+        if (std.mem.indexOf(u8, a.src, "std.json.fmt(request.model") != null) {
+            std.log.err("{s} emits request.model without wireModelId", .{a.name});
+            return error.TestUnexpectedResult;
+        }
+        if (std.mem.indexOf(u8, a.src, "wireModelId") == null) {
+            std.log.err("{s} never calls common.wireModelId", .{a.name});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // anthropic.zig is the exception: it owns `wireModel`, which strips the
+    // suffix AND decides the beta header, and has its own tests for both.
+    const anthropic_src = @embedFile("anthropic.zig");
+    try testing.expect(std.mem.indexOf(u8, anthropic_src, "std.json.fmt(request.model") == null);
+    try testing.expect(std.mem.indexOf(u8, anthropic_src, "wireModel(request.model)") != null);
 }
 
 test "classifyStreamResult reports non-timeout curl failures as transport errors" {

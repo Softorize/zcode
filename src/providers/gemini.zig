@@ -184,7 +184,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
 
     const key = self.api_key orelse return error.MissingApiKey;
 
-    const endpoint = try std.fmt.allocPrint(allocator, "{s}/models/{s}:generateContent", .{ self.base_url, request.model });
+    const endpoint = try std.fmt.allocPrint(allocator, "{s}/models/{s}:generateContent", .{ self.base_url, common.wireModelId(request.model) });
     defer allocator.free(endpoint);
 
     const auth_header = try std.fmt.allocPrint(allocator, "x-goog-api-key: {s}", .{key});
@@ -240,7 +240,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     const endpoint = try std.fmt.allocPrint(
         allocator,
         "{s}/models/{s}:streamGenerateContent?alt=sse",
-        .{ self.base_url, request.model },
+        .{ self.base_url, common.wireModelId(request.model) },
     );
     defer allocator.free(endpoint);
 
@@ -263,7 +263,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     const endpoint = try std.fmt.allocPrint(
         allocator,
         "{s}/models/{s}:streamGenerateContent?alt=sse",
-        .{ self.base_url, request.model },
+        .{ self.base_url, common.wireModelId(request.model) },
     );
     defer allocator.free(endpoint);
 

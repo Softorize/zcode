@@ -1148,8 +1148,14 @@ fn callWithAdapterOnce(
     // replies that only recover when they manually prompt "continue".
     // Signal 1 reads the frames (that is where finish_reason lives); signal 2
     // reads the visible text, since it judges the prose shape.
+    // Signal 3: the transport salvaged a stalled stream (curl exit 28 under
+    // --speed-time/--max-time). Neither signal above can see that -- a stall
+    // emits no finish_reason at all, and it can easily end on a sentence
+    // boundary the prose heuristic accepts -- so without this a half-finished
+    // answer was returned as complete and written to history/session JSONL.
     const stream_truncated = common.isStreamingResponseTruncated(frames) or
-        common.looksLikeMidSentenceTruncation(stream_text);
+        common.looksLikeMidSentenceTruncation(stream_text) or
+        common.lastStreamStalled();
 
     // Extract tool calls from the SSE stream. Both Anthropic's
     // content_block_start/input_json_delta and OpenAI's delta.tool_calls
@@ -2665,6 +2671,10 @@ test "callWithAdapter: fallback identical to active model does not swap" {
 // `interactive_streaming` defaults to true) was never exercised.
 const StreamingTestAdapter = struct {
     sse: []const u8,
+    /// Mirror the transport's `.partial` salvage branch: stash the frames AND
+    /// raise the stall flag, exactly as `callHttpStreamingWithPolicy` does on
+    /// curl exit 28.
+    stalled: bool = false,
 
     fn make(self: *StreamingTestAdapter) types.ProviderAdapter {
         return .{ .name = "fake-stream", .ctx = @ptrCast(self), .vtable = &vtable };
@@ -2696,6 +2706,8 @@ const StreamingTestAdapter = struct {
     fn streamLiveImpl(ctx: *anyopaque, allocator: std.mem.Allocator, _: types.ModelRequest, _: ?common.StreamChunkCallback) anyerror![]const u8 {
         const self: *StreamingTestAdapter = @ptrCast(@alignCast(ctx));
         common.setLastStreamRawForTest(self.sse);
+        // Order matters in production too: setLastStreamRaw clears the flag.
+        if (self.stalled) common.setLastStreamStalledForTest(true);
         return common.parseSseText(allocator, self.sse);
     }
 
@@ -2762,6 +2774,68 @@ test "callWithAdapterOnce: an interactive streaming turn keeps its native tool c
     try testing.expectEqual(@as(usize, 77), response.usage_output_tokens);
     try testing.expectEqual(@as(usize, 4096), response.usage_cache_read_tokens);
     try testing.expectEqual(@as(usize, 128), response.usage_cache_creation_tokens);
+}
+
+test "callWithAdapterOnce: a salvaged stalled stream is flagged truncated" {
+    // Regression (providers-auth-10 / lost-work-10): when the transport started
+    // salvaging a stalled stream (curl exit 28) instead of failing the turn with
+    // error.ConnectionTimeout, the half-answer came back as an ordinary success
+    // with truncated = false -- presented to the user as complete and appended
+    // to history / the session JSONL, with nothing for the agent loop to retry.
+    //
+    // Neither pre-existing truncation signal can catch it: the frames below
+    // carry NO finish_reason at all (signal 1 scans for
+    // `"finish_reason":"length"`) and the text ends on a clean sentence
+    // boundary, which looksLikeMidSentenceTruncation (signal 2) deliberately
+    // accepts as well-formed. The stall has to travel out of band.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = true;
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+
+    const stalled_sse =
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\"," ++
+        "\"text\":\"Here is the plan. I will start with the parser.\"}}\n";
+
+    // Control: the same frames WITHOUT a stall are a complete answer, so a
+    // blanket truncated = true would be the opposite bug.
+    {
+        var complete = StreamingTestAdapter{ .sse = stalled_sse };
+        var adapter = complete.make();
+        const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+        defer {
+            alloc.free(response.raw);
+            alloc.free(response.text);
+            alloc.free(response.tool_calls_json);
+            alloc.free(response.reasoning_text);
+        }
+        try testing.expect(!common.isStreamingResponseTruncated(stalled_sse));
+        try testing.expect(!common.looksLikeMidSentenceTruncation(response.text));
+        try testing.expect(!response.truncated);
+    }
+
+    common.beginNewRequest();
+
+    var fake = StreamingTestAdapter{ .sse = stalled_sse, .stalled = true };
+    var adapter = fake.make();
+
+    const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+        alloc.free(response.tool_calls_json);
+        alloc.free(response.reasoning_text);
+    }
+
+    // The salvaged bytes are still handed back -- the user keeps what they
+    // watched arrive ...
+    try testing.expectEqualStrings("Here is the plan. I will start with the parser.", response.text);
+    // ... but the turn is marked truncated, which is what agent_runtime's
+    // truncation_continuations branch keys off to continue the answer.
+    try testing.expect(response.truncated);
 }
 
 test "callWithAdapterOnce: a non-interactive turn ignores a stale stream stash" {

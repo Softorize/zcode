@@ -145,7 +145,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
     // may include inline tool schemas when native tools aren't used).
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(request.model, .{})});
+    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
     try w.writeAll(",\"messages\":");
     // Override system_prompt in the request for the multi-turn builder
     var local_request = request;
@@ -228,7 +228,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     local_request.system_prompt = system_with_tools;
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(request.model, .{})});
+    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &local_request);
     try w.writeAll(",\"stream\":true,\"think\":false");
@@ -257,7 +257,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     local_request.system_prompt = system_with_tools;
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(request.model, .{})});
+    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &local_request);
     try w.writeAll(",\"stream\":true,\"think\":false");
