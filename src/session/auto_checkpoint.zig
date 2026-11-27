@@ -25,6 +25,7 @@
 //! borrow would dangle.
 
 const std = @import("std");
+const rt = @import("zcode_runtime");
 const bundles = @import("bundles.zig");
 const store_mod = @import("store.zig");
 const env = @import("../core/env.zig");
@@ -49,6 +50,14 @@ const Armed = struct {
     session_buf: [max_session_id_bytes]u8 = undefined,
     session_len: usize = 0,
     history_index: usize = 0,
+    /// repl-slash-01: the thread that armed the turn. The slot is process
+    /// global but belongs to exactly one turn, and a background agent runs on
+    /// its own thread with `depth >= 1` -- it never arms or disarms, yet its
+    /// tool calls reach `beforeTool` too. Without this, a background agent's
+    /// first Write consumed the foreground turn's single snapshot (taken at an
+    /// arbitrary point in that turn, possibly after its edits) and the
+    /// foreground turn's own first edit then got none.
+    owner: std.Thread.Id = 0,
     /// Set before the save runs, so a failing save is not retried on every
     /// subsequent tool call in the same turn.
     attempted: bool = false,
@@ -63,6 +72,11 @@ const Armed = struct {
 };
 
 var armed: ?Armed = null;
+/// Guards every read and write of `armed`. `beforeTool` runs on whatever
+/// thread the agent dispatching a tool happens to be, so the
+/// test-and-set of `attempted` cannot be a plain load/store: two threads both
+/// passing the check would both snapshot the same store.
+var armed_mutex: std.Io.Mutex = .init;
 
 /// `ZCODE_AUTO_CHECKPOINT=0|false|off|no` opts out. On by default: the whole
 /// point of the feature is that the safety net is there without being asked
@@ -87,6 +101,8 @@ pub fn arm(
     session_id: []const u8,
     history_index: usize,
 ) void {
+    armed_mutex.lock(rt.io) catch {};
+    defer armed_mutex.unlock(rt.io);
     if (cwd.len == 0 or cwd.len > max_cwd_bytes) {
         armed = null;
         return;
@@ -95,7 +111,11 @@ pub fn arm(
         armed = null;
         return;
     }
-    var next = Armed{ .store = store, .history_index = history_index };
+    var next = Armed{
+        .store = store,
+        .history_index = history_index,
+        .owner = std.Thread.getCurrentId(),
+    };
     @memcpy(next.cwd_buf[0..cwd.len], cwd);
     next.cwd_len = cwd.len;
     @memcpy(next.session_buf[0..session_id.len], session_id);
@@ -105,21 +125,224 @@ pub fn arm(
 
 /// Close a turn. Idempotent.
 pub fn disarm() void {
+    armed_mutex.lock(rt.io) catch {};
+    defer armed_mutex.unlock(rt.io);
     armed = null;
 }
 
 pub fn isArmed() bool {
+    armed_mutex.lock(rt.io) catch {};
+    defer armed_mutex.unlock(rt.io);
     return armed != null;
+}
+
+/// Shell commands that cannot change a file in the workspace. This is an
+/// ALLOWLIST and the classification below is "mutating unless every stage of
+/// the command line is on it" -- the inverse of asking a cue list whether a
+/// command looks dangerous. `bash_security.isMutatingCommand` answers the
+/// cue-list question, and for checkpointing it answered it wrong for the most
+/// ordinary mutators there are: `npm install`, `make`, `cargo build`,
+/// `python3 fix_all.py`, `patch -p1 -i x.diff`, `git stash`, `dd if=a of=b`
+/// and `echo hi>out.txt` are all `safe` and match no cue, so a turn that
+/// changed the tree through the shell got no pre-edit snapshot at all.
+///
+/// Deliberately conservative: anything not named here (every interpreter,
+/// build tool, package manager and `./script`) counts as mutating. The cost of
+/// a false positive is one cheap snapshot; the cost of a false negative is the
+/// user's work.
+const read_only_commands = [_][]const u8{
+    ":",        "basename", "bat",       "cat",
+    "cd",       "cksum",    "cmp",       "column",
+    "comm",     "cut",      "date",      "df",
+    "diff",     "dirname",  "du",        "echo",
+    "false",    "file",     "find",      "fgrep",
+    "egrep",    "grep",     "groups",    "head",
+    "hostname", "id",       "jq",        "ls",
+    "md5",      "md5sum",   "nl",        "od",
+    "popd",     "printenv", "printf",    "ps",
+    "pushd",    "pwd",      "readlink",  "realpath",
+    "rg",       "sha1sum",  "sha256sum", "shasum",
+    "sleep",    "sort",     "stat",      "strings",
+    "tail",     "test",     "tr",        "tree",
+    "true",     "uname",    "uniq",      "uptime",
+    "wc",       "which",    "whoami",    "xxd",
+    "yq",
+};
+
+/// `git` subcommands that only read. Everything else (`add`, `commit`,
+/// `checkout`, `stash`, `clean`, `restore`, `apply`, `worktree`, `config`, ...)
+/// is treated as mutating.
+const read_only_git_subcommands = [_][]const u8{
+    "blame",         "branch",       "cat-file",   "check-attr", "check-ignore",
+    "count-objects", "describe",     "diff",       "diff-index", "diff-tree",
+    "for-each-ref",  "grep",         "help",       "log",        "ls-files",
+    "ls-remote",     "ls-tree",      "merge-base", "name-rev",   "reflog",
+    "rev-list",      "rev-parse",    "shortlog",   "show",       "show-ref",
+    "status",        "symbolic-ref", "var",        "version",    "whatchanged",
+};
+
+/// Flags that make an otherwise read-only command write a file (`sort -o f`,
+/// `diff --output=f`). Matched on the whole segment. `-i` is deliberately
+/// absent: it means "ignore case" to `grep`/`sort`, and the commands where it
+/// means "in place" (`sed`, `perl`) are not on the allowlist at all.
+const in_place_flag_cues = [_][]const u8{ " -o ", " -o=", " --output", " --in-place", " --write" };
+
+/// Non-command keys the shell tools' argument payload can carry
+/// (`core/parse_helpers.argsToKvText` renders the whole call as `k=v;k=v`).
+/// Used only to tell a sibling argument apart from the tail of a command
+/// line that contained a `;`.
+const shell_arg_keys = [_][]const u8{
+    "command",    "description",       "timeout",
+    "timeout_ms", "run_in_background", "dangerouslyDisableSandbox",
+    "cwd",        "sandbox",           "shell",
+};
+
+fn firstToken(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const end = std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse trimmed.len;
+    return trimmed[0..end];
+}
+
+/// True when `segment` is a `key=value` pair for one of the shell tools' own
+/// arguments rather than a piece of a command line.
+fn isShellArgPair(segment: []const u8) bool {
+    const trimmed = std.mem.trim(u8, segment, " \t\r\n");
+    const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse return false;
+    const key = trimmed[0..eq];
+    for (shell_arg_keys) |candidate| {
+        if (std.mem.eql(u8, key, candidate)) return true;
+    }
+    return false;
+}
+
+/// True when `text` contains an output redirection that can create or
+/// overwrite a file. `>&`-style fd duplication and `>/dev/null` are not
+/// writes; everything else is, including the unspaced `echo hi>out.txt` form
+/// the old cue list missed because it required a space before the `>`.
+fn hasOutputRedirect(text: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '>') continue;
+        var j = i + 1;
+        while (j < text.len and (text[j] == '>' or text[j] == '|')) : (j += 1) {}
+        if (j < text.len and text[j] == '&') continue; // `2>&1`
+        while (j < text.len and (text[j] == ' ' or text[j] == '\t')) : (j += 1) {}
+        const rest = text[j..];
+        const target_end = std.mem.indexOfAny(u8, rest, " \t\r\n;|&") orelse rest.len;
+        const target = rest[0..target_end];
+        if (std.mem.eql(u8, target, "/dev/null")) continue;
+        return true;
+    }
+    return false;
+}
+
+/// One stage of a command line (between `|`, `&&`, `||`, `;` or a newline).
+fn segmentIsReadOnly(segment: []const u8) bool {
+    var rest = std.mem.trim(u8, segment, " \t\r\n&");
+    if (rest.len == 0) return true;
+
+    for (in_place_flag_cues) |cue| {
+        if (std.mem.indexOf(u8, rest, cue) != null) return false;
+    }
+
+    // Skip `FOO=bar` environment-assignment prefixes: they change shell state,
+    // not files. `FOO=bar rm x` still gets classified on `rm`.
+    while (true) {
+        const token = firstToken(rest);
+        if (token.len == 0) return true;
+        const eq = std.mem.indexOfScalar(u8, token, '=') orelse break;
+        if (eq == 0) break;
+        var k: usize = 0;
+        var looks_like_assignment = true;
+        while (k < eq) : (k += 1) {
+            const c = token[k];
+            if (!(std.ascii.isAlphanumeric(c) or c == '_')) {
+                looks_like_assignment = false;
+                break;
+            }
+        }
+        if (!looks_like_assignment) break;
+        const offset = std.mem.indexOf(u8, rest, token).? + token.len;
+        rest = std.mem.trim(u8, rest[offset..], " \t\r\n");
+        if (rest.len == 0) return true;
+    }
+
+    const token = firstToken(rest);
+    const name = std.fs.path.basename(token);
+    if (name.len == 0) return false;
+
+    if (std.mem.eql(u8, name, "git")) {
+        const after = std.mem.trim(u8, rest[std.mem.indexOf(u8, rest, token).? + token.len ..], " \t\r\n");
+        const sub = firstToken(after);
+        // An option before the subcommand (`git -C dir ...`, `git -c k=v ...`)
+        // moves the subcommand out of reach of this one-token look-ahead;
+        // classify those as mutating rather than guessing.
+        if (sub.len == 0 or sub[0] == '-') return false;
+        for (read_only_git_subcommands) |candidate| {
+            if (std.mem.eql(u8, sub, candidate)) return true;
+        }
+        return false;
+    }
+
+    for (read_only_commands) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+/// True when nothing `command` does can change a file in the workspace.
+///
+/// Fails closed in every ambiguous case: command substitution, process
+/// substitution, an over-long command line and any unrecognised program all
+/// count as mutating.
+pub fn shellCommandIsReadOnly(command: []const u8) bool {
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    if (trimmed.len == 0) return true;
+    if (trimmed.len > 8 * 1024) return false;
+    // Defense in depth against the shapes the structural analyzer recognises
+    // (destructive commands, injection, obfuscation, an unparseable command
+    // line). `.redirect_tool` and `.interactive` are excluded on purpose:
+    // those verdicts mean "use the dedicated tool instead" and "this would
+    // hang the shell" -- `grep`/`cat`/`find` are flagged `.redirect_tool` and
+    // mutate nothing.
+    const verdict = bash_security.analyzeCommand(trimmed);
+    if (!verdict.safe and verdict.kind != .redirect_tool and verdict.kind != .interactive) return false;
+    // A substitution can hide an arbitrary command inside a read-only-looking
+    // one (`echo $(rm -rf out)`), and `$VAR` can expand to anything.
+    for ([_][]const u8{ "$(", "`", "<(", ">(", "${" }) |cue| {
+        if (std.mem.indexOf(u8, trimmed, cue) != null) return false;
+    }
+    if (hasOutputRedirect(trimmed)) return false;
+
+    var i: usize = 0;
+    var start: usize = 0;
+    while (i < trimmed.len) {
+        const two_byte = i + 1 < trimmed.len and
+            ((trimmed[i] == '&' and trimmed[i + 1] == '&') or (trimmed[i] == '|' and trimmed[i + 1] == '|'));
+        // `2>&1` / `>&2`: the `&` belongs to the redirection, not to a
+        // `cmd & cmd` separator, so it does not start a new stage.
+        const fd_dup = trimmed[i] == '&' and i > 0 and trimmed[i - 1] == '>';
+        const one_byte = !fd_dup and
+            (trimmed[i] == ';' or trimmed[i] == '|' or trimmed[i] == '\n' or trimmed[i] == '&');
+        if (two_byte or one_byte) {
+            if (!segmentIsReadOnly(trimmed[start..i])) return false;
+            i += if (two_byte) 2 else 1;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    return segmentIsReadOnly(trimmed[start..]);
 }
 
 /// True when running `tool_name` with `tool_args` can change files in the
 /// workspace, i.e. when a restore point is worth taking first.
 ///
-/// Bash is classified by `bash_security.isMutatingCommand` -- the same
-/// predicate `core/sandbox.zig` uses to decide whether a shell command is
-/// read-only -- so `git status` costs nothing and `rm -rf build` does not slip
-/// through. An unparseable Bash call is treated as mutating (fail safe: an
-/// extra snapshot is cheap, a missing one is not).
+/// Bash is classified by `shellCommandIsReadOnly`: mutating unless every
+/// stage of the command line is a known read-only program, so `git status`
+/// costs nothing while `npm install` and `echo hi>out.txt` are snapshotted.
+/// An unparseable Bash call is treated as mutating (fail safe: an extra
+/// snapshot is cheap, a missing one is not).
 pub fn isMutatingTool(tool_name: []const u8, tool_args: []const u8) bool {
     const file_mutators = [_][]const u8{
         "Write",           "write",
@@ -144,15 +367,56 @@ pub fn isMutatingTool(tool_name: []const u8, tool_args: []const u8) bool {
         // `tool_args` is the `k=v;k=v` text `core/parse_helpers.argsToKvText`
         // produces, not raw JSON.
         const command = arg_parse.getArg(tool_args, "command") orelse return true;
-        if (bash_security.isMutatingCommand(command)) return true;
+        if (!shellCommandIsReadOnly(command)) return true;
         // `getArg` stops at the first top-level `;`, so `cd sub; rm -rf out`
-        // extracts only `cd sub`. Re-scan the whole payload so a mutation in
-        // the dropped tail cannot slip past -- over-snapshotting costs one
-        // cheap checkpoint, under-snapshotting costs the user's work.
-        return bash_security.isMutatingCommand(tool_args);
+        // extracts only `cd sub`. Re-scan the rest of the payload, skipping
+        // the shell tool's own `k=v` arguments, so a mutation in the dropped
+        // tail cannot slip past -- over-snapshotting costs one cheap
+        // checkpoint, under-snapshotting costs the user's work.
+        var tail = std.mem.splitScalar(u8, tool_args, ';');
+        while (tail.next()) |piece| {
+            if (isShellArgPair(piece)) continue;
+            if (!shellCommandIsReadOnly(piece)) return true;
+        }
+        return false;
     }
 
     return false;
+}
+
+/// What `claimTurnSnapshot` hands back: a private copy of everything the save
+/// needs, so the slot's mutex is not held across the (slow, filesystem-bound)
+/// capture.
+const Claim = struct {
+    store: *store_mod.Store,
+    cwd_buf: [max_cwd_bytes]u8 = undefined,
+    cwd_len: usize = 0,
+    session_buf: [max_session_id_bytes]u8 = undefined,
+    session_len: usize = 0,
+    history_index: usize = 0,
+};
+
+/// repl-slash-01: take the turn's one snapshot slot, atomically. Returns null
+/// unless a turn is armed, THIS thread armed it, and nothing has claimed it
+/// yet -- so a background agent's tool call (own thread, never armed) can
+/// neither consume the foreground turn's snapshot nor race another thread
+/// into a second `saveCheckpointAt` on the same store.
+fn claimTurnSnapshot() ?Claim {
+    armed_mutex.lock(rt.io) catch {};
+    defer armed_mutex.unlock(rt.io);
+    const state = &(armed orelse return null);
+    if (state.owner != std.Thread.getCurrentId()) return null;
+    if (state.attempted) return null;
+    state.attempted = true;
+
+    var claim = Claim{ .store = state.store, .history_index = state.history_index };
+    const cwd = state.cwd();
+    @memcpy(claim.cwd_buf[0..cwd.len], cwd);
+    claim.cwd_len = cwd.len;
+    const session_id = state.sessionId();
+    @memcpy(claim.session_buf[0..session_id.len], session_id);
+    claim.session_len = session_id.len;
+    return claim;
 }
 
 /// Called immediately before a tool runs. A no-op unless a turn is armed, the
@@ -164,21 +428,19 @@ pub fn beforeTool(
     tool_name: []const u8,
     tool_args: []const u8,
 ) void {
-    const state = &(armed orelse return);
-    if (state.attempted) return;
     if (!enabled()) return;
     if (!isMutatingTool(tool_name, tool_args)) return;
 
-    state.attempted = true;
-    const store = state.store;
-    const session_id = state.sessionId();
+    var claim = claimTurnSnapshot() orelse return;
+    const store = claim.store;
+    const session_id = claim.session_buf[0..claim.session_len];
     var saved = bundles.saveCheckpointAt(
         allocator,
         store,
-        state.cwd(),
+        claim.cwd_buf[0..claim.cwd_len],
         session_id,
         auto_label,
-        state.history_index,
+        claim.history_index,
     ) catch return;
     saved.deinit(allocator);
 
@@ -227,4 +489,97 @@ test "beforeTool is a no-op when nothing is armed" {
     disarm();
     beforeTool(testing.allocator, "Write", "{}");
     try testing.expect(!isArmed());
+}
+
+// repl-slash-01 (reviewer follow-up): the cue-list classification called every
+// one of these `safe`, so a turn that changed the tree through the shell got
+// no pre-edit snapshot -- and a later Edit in the same turn then snapshotted
+// an already-mutated tree. Classification is now an allowlist.
+test "isMutatingTool: ordinary shell mutators that match no danger cue" {
+    const mutating = [_][]const u8{
+        "command=echo hi>out.txt",
+        "command=echo hi>|out.txt",
+        "command=npm install",
+        "command=npm ci",
+        "command=make",
+        "command=make -j8 all",
+        "command=python3 fix_all.py",
+        "command=cargo build",
+        "command=zig build",
+        "command=patch -p1 -i x.diff",
+        "command=git stash",
+        "command=git clean -fd",
+        "command=git checkout -- .",
+        "command=dd if=a of=b",
+        "command=tee out.txt",
+        "command=./configure",
+        "command=tar -xzf pkg.tgz",
+        "command=sed -e s/a/b/ in.txt",
+        "command=ls && npm install",
+        "command=cat x | tee y",
+        "command=echo $(rm -rf out)",
+        "command=sort -o sorted.txt in.txt",
+    };
+    for (mutating) |args| {
+        testing.expect(isMutatingTool("Bash", args)) catch |err| {
+            std.debug.print("expected mutating: {s}\n", .{args});
+            return err;
+        };
+    }
+
+    // ...while genuine read-only shapes still cost nothing.
+    const read_only = [_][]const u8{
+        "command=git status",
+        "command=git status --porcelain",
+        "command=git diff",
+        "command=git log --oneline -5",
+        "command=ls -la",
+        "command=cd sub",
+        "command=grep -rn needle src",
+        "command=cat README.md | head -20",
+        "command=find . -name *.zig",
+        "command=wc -l src/main.zig 2>/dev/null",
+        "command=echo hello",
+        "command=git status;description=check the tree;timeout=120000",
+    };
+    for (read_only) |args| {
+        testing.expect(!isMutatingTool("Bash", args)) catch |err| {
+            std.debug.print("expected read-only: {s}\n", .{args});
+            return err;
+        };
+    }
+}
+
+test "shellCommandIsReadOnly fails closed on anything it cannot recognise" {
+    try testing.expect(shellCommandIsReadOnly(""));
+    try testing.expect(shellCommandIsReadOnly("  ls   "));
+    try testing.expect(!shellCommandIsReadOnly("mystery-tool --do-it"));
+    try testing.expect(!shellCommandIsReadOnly("`rm -rf out`"));
+    try testing.expect(!shellCommandIsReadOnly("cat ${f}"));
+    // `2>&1` duplicates an fd and `>/dev/null` discards: neither writes a file.
+    try testing.expect(shellCommandIsReadOnly("git diff 2>&1"));
+    try testing.expect(shellCommandIsReadOnly("grep x y >/dev/null"));
+}
+
+/// repl-slash-01: a background agent runs `beforeTool` on its own thread and
+/// never arms. It must not be able to consume the foreground turn's single
+/// snapshot slot.
+fn claimFromOtherThread(out: *bool) void {
+    out.* = claimTurnSnapshot() != null;
+}
+
+test "repl-slash-01: only the arming thread can claim the turn's snapshot" {
+    disarm();
+    var fake_store: store_mod.Store = undefined;
+    arm(&fake_store, "/tmp/x", "sess-1", 7);
+
+    var other_claimed = true;
+    const thread = try std.Thread.spawn(.{}, claimFromOtherThread, .{&other_claimed});
+    thread.join();
+    try testing.expect(!other_claimed);
+
+    // The owning thread still has its slot, and only once.
+    try testing.expect(claimTurnSnapshot() != null);
+    try testing.expect(claimTurnSnapshot() == null);
+    disarm();
 }

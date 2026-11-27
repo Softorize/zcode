@@ -1502,7 +1502,20 @@ pub const AgentRuntime = struct {
     }
 
     pub fn restoreCheckpoint(self: *AgentRuntime, checkpoint_id: ?[]const u8) ![]u8 {
-        const msg = try agent_history.restoreCheckpointImpl(self.allocator, self.store, self.cwd, &self.session_id, &self.history, &self.snapshot, checkpoint_id);
+        return self.restoreCheckpointReportingWorkspace(checkpoint_id, null);
+    }
+
+    /// repl-slash-05: `restoreCheckpoint` plus whether the working tree was
+    /// really rolled back. `workspace_restored_out` is set to false when the
+    /// checkpoint carries no workspace capture, so `/rewind` can report a
+    /// conversation-only rewind instead of claiming a code restore that did
+    /// not happen.
+    pub fn restoreCheckpointReportingWorkspace(
+        self: *AgentRuntime,
+        checkpoint_id: ?[]const u8,
+        workspace_restored_out: ?*bool,
+    ) ![]u8 {
+        const msg = try agent_history.restoreCheckpointImpl(self.allocator, self.store, self.cwd, &self.session_id, &self.history, &self.snapshot, checkpoint_id, workspace_restored_out);
         self.clearSessionApprovedTools();
         return msg;
     }
@@ -1846,6 +1859,16 @@ pub const AgentRuntime = struct {
         }
 
         emitProgress(reporter, "capturing user request");
+        // repl-slash-01 / sessions-memory-06: the history position the user
+        // prompt that opens this turn will land at. Read here, BEFORE the
+        // `@path` expansion block below -- that block appends the rewritten
+        // prompt itself, so reading `history.len()` after it yields one PAST
+        // the prompt and every checkpoint armed for an `@`-bearing prompt was
+        // recorded at a position the rewind resolver then refused to match.
+        // It is what the rewind picker selects on, and what an automatic
+        // checkpoint records, so "restore the code to before this prompt" can
+        // resolve to a real snapshot.
+        const user_turn_index = self.history.len();
         // Preprocess `@path/to/file` references. When the user types
         // "explain @src/main.zig" the reference inlines the file
         // contents in a `<file path="...">` block prepended to the
@@ -1869,12 +1892,6 @@ pub const AgentRuntime = struct {
             }
             break :blk prompt;
         };
-        // repl-slash-01 / sessions-memory-06: the history position of the user
-        // prompt that opens this turn, captured BEFORE it is appended. It is
-        // what the rewind picker selects on, and what an automatic checkpoint
-        // records, so "restore the code to before this prompt" can resolve to
-        // a real snapshot.
-        const user_turn_index = self.history.len();
         if (!std.mem.eql(u8, prompt_for_history, "__ALREADY_APPENDED__")) {
             try self.appendHistoryTurn(.user, prompt_for_history);
         }

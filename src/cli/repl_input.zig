@@ -77,6 +77,10 @@ pub const TerminalRawMode = struct {
         // shell prompt as literal text like `ghostty 1.3.1`, and leaves them in
         // the shell's line buffer as if they had been typed.
         drainPendingInput(fd);
+        // repl-slash-04: type-ahead captured by the `!cmd` probe belongs to the
+        // prompt that is going away with the raw mode; dropping it here matches
+        // what `drainPendingInput` does to the tty's own buffer.
+        clearPushBack();
         std.posix.tcsetattr(fd, .NOW, self.saved) catch {};
         self.enabled = false;
         // reliability-03: the tty is the user's again -- a later signal must
@@ -729,7 +733,49 @@ fn debugInputLog() ?std.Io.File {
     return debug_input_log;
 }
 
+/// repl-slash-04: bytes read off the tty by something other than the input
+/// loop (the `!cmd` interrupt probe) and handed back so the next `readOneByte`
+/// sees them. Without this, every keystroke typed while a `!cmd` ran -- the
+/// whole next prompt, if the user types ahead -- was read by the probe and
+/// dropped on the floor. Bounded: a terminal streaming input forever must not
+/// grow this without limit, and past the cap the oldest surplus is what gets
+/// lost rather than the newest.
+var pushback_buf: [512]u8 = undefined;
+var pushback_len: usize = 0;
+var pushback_pos: usize = 0;
+
+/// Queue `bytes` to be returned by the next `readOneByte` calls, in order.
+pub fn pushBackBytes(bytes: []const u8) void {
+    // Compact first: anything already consumed is free space.
+    if (pushback_pos > 0) {
+        const remaining = pushback_len - pushback_pos;
+        std.mem.copyForwards(u8, pushback_buf[0..remaining], pushback_buf[pushback_pos..pushback_len]);
+        pushback_len = remaining;
+        pushback_pos = 0;
+    }
+    const room = pushback_buf.len - pushback_len;
+    const take = @min(room, bytes.len);
+    if (take == 0) return;
+    @memcpy(pushback_buf[pushback_len..][0..take], bytes[0..take]);
+    pushback_len += take;
+}
+
+pub fn pendingPushBack() []const u8 {
+    return pushback_buf[pushback_pos..pushback_len];
+}
+
+pub fn clearPushBack() void {
+    pushback_len = 0;
+    pushback_pos = 0;
+}
+
 pub fn readOneByte(fd: std.posix.fd_t) !u8 {
+    if (pushback_pos < pushback_len) {
+        const byte = pushback_buf[pushback_pos];
+        pushback_pos += 1;
+        if (pushback_pos == pushback_len) clearPushBack();
+        return byte;
+    }
     var byte: [1]u8 = undefined;
     while (true) {
         const n = std.posix.read(fd, &byte) catch |err| switch (err) {

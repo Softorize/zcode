@@ -51,6 +51,11 @@ pub const UndoResult = struct {
     checkpoint_id: []u8,
     session_id: []u8,
     backup_checkpoint_id: ?[]u8 = null,
+    /// repl-slash-05: false when the chosen checkpoint carries no workspace
+    /// capture, so the conversation was restored but the working tree was
+    /// left exactly as it was. Callers must not describe that as a code
+    /// restore.
+    workspace_restored: bool = true,
 
     pub fn deinit(self: *UndoResult, allocator: std.mem.Allocator) void {
         allocator.free(self.checkpoint_id);
@@ -218,7 +223,14 @@ pub fn undoToCheckpoint(
     var backup = try saveCheckpoint(allocator, store, cwd, session_id, "pre-restore");
     defer backup.deinit(allocator);
 
-    try restoreCheckpointWorkspace(allocator, cwd, chosen.path);
+    // repl-slash-05: a checkpoint with no workspace capture still restores the
+    // conversation, but the caller is told the tree was untouched rather than
+    // being left to assume otherwise.
+    var workspace_restored = true;
+    restoreCheckpointWorkspace(allocator, cwd, chosen.path) catch |err| switch (err) {
+        error.CheckpointWorkspaceMissing => workspace_restored = false,
+        else => return err,
+    };
 
     const restored_session = try importBundleFile(allocator, store, chosen.path);
     errdefer allocator.free(restored_session);
@@ -229,6 +241,7 @@ pub fn undoToCheckpoint(
         .checkpoint_id = checkpoint_id_copy,
         .session_id = restored_session,
         .backup_checkpoint_id = backup_id_copy,
+        .workspace_restored = workspace_restored,
     };
 }
 
@@ -440,7 +453,20 @@ fn writeBundle(
     try writeFileAtomic(allocator, path, bytes, 0o600);
 
     if (kind == .checkpoint and cwd != null) {
-        try captureCheckpointWorkspace(allocator, cwd.?, path);
+        // repl-slash-05 / sessions-memory-06: publish-or-remove. The bundle
+        // JSON is already on disk at this point, and a workspace capture can
+        // fail for perfectly ordinary reasons -- a non-git tree over the 64 MB
+        // cap, a `git diff --binary` over the 8 MB capture limit. Leaving the
+        // .json behind made that failure invisible: the checkpoint showed up
+        // as a positioned checkpoint, `/rewind` resolved to it,
+        // `restoreCheckpointWorkspace` found no state file and returned
+        // silently, and the user was told the tree had been restored while it
+        // was byte-identical. A checkpoint that cannot snapshot the workspace
+        // must not exist.
+        captureCheckpointWorkspace(allocator, cwd.?, path) catch |err| {
+            deleteCheckpointBundle(allocator, path) catch {};
+            return err;
+        };
     }
 
     return .{
@@ -513,18 +539,24 @@ fn captureCheckpointWorkspace(allocator: std.mem.Allocator, cwd: []const u8, bun
     }
 }
 
+/// Roll the working tree back to `bundle_path`'s workspace capture.
+///
+/// repl-slash-05: returns `error.CheckpointWorkspaceMissing` when the
+/// checkpoint carries no capture at all (a bundle written before workspace
+/// capture existed), instead of returning silently. A silent return let every
+/// caller report a code restore that never happened.
 fn restoreCheckpointWorkspace(allocator: std.mem.Allocator, cwd: []const u8, bundle_path: []const u8) !void {
     const workspace_dir = try checkpointWorkspaceDir(allocator, bundle_path);
     defer allocator.free(workspace_dir);
 
     var state = loadWorkspaceState(allocator, workspace_dir) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return error.CheckpointWorkspaceMissing,
         else => return err,
     };
     defer state.deinit(allocator);
 
     switch (state.mode) {
-        .none => return,
+        .none => return error.CheckpointWorkspaceMissing,
         .git => try restoreGitWorkspace(allocator, cwd, workspace_dir, &state),
         .files => try restoreFileWorkspace(allocator, cwd, workspace_dir, &state),
     }
@@ -1672,4 +1704,109 @@ test "sessions-memory-06: pruneAutoCheckpoints bounds auto checkpoints and spare
         if (!std.mem.eql(u8, entry.label, "auto")) continue;
         try testing.expect(entry.history_index.? >= 3);
     }
+}
+
+// repl-slash-05 / sessions-memory-06 (reviewer follow-up): the bundle JSON was
+// written BEFORE the workspace capture ran, so a capture failure left a
+// checkpoint on disk that `/rewind` happily resolved to -- and restoring it was
+// a silent no-op reported as success. A checkpoint that cannot snapshot the
+// workspace must not exist.
+test "repl-slash-05: a checkpoint whose workspace capture fails is not published" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo");
+    try tmp.dir.createDirPath(rt.io, "state/sessions");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/tracked.txt", .data = "base\n" });
+
+    const repo_cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(repo_cwd);
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "state/sessions");
+    defer allocator.free(sessions_dir);
+
+    initGitRepo(repo_cwd) catch return error.SkipZigTest;
+    try runCommandChecked(allocator, &.{ "git", "-C", repo_cwd, "add", "tracked.txt" }, 128 * 1024);
+    try runCommandChecked(allocator, &.{ "git", "-C", repo_cwd, "commit", "-m", "init" }, 256 * 1024);
+
+    var store = try store_mod.Store.init(allocator, sessions_dir, false);
+    defer store.deinit();
+    const session_id = try store.createSessionId();
+    defer allocator.free(session_id);
+    try store.appendTurn(session_id, .user, "make it big", "");
+    var snapshot = store_mod.emptySnapshot();
+    try store.appendSnapshot(session_id, &snapshot, "summary", "");
+
+    // Overflow `captureGitWorkspace`'s 8 MB `git diff --binary` capture limit:
+    // the documented, deterministic way an ordinary workspace defeats the
+    // capture. 9 MB of changed lines in one tracked file is enough.
+    const line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+    const repeats = (9 * 1024 * 1024) / line.len;
+    const big = try allocator.alloc(u8, repeats * line.len);
+    defer allocator.free(big);
+    var written: usize = 0;
+    while (written < big.len) : (written += line.len) @memcpy(big[written..][0..line.len], line);
+    const tracked_abs = try std.fs.path.join(allocator, &.{ repo_cwd, "tracked.txt" });
+    defer allocator.free(tracked_abs);
+    try writeFile(tracked_abs, big);
+
+    try testing.expectError(error.StreamTooLong, saveCheckpointAt(
+        allocator,
+        &store,
+        repo_cwd,
+        session_id,
+        "auto",
+        0,
+    ));
+
+    // Nothing is left behind for `/rewind` to resolve to and lie about.
+    const entries = try listCheckpointsForStore(allocator, &store, session_id);
+    defer freeCheckpointEntries(allocator, entries);
+    try testing.expectEqual(@as(usize, 0), entries.len);
+}
+
+// repl-slash-05: restoring a checkpoint that carries no workspace capture is a
+// conversation-only restore, and `undoToCheckpoint` now says so instead of
+// letting the caller claim the tree was rolled back.
+test "repl-slash-05: undoToCheckpoint reports a missing workspace capture" {
+    const allocator = testing.allocator;
+    var fx = try IndexedCheckpointFixture.init(allocator, "cp-nowork");
+    defer fx.deinit(allocator);
+
+    const demo_abs = try std.fs.path.join(allocator, &.{ fx.workspace, "demo.txt" });
+    defer allocator.free(demo_abs);
+    try writeFile(demo_abs, "before\n");
+
+    try fx.store.appendTurn(fx.session_id, .user, "first prompt", "");
+    var snapshot = store_mod.emptySnapshot();
+    try fx.store.appendSnapshot(fx.session_id, &snapshot, "summary", "");
+
+    var checkpoint = try saveCheckpointAt(allocator, &fx.store, fx.workspace, fx.session_id, "auto", 0);
+    defer checkpoint.deinit(allocator);
+
+    // A healthy capture restores the tree and reports it.
+    try writeFile(demo_abs, "after\n");
+    {
+        var restored = try undoToCheckpoint(allocator, &fx.store, fx.workspace, fx.session_id, checkpoint.id);
+        defer restored.deinit(allocator);
+        try testing.expect(restored.workspace_restored);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, demo_abs, allocator, .limited(64));
+        defer allocator.free(bytes);
+        try testing.expectEqualStrings("before\n", bytes);
+    }
+
+    // Now the shape a pre-capture (legacy) bundle has: the .json with no
+    // workspace beside it. The tree must be left alone AND reported as such.
+    const workspace_dir = try checkpointWorkspaceDir(allocator, checkpoint.path);
+    defer allocator.free(workspace_dir);
+    try std.Io.Dir.cwd().deleteTree(rt.io, workspace_dir);
+    try writeFile(demo_abs, "after\n");
+
+    var restored = try undoToCheckpoint(allocator, &fx.store, fx.workspace, fx.session_id, checkpoint.id);
+    defer restored.deinit(allocator);
+    try testing.expect(!restored.workspace_restored);
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, demo_abs, allocator, .limited(64));
+    defer allocator.free(bytes);
+    try testing.expectEqualStrings("after\n", bytes);
 }

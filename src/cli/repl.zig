@@ -4756,28 +4756,150 @@ fn bashInputEmitChunk(_: ?*anyopaque, _: streaming_child_mod.Stream, bytes: []co
     _ = std.c.write(handle, bytes.ptr, bytes.len);
 }
 
-/// repl-slash-04: Ctrl+C / Esc probe for the `!cmd` child.
+/// repl-slash-04: the interrupt classifier for the bytes a `!cmd` run reads
+/// off the tty.
+///
+/// A lone `0x1b` is NOT an interrupt. It is the first byte of every escape
+/// sequence the terminal sends -- arrow keys, Home/End, function keys, mouse
+/// reports, and the CSI-u encodings the Kitty keyboard protocol
+/// (`repl_input.TerminalRawMode.enable` turns it on) uses -- so treating it as
+/// one meant pressing Up during `! sleep 30` SIGKILLed the command's whole
+/// process group and folded "[bash-input interrupted ...]" into what the model
+/// was told the command did. The rest of the REPL already uses Esc-Esc for
+/// exactly this reason, and so does this:
+///
+///   * `0x03` (Ctrl+C with ISIG off) interrupts;
+///   * `ESC ESC` interrupts;
+///   * `ESC [ ... <final>` / `ESC O <final>` is a key sequence, and only the
+///     CSI-u form of Ctrl+C (`ESC [ 99 ; <mod-with-ctrl> u`) interrupts;
+///   * everything else is type-ahead, buffered for the prompt.
+const BashInputProbe = struct {
+    const State = enum { idle, after_esc, in_sequence };
+
+    state: State = .idle,
+    /// The escape sequence being accumulated, without the leading ESC.
+    seq: [32]u8 = @splat(0),
+    seq_len: usize = 0,
+    /// Bytes that were not part of an interrupt, to hand back to the prompt.
+    typed: [256]u8 = @splat(0),
+    typed_len: usize = 0,
+
+    fn keep(self: *BashInputProbe, byte: u8) void {
+        if (self.typed_len < self.typed.len) {
+            self.typed[self.typed_len] = byte;
+            self.typed_len += 1;
+        }
+    }
+
+    fn keepSequence(self: *BashInputProbe) void {
+        self.keep(0x1b);
+        var i: usize = 0;
+        while (i < self.seq_len) : (i += 1) self.keep(self.seq[i]);
+        self.seq_len = 0;
+    }
+
+    /// True when `seq` is the Kitty/CSI-u encoding of Ctrl+C: `[99;<mod>u`
+    /// where `<mod>` has the ctrl bit set (modifiers are 1 + bitmask, ctrl = 4).
+    fn sequenceIsCtrlC(seq: []const u8) bool {
+        if (seq.len < 4 or seq[0] != '[' or seq[seq.len - 1] != 'u') return false;
+        const body = seq[1 .. seq.len - 1];
+        const semi = std.mem.indexOfScalar(u8, body, ';') orelse return false;
+        const codepoint = std.fmt.parseInt(u32, body[0..semi], 10) catch return false;
+        if (codepoint != 'c' and codepoint != 'C') return false;
+        const mod_text = body[semi + 1 ..];
+        const mod_end = std.mem.indexOfScalar(u8, mod_text, ':') orelse mod_text.len;
+        const modifiers = std.fmt.parseInt(u32, mod_text[0..mod_end], 10) catch return false;
+        if (modifiers == 0) return false;
+        return (modifiers - 1) & 4 != 0;
+    }
+
+    fn feed(self: *BashInputProbe, byte: u8) bool {
+        switch (self.state) {
+            .idle => {
+                if (byte == 0x03) return true;
+                if (byte == 0x1b) {
+                    self.state = .after_esc;
+                    self.seq_len = 0;
+                    return false;
+                }
+                self.keep(byte);
+                return false;
+            },
+            .after_esc => {
+                if (byte == 0x1b) {
+                    // Esc-Esc: the REPL's cancel chord.
+                    self.state = .idle;
+                    return true;
+                }
+                if (byte == '[' or byte == 'O') {
+                    self.seq[0] = byte;
+                    self.seq_len = 1;
+                    self.state = .in_sequence;
+                    return false;
+                }
+                // Alt+<key>: not an interrupt, keep both bytes.
+                self.state = .idle;
+                self.keep(0x1b);
+                self.keep(byte);
+                return false;
+            },
+            .in_sequence => {
+                if (self.seq_len < self.seq.len) {
+                    self.seq[self.seq_len] = byte;
+                    self.seq_len += 1;
+                }
+                // A CSI/SS3 sequence ends at its first byte in 0x40..0x7e,
+                // except for the parameter and intermediate bytes before it.
+                const is_final = byte >= 0x40 and byte <= 0x7e and !(byte >= '0' and byte <= '9') and byte != ';' and byte != ':';
+                if (!is_final and self.seq_len < self.seq.len) return false;
+                self.state = .idle;
+                if (sequenceIsCtrlC(self.seq[0..self.seq_len])) {
+                    self.seq_len = 0;
+                    return true;
+                }
+                self.keepSequence();
+                return false;
+            },
+        }
+    }
+
+    fn typeAhead(self: *const BashInputProbe) []const u8 {
+        return self.typed[0..self.typed_len];
+    }
+};
+
+/// Probe state for the `!cmd` currently running. Only one `!cmd` runs at a
+/// time (the REPL is blocked on it), so a single instance is enough; the
+/// `ESC [` of a key sequence has to survive between probe calls, which is why
+/// this cannot live on the stack of the probe itself.
+var bash_input_probe: BashInputProbe = .{};
+
+/// repl-slash-04: Ctrl+C / Esc-Esc probe for the `!cmd` child.
 ///
 /// Raw mode clears ISIG, so Ctrl+C at the prompt is delivered as a 0x03 BYTE
 /// rather than SIGINT -- and with the old blocking `std.process.run` nobody
 /// read that byte until the command had already finished. Here the poll loop
-/// consults this between reads, so Ctrl+C (or Esc) terminates the child's
-/// process group. Keystrokes that are not an interrupt are dropped: during a
-/// `!cmd` run there is nothing else listening for them.
+/// consults this between reads, so Ctrl+C (or Esc-Esc) terminates the child's
+/// process group. Keystrokes that are not an interrupt are kept and handed
+/// back to the prompt once the command finishes.
 fn bashInputCancelProbe(_: ?*anyopaque) bool {
     const fd = std.Io.File.stdin().handle;
     if (std.c.isatty(fd) == 0) return false;
-    var poll_fds = [1]std.posix.pollfd{.{
-        .fd = fd,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
-    const ready = std.posix.poll(&poll_fds, 0) catch return false;
-    if (ready == 0) return false;
-    var byte: [1]u8 = undefined;
-    const n = std.posix.read(fd, &byte) catch return false;
-    if (n == 0) return false;
-    return byte[0] == 0x03 or byte[0] == 0x1b;
+    var rounds: usize = 0;
+    while (rounds < 64) : (rounds += 1) {
+        var poll_fds = [1]std.posix.pollfd{.{
+            .fd = fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&poll_fds, 0) catch return false;
+        if (ready == 0) return false;
+        var byte: [1]u8 = undefined;
+        const n = std.posix.read(fd, &byte) catch return false;
+        if (n == 0) return false;
+        if (bash_input_probe.feed(byte[0])) return true;
+    }
+    return false;
 }
 
 /// Wall-clock bound for a `!cmd` run, in seconds. `!`-prefix shell mode had
@@ -4821,6 +4943,11 @@ fn runBashInputCommand(
         enterAltScreen(writer) catch {};
         fullscreen_active.* = true;
     };
+
+    // repl-slash-04: fresh probe state per run, and whatever the user typed
+    // while the command ran goes back to the prompt instead of being dropped.
+    bash_input_probe = .{};
+    defer repl_input_mod.pushBackBytes(bash_input_probe.typeAhead());
 
     var result = streaming_child_mod.run(allocator, .{
         .argv = &.{ shell_path, shell_flag, command },
@@ -10892,4 +11019,56 @@ test "buildTranscriptOverlayText never leaks the user-block marker strings" {
 
     try testing.expect(std.mem.indexOf(u8, text, "hello there") != null);
     try testing.expect(std.mem.indexOf(u8, text, "[[user_block") == null);
+}
+
+// repl-slash-04 (reviewer follow-up): the probe returned true for ANY 0x1b,
+// and 0x1b is the first byte of every escape sequence the tty delivers. One
+// Up-arrow press during `! sleep 30` therefore SIGKILLed the command's whole
+// process group and told the model the command had been interrupted.
+test "repl-slash-04: a navigation key during !cmd is not an interrupt" {
+    var probe = BashInputProbe{};
+
+    // Up / Down / Right / Left, Home/End, F5, and a mouse report.
+    for ([_][]const u8{
+        "\x1b[A", "\x1b[B",       "\x1b[C",  "\x1b[D",
+        "\x1b[H", "\x1b[F",       "\x1b[1~", "\x1b[15~",
+        "\x1bOP", "\x1b[<0;1;1M",
+    }) |sequence| {
+        for (sequence) |byte| {
+            try testing.expect(!probe.feed(byte));
+        }
+    }
+
+    // Ctrl+C still interrupts, in both the legacy byte and the CSI-u form the
+    // Kitty keyboard protocol can send.
+    try testing.expect(probe.feed(0x03));
+    probe = .{};
+    for ("\x1b[99;5u", 0..) |byte, idx| {
+        const interrupted = probe.feed(byte);
+        try testing.expectEqual(idx == "\x1b[99;5u".len - 1, interrupted);
+    }
+
+    // And Esc-Esc, the chord the rest of the REPL uses for exactly this.
+    probe = .{};
+    try testing.expect(!probe.feed(0x1b));
+    try testing.expect(probe.feed(0x1b));
+}
+
+test "repl-slash-04: type-ahead during a !cmd run is kept, not dropped" {
+    var probe = BashInputProbe{};
+    for ("ls -la\r") |byte| try testing.expect(!probe.feed(byte));
+    try testing.expectEqualStrings("ls -la\r", probe.typeAhead());
+
+    // An arrow key is kept whole, so the prompt still sees a cursor move.
+    probe = .{};
+    for ("\x1b[Dx") |byte| try testing.expect(!probe.feed(byte));
+    try testing.expectEqualStrings("\x1b[Dx", probe.typeAhead());
+
+    // The bytes reach the input loop through repl_input's pushback queue.
+    repl_input_mod.clearPushBack();
+    repl_input_mod.pushBackBytes(probe.typeAhead());
+    try testing.expectEqualStrings("\x1b[Dx", repl_input_mod.pendingPushBack());
+    const first = try repl_input_mod.readOneByte(std.Io.File.stdin().handle);
+    try testing.expectEqual(@as(u8, 0x1b), first);
+    repl_input_mod.clearPushBack();
 }
