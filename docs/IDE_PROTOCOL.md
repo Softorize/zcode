@@ -33,11 +33,21 @@ Each response is a single JSON object on one line:
 
 `ZCODE_API_PROFILE` constrains which methods the stdio server accepts:
 
-- `read-only`: status, registry lists, and session list only.
+- `read-only`: status, registry lists, and session list only. **This is the
+  default** when neither `api_profile` nor `ZCODE_API_PROFILE` is set, and it is
+  also what an unparseable value falls back to -- unset is never more permissive
+  than malformed, so `run` and `diff.apply` always require an explicit opt-in.
 - `editor`: default for the VS Code extension; enables prompt execution, review, patch apply, and session handoff/import but blocks raw session export.
-- `full`: all protocol methods; default when `zcode api serve` is launched directly without an explicit profile.
+- `full`: all protocol methods. Must be selected explicitly.
 
 Integrations should choose the narrowest profile they need and avoid logging raw request or response bodies unless a user explicitly enables debug logging.
+
+Authentication fails closed: configuring any credential mechanism
+(`api_bearer_token`, or any part of an OIDC issuer/audience/JWKS triple)
+makes a credential mandatory on every request, whether or not
+`api_auth_required` is set. With no credential mechanism configured the
+stdio server stays open to its local parent process and logs a warning to
+stderr at startup naming the active profile.
 
 `ZCODE_API_ROLE` or `api_role` can further restrict methods by RBAC role:
 

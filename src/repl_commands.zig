@@ -4234,7 +4234,7 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     }
 
     try out.writer().writeAll("\nAPI / daemon access control:\n");
-    try out.writer().print("  api_profile: {s}\n", .{if (runtime.cfg.api_profile.len == 0) "full (default)" else runtime.cfg.api_profile});
+    try out.writer().print("  api_profile: {s}\n", .{if (runtime.cfg.api_profile.len == 0) "read-only (default)" else runtime.cfg.api_profile});
     try out.writer().print("  api_role: {s}\n", .{if (runtime.cfg.api_role.len == 0) "(not fixed; token/OIDC may provide role)" else runtime.cfg.api_role});
     try out.writer().print("  api_auth_required: {}\n", .{runtime.cfg.api_auth_required});
     if (runtime.cfg.api_auth_required) {
