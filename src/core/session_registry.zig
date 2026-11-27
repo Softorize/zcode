@@ -214,6 +214,130 @@ pub fn isPidRunning(pid: i32) bool {
     return std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0;
 }
 
+/// Verdict of `checkPidIdentity`.
+pub const PidIdentity = enum {
+    /// A live process holds the pid and its start time agrees with the
+    /// record's `started_ts`: it really is the session we registered.
+    matches,
+    /// A live process holds the pid but it started far outside the record's
+    /// window -- the recorded process is gone and the OS recycled its pid.
+    /// Callers must NOT signal it.
+    mismatch,
+    /// Nothing holds the pid. There is nothing to signal.
+    not_running,
+    /// The probe itself could not run (no `ps`, spawn failure, unparseable
+    /// output), or the record carries no usable `started_ts` to compare
+    /// against. Either way the age could not be ESTABLISHED, which is not the
+    /// same as a mismatch: callers fall back to their pre-existing behaviour,
+    /// since refusing here would break `kill` wherever the probe is
+    /// unavailable, and must never treat it as grounds to delete a record.
+    probe_failed,
+};
+
+/// How much later than `started_ts` a live process may have started and still
+/// be considered the same process. `started_ts` is written when the session
+/// registers itself, a moment after the process starts, and `ps` reports
+/// elapsed time at one-second granularity, so a few seconds of slack is
+/// needed. A recycled pid is minutes-to-days newer than the record, so this
+/// window does not weaken the check.
+const pid_start_forward_skew_seconds: i64 = 10;
+
+/// How much EARLIER than `started_ts` a live process may have started. Some
+/// sessions register well after their process starts (an interactive session
+/// registers after startup work), so this is deliberately generous; the
+/// forward bound above is what catches recycling.
+const pid_start_backward_skew_seconds: i64 = 24 * 60 * 60;
+
+/// Best-effort check that the process currently holding `pid` is the one the
+/// registry entry describes, so `kill`/`stop`/`rm`/`respawn` cannot SIGTERM a
+/// recycled pid.
+///
+/// Why this is needed: `kill`/`stop` deliberately KEEP a `.stopped` entry's
+/// file (so `attach`/`ps` can still find the conversation) and `list()`
+/// deliberately never sweeps it, because a `.stopped` pid is *expected* to be
+/// dead. A crashed session's file likewise survives until the next `list()`.
+/// Either way the recorded process is gone, the OS is free to reuse the pid --
+/// which it does quickly on macOS -- and the only gate on the single-target
+/// path was "does a registry file exist for this number".
+///
+/// The probe compares the live process's start time, derived from `ps -o
+/// etime=`, against the entry's `started_ts`. `ps` is used rather than
+/// `sysctl(KERN_PROC_PID)` / `/proc/<pid>/stat` because those need a
+/// hand-declared platform ABI (`kinfo_proc`) or a second read for the boot
+/// time, and this path runs once per interactive command.
+pub fn checkPidIdentity(allocator: std.mem.Allocator, pid: i32, started_ts: i64) PidIdentity {
+    if (pid <= 0) return .not_running;
+    if (!isPidRunning(pid)) return .not_running;
+
+    // A non-positive `started_ts` establishes no window. `readFile` defaults a
+    // record with no `startedAt`/`started_ts` field at all to 0, and comparing
+    // a live process's start time against 0 always lands past the forward skew
+    // bound -- so without this guard an entry that merely omits the field is
+    // reported as a recycled pid, which callers act on by DELETING the record.
+    // "Age unknown" is `.probe_failed`, never a verdict.
+    if (started_ts <= 0) return .probe_failed;
+
+    const elapsed = processElapsedSeconds(allocator, pid) orelse return .probe_failed;
+    const live_start = clock.nowSeconds() - elapsed;
+    if (live_start > started_ts + pid_start_forward_skew_seconds) return .mismatch;
+    if (live_start < started_ts - pid_start_backward_skew_seconds) return .mismatch;
+    return .matches;
+}
+
+/// Seconds since the process holding `pid` started, via `ps -o etime=`.
+/// Null when the probe could not produce an answer.
+fn processElapsedSeconds(allocator: std.mem.Allocator, pid: i32) ?i64 {
+    const pid_arg = std.fmt.allocPrint(allocator, "{d}", .{pid}) catch return null;
+    defer allocator.free(pid_arg);
+
+    // Absolute path first so the check does not depend on PATH; fall back to
+    // a PATH lookup only when there is no /bin/ps to run at all.
+    for ([_][]const u8{ "/bin/ps", "ps" }) |ps_bin| {
+        const res = std.process.run(allocator, rt.io, .{
+            .argv = &.{ ps_bin, "-p", pid_arg, "-o", "etime=" },
+            .stdout_limit = .limited(4 * 1024),
+            .stderr_limit = .limited(4 * 1024),
+            .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = 5 * std.time.ns_per_s }, .clock = .awake } },
+        }) catch continue;
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        if (!(res.term == .exited and res.term.exited == 0)) continue;
+        if (parseEtimeSeconds(res.stdout)) |secs| return secs;
+    }
+    return null;
+}
+
+/// Parse POSIX `ps -o etime=` output into seconds. The documented forms are
+/// `[[DD-]hh:]mm:ss`, so `05:12`, `01:02:03` and `3-04:05:06` all occur.
+fn parseEtimeSeconds(raw: []const u8) ?i64 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    var days: i64 = 0;
+    var rest = trimmed;
+    if (std.mem.indexOfScalar(u8, trimmed, '-')) |dash| {
+        days = std.fmt.parseInt(i64, trimmed[0..dash], 10) catch return null;
+        rest = trimmed[dash + 1 ..];
+    }
+
+    var parts: [3]i64 = @splat(0);
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, rest, ':');
+    while (it.next()) |field| {
+        if (n >= parts.len) return null;
+        parts[n] = std.fmt.parseInt(i64, field, 10) catch return null;
+        n += 1;
+    }
+    const seconds: i64 = switch (n) {
+        1 => parts[0],
+        2 => parts[0] * 60 + parts[1],
+        3 => parts[0] * 3600 + parts[1] * 60 + parts[2],
+        else => return null,
+    };
+    if (days < 0 or seconds < 0) return null;
+    return days * 86_400 + seconds;
+}
+
 // ===========================================================================
 // Path resolution
 // ===========================================================================
@@ -595,6 +719,66 @@ fn setRegistryRoot(root_z: [*:0]const u8) void {
 
 fn clearRegistryRoot() void {
     _ = unsetenv("ZCODE_SESSIONS_DIR");
+}
+
+test "parseEtimeSeconds handles every documented ps etime form" {
+    try testing.expectEqual(@as(?i64, 0), parseEtimeSeconds("00:00"));
+    try testing.expectEqual(@as(?i64, 312), parseEtimeSeconds("05:12"));
+    // Leading whitespace is how `ps -o etime=` actually right-aligns it.
+    try testing.expectEqual(@as(?i64, 312), parseEtimeSeconds("   05:12\n"));
+    try testing.expectEqual(@as(?i64, 3723), parseEtimeSeconds("01:02:03"));
+    try testing.expectEqual(@as(?i64, 3 * 86_400 + 14_706), parseEtimeSeconds("3-04:05:06"));
+    try testing.expectEqual(@as(?i64, null), parseEtimeSeconds(""));
+    try testing.expectEqual(@as(?i64, null), parseEtimeSeconds("not-a-time"));
+    try testing.expectEqual(@as(?i64, null), parseEtimeSeconds("1:2:3:4"));
+}
+
+test "checkPidIdentity separates a live session from a recycled pid" {
+    // Regression: nothing compared the live process against the record, so a
+    // registry file whose process had exited let `kill`/`rm`/`respawn`
+    // SIGTERM whoever inherited its pid.
+    const alloc = testing.allocator;
+
+    var child = std.process.spawn(rt.io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    const pid: i32 = @intCast(child.id orelse return error.SkipZigTest);
+
+    const now = clock.nowSeconds();
+
+    // A record written when the process started: same process.
+    switch (checkPidIdentity(alloc, pid, now)) {
+        .matches => {},
+        // No usable `ps` on this host; the identity check degrades to the
+        // pre-existing behaviour by design.
+        .probe_failed => {
+            child.kill(rt.io);
+            return error.SkipZigTest;
+        },
+        else => {
+            child.kill(rt.io);
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    // A record claiming the session started three days ago, against a process
+    // that started a moment ago: the pid was recycled.
+    try testing.expectEqual(PidIdentity.mismatch, checkPidIdentity(alloc, pid, now - 3 * 86_400));
+
+    // A record with no `startedAt` field parses with `started_ts = 0`
+    // (`readFile` defaults it). That establishes no window at all, so the
+    // verdict is "age unknown" -- NOT `.mismatch`, which callers act on by
+    // deleting the record of a live session.
+    try testing.expectEqual(PidIdentity.probe_failed, checkPidIdentity(alloc, pid, 0));
+    try testing.expectEqual(PidIdentity.probe_failed, checkPidIdentity(alloc, pid, -1));
+
+    // A pid nobody holds has nothing to signal.
+    child.kill(rt.io);
+    try testing.expectEqual(PidIdentity.not_running, checkPidIdentity(alloc, pid, now));
+    try testing.expectEqual(PidIdentity.not_running, checkPidIdentity(alloc, 0, now));
 }
 
 test "register then list round-trips the current pid" {

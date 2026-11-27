@@ -1015,6 +1015,21 @@ pub fn writeJsonEscapedString(out: *std_io.StringBuilder, s: []const u8) void {
             '\n' => out.writer().writeAll("\\n") catch return,
             '\r' => out.writer().writeAll("\\r") catch return,
             '\t' => out.writer().writeAll("\\t") catch return,
+            // RFC 8259 requires every code point below 0x20 to be escaped.
+            // Passing them through produced a document no JSON parser
+            // accepts. The reachable path is the internal `tool_calls_json`
+            // array this file builds from the MODEL'S OWN tool-call
+            // arguments, which can carry any byte: a single 0x0c made
+            // `core/parse_json.zig` reject the array, and the tool call was
+            // then silently dropped -- the turn looked like an empty or
+            // garbled response with no error anywhere.
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
+                const hex = "0123456789abcdef";
+                var esc: [6]u8 = .{ '\\', 'u', '0', '0', 0, 0 };
+                esc[4] = hex[(ch >> 4) & 0x0f];
+                esc[5] = hex[ch & 0x0f];
+                out.writer().writeAll(&esc) catch return;
+            },
             else => out.writer().writeByte(ch) catch return,
         }
     }
@@ -1644,4 +1659,29 @@ test "findHeader returns null for absent header" {
     };
     try testing.expect(findHeader(&headers, "retry-after") == null);
     try testing.expectEqualStrings("text/plain", findHeader(&headers, "content-type") orelse "MISSING");
+}
+
+test "writeJsonEscapedString escapes C0 control bytes so the result reparses" {
+    // Regression: control bytes were written raw, which made the internal
+    // `tool_calls_json` array this file builds from model-supplied arguments
+    // unparseable -- and the tool call was then silently dropped.
+    //
+    // Asserted by parsing the wrapped document back, not by comparing the
+    // escaped string: a differently-broken encoding would pass the latter.
+    const raw = "a\x01b\x08c\x0bd\x0ce\x1bf\x00g\"h\\i\nj\tk";
+
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    try out.append('"');
+    writeJsonEscapedString(&out, raw);
+    try out.append('"');
+
+    const value = out.items();
+    for (value[1 .. value.len - 1]) |c| try testing.expect(c >= 0x20);
+
+    const doc = try std.fmt.allocPrint(testing.allocator, "{{\"v\":{s}}}", .{value});
+    defer testing.allocator.free(doc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, doc, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(raw, parsed.value.object.get("v").?.string);
 }
