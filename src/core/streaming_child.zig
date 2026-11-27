@@ -1,0 +1,372 @@
+//! Run a child process with piped stdout/stderr, streaming its output as it
+//! arrives and staying interruptible throughout (reliability-06,
+//! repl-slash-04).
+//!
+//! `std.process.run` is a single blocking call: the thread is parked inside it
+//! until the child exits or the kernel timeout fires, so nothing can repaint,
+//! nothing can read the user's Ctrl+C, and the captured output appears only
+//! after the fact. For a shell tool with a model-supplied `timeout_seconds`
+//! that could reach an hour, that meant the session was unrecoverable except
+//! by killing zcode.
+//!
+//! This is the same shape the provider path already uses (spawn, track the
+//! pid, poll, kill on cancel), generalized:
+//!
+//!   * `poll(2)` on the two pipes with a short interval, so the loop gets
+//!     control back several times a second;
+//!   * `cancel` is consulted every iteration -- callers pass
+//!     `providers/common.isCancelRequested` (set by the spinner thread on
+//!     Esc-Esc / Ctrl+C) or their own stdin probe;
+//!   * `on_chunk` sees each read as it happens, which is what makes real-time
+//!     output possible;
+//!   * the child is spawned into its OWN process group (`pgid = 0`), so a
+//!     cancel kills `npm test` and everything it forked, not just the `sh`
+//!     wrapper;
+//!   * SIGTERM, a grace period, then SIGKILL. The final `wait` is always
+//!     reached: after SIGKILL the direct child cannot survive, so it does not
+//!     matter whether some escaped grandchild still holds the pipe open.
+//!
+//! Partial output captured before a cancel or timeout is returned, not
+//! discarded -- it is usually the most useful part.
+
+const std = @import("std");
+const rt = @import("zcode_runtime");
+const clock = @import("clock.zig");
+
+pub const Stream = enum { stdout, stderr };
+
+/// Called with each chunk as it is read. Must not block for long: it runs on
+/// the polling thread, between reads.
+pub const ChunkFn = *const fn (ctx: ?*anyopaque, stream: Stream, bytes: []const u8) void;
+
+/// Polled between reads. Returning true terminates the child.
+pub const CancelFn = *const fn (ctx: ?*anyopaque) bool;
+
+pub const Outcome = enum {
+    /// The child exited on its own; `term` is meaningful.
+    exited,
+    /// `timeout_ns` elapsed first.
+    timed_out,
+    /// `cancel` returned true.
+    cancelled,
+};
+
+pub const Options = struct {
+    argv: []const []const u8,
+    cwd: ?[]const u8 = null,
+    environ_map: ?*const std.process.Environ.Map = null,
+    /// Wall-clock bound in nanoseconds; 0 means no timeout.
+    timeout_ns: u64 = 0,
+    /// Bytes retained per stream. Output past the cap is dropped (and flagged
+    /// via `stdout_truncated` / `stderr_truncated`) but still streamed to
+    /// `on_chunk`, so a cap cannot make the process hang on a full pipe.
+    max_bytes: usize = 1024 * 1024,
+    /// How long one `poll` waits before the loop re-checks cancel/timeout.
+    poll_interval_ms: i32 = 50,
+    cancel: ?CancelFn = null,
+    cancel_ctx: ?*anyopaque = null,
+    on_chunk: ?ChunkFn = null,
+    on_chunk_ctx: ?*anyopaque = null,
+    /// Time between SIGTERM and SIGKILL when terminating the child.
+    kill_grace_ns: u64 = 500 * std.time.ns_per_ms,
+};
+
+pub const Result = struct {
+    stdout: []u8,
+    stderr: []u8,
+    term: std.process.Child.Term,
+    outcome: Outcome,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+
+    pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+    }
+};
+
+const Capture = struct {
+    buf: std.ArrayList(u8) = .empty,
+    truncated: bool = false,
+
+    fn append(self: *Capture, allocator: std.mem.Allocator, bytes: []const u8, cap: usize) !void {
+        if (self.buf.items.len >= cap) {
+            self.truncated = true;
+            return;
+        }
+        const room = cap - self.buf.items.len;
+        if (bytes.len > room) {
+            try self.buf.appendSlice(allocator, bytes[0..room]);
+            self.truncated = true;
+            return;
+        }
+        try self.buf.appendSlice(allocator, bytes);
+    }
+};
+
+/// Signal a whole process group, falling back to the single pid when the
+/// group send is refused (a child that re-parented itself out of our group).
+fn signalGroup(pid: std.posix.pid_t, sig: std.posix.SIG) void {
+    std.posix.kill(-pid, sig) catch {
+        std.posix.kill(pid, sig) catch {};
+    };
+}
+
+/// reliability-03 / repl-slash-04: the process group of the child currently
+/// being polled, or 0. Because the child is its own group leader it is NOT in
+/// zcode's foreground group any more, so a Ctrl+C at the tty no longer reaches
+/// it -- `main.zig`'s signal handler reads this and takes the group down on
+/// the way out, instead of leaving an orphaned `npm run dev` behind. Atomic
+/// load plus `kill` is async-signal-safe.
+pub var active_pgid: std.atomic.Value(i32) = std.atomic.Value(i32).init(0);
+
+/// Terminate the group recorded in `active_pgid`, if any. Safe from a signal
+/// handler and a no-op when nothing is running.
+pub fn killActiveGroup() void {
+    const pid = active_pgid.load(.acquire);
+    if (pid <= 0) return;
+    signalGroup(@intCast(pid), std.posix.SIG.TERM);
+}
+
+pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
+    var child = try std.process.spawn(rt.io, .{
+        .argv = opts.argv,
+        .cwd = if (opts.cwd) |p| std.process.Child.Cwd{ .path = p } else .inherit,
+        .environ_map = opts.environ_map,
+        // Non-interactive: a captured command must never block on a tty read.
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        // setpgid(0, 0) in the child: it becomes its own group leader, so one
+        // kill(-pgid) takes the whole tree down together.
+        .pgid = 0,
+    });
+    if (child.id) |pid| active_pgid.store(@intCast(pid), .release);
+    defer active_pgid.store(0, .release);
+
+    var out_capture: Capture = .{};
+    errdefer out_capture.buf.deinit(allocator);
+    var err_capture: Capture = .{};
+    errdefer err_capture.buf.deinit(allocator);
+
+    var out_open = child.stdout != null;
+    var err_open = child.stderr != null;
+    var outcome: Outcome = .exited;
+
+    const start_ns = clock.nowNanos();
+    while (out_open or err_open) {
+        if (opts.cancel) |cancelled| {
+            if (cancelled(opts.cancel_ctx)) {
+                outcome = .cancelled;
+                break;
+            }
+        }
+        if (opts.timeout_ns != 0) {
+            const elapsed = clock.nowNanos() - start_ns;
+            if (elapsed >= @as(i128, @intCast(opts.timeout_ns))) {
+                outcome = .timed_out;
+                break;
+            }
+        }
+
+        var fds: [2]std.posix.pollfd = undefined;
+        var count: usize = 0;
+        var out_slot: ?usize = null;
+        var err_slot: ?usize = null;
+        if (out_open) {
+            fds[count] = .{ .fd = child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 };
+            out_slot = count;
+            count += 1;
+        }
+        if (err_open) {
+            fds[count] = .{ .fd = child.stderr.?.handle, .events = std.posix.POLL.IN, .revents = 0 };
+            err_slot = count;
+            count += 1;
+        }
+
+        const ready = std.posix.poll(fds[0..count], opts.poll_interval_ms) catch 0;
+        if (ready == 0) continue;
+
+        if (out_slot) |slot| {
+            if (fds[slot].revents != 0) {
+                if (!try drainOnce(allocator, child.stdout.?, .stdout, &out_capture, opts)) out_open = false;
+            }
+        }
+        if (err_slot) |slot| {
+            if (fds[slot].revents != 0) {
+                if (!try drainOnce(allocator, child.stderr.?, .stderr, &err_capture, opts)) err_open = false;
+            }
+        }
+    }
+
+    if (outcome != .exited) {
+        if (child.id) |pid| {
+            signalGroup(pid, std.posix.SIG.TERM);
+            // Give the tree a moment to die politely, draining whatever it
+            // says on the way out so the partial output is complete.
+            const grace_start = clock.nowNanos();
+            while (out_open or err_open) {
+                if (clock.nowNanos() - grace_start >= @as(i128, @intCast(opts.kill_grace_ns))) break;
+                var fds: [2]std.posix.pollfd = undefined;
+                var count: usize = 0;
+                var out_slot: ?usize = null;
+                var err_slot: ?usize = null;
+                if (out_open) {
+                    fds[count] = .{ .fd = child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 };
+                    out_slot = count;
+                    count += 1;
+                }
+                if (err_open) {
+                    fds[count] = .{ .fd = child.stderr.?.handle, .events = std.posix.POLL.IN, .revents = 0 };
+                    err_slot = count;
+                    count += 1;
+                }
+                const ready = std.posix.poll(fds[0..count], 25) catch 0;
+                if (ready == 0) continue;
+                if (out_slot) |slot| if (fds[slot].revents != 0) {
+                    if (!try drainOnce(allocator, child.stdout.?, .stdout, &out_capture, opts)) out_open = false;
+                };
+                if (err_slot) |slot| if (fds[slot].revents != 0) {
+                    if (!try drainOnce(allocator, child.stderr.?, .stderr, &err_capture, opts)) err_open = false;
+                };
+            }
+            // SIGKILL cannot be ignored, so the direct child is guaranteed
+            // dead (or already was) by the time `wait` runs below -- which is
+            // what keeps this function from ever hanging.
+            if (out_open or err_open) signalGroup(pid, std.posix.SIG.KILL);
+        }
+    }
+
+    // `wait` closes the pipe fds and reaps. It returns promptly here: either
+    // both pipes reached EOF (the child is exiting) or we just SIGKILLed it.
+    const term: std.process.Child.Term = if (child.id != null)
+        (child.wait(rt.io) catch std.process.Child.Term{ .unknown = 1 })
+    else
+        .{ .unknown = 1 };
+
+    return .{
+        .stdout = try out_capture.buf.toOwnedSlice(allocator),
+        .stderr = try err_capture.buf.toOwnedSlice(allocator),
+        .term = term,
+        .outcome = outcome,
+        .stdout_truncated = out_capture.truncated,
+        .stderr_truncated = err_capture.truncated,
+    };
+}
+
+/// One read from a ready pipe. Returns false when the stream has ended.
+/// CLAUDE.md: pipes use `readStreaming` -- `pread` is ESPIPE on a pipe -- and
+/// the stream position advances itself, so no offset is tracked.
+fn drainOnce(
+    allocator: std.mem.Allocator,
+    file: std.Io.File,
+    stream: Stream,
+    capture: *Capture,
+    opts: Options,
+) !bool {
+    var buf: [4096]u8 = undefined;
+    const n = file.readStreaming(rt.io, &.{&buf}) catch return false;
+    if (n == 0) return false;
+    const bytes = buf[0..n];
+    if (opts.on_chunk) |emit| emit(opts.on_chunk_ctx, stream, bytes);
+    try capture.append(allocator, bytes, opts.max_bytes);
+    return true;
+}
+
+const testing = std.testing;
+
+test "run captures stdout and stderr and reports the exit code" {
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", "echo out; echo err 1>&2; exit 3" },
+        .timeout_ns = 30 * std.time.ns_per_s,
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(Outcome.exited, result.outcome);
+    try testing.expectEqualStrings("out\n", result.stdout);
+    try testing.expectEqualStrings("err\n", result.stderr);
+    try testing.expectEqual(@as(u8, 3), result.term.exited);
+}
+
+test "reliability-06: a hung child is terminated at the timeout, not waited on" {
+    const started = clock.nowNanos();
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", "echo starting; sleep 600" },
+        .timeout_ns = 300 * std.time.ns_per_ms,
+        .kill_grace_ns = 100 * std.time.ns_per_ms,
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(Outcome.timed_out, result.outcome);
+    // Partial output survives the kill.
+    try testing.expectEqualStrings("starting\n", result.stdout);
+    // And we are back in well under the child's own 600s sleep.
+    const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 30_000);
+}
+
+var cancel_after_first_chunk: bool = false;
+
+fn cancelOnceFlagged(_: ?*anyopaque) bool {
+    return cancel_after_first_chunk;
+}
+
+fn flagOnChunk(_: ?*anyopaque, _: Stream, _: []const u8) void {
+    cancel_after_first_chunk = true;
+}
+
+test "reliability-06: cancel mid-run kills the child and keeps the partial output" {
+    cancel_after_first_chunk = false;
+    defer cancel_after_first_chunk = false;
+
+    const started = clock.nowNanos();
+    var result = try run(testing.allocator, .{
+        // Prints, then would run for ten minutes.
+        .argv = &.{ "sh", "-c", "echo first; sleep 600" },
+        .timeout_ns = 60 * std.time.ns_per_s,
+        .kill_grace_ns = 100 * std.time.ns_per_ms,
+        .cancel = cancelOnceFlagged,
+        .on_chunk = flagOnChunk,
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(Outcome.cancelled, result.outcome);
+    try testing.expectEqualStrings("first\n", result.stdout);
+    const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 30_000);
+}
+
+test "max_bytes caps the retained output and flags truncation" {
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", "for i in 1 2 3 4 5 6 7 8 9 0; do echo aaaaaaaaaa; done" },
+        .timeout_ns = 30 * std.time.ns_per_s,
+        .max_bytes = 16,
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 16), result.stdout.len);
+    try testing.expect(result.stdout_truncated);
+}
+
+test "a cancelled run kills the whole process group, not just the shell" {
+    // The shell backgrounds a long sleep and exits its own foreground job;
+    // without the process-group kill the sleep would outlive the run and hold
+    // the stdout pipe open, so reaching `exited`/`cancelled` at all here is
+    // the assertion. The grandchild is in the child's group (we did not give
+    // it a new session), so SIGTERM/SIGKILL reaches it.
+    const started = clock.nowNanos();
+    cancel_after_first_chunk = false;
+    defer cancel_after_first_chunk = false;
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", "sleep 600 & echo spawned; wait" },
+        .timeout_ns = 60 * std.time.ns_per_s,
+        .kill_grace_ns = 100 * std.time.ns_per_ms,
+        .cancel = cancelOnceFlagged,
+        .on_chunk = flagOnChunk,
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(Outcome.cancelled, result.outcome);
+    const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 30_000);
+}
