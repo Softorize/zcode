@@ -129,26 +129,74 @@ pub fn translatePattern(
     unsupported.* = "";
 
     var i: usize = 0;
+    // Whether we are inside a `[...]` bracket expression, and whether the
+    // next byte is the first *member* of it. Both matter: a shorthand must
+    // expand to a bare range with NO brackets when it is already inside a
+    // class, and a `]` in the first member position is a literal `]` (which
+    // is what mini_regex's parseClass does), not the end of the class.
+    //
+    // Before this tracking existed, `[\d]+` expanded to `[[0-9]]+`, which
+    // mini_regex reads as "one char that is `[` or a digit, followed by one
+    // or more literal `]`" -- it matches essentially nothing and the caller
+    // reports `no matches`. `[\w-]` and `[\s]` were mistranslated the same
+    // way. A wrong answer dressed as a right one is exactly what this
+    // module refuses to produce, and on a host without ripgrep there is
+    // nothing to cross-check it against.
+    var in_class = false;
+    var class_first = false;
     while (i < pattern.len) : (i += 1) {
         const c = pattern[i];
         if (c == '\\' and i + 1 < pattern.len) {
             const n = pattern[i + 1];
-            const expansion: ?[]const u8 = switch (n) {
-                'd' => "[0-9]",
-                'D' => "[^0-9]",
-                'w' => "[A-Za-z0-9_]",
-                'W' => "[^A-Za-z0-9_]",
-                's' => "[ \t\r\n]",
-                'S' => "[^ \t\r\n]",
-                't' => "\t",
-                'n' => "\n",
-                'r' => "\r",
-                else => null,
-            };
-            if (expansion) |e| {
-                try out.appendSlice(e);
-                i += 1;
-                continue;
+            if (in_class) {
+                // Inside a class, a member is a bare char or `lo-hi` range,
+                // so the shorthands contribute their ranges unbracketed.
+                const bare: ?[]const u8 = switch (n) {
+                    'd' => "0-9",
+                    'w' => "A-Za-z0-9_",
+                    's' => " \t\r\n",
+                    't' => "\t",
+                    'n' => "\n",
+                    'r' => "\r",
+                    else => null,
+                };
+                if (bare) |e| {
+                    try out.appendSlice(e);
+                    i += 1;
+                    class_first = false;
+                    continue;
+                }
+                // mini_regex's class items are (lo, hi) ranges with a single
+                // negation flag for the whole class, so it cannot express
+                // "this one member is everything EXCEPT a digit". Refusing
+                // is the honest answer; silently dropping the negation would
+                // match far too much.
+                switch (n) {
+                    'D', 'W', 'S' => {
+                        unsupported.* = "negated shorthand inside a character class (\\D/\\W/\\S in [...])";
+                        return error.UnsupportedSyntax;
+                    },
+                    else => {},
+                }
+            }
+            if (!in_class) {
+                const expansion: ?[]const u8 = switch (n) {
+                    'd' => "[0-9]",
+                    'D' => "[^0-9]",
+                    'w' => "[A-Za-z0-9_]",
+                    'W' => "[^A-Za-z0-9_]",
+                    's' => "[ \t\r\n]",
+                    'S' => "[^ \t\r\n]",
+                    't' => "\t",
+                    'n' => "\n",
+                    'r' => "\r",
+                    else => null,
+                };
+                if (expansion) |e| {
+                    try out.appendSlice(e);
+                    i += 1;
+                    continue;
+                }
             }
             switch (n) {
                 'b', 'B', 'A', 'z', 'Z', 'k', 'p', 'P', 'u', 'x' => {
@@ -166,11 +214,35 @@ pub fn translatePattern(
                     try out.append(c);
                     try out.append(n);
                     i += 1;
+                    class_first = false;
                     continue;
                 },
             }
         }
+        if (in_class) {
+            switch (c) {
+                ']' => {
+                    if (!class_first) in_class = false;
+                    class_first = false;
+                },
+                // `[^` keeps the first-member position (so `[^]]` is a class
+                // of one literal `]`); a `^` anywhere else in a class is an
+                // ordinary member and leaves the flag alone, since it is
+                // already false by then.
+                '^' => {},
+                // `{`, `[`, `(` and friends are all literal members inside a
+                // class, in PCRE and in mini_regex alike.
+                else => class_first = false,
+            }
+            try out.append(c);
+            continue;
+        }
         switch (c) {
+            '[' => {
+                in_class = true;
+                class_first = true;
+                try out.append(c);
+            },
             '{' => {
                 unsupported.* = "counted repetition ({n,m})";
                 return error.UnsupportedSyntax;
@@ -563,6 +635,66 @@ test "translatePattern refuses syntax it would otherwise mis-read" {
 
     try testing.expectError(error.UnsupportedSyntax, translatePattern(testing.allocator, "a{2,3}", &what));
     try testing.expect(std.mem.indexOf(u8, what, "counted repetition") != null);
+}
+
+test "a shorthand inside a character class expands to a bare range" {
+    // Regression (tools-07): the expansion loop had no in-class state, so
+    // `[\d]+` became `[[0-9]]+` -- which mini_regex reads as "one char that
+    // is `[` or a digit, followed by one or more literal `]`". It matched
+    // nothing and the caller reported `no matches`. Using a shorthand inside
+    // brackets is the most common way to write one.
+    var what: []const u8 = "";
+
+    const d = try translatePattern(testing.allocator, "[\\d]+", &what);
+    defer testing.allocator.free(d);
+    try testing.expectEqualStrings("[0-9]+", d);
+    try testing.expect(try mini_regex.matchesChecked(d, "v42"));
+    try testing.expect(!try mini_regex.matchesChecked(d, "none"));
+
+    const w = try translatePattern(testing.allocator, "[\\w-]+", &what);
+    defer testing.allocator.free(w);
+    try testing.expectEqualStrings("[A-Za-z0-9_-]+", w);
+    try testing.expect(try mini_regex.matchesChecked(w, "my-name_1"));
+    try testing.expect(!try mini_regex.matchesChecked(w, "!!!"));
+
+    const s = try translatePattern(testing.allocator, "a[\\s]b", &what);
+    defer testing.allocator.free(s);
+    try testing.expectEqualStrings("a[ \t\r\n]b", s);
+    try testing.expect(try mini_regex.matchesChecked(s, "a\tb"));
+    try testing.expect(!try mini_regex.matchesChecked(s, "axb"));
+
+    // `{` and `[` are literal members inside a class, not metacharacters.
+    const braces = try translatePattern(testing.allocator, "[{[]", &what);
+    defer testing.allocator.free(braces);
+    try testing.expectEqualStrings("[{[]", braces);
+
+    // A `]` in the first member position is a literal, so the class does
+    // not end there -- the tracking has to agree with mini_regex's parser.
+    const lit = try translatePattern(testing.allocator, "[]\\d]x", &what);
+    defer testing.allocator.free(lit);
+    try testing.expectEqualStrings("[]0-9]x", lit);
+
+    // Outside a class the bracketed expansion is still correct.
+    const outside = try translatePattern(testing.allocator, "v\\d+", &what);
+    defer testing.allocator.free(outside);
+    try testing.expectEqualStrings("v[0-9]+", outside);
+}
+
+test "a negated shorthand inside a character class is refused, not mangled" {
+    // mini_regex's class is a list of (lo, hi) ranges with one negation
+    // flag for the whole class, so `[\s\S]` (the "any char including a
+    // newline" idiom) cannot be expressed. Saying so routes the caller to
+    // ripgrep; guessing would silently change what the pattern means.
+    var what: []const u8 = "";
+    try testing.expectError(error.UnsupportedSyntax, translatePattern(testing.allocator, "[\\s\\S]*", &what));
+    try testing.expect(std.mem.indexOf(u8, what, "negated shorthand") != null);
+    try testing.expectError(error.UnsupportedSyntax, translatePattern(testing.allocator, "[a\\D]", &what));
+    try testing.expectError(error.UnsupportedSyntax, translatePattern(testing.allocator, "[\\W]", &what));
+
+    // Outside a class they are expressible and still translated.
+    const ok = try translatePattern(testing.allocator, "\\S\\W\\D", &what);
+    defer testing.allocator.free(ok);
+    try testing.expectEqualStrings("[^ \t\r\n][^A-Za-z0-9_][^0-9]", ok);
 }
 
 test "globFiles finds nested matches and skips build directories" {

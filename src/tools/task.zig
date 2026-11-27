@@ -474,8 +474,9 @@ const OutputChunk = struct {
 /// Read the part of `output_path` the caller has not seen yet.
 ///
 /// `from` is the stored cursor; `full` ignores it and re-reads the tail of
-/// the whole log. Either way `next_cursor` ends up at EOF, so the poll after
-/// a `full` one is incremental again.
+/// the whole log. `next_cursor` is where an incremental poll would resume;
+/// whether it is actually stored back is `taskOutput`'s decision, and a
+/// `full` read deliberately does NOT store it (see there).
 fn readOutputChunk(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -555,6 +556,13 @@ fn filterLinesAlloc(
     return try out.toOwnedSlice();
 }
 
+/// Render one task record plus the part of its log the caller has not seen.
+///
+/// Cursor contract: an ordinary poll (`full=false`, no filter or a valid
+/// one) consumes what it shows and advances the stored cursor. A `full`
+/// read is a peek -- it shows the log from the start and leaves the cursor
+/// alone, so a human-facing viewer cannot eat an agent's pending output. An
+/// invalid `filter` shows nothing and therefore consumes nothing.
 pub fn taskOutput(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -582,6 +590,17 @@ pub fn taskOutput(
             defer allocator.free(c.bytes);
             const w = out.writer();
 
+            // A `full` read is a PEEK, not a poll: it re-reads the log from
+            // the start and must leave the incremental cursor where it was.
+            // The REPL's task overlay renders every task with `full=true` on
+            // every frame (see repl_commands.renderTasksOverlayData), so
+            // advancing here meant a human opening the overlay silently
+            // consumed every running task's pending output -- the agent's
+            // next poll answered "no new output" for bytes it had never been
+            // shown, and nothing short of another `full=true` could get them
+            // back. It also rewrote every task record once per frame.
+            var advance_cursor = !full;
+
             if (c.restarted) {
                 try w.writeAll("\n\noutput_note: the log is shorter than the last poll's position (truncated or rotated); reading from the start again.");
             }
@@ -601,7 +620,14 @@ pub fn taskOutput(
                     try w.print("\n\noutput_new (filter={s}, {d}/{d} line(s) matched):\n", .{ pattern, matched, total });
                     try out.appendSlice(lines);
                 } else {
-                    try w.print("\n\noutput_error: filter '{s}' is not a valid regular expression; no output was filtered out. Re-issue without `filter`, or fix the pattern.", .{pattern});
+                    // The pattern never ran, so these bytes were never
+                    // shown. Leaving the cursor alone is the whole fix: the
+                    // advance below used to run regardless, which moved the
+                    // cursor to EOF and made the polled output unreachable
+                    // for the rest of the session while telling the model
+                    // "no output was filtered out".
+                    advance_cursor = false;
+                    try w.print("\n\noutput_error: filter '{s}' is not a valid regular expression, so nothing was read. This output was NOT consumed -- re-issue the poll with a valid `filter` or without one and the same bytes will be returned.", .{pattern});
                 }
             } else if (c.bytes.len == 0) {
                 try w.writeAll("\n\noutput_new: (no new output since the last poll)");
@@ -611,9 +637,11 @@ pub fn taskOutput(
             }
 
             // Advance the cursor so the next poll continues where this one
-            // stopped. Persisted even when a filter dropped every line --
-            // the bytes WERE delivered, they just did not match.
-            if (c.next_cursor != rec.output_cursor) {
+            // stopped. Persisted even when a valid filter dropped every
+            // line -- the bytes WERE delivered, they just did not match.
+            // NOT persisted for a `full` peek, or when an invalid filter
+            // meant the bytes were never shown at all.
+            if (advance_cursor and c.next_cursor != rec.output_cursor) {
                 rec.output_cursor = c.next_cursor;
                 try writeTaskRecord(allocator, task_path, &rec);
             }
@@ -1304,27 +1332,50 @@ fn isProcessRunning(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) boo
 /// change (a non-leader pid simply has no group of that id, so the group
 /// signal is a no-op ESRCH and cannot stray onto another group).
 ///
-/// Returns true only when `kill -0` can no longer see the process.
+/// Returns true only when the whole GROUP is gone -- not merely the wrapper.
+///
+/// Verifying the bare pid was the remaining half of the original bug. A
+/// wrapper shell exits on its first SIGTERM essentially always, so as soon
+/// as it was gone the wait loop broke, the SIGKILL escalation was skipped
+/// and the function reported success -- even with a grandchild still in the
+/// group, still serving, and still ignoring SIGTERM (a dev server doing a
+/// "graceful" shutdown that never finishes, or anything with
+/// `trap '' TERM`). `taskStop` then wrote `status=stopped` over a live
+/// process tree. Every probe below asks about the group AND the pid, so the
+/// TERM -> KILL escalation and the honest "stop failed" report both trigger
+/// while any group member survives.
 fn killProcessTree(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) !bool {
     if (pid <= 0) return false;
     // TERM the group, then the process; wait up to ~2s for a clean exit;
-    // then KILL both and verify. `exit 0` means "the process is gone".
+    // then KILL both and wait again for the group to drain (a KILLed
+    // process is visible to `kill -0` until its parent or init reaps it).
+    // `exit 0` means "nothing in the tree is left".
     const cmd = try std.fmt.allocPrint(allocator,
         \\pid={d}
+        \\alive() {{
+        \\  kill -0 -- -"$pid" 2>/dev/null && return 0
+        \\  kill -0 "$pid" 2>/dev/null && return 0
+        \\  return 1
+        \\}}
         \\kill -TERM -- -"$pid" 2>/dev/null
         \\kill -TERM "$pid" 2>/dev/null
         \\i=0
         \\while [ "$i" -lt 20 ]; do
-        \\  kill -0 "$pid" 2>/dev/null || break
+        \\  alive || break
         \\  sleep 0.1 2>/dev/null || sleep 1
         \\  i=$((i+1))
         \\done
-        \\if kill -0 "$pid" 2>/dev/null; then
+        \\if alive; then
         \\  kill -KILL -- -"$pid" 2>/dev/null
         \\  kill -KILL "$pid" 2>/dev/null
-        \\  sleep 0.1 2>/dev/null || sleep 1
+        \\  i=0
+        \\  while [ "$i" -lt 20 ]; do
+        \\    alive || break
+        \\    sleep 0.1 2>/dev/null || sleep 1
+        \\    i=$((i+1))
+        \\  done
         \\fi
-        \\kill -0 "$pid" 2>/dev/null && exit 1
+        \\alive && exit 1
         \\exit 0
     , .{pid});
     defer allocator.free(cmd);
@@ -2725,6 +2776,89 @@ test "taskStop kills the whole process tree, not just the wrapper shell" {
     try testing.expect(!isProcessRunning(allocator, cwd, wrapper_pid));
 }
 
+test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {
+    // Regression (tools-04): the stop script signalled the GROUP but
+    // verified and escalated against the bare wrapper pid. A wrapper shell
+    // exits on its first SIGTERM, so the wait loop broke immediately, the
+    // SIGKILL escalation was skipped, and the stop reported success with a
+    // grandchild still alive in the group -- exactly the case that matters
+    // (a server that traps TERM and "gracefully" hangs). The previous test
+    // used a plain `sleep`, which dies on the first TERM and so never
+    // exercised the escalation at all.
+    if (@import("builtin").os.tag == .windows) return;
+
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    // The grandchild installs `trap '' TERM` and loops forever: it survives
+    // the group TERM and only SIGKILL can stop it.
+    const run_result = try taskRun(
+        allocator,
+        cwd,
+        null,
+        "stubborn server",
+        "/bin/sh -c 'trap \"\" TERM; echo $$ > grandchild.pid; while :; do sleep 0.2; done' & wait",
+        "",
+        "",
+        "normal",
+        "",
+    );
+    defer allocator.free(run_result);
+
+    const task_id = extractFieldValue(run_result, "id") orelse return error.MissingTaskId;
+    const id_owned = try allocator.dupe(u8, task_id);
+    defer allocator.free(id_owned);
+    const wrapper_pid_text = extractFieldValue(run_result, "pid") orelse return error.MissingPid;
+    const wrapper_pid = try std.fmt.parseInt(i64, wrapper_pid_text, 10);
+    try testing.expect(wrapper_pid > 0);
+
+    const pid_path = try std.fs.path.join(allocator, &.{ cwd, "grandchild.pid" });
+    defer allocator.free(pid_path);
+    var grandchild_pid: i64 = 0;
+    var attempts: usize = 0;
+    while (attempts < 200) : (attempts += 1) {
+        const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, pid_path, allocator, .limited(64)) catch {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        };
+        defer allocator.free(raw);
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        }
+        grandchild_pid = std.fmt.parseInt(i64, trimmed, 10) catch {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        };
+        break;
+    }
+    try testing.expect(grandchild_pid > 0);
+    try testing.expect(isProcessRunning(allocator, cwd, grandchild_pid));
+
+    const stop_result = try taskStop(allocator, cwd, id_owned);
+    defer allocator.free(stop_result);
+    try testing.expect(std.mem.indexOf(u8, stop_result, "stop failed") == null);
+    try testing.expect(std.mem.indexOf(u8, stop_result, "stopped") != null);
+
+    // The TERM-ignoring grandchild is what the escalation exists for.
+    try testing.expect(!isProcessRunning(allocator, cwd, grandchild_pid));
+    try testing.expect(!isProcessRunning(allocator, cwd, wrapper_pid));
+}
+
 test "killProcessTree reports false when the pid is gone or invalid" {
     if (@import("builtin").os.tag == .windows) return;
     const allocator = testing.allocator;
@@ -2899,6 +3033,63 @@ test "taskOutput filter keeps only matching lines and rejects a bad pattern" {
     const bad = try taskOutput(allocator, cwd, id, null, "a[", false);
     defer allocator.free(bad);
     try testing.expect(std.mem.indexOf(u8, bad, "not a valid regular expression") != null);
+    try testing.expect(std.mem.indexOf(u8, bad, "tail line") == null);
+
+    // ...and it must not CONSUME the bytes it refused to show. The cursor
+    // advance used to run regardless of the filter result, so the polled
+    // chunk was pushed past the cursor and became unreachable for the rest
+    // of the session while the message claimed "no output was filtered
+    // out". Re-polling without a filter has to still deliver it.
+    const recovered = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(recovered);
+    try testing.expect(std.mem.indexOf(u8, recovered, "tail line") != null);
+    try testing.expect(std.mem.indexOf(u8, recovered, "no new output") == null);
+
+    // And once it HAS been delivered, it is consumed as usual.
+    const after = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "no new output") != null);
+}
+
+test "a full read is a peek: it does not consume the incremental cursor" {
+    // Regression (tools-05): `renderTasksOverlayData` calls taskOutput with
+    // `full=true` for every task on every REPL frame, and the cursor was
+    // persisted unconditionally. A human opening the tasks overlay silently
+    // advanced every running task's cursor to EOF, so the agent's next poll
+    // answered "no new output" for bytes it had never been shown.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const id = try seedTaskWithLog(allocator, cwd, "peek.log", "boot line\n");
+    defer allocator.free(id);
+
+    // The agent consumes the first line.
+    const first = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "boot line") != null);
+
+    // New output accumulates, then a human opens the overlay (full=true).
+    try appendToLog(allocator, cwd, "peek.log", "pending line\n");
+    const overlay = try taskOutput(allocator, cwd, id, null, null, true);
+    defer allocator.free(overlay);
+    try testing.expect(std.mem.indexOf(u8, overlay, "boot line") != null);
+    try testing.expect(std.mem.indexOf(u8, overlay, "pending line") != null);
+
+    // The agent's poll still gets the bytes the overlay merely displayed.
+    const poll = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(poll);
+    try testing.expect(std.mem.indexOf(u8, poll, "pending line") != null);
+    try testing.expect(std.mem.indexOf(u8, poll, "boot line") == null);
 }
 
 test "taskOutput restarts from the beginning when the log is truncated" {
