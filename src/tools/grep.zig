@@ -43,6 +43,25 @@ pub const OutputMode = enum {
         // falls back to content mode so old callers keep working.
         return .content;
     }
+
+    /// True when `s` is a spelling `fromString` actually recognises.
+    ///
+    /// `fromString` coerces anything unknown to `.content`, so a model that
+    /// sent `output_mode:"-n"` got content mode by accident rather than
+    /// being told its value was not a mode. The handler uses this to reject
+    /// an unknown value instead of silently answering a different question.
+    pub fn isKnown(s: []const u8) bool {
+        if (s.len == 0) return true; // omitted / empty takes the default
+        const known = [_][]const u8{
+            "content",            "-n",    "files_with_matches",
+            "files-with-matches", "files", "-l",
+            "count",              "-c",
+        };
+        for (known) |k| {
+            if (std.ascii.eqlIgnoreCase(s, k)) return true;
+        }
+        return false;
+    }
 };
 
 test "grep finds pattern in source" {

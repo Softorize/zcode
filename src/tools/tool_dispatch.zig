@@ -563,9 +563,15 @@ fn handleGrep(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExe
     const pattern = getArg(req.args, "pattern") orelse return missingArg(allocator, "pattern");
     const search_path = getArg(req.args, "path") orelse ".";
     const max_results = parseUsize(getArg(req.args, "max_results"), 200);
-    const ignore_case = parseBool(getArg(req.args, "ignore_case") orelse "false");
+    // `-i` is the reference's spelling of case-insensitivity, in the same
+    // style as the `-A`/`-B` this handler already accepts. Reading only
+    // `ignore_case` meant `{"pattern":"Foo","-i":true}` ran a case-SENSITIVE
+    // search with no error, so the model concluded the symbol did not exist.
+    const ignore_case = parseBool(getArg(req.args, "ignore_case") orelse
+        getArg(req.args, "-i") orelse "false");
     const multiline = parseBool(getArg(req.args, "multiline") orelse "false");
-    const context_lines = parseUsize(getArg(req.args, "context"), 0);
+    // `-C` likewise: the symmetric-context flag's reference spelling.
+    const context_lines = parseUsize(getArg(req.args, "context") orelse getArg(req.args, "-C"), 0);
     // Args ported from claude-code-main/src/tools/GrepTool:
     //   glob        -- rg --glob filter ("*.zig", "*.{ts,tsx}")
     //   type        -- rg --type filter ("zig", "py", "rust")
@@ -581,6 +587,16 @@ fn handleGrep(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExe
     // An explicit "content" (or any other recognized spelling) still works
     // unchanged -- only the omitted-field default flipped.
     const output_mode_raw = getArg(req.args, "output_mode") orelse "files_with_matches";
+    // An unrecognised value used to be coerced to content mode, so a typo
+    // (or `output_mode:"-n"`) silently answered a different question than
+    // the one asked. Say so instead.
+    if (!@import("grep.zig").OutputMode.isKnown(output_mode_raw)) {
+        return std.fmt.allocPrint(
+            allocator,
+            "error: unknown output_mode '{s}'. Use 'content' (matching lines), 'files_with_matches' (paths only, the default) or 'count' (per-file match counts).",
+            .{output_mode_raw},
+        );
+    }
     const output_mode = @import("grep.zig").OutputMode.fromString(output_mode_raw);
     // tools-20: -A/-B (asymmetric context) take priority over the symmetric
     // `context` (-C) when either is set; head_limit/offset paginate the
@@ -3013,4 +3029,71 @@ test "BashOutput and KillShell are routable and BashOutput refuses to write" {
     });
     defer testing.allocator.free(refused);
     try testing.expect(std.mem.indexOf(u8, refused, "read-only") != null);
+}
+
+test "Grep accepts the reference -i and -C spellings" {
+    // Regression: only `ignore_case` was read, so
+    // `{"pattern":"foobar","-i":true}` ran a case-SENSITIVE search with no
+    // error and the model concluded the symbol did not exist. `-C` had the
+    // same problem for symmetric context.
+    if (@import("builtin").os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "g.txt", .data = "one\nFooBar here\nthree\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const sensitive = try dispatch(testing.allocator, null, .{
+        .name = "Grep",
+        .args = "pattern=foobar;path=g.txt;output_mode=content",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(sensitive);
+    try testing.expect(std.mem.indexOf(u8, sensitive, "FooBar") == null);
+
+    const insensitive = try dispatch(testing.allocator, null, .{
+        .name = "Grep",
+        .args = "pattern=foobar;path=g.txt;output_mode=content;-i=true",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(insensitive);
+    try testing.expect(std.mem.indexOf(u8, insensitive, "FooBar here") != null);
+
+    // -C pulls in the neighbouring lines, exactly as `context` does.
+    const with_context = try dispatch(testing.allocator, null, .{
+        .name = "Grep",
+        .args = "pattern=FooBar;path=g.txt;output_mode=content;-C=1",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(with_context);
+    try testing.expect(std.mem.indexOf(u8, with_context, "one") != null);
+    try testing.expect(std.mem.indexOf(u8, with_context, "three") != null);
+}
+
+test "Grep rejects an unknown output_mode instead of silently using content" {
+    if (@import("builtin").os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "g.txt", .data = "needle\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const bad = try dispatch(testing.allocator, null, .{
+        .name = "Grep",
+        .args = "pattern=needle;path=g.txt;output_mode=paths",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(bad);
+    try testing.expect(std.mem.indexOf(u8, bad, "unknown output_mode 'paths'") != null);
+
+    // The recognised spellings, including the rg flag forms, still work.
+    for ([_][]const u8{ "content", "-n", "files_with_matches", "-l", "count", "-c" }) |mode| {
+        const call_args = try std.fmt.allocPrint(testing.allocator, "pattern=needle;path=g.txt;output_mode={s}", .{mode});
+        defer testing.allocator.free(call_args);
+        const ok = try dispatch(testing.allocator, null, .{ .name = "Grep", .args = call_args, .cwd = cwd });
+        defer testing.allocator.free(ok);
+        try testing.expect(std.mem.indexOf(u8, ok, "unknown output_mode") == null);
+    }
 }
