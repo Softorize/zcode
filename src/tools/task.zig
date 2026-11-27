@@ -420,7 +420,20 @@ pub fn taskStop(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) !
     defer rec.deinit(allocator);
 
     if (rec.run_pid > 0) {
-        _ = try killProcessByPid(allocator, cwd, rec.run_pid);
+        const survivor_pid = rec.run_pid;
+        if (!try killProcessTree(allocator, cwd, survivor_pid)) {
+            // The process is still there. Saying "stopped" here is how a
+            // dev server kept serving while the agent believed it had been
+            // shut down -- so the record is left alone and the caller is
+            // told the truth, with the pid to chase.
+            const formatted = try formatTaskRecord(allocator, &rec);
+            defer allocator.free(formatted);
+            return std.fmt.allocPrint(
+                allocator,
+                "{s}\nstop failed: process {d} (and its process group) is still running after SIGTERM and SIGKILL. The task was NOT stopped; its status is unchanged. Inspect it with `ps -o pid,ppid,pgid,command -p {d}`.",
+                .{ formatted, survivor_pid, survivor_pid },
+            );
+        }
         rec.run_pid = 0;
     }
     rec.finished_ts = clock.nowSeconds();
@@ -1123,11 +1136,46 @@ fn isProcessRunning(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) boo
     return result.term == .exited and result.term.exited == 0;
 }
 
-fn killProcessByPid(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) !bool {
+/// Stop a background task's WHOLE process tree and report whether it is
+/// actually gone.
+///
+/// The old implementation was a bare `kill <pid>`: one SIGTERM to the
+/// wrapper shell, no group, no escalation and no verification, with the
+/// caller discarding the result. The command the wrapper had started -- and
+/// anything it had started in turn -- survived, reparented to pid 1, while
+/// the task record claimed `stopped`.
+///
+/// `spawnDetachedScript` runs the wrapper under `set -m`, so its pid is
+/// also its process group id and `-<pid>` addresses the whole tree. The
+/// plain pid is signalled as well, which covers a task recorded before that
+/// change (a non-leader pid simply has no group of that id, so the group
+/// signal is a no-op ESRCH and cannot stray onto another group).
+///
+/// Returns true only when `kill -0` can no longer see the process.
+fn killProcessTree(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) !bool {
     if (pid <= 0) return false;
-    const cmd = try std.fmt.allocPrint(allocator, "kill {d} >/dev/null 2>&1", .{pid});
+    // TERM the group, then the process; wait up to ~2s for a clean exit;
+    // then KILL both and verify. `exit 0` means "the process is gone".
+    const cmd = try std.fmt.allocPrint(allocator,
+        \\pid={d}
+        \\kill -TERM -- -"$pid" 2>/dev/null
+        \\kill -TERM "$pid" 2>/dev/null
+        \\i=0
+        \\while [ "$i" -lt 20 ]; do
+        \\  kill -0 "$pid" 2>/dev/null || break
+        \\  sleep 0.1 2>/dev/null || sleep 1
+        \\  i=$((i+1))
+        \\done
+        \\if kill -0 "$pid" 2>/dev/null; then
+        \\  kill -KILL -- -"$pid" 2>/dev/null
+        \\  kill -KILL "$pid" 2>/dev/null
+        \\  sleep 0.1 2>/dev/null || sleep 1
+        \\fi
+        \\kill -0 "$pid" 2>/dev/null && exit 1
+        \\exit 0
+    , .{pid});
     defer allocator.free(cmd);
-    const argv = [_][]const u8{ "/bin/sh", "-lc", cmd };
+    const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
     const result = try std.process.run(allocator, rt.io, .{
         .argv = &argv,
         .cwd = .{ .path = cwd },
@@ -1644,9 +1692,21 @@ fn spawnDetachedScript(allocator: std.mem.Allocator, cwd: []const u8, script_pat
     defer allocator.free(script_q);
     const output_q = try helpers.shellQuoteAlloc(allocator, output_path);
     defer allocator.free(output_q);
+    // `set -m` (monitor mode) is what makes the task killable. POSIX
+    // requires a shell with job control enabled to place each background
+    // job in its OWN process group, so the recorded `$!` is both the
+    // wrapper shell's pid AND its pgid, and `kill -- -<pid>` reaches the
+    // command and every grandchild it started.
+    //
+    // Without it the backgrounded wrapper inherited the launcher's process
+    // group (ultimately zcode's own), so stopping a task could only TERM
+    // the wrapper: `Bash(command="npm run dev", run_in_background=true)`
+    // left the dev server and its children alive, reparented to pid 1,
+    // while TaskStop reported `status=stopped`. Signalling the inherited
+    // group was never an option -- that group is zcode's.
     const launch = try std.fmt.allocPrint(
         allocator,
-        "nohup /bin/sh {s} > {s} 2>&1 & echo $!",
+        "set -m; nohup /bin/sh {s} > {s} 2>&1 & echo $!",
         .{ script_q, output_q },
     );
     defer allocator.free(launch);
@@ -2425,4 +2485,101 @@ test "Task 14: a 137 (SIGKILL) shell exit is marked stopped with no failure noti
     const log = std.Io.Dir.cwd().readFileAlloc(rt.io, note_abs, allocator, .limited(64 * 1024)) catch try allocator.dupe(u8, "");
     defer allocator.free(log);
     try testing.expect(std.mem.indexOf(u8, log, "event=failed") == null);
+}
+
+test "taskStop kills the whole process tree, not just the wrapper shell" {
+    // Regression: the wrapper shell inherited the launcher's process group
+    // and taskStop sent a bare `kill <wrapper-pid>`. A background task's real
+    // command -- and anything it started -- survived, reparented to pid 1,
+    // while the record reported `status=stopped`. A dev server or test
+    // watcher started with run_in_background could not be stopped at all.
+    if (@import("builtin").os.tag == .windows) return;
+
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    // The wrapper shell starts a grandchild and waits on it. Both must die.
+    const run_result = try taskRun(
+        allocator,
+        cwd,
+        null,
+        "long runner",
+        "sleep 120 & echo $! > grandchild.pid; wait",
+        "",
+        "",
+        "normal",
+        "",
+    );
+    defer allocator.free(run_result);
+
+    const task_id = extractFieldValue(run_result, "id") orelse return error.MissingTaskId;
+    const id_owned = try allocator.dupe(u8, task_id);
+    defer allocator.free(id_owned);
+    const wrapper_pid_text = extractFieldValue(run_result, "pid") orelse return error.MissingPid;
+    const wrapper_pid = try std.fmt.parseInt(i64, wrapper_pid_text, 10);
+    try testing.expect(wrapper_pid > 0);
+
+    // Wait for the grandchild to publish its pid.
+    const pid_path = try std.fs.path.join(allocator, &.{ cwd, "grandchild.pid" });
+    defer allocator.free(pid_path);
+    var grandchild_pid: i64 = 0;
+    var attempts: usize = 0;
+    while (attempts < 100) : (attempts += 1) {
+        const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, pid_path, allocator, .limited(64)) catch {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        };
+        defer allocator.free(raw);
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        }
+        grandchild_pid = std.fmt.parseInt(i64, trimmed, 10) catch {
+            clock.sleepNanos(50 * std.time.ns_per_ms);
+            continue;
+        };
+        break;
+    }
+    try testing.expect(grandchild_pid > 0);
+    try testing.expect(isProcessRunning(allocator, cwd, grandchild_pid));
+
+    const stop_result = try taskStop(allocator, cwd, id_owned);
+    defer allocator.free(stop_result);
+    try testing.expect(std.mem.indexOf(u8, stop_result, "stop failed") == null);
+    try testing.expect(std.mem.indexOf(u8, stop_result, "stopped") != null);
+
+    // The grandchild -- the process the user actually cared about -- is gone.
+    try testing.expect(!isProcessRunning(allocator, cwd, grandchild_pid));
+    try testing.expect(!isProcessRunning(allocator, cwd, wrapper_pid));
+}
+
+test "killProcessTree reports false when the pid is gone or invalid" {
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // A non-positive pid is never signalled (a bare `kill -- -0` would hit
+    // the caller's own process group).
+    try testing.expect(!try killProcessTree(allocator, cwd, 0));
+    try testing.expect(!try killProcessTree(allocator, cwd, -1));
+
+    // An unused pid is already "gone", which is a successful stop.
+    try testing.expect(try killProcessTree(allocator, cwd, 2147483646));
 }
