@@ -221,6 +221,7 @@ jobs:
             dist/zcode.intoto.jsonl
             dist/airgap/*.tar.gz
             install.sh
+            docs/man/zcode.1
 
       - name: Publish Homebrew tap
         if: env.HOMEBREW_TAP_TOKEN != ''

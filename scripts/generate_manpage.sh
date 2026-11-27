@@ -20,7 +20,14 @@ fi
 mkdir -p "$OUTPUT_DIR"
 OUT="$OUTPUT_DIR/zcode.1"
 
-VERSION=$("$BINARY" --version | awk '{print $2}')
+# Prefer the manifest's base version over the binary's build version: the
+# latter carries a git short hash and a `.dirty` suffix, which would make the
+# committed man page differ on every build (and did -- the shipped page read
+# "zcode 0.10.362+246e91ee.dirty").
+VERSION=$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon | head -n 1)
+if [ -z "$VERSION" ]; then
+    VERSION=$("$BINARY" --version | awk '{print $2}')
+fi
 DATE=$(date -u +%Y-%m-%d)
 HELP=$("$BINARY" --help)
 

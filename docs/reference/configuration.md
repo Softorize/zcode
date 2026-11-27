@@ -1,0 +1,181 @@
+# Configuration
+
+zcode has two parallel configuration layers and they coexist:
+
+- **`config.toml`** - zcode's own settings. The source of truth for every
+  zcode-native key. The complete accepted key list is
+  [Accepted configuration keys](configuration-keys.md).
+- **`settings.json`** - the `permissions` / `hooks` / `env` /
+  `availableModels` layer. zcode reads it from five sources, including
+  `.claude/settings.json`, so an existing Claude Code setup is honoured
+  without conversion. See
+  [Coming from Claude Code](../guides/coming-from-claude-code.md).
+
+Run `zcode config path` to print every file this machine actually reads, in
+precedence order, and `zcode config show` for the resolved result with secrets
+redacted. Those two commands are authoritative; the tables below explain them.
+
+## `config.toml` precedence
+
+Lowest to highest. Each file is optional and a missing file is skipped
+silently.
+
+| Layer | Path |
+| --- | --- |
+| defaults | compiled in |
+| user | `~/.zcode/config.toml`, or `$XDG_CONFIG_HOME/zcode/config.toml` when `~/.zcode` does not already exist |
+| workspace | `.zcode/config.toml` |
+| local | `.zcode/settings.local.toml` |
+| CLI flags and environment | e.g. `--model`, `ANTHROPIC_API_KEY` |
+| managed | `/Library/Application Support/zcode/managed.toml` (macOS) or the platform equivalent, then `managed.d/*.toml` sorted, later files winning |
+
+The managed layer is strict and highest precedence: a key set there cannot be
+overridden by a user, a workspace, a flag, or an environment variable. That is
+the mechanism behind "managed-lock the critical fleet controls" in
+[enterprise readiness](../enterprise/READINESS.md).
+
+`zcode --list-env` prints every environment variable zcode reads together with
+its current value, secrets redacted.
+
+## `settings.json` precedence
+
+`settings.json` is loaded from five sources, later winning on a shared scalar
+key:
+
+| Source | Path |
+| --- | --- |
+| user | `~/.zcode/settings.json` **and** `~/.claude/settings.json` (merged, zcode's own file winning a shared key) |
+| project | `./.claude/settings.json` |
+| local | `./.claude/settings.local.json` |
+| flag | the explicit `--settings <file-or-json>` path or inline JSON |
+| policy | `~/.zcode/policy/settings.json` **and** the OS managed-settings file (the managed file wins a shared key) |
+
+`--setting-sources user,project,local` restricts which layers load at all.
+
+Permission *rules* are collected differently from scalar settings: every source
+contributes rules, and a `deny` beats an `allow` at match time rather than by
+list order. See [Permissions and sandboxing](../guides/permissions-and-sandbox.md).
+
+Oversize (over 256 KiB) or unparseable `settings.json` files are ignored rather
+than fatal, so one bad file cannot stop a session from starting. `zcode config
+show` is how you confirm what actually took effect.
+
+## Setting a key
+
+Edit the TOML file for the layer you want, or set a key from inside a session
+with `/config set <key> <value>`. There is no `zcode config set` subcommand;
+`zcode config` is read-only (`show`, `path`, `schema`).
+
+```bash
+zcode config show                        # resolved config, secrets redacted
+zcode config path                        # which files are read, in order
+zcode config schema > zcode-config.schema.json   # for editor completion
+```
+
+Unknown keys are **not** an error: zcode prints
+`config warning: unknown key '<name>' (ignored)` and continues. If a setting
+appears to have no effect, check that warning first and then
+`zcode config show`.
+
+## Keys you are most likely to set
+
+Defaults below are the compiled-in defaults (`Config.defaults()` in
+`src/core/config.zig`). `zcode config show` prints the *resolved* values for
+the machine you run it on, which is the right thing to check when a setting is
+not taking effect.
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `default_provider` | `anthropic` | Provider used when `--provider` is absent. |
+| `default_model` | `claude-opus-4-6` | Model used when `--model` is absent. |
+| `small_fast_model` | `claude-haiku-4-5` | Cheap secondary passes (e.g. WebFetch summarization). |
+| `available_models` | empty | Comma-separated allow-list offered by `/models`. |
+| `fallback_provider`, `fallback_model` | empty | Where to route when the primary provider is overloaded. |
+| `local_base_url` | `http://127.0.0.1:11434` | Ollama-compatible endpoint for the `local` provider. |
+| `provider_timeout_ms` | `60000` | Per-request timeout. |
+| `provider_retry_count` | `2` | Retries per request. |
+| `approval_mode` | `tiered-auto` | `tiered-auto`, `manual` or `strict`. See the permissions guide. |
+| `sandbox` | `workspace-write` | `read-only`, `workspace-write`, `no-network`, `danger-full-access`. |
+| `model_context_window` | `200000` | Budget used for context selection. |
+| `reserved_output_tokens` | `16384` | Headroom reserved for the reply. |
+| `reserved_reasoning_tokens` | `2048` | Headroom reserved for reasoning. |
+| `max_history_turns` | `24` | Conversation turns kept in the prompt. |
+| `max_tool_rounds` | `30` | Tool-call rounds allowed in one turn. |
+| `ui_*` | see `zcode config show` | Fullscreen, spinner, theme, transcript limits, status-line contents. |
+
+## Keys an enterprise deployment has to set
+
+These are the keys [enterprise readiness](../enterprise/READINESS.md) requires,
+with what each one does. Ship them in the managed layer and managed-lock them,
+or a user can override them.
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `approval_mode` | `tiered-auto` | Lock to `strict` for high-risk fleets: a denied or blocked tool action fails the run instead of prompting. |
+| `sandbox` | `workspace-write` | Lock to `workspace-write`, or `no-network` for teams with no networked tools. |
+| `privacy_redact_prompt_bodies` | `false` | Keeps prompt bodies out of audit records. |
+| `session_encryption_enabled` | `true` | Encrypts session records at rest. Requires a 32-byte key in `ZCODE_SESSION_KEY`; with encryption on and no valid key, zcode fails fast rather than writing plaintext. |
+| `session_retention_days` | `0` (keep) | Session retention window. |
+| `audit_retention_days` | `90` | Audit-log retention window. |
+| `update_require_signature` | `false` | Refuse an update whose signature cannot be verified. |
+| `update_pinned_version` | empty | Pin the fleet to one version during a staged rollout. |
+| `egress_allowlist` | empty | Approved hosts for provider, update, marketplace, MCP and control-plane traffic. |
+| `egress_denylist` | empty | Explicit host blocks. |
+| `egress_allow_private_network_plaintext` | `false` | Whether plaintext HTTP to private ranges is permitted. |
+| `cloud_telemetry_opt_in` | `false` | Leave off unless remote audit shipping is actually deployed. |
+| `control_plane_url`, `control_plane_token` | empty | Audit sync and policy-bundle endpoint. |
+| `control_plane_policy_sync` | `false` | Pull policy bundles from the control plane. |
+| `control_plane_policy_verify_hash` | `true` | Require a SHA-256 match on a pulled bundle. |
+| `api_auth_required`, `api_bearer_token` | `false` / empty | Required only when exposing the API, IDE bridge or daemon surfaces beyond the local user. |
+| `api_oidc_issuer`, `api_oidc_audience`, `api_oidc_jwks_*` | empty | OIDC verification for those surfaces. |
+
+Verify a managed machine with `zcode doctor enterprise --json` and treat a
+failure as a deployment blocker.
+
+## Policy file
+
+`~/.zcode/policy/policy.toml` is a separate, deliberately small file:
+
+```toml
+default_approval_mode = "tiered-auto"
+allow_network = true
+block_destructive_shell = true
+blocked_tool = "network"
+blocked_shell_pattern = "curl | sh"
+```
+
+Policy parsing is **strict**: unknown keys, invalid booleans, empty blocks and
+control bytes all fail closed with a targeted startup error rather than being
+ignored. Inspect the effective policy with `zcode policy show` and check a file
+with `zcode policy validate`.
+
+## Instruction files
+
+Instruction discovery walks from the current directory up to the repository
+root looking for `ZCODE.md`, `AGENTS.md`, `CLAUDE.md` and `GEMINI.md`, and can
+additionally include home-level files as user-global defaults.
+`@relative/or/absolute/path.md` imports are resolved recursively, depth-limited
+and cycle-safe (`instruction_imports_enabled`,
+`instruction_import_max_depth`, `instruction_file_cap_bytes`,
+`instruction_total_cap_bytes`).
+
+## Other files under `~/.zcode`
+
+| Path | Contents |
+| --- | --- |
+| `~/.zcode/sessions/*.jsonl` | Session transcripts |
+| `~/.zcode/checkpoints/<session_id>/*.json` | Checkpoints |
+| `~/.zcode/shares/*.json` | Share bundles |
+| `~/.zcode/logs/audit-*.jsonl` | HMAC-chained audit log |
+| `~/.zcode/mcp/servers.json` | `zcode mcp add` registry |
+| `~/.zcode/mcp/auth.json` | MCP auth store |
+| `~/.zcode/permissions/rules.tsv` | Saved permission rules |
+| `~/.zcode/keybindings.json` | Key bindings |
+| `~/.zcode/trust/repos.json` | Repo trust store |
+| `~/.zcode/marketplace/` | Marketplace source registry and cache |
+| `~/.zcode/output-styles/*.md` | User output styles |
+| `~/.zcode/daemon/state.json` | Remote share daemon state |
+
+Workspace equivalents live under `.zcode/` (`agents/`, `hooks/`, `plugins/`,
+`commands/`, `output-styles/`, `config.toml`, `marketplace.json`). Delete a
+project's workspace state with `zcode project purge [path]`.

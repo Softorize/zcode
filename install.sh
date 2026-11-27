@@ -124,4 +124,20 @@ mkdir -p "$install_dir"
 install -m 0755 "$asset_path" "$install_dir/zcode"
 
 echo "Installed zcode to $install_dir/zcode"
+
+# Man page. The release ships docs/man/zcode.1 as a flat asset; place it next
+# to the binary's prefix so `man zcode` works for an installed user. Nothing
+# used to install it, so the shipped page was unreachable. Best-effort: an
+# older release without the asset, or an unwritable man directory, must not
+# fail the install.
+man_prefix="${ZCODE_MAN_DIR:-${install_dir%/bin}/share/man/man1}"
+man_tmp="$tmpdir/zcode.1"
+if curl -fsSL -o "$man_tmp" "$base_url/zcode.1" 2>/dev/null; then
+  if mkdir -p "$man_prefix" 2>/dev/null && install -m 0644 "$man_tmp" "$man_prefix/zcode.1" 2>/dev/null; then
+    echo "Installed man page to $man_prefix/zcode.1"
+  else
+    echo "Warning: could not write $man_prefix/zcode.1; skipping man page." >&2
+  fi
+fi
+
 "$install_dir/zcode" version || true

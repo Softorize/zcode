@@ -1,0 +1,156 @@
+# Permissions and sandboxing
+
+Three independent mechanisms decide whether a tool call runs. All three apply;
+any one of them can stop a call.
+
+1. **Permission rules** - allow / deny / ask, per tool and per argument.
+2. **Approval mode** - what happens when a call is risky and no rule matches.
+3. **Sandbox profile** - what the spawned process can actually reach.
+
+## Permission rules
+
+Rules use the `Tool(content)` grammar:
+
+```
+Edit                      # tool-wide
+Bash(npm install)         # exact content
+Bash(*)                   # tool-wide (a `*` content collapses to tool-wide)
+Bash(python -c "print\(1\)")   # parens inside content are backslash-escaped
+```
+
+Each rule carries one action: `allow`, `deny` or `ask`. Rules come from every
+settings source at once (`permissions` in `settings.json`, plus zcode's own
+`~/.zcode/permissions/rules.tsv` store), and **a `deny` beats an `allow` at
+match time** - not by source order. That is the one thing to internalise: you
+cannot re-allow something a policy denied by putting an allow rule later or
+closer to the project.
+
+Per run:
+
+```bash
+zcode --allowedTools "Read,Grep,Bash(git status)" --print "what changed?"
+zcode --disallowedTools "Bash,Write" --print "review this diff"
+zcode --tools ""           # disable all tools
+zcode --tools default      # unrestricted
+```
+
+`--allowedTools` / `--disallowedTools` are comma-separated and repeatable.
+Inside a session, `/permissions` shows and edits the rules.
+
+## Approval modes
+
+`--approval-mode <mode>`, also spelled `--permission-mode`. Default
+`tiered-auto`. Also settable as `approval_mode` in `config.toml`.
+
+| Mode | Behaviour |
+| --- | --- |
+| `tiered-auto` | Low/medium-risk calls run; high-risk calls prompt. The default. |
+| `manual` | Prompt for anything that is not explicitly allowed. |
+| `strict` | Never prompt. A call that would need approval is blocked. |
+| `acceptEdits` | Accept file edits without prompting. |
+| `plan` | Plan only; no mutating tool calls. |
+| `bypassPermissions` | Skip permission checks. |
+| `dontAsk` | Never prompt. |
+| `auto` | Accepted for compatibility, and approximated - there is no cloud classifier behind it. |
+
+Related flags: `-y` / `--yolo` (also spelled
+`--dangerously-skip-permissions`) auto-approves high-risk calls;
+`--allow-dangerously-skip-permissions` *permits* bypassing without itself
+enabling it, which is what a fleet sets when it wants the capability available
+but opt-in; `--approve-high` approves high-risk calls for the run; `--strict`
+makes a denied or blocked action a non-zero exit, which is what CI wants.
+
+For a fleet, set `approval_mode = "strict"` in the managed layer and
+managed-lock it; see [enterprise readiness](../enterprise/READINESS.md).
+
+## Sandbox profiles
+
+`--sandbox <profile>`, or `sandbox` in `config.toml`. Default
+`workspace-write`.
+
+| Profile | Filesystem | Network |
+| --- | --- | --- |
+| `read-only` | Paths outside the workspace are blocked; mutating tools (`Write`, `Edit`, `Move`, `Delete`, `GitCommit`, task/team tools, ...) and mutating shell commands are refused | direct network shell calls blocked |
+| `workspace-write` | Paths outside the workspace are blocked; writes inside it are allowed | direct network shell calls blocked |
+| `no-network` | as `workspace-write` | additionally blocks `WebFetch`, `WebSearch`, `HttpRequest`, `OpenPR`, `mcp_invoke` and every `mcp::*` tool |
+| `danger-full-access` | unrestricted | unrestricted |
+
+An unknown profile name is refused outright (`unknown sandbox profile`), not
+treated as permissive. `-y` / `--yolo` bypasses the sandbox entirely, which is
+equivalent to `danger-full-access`.
+
+`--cwd <path>` sets the workspace root and `--add-dir <dir>` (repeatable) adds
+further directories tools may reach.
+
+### Shell isolation fails closed
+
+`read-only`, `workspace-write` and `no-network` require a real isolation
+backend for shell execution: **`sandbox-exec` on macOS** or **`bwrap`
+(bubblewrap) on Linux**. With no supported backend available, shell execution
+in those profiles is refused:
+
+```
+sandbox requires an enforced shell isolation backend (sandbox-exec on macOS
+or bwrap on Linux). Set ZCODE_ALLOW_UNISOLATED_SHELL=1 only for unsafe
+legacy fallback.
+```
+
+That is deliberate: the alternative is a profile that claims isolation and does
+not have it. `ZCODE_ALLOW_UNISOLATED_SHELL=1` re-enables the legacy unisolated
+path for manual compatibility testing only, and `zcode doctor` reports a
+warning for as long as it is set.
+
+On Linux, install bubblewrap (`apt-get install bubblewrap`). On macOS,
+`sandbox-exec` ships with the OS.
+
+## What else is in the way
+
+Beyond rules, modes and profiles, every tool call also passes:
+
+- the **policy engine**, which classifies each call into LOW / MEDIUM / HIGH /
+  BLOCKED; BLOCKED never reaches a process;
+- the **destructive-shell guard**, which pattern-blocks `rm -rf /`, fork bombs,
+  `mkfs` and pipe-to-shell installers before a child spawns;
+- the **SSRF guard**, which refuses RFC1918, link-local, loopback (where not
+  allowed) and cloud metadata endpoints;
+- the **egress chokepoint**, which combines scheme checks, the SSRF guard, the
+  managed `egress_allowlist` / `egress_denylist`, and the
+  `egress_allow_private_network_plaintext` opt-in;
+- **resource caps** (`setrlimit`) on memory, CPU seconds, file descriptors and
+  child process count.
+
+`docs/security/SANDBOXING.md` documents these layers and the known gaps
+(no seccomp-bpf or Landlock filtering on Linux yet).
+
+## Policy file
+
+`~/.zcode/policy/policy.toml` is the small, strict top-level gate:
+
+```toml
+default_approval_mode = "tiered-auto"
+allow_network = true
+block_destructive_shell = true
+blocked_tool = "network"
+blocked_shell_pattern = "curl | sh"
+```
+
+Unknown keys, invalid booleans, empty blocks and control bytes fail closed with
+a startup error rather than being ignored.
+
+```bash
+zcode policy show        # effective policy
+zcode policy validate    # check the file
+```
+
+## Repository trust
+
+Workspace automation surfaces (hooks, plugins, workspace commands) are gated on
+repository trust:
+
+```bash
+zcode trust status
+zcode trust allow
+zcode trust revoke [path]
+zcode trust hooks | hook-allow <path> | hook-revoke <path>
+zcode trust marketplace | marketplace-allow <prefix> | marketplace-block <prefix>
+```
