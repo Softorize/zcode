@@ -120,7 +120,14 @@ fn hooksLiveEnabled() bool {
 /// A malformed or unset env var yields an empty list (never an error that could
 /// stall a turn). Caller frees with `freeCustomHeaderLines`.
 fn buildCustomHeaderLines(allocator: std.mem.Allocator) ![]const []const u8 {
-    const raw = env_mod.getOwned(allocator, "ZCODE_CUSTOM_HEADERS") catch return &.{};
+    // ANTHROPIC_CUSTOM_HEADERS is accepted as an alias. An enterprise gateway
+    // runbook says "set ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN and
+    // ANTHROPIC_CUSTOM_HEADERS"; zcode honored only the first of the three, so
+    // the headers the gateway needs for routing or tenant attribution were
+    // silently dropped. Same format, same parser; the zcode-namespaced name
+    // wins when both are set.
+    const raw = env_mod.getOwned(allocator, "ZCODE_CUSTOM_HEADERS") catch
+        env_mod.getOwned(allocator, "ANTHROPIC_CUSTOM_HEADERS") catch return &.{};
     defer allocator.free(raw);
     const pairs = custom_headers_mod.parse(allocator, raw) catch return &.{};
     defer custom_headers_mod.free(allocator, pairs);
