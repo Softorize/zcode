@@ -1,6 +1,26 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const std_io = @import("std_io.zig");
+const env_mod = @import("env.zig");
 const metrics_mod = @import("metrics.zig");
+
+/// Session id for the OTLP resource block, set once the session is known.
+/// A fixed buffer rather than an allocation: the renderer is called from
+/// the daemon's request path and from the push exporter's thread, and
+/// neither should have to own this.
+var session_id_storage: [128]u8 = undefined;
+var session_id_len: usize = 0;
+
+pub fn setSessionId(id: []const u8) void {
+    const n = @min(id.len, session_id_storage.len);
+    @memcpy(session_id_storage[0..n], id[0..n]);
+    session_id_len = n;
+}
+
+fn sessionId() []const u8 {
+    return session_id_storage[0..session_id_len];
+}
 
 /// Render all global metrics in simplified OTLP JSON format.
 pub fn renderOtlpJson(allocator: std.mem.Allocator) ![]u8 {
@@ -16,7 +36,7 @@ pub fn renderMetricsOtlpJson(allocator: std.mem.Allocator, m: *const metrics_mod
 
     try w.writeAll("{\"resourceMetrics\":[{");
     try w.writeAll("\"resource\":{\"attributes\":[");
-    try w.writeAll("{\"key\":\"service.name\",\"value\":{\"stringValue\":\"zcode\"}}");
+    try writeResourceAttributes(w);
     try w.writeAll("]},");
     try w.writeAll("\"scopeMetrics\":[{");
     try w.writeAll("\"scope\":{\"name\":\"zcode\"},");
@@ -28,6 +48,14 @@ pub fn renderMetricsOtlpJson(allocator: std.mem.Allocator, m: *const metrics_mod
         if (!first) try w.writeByte(',');
         first = false;
         try writeCounter(w, entry.key_ptr.*, entry.value_ptr.*);
+        // Emit the same counter a second time under its documented
+        // OTel name, so a collector/dashboard built on the published
+        // metric schema sees it without zcode renaming its own
+        // Prometheus series (which /metrics consumers depend on).
+        if (claudeCodeAlias(entry.key_ptr.*)) |alias| {
+            try w.writeByte(',');
+            try writeAliasCounter(w, alias, entry.value_ptr.*);
+        }
     }
     var g_it = m.gauges.iterator();
     while (g_it.next()) |entry| {
@@ -38,6 +66,127 @@ pub fn renderMetricsOtlpJson(allocator: std.mem.Allocator, m: *const metrics_mod
 
     try w.writeAll("]}]}]}");
     return out.toOwnedSlice();
+}
+
+/// A zcode counter re-exported under the documented OTel metric name,
+/// with the data-point attribute that schema expects.
+const MetricAlias = struct {
+    name: []const u8,
+    attr_key: []const u8,
+    attr_value: []const u8,
+};
+
+/// Map a zcode metric name to its documented OTel equivalent, for the
+/// series whose meaning is identical. Deliberately narrow: a metric is
+/// only aliased when zcode measures exactly the same thing, so a
+/// dashboard reading the alias is not quietly reading something else.
+///
+/// Labelled series (`name{...}`) are not aliased: the alias carries its
+/// own data-point attribute and merging the two attribute sets here
+/// would need an allocator the renderer does not have.
+fn claudeCodeAlias(name: []const u8) ?MetricAlias {
+    if (std.mem.eql(u8, name, metrics_mod.Names.lines_added_total)) {
+        return .{ .name = "claude_code.lines_of_code.count", .attr_key = "type", .attr_value = "added" };
+    }
+    if (std.mem.eql(u8, name, metrics_mod.Names.lines_removed_total)) {
+        return .{ .name = "claude_code.lines_of_code.count", .attr_key = "type", .attr_value = "removed" };
+    }
+    return null;
+}
+
+fn writeAliasCounter(w: anytype, alias: MetricAlias, value: u64) !void {
+    try w.writeAll("{\"name\":");
+    try w.print("{f}", .{std.json.fmt(alias.name, .{})});
+    try w.writeAll(",\"sum\":{\"dataPoints\":[{\"asInt\":");
+    try w.print("{d}", .{value});
+    try w.writeAll(",\"attributes\":[{\"key\":");
+    try w.print("{f}", .{std.json.fmt(alias.attr_key, .{})});
+    try w.writeAll(",\"value\":{\"stringValue\":");
+    try w.print("{f}", .{std.json.fmt(alias.attr_value, .{})});
+    try w.writeAll("}}]}],\"aggregationTemporality\":2,\"isMonotonic\":true}}");
+}
+
+/// The OTLP resource block.
+///
+/// This used to be the single hardcoded pair `service.name=zcode`, so
+/// exported metrics could not be sliced by version, host, OS or session
+/// even in principle, and `OTEL_RESOURCE_ATTRIBUTES` -- the standard way
+/// an operator adds `organization.id` / `user.id` -- was read nowhere in
+/// the tree.
+///
+/// Operator-supplied attributes are written first and win: a builtin key
+/// is skipped when `OTEL_RESOURCE_ATTRIBUTES` already carries it, so the
+/// resource never contains the same key twice.
+fn writeResourceAttributes(w: anytype) !void {
+    var first = true;
+    const operator_attrs = env_mod.getenv("OTEL_RESOURCE_ATTRIBUTES") orelse "";
+    try writeOperatorResourceAttributes(w, &first, operator_attrs);
+
+    try writeResourceAttr(w, &first, operator_attrs, "service.name", "zcode");
+    try writeResourceAttr(w, &first, operator_attrs, "service.version", build_options.app_version);
+    try writeResourceAttr(w, &first, operator_attrs, "app.version", build_options.app_version);
+    try writeResourceAttr(w, &first, operator_attrs, "os.type", @tagName(builtin.os.tag));
+    try writeResourceAttr(w, &first, operator_attrs, "host.arch", @tagName(builtin.cpu.arch));
+    if (sessionId().len > 0) {
+        try writeResourceAttr(w, &first, operator_attrs, "session.id", sessionId());
+    }
+    // Hostname is identifying, so it follows the documented opt-in
+    // rather than being exported by default.
+    if (envTruthy("OTEL_RESOURCE_INCLUDE_HOST")) {
+        var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+        if (std.posix.gethostname(&host_buf)) |host| {
+            try writeResourceAttr(w, &first, operator_attrs, "host.name", host);
+        } else |_| {}
+    }
+}
+
+/// Parse the standard `key=value,key=value` resource-attribute string.
+fn writeOperatorResourceAttributes(w: anytype, first: *bool, raw: []const u8) !void {
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |raw_pair| {
+        const pair = std.mem.trim(u8, raw_pair, " \t\r\n");
+        if (pair.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        const key = std.mem.trim(u8, pair[0..eq], " \t\r\n");
+        const value = std.mem.trim(u8, pair[eq + 1 ..], " \t\r\n");
+        if (key.len == 0) continue;
+        try writeResourceAttrRaw(w, first, key, value);
+    }
+}
+
+fn writeResourceAttr(w: anytype, first: *bool, operator_attrs: []const u8, key: []const u8, value: []const u8) !void {
+    if (value.len == 0) return;
+    if (operatorAttrsHaveKey(operator_attrs, key)) return;
+    try writeResourceAttrRaw(w, first, key, value);
+}
+
+fn writeResourceAttrRaw(w: anytype, first: *bool, key: []const u8, value: []const u8) !void {
+    if (!first.*) try w.writeByte(',');
+    first.* = false;
+    try w.writeAll("{\"key\":");
+    try w.print("{f}", .{std.json.fmt(key, .{})});
+    try w.writeAll(",\"value\":{\"stringValue\":");
+    try w.print("{f}", .{std.json.fmt(value, .{})});
+    try w.writeAll("}}");
+}
+
+fn operatorAttrsHaveKey(raw: []const u8, key: []const u8) bool {
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |raw_pair| {
+        const pair = std.mem.trim(u8, raw_pair, " \t\r\n");
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        if (std.mem.eql(u8, std.mem.trim(u8, pair[0..eq], " \t\r\n"), key)) return true;
+    }
+    return false;
+}
+
+fn envTruthy(name: []const u8) bool {
+    const raw = env_mod.getenv(name) orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return std.mem.eql(u8, trimmed, "1") or
+        std.ascii.eqlIgnoreCase(trimmed, "true") or
+        std.ascii.eqlIgnoreCase(trimmed, "yes") or
+        std.ascii.eqlIgnoreCase(trimmed, "on");
 }
 
 fn writeCounter(w: anytype, name: []const u8, value: u64) !void {
@@ -186,6 +335,70 @@ test "OTLP output is valid JSON with mixed metrics" {
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
     try testing.expect(std.mem.indexOf(u8, json, "\"service.name\"") != null);
+}
+
+test "OTLP resource block carries version, os, arch and session id" {
+    // Regression: the resource block was exactly one hardcoded pair
+    // (service.name=zcode), so exported metrics could not be sliced by
+    // version, host or session.
+    setSessionId("sess-otel-1");
+    defer setSessionId("");
+
+    var m = metrics_mod.Metrics.init(testing.allocator);
+    defer m.deinit();
+    m.increment("zcode_test_counter");
+    const json = try renderMetricsOtlpJson(testing.allocator, &m);
+    defer testing.allocator.free(json);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    try testing.expect(std.mem.indexOf(u8, json, "\"service.name\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"service.version\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"os.type\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"host.arch\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "sess-otel-1") != null);
+}
+
+test "operator resource attributes are parsed and win over builtins" {
+    var first = true;
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const raw = "organization.id=acme, user.id=alice ,service.name=my-zcode,=skipme,novalue";
+    try writeOperatorResourceAttributes(buf.writer(), &first, raw);
+
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"organization.id\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"alice\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "skipme") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "novalue") == null);
+
+    // A builtin key the operator already supplied is not emitted twice.
+    try testing.expect(operatorAttrsHaveKey(raw, "service.name"));
+    try testing.expect(!operatorAttrsHaveKey(raw, "host.arch"));
+    const before = buf.items().len;
+    try writeResourceAttr(buf.writer(), &first, raw, "service.name", "zcode");
+    try testing.expectEqual(before, buf.items().len);
+}
+
+test "line counters are also exported under the documented OTel name" {
+    var m = metrics_mod.Metrics.init(testing.allocator);
+    defer m.deinit();
+    m.incrementBy(metrics_mod.Names.lines_added_total, 7);
+    m.incrementBy(metrics_mod.Names.lines_removed_total, 3);
+
+    const json = try renderMetricsOtlpJson(testing.allocator, &m);
+    defer testing.allocator.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    // The zcode Prometheus names stay, so /metrics consumers are unaffected.
+    try testing.expect(std.mem.indexOf(u8, json, "\"zcode_lines_added_total\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"zcode_lines_removed_total\"") != null);
+    // ... and the documented name appears with its type attribute.
+    try testing.expect(std.mem.indexOf(u8, json, "\"claude_code.lines_of_code.count\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"added\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"removed\"") != null);
+    try testing.expect(claudeCodeAlias("zcode_provider_requests_total") == null);
 }
 
 test "stripLabels extracts base name" {
