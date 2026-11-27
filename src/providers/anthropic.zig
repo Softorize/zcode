@@ -7,6 +7,8 @@ const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const model_alias = @import("../core/model_alias.zig");
+const prompt_engine = @import("../core/prompt_engine.zig");
+const comptime_str = @import("../core/comptime_str.zig");
 
 /// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
 /// modifier that both widens the local context budget AND has to be asked for
@@ -399,11 +401,38 @@ const PromptSplit = struct {
     volatile_suffix: []const u8,
 };
 
+/// Anthropic will not create a cache entry for a prefix below ~1024 tokens
+/// (the published minimum for Sonnet/Opus), and a `cache_control` on a prefix
+/// under that is simply ignored. The old gate was 1024 BYTES -- roughly 256
+/// tokens -- so it let through prompts that could never be cached. Four bytes
+/// per token is the tokenizer module's own rule of thumb.
+const MIN_CACHEABLE_BYTES: usize = 1_024 * 4;
+
 fn shouldApplyCacheDirectives(prompt: []const u8) bool {
-    return prompt.len >= 1_024;
+    // Measured on the part that would actually carry the breakpoint, not on
+    // the whole prompt: a 6 KB prompt whose stable head is 200 bytes has
+    // nothing worth caching.
+    const split = splitPromptForCache(prompt);
+    const prefix = if (split.stable_prefix.len > 0) split.stable_prefix else prompt;
+    return prefix.len >= MIN_CACHEABLE_BYTES;
 }
 
 fn splitPromptForCache(prompt: []const u8) PromptSplit {
+    // The prompt engine marks where the stable head of the user packet ends.
+    // Prefer it: splitting at `[USER]` put the breakpoint after the per-round
+    // volatile blocks ([BUDGET], [WORKING_CONTEXT], [PREPROCESSOR_HINTS]), so
+    // the cached prefix changed on every single round -- never a cache read,
+    // always a 1.25x cache write. The `[USER]` fallbacks below stay for
+    // prompts that did not come from renderUserPromptPacket.
+    const boundary = prompt_engine.user_packet_static_boundary;
+    if (std.mem.indexOf(u8, prompt, boundary)) |bidx| {
+        const split_at = bidx + boundary.len;
+        return .{
+            .stable_prefix = prompt[0..split_at],
+            .volatile_suffix = prompt[split_at..],
+        };
+    }
+
     if (std.mem.indexOf(u8, prompt, "[USER]\n")) |idx| {
         return .{
             .stable_prefix = prompt[0..idx],
@@ -706,6 +735,50 @@ fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8) ![]type
 }
 
 const testing = std.testing;
+
+test "splitPromptForCache breaks at the static boundary, not after the volatile tail" {
+    // The regression: the breakpoint was `[USER]`, i.e. after everything, while
+    // [BUDGET] / [WORKING_CONTEXT] -- regenerated every single round -- sat
+    // near the FRONT of the packet. So the cached prefix differed on every
+    // request: no cache read was ever possible, and cache_control was still
+    // written on that prefix, so each request paid a 1.25x cache write. The
+    // breakpoint has to land at the end of the stable region.
+    const boundary = prompt_engine.user_packet_static_boundary;
+    const stable = "[PROMPT_GUIDE]\nguide\n\n[TOOLS]\nRead :: reads\n\n[HISTORY]\nuser: hi\n\n";
+    const prompt = stable ++ boundary ++ "\n\n[BUDGET]\nctx_window=200000\n\n[USER]\nnow do it\n";
+
+    const split = splitPromptForCache(prompt);
+    try testing.expectEqualStrings(stable ++ boundary, split.stable_prefix);
+    try testing.expect(std.mem.startsWith(u8, split.volatile_suffix, "\n\n[BUDGET]"));
+    // The volatile blocks must be entirely outside the cached prefix.
+    try testing.expect(std.mem.indexOf(u8, split.stable_prefix, "[BUDGET]") == null);
+    try testing.expect(std.mem.indexOf(u8, split.stable_prefix, "[USER]") == null);
+    // ... and the stable blocks entirely inside it, so a second round whose
+    // only change is below the boundary still hits the cached prefix.
+    try testing.expect(std.mem.indexOf(u8, split.stable_prefix, "[HISTORY]") != null);
+    try testing.expect(std.mem.indexOf(u8, split.stable_prefix, "[TOOLS]") != null);
+
+    // A prompt that never went through renderUserPromptPacket keeps the old
+    // `[USER]` behavior rather than losing caching entirely.
+    const legacy = "[PROMPT_GUIDE]\nguide\n\n[USER]\nhello\n";
+    const legacy_split = splitPromptForCache(legacy);
+    try testing.expectEqualStrings("[PROMPT_GUIDE]\nguide\n\n", legacy_split.stable_prefix);
+}
+
+test "shouldApplyCacheDirectives measures the cacheable prefix against the API minimum" {
+    const boundary = prompt_engine.user_packet_static_boundary;
+    // Anthropic creates no cache entry below ~1024 tokens, so a prompt whose
+    // stable head is a few hundred bytes must not get a cache_control -- the
+    // old 1024-BYTE gate (~256 tokens) wrote one anyway.
+    const small_head = "[PROMPT_GUIDE]\nguide\n\n" ++ boundary ++ "\n\n[USER]\n" ++ comptime_str.repeat("x", 8000);
+    try testing.expect(!shouldApplyCacheDirectives(small_head));
+
+    // A genuinely large stable head is worth caching even when the volatile
+    // tail is tiny.
+    const big_head = "[PROMPT_GUIDE]\n" ++ comptime_str.repeat("tool schema line\n", 400) ++ boundary ++ "\n\n[USER]\nhi\n";
+    try testing.expect(big_head.len > MIN_CACHEABLE_BYTES);
+    try testing.expect(shouldApplyCacheDirectives(big_head));
+}
 
 test "writeRequestBody never emits a [1m] suffix in the model id" {
     // The regression: `/model sonnet[1m]` resolved to `claude-sonnet-4-6[1m]`
