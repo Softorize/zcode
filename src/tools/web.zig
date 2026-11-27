@@ -10,6 +10,7 @@ const web_summarize = @import("web_summarize.zig");
 const url_host = @import("../core/url_host.zig");
 const web_artifacts = @import("../core/web_artifacts.zig");
 const ssrf_guard = @import("../core/ssrf_guard.zig");
+const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 
 /// Optional secondary-summarization context threaded from the dispatch layer.
 /// When present alongside a non-null `prompt`, the post-fetch step may run the
@@ -73,7 +74,44 @@ fn bodyLooksLikeHtml(body: []const u8) bool {
     return false;
 }
 
+/// Fetch `url` and hand back bytes that are safe to put in front of the model.
+///
+/// The fetch itself is `webFetchUnsanitized`; this wrapper exists so there is
+/// ONE place the invisible-Unicode filter can be missed from, the same shape
+/// `tools/file.zig::numberedReadOutput` and `tools/grep.zig::sanitizeOwned`
+/// give Read and Grep. A fetch has five model-facing return paths (the page
+/// body, a >= 400 error body, the REDIRECT DETECTED message built from curl's
+/// attacker-supplied %{url_effective}, the binary-artifact note, and the Range
+/// fallback); filtering at each one is five chances to forget.
+///
+/// A fetched page is untrusted content from a host nobody audited, and on a
+/// preapproved host (`core/web_preapproved.zig`) the policy classifier
+/// downgrades the call to LOW -- it runs with no approval prompt at all, which
+/// is strictly weaker gating than the Read of a checked-in file, and that Read
+/// IS filtered.
+///
+/// `core/html_to_text.zig` is NOT a defense here. It drops tags and decodes
+/// entities, but its default branch copies every byte >= 0x80 through
+/// untouched, and the non-HTML paths (markdown, JSON, plain text -- exactly
+/// what the preapproved docs hosts serve) skip it entirely.
+///
+/// No `<system-reminder>` note on a strip, unlike Read: `webSearch` re-parses
+/// this result as JSON, and a suffix appended to a JSON body would turn every
+/// stripped search response into a parse failure.
 pub fn webFetch(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    url: []const u8,
+    max_bytes: usize,
+    prompt: ?[]const u8,
+    fetch_ctx: ?FetchContext,
+) ![]u8 {
+    const raw = try webFetchUnsanitized(allocator, cwd, url, max_bytes, prompt, fetch_ctx);
+    defer allocator.free(raw);
+    return unicode_sanitize.stripDangerousUnicode(allocator, raw);
+}
+
+fn webFetchUnsanitized(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     url: []const u8,
@@ -393,7 +431,30 @@ pub fn webSearch(
     defer allocator.free(url);
     const raw = try webFetch(allocator, cwd, url, max_bytes, null, null);
     defer allocator.free(raw);
-    return summarizeInstantAnswer(allocator, query, raw, allowed_domains, blocked_domains);
+    return sanitizedInstantAnswer(allocator, query, raw, allowed_domains, blocked_domains);
+}
+
+/// Render the instant-answer JSON and strip the invisible-Unicode ranges from
+/// what comes out. Split out of `webSearch` so the filter is testable without
+/// a network call.
+///
+/// This runs the filter a SECOND time on purpose. `webFetch` already filtered
+/// the bytes that came off the wire, but those bytes are JSON, and a tag
+/// character travels through JSON as the escape pair `󠁁`: twelve
+/// plain ASCII characters that a byte-level codepoint filter has no reason to
+/// touch. The dangerous codepoint only comes into existence when `std.json`
+/// decodes the string, i.e. after the first pass has already run. This pass is
+/// the one that sees the decoded, model-facing bytes.
+fn sanitizedInstantAnswer(
+    allocator: std.mem.Allocator,
+    query: []const u8,
+    raw: []const u8,
+    allowed_domains: []const []const u8,
+    blocked_domains: []const []const u8,
+) ![]u8 {
+    const rendered = try summarizeInstantAnswer(allocator, query, raw, allowed_domains, blocked_domains);
+    defer allocator.free(rendered);
+    return unicode_sanitize.stripDangerousUnicode(allocator, rendered);
 }
 
 /// Parse a domain-filter argument into a list of host strings. Tolerant of
@@ -1000,4 +1061,37 @@ test "redirectDetectedMessage: cross-host effective URL produces REDIRECT DETECT
 test "redirectDetectedMessage: same host is not surfaced as a redirect" {
     // www. add/remove and same-host path changes are NOT cross-host hops.
     try testing.expect(url_host.sameHostModuloWww("https://example.com/a", "https://www.example.com/b"));
+}
+
+test "sanitizedInstantAnswer strips a tag character that arrived as a JSON escape" {
+    // U+E0041 TAG LATIN CAPITAL LETTER A spells itself in JSON as the surrogate
+    // pair 󠁁 -- plain ASCII on the wire, so the byte-level pass
+    // webFetch runs over the response finds nothing to strip. std.json turns it
+    // back into the real codepoint while the answer is rendered, which is the
+    // whole reason the render step gets a pass of its own.
+    const json = "{\"Heading\":\"Docs\",\"AbstractText\":\"Visible text\\uDB40\\uDC41hidden\",\"AbstractURL\":\"https://example.com/docs\"}";
+    const out = try sanitizedInstantAnswer(testing.allocator, "docs", json, &.{}, &.{});
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "Visible texthidden") != null);
+    // Not one byte of the tag-character encoding may reach the model.
+    try testing.expect(std.mem.indexOf(u8, out, "\xf3\xa0") == null);
+}
+
+test "html_to_text is not an invisible-Unicode defense" {
+    // Rationale guard for the sanitize pass in webFetch. htmlToText drops tags
+    // and decodes entities, but copies every byte >= 0x80 through untouched, so
+    // a page whose visible text carries U+E0041 still hands the model an
+    // instruction the terminal renders as nothing. If htmlToText ever grows a
+    // codepoint filter of its own, this test is where the next reader finds out
+    // the fetch-side pass became redundant.
+    const html = "<p>visible\xf3\xa0\x81\x81hidden</p>";
+    const stripped = try html_to_text.htmlToText(testing.allocator, html);
+    defer testing.allocator.free(stripped);
+    try testing.expect(std.mem.indexOf(u8, stripped, "\xf3\xa0\x81\x81") != null);
+
+    const clean = try unicode_sanitize.stripDangerousUnicode(testing.allocator, stripped);
+    defer testing.allocator.free(clean);
+    try testing.expect(std.mem.indexOf(u8, clean, "\xf3\xa0") == null);
+    try testing.expect(std.mem.indexOf(u8, clean, "visiblehidden") != null);
 }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const helpers = @import("helpers.zig");
+const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 
 const testing = std.testing;
 
@@ -207,6 +208,51 @@ test "grep accepts a regular file as search_path (unlike Glob)" {
     try testing.expect(std.mem.indexOf(u8, result, "path does not exist") == null);
 }
 
+test "sanitizeOwned strips the smuggling ranges from rg output" {
+    // The rg-free half of the coverage below: hosts without ripgrep installed
+    // skip the end-to-end case, and the filter itself is what must not
+    // regress. Input is a realistic `-n` content-mode row whose match text
+    // carries a Unicode Tag character (U+E0041), a zero-width space and an
+    // RLO -- the HackerOne #3086545 channel.
+    const raw = try testing.allocator.dupe(
+        u8,
+        "vendored.txt:1:needle\xf3\xa0\x81\x81\xe2\x80\x8bhaystack\xe2\x80\xae\n",
+    );
+    const out = try sanitizeOwned(testing.allocator, raw);
+    defer testing.allocator.free(out);
+
+    try testing.expectEqualStrings("vendored.txt:1:needlehaystack\n", out);
+}
+
+test "grep strips smuggled invisible Unicode from matched lines" {
+    // Grep stdout IS file content. A matched line (or a -C context line) that
+    // carries Unicode Tag characters used to reach the model with the hidden
+    // instruction intact, while the terminal rendered nothing unusual -- the
+    // same channel MCP tool results have been filtered against all along.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // U+E0041 TAG LATIN CAPITAL LETTER A, a zero-width space, and an RLO.
+    const payload = "needle\xf3\xa0\x81\x81\xe2\x80\x8bhaystack\xe2\x80\xae\n";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "vendored.txt", .data = payload });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Name the file explicitly rather than searching ".": the tmp dir lives
+    // under .zig-cache, which rg's inherited ignore rules would skip.
+    const result = try grep(testing.allocator, cwd, "needle", "vendored.txt", 10, false, false, 0, "", "", .content, 0, 0, 0, 0);
+    defer testing.allocator.free(result);
+
+    // Skip when ripgrep is not installed on the host.
+    if (std.mem.indexOf(u8, result, "unavailable") != null) return error.SkipZigTest;
+
+    try testing.expect(std.mem.indexOf(u8, result, "\xf3\xa0\x81\x81") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "\xe2\x80\x8b") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "\xe2\x80\xae") == null);
+    // The visible match text still comes through.
+    try testing.expect(std.mem.indexOf(u8, result, "needlehaystack") != null);
+}
+
 test "grep dot path short-circuits the validation check" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -258,7 +304,74 @@ test "grep dot path short-circuits the validation check" {
 ///   output_mode      .content -> rg default, lines with matches
 ///                    .files_with_matches -> rg -l, path list only
 ///                    .count -> rg -c, per-file match counts
+/// Search `search_path` and hand back bytes that are safe to put in front of
+/// the model.
+///
+/// The search itself is `grepUnsanitized`; this wrapper is the ONE place the
+/// invisible-Unicode filter can be missed from, the same shape
+/// `tools/file.zig::numberedReadOutput` gives Read. Grep has four model-facing
+/// return paths (rg's stdout, the paginated view of it, the stderr-bearing
+/// `grep failed` message, and the pre-flight path errors); filtering at each
+/// one is four chances to forget, and the pagination path was added after the
+/// other two existed.
 pub fn grep(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    pattern: []const u8,
+    search_path: []const u8,
+    max_results: usize,
+    case_insensitive: bool,
+    multiline: bool,
+    context_lines: usize,
+    glob: []const u8,
+    type_filter: []const u8,
+    output_mode: OutputMode,
+    before_lines: usize,
+    after_lines: usize,
+    head_limit: usize,
+    offset: usize,
+) ![]u8 {
+    const raw = try grepUnsanitized(
+        allocator,
+        cwd,
+        pattern,
+        search_path,
+        max_results,
+        case_insensitive,
+        multiline,
+        context_lines,
+        glob,
+        type_filter,
+        output_mode,
+        before_lines,
+        after_lines,
+        head_limit,
+        offset,
+    );
+    return sanitizeOwned(allocator, raw);
+}
+
+/// Strip the invisible-Unicode ranges from bytes that came out of a
+/// searched file, taking ownership of `owned` and returning a fresh
+/// owned slice.
+///
+/// Grep's stdout IS file content -- matched lines, plus `-C` context --
+/// so it carries exactly the smuggling risk `core/unicode_sanitize.zig`
+/// was written for, and it reached the model verbatim. MCP tool results
+/// were sanitized from the start; the two file-reading tools were not,
+/// which meant the cheapest way to get a hidden-instruction payload into
+/// the context was to put it in a repo and let the agent grep for
+/// something nearby.
+///
+/// rg's stderr goes through the same filter: it echoes the pattern and
+/// paths back, and a filename is attacker-controlled on a checkout of an
+/// untrusted repo.
+fn sanitizeOwned(allocator: std.mem.Allocator, owned: []u8) ![]u8 {
+    defer allocator.free(owned);
+    return unicode_sanitize.stripDangerousUnicode(allocator, owned);
+}
+
+fn grepUnsanitized(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     pattern: []const u8,
