@@ -655,6 +655,7 @@ pub fn callHttpWithHeadersAndPolicy(
         // token gap (Task 7.5). Best-effort: an OOM here leaves the body empty,
         // and the retry falls back to a default reduction window.
         setLastErrorBody(allocator, sanitized);
+        noteAuthFailure(parsed.status_code);
         const mapped = mapHttpStatusError(parsed.status_code, sanitized);
         allocator.free(payload);
         return mapped;
@@ -948,6 +949,7 @@ pub fn callHttpStreamingWithPolicy(
             // x-should-retry, body for the reactive-compaction token gap.
             setLastResponseHeaders(allocator, readAndParseHeaderDump(allocator, header_dump_path));
             setLastErrorBody(allocator, sanitized);
+            noteAuthFailure(e.status_code);
             return mapHttpStatusError(e.status_code, sanitized);
         },
         .partial => |partial_body| {
@@ -1405,6 +1407,16 @@ fn mapHttpStatusError(status_code: u16, payload: []const u8) anyerror {
 
 const containsIgnoreCase = @import("../core/parse_helpers.zig").containsIgnoreCase;
 const sanitizeHtmlPayload = @import("../core/parse_helpers.zig").sanitizeHtmlPayload;
+
+/// On a 401/403, drop any credential the credential helper minted so the next
+/// request re-runs it. A short-lived token that was revoked or expired early
+/// would otherwise be reused for the rest of its TTL, turning one rejected
+/// request into a run of them. No-op when no helper is configured.
+fn noteAuthFailure(status_code: u16) void {
+    if (status_code == 401 or status_code == 403) {
+        @import("../core/credential_helper.zig").invalidate();
+    }
+}
 
 /// Return a user-friendly description for a provider error, including
 /// actionable guidance on how to fix it. The returned string is static
@@ -2176,7 +2188,7 @@ test "the streaming curl argv carries no credential, url or prompt byte" {
     // at all. Everything secret now travels through the 0600 `-K` config file.
     const allocator = testing.allocator;
     const url = "https://api.anthropic.com/v1/messages";
-    const secret = "sk-ant-TESTKEYDONOTUSE";
+    const secret = "sk-ant-TESTKEYDONOTUSE"; // sast: allow -- test fixture, not a real key
     const headers = [_][]const u8{
         "x-api-key: " ++ secret,
         "anthropic-version: 2023-06-01",

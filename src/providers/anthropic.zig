@@ -47,7 +47,19 @@ const AnthropicAdapter = struct {
     base_url: []u8,
     timeout_ms: u32,
     retry_count: u8,
+    auth_scheme: types.AuthScheme,
     cb: circuit_breaker.CircuitBreaker,
+
+    /// The auth header line for this adapter's credential. `x-api-key` for a
+    /// plain API key; `Authorization: Bearer` when the credential is an OAuth /
+    /// gateway bearer token (ANTHROPIC_AUTH_TOKEN), which the Messages API
+    /// accepts and which `x-api-key` would reject. Caller owns the result.
+    fn authHeader(self: *const AnthropicAdapter, allocator: std.mem.Allocator, key: []const u8) ![]u8 {
+        return switch (self.auth_scheme) {
+            .api_key => std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key}),
+            .bearer => std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{key}),
+        };
+    }
 };
 
 pub fn create(allocator: std.mem.Allocator, cfg: types.ProviderConfig) !types.ProviderAdapter {
@@ -57,6 +69,7 @@ pub fn create(allocator: std.mem.Allocator, cfg: types.ProviderConfig) !types.Pr
         .base_url = if (cfg.base_url) |v| try allocator.dupe(u8, v) else try allocator.dupe(u8, "https://api.anthropic.com"),
         .timeout_ms = cfg.timeout_ms,
         .retry_count = cfg.retry_count,
+        .auth_scheme = cfg.auth_scheme,
         .cb = circuit_breaker.CircuitBreaker.init(5, 30),
     };
 
@@ -202,7 +215,7 @@ fn listModels(ctx: *anyopaque, allocator: std.mem.Allocator) ![]types.ModelInfo 
     const self: *AnthropicAdapter = @ptrCast(@alignCast(ctx));
 
     if (self.api_key) |key| {
-        const key_header = try std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key});
+        const key_header = try self.authHeader(allocator, key);
         defer allocator.free(key_header);
 
         const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/models", .{self.base_url});
@@ -228,7 +241,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
     const self: *AnthropicAdapter = @ptrCast(@alignCast(ctx));
 
     const key = self.api_key orelse return error.MissingApiKey;
-    const key_header = try std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key});
+    const key_header = try self.authHeader(allocator, key);
     defer allocator.free(key_header);
 
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/messages", .{self.base_url});
@@ -317,7 +330,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     const self: *AnthropicAdapter = @ptrCast(@alignCast(ctx));
 
     const key = self.api_key orelse return error.MissingApiKey;
-    const key_header = try std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key});
+    const key_header = try self.authHeader(allocator, key);
     defer allocator.free(key_header);
 
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/messages", .{self.base_url});
@@ -353,7 +366,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     const self: *AnthropicAdapter = @ptrCast(@alignCast(ctx));
 
     const key = self.api_key orelse return error.MissingApiKey;
-    const key_header = try std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key});
+    const key_header = try self.authHeader(allocator, key);
     defer allocator.free(key_header);
 
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/messages", .{self.base_url});
@@ -735,6 +748,44 @@ fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8) ![]type
 }
 
 const testing = std.testing;
+
+test "the auth header follows the credential's scheme, not the provider" {
+    // A gateway that mints short-lived OAuth bearer tokens had no supported
+    // path: the adapter hard-coded `x-api-key`, which the Messages API rejects
+    // for a bearer token. ANTHROPIC_AUTH_TOKEN now selects the Authorization
+    // form while a plain API key keeps x-api-key.
+    const allocator = testing.allocator;
+
+    var api_key_adapter = try create(allocator, .{
+        .name = "anthropic",
+        .api_key = "sk-ant-test", // sast: allow -- test fixture, not a real key
+        .base_url = null,
+    });
+    defer api_key_adapter.deinit(allocator);
+    {
+        const self: *AnthropicAdapter = @ptrCast(@alignCast(api_key_adapter.ctx));
+        const h = try self.authHeader(allocator, "sk-ant-test");
+        defer allocator.free(h);
+        try testing.expectEqualStrings("x-api-key: sk-ant-test", h);
+    }
+
+    var bearer_adapter = try create(allocator, .{
+        .name = "anthropic",
+        .api_key = "oauth-token-abc", // sast: allow -- test fixture, not a real token
+        .base_url = null,
+        .auth_scheme = .bearer,
+    });
+    defer bearer_adapter.deinit(allocator);
+    {
+        const self: *AnthropicAdapter = @ptrCast(@alignCast(bearer_adapter.ctx));
+        const h = try self.authHeader(allocator, "oauth-token-abc");
+        defer allocator.free(h);
+        try testing.expectEqualStrings("Authorization: Bearer oauth-token-abc", h);
+        // The key must not also go out as x-api-key: two credentials on one
+        // request is how a gateway ends up forwarding the wrong one.
+        try testing.expect(std.mem.indexOf(u8, h, "x-api-key") == null);
+    }
+}
 
 test "splitPromptForCache breaks at the static boundary, not after the volatile tail" {
     // The regression: the breakpoint was `[USER]`, i.e. after everything, while

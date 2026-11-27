@@ -41,6 +41,9 @@ pub const entries = [_]EnvEntry{
     .{ .name = "OPENROUTER_API_KEY", .category = .provider_key, .description = "OpenRouter key", .sensitive = true },
     .{ .name = "AZURE_OPENAI_API_KEY", .category = .provider_key, .description = "Azure OpenAI key", .sensitive = true },
     .{ .name = "OPENAI_COMPAT_API_KEY", .category = .provider_key, .description = "Generic OpenAI-compatible endpoint key", .sensitive = true },
+    .{ .name = "ANTHROPIC_AUTH_TOKEN", .category = .provider_key, .description = "Anthropic OAuth/gateway bearer token (sent as Authorization: Bearer instead of x-api-key)", .sensitive = true },
+    .{ .name = "ZCODE_API_KEY_HELPER", .category = .provider_key, .description = "Command whose stdout is the provider credential; re-run on a TTL and on 401/403", .sensitive = true },
+    .{ .name = "ZCODE_API_KEY_HELPER_TTL_MS", .category = .provider_key, .description = "How long a credential from ZCODE_API_KEY_HELPER is reused (default 300000, max 3600000)", .sensitive = false },
 
     // ── Provider base URLs (not sensitive) ────────────────────────
     .{ .name = "OPENAI_BASE_URL", .category = .provider_endpoint, .description = "Override OpenAI base URL", .sensitive = false },
