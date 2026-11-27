@@ -1974,21 +1974,21 @@ test "Task 17.5: install resolves dependency closure and uninstall warns reverse
     const prev_xdg = env.getOwned(allocator, "XDG_CONFIG_HOME") catch null;
     defer if (prev_xdg) |x| allocator.free(x);
     {
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
     }
     defer {
         if (prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("HOME");
         if (prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
@@ -2097,21 +2097,21 @@ test "Task 17.6: install emits the trust warning to stderr exactly once" {
     const prev_xdg = env.getOwned(allocator, "XDG_CONFIG_HOME") catch null;
     defer if (prev_xdg) |x| allocator.free(x);
     {
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
     }
     defer {
         if (prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("HOME");
         if (prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
@@ -2176,28 +2176,28 @@ test "Task 17.7: install of a policy-blocked plugin returns PluginBlockedByPolic
     const prev_managed = env.getOwned(allocator, "ZCODE_MANAGED_CONFIG") catch null;
     defer if (prev_managed) |m| allocator.free(m);
     {
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
     }
     defer {
         if (prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("HOME");
         if (prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("XDG_CONFIG_HOME");
         if (prev_managed) |m| {
-            const z = allocator.dupeZ(u8, m) catch null;
+            const z = allocator.dupeSentinel(u8, m, 0) catch null;
             if (z) |zz| {
                 _ = setenv("ZCODE_MANAGED_CONFIG", zz, 1);
                 allocator.free(zz);
@@ -2254,28 +2254,28 @@ test "Task 17.7: plugins.list shows a policy-blocked plugin disabled even when u
     const prev_managed = env.getOwned(allocator, "ZCODE_MANAGED_CONFIG") catch null;
     defer if (prev_managed) |m| allocator.free(m);
     {
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
     }
     defer {
         if (prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("HOME");
         if (prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("XDG_CONFIG_HOME");
         if (prev_managed) |m| {
-            const z = allocator.dupeZ(u8, m) catch null;
+            const z = allocator.dupeSentinel(u8, m, 0) catch null;
             if (z) |zz| {
                 _ = setenv("ZCODE_MANAGED_CONFIG", zz, 1);
                 allocator.free(zz);
@@ -2335,7 +2335,7 @@ const DelistHomeRestore = struct {
 
     fn deinit(self: DelistHomeRestore, allocator: std.mem.Allocator) void {
         if (self.prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
@@ -2343,7 +2343,7 @@ const DelistHomeRestore = struct {
             allocator.free(h);
         } else _ = unsetenv("HOME");
         if (self.prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
@@ -2357,7 +2357,7 @@ fn pinDelistHome(allocator: std.mem.Allocator, home: []const u8) !DelistHomeRest
     const env = @import("env.zig");
     const prev_home = env.getOwned(allocator, "HOME") catch null;
     const prev_xdg = env.getOwned(allocator, "XDG_CONFIG_HOME") catch null;
-    const home_z = try allocator.dupeZ(u8, home);
+    const home_z = try allocator.dupeSentinel(u8, home, 0);
     defer allocator.free(home_z);
     _ = setenv("HOME", home_z, 1);
     _ = unsetenv("XDG_CONFIG_HOME");

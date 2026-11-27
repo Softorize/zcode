@@ -56,7 +56,7 @@ fn isSet(value: ?[]const u8) bool {
 }
 
 fn containsCi(haystack: []const u8, needle: []const u8) bool {
-    return std.ascii.indexOfIgnoreCase(haystack, needle) != null;
+    return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
 /// Compute the base color level from COLORTERM / TERM, before any boost/clamp.

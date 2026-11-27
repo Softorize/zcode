@@ -13,6 +13,7 @@
 //! path. Mirrors the reference `utils/agenticSessionSearch.ts`.
 
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const std_io = @import("std_io.zig");
 const types = @import("types.zig");
 const parse_helpers = @import("parse_helpers.zig");
@@ -385,7 +386,7 @@ test "buildPrompt includes index, title, tag, branch, first message, transcript"
 }
 
 test "buildPrompt caps the first-message preview at max_first_message_chars" {
-    const long = "x" ** (max_first_message_chars + 50);
+    const long = comptime_str.repeat("x", max_first_message_chars + 50);
     const metas = [_]SessionMeta{.{ .title = "t", .first_prompt = long }};
     const prompt = try buildPrompt(testing.allocator, &metas, "q");
     defer testing.allocator.free(prompt);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("core/comptime_str.zig");
 const clock = @import("core/clock.zig");
 const std_io = @import("core/std_io.zig");
 const metrics = @import("core/metrics.zig");
@@ -4828,7 +4829,7 @@ test "looksLikePureGreetingResponse matches common openers and rejects long pros
     // Not a greeting: short but not a greeting opener
     try testing.expect(!looksLikePureGreetingResponse("Done."));
     // Not a greeting: too long to be purely conversational
-    const long_prefix = "Hello! " ++ "This is a substantial answer " ** 20;
+    const long_prefix = "Hello! " ++ comptime_str.repeat("This is a substantial answer ", 20);
     try testing.expect(!looksLikePureGreetingResponse(long_prefix));
 }
 
@@ -4866,7 +4867,7 @@ test "looksLikeQuestionStall ignores responses that actually contain a question"
     try testing.expect(!looksLikeQuestionStall(""));
     try testing.expect(!looksLikeQuestionStall("Done -- created src/main.zig with the auth scaffold."));
     // Long substantive answer that mentions clarification incidentally: not a stall.
-    const long = "Here is the architecture overview. " ++ ("Each module is independent. " ** 30);
+    const long = "Here is the architecture overview. " ++ (comptime_str.repeat("Each module is independent. ", 30));
     try testing.expect(!looksLikeQuestionStall(long));
 }
 
@@ -5014,7 +5015,7 @@ test "fairShareToolCap zero tools returns full per-tool budget" {
 }
 
 test "summarizeToolOutputForHistoryWithCap honours a tight cap" {
-    const long_input = "a" ** 10_000;
+    const long_input = comptime_str.repeat("a", 10_000);
     const summarized = try summarizeToolOutputForHistoryWithCap(testing.allocator, long_input, 1_000);
     defer testing.allocator.free(summarized);
 
@@ -5632,7 +5633,7 @@ const PreToolHookTestEnv = struct {
         const prev_home = if (env_mod.getOwned(allocator, "HOME")) |v| v else |_| null;
         const prev_xdg = if (env_mod.getOwned(allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
 
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
@@ -5645,13 +5646,13 @@ const PreToolHookTestEnv = struct {
 
     fn deinit(self: *PreToolHookTestEnv) void {
         if (self.prev_home) |h| {
-            const z = self.allocator.dupeZ(u8, h) catch return;
+            const z = self.allocator.dupeSentinel(u8, h, 0) catch return;
             defer self.allocator.free(z);
             _ = setenv("HOME", z, 1);
             self.allocator.free(h);
         } else _ = unsetenv("HOME");
         if (self.prev_xdg) |x| {
-            const z = self.allocator.dupeZ(u8, x) catch return;
+            const z = self.allocator.dupeSentinel(u8, x, 0) catch return;
             defer self.allocator.free(z);
             _ = setenv("XDG_CONFIG_HOME", z, 1);
             self.allocator.free(x);

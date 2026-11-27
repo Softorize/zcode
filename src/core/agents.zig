@@ -1469,7 +1469,7 @@ const PluginAgentsHomeRestore = struct {
 
     fn deinit(self: PluginAgentsHomeRestore, allocator: std.mem.Allocator) void {
         if (self.prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
@@ -1477,7 +1477,7 @@ const PluginAgentsHomeRestore = struct {
             allocator.free(h);
         } else _ = unsetenv("HOME");
         if (self.prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
@@ -1491,7 +1491,7 @@ fn pinPluginAgentsHome(allocator: std.mem.Allocator, home: []const u8) !PluginAg
     const env = @import("env.zig");
     const prev_home = env.getOwned(allocator, "HOME") catch null;
     const prev_xdg = env.getOwned(allocator, "XDG_CONFIG_HOME") catch null;
-    const home_z = try allocator.dupeZ(u8, home);
+    const home_z = try allocator.dupeSentinel(u8, home, 0);
     defer allocator.free(home_z);
     _ = setenv("HOME", home_z, 1);
     _ = unsetenv("XDG_CONFIG_HOME");

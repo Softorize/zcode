@@ -20,6 +20,7 @@
 //! so context-pressure warnings fire early rather than late.
 
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 
 /// Conservative chars-per-token ratio. English text averages ~4 chars/token
 /// on Claude's tokenizer; we use 3.5 to overestimate slightly.
@@ -128,7 +129,7 @@ test "estimateRequestTokens: sums system + messages" {
 
 test "heuristic is conservative (overestimates vs the 4-chars/token English average)" {
     // A 100-char English text at 4 chars/token = 25 tokens; at 3.5 chars/token = ~29.
-    const text = "The quick brown fox jumps over the lazy dog. " ** 2; // 90 chars
+    const text = comptime_str.repeat("The quick brown fox jumps over the lazy dog. ", 2); // 90 chars
     const est = estimateTextTokens(text);
     const four_chars_token = @ceil(@as(f64, @floatFromInt(text.len)) / 4.0);
     try testing.expect(est >= @as(usize, @intFromFloat(four_chars_token)));

@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("../core/comptime_str.zig");
 const std_io = @import("../core/std_io.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("../core/clock.zig");
@@ -2855,7 +2856,7 @@ test "read refuses no-extension binary via content sniffing" {
     // would say "text" but isBinaryContent should catch it.
     try tmp.dir.writeFile(rt.io, .{
         .sub_path = "compiled-binary",
-        .data = "\x7fELF\x02\x01\x01\x00" ++ ("\x00" ** 64),
+        .data = "\x7fELF\x02\x01\x01\x00" ++ (comptime_str.repeat("\x00", 64)),
     });
     const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
@@ -3829,7 +3830,7 @@ test "readRange truncates files larger than max_bytes with a clear footer" {
     defer tmp.cleanup();
 
     // Build a 5000-byte file (>> our test cap of 512)
-    const body = "x" ** 5000;
+    const body = comptime_str.repeat("x", 5000);
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = body });
     const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);

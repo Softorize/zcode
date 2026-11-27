@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("../core/comptime_str.zig");
 const std_io = @import("../core/std_io.zig");
 const rt = @import("zcode_runtime");
 const rng = @import("../core/rng.zig");
@@ -1397,7 +1398,7 @@ test "truncateForModel cuts long output and counts dropped lines" {
 }
 
 test "truncateForModel passes image data-URIs through untruncated" {
-    const img = "data:image/png;base64," ++ ("A" ** 100);
+    const img = "data:image/png;base64," ++ (comptime_str.repeat("A", 100));
     const r = truncateForModel(img, 10);
     try testing.expect(!r.truncated);
     try testing.expect(r.is_image);

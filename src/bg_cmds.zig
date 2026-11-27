@@ -476,7 +476,7 @@ test "cmdPs lists registered pids, the kind column, and sanitizes a hostile name
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -508,7 +508,7 @@ test "cmdPs prints 'no live sessions' on an empty registry" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -525,7 +525,7 @@ test "cmdKill SIGTERMs a spawned child, marks it stopped, and KEEPS its registry
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -586,7 +586,7 @@ test "cmdRm SIGTERMs a spawned child and deletes its registry file" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -629,7 +629,7 @@ test "resolveAttachSessionId returns the registered session_id, null for unknown
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -656,7 +656,7 @@ test "cmdKill on an unknown subject prints 'no such session'" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -673,7 +673,7 @@ test "cmdLogs reads back a session's captured log" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -708,7 +708,7 @@ test "cmdLogs reports no log when the entry has no log_path" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -731,7 +731,7 @@ test "register picks up ZCODE_SESSION_LOG from env (the --bg self-register path)
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -755,7 +755,7 @@ test "cmdPs shows the session name from a registered entry" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -776,7 +776,7 @@ test "register picks up ZCODE_SESSION_NAME from env (the --bg self-register path
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();

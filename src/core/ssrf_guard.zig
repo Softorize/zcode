@@ -116,7 +116,8 @@ pub fn isBlockedIpv6WithOptions(bytes: [16]u8, options: BlockOptions) bool {
     if (std.mem.eql(u8, &bytes, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 })) return false;
 
     // :: unspecified.
-    if (std.mem.eql(u8, &bytes, &[_]u8{0} ** 16)) return true;
+    const all_zero: [16]u8 = @splat(0);
+    if (std.mem.eql(u8, &bytes, &all_zero)) return true;
 
     // IPv4-mapped IPv6: first 10 bytes zero, next 2 bytes 0xff,
     // last 4 bytes are the v4 address.
@@ -307,12 +308,12 @@ test "isBlockedIpv6 ::1 loopback is allowed" {
 }
 
 test "isBlockedIpv6 unspecified :: is blocked" {
-    const unspecified = [_]u8{0} ** 16;
+    const unspecified: [16]u8 = @splat(0);
     try testing.expect(isBlockedIpv6(unspecified));
 }
 
 test "isBlockedIpv6 fc00::/7 unique-local is blocked" {
-    var bytes = [_]u8{0} ** 16;
+    var bytes: [16]u8 = @splat(0);
     bytes[0] = 0xfc;
     try testing.expect(isBlockedIpv6(bytes));
     bytes[0] = 0xfd;
@@ -326,7 +327,7 @@ test "isBlockedIpv6 fc00::/7 unique-local is blocked" {
 }
 
 test "isBlockedIpv6 fe80::/10 link-local is blocked" {
-    var bytes = [_]u8{0} ** 16;
+    var bytes: [16]u8 = @splat(0);
     bytes[0] = 0xfe;
     bytes[1] = 0x80;
     try testing.expect(isBlockedIpv6(bytes));

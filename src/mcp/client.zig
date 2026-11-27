@@ -2077,7 +2077,7 @@ pub const Client = struct {
         errdefer http_client.deinit();
 
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = try uri.getHost(&host_buf);
+        const host = try std.Io.net.HostName.fromUri(uri, &host_buf);
         const port = uri.port orelse defaultPortForScheme(uri.scheme);
         const connection = try http_client.connectTcp(host, port, protocol);
         errdefer {
@@ -2779,7 +2779,7 @@ pub fn performWebSocketHandshake(allocator: std.mem.Allocator, connection: *std.
 
 fn websocketHostHeaderAlloc(allocator: std.mem.Allocator, uri: std.Uri) ![]u8 {
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = try uri.getHost(&host_buf);
+    const host = try std.Io.net.HostName.fromUri(uri, &host_buf);
     const port = uri.port orelse return allocator.dupe(u8, host.bytes);
     const default_port = defaultPortForScheme(uri.scheme);
     if (port == default_port) return allocator.dupe(u8, host.bytes);

@@ -913,29 +913,31 @@ pub const Config = struct {
 
         var last_group: []const u8 = "";
         for (groups) |group| {
-            inline for (@typeInfo(Config).@"struct".fields) |field| {
-                if (std.mem.startsWith(u8, field.name, group.prefix)) {
+            const info = @typeInfo(Config).@"struct";
+            inline for (info.field_names, info.field_types) |field_name, field_type| {
+                if (std.mem.startsWith(u8, field_name, group.prefix)) {
                     if (!std.mem.eql(u8, last_group, group.label)) {
                         if (last_group.len > 0) try w.writeByte('\n');
                         try w.print("# {s}\n", .{group.label});
                         last_group = group.label;
                     }
-                    try writeFieldLine(w, self, field.name, field.type);
+                    try writeFieldLine(w, self, field_name, field_type);
                 }
             }
         }
 
         // Catch fields not matched by any group prefix
-        inline for (@typeInfo(Config).@"struct".fields) |field| {
+        const all_info = @typeInfo(Config).@"struct";
+        inline for (all_info.field_names, all_info.field_types) |field_name, field_type| {
             var matched = false;
             for (groups) |group| {
-                if (std.mem.startsWith(u8, field.name, group.prefix)) {
+                if (std.mem.startsWith(u8, field_name, group.prefix)) {
                     matched = true;
                     break;
                 }
             }
             if (!matched) {
-                try writeFieldLine(w, self, field.name, field.type);
+                try writeFieldLine(w, self, field_name, field_type);
             }
         }
 
@@ -963,35 +965,36 @@ pub const Config = struct {
     /// Look up a single config field by name and return its value as a string.
     /// Returns null if the field name is not recognized.
     pub fn getFieldValue(self: *const Config, allocator: std.mem.Allocator, key: []const u8) !?[]u8 {
-        inline for (@typeInfo(Config).@"struct".fields) |field| {
-            if (std.mem.eql(u8, key, field.name)) {
-                const is_sensitive = std.mem.indexOf(u8, field.name, "api_key") != null or
-                    std.mem.indexOf(u8, field.name, "token") != null or
-                    std.mem.indexOf(u8, field.name, "secret") != null;
-                if (field.type == []u8) {
-                    const val = @field(self, field.name);
+        const info = @typeInfo(Config).@"struct";
+        inline for (info.field_names, info.field_types) |fname, ftype| {
+            if (std.mem.eql(u8, key, fname)) {
+                const is_sensitive = std.mem.indexOf(u8, fname, "api_key") != null or
+                    std.mem.indexOf(u8, fname, "token") != null or
+                    std.mem.indexOf(u8, fname, "secret") != null;
+                if (ftype == []u8) {
+                    const val = @field(self, fname);
                     if (is_sensitive and val.len > 0) return try allocator.dupe(u8, "***");
                     return try allocator.dupe(u8, if (val.len == 0) "(empty)" else val);
-                } else if (field.type == bool) {
-                    return try std.fmt.allocPrint(allocator, "{}", .{@field(self, field.name)});
-                } else if (field.type == ?bool) {
+                } else if (ftype == bool) {
+                    return try std.fmt.allocPrint(allocator, "{}", .{@field(self, fname)});
+                } else if (ftype == ?bool) {
                     // Tri-state config field (e.g. auto_memory_enabled): show
                     // the user's explicit choice, or "(unset)" when null so a
                     // "default applies" state reads differently from false.
-                    const v = @field(self, field.name);
+                    const v = @field(self, fname);
                     return try allocator.dupe(u8, if (v) |b| (if (b) "true" else "false") else "(unset)");
-                } else if (field.type == ?usize) {
+                } else if (ftype == ?usize) {
                     // Optional numeric config field (e.g.
                     // telemetry_cardinality_limit): "(unset)" when null so an
                     // unbounded default reads differently from an explicit 0.
-                    const v = @field(self, field.name);
+                    const v = @field(self, fname);
                     return if (v) |n| try std.fmt.allocPrint(allocator, "{d}", .{n}) else try allocator.dupe(u8, "(unset)");
-                } else if (field.type == ?[]const []const u8) {
+                } else if (ftype == ?[]const []const u8) {
                     // Optional string-list config field (e.g.
                     // telemetry_attribute_allowlist): render as a comma-joined
                     // list, or "(unset)" when null so "no allowlist" reads
                     // differently from "empty allowlist".
-                    const v = @field(self, field.name) orelse return try allocator.dupe(u8, "(unset)");
+                    const v = @field(self, fname) orelse return try allocator.dupe(u8, "(unset)");
                     var buf: std.ArrayListUnmanaged(u8) = .empty;
                     defer buf.deinit(allocator);
                     for (v, 0..) |item, i| {
@@ -999,10 +1002,10 @@ pub const Config = struct {
                         try buf.appendSlice(allocator, item);
                     }
                     return try buf.toOwnedSlice(allocator);
-                } else if (field.type == std.array_list.Managed(EnvPair)) {
+                } else if (ftype == std.array_list.Managed(EnvPair)) {
                     // Settings-sourced env (settings-02): render as a
                     // comma-joined NAME=value list, or "(empty)" when none.
-                    const list = @field(self, field.name);
+                    const list = @field(self, fname);
                     if (list.items.len == 0) return try allocator.dupe(u8, "(empty)");
                     var buf: std.ArrayListUnmanaged(u8) = .empty;
                     defer buf.deinit(allocator);
@@ -1014,7 +1017,7 @@ pub const Config = struct {
                     }
                     return try buf.toOwnedSlice(allocator);
                 } else {
-                    return try std.fmt.allocPrint(allocator, "{d}", .{@field(self, field.name)});
+                    return try std.fmt.allocPrint(allocator, "{d}", .{@field(self, fname)});
                 }
             }
         }

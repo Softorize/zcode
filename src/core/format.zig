@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const std_io = @import("std_io.zig");
 
 /// Human-readable formatters ported from Claude Code's src/utils/format.ts.
@@ -1080,7 +1081,7 @@ test "addLineNumbers truncates lines longer than MAX_LINE_BYTES" {
     // Build a 5000-char line -- well over the 2000-byte cap. The
     // renderer must clip at the cap and emit a clear "line truncated"
     // marker so the model knows the line exists and how much is missing.
-    const long_line = "x" ** 5000;
+    const long_line = comptime_str.repeat("x", 5000);
     const out = try addLineNumbers(testing.allocator, long_line, 1);
     defer testing.allocator.free(out);
 
@@ -1094,7 +1095,7 @@ test "addLineNumbers truncates lines longer than MAX_LINE_BYTES" {
 
 test "addLineNumbers leaves short lines unchanged" {
     // A 1999-char line is just under the cap and must render verbatim.
-    const short_line = "y" ** 1999;
+    const short_line = comptime_str.repeat("y", 1999);
     const out = try addLineNumbers(testing.allocator, short_line, 1);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "line truncated") == null);
@@ -1110,7 +1111,7 @@ test "addLineNumbers truncates per-line, not per-file" {
     // Mix of a normal line, a long line, and another normal line.
     // Only the middle line should be clipped; the others come through
     // intact on their original line numbers.
-    const long_middle = "z" ** 3000;
+    const long_middle = comptime_str.repeat("z", 3000);
     const content = try std.fmt.allocPrint(
         testing.allocator,
         "short\n{s}\nshort again",

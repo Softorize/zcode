@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const std_io = @import("std_io.zig");
 const xdg = @import("xdg.zig");
 
@@ -165,7 +166,7 @@ test "sanitizePath handles Windows-style drive colons" {
 test "sanitizePath truncates long names with stable hash suffix" {
     const alloc = testing.allocator;
     // 250 'a' characters -- well over the 200 cap
-    const long_name = "a" ** 250;
+    const long_name = comptime_str.repeat("a", 250);
     const out = try sanitizePath(alloc, long_name);
     defer alloc.free(out);
 
@@ -184,7 +185,7 @@ test "sanitizePath distinguishes long paths with different suffixes" {
     const alloc = testing.allocator;
     // Same 200-char prefix, different trailing bytes -- naive
     // truncate-only would collide, the hash suffix must separate them.
-    const prefix = "a" ** 200;
+    const prefix = comptime_str.repeat("a", 200);
     const a = prefix ++ "-alpha";
     const b = prefix ++ "-beta";
 

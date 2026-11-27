@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("../core/comptime_str.zig");
 const std_io = @import("../core/std_io.zig");
 const rt = @import("zcode_runtime");
 const rng = @import("../core/rng.zig");
@@ -2525,7 +2526,7 @@ test "parse role" {
 
 test "parseSessionKey rejects all-zero keys" {
     // 64 hex zeros -> 32 bytes of zero.
-    const all_zero_hex = "0" ** 64;
+    const all_zero_hex = comptime_str.repeat("0", 64);
     try testing.expectError(error.InvalidSessionKey, parseSessionKey(all_zero_hex));
     // Explicit hex: prefix.
     try testing.expectError(error.InvalidSessionKey, parseSessionKey("hex:" ++ all_zero_hex));

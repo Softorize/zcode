@@ -22,6 +22,7 @@
 //! matching the plan's "reuse it rather than inventing one" note.
 
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const std_io = @import("std_io.zig");
 const types = @import("types.zig");
 const providers = @import("../providers/mod.zig");
@@ -196,17 +197,17 @@ test "truncateField leaves short strings untouched" {
 }
 
 test "truncateField caps at max and appends an ellipsis marker" {
-    const long = "x" ** 400;
+    const long = comptime_str.repeat("x", 400);
     const out = try truncateField(testing.allocator, long, 300);
     defer testing.allocator.free(out);
     try testing.expectEqual(@as(usize, 300), out.len);
     try testing.expectEqualStrings("...", out[297..300]);
     // First 297 bytes are the original head.
-    try testing.expectEqualStrings("x" ** 297, out[0..297]);
+    try testing.expectEqualStrings(comptime_str.repeat("x", 297), out[0..297]);
 }
 
 test "truncateField exactly at max is not truncated" {
-    const exact = "y" ** 300;
+    const exact = comptime_str.repeat("y", 300);
     const out = try truncateField(testing.allocator, exact, 300);
     defer testing.allocator.free(out);
     try testing.expectEqual(@as(usize, 300), out.len);
@@ -235,7 +236,7 @@ test "buildSummaryPrompt includes commit-subject instruction context and truncat
 }
 
 test "buildSummaryPrompt truncates an oversized field to 300 chars plus ellipsis" {
-    const big = "z" ** 500;
+    const big = comptime_str.repeat("z", 500);
     const batch = [_]ToolInfo{
         .{ .name = "Bash", .input = big, .output = "ok" },
     };
@@ -245,12 +246,12 @@ test "buildSummaryPrompt truncates an oversized field to 300 chars plus ellipsis
     // The 500-char input must not appear verbatim; the truncated head + "..."
     // does. The full 500-z run is absent because it was capped to 300.
     try testing.expect(std.mem.indexOf(u8, prompt, big) == null);
-    const head = "z" ** 297 ++ "...";
+    const head = comptime_str.repeat("z", 297) ++ "...";
     try testing.expect(std.mem.indexOf(u8, prompt, head) != null);
 }
 
 test "buildSummaryPrompt renders and caps the intent prefix" {
-    const long_intent = "i" ** 250;
+    const long_intent = comptime_str.repeat("i", 250);
     const batch = [_]ToolInfo{
         .{ .name = "Read", .input = "a", .output = "b" },
     };
@@ -260,7 +261,7 @@ test "buildSummaryPrompt renders and caps the intent prefix" {
     try testing.expect(std.mem.indexOf(u8, prompt, "User's intent (from assistant's last message):") != null);
     // Intent capped to 200 chars: the full 250-i run is absent, a 200-i run present.
     try testing.expect(std.mem.indexOf(u8, prompt, long_intent) == null);
-    try testing.expect(std.mem.indexOf(u8, prompt, "i" ** 200) != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, comptime_str.repeat("i", 200)) != null);
 }
 
 test "buildSummaryPrompt omits the intent line when intent is empty" {

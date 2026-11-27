@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("../core/comptime_str.zig");
 const std_io = @import("../core/std_io.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const removed_commands = @import("../core/removed_commands.zig");
@@ -362,10 +363,10 @@ fn writeHelpHeader(writer: anytype, use_color: bool, title: []const u8, subtitle
             subtitle,
             ANSI_RESET,
         });
-        try writer.print("  {s}" ++ ("\xe2\x94\x80" ** 28) ++ "{s}\n", .{ ANSI_BRAND_ACCENT_DIM, ANSI_RESET });
+        try writer.print("  {s}" ++ (comptime_str.repeat("\xe2\x94\x80", 28)) ++ "{s}\n", .{ ANSI_BRAND_ACCENT_DIM, ANSI_RESET });
     } else {
         try writer.print("\n{s} -- {s}\n", .{ title, subtitle });
-        try writer.writeAll("  " ++ ("-" ** 28) ++ "\n");
+        try writer.writeAll("  " ++ (comptime_str.repeat("-", 28)) ++ "\n");
     }
 }
 

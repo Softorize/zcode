@@ -738,7 +738,7 @@ pub const MAX_SLASH_SUGGESTIONS: usize = 5;
 pub const SlashSuggestions = struct {
     query: []const u8 = "",
     total_matches: usize = 0,
-    matches: [MAX_SLASH_SUGGESTIONS][]const u8 = [_][]const u8{""} ** MAX_SLASH_SUGGESTIONS,
+    matches: [MAX_SLASH_SUGGESTIONS][]const u8 = @splat(""),
 
     pub fn visibleCount(self: *const @This()) usize {
         return @min(self.total_matches, self.matches.len);
@@ -1238,7 +1238,7 @@ pub fn readFullScreenInputEventCursorWithBindings(
     switch (ch) {
         else => {
             if (ch >= 0x80) {
-                var utf8_buf: [4]u8 = [_]u8{0} ** 4;
+                var utf8_buf: [4]u8 = @splat(0);
                 utf8_buf[0] = ch;
                 const seq_len = utf8SequenceLength(ch) orelse {
                     clearPendingPromptChord();

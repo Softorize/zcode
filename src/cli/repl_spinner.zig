@@ -102,11 +102,11 @@ pub const LiveRedrawCallback = *const fn (ctx: *anyopaque, delta: i32) void;
 pub const SpinnerState = struct {
     mutex: std.Io.Mutex = .init,
     write_mutex: std.Io.Mutex = .init,
-    latest: [160]u8 = [_]u8{0} ** 160,
+    latest: [160]u8 = @splat(0),
     latest_len: usize = 0,
     started_ns: i128 = 0,
-    summary_items: [6][80]u8 = [_][80]u8{[_]u8{0} ** 80} ** 6,
-    summary_lens: [6]u8 = [_]u8{0} ** 6,
+    summary_items: [6][80]u8 = @splat(@splat(0)),
+    summary_lens: [6]u8 = @splat(0),
     summary_count: usize = 0,
     use_fullscreen: bool = false,
     bottom_margin: usize = 0,
@@ -149,7 +149,7 @@ pub const SpinnerState = struct {
     /// use. Overflow rejects the new prompt rather than overwriting
     /// earlier entries so typing too fast never silently loses work.
     prompt_queue: [MAX_QUEUED_PROMPTS][QUEUED_PROMPT_CAP]u8 = undefined,
-    prompt_queue_lens: [MAX_QUEUED_PROMPTS]usize = [_]usize{0} ** MAX_QUEUED_PROMPTS,
+    prompt_queue_lens: [MAX_QUEUED_PROMPTS]usize = @splat(0),
     prompt_queue_count: usize = 0,
     /// Set to true when a scroll event occurs and a re-render is needed
     scroll_render_needed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -196,7 +196,7 @@ pub const SpinnerState = struct {
     /// The main thread is also responsible for recording the tip as shown
     /// exactly once per turn so the spinner thread's frequent re-renders never
     /// double-count it.
-    tip_buf: [200]u8 = [_]u8{0} ** 200,
+    tip_buf: [200]u8 = @splat(0),
     tip_len: usize = 0,
 
     pub const StreamFilterState = struct {
@@ -464,7 +464,7 @@ pub const SpinnerState = struct {
 
     pub fn summaryText(self: *SpinnerState, out: *[640]u8) []const u8 {
         var local_items: [6][80]u8 = undefined;
-        var local_lens: [6]u8 = [_]u8{0} ** 6;
+        var local_lens: [6]u8 = @splat(0);
         var count: usize = 0;
 
         self.mutex.lock(rt.io) catch {};

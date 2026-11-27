@@ -105,8 +105,8 @@ pub fn canonicalName(e: Event) []const u8 {
 
 /// Parse a settings.json event key (PascalCase) into an Event. Unknown -> null.
 pub fn fromName(name: []const u8) ?Event {
-    inline for (std.meta.fields(Event)) |f| {
-        const e: Event = @enumFromInt(f.value);
+    inline for (@typeInfo(Event).@"enum".field_values) |v| {
+        const e: Event = @enumFromInt(v);
         if (std.mem.eql(u8, name, canonicalName(e))) return e;
     }
     return null;
@@ -148,8 +148,8 @@ pub fn interpretExit(e: Event, code: u8) Disposition {
 const testing = std.testing;
 
 test "every event round-trips name <-> enum" {
-    inline for (std.meta.fields(Event)) |f| {
-        const e: Event = @enumFromInt(f.value);
+    inline for (@typeInfo(Event).@"enum".field_values) |v| {
+        const e: Event = @enumFromInt(v);
         try testing.expectEqual(e, fromName(canonicalName(e)).?);
     }
 }

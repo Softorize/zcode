@@ -2703,19 +2703,19 @@ test "hooks-permissions-03: EnterWorktree fires WorktreeCreate, ExitWorktree fir
     const prev_xdg = if (env_mod.getOwned(testing.allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
     defer if (prev_xdg) |x| testing.allocator.free(x);
     {
-        const home_z = try testing.allocator.dupeZ(u8, parent);
+        const home_z = try testing.allocator.dupeSentinel(u8, parent, 0);
         defer testing.allocator.free(home_z);
         _ = extern_setenv.setenv("HOME", home_z, 1);
         _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
     }
     defer {
         if (prev_home) |h| {
-            const z = testing.allocator.dupeZ(u8, h) catch unreachable;
+            const z = testing.allocator.dupeSentinel(u8, h, 0) catch unreachable;
             defer testing.allocator.free(z);
             _ = extern_setenv.setenv("HOME", z, 1);
         } else _ = extern_setenv.unsetenv("HOME");
         if (prev_xdg) |x| {
-            const z = testing.allocator.dupeZ(u8, x) catch unreachable;
+            const z = testing.allocator.dupeSentinel(u8, x, 0) catch unreachable;
             defer testing.allocator.free(z);
             _ = extern_setenv.setenv("XDG_CONFIG_HOME", z, 1);
         } else _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");

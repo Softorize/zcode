@@ -1019,21 +1019,21 @@ test "Task 5: plugin hook sees CLAUDE_PLUGIN_ROOT set to its install dir" {
     const prev_xdg = @import("env.zig").getOwned(alloc, "XDG_CONFIG_HOME") catch null;
     defer if (prev_xdg) |x| alloc.free(x);
     {
-        const home_z = try alloc.dupeZ(u8, home);
+        const home_z = try alloc.dupeSentinel(u8, home, 0);
         defer alloc.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
     }
     defer {
         if (prev_home) |h| {
-            const z = alloc.dupeZ(u8, h) catch null;
+            const z = alloc.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 alloc.free(zz);
             }
         } else _ = unsetenv("HOME");
         if (prev_xdg) |x| {
-            const z = alloc.dupeZ(u8, x) catch null;
+            const z = alloc.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 alloc.free(zz);

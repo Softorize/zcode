@@ -63,10 +63,10 @@ pub const Axis = enum(u8) {
 };
 
 pub const Deps = struct {
-    axes: std.EnumSet(Axis) = std.EnumSet(Axis).initEmpty(),
+    axes: std.EnumSet(Axis) = std.EnumSet(Axis).empty,
 
     pub fn on(comptime axes: []const Axis) Deps {
-        var set = std.EnumSet(Axis).initEmpty();
+        var set = std.EnumSet(Axis).empty;
         inline for (axes) |a| set.insert(a);
         return .{ .axes = set };
     }
@@ -127,7 +127,7 @@ pub const Registry = struct {
     arena: std.heap.ArenaAllocator,
     sections: std.array_list.Managed(Section),
     cache: std.StringHashMap(CacheEntry),
-    epochs: [Axis.count]u64 = [_]u64{1} ** Axis.count,
+    epochs: [Axis.count]u64 = @splat(1),
 
     pub fn init(allocator: std.mem.Allocator) Registry {
         return .{

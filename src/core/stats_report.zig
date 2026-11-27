@@ -134,7 +134,7 @@ pub fn renderInsights(
     const now = clock.nowSeconds();
     const day: i64 = 24 * 60 * 60;
     const days_back: usize = 14;
-    var day_counts = [_]usize{0} ** days_back;
+    var day_counts: [days_back]usize = @splat(0);
     for (summaries) |s| {
         const age_s = now - s.updated_ts;
         if (age_s < 0) continue;

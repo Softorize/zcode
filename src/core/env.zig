@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const rt = @import("zcode_runtime");
 
 /// In-process environment override map (sdk-headless-13).
@@ -230,7 +231,7 @@ test "matchToken bails out for over-long values without crashing" {
     // Defends against a 32+ byte env var sneaking through (the
     // reference's regex equivalent would just fail to match -- the
     // ported buf-based matcher must do the same, not overflow buf).
-    const long = "a" ** 64;
+    const long = comptime_str.repeat("a", 64);
     try testing.expect(!isTruthy(long));
     try testing.expect(!isDefinedFalsy(long));
 }

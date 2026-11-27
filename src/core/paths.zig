@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const rt = @import("zcode_runtime");
 
 pub const PRIMARY_HOME_DIR = ".zcode";
@@ -296,7 +297,7 @@ test "projectSlug sanitizes non-alnum bytes and handles empty/long input" {
 
     // Two different long paths sharing the same 200-char prefix must
     // produce different slugs (via the hash suffix), not collide.
-    const prefix = "/Users/dev/" ++ ("x" ** 200);
+    const prefix = "/Users/dev/" ++ (comptime_str.repeat("x", 200));
     const a = try projectSlug(alloc, prefix ++ "/project-a");
     defer alloc.free(a);
     const b = try projectSlug(alloc, prefix ++ "/project-b");

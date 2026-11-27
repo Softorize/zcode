@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("../core/comptime_str.zig");
 const std_io = @import("../core/std_io.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("../core/clock.zig");
@@ -1510,7 +1511,7 @@ const ReferenceSuggestion = struct {
 const ReferenceSuggestions = struct {
     token: ?ReferenceToken = null,
     matches: [MAX_REFERENCE_SUGGESTIONS]ReferenceSuggestion = undefined,
-    scores: [MAX_REFERENCE_SUGGESTIONS]i32 = [_]i32{0} ** MAX_REFERENCE_SUGGESTIONS,
+    scores: [MAX_REFERENCE_SUGGESTIONS]i32 = @splat(0),
     count: usize = 0,
 
     fn visible(self: *const ReferenceSuggestions) []const ReferenceSuggestion {
@@ -1952,7 +1953,7 @@ const PromptStripItems = struct {
 
 const QueuePreviewSnapshot = struct {
     buffers: [MAX_QUEUED_PREVIEW_ROWS][QUEUED_PREVIEW_WIDTH]u8 = undefined,
-    items: [MAX_QUEUED_PREVIEW_ROWS][]const u8 = [_][]const u8{""} ** MAX_QUEUED_PREVIEW_ROWS,
+    items: [MAX_QUEUED_PREVIEW_ROWS][]const u8 = @splat(""),
     count: usize = 0,
     overflow_count: usize = 0,
 };
@@ -1986,8 +1987,8 @@ const OwnedStringQueue = struct {
 const TaskNotificationStripState = struct {
     title_buffers: [MAX_TASK_STRIP_NOTIFICATIONS][64]u8 = undefined,
     body_buffers: [MAX_TASK_STRIP_NOTIFICATIONS][STRIP_TEXT_WIDTH]u8 = undefined,
-    title_items: [MAX_TASK_STRIP_NOTIFICATIONS][]const u8 = [_][]const u8{""} ** MAX_TASK_STRIP_NOTIFICATIONS,
-    body_items: [MAX_TASK_STRIP_NOTIFICATIONS][]const u8 = [_][]const u8{""} ** MAX_TASK_STRIP_NOTIFICATIONS,
+    title_items: [MAX_TASK_STRIP_NOTIFICATIONS][]const u8 = @splat(""),
+    body_items: [MAX_TASK_STRIP_NOTIFICATIONS][]const u8 = @splat(""),
     count: usize = 0,
     overflow_count: usize = 0,
 
@@ -2030,10 +2031,10 @@ const UiNotificationQueue = struct {
     title_buffers: [MAX_UI_NOTIFICATIONS][64]u8 = undefined,
     body_buffers: [MAX_UI_NOTIFICATIONS][STRIP_TEXT_WIDTH]u8 = undefined,
     tag_buffers: [MAX_UI_NOTIFICATIONS][24]u8 = undefined,
-    title_items: [MAX_UI_NOTIFICATIONS][]const u8 = [_][]const u8{""} ** MAX_UI_NOTIFICATIONS,
-    body_items: [MAX_UI_NOTIFICATIONS][]const u8 = [_][]const u8{""} ** MAX_UI_NOTIFICATIONS,
-    tag_items: [MAX_UI_NOTIFICATIONS][]const u8 = [_][]const u8{""} ** MAX_UI_NOTIFICATIONS,
-    tone_items: [MAX_UI_NOTIFICATIONS]repl_footer_mod.NoticeTone = [_]repl_footer_mod.NoticeTone{.plain} ** MAX_UI_NOTIFICATIONS,
+    title_items: [MAX_UI_NOTIFICATIONS][]const u8 = @splat(""),
+    body_items: [MAX_UI_NOTIFICATIONS][]const u8 = @splat(""),
+    tag_items: [MAX_UI_NOTIFICATIONS][]const u8 = @splat(""),
+    tone_items: [MAX_UI_NOTIFICATIONS]repl_footer_mod.NoticeTone = @splat(.plain),
     count: usize = 0,
 
     fn dismissAt(self: *@This(), index: usize) bool {
@@ -5757,9 +5758,9 @@ fn appendWelcomeBannerLegacy(allocator: std.mem.Allocator, transcript: *UiTransc
     const model_value = std.fmt.bufPrint(&model_value_buf, "{s}/{s}", .{ options.status_provider, options.status_model }) catch options.status_model;
 
     const card_top = if (color)
-        try std.fmt.allocPrint(allocator, "    {s}╭" ++ ("─" ** 66) ++ "╮{s}", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET })
+        try std.fmt.allocPrint(allocator, "    {s}╭" ++ (comptime_str.repeat("─", 66)) ++ "╮{s}", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET })
     else
-        try allocator.dupe(u8, "    +" ++ ("-" ** 66) ++ "+");
+        try allocator.dupe(u8, "    +" ++ (comptime_str.repeat("-", 66)) ++ "+");
     defer allocator.free(card_top);
     try transcript.appendLine(allocator, card_top);
 
@@ -5798,9 +5799,9 @@ fn appendWelcomeBannerLegacy(allocator: std.mem.Allocator, transcript: *UiTransc
     }
 
     const card_bottom = if (color)
-        try std.fmt.allocPrint(allocator, "    {s}╰" ++ ("─" ** 66) ++ "╯{s}", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET })
+        try std.fmt.allocPrint(allocator, "    {s}╰" ++ (comptime_str.repeat("─", 66)) ++ "╯{s}", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET })
     else
-        try allocator.dupe(u8, "    +" ++ ("-" ** 66) ++ "+");
+        try allocator.dupe(u8, "    +" ++ (comptime_str.repeat("-", 66)) ++ "+");
     defer allocator.free(card_bottom);
     try transcript.appendLine(allocator, card_bottom);
     try transcript.appendLine(allocator, "");
@@ -6091,7 +6092,7 @@ fn writeWelcomeHeaderLegacy(allocator: std.mem.Allocator, writer: anytype, optio
 
     try writer.writeAll("\n");
     if (color) {
-        try writer.print("    {s}\xe2\x95\xad" ++ ("\xe2\x94\x80" ** 66) ++ "\xe2\x95\xae{s}\n", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET });
+        try writer.print("    {s}\xe2\x95\xad" ++ (comptime_str.repeat("\xe2\x94\x80", 66)) ++ "\xe2\x95\xae{s}\n", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET });
         try writer.print("    {s}\xe2\x94\x82{s}  {s}{s} zcode{s} {s}v{s}{s}  {s}terminal workbench for agentic code{s}\n", .{
             repl_markdown_mod.brandAccentDimAnsi(options),
             ANSI_RESET,
@@ -6105,16 +6106,16 @@ fn writeWelcomeHeaderLegacy(allocator: std.mem.Allocator, writer: anytype, optio
             ANSI_RESET,
         });
     } else {
-        try writer.print("    +" ++ ("-" ** 66) ++ "+\n", .{});
+        try writer.print("    +" ++ (comptime_str.repeat("-", 66)) ++ "+\n", .{});
         try writer.print("    |  * zcode v{s}  terminal workbench for agentic code\n", .{options.app_version});
     }
     try writeWelcomeHeaderRow(writer, color, "workspace", options.status_workspace);
     try writeWelcomeHeaderRow(writer, color, "model", model_value);
     try writeWelcomeHeaderRow(writer, color, "safety", options.status_approval_mode);
     if (color) {
-        try writer.print("    {s}\xe2\x95\xb0" ++ ("\xe2\x94\x80" ** 66) ++ "\xe2\x95\xaf{s}\n\n", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET });
+        try writer.print("    {s}\xe2\x95\xb0" ++ (comptime_str.repeat("\xe2\x94\x80", 66)) ++ "\xe2\x95\xaf{s}\n\n", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET });
     } else {
-        try writer.print("    +" ++ ("-" ** 66) ++ "+\n\n", .{});
+        try writer.print("    +" ++ (comptime_str.repeat("-", 66)) ++ "+\n\n", .{});
     }
 
     if (color) {

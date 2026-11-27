@@ -242,7 +242,7 @@ fn ensureRegistryDir(allocator: std.mem.Allocator, dir: []const u8) !void {
     // users otherwise). chmod-by-path via libc rather than std.Io.Dir.chmod,
     // which on Linux panics in posix.fchmod when the dir is opened O_PATH
     // (see session_cmds.zig). Ignore failures - mode is advisory here.
-    const dir_z = allocator.dupeZ(u8, dir) catch return;
+    const dir_z = allocator.dupeSentinel(u8, dir, 0) catch return;
     defer allocator.free(dir_z);
     _ = std.c.chmod(dir_z.ptr, 0o700);
 }
@@ -603,7 +603,7 @@ test "register then list round-trips the current pid" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -629,7 +629,7 @@ test "list sweeps a dead pid file but leaves non-pid filenames untouched" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -676,7 +676,7 @@ test "update patches status/waiting_for and advances updated_ts" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -707,7 +707,7 @@ test "setStatusForPid rewrites an arbitrary pid's status without touching other 
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -731,7 +731,7 @@ test "setStatusForPid on an unregistered pid is a no-op returning false" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -745,7 +745,7 @@ test "list() keeps a dead .stopped entry but sweeps a dead .idle one (cli-flags-
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -806,7 +806,7 @@ test "unregister removes the file and a second call is a no-op" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -856,7 +856,7 @@ test "register honors ZCODE_SESSION_KIND when no explicit kind is passed" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -890,7 +890,7 @@ test "register writes camelCase keys (sessionId/startedAt/updatedAt/logPath/wait
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -933,7 +933,7 @@ test "readFile falls back to legacy snake_case keys" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);

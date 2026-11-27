@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("core/comptime_str.zig");
 const std_io = @import("core/std_io.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("core/clock.zig");
@@ -8530,14 +8531,14 @@ test "renderRecentErrors caps long messages with ellipsis" {
 
     // 400-char message; the renderer caps at 320 chars and appends
     // an ellipsis marker.
-    const long_msg = "x" ** 400;
+    const long_msg = comptime_str.repeat("x", 400);
     try error_log.record(testing.allocator, long_msg);
 
     const out = try renderRecentErrors(testing.allocator, 25);
     defer testing.allocator.free(out);
     // The visible body should be capped to 320 chars of x.
-    try testing.expect(std.mem.indexOf(u8, out, "x" ** 320) != null);
-    try testing.expect(std.mem.indexOf(u8, out, "x" ** 321) == null);
+    try testing.expect(std.mem.indexOf(u8, out, comptime_str.repeat("x", 320)) != null);
+    try testing.expect(std.mem.indexOf(u8, out, comptime_str.repeat("x", 321)) == null);
     // And the ellipsis marker should appear.
     try testing.expect(std.mem.indexOf(u8, out, "\xe2\x80\xa6") != null);
 }
@@ -9759,7 +9760,7 @@ const ConfigChangeHomeOverride = struct {
     fn install(allocator: std.mem.Allocator, home: []const u8) !ConfigChangeHomeOverride {
         const prev_home = if (env_mod.getOwned(allocator, "HOME")) |v| v else |_| null;
         const prev_xdg = if (env_mod.getOwned(allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
@@ -9771,13 +9772,13 @@ const ConfigChangeHomeOverride = struct {
 
     fn deinit(self: *ConfigChangeHomeOverride) void {
         if (self.prev_home) |h| {
-            const z = self.allocator.dupeZ(u8, h) catch return;
+            const z = self.allocator.dupeSentinel(u8, h, 0) catch return;
             defer self.allocator.free(z);
             _ = setenv("HOME", z, 1);
             self.allocator.free(h);
         } else _ = unsetenv("HOME");
         if (self.prev_xdg) |x| {
-            const z = self.allocator.dupeZ(u8, x) catch return;
+            const z = self.allocator.dupeSentinel(u8, x, 0) catch return;
             defer self.allocator.free(z);
             _ = setenv("XDG_CONFIG_HOME", z, 1);
             self.allocator.free(x);

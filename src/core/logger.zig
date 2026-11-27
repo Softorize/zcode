@@ -52,7 +52,7 @@ pub const AuditLogger = struct {
         // chain is broken without the operator ever noticing.
         const prev_hash = reseedPrevHashFromFile(file) catch |err| blk: {
             std.log.warn("audit: failed to reseed chain hash ({s}); tamper evidence will restart from zero", .{@errorName(err)});
-            break :blk [_]u8{0} ** 32;
+            break :blk @as([32]u8, @splat(0));
         };
         // 0.16: no seek API; subsequent writes use writePositionalAll
         // with the current file length to append.
@@ -168,7 +168,7 @@ pub fn verifyLog(
     const content = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, allocator, .limited(1024 * 1024 * 1024));
     defer allocator.free(content);
 
-    var prev_hash = [_]u8{0} ** 32;
+    var prev_hash: [32]u8 = @splat(0);
     var line_no: usize = 0;
     var it = std.mem.splitScalar(u8, content, '\n');
     while (it.next()) |raw| {
@@ -228,7 +228,7 @@ pub fn verifyLog(
 /// cryptographic chain across process restarts. Returns a zero-filled hash
 /// when the file is empty.
 fn reseedPrevHashFromFile(file: std.Io.File) ![32]u8 {
-    var prev_hash = [_]u8{0} ** 32;
+    var prev_hash: [32]u8 = @splat(0);
     const end_pos = try file.length(rt.io);
     if (end_pos == 0) return prev_hash;
 
@@ -264,7 +264,7 @@ fn reseedPrevHashFromFile(file: std.Io.File) ![32]u8 {
     // so warn and break the chain cleanly from zero instead.
     if (line_start == 0 and tail_start > 0) {
         std.log.warn("audit: last line exceeds {d} bytes; restarting chain hash from zero", .{tail_cap});
-        return [_]u8{0} ** 32;
+        return @as([32]u8, @splat(0));
     }
 
     const last_line = tail[line_start..end];
@@ -677,7 +677,8 @@ test "reseedPrevHashFromFile returns zero on empty file" {
     const file = try tmp.dir.createFile(rt.io, "audit.jsonl", .{ .read = true, .truncate = true });
     defer file.close(rt.io);
     const hash = try reseedPrevHashFromFile(file);
-    try testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &hash);
+    const zero32: [32]u8 = @splat(0);
+    try testing.expectEqualSlices(u8, &zero32, &hash);
 }
 
 test "reseedPrevHashFromFile hashes last complete line including newline" {

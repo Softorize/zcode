@@ -881,7 +881,7 @@ test "decideWebFetchResult: non-preapproved host with prompt summarizes" {
 }
 
 test "decideWebFetchResult: preapproved but over MAX summarizes" {
-    const big = [_]u8{'a'} ** (web_summarize.MAX_MARKDOWN_LENGTH + 10);
+    const big: [web_summarize.MAX_MARKDOWN_LENGTH + 10]u8 = @splat('a');
     try testing.expectEqual(
         PostFetchDecision.summarize,
         decideWebFetchResult("summarize", "https://docs.python.org/3/", &big),

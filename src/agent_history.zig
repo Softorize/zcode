@@ -2613,7 +2613,7 @@ const ReactiveTestAdapter = struct {
     script: []const anyerror,
     call_count: usize = 0,
     // history length observed on each send(), up to the buffer size.
-    seen_history_lens: [8]usize = [_]usize{0} ** 8,
+    seen_history_lens: [8]usize = @splat(0),
 
     fn make(self: *ReactiveTestAdapter) types.ProviderAdapter {
         return .{ .name = "fake", .ctx = @ptrCast(self), .vtable = &vtable };
@@ -2776,7 +2776,7 @@ test "callWithAdapter: an adapter that always 413s surfaces the error after the 
 const OverflowTestAdapter = struct {
     script: []const anyerror,
     call_count: usize = 0,
-    seen_max_tokens: [8]usize = [_]usize{0} ** 8,
+    seen_max_tokens: [8]usize = @splat(0),
 
     fn make(self: *OverflowTestAdapter) types.ProviderAdapter {
         return .{ .name = "fake", .ctx = @ptrCast(self), .vtable = &vtable };

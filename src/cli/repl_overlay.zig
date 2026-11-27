@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("../core/comptime_str.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("../core/clock.zig");
 const std_io = @import("../core/std_io.zig");
@@ -6960,7 +6961,7 @@ test "parseApprovalMessage extracts the tool name and flattens extra context lin
 // repl-ux-03: the approval body must carry the FULL command through
 // end-to-end parsing -- not just up to the old 256-byte body_buf cap.
 test "parseApprovalMessage does not re-truncate a long body back down to ~256 bytes" {
-    const long_command = "a" ** 400;
+    const long_command = comptime_str.repeat("a", 400);
     var msg_buf: [512]u8 = undefined;
     const message = std.fmt.bufPrint(&msg_buf, "Bash [MEDIUM]: {s}", .{long_command}) catch unreachable;
 

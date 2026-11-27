@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("core/comptime_str.zig");
 const rng = @import("core/rng.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("core/clock.zig");
@@ -1119,7 +1120,7 @@ test "formatDisplaySessionId escapes control chars and truncates" {
     try testing.expectEqualStrings("a\\x7fb", del);
 
     // Overly long ids are truncated with a byte-count tail.
-    const long_id = "a" ** 300;
+    const long_id = comptime_str.repeat("a", 300);
     const trunc = try formatDisplaySessionId(alloc, long_id);
     defer alloc.free(trunc);
     try testing.expect(std.mem.indexOf(u8, trunc, "...(300 chars total)") != null);

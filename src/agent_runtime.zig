@@ -2289,12 +2289,12 @@ pub const AgentRuntime = struct {
                 // future drift (adding/renaming a mode on one side)
                 // breaks the build instead of silently miscategorising.
                 comptime {
-                    const src_fields = std.meta.fields(repl.SessionMode);
-                    const dst_fields = std.meta.fields(types.PromptMode);
-                    if (src_fields.len != dst_fields.len) @compileError("SessionMode/PromptMode variant count mismatch");
-                    for (src_fields, dst_fields) |s, d| {
-                        if (!std.mem.eql(u8, s.name, d.name)) @compileError("SessionMode/PromptMode variant name/order mismatch: " ++ s.name ++ " vs " ++ d.name);
-                        if (s.value != d.value) @compileError("SessionMode/PromptMode ordinal mismatch for " ++ s.name);
+                    const src_info = @typeInfo(repl.SessionMode).@"enum";
+                    const dst_info = @typeInfo(types.PromptMode).@"enum";
+                    if (src_info.field_names.len != dst_info.field_names.len) @compileError("SessionMode/PromptMode variant count mismatch");
+                    for (src_info.field_names, src_info.field_values, dst_info.field_names, dst_info.field_values) |s_name, s_value, d_name, d_value| {
+                        if (!std.mem.eql(u8, s_name, d_name)) @compileError("SessionMode/PromptMode variant name/order mismatch: " ++ s_name ++ " vs " ++ d_name);
+                        if (s_value != d_value) @compileError("SessionMode/PromptMode ordinal mismatch for " ++ s_name);
                     }
                 }
                 const prompt_mode: types.PromptMode = @enumFromInt(@intFromEnum(effective_mode));
@@ -7687,7 +7687,7 @@ test "skills-01: model-invoked disable-model-invocation skill is refused, user p
     const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
     defer {
         if (prev_home) |h| {
-            if (alloc.dupeZ(u8, h)) |z| {
+            if (alloc.dupeSentinel(u8, h, 0)) |z| {
                 _ = setenv("HOME", z, 1);
                 alloc.free(z);
             } else |_| {
@@ -7698,7 +7698,7 @@ test "skills-01: model-invoked disable-model-invocation skill is refused, user p
             _ = unsetenv("HOME");
         }
     }
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     _ = setenv("HOME", root_z, 1);
     _ = unsetenv("XDG_CONFIG_HOME");
@@ -7745,7 +7745,7 @@ test "skills-01: model-invoked disable-model-invocation skill is refused, user p
 // The inline render makes no model call, so session state is observable right
 // after dispatch returns.
 fn skills10PinHome(alloc: std.mem.Allocator, root: []const u8, zcode_home: []const u8) void {
-    const root_z = alloc.dupeZ(u8, root) catch return;
+    const root_z = alloc.dupeSentinel(u8, root, 0) catch return;
     defer alloc.free(root_z);
     _ = setenv("HOME", root_z, 1);
     _ = unsetenv("XDG_CONFIG_HOME");
@@ -7765,7 +7765,7 @@ test "skills-10: inline skill applies model/effort; inherit and invalid effort a
     const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
     defer {
         if (prev_home) |h| {
-            if (alloc.dupeZ(u8, h)) |z| {
+            if (alloc.dupeSentinel(u8, h, 0)) |z| {
                 _ = setenv("HOME", z, 1);
                 alloc.free(z);
             } else |_| {
@@ -7853,7 +7853,7 @@ test "skills-02: deny rule blocks, prefix allow runs, benign auto-allows, unsafe
     const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
     defer {
         if (prev_home) |hh| {
-            if (alloc.dupeZ(u8, hh)) |z| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
                 _ = setenv("HOME", z, 1);
                 alloc.free(z);
             } else |_| {
@@ -7969,7 +7969,7 @@ test "skills-11: inline skill registers its frontmatter hooks on invocation" {
     const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
     defer {
         if (prev_home) |hh| {
-            if (alloc.dupeZ(u8, hh)) |z| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
                 _ = setenv("HOME", z, 1);
                 alloc.free(z);
             } else |_| {
@@ -8040,7 +8040,7 @@ test "bundled-skills-03/17: an active skill's allowed-tools/disallowed-tools res
     const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
     defer {
         if (prev_home) |hh| {
-            if (alloc.dupeZ(u8, hh)) |z| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
                 _ = setenv("HOME", z, 1);
                 alloc.free(z);
             } else |_| {
@@ -8187,7 +8187,7 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
     const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
     defer {
         if (prev_home) |h| {
-            if (alloc.dupeZ(u8, h)) |z| {
+            if (alloc.dupeSentinel(u8, h, 0)) |z| {
                 _ = setenv("HOME", z, 1);
                 alloc.free(z);
             } else |_| {
@@ -8279,7 +8279,7 @@ test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent
     const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
     defer {
         if (prev_home) |h| {
-            if (alloc.dupeZ(u8, h)) |z| {
+            if (alloc.dupeSentinel(u8, h, 0)) |z| {
                 _ = setenv("HOME", z, 1);
                 alloc.free(z);
             } else |_| {
@@ -8371,7 +8371,7 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
     const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
     defer {
         if (prev_home) |h| {
-            if (alloc.dupeZ(u8, h)) |z| {
+            if (alloc.dupeSentinel(u8, h, 0)) |z| {
                 _ = setenv("HOME", z, 1);
                 alloc.free(z);
             } else |_| {
