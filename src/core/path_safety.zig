@@ -43,6 +43,15 @@ const dangerous_dirs = [_][]const u8{
     ".aws",
     ".gnupg",
     ".kube",
+    ".gcloud",
+    // Persistence directories: dropping a file in any of these makes the
+    // payload run again later, without the agent or the user doing anything.
+    // Deliberately NOT included: `systemd` and `.docker`, which repos
+    // legitimately vendor (unit files, buildx config) -- those names are not
+    // unambiguous the way the ones above are.
+    "LaunchAgents",
+    "LaunchDaemons",
+    "cron.d",
 };
 
 /// A dangerous directory that can only be identified by a SEQUENCE of
@@ -93,6 +102,20 @@ const dangerous_files = [_][]const u8{
     ".mcp.json",
     ".claude.json",
     ".claude.toml",
+    // Credential and persistence files by name, so they are still caught when
+    // they live somewhere other than the directories above (a key copied into
+    // the repo, a `crontab` staged in /tmp). `.env`, `credentials` and
+    // `.npmrc` are deliberately absent: those names carry real repo content
+    // often enough that refusing them non-interactively would block ordinary
+    // work, and the directory entries already cover the home-directory copies.
+    "authorized_keys",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    ".netrc",
+    ".zshenv",
+    ".pam_environment",
+    "crontab",
 };
 
 pub const Verdict = union(enum) {
@@ -465,4 +488,29 @@ test "check does not over-block unrelated .config or .local paths" {
 
 test "matchesSequenceAt tolerates doubled separators" {
     try testing.expect(check("/home/u/.config//zcode/settings.json") == .dangerous_dir);
+}
+
+test "check flags credential and persistence files wherever they live" {
+    // The directory entries cover the home-directory copies; these catch the
+    // same material staged somewhere else.
+    const key = check("build/tmp/id_ed25519");
+    try testing.expect(key == .dangerous_file);
+    try testing.expectEqualStrings("id_ed25519", key.dangerous_file);
+
+    try testing.expect(check("/tmp/authorized_keys") == .dangerous_file);
+    try testing.expect(check("vendor/id_rsa") == .dangerous_file);
+    try testing.expect(check("/home/u/.netrc") == .dangerous_file);
+    try testing.expect(check("/home/u/.zshenv") == .dangerous_file);
+    try testing.expect(check("/tmp/crontab") == .dangerous_file);
+
+    // Persistence directories.
+    try testing.expect(check("/Users/u/Library/LaunchAgents/com.x.plist") == .dangerous_dir);
+    try testing.expect(check("/etc/cron.d/zz") == .dangerous_dir);
+    try testing.expect(check("/home/u/.gcloud/credentials.db") == .dangerous_dir);
+
+    // Names that ARE ordinary repo content stay editable.
+    try testing.expect(check(".env") == .safe);
+    try testing.expect(check("config/credentials") == .safe);
+    try testing.expect(check(".npmrc") == .safe);
+    try testing.expect(check("deploy/systemd/app.service") == .safe);
 }
