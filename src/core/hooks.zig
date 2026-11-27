@@ -182,6 +182,11 @@ pub const HookContext = struct {
 fn isToolEvent(event: HookEvent) bool {
     return switch (event) {
         .pre_tool_use, .post_tool_use, .post_tool_use_failure, .permission_request, .permission_denied => true,
+        // PreSkillShellCommand's subject is a command, so it carries the tool
+        // payload shape (`tool_name` "Bash", `tool_input` the command string)
+        // and matches like a tool event -- `Bash(git *)` selects on the
+        // command itself.
+        .pre_skill_shell_command => true,
         else => false,
     };
 }

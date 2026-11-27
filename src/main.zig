@@ -186,6 +186,7 @@ comptime {
     _ = @import("core/hook_event.zig");
     _ = @import("core/mini_regex.zig");
     _ = @import("core/hook_matcher.zig");
+    _ = @import("core/command_shell_refs.zig");
     _ = @import("core/hook_io.zig");
     _ = @import("core/hook_config.zig");
     _ = @import("core/hook_exec_prompt.zig");

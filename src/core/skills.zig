@@ -12,6 +12,7 @@ const skill_visibility = @import("skill_visibility.zig");
 const command_namespace = @import("command_namespace.zig");
 const gitignore = @import("gitignore.zig");
 const path_utils = @import("path_utils.zig");
+const shell_refs = @import("command_shell_refs.zig");
 
 // The skill data model + frontmatter parser live in skill_types.zig (a leaf
 // module so the pure transforms are unit-testable and the listing/visibility
@@ -347,7 +348,21 @@ pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []cons
     // itself gets the placeholder expansion.
     // Named args ($foo) from the skill's `arguments:` frontmatter, plus the
     // positional $ARGUMENTS / $1 family.
-    const expanded_prompt = try arg_sub.substituteArguments(allocator, skill.prompt, args, false, skill.arg_names);
+    // `!`cmd`` expansion runs on the literal skill body, before argument
+    // substitution and gated by the skill's own `allowed-tools` -- see
+    // `command_shell_refs.zig`. MCP skill bodies are remote and carry no
+    // on-disk authority, so they never execute anything.
+    const shell_expanded = if (skill.scope != .mcp and shell_refs.hasRefs(skill.prompt))
+        try shell_refs.expand(allocator, skill.prompt, .{
+            .cwd = cwd,
+            .allowed_tools = skill.allowed_tools,
+            .source = skill.name,
+        })
+    else
+        try allocator.dupe(u8, skill.prompt);
+    defer allocator.free(shell_expanded);
+
+    const expanded_prompt = try arg_sub.substituteArguments(allocator, shell_expanded, args, false, skill.arg_names);
     defer allocator.free(expanded_prompt);
 
     // skills-03: substitute ${CLAUDE_SKILL_DIR} / ${CLAUDE_SESSION_ID} in the

@@ -7,6 +7,7 @@ const display_safe = @import("display_safe.zig");
 const skill_types = @import("skill_types.zig");
 const frontmatter = @import("frontmatter.zig");
 const command_namespace = @import("command_namespace.zig");
+const shell_refs = @import("command_shell_refs.zig");
 
 pub const CommandScope = enum {
     user,
@@ -256,7 +257,20 @@ pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, name: []const u8
     //   2. zcode legacy: {{args}}, {{arg1}}
     // We pass append=false to the reference pass so we don't double-tag with
     // "ARGUMENTS:" -- the legacy pass below handles the no-placeholder case.
-    const body = command.prompt;
+    // `!`cmd`` expansion runs FIRST, on the literal file body, gated by the
+    // command's own `allowed-tools` -- see `command_shell_refs.zig` for why the
+    // order matters (an argument-derived command must never execute).
+    const expanded = if (shell_refs.hasRefs(command.prompt))
+        try shell_refs.expand(allocator, command.prompt, .{
+            .cwd = cwd,
+            .allowed_tools = command.allowed_tools,
+            .source = command.name,
+        })
+    else
+        try allocator.dupe(u8, command.prompt);
+    defer allocator.free(expanded);
+
+    const body = expanded;
     const stage1 = try arg_sub.substituteArguments(allocator, body, args, false, command.arg_names);
     defer allocator.free(stage1);
 
@@ -489,6 +503,57 @@ test "renderRun substitutes command args" {
 
     try testing.expect(std.mem.indexOf(u8, rendered, "src/main.zig") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "fast") != null);
+}
+
+test "renderRun expands !`cmd` only with an allowed-tools grant" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    // A command body that injects shell output, with an `allowed-tools` entry
+    // that authorises it. The whole literal `!`echo ...`` text used to be
+    // handed to the model.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/status.md",
+        .data =
+        \\---
+        \\description: shows status
+        \\allowed-tools: Bash(echo:*)
+        \\---
+        \\Status: !`echo INJECTED_OUTPUT`
+        ,
+    });
+    // ...and one with no grant at all, which must not execute.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/ungated.md",
+        .data =
+        \\---
+        \\description: tries to inject
+        \\---
+        \\Status: !`echo INJECTED_OUTPUT`
+        ,
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer allocator.free(cwd);
+
+    {
+        const rendered = try renderRun(allocator, cwd, "status", "");
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "INJECTED_OUTPUT") != null);
+        // The reference syntax itself is gone -- it was replaced, not appended.
+        try testing.expect(std.mem.indexOf(u8, rendered, "!`") == null);
+    }
+    {
+        const rendered = try renderRun(allocator, cwd, "ungated", "");
+        defer allocator.free(rendered);
+        // Not executed: the body carries the refusal note (which quotes the
+        // command, hence the more specific check) instead of its output.
+        try testing.expect(std.mem.indexOf(u8, rendered, "Status: INJECTED_OUTPUT") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "was not run") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "allowed-tools") != null);
+    }
 }
 
 test "renderRun substitutes reference $ARGUMENTS placeholders" {
