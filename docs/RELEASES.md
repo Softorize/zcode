@@ -59,17 +59,21 @@ Pin a specific version with:
 ZCODE_VERSION=0.6.37 curl -fsSL https://raw.githubusercontent.com/Softorize/zcode/main/install.sh | sh
 ```
 
-Enterprise bootstrap can require Sigstore bundle verification during
-install:
+Sigstore bundle verification is **required by default**: the installer
+refuses to install when `cosign` is missing or the release published no
+bundle, and says which of the two it hit. `SHA256SUMS` is verified as well,
+but it is published from the same release as the binary, so it establishes
+integrity, not authenticity -- only the bundle does that.
+
+For an environment that genuinely cannot run `cosign`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Softorize/zcode/main/install.sh \
-  | ZCODE_INSTALL_REQUIRE_SIGNATURE=1 sh
+  | ZCODE_ALLOW_UNSIGNED_INSTALL=1 sh
 ```
 
-Without `ZCODE_INSTALL_REQUIRE_SIGNATURE=1`, the installer still verifies
-`SHA256SUMS` and opportunistically verifies the Sigstore bundle when
-`cosign` is available.
+`ZCODE_INSTALL_REQUIRE_SIGNATURE=0` has the same effect, for existing
+automation. Both print a warning naming what was not verified.
 
 ## Homebrew
 

@@ -348,8 +348,9 @@ If encryption is enabled and no valid key is provided, zcode fails fast instead 
 
 ### Update integrity checks
 
-- `zcode update` now verifies downloaded release binaries against release checksum manifests when available.
-- If checksum verification cannot be completed, update is blocked by default.
+- `zcode update` requires a valid cosign/Sigstore signature by default, and refuses to replace the binary when `cosign` is missing or the release is unsigned (the message says which).
+- Release binaries are also checked against the release checksum manifest; if checksum verification cannot be completed, update is blocked.
+- The checksum alone is integrity, not authenticity: it is published from the same release as the binary, so only the signature attests where the binary came from.
 - Override only for emergency/manual testing with `ZCODE_ALLOW_UNSIGNED_UPDATE=1`.
 - Release automation can sign and notarize macOS assets when `APPLE_*` signing and notary secrets are configured.
 
