@@ -58,6 +58,32 @@ var read_tracker_mutex: std.Io.Mutex = .init;
 const ReadEntry = struct {
     mtime: i128,
     recency: u64,
+    /// What the recorded Read actually handed to the model. Only a
+    /// `.complete` delivery licenses the "file unchanged" stub below;
+    /// see `Delivery`.
+    delivery: Delivery = .{},
+};
+
+/// What a recorded Read delivered.
+///
+/// The tracker used to store only {mtime, recency}, so it could not tell a
+/// full read from a three-line slice or from a read cut short by
+/// `max_bytes`. The unchanged-file short-circuit trusted that entry, so
+/// `Read(offset=20, limit=3)` on a 30-line file made every later full read
+/// of that file return "unchanged since your earlier Read tool result" --
+/// the model was told it already had a file it had seen 3 lines of, for the
+/// rest of the session. Same for the truncation path, which explicitly
+/// tells the model to retry with a larger `max_bytes` and then answered the
+/// retry with the stub.
+const Delivery = struct {
+    /// True only when the entire file content reached the model: no
+    /// offset/limit window, no `max_bytes` truncation, and the result was
+    /// actually returned (not swapped for a token-cap error).
+    complete: bool = false,
+    /// File size, in bytes, that the complete delivery covered.
+    bytes: u64 = 0,
+    /// The `max_bytes` the complete delivery was made under.
+    max_bytes: usize = 0,
 };
 
 /// Maps absolute paths to their `ReadEntry`. Ported from
@@ -104,6 +130,14 @@ pub fn trackerRecordRead(alloc: std.mem.Allocator, abs_path: []const u8) void {
     // mtime and the second Read's recording was dropped. Bumping
     // `recency` on every read also re-promotes a re-read file to
     // the front of the post-compact restoration ordering.
+    //
+    // `delivery` resets to "not complete" here. Every caller of this
+    // function either delivered only part of the file (a sliced or
+    // truncated Read) or delivered none of it (the post-Edit and
+    // post-Write records), so the unchanged-file stub must not fire off
+    // the back of it. The full-file read path upgrades the entry itself
+    // via `trackerRecordCompleteDelivery` once the content is on its way
+    // to the model.
     if (read_tracker.?.getPtr(abs_path)) |slot| {
         slot.* = .{ .mtime = mtime_ns, .recency = recency };
         return;
@@ -113,6 +147,18 @@ pub fn trackerRecordRead(alloc: std.mem.Allocator, abs_path: []const u8) void {
         owner.free(dup);
         return;
     };
+}
+
+/// Mark the tracker entry for `abs_path` as a COMPLETE delivery: the whole
+/// file, unsliced and untruncated, on its way to the model under
+/// `max_bytes`. Called only from the full-file success path of
+/// `readRange`, right before the content is returned.
+fn trackerRecordCompleteDelivery(abs_path: []const u8, bytes: u64, max_bytes: usize) void {
+    read_tracker_mutex.lock(rt.io) catch {};
+    defer read_tracker_mutex.unlock(rt.io);
+    if (read_tracker == null) return;
+    const slot = read_tracker.?.getPtr(abs_path) orelse return;
+    slot.delivery = .{ .complete = true, .bytes = bytes, .max_bytes = max_bytes };
 }
 
 fn trackerWasRead(abs_path: []const u8) bool {
@@ -136,6 +182,34 @@ fn trackerMtimeMatches(abs_path: []const u8, current_mtime: i128) bool {
     // as no-match so we always do a real read for those entries.
     if (recorded.mtime == 0) return false;
     return recorded.mtime == current_mtime;
+}
+
+/// True when the model has already been handed this file's ENTIRE content
+/// and nothing observable about the file has changed since. This -- not a
+/// bare mtime match -- is what licenses the unchanged-file stub: a stub
+/// after a partial delivery tells the model to refer back to a result that
+/// never contained the bytes it is now asking for.
+///
+/// Requires, on top of the mtime match: the recorded delivery was complete,
+/// the size still matches what that delivery covered (an in-place edit that
+/// preserves mtime still changes the size), and the caller is asking under
+/// the same `max_bytes`, so a retry with a different cap always does a real
+/// read.
+fn trackerCompleteDeliveryMatches(
+    abs_path: []const u8,
+    current_mtime: i128,
+    current_size: u64,
+    max_bytes: usize,
+) bool {
+    read_tracker_mutex.lock(rt.io) catch {};
+    defer read_tracker_mutex.unlock(rt.io);
+    if (read_tracker == null) return false;
+    const recorded = read_tracker.?.get(abs_path) orelse return false;
+    if (recorded.mtime == 0 or recorded.mtime != current_mtime) return false;
+    if (!recorded.delivery.complete) return false;
+    if (recorded.delivery.bytes != current_size) return false;
+    if (recorded.delivery.max_bytes != max_bytes) return false;
+    return true;
 }
 
 /// Check whether the file at `abs_path` has been modified since
@@ -813,7 +887,16 @@ pub fn readRange(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
         // the full path because the model may be asking for a
         // different slice of the same file, and we don't track
         // per-slice cache state.
-        if (offset == 0 and limit == 0 and trackerMtimeMatches(abs, st.mtime.toNanoseconds())) {
+        //
+        // The gate is a COMPLETE prior delivery, not a bare mtime match.
+        // A bare mtime match fired after a sliced read, after a
+        // `max_bytes`-truncated read and after an Edit, so the rest of
+        // the file became unreachable for the whole session: the model
+        // was told to "refer to that earlier result" for bytes that
+        // result never carried.
+        if (offset == 0 and limit == 0 and
+            trackerCompleteDeliveryMatches(abs, st.mtime.toNanoseconds(), st.size, max_bytes))
+        {
             return std.fmt.allocPrint(
                 allocator,
                 "<system-reminder>\nFile '{s}' unchanged since your earlier Read tool result in this conversation. Refer to that earlier result for the current contents instead of re-reading -- the file on disk has the same mtime, so nothing has changed.\n</system-reminder>",
@@ -980,8 +1063,14 @@ pub fn readRange(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
         const numbered = try format.addLineNumbers(allocator, text, 1);
         if (!was_truncated) {
             if (try enforceReadTokenCap(allocator, path, numbered)) |err_msg| {
+                // The content was swapped for an error, so nothing was
+                // delivered -- leave the entry marked incomplete.
                 return err_msg;
             }
+            // The whole file is on its way to the model. This is the only
+            // delivery that may be answered with the unchanged-file stub
+            // later on.
+            trackerRecordCompleteDelivery(abs, raw.len, max_bytes);
             return numbered;
         }
         // Append a footer telling the model the content is truncated.
@@ -4177,4 +4266,127 @@ test "write clears delivered LSP diagnostics for the file via the registry" {
     defer testing.allocator.free(after);
     try testing.expect(std.mem.indexOf(u8, after, "type mismatch") != null);
     try testing.expect(std.mem.indexOf(u8, after, "foo.zig") != null);
+}
+
+test "readRange full read after a sliced read returns the real content, not the stub" {
+    // Regression: the tracker recorded only {mtime, recency}, so a sliced
+    // read licensed the unchanged-file stub for every later FULL read of the
+    // same file. On a 30-line file, Read(offset=20, limit=3) followed by
+    // Read(file_path) returned only "unchanged since your earlier Read tool
+    // result ... refer to that earlier result" -- the model was told it
+    // already had a file it had seen 3 lines of, for the rest of the session.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    for (1..31) |n| try body.writer().print("line{d}\n", .{n});
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const sliced = try readRange(testing.allocator, cwd, "big.txt", 4096, 20, 3);
+    defer testing.allocator.free(sliced);
+    try testing.expect(std.mem.indexOf(u8, sliced, "line20") != null);
+    try testing.expect(std.mem.indexOf(u8, sliced, "line1\n") == null);
+
+    const full = try readRange(testing.allocator, cwd, "big.txt", 4096, 0, 0);
+    defer testing.allocator.free(full);
+    try testing.expect(std.mem.indexOf(u8, full, "unchanged since") == null);
+    try testing.expect(std.mem.indexOf(u8, full, "line1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "line30") != null);
+}
+
+test "readRange retry after a truncated read is not answered with the stub" {
+    // The truncation footer tells the model to re-issue with a larger
+    // max_bytes. That retry used to hit the mtime-only stub, so the rest of
+    // the file was unreachable no matter what the model did.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    for (1..41) |n| try body.writer().print("row{d}\n", .{n});
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "wide.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const truncated = try readRange(testing.allocator, cwd, "wide.txt", 40, 0, 0);
+    defer testing.allocator.free(truncated);
+    try testing.expect(std.mem.indexOf(u8, truncated, "showing first") != null);
+
+    const retried = try readRange(testing.allocator, cwd, "wide.txt", 64 * 1024, 0, 0);
+    defer testing.allocator.free(retried);
+    try testing.expect(std.mem.indexOf(u8, retried, "unchanged since") == null);
+    try testing.expect(std.mem.indexOf(u8, retried, "row40") != null);
+}
+
+test "readRange full read after an Edit returns the real content" {
+    // Edit records the path in the tracker so the read-before-edit gate
+    // keeps passing, but it delivers no content. The stub used to fire off
+    // that record, hiding the edited file from the model.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "code.txt", .data = "alpha\nbeta\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const first = try readRange(testing.allocator, cwd, "code.txt", 4096, 0, 0);
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "beta") != null);
+
+    const edited = try edit(testing.allocator, cwd, "code.txt", "beta", "GAMMA", false);
+    defer testing.allocator.free(edited);
+    try testing.expect(std.mem.indexOf(u8, edited, "edit ok") != null);
+
+    const after = try readRange(testing.allocator, cwd, "code.txt", 4096, 0, 0);
+    defer testing.allocator.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "unchanged since") == null);
+    try testing.expect(std.mem.indexOf(u8, after, "GAMMA") != null);
+}
+
+test "readRange with a different max_bytes does a real read" {
+    // A caller asking under a different cap than the recorded delivery gets
+    // the content, not a claim that it already has it.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "doc.md", .data = "# Title\nbody\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const first = try readRange(testing.allocator, cwd, "doc.md", 4096, 0, 0);
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "body") != null);
+
+    const other_cap = try readRange(testing.allocator, cwd, "doc.md", 8192, 0, 0);
+    defer testing.allocator.free(other_cap);
+    try testing.expect(std.mem.indexOf(u8, other_cap, "unchanged since") == null);
+    try testing.expect(std.mem.indexOf(u8, other_cap, "body") != null);
+
+    // ...and the same cap still short-circuits, so the optimization is intact.
+    const same_cap = try readRange(testing.allocator, cwd, "doc.md", 8192, 0, 0);
+    defer testing.allocator.free(same_cap);
+    try testing.expect(std.mem.indexOf(u8, same_cap, "unchanged since") != null);
 }
