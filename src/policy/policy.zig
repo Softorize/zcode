@@ -248,10 +248,7 @@ pub const Policy = struct {
     }
 
     pub fn validate(self: *const Policy) !void {
-        if (!std.mem.eql(u8, self.default_approval_mode, "tiered-auto") and
-            !std.mem.eql(u8, self.default_approval_mode, "manual") and
-            !std.mem.eql(u8, self.default_approval_mode, "strict"))
-        {
+        if (!isAcceptedPolicyMode(self.default_approval_mode)) {
             return error.InvalidApprovalMode;
         }
 
@@ -270,6 +267,27 @@ pub const Policy = struct {
         }
     }
 };
+
+/// permissions-settings-012: which `default_approval_mode` values the policy
+/// file accepts. zcode's own three legacy modes, plus the reference-spelled
+/// modes the approval engine already implements end to end
+/// (`permission_decision.isReferenceModeName` -> `approval.evaluate`), so an
+/// admin is not forced to learn a third, policy-file-only vocabulary on top of
+/// the config TOML's `approval_mode` and settings.json's `defaultMode`.
+///
+/// `bypassPermissions` is deliberately NOT accepted here, exactly as
+/// `permission_rules.resolveDefaultMode` refuses it for settings.json's
+/// `defaultMode`: the policy file is user-writable, so honoring it would turn
+/// "pin a mode" into a way to grant permission bypass without the explicit
+/// `-y`/`--dangerously-skip-permissions` the managed kill switch gates.
+fn isAcceptedPolicyMode(name: []const u8) bool {
+    const legacy = [_][]const u8{ "tiered-auto", "manual", "strict" };
+    for (legacy) |known| {
+        if (std.mem.eql(u8, name, known)) return true;
+    }
+    if (std.ascii.eqlIgnoreCase(name, "bypassPermissions") or std.ascii.eqlIgnoreCase(name, "bypass")) return false;
+    return @import("../core/permission_decision.zig").isReferenceModeName(name);
+}
 
 fn stripQuotes(value: []const u8) []const u8 {
     if (value.len >= 2 and value[0] == '"' and value[value.len - 1] == '"') {
@@ -474,6 +492,42 @@ test "unknown policy key fails validation" {
 
     try p.parseLine("not_a_real_key = true");
     try testing.expectError(error.UnknownPolicyKey, p.validate());
+}
+
+test "permissions-settings-012: policy.toml accepts the reference mode names, except bypass" {
+    const allocator = testing.allocator;
+
+    // The legacy trio keeps working...
+    for ([_][]const u8{ "tiered-auto", "manual", "strict" }) |mode| {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        const line = try std.fmt.allocPrint(allocator, "default_approval_mode = {s}", .{mode});
+        defer allocator.free(line);
+        try p.parseLine(line);
+        try p.validate();
+    }
+
+    // ...and so do the reference spellings the approval engine already
+    // implements, which the policy file used to reject outright.
+    for ([_][]const u8{ "acceptEdits", "plan", "dontAsk", "auto" }) |mode| {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        const line = try std.fmt.allocPrint(allocator, "default_approval_mode = {s}", .{mode});
+        defer allocator.free(line);
+        try p.parseLine(line);
+        try p.validate();
+    }
+
+    // Bypass stays unsettable from this file: it is user-writable, and the
+    // managed kill switch gates bypass on the explicit CLI flags.
+    for ([_][]const u8{ "bypassPermissions", "bypass", "nonsense", "default" }) |mode| {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        const line = try std.fmt.allocPrint(allocator, "default_approval_mode = {s}", .{mode});
+        defer allocator.free(line);
+        try p.parseLine(line);
+        try testing.expectError(error.InvalidApprovalMode, p.validate());
+    }
 }
 
 test "policy bools are strict and comments are stripped" {

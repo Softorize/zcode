@@ -466,6 +466,17 @@ fn loadCliMcpConfig(allocator: std.mem.Allocator, entries: []const []const u8) !
 /// parity package (permissions/sessions/sdk) reads it next. Deliberately
 /// does no validation beyond what `args.zig` already did at parse time --
 /// this is a pure carry, not a policy decision.
+/// permissions-settings-006: does this invocation ask for permission bypass?
+/// Every spelling counts -- `-y`/`--yolo` (which `approval.evaluate`
+/// short-circuits on), the reference's `--dangerously-skip-permissions`, and
+/// `--permission-mode bypassPermissions` (which lands in `approval_mode`).
+fn requestsPermissionBypass(opts: *const cli.CliOptions, cfg: *const config_mod.Config) bool {
+    if (opts.yolo or opts.dangerously_skip_permissions) return true;
+    if (std.mem.eql(u8, cfg.approval_mode, "bypassPermissions")) return true;
+    if (std.mem.eql(u8, cfg.permission_mode, "bypassPermissions")) return true;
+    return false;
+}
+
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
     if (opts.used_permission_mode_flag) {
         // approval_mode already carries the (possibly auto->tiered-auto
@@ -1072,6 +1083,28 @@ pub fn main(init: std.process.Init) !void {
     if (opts.no_session_persistence and !opts.print) {
         try std_io.stderrWriter().writeAll("error: --no-session-persistence only works with --print.\n");
         std.process.exit(2);
+    }
+
+    // permissions-settings-006: `permissions.disableBypassPermissionsMode` in
+    // MANAGED settings is how a fleet forbids permission bypass. Enforce it
+    // here, before a single tool can run, and fail the invocation outright
+    // rather than silently downgrading the mode -- an operator who asked for
+    // bypass must learn that it was refused, not wonder later which mode ran.
+    if (requestsPermissionBypass(&opts, &loaded_cfg.config)) {
+        if (@import("core/permission_rules.zig").bypassPermissionsDisabled(allocator, cwd)) {
+            std.log.warn(
+                "permission bypass refused: managed settings set permissions.disableBypassPermissionsMode",
+                .{},
+            );
+            try std_io.stderrWriter().writeAll(
+                "error: permission bypass is disabled on this machine by managed settings\n" ++
+                    "  (permissions.disableBypassPermissionsMode in the policy settings.json).\n" ++
+                    "  - -y / --yolo / --dangerously-skip-permissions and\n" ++
+                    "    --permission-mode bypassPermissions are refused here.\n" ++
+                    "  - Re-run without them, or ask whoever manages this machine's policy.\n",
+            );
+            std.process.exit(2);
+        }
     }
 
     // settings-03: before applying managed-file keys for real, gate any
@@ -2460,7 +2493,7 @@ fn printPolicyErrorAndExit(err: anyerror, path: []const u8) !void {
             .{path},
         ),
         error.InvalidApprovalMode => try stderr.print(
-            "error: policy error in {s}: default_approval_mode must be tiered-auto, manual, or strict.\n",
+            "error: policy error in {s}: default_approval_mode must be tiered-auto, manual, strict, acceptEdits, plan, dontAsk, or auto (bypassPermissions is not settable from the policy file).\n",
             .{path},
         ),
         error.InvalidBlockedTool => try stderr.print(
