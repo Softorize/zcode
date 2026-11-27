@@ -564,7 +564,22 @@ pub fn runTaskCompletedHook(allocator: std.mem.Allocator, cwd: []const u8, task_
 }
 
 pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
-    const hooks = try list(allocator, ctx.cwd);
+    // ── Resolve the policy gate ONCE, before ANY source dispatches ─────────
+    // This used to be read inside `runConfiguredFromSources`, i.e. after the
+    // legacy-file hooks and the plugin-manifest hooks had already executed, so
+    // managed `disableAllHooks: true` ("no hooks run") stopped exactly one of
+    // the four hook sources, and `allowManagedHooksOnly` stopped one of three.
+    // The gate now wraps every source, and is passed down rather than
+    // re-derived so one dispatch cannot see two different decisions.
+    const gate = hooks_snapshot.get(allocator, ctx.cwd);
+    if (gate.disable_all) return notRanResult(allocator);
+
+    // `list()` only ever yields user- and workspace-scope legacy `.sh` hooks,
+    // never policy scope, so policy-scope-only drops the whole set.
+    const hooks: []HookSpec = if (gate.policy_scope_only)
+        &.{}
+    else
+        try list(allocator, ctx.cwd);
     defer freeList(allocator, hooks);
 
     var last_output = try allocator.dupe(u8, "");
@@ -606,7 +621,13 @@ pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
     // turn exactly like a file/settings hook. Errors degrade to "no plugin hook
     // ran" so a broken plugin manifest cannot crash the event. The hardened
     // env-map allowlist (no provider API keys) lives in plugin_hooks.runSingle.
-    {
+    //
+    // `gate.plugin_hooks_allowed` is what the policy flags actually say about
+    // this source: managed `disableAllHooks` (handled above) and
+    // `allowManagedHooksOnly` stop it, while `strictPluginOnlyCustomization`
+    // deliberately keeps it (that flag blocks *user* customization and leaves
+    // managed and plugin hooks running).
+    if (gate.plugin_hooks_allowed) {
         var plugin_res = plugin_hooks.runForEvent(allocator, .{
             .event = ctx.event,
             .cwd = ctx.cwd,
@@ -628,9 +649,9 @@ pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
     }
 
     // Also run settings.json command hooks via the JSON contract, merged across
-    // the user/project/local/policy sources (Task 4). The managed-only and
-    // disable-all gates are applied inside runConfiguredFromSources.
-    var configured = runConfiguredFromSources(allocator, ctx) catch HookRunResult{ .ran = false, .blocked = false, .output = try allocator.dupe(u8, "") };
+    // the user/project/local/policy sources (Task 4), under the gate resolved
+    // above.
+    var configured = runConfiguredFromSources(allocator, ctx, gate) catch HookRunResult{ .ran = false, .blocked = false, .output = try allocator.dupe(u8, "") };
     if (configured.ran) {
         // The configured result owns the full stdout-contract surface
         // (stop_reason / system_message / additional_context / updated_input /
@@ -691,18 +712,18 @@ fn scopeForSource(source: settings_sources.Source) HookScope {
 /// file path. User/flag/policy sources are trusted (own home / operator flag /
 /// managed). Errors on any single source degrade to "did not run" for that
 /// source - a missing or broken source never crashes startup.
-fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
+fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate: hooks_snapshot.Gate) !HookRunResult {
     var resolved = paths.resolve(allocator) catch return notRanResult(allocator);
     defer resolved.deinit(allocator);
 
-    // ── Resolve the policy gate from the startup snapshot (Task 14) ────────
+    // ── The policy gate, resolved by the caller (Task 14) ─────────────────
     // The gate (disableAllHooks / allowManagedHooksOnly /
     // strictPluginOnlyCustomization / non-policy disableAllHooks) is captured
     // once at session start so a mid-session settings edit does not change hook
-    // behavior until an explicit `/hooks` refresh. `get()` lazily captures on
-    // first call. `disable_all` short-circuits every hook; `policy_scope_only`
-    // restricts the surviving scopes to the policy (managed) source.
-    const gate = hooks_snapshot.get(allocator, ctx.cwd);
+    // behavior until an explicit `/hooks` refresh, and once per dispatch by
+    // `run`, so every hook source in one dispatch sees the same decision.
+    // `disable_all` short-circuits every hook; `policy_scope_only` restricts the
+    // surviving scopes to the policy (managed) source.
     if (gate.disable_all) return notRanResult(allocator);
     const policy_scope_only = gate.policy_scope_only;
 
@@ -763,9 +784,21 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext) !Hoo
     // Session hooks have no backing settings file, so `once`-removal is a no-op
     // (path = null). Their strings are owned by the registry arena, so the
     // borrowed-slice contract holds for the duration of this call.
-    for (session_hooks.instance.all()) |def| {
-        if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
-            return early;
+    //
+    // They are skipped wholesale under `policy_scope_only`: every registration
+    // path that exists today comes from a user- or workspace-scope skill or
+    // agent frontmatter file (`session_hooks.registerFrontmatter`), i.e. from
+    // exactly the customization those flags exclude -- managed settings cannot
+    // register a frontmatter hook at all. Previously this loop ran even under
+    // `allowManagedHooksOnly`, so a workspace `SKILL.md` kept executing
+    // commands an enterprise had switched off. Should a managed-origin
+    // registration path ever appear, it needs an origin tag here rather than a
+    // blanket exemption.
+    if (!policy_scope_only) {
+        for (session_hooks.instance.all()) |def| {
+            if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
+                return early;
+            }
         }
     }
 
@@ -1763,6 +1796,139 @@ test "Task 4: policy disableAllHooks runs nothing" {
     try testing.expect(!result.ran);
     try testing.expect(std.mem.indexOf(u8, result.output, "PROJECT_HOOK") == null);
     try testing.expect(std.mem.indexOf(u8, result.output, "POLICY_HOOK") == null);
+}
+
+/// Write an enabled user-scope plugin with one PreToolUse manifest hook, the
+/// way `plugin_hooks`' own fixtures do. Used by the gate tests below: the
+/// plugin source used to run even under managed `disableAllHooks`.
+fn writeUserPluginForTest(
+    tmp: *std.testing.TmpDir,
+    name: []const u8,
+    manifest: []const u8,
+    script: []const u8,
+) !void {
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zcode/plugins/{s}", .{name});
+    defer testing.allocator.free(dir);
+    try tmp.dir.createDirPath(rt.io, dir);
+
+    const manifest_path = try std.fmt.allocPrint(testing.allocator, "{s}/plugin.json", .{dir});
+    defer testing.allocator.free(manifest_path);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = manifest_path, .data = manifest });
+
+    const script_path = try std.fmt.allocPrint(testing.allocator, "{s}/h.sh", .{dir});
+    defer testing.allocator.free(script_path);
+    const f = try tmp.dir.createFile(rt.io, script_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o755) });
+    defer f.close(rt.io);
+    try f.writeStreamingAll(rt.io, script);
+}
+
+/// Write a legacy user-scope `.sh` file hook (`{zcode_home}/hooks/...`), the
+/// first of the four hook sources `run()` dispatches and the one that used to
+/// execute before the policy gate was consulted at all.
+fn writeUserFileHookForTest(tmp: *std.testing.TmpDir, script: []const u8) !void {
+    try tmp.dir.createDirPath(rt.io, ".zcode/hooks");
+    const f = try tmp.dir.createFile(rt.io, ".zcode/hooks/pre-tool-use.sh", .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o755) });
+    defer f.close(rt.io);
+    try f.writeStreamingAll(rt.io, script);
+}
+
+test "policy disableAllHooks also stops legacy file hooks and plugin hooks" {
+    const alloc = testing.allocator;
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    session_hooks.instance.clearSession();
+    defer session_hooks.instance.clearSession();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    // Source 1: a legacy user-scope `.sh` hook. Source 2: an enabled plugin
+    // with a manifest hook. Source 4: a session/frontmatter hook. All three
+    // ran under managed `disableAllHooks: true` before the gate moved up.
+    try writeUserFileHookForTest(&tmp, "#!/bin/sh\necho FILE_HOOK\n");
+    try writeUserPluginForTest(&tmp, "blocker",
+        \\{
+        \\  "name": "blocker",
+        \\  "version": "1.0.0",
+        \\  "hooks": {"PreToolUse": [{"matcher":"*","hooks":[{"command":"./h.sh"}]}]}
+        \\}
+    , "#!/bin/sh\necho PLUGIN_HOOK\nexit 2\n");
+    try session_hooks.instance.add(alloc, .{
+        .event = .pre_tool_use,
+        .matcher = "*",
+        .hook_type = .command,
+        .body = "echo SESSION_HOOK",
+    });
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/policy/settings.json",
+        \\{"disableAllHooks":true}
+    );
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(!result.ran);
+    // The plugin hook exits 2, which short-circuits the turn as a block. "No
+    // hooks run" has to mean the tool call is not blocked either.
+    try testing.expect(!result.blocked);
+    try testing.expect(std.mem.indexOf(u8, result.output, "FILE_HOOK") == null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "PLUGIN_HOOK") == null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "SESSION_HOOK") == null);
+}
+
+test "policy allowManagedHooksOnly stops legacy file, plugin and session hooks" {
+    const alloc = testing.allocator;
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    session_hooks.instance.clearSession();
+    defer session_hooks.instance.clearSession();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try writeUserFileHookForTest(&tmp, "#!/bin/sh\necho FILE_HOOK\n");
+    try writeUserPluginForTest(&tmp, "demo",
+        \\{
+        \\  "name": "demo",
+        \\  "version": "1.0.0",
+        \\  "hooks": {"PreToolUse": [{"matcher":"*","hooks":[{"command":"./h.sh"}]}]}
+        \\}
+    , "#!/bin/sh\necho PLUGIN_HOOK\n");
+    try session_hooks.instance.add(alloc, .{
+        .event = .pre_tool_use,
+        .matcher = "*",
+        .hook_type = .command,
+        .body = "echo SESSION_HOOK",
+    });
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Managed settings allow ONLY managed hooks, and declare one of their own
+    // so the run still produces output the assertions can anchor on.
+    try writeFileMakingDirs(tmp.dir, ".zcode/policy/settings.json",
+        \\{"allowManagedHooksOnly":true,"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo POLICY_HOOK"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(std.mem.indexOf(u8, result.output, "POLICY_HOOK") != null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "FILE_HOOK") == null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "PLUGIN_HOOK") == null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "SESSION_HOOK") == null);
 }
 
 test "Task 4: policy allowManagedHooksOnly keeps only the policy hook" {
