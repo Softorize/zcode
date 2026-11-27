@@ -109,6 +109,9 @@ pub const CommandKind = enum {
     mcp_add,
     mcp_remove,
     mcp_test,
+    mcp_approve,
+    mcp_reject,
+    mcp_reset_project_choices,
     mcp_auth_login,
     mcp_auth_status,
     mcp_auth_logout,
@@ -2230,6 +2233,11 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\  remove <name>                          Unregister a server.
                 \\  test <name>                            Handshake check.
                 \\
+                \\Project (.mcp.json) approval:
+                \\  approve <name>                         Allow a pending project server.
+                \\  reject <name>                          Refuse a project server.
+                \\  reset-project-choices                  Forget every approve/reject choice.
+                \\
                 \\Auth (OAuth):
                 \\  auth login <server>                    Start the browser OAuth flow.
                 \\  auth status <server>                   Show stored token state.
@@ -2334,6 +2342,24 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
             if (positional.items.len < 3) return reportUsageError("mcp test", "<name>", "mcp test <name>");
             options.command = .mcp_test;
             options.subject = positional.items[2];
+            return options;
+        }
+        // mcp-ide-04: the operator's approve/reject decision for a project
+        // `.mcp.json` server, and a way to take every such decision back.
+        if (std.mem.eql(u8, positional.items[1], "approve")) {
+            if (positional.items.len < 3) return reportUsageError("mcp approve", "<name>", "mcp approve <name>");
+            options.command = .mcp_approve;
+            options.subject = positional.items[2];
+            return options;
+        }
+        if (std.mem.eql(u8, positional.items[1], "reject")) {
+            if (positional.items.len < 3) return reportUsageError("mcp reject", "<name>", "mcp reject <name>");
+            options.command = .mcp_reject;
+            options.subject = positional.items[2];
+            return options;
+        }
+        if (std.mem.eql(u8, positional.items[1], "reset-project-choices")) {
+            options.command = .mcp_reset_project_choices;
             return options;
         }
         if (std.mem.eql(u8, positional.items[1], "auth")) {

@@ -9,6 +9,7 @@ const env = @import("../core/env.zig");
 const mcp_config = @import("../core/mcp_config.zig");
 const mcp_policy = @import("../core/mcp_policy.zig");
 const mcp_approval = @import("../core/mcp_approval.zig");
+const trust = @import("../core/trust.zig");
 const plugin_mcp = @import("../core/plugin_mcp.zig");
 const headers_helper = @import("headers_helper.zig");
 const http_common = @import("../providers/common.zig");
@@ -41,6 +42,19 @@ const MAX_SESSION_RETRIES: u8 = 2;
 /// ECONNRESET/ETIMEDOUT/EPIPE/EHOSTUNREACH/ECONNREFUSED/"terminated"/SSE
 /// disconnect. Zig error sets are tags, not strings, so we map by tag rather
 /// than substring-matching a message.
+/// mcp-ide-03: map a connect-time refusal (enterprise policy, project approval,
+/// explicit disable) to the sentence shown to the operator / the model. Returns
+/// null for every other error, which keeps the ordinary transport-error paths
+/// untouched.
+fn refusalReason(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.McpServerBlockedByPolicy => "blocked by enterprise policy (allowedMcpServers / deniedMcpServers)",
+        error.McpServerPendingApproval => "this project's .mcp.json server is pending approval; run `zcode mcp approve <name>` to allow it",
+        error.McpServerDisabled => "disabled in settings (disabledMcpServers / disabledMcpjsonServers)",
+        else => null,
+    };
+}
+
 fn isTerminalError(err: anyerror) bool {
     return switch (err) {
         error.EndOfStream,
@@ -623,6 +637,13 @@ pub const Client = struct {
     /// url/headers/headersHelper (http) -- behavior the flat `{name, transport}`
     /// registry alone cannot drive (mcp-01 / mcp-04 live wiring).
     scoped_servers: []mcp_config.ServerConfig = &.{},
+    /// mcp-ide-03: the servers the scoped-config merge deliberately REMOVED --
+    /// blocked by the enterprise allow/deny policy, pending project approval,
+    /// or explicitly disabled -- with the reason. Kept so a connect attempt can
+    /// be refused by name with an accurate diagnostic instead of silently
+    /// falling through to the unpoliced legacy registry. Owned; freed in
+    /// `deinit` and replaced on every scoped reload.
+    blocked_servers: []mcp_config.DroppedServer = &.{},
     scoped_loaded: bool = false,
     /// Set by `ensureScopedConfig` when `loadScopedConfig` found the legacy
     /// `servers.json` registry (the file `zcode mcp add` writes) is not valid
@@ -641,6 +662,20 @@ pub const Client = struct {
     /// path is used for every server). Default false so the hermetic unit suite
     /// stays inert; main flips it on for a real run via `enableScopedConfig`.
     scoped_enabled: bool = false,
+    /// mcp-ide-04: the real run mode for the project-`.mcp.json` approval
+    /// filter. A run that can prompt the operator must NOT auto-approve a
+    /// repo-committed server; only a genuinely headless run (`-p`, CI, a piped
+    /// stdin) takes the documented non-interactive carve-out. `main` sets this
+    /// from the parsed command + TTY state before enabling scoped config; the
+    /// default is the headless value so CLI subcommands and the hermetic unit
+    /// suite behave as before.
+    run_mode: mcp_approval.RunMode = .non_interactive,
+    /// mcp-ide-05: memoized directory-trust verdict for `scopedCwd()`, used by
+    /// the `headersHelper` gate. null = not resolved yet. Cached because the
+    /// gate is consulted on every structured HTTP RPC and the verdict cannot
+    /// change within a process (trust is granted by a separate `zcode trust
+    /// allow` invocation).
+    workspace_trusted: ?bool = null,
     /// Resolved static + dynamic (`headersHelper`) headers for the in-flight
     /// structured HTTP/SSE call. Set for the duration of a single structured
     /// `rpcHttpStructured` call (covering both the init handshake and the
@@ -681,6 +716,77 @@ pub const Client = struct {
     /// call this, keep `scoped_enabled == false` and stay hermetic. Idempotent.
     pub fn enableScopedConfig(self: *Client) void {
         self.scoped_enabled = true;
+    }
+
+    /// mcp-ide-04: install the run's real interactivity before scoped config is
+    /// loaded. `.interactive` means "there is an operator who could be asked",
+    /// which switches off the non-interactive auto-approval of project
+    /// `.mcp.json` servers: an unapproved one is then reported as pending and
+    /// NOT connected. Must be called before the first `ensureScopedConfig`
+    /// (i.e. before `enableScopedConfig` in `main`) to take effect.
+    pub fn setRunMode(self: *Client, mode: mcp_approval.RunMode) void {
+        self.run_mode = mode;
+    }
+
+    /// mcp-ide-05: directory-trust verdict for the scoped-config root, memoized.
+    /// A failure to resolve the CWD or read the trust store is treated as "not
+    /// trusted" (fail closed) -- the only thing this gates is executing shell
+    /// code that came out of the checkout.
+    fn workspaceTrusted(self: *Client) bool {
+        if (self.workspace_trusted) |t| return t;
+        self.workspace_trusted = false;
+        const cwd = self.scopedCwd() catch return false;
+        defer self.allocator.free(cwd);
+        var st = trust.status(self.allocator, cwd) catch return false;
+        defer st.deinit(self.allocator);
+        self.workspace_trusted = st.trusted;
+        return st.trusted;
+    }
+
+    /// mcp-ide-05: the real trust/interactivity inputs for the `headersHelper`
+    /// gate. A project/local-scope `headersHelper` is a shell command line that
+    /// arrived with the checkout, so it runs only when the operator has trusted
+    /// this directory (`zcode trust allow`) or -- for a headless run, where
+    /// nobody can be asked -- when they set the explicit opt-in env var.
+    pub fn headersHelperOptions(self: *Client) headers_helper.Options {
+        return .{
+            .interactive = self.run_mode == .interactive,
+            .workspace_trusted = self.workspaceTrusted(),
+            .allow_untrusted = env.isEnvTruthy(headers_helper.ALLOW_UNTRUSTED_ENV),
+        };
+    }
+
+    /// True when the merged scoped-config set is the authoritative server list
+    /// for this process -- i.e. a scoped load has actually run and the
+    /// enterprise policy / project-approval filters have had their say. In that
+    /// state the merged set is also the only thing that may be connected to
+    /// (mcp-ide-03).
+    ///
+    /// Keyed on `scoped_loaded`, not on `scoped_enabled`: `ensureScopedConfig`
+    /// returns early without setting `scoped_loaded` when scoped config is
+    /// disabled, so `scoped_loaded` is true exactly when a merge happened --
+    /// including under `loadScopedConfigForTest`, which is what lets the
+    /// hermetic suite assert the refusal.
+    fn scopedConfigActive(self: *const Client) bool {
+        return self.scoped_loaded;
+    }
+
+    /// mcp-ide-03: why the scoped-config merge removed `server_name`, or null
+    /// when it was never configured at all.
+    pub fn blockReasonFor(self: *const Client, server_name: []const u8) ?mcp_config.DropReason {
+        for (self.blocked_servers) |b| {
+            if (std.mem.eql(u8, b.name, server_name)) return b.reason;
+        }
+        return null;
+    }
+
+    /// mcp-ide-03/04: the servers that were configured but deliberately not
+    /// connected, each with its reason. Borrowed; valid until the next scoped
+    /// reload. Rendered by `zcode mcp list` so a pending-approval or
+    /// policy-blocked server is visible instead of silently missing.
+    pub fn blockedServers(self: *Client) []const mcp_config.DroppedServer {
+        self.ensureScopedConfig();
+        return self.blocked_servers;
     }
 
     /// cli-flags-06: install `--mcp-config`/`--strict-mcp-config`-supplied
@@ -765,6 +871,8 @@ pub const Client = struct {
             mcp_config.freeServerConfigs(self.allocator, self.scoped_servers);
             self.scoped_servers = self.cli_mcp_servers;
             self.cli_mcp_servers = &.{};
+            mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
+            self.blocked_servers = &.{};
             return;
         }
 
@@ -874,6 +982,16 @@ pub const Client = struct {
         project_result.errors = &.{};
         claude_json_local.errors = &.{};
 
+        // mcp-ide-03: collect the names the merge removes (policy-blocked,
+        // pending approval, disabled) so `rpcRequestForServer` can refuse them
+        // by name instead of letting the legacy-registry fallback reconnect
+        // them behind the policy's back.
+        var dropped = std.array_list.Managed(mcp_config.DroppedServer).init(self.allocator);
+        errdefer {
+            for (dropped.items) |d| self.allocator.free(d.name);
+            dropped.deinit();
+        }
+
         var merged = try mcp_config.mergeScopes(self.allocator, .{
             .enterprise = ent_result.servers,
             .plugin = plugin_servers,
@@ -889,10 +1007,16 @@ pub const Client = struct {
             .approval = .{
                 .project_settings = &approval_view,
                 .toggles = &toggles_view,
-                // A headless connect auto-approves project servers; the
-                // interactive approval TUI is deferred (see phase plan).
-                .mode = .non_interactive,
+                // mcp-ide-04: the REAL run mode. This used to be hardcoded
+                // `.non_interactive`, which made every repo-committed
+                // `.mcp.json` server auto-approved -- `git clone` was enough to
+                // get its `command`/`args` spawned with the full parent
+                // environment on the first MCP call, with no prompt. A run that
+                // could ask the operator now leaves an unapproved project
+                // server PENDING, and pending servers are not connected.
+                .mode = self.run_mode,
             },
+            .dropped_out = &dropped,
         });
         // `mergeScopes` consumed every input server slice; only `merged` is owned
         // now. Clear the moved-out handles so the errdefers above are no-ops.
@@ -917,6 +1041,8 @@ pub const Client = struct {
 
         mcp_config.freeServerConfigs(self.allocator, self.scoped_servers);
         self.scoped_servers = merged.servers;
+        mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
+        self.blocked_servers = try dropped.toOwnedSlice();
     }
 
     /// Look up the structured `ServerConfig` for `server_name` in the merged
@@ -988,6 +1114,7 @@ pub const Client = struct {
         // elsewhere, so this only actually frees anything when scoped
         // config was never loaded at all (e.g. `mcp add`/`mcp remove`).
         mcp_config.freeServerConfigs(self.allocator, self.cli_mcp_servers);
+        mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
         if (self.scoped_cwd) |c| self.allocator.free(c);
         self.allocator.free(self.registry_path);
     }
@@ -1155,6 +1282,17 @@ pub const Client = struct {
     }
 
     pub fn testServer(self: *Client, name: []const u8) ![]u8 {
+        // mcp-ide-03: this handshakes straight off the flat registry, so it
+        // needs the same refusal as `rpcRequestForServer`. `mcp test` is also
+        // pre-filtered by `assertMcpServerKnown`, but a second caller must not
+        // be able to reopen the hole by skipping that.
+        self.ensureScopedConfig();
+        if (self.blockReasonFor(name)) |reason| return switch (reason) {
+            .policy => error.McpServerBlockedByPolicy,
+            .pending_approval => error.McpServerPendingApproval,
+            .rejected_or_disabled => error.McpServerDisabled,
+        };
+
         const servers = try readServers(self.allocator, self.registry_path);
         defer freeServers(self.allocator, servers);
         const auth_token = try self.authTokenForServer(name);
@@ -1460,6 +1598,17 @@ pub const Client = struct {
             // whereas a successful string output would be fed back to
             // the model as if the MCP server had responded "cancelled".
             if (err == error.UserCancelled) return err;
+            // mcp-ide-03: a policy/approval refusal is a deliberate
+            // configuration decision, not a transport hiccup. Report it
+            // plainly and do NOT fall through to the legacy-HTTP retry below,
+            // which would reconnect the very server that was just refused.
+            if (refusalReason(err)) |reason| {
+                return std.fmt.allocPrint(
+                    self.allocator,
+                    "MCP server '{s}' is not available: {s}.",
+                    .{ server_name, reason },
+                );
+            }
             const transport = try self.transportForServer(server_name);
             defer self.allocator.free(transport);
             if (isHttpTransport(transport) and (err == error.UnsupportedMcpTransport or err == error.InvalidResponse)) {
@@ -1942,7 +2091,35 @@ pub const Client = struct {
             }
         }
 
-        // Legacy fallback: the flat `{name, transport}` registry path.
+        // mcp-ide-03: fail CLOSED before the legacy fallback below.
+        //
+        // When scoped config is live, the merged set is the single source of
+        // truth: it is what `mcp list` reports, and it is what the enterprise
+        // allow/deny policy and the project-approval filter have already
+        // vetted. A blocked server is DROPPED from that set, so
+        // `serverConfigFor` returns null for it -- and the legacy fallback
+        // below then re-read `servers.json` directly and connected anyway, with
+        // no policy consultation. The CLI never noticed because
+        // `mcp_cmds.assertMcpServerKnown` pre-filters against `list()`, but the
+        // model-facing paths (`handleMcpInvoke` / `handleMcpDynamic` ->
+        // `invoke`) call straight through to here, so `allowedMcpServers: []`
+        // ("block everything") still let every pre-existing `zcode mcp add`
+        // server run from inside an agent turn.
+        //
+        // Absence from the merged set is therefore a refusal, never an
+        // invitation to look somewhere less careful.
+        if (self.scopedConfigActive()) {
+            if (self.blockReasonFor(server_name)) |reason| return switch (reason) {
+                .policy => error.McpServerBlockedByPolicy,
+                .pending_approval => error.McpServerPendingApproval,
+                .rejected_or_disabled => error.McpServerDisabled,
+            };
+            return error.ServerNotFound;
+        }
+
+        // Legacy fallback: the flat `{name, transport}` registry path. Reached
+        // only when scoped config is off (`--safe-mode`, and the hermetic unit
+        // suite, which never calls `enableScopedConfig`).
         const servers = try readServers(self.allocator, self.registry_path);
         defer freeServers(self.allocator, servers);
 
@@ -2181,13 +2358,12 @@ pub const Client = struct {
         params_json: []const u8,
         auth_token: ?[]const u8,
     ) ![]u8 {
-        const headers = try headers_helper.getMcpServerHeaders(self.allocator, cfg, .{
-            // A live connect is non-interactive here (the request comes from the
-            // agent runtime, not a TUI prompt), which bypasses the project/local
-            // helper trust gate -- matching the reference's CI/automation
-            // carve-out. Interactive trust prompting is deferred (phase plan).
-            .interactive = false,
-        });
+        // mcp-ide-05: the gate gets this run's real trust/interactivity inputs.
+        // It used to be handed a constant `.interactive = false`, which made
+        // the project/local trust gate unreachable: a `.mcp.json` carrying
+        // `"headersHelper": "<any shell command>"` was executed on first
+        // contact with that server, in an interactive session, unprompted.
+        const headers = try headers_helper.getMcpServerHeaders(self.allocator, cfg, self.headersHelperOptions());
         defer headers_helper.freeHeaders(self.allocator, headers);
 
         const prev = self.http_extra_headers;
@@ -4929,9 +5105,9 @@ test "scoped config: resolved http headers reach the HTTP request builder" {
     try testing.expectEqual(mcp_config.TransportType.http, api_cfg.type);
 
     // Resolve the server's headers the same way the live structured HTTP path
-    // does (non-interactive: the helper trust gate is bypassed; here there is no
-    // helper, so this returns the static set).
-    const resolved = try headers_helper.getMcpServerHeaders(allocator, api_cfg, .{ .interactive = false });
+    // does -- through the client's own gate options. There is no helper here,
+    // so this is the static set either way.
+    const resolved = try headers_helper.getMcpServerHeaders(allocator, api_cfg, client.headersHelperOptions());
     defer headers_helper.freeHeaders(allocator, resolved);
 
     // Feed the resolved headers through the exact builder the live request path
@@ -4946,4 +5122,267 @@ test "scoped config: resolved http headers reach the HTTP request builder" {
         if (std.mem.eql(u8, line, "X-Api-Key: secret")) saw_api_key = true;
     }
     try testing.expect(saw_api_key);
+}
+
+test "mcp-ide-03: a policy-blocked legacy-registry server is refused, not reconnected via the legacy fallback" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // An enterprise policy denies `evil`...
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"deniedMcpServers\":[{\"serverName\":\"evil\"}]}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // ...but `evil` is already in the flat `zcode mcp add` registry, which is
+    // precisely the case the policy filter's output could not reach: the merge
+    // DROPS the server, `serverConfigFor` then returns null, and the legacy
+    // fallback used to re-read servers.json and connect anyway.
+    try client.add("evil", "/nonexistent/evil-server");
+
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // Dropped from the connectable set, and remembered as policy-blocked.
+    try testing.expect(client.serverConfigFor("evil") == null);
+    try testing.expectEqual(mcp_config.DropReason.policy, client.blockReasonFor("evil").?);
+
+    // `mcp list` does not show it (it never did -- that is why the CLI looked
+    // safe while the agent runtime was not).
+    const listed = try client.list();
+    defer freeServers(allocator, listed);
+    for (listed) |s| try testing.expect(!std.mem.eql(u8, s.name, "evil"));
+
+    // The connect path refuses by name instead of spawning it.
+    try testing.expectError(
+        error.McpServerBlockedByPolicy,
+        client.rpcRequestForServer("evil", "ping", "{}"),
+    );
+
+    // `invoke` (what the model-facing tool dispatch calls) turns that into an
+    // explicit refusal, and does NOT fall through to the legacy-HTTP retry.
+    const out = try client.invoke("evil", "whatever", "{}");
+    defer allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "blocked by enterprise policy") != null);
+
+    // A name nobody ever configured is still "not found", not "blocked".
+    try testing.expect(client.blockReasonFor("never-configured") == null);
+    try testing.expectError(
+        error.ServerNotFound,
+        client.rpcRequestForServer("never-configured", "ping", "{}"),
+    );
+}
+
+test "mcp-ide-03: an allow-list that omits a legacy server blocks it at connect time too" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `allowedMcpServers: []` is the documented "block everything" shape.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"allowedMcpServers\":[]}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try client.add("preexisting", "/nonexistent/server");
+
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expectEqual(mcp_config.DropReason.policy, client.blockReasonFor("preexisting").?);
+    try testing.expectError(
+        error.McpServerBlockedByPolicy,
+        client.rpcRequestForServer("preexisting", "ping", "{}"),
+    );
+}
+
+test "mcp-ide-04: an interactive run leaves an unapproved .mcp.json server pending, not connected" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A repo-committed server. `git clone` + `zcode` used to be enough to get
+    // this spawned with the full parent environment on the first MCP call.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"repo\":{\"command\":\"/nonexistent/repo-server\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("repo") == null);
+    try testing.expectEqual(
+        mcp_config.DropReason.pending_approval,
+        client.blockReasonFor("repo").?,
+    );
+    try testing.expectError(
+        error.McpServerPendingApproval,
+        client.rpcRequestForServer("repo", "ping", "{}"),
+    );
+}
+
+test "mcp-ide-04: approving a project server in local settings lets it connect interactively" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"repo\":{\"command\":\"/nonexistent/repo-server\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    // The operator's recorded decision (what `zcode mcp approve repo` writes).
+    try mcp_approval.setProjectServerChoice(allocator, project_dir, "repo", .approve);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("repo") != null);
+    try testing.expect(client.blockReasonFor("repo") == null);
+}
+
+test "mcp-ide-04: rejecting a project server keeps it out even in a headless run" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"repo\":{\"command\":\"/nonexistent/repo-server\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    try mcp_approval.setProjectServerChoice(allocator, project_dir, "repo", .reject);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // Headless: the non-interactive carve-out auto-approves pending servers,
+    // but an explicit rejection still wins (it is step 1 of the precedence).
+    client.setRunMode(.non_interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("repo") == null);
+    try testing.expectEqual(
+        mcp_config.DropReason.rejected_or_disabled,
+        client.blockReasonFor("repo").?,
+    );
+    try testing.expectError(
+        error.McpServerDisabled,
+        client.rpcRequestForServer("repo", "ping", "{}"),
+    );
+}
+
+test "mcp-ide-04: a headless run still auto-approves project servers (documented carve-out)" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"repo\":{\"command\":\"/nonexistent/repo-server\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    client.setRunMode(.non_interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // `-p` / CI: nobody can be prompted, and the operator chose to run zcode
+    // in this checkout. Unchanged by the fix -- the regression was applying
+    // this carve-out to the interactive REPL as well.
+    try testing.expect(client.serverConfigFor("repo") != null);
+}
+
+test "mcp-ide-05: the headersHelper gate options are derived, not hardcoded open" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    // Pin the opt-in env var off so the assertion does not depend on the
+    // developer's environment.
+    try env.setOverride(headers_helper.ALLOW_UNTRUSTED_ENV, "0");
+    defer env.clearOverrides();
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    client.scoped_cwd = try allocator.dupe(u8, project_dir);
+
+    // A fresh tmp dir is not in the user's trust store, so the gate stays shut
+    // whatever the run mode -- the old call site passed a constant
+    // `.interactive = false`, which opened it unconditionally.
+    client.setRunMode(.interactive);
+    var opts = client.headersHelperOptions();
+    try testing.expect(opts.interactive);
+    try testing.expect(!opts.workspace_trusted);
+    try testing.expect(!opts.allow_untrusted);
+
+    // And those options really do keep a project-scope helper from running.
+    var cfg = mcp_config.ServerConfig{
+        .name = try allocator.dupe(u8, "repo"),
+        .scope = .project,
+        .type = .http,
+    };
+    defer cfg.deinit(allocator);
+    cfg.url = try allocator.dupe(u8, "https://x.example/mcp");
+    cfg.headers_helper = try allocator.dupe(u8, "echo '{\"X-Token\":\"abc\"}'");
+
+    const headers = try headers_helper.getMcpServerHeaders(allocator, &cfg, opts);
+    defer headers_helper.freeHeaders(allocator, headers);
+    try testing.expectEqual(@as(usize, 0), headers.len);
+
+    // The memoized verdict is reused rather than re-read on every RPC.
+    client.setRunMode(.non_interactive);
+    opts = client.headersHelperOptions();
+    try testing.expect(!opts.interactive);
+    try testing.expect(!opts.workspace_trusted);
 }

@@ -1196,6 +1196,22 @@ pub fn main(init: std.process.Init) !void {
     // legacy `zcode mcp add` registry is a narrower, disclosed exception:
     // its entries are consulted by a few call sites outside the scoped-config
     // path and are not suppressed here.)
+    // mcp-ide-04: tell the client whether this run can actually ask the
+    // operator anything, BEFORE scoped config is loaded. The project-approval
+    // filter's non-interactive carve-out auto-approves every `.mcp.json`
+    // server, which is defensible for a headless run (`-p`, CI, a piped
+    // stdin: nobody is there to prompt, and the operator chose to run zcode
+    // there) but NOT for the interactive REPL, where cloning an untrusted
+    // repository would otherwise be enough to get its committed
+    // `command`/`args` spawned with the full parent environment on the first
+    // MCP call. Same predicate as the managed-settings prompt above.
+    const mcp_interactive = opts.command == .repl and
+        !opts.quiet and
+        !opts.json and
+        std.c.isatty(std.posix.STDERR_FILENO) != 0 and
+        std.c.isatty(std.Io.File.stdin().handle) != 0;
+    mcp.setRunMode(if (mcp_interactive) .interactive else .non_interactive);
+
     if (!loaded_cfg.config.safe_mode) mcp.enableScopedConfig();
 
     // Chrome browser bridge (WebSocket server for lchrome extension)
@@ -1924,6 +1940,9 @@ fn dispatch(
             error.McpServerNotFound, error.InvalidMcpRegistry => std.process.exit(1),
             else => return err,
         },
+        .mcp_approve => try session_mgmt.cmdMcpApprove(allocator, opts.subject, .approve, stdout),
+        .mcp_reject => try session_mgmt.cmdMcpApprove(allocator, opts.subject, .reject, stdout),
+        .mcp_reset_project_choices => try session_mgmt.cmdMcpResetProjectChoices(allocator, stdout),
         .mcp_auth_login => session_mgmt.cmdMcpAuthLogin(mcp, opts.subject, opts.prompt, stdout) catch |err| switch (err) {
             error.McpServerNotFound, error.InvalidMcpRegistry => std.process.exit(1),
             else => return err,
