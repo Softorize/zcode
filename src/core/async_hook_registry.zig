@@ -41,6 +41,14 @@ pub const PendingAsyncHook = struct {
     /// finished. Prepended by `drainStdout` so a partial read is never lost.
     /// Backed by `global_alloc`; freed alongside `command`.
     prefetched: std.ArrayList(u8) = .empty,
+    /// Temp file the hook's stdin was redirected from, owned by the registry
+    /// and unlinked when the entry is drained. The async path delivers the
+    /// event payload this way rather than writing it into a stdin pipe:
+    /// writing the whole payload before reading a byte of the child's stdout
+    /// deadlocks once the payload exceeds the pipe buffer, and at that point
+    /// no timeout is armed yet, so the agent hangs forever. A file has no
+    /// such ordering hazard. Null when the caller used no temp file.
+    stdin_path: ?[]u8 = null,
 };
 
 /// A finalized background hook's parsed outcome, handed back from
@@ -80,6 +88,11 @@ pub const Registry = struct {
     /// assigned id (so a caller could correlate, though most callers ignore it).
     /// On OOM the child is killed (we cannot track it, so do not leak the OS
     /// process) and the error is propagated.
+    ///
+    /// `stdin_path`, when non-null, is an allocator-owned temp-file path the
+    /// child's stdin was redirected from. The registry takes ownership and
+    /// unlinks it when the entry is drained; on an OOM here it is unlinked
+    /// and freed before the error propagates, so no caller has to.
     pub fn register(
         self: *Registry,
         allocator: std.mem.Allocator,
@@ -88,7 +101,12 @@ pub const Registry = struct {
         rewake: bool,
         command: []const u8,
         timeout_ns: u64,
+        stdin_path: ?[]u8,
     ) !u64 {
+        errdefer if (stdin_path) |p| {
+            std.Io.Dir.cwd().deleteFile(rt.io, p) catch {};
+            allocator.free(p);
+        };
         const cmd_copy = try allocator.dupe(u8, command);
         errdefer allocator.free(cmd_copy);
 
@@ -105,6 +123,7 @@ pub const Registry = struct {
             .command = cmd_copy,
             .start_ns = clock.nowNanos(),
             .timeout_ns = timeout_ns,
+            .stdin_path = stdin_path,
         });
         return id;
     }
@@ -155,10 +174,22 @@ pub const Registry = struct {
                 p.child.stdout = null;
             }
             if (p.child.id != null) p.child.kill(rt.io);
-            allocator.free(p.command);
-            p.prefetched.deinit(allocator);
+            releaseEntry(allocator, p);
         }
         self.pending.clearAndFree(allocator);
+    }
+
+    /// Release everything an entry owns: its command copy, its prefetch
+    /// buffer, and the stdin temp file it was fed from (unlinked, not just
+    /// freed -- the file is 0600 and carries the whole event payload).
+    fn releaseEntry(allocator: std.mem.Allocator, p: *PendingAsyncHook) void {
+        allocator.free(p.command);
+        p.prefetched.deinit(allocator);
+        if (p.stdin_path) |path| {
+            std.Io.Dir.cwd().deleteFile(rt.io, path) catch {};
+            allocator.free(path);
+            p.stdin_path = null;
+        }
     }
 
     fn collect(self: *Registry, allocator: std.mem.Allocator, block_until_done: bool) ![]AsyncResponse {
@@ -208,8 +239,7 @@ pub const Registry = struct {
             };
             try out.append(allocator, response);
 
-            allocator.free(p.command);
-            p.prefetched.deinit(allocator);
+            releaseEntry(allocator, p);
             _ = self.pending.orderedRemove(i);
             // Do not advance i: the next item shifted into this slot.
         }
@@ -332,7 +362,7 @@ test "register then checkResponses drains a finished async hook and empties the 
         .stdout = .pipe,
         .stderr = .ignore,
     });
-    _ = try reg.register(alloc, child, .post_tool_use, false, "echo", 0);
+    _ = try reg.register(alloc, child, .post_tool_use, false, "echo", 0, null);
     child = undefined; // ownership moved into the registry
 
     try testing.expectEqual(@as(usize, 1), reg.count());
@@ -367,7 +397,7 @@ test "finalizeAll flushes a still-pending async hook by blocking on it" {
         .stdout = .pipe,
         .stderr = .ignore,
     });
-    _ = try reg.register(alloc, child, .stop, false, "echo", 0);
+    _ = try reg.register(alloc, child, .stop, false, "echo", 0, null);
     child = undefined;
 
     const responses = try reg.finalizeAll(alloc);
@@ -387,7 +417,7 @@ test "asyncRewake hook exiting 2 surfaces rewake with its reason" {
         .stdout = .pipe,
         .stderr = .ignore,
     });
-    _ = try reg.register(alloc, child, .stop, true, "echo", 0);
+    _ = try reg.register(alloc, child, .stop, true, "echo", 0, null);
     child = undefined;
 
     const responses = try reg.finalizeAll(alloc);

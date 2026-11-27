@@ -1369,15 +1369,27 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
 }
 
 /// Task 12 (hooks-06): spawn a command hook in the background and hand the live
-/// child to the pending async registry. The payload is delivered on the child's
-/// stdin pipe directly (no temp file, so there is no file-lifetime hazard with
-/// an asynchronously-reading child). Returns immediately; the registry later
-/// drains the finished child via `checkResponses`. CLAUDE.md: `std.process.spawn`
-/// is the long-lived spawner; do not `wait()` here (the registry owns the
-/// lifetime). `home` is currently unused (no temp file) but kept for parity with
-/// the synchronous path's signature.
+/// child to the pending async registry. Returns immediately; the registry later
+/// drains the finished child via `checkResponses`. CLAUDE.md:
+/// `std.process.spawn` is the long-lived spawner; do not `wait()` here (the
+/// registry owns the lifetime).
+///
+/// The payload reaches the hook on stdin via a 0600 temp file redirected into
+/// the child, exactly as the synchronous `runCommandWithStdin` does, and NOT
+/// through a stdin pipe. The pipe version wrote the whole payload before
+/// reading a byte of the child's stdout and before the registry's timeout was
+/// armed, so a hook that streams output as it reads (`while read line; do echo
+/// ...; done`, a `jq --stream` filter) deadlocked the moment the payload
+/// exceeded the pipe buffer -- ~64 KiB, which a single Read of a 100 KB file
+/// clears on its own, since tool events carry the tool's output. Parent blocked
+/// writing stdin, child blocked writing stdout, nothing bounding either. With
+/// a file there is no write ordering at all, so the registry's existing
+/// timeout becomes the real bound.
+///
+/// The registry owns the temp file and unlinks it when the entry is drained:
+/// the child may still be reading it long after this function returns, so it
+/// cannot be deleted here.
 fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent) !void {
-    _ = home;
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();
     try env_map.put("ZCODE_HOOK_EVENT", eventName(event));
@@ -1386,24 +1398,48 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
     defer allocator.free(project_dir);
     try env_map.put("CLAUDE_PROJECT_DIR", project_dir);
 
+    // Same temp-file shape as the sync path: hex-only basename so no shell
+    // quoting of the name is needed, 0600 because the payload carries tool
+    // arguments and tool output.
+    const nonce = clock.nowNanos();
+    var stdin_path: ?[]u8 = try std.fmt.allocPrint(allocator, "{s}/.hook-input-{x}.json", .{ home, nonce });
+    // Until `register` takes ownership, this function is responsible for the
+    // file and the path.
+    errdefer if (stdin_path) |p| {
+        std.Io.Dir.cwd().deleteFile(rt.io, p) catch {};
+        allocator.free(p);
+    };
+    {
+        const file = try std.Io.Dir.cwd().createFile(rt.io, stdin_path.?, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, payload);
+    }
+
+    // Single-quote the redirect path: the hex basename needs no quoting, but
+    // the interpolated home prefix can contain spaces (e.g. /Users/First
+    // Last), which would otherwise split the redirect target. Same caveat as
+    // the sync path: a single quote in the home path would fail the hook
+    // rather than misbehave.
+    const full = try std.fmt.allocPrint(allocator, "{s} < '{s}'", .{ def.body, stdin_path.? });
+    defer allocator.free(full);
+
     var child = try std.process.spawn(rt.io, .{
-        .argv = &.{ "sh", "-c", def.body },
+        .argv = &.{ "sh", "-c", full },
         .cwd = .{ .path = cwd },
         .environ_map = &env_map,
-        .stdin = .pipe,
+        // No stdin pipe at all: there is no write for the child's stdout to
+        // deadlock against.
+        .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
     });
-    // Feed the payload to the hook's stdin, then close it so the hook sees EOF.
-    if (child.stdin) |stdin_file| {
-        stdin_file.writeStreamingAll(rt.io, payload) catch {};
-        stdin_file.close(rt.io);
-        child.stdin = null;
-    }
 
     const timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);
     // On a registry-OOM the child cannot be tracked, so kill it (do not leak the
-    // OS process). CLAUDE.md: kill reaps internally, no wait() after.
+    // OS process). CLAUDE.md: kill reaps internally, no wait() after. `register`
+    // owns `stdin_path` from here on, including on its own error paths.
+    const owned_path = stdin_path.?;
+    stdin_path = null;
     _ = async_hook_registry.instance.register(
         allocator,
         child,
@@ -1411,6 +1447,7 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
         def.async_rewake,
         def.body,
         timeout_ms * std.time.ns_per_ms,
+        owned_path,
     ) catch |err| {
         if (child.stdout) |f| {
             f.close(rt.io);
@@ -2013,6 +2050,89 @@ test "Task 12: an async:true command hook does not block runEvent" {
 
     // Clean up the still-running background child so it does not outlive the test.
     async_hook_registry.instance.clear(alloc);
+}
+
+test "an async command hook receives a payload larger than the pipe buffer" {
+    // Regression: `spawnAsyncCommand` wrote the whole payload into the
+    // child's stdin PIPE before reading a byte of its stdout, and before the
+    // registry's timeout was armed. A hook that streams output while it reads
+    // (here `tee`, but equally `while read ...; do echo; done`) therefore
+    // deadlocked as soon as the payload passed the ~64 KiB pipe buffer:
+    // parent blocked writing stdin, child blocked writing stdout, nothing
+    // bounding either, agent hung forever. Tool events carry tool output, so
+    // one Read of a 100 KB file crossed the threshold on its own.
+    //
+    // If this regresses, the symptom is a HANG, not a failure -- the custom
+    // runner's `RUN: <name>` line is what attributes it to this test.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // `tee` copies stdin to both the file and stdout as it reads, which is
+    // exactly the interleaving the pipe version could not survive. The
+    // absolute path is baked in (rather than using $CLAUDE_PROJECT_DIR) so
+    // the assertion does not depend on where git thinks the repo root is.
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"PostToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"tee '{s}/seen.txt'\",\"async\":true}}]}}]}}}}",
+        .{root},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    // ~240 KB of tool output, well past any plausible pipe buffer, with a
+    // sentinel at the very end so the test can prove the hook saw all of it.
+    const sentinel = "SENTINEL-END";
+    const filler_len = 240 * 1024;
+    const big = try alloc.alloc(u8, filler_len + sentinel.len);
+    defer alloc.free(big);
+    @memset(big[0..filler_len], 'A');
+    @memcpy(big[filler_len..], sentinel);
+
+    {
+        var result = try runEvent(alloc, .{
+            .event = .post_tool_use,
+            .cwd = cwd,
+            .tool_name = "Read",
+            .tool_args = "{}",
+            .tool_output = big,
+        });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        try testing.expect(!result.blocked);
+    }
+
+    // finalizeAll blocks until the child finishes. Under the old code it
+    // never got here: runEvent itself never returned.
+    const responses = try async_hook_registry.instance.finalizeAll(alloc);
+    defer async_hook_registry.freeResponses(alloc, responses);
+    try testing.expectEqual(@as(usize, 1), responses.len);
+    try testing.expectEqual(@as(u8, 0), responses[0].exit_code);
+
+    // The hook received the WHOLE payload on stdin, not a truncated prefix.
+    const seen = try tmp.dir.readFileAlloc(rt.io, "seen.txt", alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(seen);
+    try testing.expect(seen.len > filler_len);
+    try testing.expect(std.mem.indexOf(u8, seen, sentinel) != null);
+
+    // The registry unlinks the stdin temp file when it drains the entry, so
+    // the 0600 payload file does not survive the hook.
+    var home_dir = try tmp.dir.openDir(rt.io, ".zcode", .{ .iterate = true });
+    defer home_dir.close(rt.io);
+    var it = home_dir.iterate();
+    while (try it.next(rt.io)) |entry| {
+        try testing.expect(!std.mem.startsWith(u8, entry.name, ".hook-input-"));
+    }
 }
 
 // ── Task 5: CLAUDE_* hook env vars + CLAUDE_ENV_FILE ──────────────
