@@ -86,9 +86,12 @@ pub fn cmdPs(allocator: std.mem.Allocator, writer: anytype) !void {
 /// WITHOUT deleting it -- so the conversation stays discoverable by
 /// `zcode attach`/`zcode ps`. This is `kill`/`stop`'s reference-matching
 /// behavior ("its conversation is kept: `claude attach <id>` opens it
-/// again"). Prints `stopped pid=<n>` on success or `no such session:
-/// <subject>` when nothing matches. `zcode rm` (see `cmdRm`) is the
-/// destructive alternative zcode's `kill` used to perform unconditionally.
+/// again"). Prints `stopped pid=<n>` when the signal was delivered, and says
+/// so distinctly when it was not: `no such session: <subject>` when nothing
+/// matches, a "no longer running" line when nothing holds the pid, and a
+/// "stale session record" line when the pid now belongs to a different
+/// process. `zcode rm` (see `cmdRm`) is the destructive alternative zcode's
+/// `kill` used to perform unconditionally.
 pub fn cmdKill(allocator: std.mem.Allocator, subject: []const u8, writer: anytype) !void {
     const pid = (try resolvePid(allocator, subject)) orelse {
         try writer.print("no such session: {s}\n", .{subject});
@@ -99,13 +102,26 @@ pub fn cmdKill(allocator: std.mem.Allocator, subject: []const u8, writer: anytyp
     // SIGTERM and probe with isPidRunning. (Child.kill reaps internally and
     // would assert here - we deliberately do not use it.) Routed through
     // `signalRegisteredPid` so a recycled pid is never the target.
-    const outcome = signalRegisteredPid(allocator, pid, null, null);
-    if (outcome == .stale_record) {
-        try writer.print(
-            "stale session record for pid={d} (the recorded process is gone and the pid was reused); cleaned it up without signalling\n",
-            .{pid},
-        );
-        return;
+    switch (signalRegisteredPid(allocator, pid, null)) {
+        .stale_record => {
+            try writer.print(
+                "stale session record for pid={d} (the recorded process is gone and the pid was reused); cleaned it up without signalling\n",
+                .{pid},
+            );
+            return;
+        },
+        // Nothing holds the pid any more, so do not claim to have stopped it.
+        // The record is still marked `.stopped` (that is now true) and kept,
+        // so `attach`/`ps` keep finding the conversation.
+        .gone => {
+            _ = registry.setStatusForPid(allocator, pid, .stopped);
+            try writer.print(
+                "pid={d} is no longer running; marked the session stopped without signalling\n  zcode attach {d}   # resume this session's conversation\n  zcode rm {d}      # delete it instead\n",
+                .{ pid, pid, pid },
+            );
+            return;
+        },
+        .signalled => {},
     }
 
     _ = registry.setStatusForPid(allocator, pid, .stopped);
@@ -134,7 +150,7 @@ pub fn cmdRm(allocator: std.mem.Allocator, subject: []const u8, writer: anytype)
     // `rm` is documented to work on sessions that have already exited, so a
     // `.stopped` or recycled pid is a legitimate target for the DELETE -- just
     // never for the signal.
-    _ = signalRegisteredPid(allocator, pid, null, null);
+    _ = signalRegisteredPid(allocator, pid, null);
     deleteEntryFile(allocator, pid);
     try writer.print("removed pid={d}\n", .{pid});
 }
@@ -173,7 +189,7 @@ pub fn cmdRespawn(allocator: std.mem.Allocator, subject: ?[]const u8, all: bool,
             if (entry.kind != .bg) continue;
             if (entry.status == .stopped) continue;
             // The entry is already in hand, so skip the re-read.
-            if (signalRegisteredPid(allocator, entry.pid, entry.status, entry.started_ts) == .stale_record) continue;
+            if (signalRegisteredPid(allocator, entry.pid, entry.started_ts) == .stale_record) continue;
             if (registry.setStatusForPid(allocator, entry.pid, .stopped)) stopped += 1;
         }
         try writer.print(
@@ -188,7 +204,7 @@ pub fn cmdRespawn(allocator: std.mem.Allocator, subject: ?[]const u8, all: bool,
         try writer.print("no such session: {s}\n", .{id});
         return;
     };
-    if (signalRegisteredPid(allocator, pid, null, null) == .stale_record) {
+    if (signalRegisteredPid(allocator, pid, null) == .stale_record) {
         try writer.print(
             "stale session record for pid={d} (the recorded process is gone and the pid was reused); cleaned it up without signalling\n",
             .{pid},
@@ -385,9 +401,6 @@ pub fn spawnBackground(allocator: std.mem.Allocator, orig_argv: []const []const 
 const SignalOutcome = enum {
     /// SIGTERM was delivered.
     signalled,
-    /// The entry was already `.stopped`: its pid is expected to be dead and
-    /// may have been recycled, so nothing was signalled.
-    already_stopped,
     /// A live process holds the pid but it is not the recorded session -- the
     /// pid was recycled. Nothing was signalled and the stale file was removed.
     stale_record,
@@ -411,32 +424,39 @@ const SignalOutcome = enum {
 /// pid -- quickly, on macOS -- and the next `zcode kill <id>` SIGTERMed
 /// whatever now owned it.
 ///
-/// `known_status` lets a caller that already holds the entry (the
+/// The entry's STATUS is deliberately not part of the decision. `cmdKill`
+/// marks an entry `.stopped` the instant `std.posix.kill` returns, whether or
+/// not the process actually died, so a session that is slow to shut down or
+/// ignores SIGTERM sits at `.stopped` while still very much alive. Refusing to
+/// signal a `.stopped` entry would therefore remove the only way to re-signal
+/// such a session (`rm` and `respawn --all` do not cover it either). The
+/// identity probe below is what makes that second signal safe: same process ->
+/// signal it, recycled pid -> refuse and clean up.
+///
+/// `known_started_ts` lets a caller that already holds the entry (the
 /// `respawn --all` loop) skip the re-read.
 fn signalRegisteredPid(
     allocator: std.mem.Allocator,
     pid: i32,
-    known_status: ?registry.SessionStatus,
     known_started_ts: ?i64,
 ) SignalOutcome {
-    var status = known_status;
     var started_ts = known_started_ts;
-    if (status == null or started_ts == null) {
+    if (started_ts == null) {
         if (registry.read(allocator, pid) catch null) |entry| {
             defer entry.deinit(allocator);
-            if (status == null) status = entry.status;
-            if (started_ts == null) started_ts = entry.started_ts;
+            started_ts = entry.started_ts;
         }
     }
 
-    // A `.stopped` pid was already SIGTERMed by a previous `kill`/`stop`.
-    // Signalling it again cannot help and is the one case the registry keeps
-    // a known-dead pid around indefinitely.
-    if (status == .stopped) return .already_stopped;
-
-    // Without a `started_ts` there is nothing to compare against, so fall
-    // back to the liveness probe alone.
-    const ts = started_ts orelse {
+    // Without a usable `started_ts` there is nothing to compare against, so
+    // fall back to the liveness probe alone. A value of 0 counts as "absent":
+    // that is exactly what `registry.readFile` produces for a record with no
+    // `startedAt`/`started_ts` field, and an absent field must never be read
+    // as evidence of pid recycling (which would delete the record).
+    const ts = blk: {
+        const t = started_ts orelse break :blk @as(?i64, null);
+        break :blk if (t > 0) t else null;
+    } orelse {
         if (!registry.isPidRunning(pid)) return .gone;
         std.posix.kill(pid, std.posix.SIG.TERM) catch {};
         return .signalled;
@@ -733,13 +753,57 @@ test "cmdRm SIGTERMs a spawned child and deletes its registry file" {
     }
 }
 
-test "cmdKill does not signal a .stopped entry's pid" {
-    // Regression: `cmdKill` keeps a `.stopped` entry's registry file on
-    // purpose and `list()` deliberately never sweeps it, because a
-    // `.stopped` pid is EXPECTED to be dead. The record therefore survives
-    // indefinitely, and `resolvePid`'s only gate is "a file exists for this
-    // number" -- so once the OS recycled the pid, a second `zcode kill <id>`
-    // SIGTERMed whoever inherited it. Nothing may be signalled here.
+test "cmdKill re-signals a .stopped entry whose pid is still the same process" {
+    // `cmdKill` flips the entry to `.stopped` the instant `std.posix.kill`
+    // returns, regardless of whether the process actually died -- so a session
+    // that is slow to shut down (or ignores SIGTERM) is recorded `.stopped`
+    // while still alive. A blanket "never signal a `.stopped` entry" rule
+    // removed the only way to signal it again: `rm` deletes the record,
+    // `respawn --all` skips `.stopped`. The identity probe is what makes the
+    // second signal safe, so it must run for `.stopped` entries too.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+    setRegistryRoot(root_z);
+    defer clearRegistryRoot();
+
+    var child = std.process.spawn(rt.io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    const pid: i32 = @intCast(child.id orelse return error.SkipZigTest);
+
+    // Same process as the record describes (started just now), already marked
+    // `.stopped` by a first `kill` that it survived.
+    try writeRawEntryAt(alloc, root, pid, "bg", "victim", null, clock.nowSeconds(), "stopped");
+
+    var pid_str_buf: [16]u8 = undefined;
+    const pid_str = try std.fmt.bufPrint(&pid_str_buf, "{d}", .{pid});
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try cmdKill(alloc, pid_str, out.writer());
+
+    // The second SIGTERM was actually delivered.
+    try testing.expect(std.mem.indexOf(u8, out.items(), "stopped pid=") != null);
+    const term = child.wait(rt.io) catch return error.SkipZigTest;
+    switch (term) {
+        .signal => |sig| try testing.expectEqual(std.posix.SIG.TERM, sig),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "cmdKill refuses a .stopped entry whose pid was recycled" {
+    // The counterpart: a `.stopped` record whose file survives indefinitely
+    // (`list()` never sweeps it, since a `.stopped` pid is EXPECTED to be
+    // dead) while the OS hands the number to somebody else. The identity
+    // probe must refuse, so no innocent process is signalled.
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -762,7 +826,7 @@ test "cmdKill does not signal a .stopped entry's pid" {
         child.kill(rt.io);
     }
 
-    try writeRawEntryAt(alloc, root, pid, "bg", "victim", null, clock.nowSeconds(), "stopped");
+    try writeRawEntryAt(alloc, root, pid, "bg", "victim", null, clock.nowSeconds() - 3 * 86_400, "stopped");
 
     var pid_str_buf: [16]u8 = undefined;
     const pid_str = try std.fmt.bufPrint(&pid_str_buf, "{d}", .{pid});
@@ -771,8 +835,84 @@ test "cmdKill does not signal a .stopped entry's pid" {
     defer out.deinit();
     try cmdKill(alloc, pid_str, out.writer());
 
-    // No SIGTERM reached the pid: the stand-in is still alive.
+    if (std.mem.indexOf(u8, out.items(), "stale session record") == null) {
+        // No `ps` on this host: the probe degrades to the pre-existing
+        // behaviour by design, so there is nothing to assert.
+        return error.SkipZigTest;
+    }
     try testing.expect(registry.isPidRunning(pid));
+}
+
+test "cmdKill signals a live session whose record omits startedAt instead of deleting it" {
+    // A record with no `startedAt`/`started_ts` field parses with
+    // `started_ts = 0` (`readFile` defaults it). 0 is not null, so it used to
+    // walk into the identity comparison, where `live_start > 0 + skew` is
+    // always true -- reporting `.mismatch` for a perfectly live session, which
+    // the caller acted on by DELETING its registry file. An absent field means
+    // the age could not be established; it is not evidence of pid recycling.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+    setRegistryRoot(root_z);
+    defer clearRegistryRoot();
+
+    var child = std.process.spawn(rt.io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    const pid: i32 = @intCast(child.id orelse return error.SkipZigTest);
+
+    // Hand-written record with no timestamp fields at all.
+    {
+        const dir = try std.fs.path.join(alloc, &.{ root, "registry" });
+        defer alloc.free(dir);
+        try paths.ensureDir(dir);
+        const path = try std.fmt.allocPrint(alloc, "{s}/{d}.json", .{ dir, pid });
+        defer alloc.free(path);
+        const body = try std.fmt.allocPrint(alloc, "{{\"pid\":{d},\"cwd\":\"/work\",\"kind\":\"bg\"}}\n", .{pid});
+        defer alloc.free(body);
+        const file = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = true });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, body);
+    }
+
+    // Sanity: this is the `started_ts == 0` shape, and the probe must call it
+    // "age unknown", not "recycled".
+    {
+        const entry = (try registry.read(alloc, pid)) orelse return error.TestUnexpectedResult;
+        defer entry.deinit(alloc);
+        try testing.expectEqual(@as(i64, 0), entry.started_ts);
+    }
+    try testing.expectEqual(registry.PidIdentity.probe_failed, registry.checkPidIdentity(alloc, pid, 0));
+
+    const dir = try registry.registryDir(alloc);
+    defer alloc.free(dir);
+    const file_path = try std.fmt.allocPrint(alloc, "{s}/{d}.json", .{ dir, pid });
+    defer alloc.free(file_path);
+
+    var pid_str_buf: [16]u8 = undefined;
+    const pid_str = try std.fmt.bufPrint(&pid_str_buf, "{d}", .{pid});
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try cmdKill(alloc, pid_str, out.writer());
+
+    // The session was signalled and its record survives (kill keeps it).
+    try testing.expect(std.mem.indexOf(u8, out.items(), "stale session record") == null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "stopped pid=") != null);
+    try testing.expect(fileExists(file_path));
+
+    const term = child.wait(rt.io) catch return error.SkipZigTest;
+    switch (term) {
+        .signal => |sig| try testing.expectEqual(std.posix.SIG.TERM, sig),
+        else => return error.TestUnexpectedResult,
+    }
 }
 
 test "cmdKill refuses a record whose pid was recycled by a newer process" {

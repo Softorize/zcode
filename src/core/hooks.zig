@@ -1383,8 +1383,14 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
 /// exceeded the pipe buffer -- ~64 KiB, which a single Read of a 100 KB file
 /// clears on its own, since tool events carry the tool's output. Parent blocked
 /// writing stdin, child blocked writing stdout, nothing bounding either. With
-/// a file there is no write ordering at all, so the registry's existing
-/// timeout becomes the real bound.
+/// a file there is no write ordering at all.
+///
+/// The remaining bound is the `timeout_ns` handed to `register` below (this
+/// hook's `computeTimeoutMs`), which the registry enforces in `collect`: once
+/// the budget is spent the child is killed and the entry is drained from
+/// whatever was already buffered, so a hook that never exits -- or that leaves
+/// a grandchild holding its stdout open -- can no longer pin `finalizeAll` and
+/// the agent at turn end.
 ///
 /// The registry owns the temp file and unlinks it when the entry is drained:
 /// the child may still be reading it long after this function returns, so it

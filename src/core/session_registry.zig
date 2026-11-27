@@ -226,8 +226,11 @@ pub const PidIdentity = enum {
     /// Nothing holds the pid. There is nothing to signal.
     not_running,
     /// The probe itself could not run (no `ps`, spawn failure, unparseable
-    /// output). Callers fall back to their pre-existing behaviour, since
-    /// refusing here would break `kill` wherever the probe is unavailable.
+    /// output), or the record carries no usable `started_ts` to compare
+    /// against. Either way the age could not be ESTABLISHED, which is not the
+    /// same as a mismatch: callers fall back to their pre-existing behaviour,
+    /// since refusing here would break `kill` wherever the probe is
+    /// unavailable, and must never treat it as grounds to delete a record.
     probe_failed,
 };
 
@@ -265,6 +268,14 @@ const pid_start_backward_skew_seconds: i64 = 24 * 60 * 60;
 pub fn checkPidIdentity(allocator: std.mem.Allocator, pid: i32, started_ts: i64) PidIdentity {
     if (pid <= 0) return .not_running;
     if (!isPidRunning(pid)) return .not_running;
+
+    // A non-positive `started_ts` establishes no window. `readFile` defaults a
+    // record with no `startedAt`/`started_ts` field at all to 0, and comparing
+    // a live process's start time against 0 always lands past the forward skew
+    // bound -- so without this guard an entry that merely omits the field is
+    // reported as a recycled pid, which callers act on by DELETING the record.
+    // "Age unknown" is `.probe_failed`, never a verdict.
+    if (started_ts <= 0) return .probe_failed;
 
     const elapsed = processElapsedSeconds(allocator, pid) orelse return .probe_failed;
     const live_start = clock.nowSeconds() - elapsed;
@@ -756,6 +767,13 @@ test "checkPidIdentity separates a live session from a recycled pid" {
     // A record claiming the session started three days ago, against a process
     // that started a moment ago: the pid was recycled.
     try testing.expectEqual(PidIdentity.mismatch, checkPidIdentity(alloc, pid, now - 3 * 86_400));
+
+    // A record with no `startedAt` field parses with `started_ts = 0`
+    // (`readFile` defaults it). That establishes no window at all, so the
+    // verdict is "age unknown" -- NOT `.mismatch`, which callers act on by
+    // deleting the record of a live session.
+    try testing.expectEqual(PidIdentity.probe_failed, checkPidIdentity(alloc, pid, 0));
+    try testing.expectEqual(PidIdentity.probe_failed, checkPidIdentity(alloc, pid, -1));
 
     // A pid nobody holds has nothing to signal.
     child.kill(rt.io);
