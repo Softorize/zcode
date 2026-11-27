@@ -359,6 +359,17 @@ pub fn allowsAllTools(agent: *const AgentSpec) bool {
     return false;
 }
 
+/// The deny half of `allowsTool`, on its own: is `tool_name` on this agent's
+/// `disallowedTools` list? mcp-ide-02 needs it to refuse an `mcp_invoke` call
+/// whose real target (`mcp__server__tool`) the agent disallows, WITHOUT also
+/// requiring that target to appear in the agent's allow-list.
+pub fn disallowsTool(agent: *const AgentSpec, tool_name: []const u8) bool {
+    for (agent.disallowed_tools) |tool| {
+        if (eqlIgnoreCase(tool, tool_name)) return true;
+    }
+    return false;
+}
+
 pub fn allowsTool(agent: *const AgentSpec, tool_name: []const u8) bool {
     // A disallow entry overrides everything, including a `*`/all wildcard in
     // `tools` (swarm-tasks-12). Mirrors the reference subtracting

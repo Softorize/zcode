@@ -28,6 +28,7 @@ pub const ask_question = @import("tools/ask_question.zig");
 const agent_tool = @import("tools/agent.zig");
 const repl = @import("cli/repl.zig");
 const mcp_client = @import("mcp/client.zig");
+const mcp_name = @import("core/mcp_name.zig");
 const browser_bridge_mod = @import("mcp/browser_bridge.zig");
 
 // Re-export ToolTrace and related types from agent_runtime
@@ -551,6 +552,57 @@ pub fn isToolBlockedByCliFlags(cfg: *const @import("core/config.zig").Config, to
     if (cfg.allowed_tools.len > 0 and !toolNameListContains(cfg.allowed_tools, tool_name)) return true;
     if (cfg.disallowed_tools.len > 0 and toolNameListContains(cfg.disallowed_tools, tool_name)) return true;
     return false;
+}
+
+/// mcp-ide-02: the deny-shaped half of `isToolBlockedByCliFlags` --
+/// `--disallowedTools` only. A second name for the same call (the canonical
+/// `mcp__server__tool` behind an `mcp_invoke` wrapper) must be able to be
+/// DENIED by a flag without also having to appear in every allow-list.
+pub fn isToolDeniedByCliFlags(cfg: *const @import("core/config.zig").Config, tool_name: []const u8) bool {
+    return cfg.disallowed_tools.len > 0 and toolNameListContains(cfg.disallowed_tools, tool_name);
+}
+
+/// mcp-ide-02: the canonical `mcp__<server>__<tool>` name an `mcp_invoke` call
+/// really targets, or null when this is not an `mcp_invoke` call (or its
+/// arguments do not name both a server and a tool, in which case dispatch will
+/// refuse it anyway). Caller owns the returned slice. Allocation failure
+/// returns null: the generic `mcp_invoke` gate then applies, exactly as before.
+pub fn mcpInvokeTargetName(allocator: std.mem.Allocator, name: []const u8, args: []const u8) ?[]u8 {
+    if (!matchesToolName(name, &.{ "mcp_invoke", "McpInvoke", "mcp_call_tool" })) return null;
+    const server = arg_parse.getArg(args, "server") orelse return null;
+    const tool = arg_parse.getArg(args, "tool") orelse return null;
+    if (server.len == 0 or tool.len == 0) return null;
+    return mcp_name.buildMcpToolName(allocator, server, tool) catch null;
+}
+
+/// mcp-ide-02: decide a tool call against the rule store under BOTH names it
+/// answers to -- the tool as called and, for `mcp_invoke`, the MCP tool it
+/// actually reaches -- and keep the more restrictive verdict (deny > ask >
+/// allow). Matching under both names is what makes
+/// `deny: ["mcp__github__delete_repo"]` bite while leaving an existing
+/// `allow: ["mcp_invoke"]` working.
+fn decideWithMcpTarget(
+    rules: *const permission_rules_mod.Store,
+    cwd: []const u8,
+    effective_name: []const u8,
+    mcp_target: ?[]const u8,
+    args: []const u8,
+) ?permission_rules_mod.DecideResult {
+    var winner = rules.decide(cwd, effective_name, args);
+    const target = mcp_target orelse return winner;
+    if (rules.decide(cwd, target, args)) |decided| {
+        const current = if (winner) |w| actionRestrictiveness(w.action) else -1;
+        if (actionRestrictiveness(decided.action) > current) winner = decided;
+    }
+    return winner;
+}
+
+fn actionRestrictiveness(action: permission_rules_mod.Action) i8 {
+    return switch (action) {
+        .allow => 0,
+        .ask => 1,
+        .deny => 2,
+    };
 }
 
 pub fn filterByCliToolFlags(
@@ -1402,6 +1454,15 @@ pub fn executeToolCall(ctx: ToolExecContext, name: []const u8, args: []const u8)
     const start = clock.nowSeconds();
     var stdin_prompt_token: u8 = 0;
     const effective_name = canonicalToolNameForArgs(name, args);
+    // mcp-ide-02: `mcp_invoke {server,tool}` is a wrapper -- the thing actually
+    // being invoked is `mcp__<server>__<tool>`, which is what every MCP
+    // permission surface is keyed on. Resolve it once here so the deny-shaped
+    // controls (a `deny` permission rule, `--disallowedTools`, an agent's
+    // `disallowedTools`) see the real target instead of the wrapper's name.
+    // Kept SEPARATE from `effective_name`: dispatch, traces and the audit log
+    // must keep naming the tool that was actually called.
+    const mcp_target: ?[]u8 = mcpInvokeTargetName(ctx.allocator, name, args);
+    defer if (mcp_target) |t| ctx.allocator.free(t);
     // hooks-permissions-09: a per-call correlator for the tool-shaped hook
     // events (PreToolUse/PostToolUse/PostToolUseFailure/PermissionRequest/
     // PermissionDenied all document `tool_use_id`). Generated ONCE here,
@@ -1427,7 +1488,11 @@ pub fn executeToolCall(ctx: ToolExecContext, name: []const u8, args: []const u8)
     }
 
     if (ctx.active_agent) |agent| {
-        if (!agents_mod.allowsTool(&agent, effective_name)) {
+        // mcp-ide-02: the agent's own `disallowedTools` is checked against the
+        // real MCP target as well. Only the deny half -- an agent that
+        // allow-lists `mcp_invoke` keeps working.
+        const agent_blocks_mcp = if (mcp_target) |t| agents_mod.disallowsTool(&agent, t) else false;
+        if (agent_blocks_mcp or !agents_mod.allowsTool(&agent, effective_name)) {
             const output = try std.fmt.allocPrint(ctx.allocator, "tool blocked by active agent policy: {s}", .{agent.name});
             const trace = try buildToolTrace(ctx.allocator, effective_name, args, .BLOCKED, .blocked, false, 0, output);
             logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
@@ -1440,7 +1505,12 @@ pub fn executeToolCall(ctx: ToolExecContext, name: []const u8, args: []const u8)
     // from what gets advertised -- a model that calls a tool it was never
     // shown (an alias, or something left over in history) must still be
     // refused.
-    if (isToolBlockedByCliFlags(ctx.cfg, effective_name)) {
+    // mcp-ide-02: `--disallowedTools mcp__github__delete_repo` must also block
+    // the `mcp_invoke` wrapper that would reach that exact tool. The allow-
+    // shaped halves of the check keep being matched against the wrapper name,
+    // so an existing `--allowedTools mcp_invoke` is not narrowed.
+    const mcp_target_denied_by_flags = if (mcp_target) |t| isToolDeniedByCliFlags(ctx.cfg, t) else false;
+    if (mcp_target_denied_by_flags or isToolBlockedByCliFlags(ctx.cfg, effective_name)) {
         const output = try ctx.allocator.dupe(u8, "tool blocked for this session by --allowedTools/--disallowedTools/--tools");
         const trace = try buildToolTrace(ctx.allocator, effective_name, args, .BLOCKED, .blocked, false, 0, output);
         logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
@@ -1591,7 +1661,7 @@ pub fn executeToolCall(ctx: ToolExecContext, name: []const u8, args: []const u8)
         // Behavior-class precedence (deny-wins, then ask, then allow), not the
         // legacy latest-matching-rule-wins of match(). A deny rule anywhere beats
         // an allow rule anywhere. `decided.match` borrows into rules.items.
-        if (rules.decide(ctx.cwd, effective_name, args)) |decided| {
+        if (decideWithMcpTarget(rules, ctx.cwd, effective_name, mcp_target, args)) |decided| {
             const matched_rule = decided.match;
             switch (decided.action) {
                 .deny => {
@@ -1649,9 +1719,11 @@ pub fn executeToolCall(ctx: ToolExecContext, name: []const u8, args: []const u8)
         return runApprovedToolTrace(ctx, effective_name, args, risk, .session_approved, start, &pre_hook, tool_use_id);
     }
 
-    // Build descriptive approval message
+    // Build descriptive approval message. mcp-ide-02: for an `mcp_invoke`
+    // wrapper the prompt names the MCP tool actually being reached, not the
+    // generic wrapper -- an approval nobody can read is not an approval.
     var desc_buf: [4096]u8 = undefined;
-    const tool_description = buildApprovalDescription(ctx.allocator, &desc_buf, effective_name, args, risk);
+    const tool_description = buildApprovalDescription(ctx.allocator, &desc_buf, mcp_target orelse effective_name, args, risk);
 
     const approver = effectiveApproval(ctx, &stdin_prompt_token);
     const approval = try approval_mod.evaluate(
@@ -5243,6 +5315,70 @@ test "looksLikeIncompleteProgressReport still flags genuine in-flight work" {
     for (in_flight) |text| {
         try std.testing.expect(looksLikeIncompleteProgressReport(text));
     }
+}
+
+test "mcp-ide-02: an mcp_invoke wrapper is judged as the MCP tool it reaches" {
+    const args = "server=github;tool=delete_repo;payload={}";
+
+    // The wrapper resolves to the canonical name every MCP permission surface
+    // is keyed on.
+    const target = mcpInvokeTargetName(testing.allocator, "mcp_invoke", args) orelse
+        return error.TestExpectedMcpTarget;
+    defer testing.allocator.free(target);
+    try testing.expectEqualStrings("mcp__github__delete_repo", target);
+
+    var store = permission_rules_mod.Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "mcp__github__delete_repo", "", "settings.json", 0, "project");
+
+    // The regression: under the wrapper's own name nothing matches...
+    try testing.expect(store.decide("/repo", "mcp_invoke", args) == null);
+    // ...while the gate's decision honors the deny rule.
+    const decided = decideWithMcpTarget(&store, "/repo", "mcp_invoke", target, args) orelse
+        return error.TestExpectedDeny;
+    try testing.expectEqual(permission_rules_mod.Action.deny, decided.action);
+
+    // A tool-wide allow on the wrapper does NOT rescue the denied target
+    // (deny-wins across both names)...
+    try store.addRule(.allow, .global, "mcp_invoke", "", "settings.json", 0, "project");
+    try testing.expectEqual(
+        permission_rules_mod.Action.deny,
+        decideWithMcpTarget(&store, "/repo", "mcp_invoke", target, args).?.action,
+    );
+    // ...but it still applies to a call the deny rule does not name.
+    const other_args = "server=github;tool=list_issues";
+    const other = mcpInvokeTargetName(testing.allocator, "mcp_invoke", other_args).?;
+    defer testing.allocator.free(other);
+    try testing.expectEqual(
+        permission_rules_mod.Action.allow,
+        decideWithMcpTarget(&store, "/repo", "mcp_invoke", other, other_args).?.action,
+    );
+
+    // A non-mcp_invoke call has no second name.
+    try testing.expect(mcpInvokeTargetName(testing.allocator, "Bash", "command=ls") == null);
+    // Neither does an mcp_invoke call that names no tool (dispatch refuses it).
+    try testing.expect(mcpInvokeTargetName(testing.allocator, "mcp_invoke", "server=github") == null);
+}
+
+test "mcp-ide-02: --disallowedTools names the real MCP tool, allow-lists keep the wrapper" {
+    const allocator = testing.allocator;
+    var cfg = try @import("core/config.zig").Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    allocator.free(cfg.disallowed_tools);
+    cfg.disallowed_tools = try allocator.dupe(u8, "mcp__github__delete_repo");
+
+    try testing.expect(isToolDeniedByCliFlags(&cfg, "mcp__github__delete_repo"));
+    try testing.expect(!isToolDeniedByCliFlags(&cfg, "mcp__github__list_issues"));
+    // The wrapper's own name is not on the list, so the generic check alone
+    // would have let the call through -- that is the hole being closed.
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "mcp_invoke"));
+
+    // An allow-list naming the wrapper is not narrowed by the deny-only check.
+    allocator.free(cfg.allowed_tools);
+    cfg.allowed_tools = try allocator.dupe(u8, "mcp_invoke");
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "mcp_invoke"));
+    try testing.expect(!isToolDeniedByCliFlags(&cfg, "mcp__github__list_issues"));
 }
 
 test "permission rule gate: deny-first-then-allow yields a denied trace" {
