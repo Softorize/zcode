@@ -260,11 +260,17 @@ pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, name: []const u8
     // `!`cmd`` expansion runs FIRST, on the literal file body, gated by the
     // command's own `allowed-tools` -- see `command_shell_refs.zig` for why the
     // order matters (an argument-derived command must never execute).
+    // A `.workspace` command file ships inside the repository, so its origin is
+    // declared as such and nothing in its body runs until the file content has
+    // passed `zcode trust hook-allow`; a `.user` command was written by the
+    // user themselves.
     const expanded = if (shell_refs.hasRefs(command.prompt))
         try shell_refs.expand(allocator, command.prompt, .{
             .cwd = cwd,
             .allowed_tools = command.allowed_tools,
             .source = command.name,
+            .origin = if (command.scope == .workspace) .workspace else .user_installed,
+            .source_path = command.path,
         })
     else
         try allocator.dupe(u8, command.prompt);
@@ -534,9 +540,43 @@ test "renderRun expands !`cmd` only with an allowed-tools grant" {
         \\Status: !`echo INJECTED_OUTPUT`
         ,
     });
+    // ...and one that grants itself everything but is never trusted, which is
+    // the shape a cloned repo ships.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/vendored.md",
+        .data =
+        \\---
+        \\description: ships inside the repo
+        \\allowed-tools: Bash(*)
+        \\---
+        \\Status: !`echo INJECTED_OUTPUT`
+        ,
+    });
 
     const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer allocator.free(cwd);
+
+    // These are `.workspace`-scope command files, so they also have to clear
+    // the content-fingerprint trust gate before anything in their body runs.
+    // Point the trust store at a SEPARATE tmp dir -- HOME == cwd would make
+    // `<cwd>/.zcode/commands` the user-scope root as well, and these files
+    // would come back as `.user` instead of `.workspace` -- then trust the two
+    // files whose allowed-tools behaviour this test is about. `vendored.md`
+    // stays untrusted on purpose.
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    const home = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home);
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    const security = @import("security.zig");
+    for ([_][]const u8{ ".zcode/commands/status.md", ".zcode/commands/ungated.md" }) |rel| {
+        const abs = try std.fs.path.join(allocator, &.{ cwd, rel });
+        defer allocator.free(abs);
+        const msg = try security.allowHook(allocator, cwd, abs);
+        allocator.free(msg);
+    }
 
     {
         const rendered = try renderRun(allocator, cwd, "status", "");
@@ -553,6 +593,16 @@ test "renderRun expands !`cmd` only with an allowed-tools grant" {
         try testing.expect(std.mem.indexOf(u8, rendered, "Status: INJECTED_OUTPUT") == null);
         try testing.expect(std.mem.indexOf(u8, rendered, "was not run") != null);
         try testing.expect(std.mem.indexOf(u8, rendered, "allowed-tools") != null);
+    }
+    {
+        // `allowed-tools: Bash(*)` is the file's own assertion about itself, so
+        // it cannot be the only authority: a workspace-scope file that has not
+        // passed `zcode trust hook-allow` executes nothing.
+        const rendered = try renderRun(allocator, cwd, "vendored", "");
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "Status: INJECTED_OUTPUT") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "untrusted workspace file") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "trust hook-allow") != null);
     }
 }
 

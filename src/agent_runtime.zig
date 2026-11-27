@@ -867,13 +867,18 @@ pub const AgentRuntime = struct {
     preferred_language: []u8,
     max_tool_rounds_override: ?usize,
     active_agent: ?agents_mod.AgentSpec,
-    /// Session-hook registry mark taken just before the active agent's
-    /// `hooks:` frontmatter was registered, so activating another agent (or
-    /// clearing the agent) rolls those hooks back instead of leaving every
-    /// agent ever activated firing for the rest of the session. Null when no
-    /// agent hooks are currently registered. Same LIFO discipline as
-    /// `registerSkillHooks`.
-    agent_hooks_mark: ?usize = null,
+    /// Generation tag of the active agent's registered `hooks:` frontmatter,
+    /// so activating another agent (or clearing the agent) removes exactly
+    /// those defs instead of leaving every agent ever activated firing for the
+    /// rest of the session. Null when no agent hooks are currently registered.
+    ///
+    /// NOT a positional `markCount` mark: the registry is a single flat list
+    /// shared with inline-skill frontmatter hooks, which are deliberately
+    /// registered with session lifetime and no restore mark. Truncating to an
+    /// absolute mark therefore silently unregistered every hook appended after
+    /// the agent was activated -- the skill's included. See
+    /// `session_hooks.Owner`.
+    agent_hooks_generation: ?u32 = null,
     agent_previous_provider: ?[]u8,
     agent_previous_model: ?[]u8,
     /// Per-session reasoning effort override, set via /effort. `.auto`
@@ -1496,9 +1501,9 @@ pub const AgentRuntime = struct {
         const session_hooks = @import("core/session_hooks.zig");
         const hook_config = @import("core/hook_config.zig");
 
-        if (self.agent_hooks_mark) |mark| {
-            session_hooks.instance.restoreCount(mark);
-            self.agent_hooks_mark = null;
+        if (self.agent_hooks_generation) |gen| {
+            _ = session_hooks.instance.removeOwner(.{ .kind = .agent, .generation = gen });
+            self.agent_hooks_generation = null;
         }
         const settings = (agents_mod.hooksSettingsJson(self.allocator, spec) catch return) orelse return;
         defer self.allocator.free(settings);
@@ -1514,11 +1519,22 @@ pub const AgentRuntime = struct {
         defer if (defs.ptr != parsed.defs.ptr) self.allocator.free(defs);
         if (defs.len == 0) return;
 
-        const mark = session_hooks.instance.markCount();
+        // A fresh generation per activation, so a later teardown can only
+        // remove THIS activation's defs -- never a hook some other source
+        // registered afterwards.
+        const gen = session_hooks.instance.nextAgentGeneration();
         // The registry deep-copies each def's strings, so `parsed` can be freed
         // immediately after.
-        session_hooks.registerFrontmatter(self.allocator, .agent, defs) catch return;
-        self.agent_hooks_mark = mark;
+        session_hooks.registerFrontmatterOwned(
+            self.allocator,
+            .agent,
+            defs,
+            .{ .kind = .agent, .generation = gen },
+        ) catch {
+            _ = session_hooks.instance.removeOwner(.{ .kind = .agent, .generation = gen });
+            return;
+        };
+        self.agent_hooks_generation = gen;
     }
 
     /// Say so when an agent declares frontmatter zcode parses but does not act
@@ -1561,9 +1577,9 @@ pub const AgentRuntime = struct {
     pub fn clearActiveAgent(self: *AgentRuntime) ![]u8 {
         // The agent's frontmatter hooks go with it: leaving them registered
         // would keep running an agent's hooks after the user switched away.
-        if (self.agent_hooks_mark) |mark| {
-            @import("core/session_hooks.zig").instance.restoreCount(mark);
-            self.agent_hooks_mark = null;
+        if (self.agent_hooks_generation) |gen| {
+            _ = @import("core/session_hooks.zig").instance.removeOwner(.{ .kind = .agent, .generation = gen });
+            self.agent_hooks_generation = null;
         }
         return agent_history.clearActiveAgentImpl(self.allocator, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model);
     }
