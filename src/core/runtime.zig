@@ -17,6 +17,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// Re-exported for `tools/test_runner.zig`, which is the root of the test
+/// binary and therefore cannot import `src/core/*` by relative path -- only
+/// the `zcode_runtime` module. See `src/core/fuzz_budget.zig`.
+pub const fuzz_budget = @import("fuzz_budget.zig");
+
 /// Set once in main() from init.io. All shims read this.
 pub var io: std.Io = undefined;
 
