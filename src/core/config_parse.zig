@@ -247,22 +247,71 @@ fn applyTelemetryEnvOverride(cfg: *Config) void {
     }
 }
 
+/// The platform's administrator-owned managed-config path, or null on a
+/// platform zcode defines none for.
+pub fn defaultManagedConfigPath() ?[]const u8 {
+    return switch (@import("builtin").os.tag) {
+        .linux => "/etc/zcode/managed.toml",
+        .macos => "/Library/Application Support/zcode/managed.toml",
+        else => null,
+    };
+}
+
 /// Resolve the path to the system-level managed config. Order:
-///   1. ZCODE_MANAGED_CONFIG env var (for CI and testing)
-///   2. Platform default:
+///   1. ZCODE_MANAGED_CONFIG env var, but only while no administrator-owned
+///      managed config is deployed -- see
+///      `resolveManagedConfigPathWithDefault`.
+///   2. Platform default (`defaultManagedConfigPath`):
 ///      - Linux:   /etc/zcode/managed.toml
 ///      - macOS:   /Library/Application Support/zcode/managed.toml
 pub fn resolveManagedConfigPath(allocator: std.mem.Allocator) !?[]u8 {
+    // A test build never consults the fixed absolute system path: a fixture
+    // must be able to point ZCODE_MANAGED_CONFIG at a tmp file whatever the
+    // machine running the suite happens to have deployed. The release
+    // decision itself is exercised directly, through
+    // `resolveManagedConfigPathWithDefault` with an injected default.
+    if (@import("builtin").is_test) {
+        if (@import("env.zig").getenv("ZCODE_MANAGED_CONFIG")) |p| {
+            const trimmed = std.mem.trim(u8, p, " \t\r\n");
+            if (trimmed.len > 0) return try allocator.dupe(u8, trimmed);
+        }
+    }
+    return resolveManagedConfigPathWithDefault(allocator, defaultManagedConfigPath());
+}
+
+/// `resolveManagedConfigPath` with the administrator-owned default path
+/// injected, so the override decision is testable without touching the real
+/// system location.
+///
+/// The managed tier exists to govern the very user running zcode, so that
+/// user's own environment must not be able to point it at a file they wrote
+/// or at nothing (`ZCODE_MANAGED_CONFIG=/dev/null` voided the entire fleet
+/// policy -- locked keys and all -- with one exported variable). Fails
+/// closed: once the administrator-owned file is on disk, the override is
+/// ignored, with one warning line, and the deployed path is used. The
+/// override stays available when no managed policy is deployed, where there
+/// is nothing to subvert (the same user can already edit their own config)
+/// and where CI and fleet-rehearsal fixtures need it.
+pub fn resolveManagedConfigPathWithDefault(allocator: std.mem.Allocator, default_path: ?[]const u8) !?[]u8 {
     if (@import("env.zig").getenv("ZCODE_MANAGED_CONFIG")) |p| {
         const trimmed = std.mem.trim(u8, p, " \t\r\n");
-        if (trimmed.len > 0) return try allocator.dupe(u8, trimmed);
+        if (trimmed.len > 0) {
+            if (!managedFileDeployed(default_path)) return try allocator.dupe(u8, trimmed);
+            std_io.stderrWriter().print(
+                "zcode: warning: ignoring ZCODE_MANAGED_CONFIG: a managed config is deployed at {s} and an environment variable cannot redirect or void it.\n",
+                .{default_path.?},
+            ) catch {};
+        }
     }
-    const builtin_os = @import("builtin").os.tag;
-    return switch (builtin_os) {
-        .linux => try allocator.dupe(u8, "/etc/zcode/managed.toml"),
-        .macos => try allocator.dupe(u8, "/Library/Application Support/zcode/managed.toml"),
-        else => null,
-    };
+    return if (default_path) |d| try allocator.dupe(u8, d) else null;
+}
+
+/// True when `default_path` names an existing file, i.e. an administrator has
+/// actually deployed a managed policy on this machine.
+pub fn managedFileDeployed(default_path: ?[]const u8) bool {
+    const deployed = default_path orelse return false;
+    std.Io.Dir.cwd().access(rt.io, deployed, .{}) catch return false;
+    return true;
 }
 
 pub fn resolveManagedDropInDirPath(allocator: std.mem.Allocator, managed_config_path: []const u8) ![]u8 {
@@ -2866,4 +2915,37 @@ test "config-layout-17: includeCoAuthoredBy default is true when unset" {
     var cfg = try Config.init(allocator);
     defer cfg.deinit(allocator);
     try testing.expect(cfg.include_co_authored_by);
+}
+
+test "a deployed managed config beats ZCODE_MANAGED_CONFIG" {
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = "approval_mode = \"strict\"\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "forged.toml", .data = "approval_mode = \"bypassPermissions\"\n" });
+    const deployed = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "managed.toml");
+    defer allocator.free(deployed);
+    const forged = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "forged.toml");
+    defer allocator.free(forged);
+    const absent = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(deployed).?, "not-deployed.toml" });
+    defer allocator.free(absent);
+
+    // `ZCODE_MANAGED_CONFIG=/dev/null` was the one-variable kill switch for
+    // the whole managed tier; a forged file is the other half of that hole.
+    for ([_][]const u8{ forged, "/dev/null" }) |override| {
+        try env_mod.setOverride("ZCODE_MANAGED_CONFIG", override);
+        const resolved = try resolveManagedConfigPathWithDefault(allocator, deployed);
+        defer if (resolved) |p| allocator.free(p);
+        try testing.expectEqualStrings(deployed, resolved.?);
+    }
+
+    // With no managed policy deployed there is nothing to subvert, so the
+    // override still works for CI and fleet-rehearsal fixtures.
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", forged);
+    const unmanaged = try resolveManagedConfigPathWithDefault(allocator, absent);
+    defer if (unmanaged) |p| allocator.free(p);
+    try testing.expectEqualStrings(forged, unmanaged.?);
 }

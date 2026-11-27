@@ -210,7 +210,31 @@ fn checkPlatform(allocator: std.mem.Allocator, checks: *std.array_list.Managed(C
     }
 }
 
+/// An exported `ZCODE_MANAGED_CONFIG` / `ZCODE_MANAGED_SETTINGS_JSON` points
+/// the highest-authority config tier at a file of the invoking user's
+/// choosing. The loaders now ignore it once the administrator-owned file is
+/// deployed, but an auditor still needs to see that the session was started
+/// with it set -- on a machine with no managed policy it IS the managed tier.
+fn checkManagedPathOverrides(allocator: std.mem.Allocator, checks: *std.array_list.Managed(Check)) !void {
+    const env = @import("env.zig");
+    const vars = [_][]const u8{ "ZCODE_MANAGED_CONFIG", "ZCODE_MANAGED_SETTINGS_JSON" };
+    const defaults = [_]?[]const u8{ config_parse.defaultManagedConfigPath(), paths.defaultManagedSettingsJsonPath() };
+    const ids = [_][]const u8{ "managed_config_override", "managed_settings_override" };
+
+    for (vars, defaults, ids) |name, default_path, id| {
+        const raw = env.getenv(name) orelse continue;
+        const value = std.mem.trim(u8, raw, " \t\r\n");
+        if (value.len == 0) continue;
+        if (!config_parse.managedFileDeployed(default_path)) {
+            try add(checks, allocator, id, .fail, "{s} is set in the environment and no administrator-owned managed file is deployed, so the managed tier is whatever that variable points at", .{name});
+        } else {
+            try add(checks, allocator, id, .warn, "{s} is set in the environment but was ignored; the deployed managed file is authoritative", .{name});
+        }
+    }
+}
+
 fn checkManagedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
+    try checkManagedPathOverrides(allocator, checks);
     const managed_path_opt = try config_parse.resolveManagedConfigPath(allocator);
     const managed_path = managed_path_opt orelse {
         try add(checks, allocator, "managed_config", .warn, "no managed config path for this platform", .{});
