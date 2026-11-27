@@ -334,6 +334,13 @@ pub const TokenStatus = struct {
     last_output_tokens: usize = 0,
     total_input_tokens: usize = 0,
     total_output_tokens: usize = 0,
+    /// Prompt-cache tokens, accumulated across the session. Separate counters
+    /// because `total_input_tokens` EXCLUDES them (that is how the provider
+    /// reports it) and because they bill at different rates -- 0.1x for a read,
+    /// 1.25x for a write. Session cost and the `--max-budget-usd` cap both read
+    /// these, so a cached session is no longer priced as if the cache were free.
+    total_cache_read_tokens: usize = 0,
+    total_cache_creation_tokens: usize = 0,
     last_cache_hints: usize = 0,
     last_budget_input: usize = 0,
 };
@@ -2513,7 +2520,12 @@ pub const AgentRuntime = struct {
                 defer self.allocator.free(response.text);
                 defer if (response.tool_calls_json.len > 0) self.allocator.free(response.tool_calls_json);
                 defer if (response.reasoning_text.len > 0) self.allocator.free(response.reasoning_text);
-                self.recordResponseUsage(response.usage_input_tokens, response.usage_output_tokens);
+                self.recordResponseUsage(
+                    response.usage_input_tokens,
+                    response.usage_output_tokens,
+                    response.usage_cache_read_tokens,
+                    response.usage_cache_creation_tokens,
+                );
 
                 // Phase 22 (agent-loop-deep-11): per-turn USD budget cap. After each
                 // round's usage is recorded, estimate cumulative spend from the
@@ -2522,11 +2534,13 @@ pub const AgentRuntime = struct {
                 // if it has reached the configured dollar ceiling. A zero/absent cap
                 // proceeds. Mirrors QueryEngine.ts:981-1001 error_max_budget_usd.
                 if (self.cfg.max_budget_usd > 0) {
-                    const cumulative_usd = cost_mod.estimateCost(
+                    const cumulative_usd = cost_mod.estimateCostWithCache(
                         self.active_provider,
                         self.active_model,
                         self.token_status.total_input_tokens,
                         self.token_status.total_output_tokens,
+                        self.token_status.total_cache_read_tokens,
+                        self.token_status.total_cache_creation_tokens,
                     );
                     if (budget_control_mod.decideUsd(cumulative_usd, self.cfg.max_budget_usd) == .stop) {
                         terminal_reason = .max_budget_usd;
@@ -6885,14 +6899,34 @@ pub const AgentRuntime = struct {
         agent_history.recordPromptStats(&self.token_status, &self.token_status_lock, prompt_tokens, cache_hints, budget_input);
     }
 
-    fn recordResponseUsage(self: *AgentRuntime, input_tokens: usize, output_tokens: usize) void {
-        agent_history.recordResponseUsage(&self.token_status, &self.token_status_lock, input_tokens, output_tokens);
+    fn recordResponseUsage(
+        self: *AgentRuntime,
+        input_tokens: usize,
+        output_tokens: usize,
+        cache_read_tokens: usize,
+        cache_creation_tokens: usize,
+    ) void {
+        agent_history.recordResponseUsage(
+            &self.token_status,
+            &self.token_status_lock,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+        );
         // Accumulate the per-model breakdown under the same lock so /cost can
         // render "Usage by model:". Best-effort: an allocation failure here must
         // not derail the turn, so a failed dupe is silently dropped.
         self.token_status_lock.lock(core_rt.io) catch {};
         defer self.token_status_lock.unlock(core_rt.io);
-        self.model_usage.addTokens(self.active_provider, self.active_model, input_tokens, output_tokens) catch {};
+        self.model_usage.addTokensWithCache(
+            self.active_provider,
+            self.active_model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+        ) catch {};
     }
 
     pub fn statusMetrics(self: *AgentRuntime) repl.StatusMetrics {

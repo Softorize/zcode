@@ -593,14 +593,21 @@ pub fn runHeadlessResult(
         break :blk sdk_output.Usage{
             .input_tokens = runtime.token_status.total_input_tokens,
             .output_tokens = runtime.token_status.total_output_tokens,
+            // The result line reported these as 0 unconditionally: nothing
+            // populated them, so a cached headless run understated its own
+            // spend by the whole cache-write premium.
+            .cache_read_input_tokens = runtime.token_status.total_cache_read_tokens,
+            .cache_creation_input_tokens = runtime.token_status.total_cache_creation_tokens,
         };
     };
 
-    const est_cost = cost_mod.estimateCost(
+    const est_cost = cost_mod.estimateCostWithCache(
         runtime.active_provider,
         runtime.active_model,
         usage.input_tokens,
         usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
     );
     if (subtype == .success) {
         if (caps.max_budget_usd) |budget| {
@@ -681,13 +688,20 @@ pub fn runHeadlessResumeResult(
         break :blk sdk_output.Usage{
             .input_tokens = runtime.token_status.total_input_tokens,
             .output_tokens = runtime.token_status.total_output_tokens,
+            // The result line reported these as 0 unconditionally: nothing
+            // populated them, so a cached headless run understated its own
+            // spend by the whole cache-write premium.
+            .cache_read_input_tokens = runtime.token_status.total_cache_read_tokens,
+            .cache_creation_input_tokens = runtime.token_status.total_cache_creation_tokens,
         };
     };
-    const est_cost = cost_mod.estimateCost(
+    const est_cost = cost_mod.estimateCostWithCache(
         runtime.active_provider,
         runtime.active_model,
         usage.input_tokens,
         usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
     );
 
     return .{

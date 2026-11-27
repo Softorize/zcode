@@ -293,6 +293,12 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
                 .text = text,
                 .usage_input_tokens = usage.input_tokens orelse (tokenizer.estimateText("anthropic", request.model, request.system_prompt) + tokenizer.estimateText("anthropic", request.model, request.prompt)),
                 .usage_output_tokens = usage.output_tokens orelse tokenizer.estimateText("anthropic", request.model, text),
+                // The cache split was parsed here and then dropped on the floor,
+                // so every cached session was priced as if the cache were free:
+                // a read bills at 0.1x of input and a write at 1.25x, and
+                // `input_tokens` excludes both.
+                .usage_cache_read_tokens = usage.cache_read_input_tokens orelse 0,
+                .usage_cache_creation_tokens = usage.cache_creation_input_tokens orelse 0,
                 .tool_calls_json = native_tool_calls,
                 .truncated = truncated,
             };

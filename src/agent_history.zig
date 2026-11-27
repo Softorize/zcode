@@ -506,13 +506,25 @@ pub fn recordPromptStats(token_status: *agent_runtime.TokenStatus, lock: *std.Io
     token_status.last_budget_input = budget_input;
 }
 
-pub fn recordResponseUsage(token_status: *agent_runtime.TokenStatus, lock: *std.Io.Mutex, input_tokens: usize, output_tokens: usize) void {
+pub fn recordResponseUsage(
+    token_status: *agent_runtime.TokenStatus,
+    lock: *std.Io.Mutex,
+    input_tokens: usize,
+    output_tokens: usize,
+    cache_read_tokens: usize,
+    cache_creation_tokens: usize,
+) void {
     lock.lock(rt.io) catch {};
     defer lock.unlock(rt.io);
     token_status.last_input_tokens = input_tokens;
     token_status.last_output_tokens = output_tokens;
     token_status.total_input_tokens += input_tokens;
     token_status.total_output_tokens += output_tokens;
+    // Cache counters are tracked separately: `input_tokens` excludes them, and
+    // a cache read bills at 0.1x while a cache write bills at 1.25x, so folding
+    // them into the input total would both double-count and mis-price.
+    token_status.total_cache_read_tokens += cache_read_tokens;
+    token_status.total_cache_creation_tokens += cache_creation_tokens;
 }
 
 pub fn statusMetrics(
@@ -523,11 +535,13 @@ pub fn statusMetrics(
 ) repl.StatusMetrics {
     lock.lock(rt.io) catch {};
     defer lock.unlock(rt.io);
-    const session_cost_dollars = cost_mod.estimateCost(
+    const session_cost_dollars = cost_mod.estimateCostWithCache(
         active_provider,
         active_model,
         token_status.total_input_tokens,
         token_status.total_output_tokens,
+        token_status.total_cache_read_tokens,
+        token_status.total_cache_creation_tokens,
     );
     return .{
         .last_prompt_tokens = token_status.last_prompt_tokens,
