@@ -889,6 +889,42 @@ EOF
 check "marketplace sources escapes newline in source name" \
   bash -c "out=\$(env HOME='$mptest' '$BIN' marketplace sources 2>/dev/null); echo \"\$out\" | grep -q 'line1\\\\x0aline2'"
 
+# cli-headless-01: a headless `--print` run whose model call failed hard used
+# to exit 0 and report subtype:"success", is_error:false -- so a CI step that
+# ran `zcode --print` went green on an auth/provider failure. The exit code now
+# follows the result message. The mock provider's ZCODE_MOCK_ERROR knob fails
+# the call deterministically, with no network and no credentials involved.
+hltest="$tmp/headless"
+mkdir -p "$hltest"
+check "headless --print: a failed model call exits 1" \
+  exit_code_is 1 env HOME="$hltest" ZCODE_MOCK_ERROR=MissingApiKey \
+  "$BIN" --provider mock --model mock-agent --print --output-format json "hi"
+check "headless --print: a failed model call reports is_error" \
+  bash -c "out=\$(env HOME='$hltest' ZCODE_MOCK_ERROR=MissingApiKey '$BIN' --provider mock --model mock-agent --print --output-format json 'hi' 2>/dev/null); echo \"\$out\" | grep -q '\"is_error\":true'"
+check "headless --print: a successful run still exits 0" \
+  exit_code_is 0 env HOME="$hltest" ZCODE_MOCK_RESPONSE="ok" \
+  "$BIN" --provider mock --model mock-agent --print --output-format json "hi"
+
+# cli-headless-02: `--continue --print --output-format json` wrote a human
+# line ("no previous sessions, starting new session" on a fresh HOME, or
+# "resumed session <id>") to the SAME stdout as the result object, so the
+# output was not parseable JSON at all. stdout must now start with '{'.
+hlcont="$tmp/headless_continue"
+mkdir -p "$hlcont"
+check "headless --continue --print --output-format json emits only JSON" \
+  bash -c "out=\$(env HOME='$hlcont' ZCODE_MOCK_RESPONSE='ok' '$BIN' --provider mock --model mock-agent --print --continue --output-format json 'hi' 2>/dev/null); case \"\$out\" in '{'*) exit 0 ;; *) exit 1 ;; esac"
+# Second call: now a previous session EXISTS, so the resume notice path runs.
+check "headless --continue --print on an existing session emits only JSON" \
+  bash -c "out=\$(env HOME='$hlcont' ZCODE_MOCK_RESPONSE='ok' '$BIN' --provider mock --model mock-agent --print --continue --output-format json 'hi again' 2>/dev/null); case \"\$out\" in '{'*) exit 0 ;; *) exit 1 ;; esac"
+
+# cli-headless-03: --permission-prompt-tool was parsed, validated and then
+# never invoked. On the legacy plain-text --print path, where no SDK run
+# context exists to install the named authorizer, it is refused rather than
+# silently ignored.
+check "legacy --print refuses --permission-prompt-tool instead of ignoring it" \
+  usage_err_has "error: --permission-prompt-tool requires an SDK transport" \
+  env HOME="$hltest" ZCODE_MOCK_RESPONSE="ok" "$BIN" --provider mock --model mock-agent --print --permission-prompt-tool mcp__authz__check "hi"
+
 # --- summary ---------------------------------------------------------
 printf '\n==> %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" = "0" ]

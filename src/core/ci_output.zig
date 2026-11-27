@@ -19,6 +19,15 @@ pub fn encodeExecJson(
     rounds: usize,
     compaction_applied: bool,
     strict_violation: bool,
+    /// cli-headless-01: true when the turn ended in a failure rather than an
+    /// answer (hard provider error, max-turns, max-budget, abort). Without
+    /// it this blob had no error channel at all, so `exec --json` reported a
+    /// "Model error: MissingApiKey ..." string as an ordinary `response` and
+    /// a consumer had no field to branch on.
+    is_error: bool,
+    /// The machine-readable reason the turn ended (`TurnResult.terminal_reason`
+    /// as a tag name): "completed", "api_error", "max_turns", ...
+    terminal_reason: []const u8,
     response: []const u8,
     tool_calls: []const ToolCall,
 ) ![]u8 {
@@ -31,6 +40,8 @@ pub fn encodeExecJson(
         .rounds = rounds,
         .compaction_applied = compaction_applied,
         .strict_violation = strict_violation,
+        .is_error = is_error,
+        .terminal_reason = terminal_reason,
         .response = response,
         .tool_calls = tool_calls,
     }, .{})});
@@ -50,6 +61,8 @@ test "encode exec json contract keys" {
         1,
         false,
         false,
+        false,
+        "completed",
         "ok",
         &[_]ToolCall{
             .{
@@ -76,4 +89,30 @@ test "encode exec json contract keys" {
     try testing.expect(parsed.value.object.get("compaction_applied") != null);
     try testing.expect(parsed.value.object.get("response") != null);
     try testing.expect(parsed.value.object.get("tool_calls") != null);
+    // cli-headless-01: the error channel a `exec --json` consumer branches on.
+    try testing.expectEqual(false, parsed.value.object.get("is_error").?.bool);
+    try testing.expectEqualStrings("completed", parsed.value.object.get("terminal_reason").?.string);
+}
+
+test "cli-headless-01: exec json carries is_error/terminal_reason for a failed turn" {
+    const allocator = testing.allocator;
+    const payload = try encodeExecJson(
+        allocator,
+        "s1",
+        "anthropic",
+        "claude-x",
+        0,
+        false,
+        false,
+        true,
+        "api_error",
+        "Model error: MissingApiKey (provider=anthropic, model=claude-x)",
+        &[_]ToolCall{},
+    );
+    defer allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(true, parsed.value.object.get("is_error").?.bool);
+    try testing.expectEqualStrings("api_error", parsed.value.object.get("terminal_reason").?.string);
 }
