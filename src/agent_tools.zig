@@ -597,6 +597,23 @@ fn decideWithMcpTarget(
     return winner;
 }
 
+/// mcp-ide-02: the more restrictive of two risk classifications, used when one
+/// call answers to two tool names (`mcp_invoke` and the `mcp__server__tool` it
+/// reaches). `null` means "no second name", not "low risk".
+fn mostRestrictiveRisk(a: types.RiskTier, b: ?types.RiskTier) types.RiskTier {
+    const other = b orelse return a;
+    return if (riskRestrictiveness(other) > riskRestrictiveness(a)) other else a;
+}
+
+fn riskRestrictiveness(tier: types.RiskTier) u8 {
+    return switch (tier) {
+        .LOW => 0,
+        .MEDIUM => 1,
+        .HIGH => 2,
+        .BLOCKED => 3,
+    };
+}
+
 fn actionRestrictiveness(action: permission_rules_mod.Action) i8 {
     return switch (action) {
         .allow => 0,
@@ -1550,7 +1567,17 @@ pub fn executeToolCall(ctx: ToolExecContext, name: []const u8, args: []const u8)
         return trace;
     }
 
-    const risk = ctx.policy.classifyTool(effective_name, args);
+    // mcp-ide-02: classify under BOTH names the call answers to and keep the
+    // more restrictive tier. The enterprise policy file's `blocked_tools` is
+    // the strongest, admin-owned deny list in the product -- and the only one
+    // a bypass mode does not switch off -- so
+    // `blocked_tool = mcp__github__delete_repo` has to bite the `mcp_invoke`
+    // wrapper that reaches that exact tool, not just a call that spells the
+    // canonical name out.
+    const risk = mostRestrictiveRisk(
+        ctx.policy.classifyTool(effective_name, args),
+        if (mcp_target) |t| ctx.policy.classifyTool(t, args) else null,
+    );
     if (risk == .BLOCKED) {
         const output = try ctx.allocator.dupe(u8, "blocked by policy");
         const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .blocked, false, 0, output);
@@ -5358,6 +5385,105 @@ test "mcp-ide-02: an mcp_invoke wrapper is judged as the MCP tool it reaches" {
     try testing.expect(mcpInvokeTargetName(testing.allocator, "Bash", "command=ls") == null);
     // Neither does an mcp_invoke call that names no tool (dispatch refuses it).
     try testing.expect(mcpInvokeTargetName(testing.allocator, "mcp_invoke", "server=github") == null);
+}
+
+test "mcp-ide-02: a policy-file blocked_tool for an MCP tool blocks the mcp_invoke wrapper" {
+    const alloc = testing.allocator;
+    const rt = @import("zcode_runtime");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // policy.toml's `blocked_tool` is the strongest, admin-owned deny list in
+    // the product, and the only one a bypass mode does not switch off. It
+    // names the canonical MCP tool.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "policy.toml",
+        .data = "blocked_tool = mcp__github__delete_repo\n",
+    });
+    const policy_path = try std.fs.path.join(alloc, &.{ cwd, "policy.toml" });
+    defer alloc.free(policy_path);
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+    cfg.mcp_tool_bridge_enabled = false;
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    try testing.expect(try policy.loadFromFile(policy_path));
+
+    const args = "server=github;tool=delete_repo;payload={}";
+    // The regression: the wrapper's own name classifies as a blanket HIGH, so
+    // judging only `effective_name` turned the strongest deny list in the
+    // product into one generic approval prompt.
+    try testing.expectEqual(types.RiskTier.HIGH, policy.classifyTool("mcp_invoke", args));
+    try testing.expectEqual(types.RiskTier.BLOCKED, policy.classifyTool("mcp__github__delete_repo", args));
+    try testing.expectEqual(types.RiskTier.BLOCKED, mostRestrictiveRisk(
+        policy.classifyTool("mcp_invoke", args),
+        policy.classifyTool("mcp__github__delete_repo", args),
+    ));
+    // A call with no second name keeps the wrapper's own tier.
+    try testing.expectEqual(
+        types.RiskTier.HIGH,
+        mostRestrictiveRisk(policy.classifyTool("mcp_invoke", args), null),
+    );
+
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        // Even a bypass posture must not get past the policy file.
+        .yolo_mode = true,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = &rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-mcp-ide-02",
+    };
+
+    // End to end through the gate: the wrapper call is blocked, not prompted.
+    var trace = try executeToolCall(ctx, "mcp_invoke", args);
+    defer trace.deinit(alloc);
+    try testing.expectEqual(types.ApprovalState.blocked, trace.approval_state);
+    try testing.expectEqual(types.RiskTier.BLOCKED, trace.risk);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "blocked by policy") != null);
+
+    // A sibling tool from the same server is untouched by this entry.
+    try testing.expectEqual(
+        types.RiskTier.HIGH,
+        mostRestrictiveRisk(
+            policy.classifyTool("mcp_invoke", "server=github;tool=list_issues"),
+            policy.classifyTool("mcp__github__list_issues", "server=github;tool=list_issues"),
+        ),
+    );
 }
 
 test "mcp-ide-02: --disallowedTools names the real MCP tool, allow-lists keep the wrapper" {

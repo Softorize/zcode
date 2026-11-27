@@ -593,10 +593,11 @@ fn checkZshDangerous(cmd: []const u8) ?[]const u8 {
 /// callers that need durable, owned segment strings get the same
 /// quote-aware split the analyzer produces.
 ///
-/// `&&` / `||` / `;` are the segment boundaries; a `|` pipe stays
-/// INSIDE a segment (matching the reference, where pipes are handled
-/// separately by `getPipeSegments`). Example:
-///   `a && b | c` -> `["a", "b | c"]`.
+/// Every separator that ends a command is a boundary: `&&`, `||`, `;`,
+/// a background `&` and a pipe `|` (permissions-settings-002 -- each side
+/// of a pipe is its own command, and the permission layer has to be able to
+/// judge it as one). Example:
+///   `a && b | c` -> `["a", "b", "c"]`.
 ///
 /// Ownership: the returned outer slice and each inner slice are owned
 /// by the caller. Free with `freeSegments(allocator, result)`.
@@ -922,21 +923,31 @@ test "isUnsafeCompound true for subshell, false for pipeline" {
     try testing.expect(!isUnsafeCompound("a && b"));
 }
 
-test "segments splits on operators, pipe stays in segment" {
+test "segments splits on operators and on pipes" {
     const allocator = std.testing.allocator;
     const segs = try segments(allocator, "a && b | c");
     defer freeSegments(allocator, segs);
-    try testing.expectEqual(@as(usize, 2), segs.len);
+    // permissions-settings-002: a pipe is a boundary too. It used to stay
+    // inside a segment, which let a permission rule anchored on the
+    // left-hand command approve whatever was piped into.
+    try testing.expectEqual(@as(usize, 3), segs.len);
     try testing.expectEqualStrings("a", segs[0]);
-    try testing.expectEqualStrings("b | c", segs[1]);
+    try testing.expectEqualStrings("b", segs[1]);
+    try testing.expectEqualStrings("c", segs[2]);
 }
 
 test "segments of a single command is one segment" {
     const allocator = std.testing.allocator;
-    const segs = try segments(allocator, "ls | wc -l");
+    const segs = try segments(allocator, "ls -la /tmp");
     defer freeSegments(allocator, segs);
     try testing.expectEqual(@as(usize, 1), segs.len);
-    try testing.expectEqualStrings("ls | wc -l", segs[0]);
+    try testing.expectEqualStrings("ls -la /tmp", segs[0]);
+
+    // A redirection is not a separator: `ls 2>&1` is still one command.
+    const fd = try segments(allocator, "ls 2>&1");
+    defer freeSegments(allocator, fd);
+    try testing.expectEqual(@as(usize, 1), fd.len);
+    try testing.expectEqualStrings("ls 2>&1", fd[0]);
 }
 
 test "isParseAborted true on unbalanced quote, false on balanced" {

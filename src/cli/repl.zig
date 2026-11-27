@@ -4537,11 +4537,22 @@ fn runAutoModeDialogUi(
     }
 
     const enable = writes.enable_session;
+    if (handler.command) |cmd_cb| {
+        const maybe_refusal = cmd_cb(handler.ctx, allocator, if (enable) "__yolo_on" else "__yolo_off") catch null;
+        // permissions-settings-006: the runtime refuses to enter yolo mode
+        // when managed settings disable permission bypass, and says so. Honor
+        // that here rather than reporting a mode the runtime is not in.
+        if (maybe_refusal) |refusal| {
+            defer allocator.free(refusal);
+            setHint(input_hint_buf, input_hint_len, refusal);
+            setHint(runtime_hint_buf, runtime_hint_len, "idle: waiting for your input");
+            options.yolo_mode = false;
+            options.status_approval_mode = original_status_approval_mode;
+            return;
+        }
+    }
     options.yolo_mode = enable;
     options.status_approval_mode = if (enable) "yolo" else original_status_approval_mode;
-    if (handler.command) |cmd_cb| {
-        _ = cmd_cb(handler.ctx, allocator, if (enable) "__yolo_on" else "__yolo_off") catch null;
-    }
 
     setHint(
         input_hint_buf,
@@ -9267,10 +9278,19 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             }
             options.yolo_mode = !options.yolo_mode;
             options.status_approval_mode = if (options.yolo_mode) "yolo" else original_status_approval_mode;
+            var refusal_msg: ?[]u8 = null;
             if (handler.command) |cmd_cb| {
-                _ = cmd_cb(handler.ctx, allocator, if (options.yolo_mode) "__yolo_on" else "__yolo_off") catch null;
+                refusal_msg = cmd_cb(handler.ctx, allocator, if (options.yolo_mode) "__yolo_on" else "__yolo_off") catch null;
             }
-            const yolo_msg = if (options.yolo_mode) "yolo mode enabled: all tools auto-approved" else "yolo mode disabled: normal approval flow";
+            defer if (refusal_msg) |m| allocator.free(m);
+            // permissions-settings-006: the runtime refuses yolo mode when
+            // managed settings disable permission bypass. Keep the local flag
+            // in step with what the runtime actually did.
+            if (refusal_msg != null) {
+                options.yolo_mode = false;
+                options.status_approval_mode = original_status_approval_mode;
+            }
+            const yolo_msg = if (refusal_msg) |m| m else if (options.yolo_mode) "yolo mode enabled: all tools auto-approved" else "yolo mode disabled: normal approval flow";
             if (use_fullscreen) {
                 try transcript.appendLine(allocator, yolo_msg);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);

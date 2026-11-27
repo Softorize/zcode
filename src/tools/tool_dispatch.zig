@@ -423,8 +423,7 @@ fn handleFileRead(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Too
     // (claude-code-main/src/tools/FileReadTool). Models trained on
     // that schema silently failed with "missing arg: path" unless
     // we accept both. Same pattern as handleFileEdit from pass #339.
-    const path = getArg(req.args, "path") orelse
-        getArg(req.args, "file_path") orelse
+    const path = args.primaryPathArg(req.args) orelse
         return missingArg(allocator, "path");
     const requested = parseUsize(getArg(req.args, "max_bytes"), 64 * 1024);
     const cap = resolveReadMaxBytes();
@@ -469,8 +468,7 @@ fn parsePageRange(raw: []const u8) ?PageRange {
 fn handleFileWrite(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
     // `file_path` is the reference schema's field name
     // (claude-code-main/src/tools/FileWriteTool).
-    const path = getArg(req.args, "path") orelse
-        getArg(req.args, "file_path") orelse
+    const path = args.primaryPathArg(req.args) orelse
         return missingArg(allocator, "path");
     const content = getArg(req.args, "content") orelse return missingArg(allocator, "content");
     const append_mode = parseBool(getArg(req.args, "append") orelse "false");
@@ -505,8 +503,7 @@ fn handleFileEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Too
     // model trained on that schema emits those names, we silently drop
     // them and fail with "missing arg: find" unless we treat them as
     // synonyms. Same pattern as Bash `run_in_background` / `background`.
-    const path = getArg(req.args, "path") orelse
-        getArg(req.args, "file_path") orelse
+    const path = args.primaryPathArg(req.args) orelse
         return missingArg(allocator, "path");
     const find_text = getArg(req.args, "find") orelse
         getArg(req.args, "old_string") orelse
@@ -527,8 +524,7 @@ fn handleFileMultiEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req
     // old_string/new_string pairs to a single file atomically. If any
     // edit fails, the file on disk is untouched. Ports
     // claude-code-main/src/tools/MultiEditTool/MultiEditTool.ts.
-    const path = getArg(req.args, "path") orelse
-        getArg(req.args, "file_path") orelse
+    const path = args.primaryPathArg(req.args) orelse
         return missingArg(allocator, "path");
     const edits_json = getArg(req.args, "edits") orelse
         return missingArg(allocator, "edits");
@@ -646,9 +642,7 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
     const notebook_tool = @import("notebook.zig");
     // `notebook_path` is the reference schema's field name
     // (claude-code-main/src/tools/NotebookEditTool).
-    const path = getArg(req.args, "path") orelse
-        getArg(req.args, "notebook_path") orelse
-        getArg(req.args, "file_path") orelse
+    const path = args.primaryPathArg(req.args) orelse
         return missingArg(allocator, "path");
     // source is optional only for delete-mode; all other modes
     // need content to either append/insert/replace. `new_source`
