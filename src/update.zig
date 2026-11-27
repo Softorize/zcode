@@ -3,6 +3,7 @@ const rt = @import("zcode_runtime");
 const build_options = @import("build_options");
 const parse_helpers = @import("core/parse_helpers.zig");
 const egress = @import("core/egress.zig");
+const ssrf_guard = @import("core/ssrf_guard.zig");
 const config_mod = @import("core/config.zig");
 
 const default_update_manifest_url = "https://github.com/Softorize/zcode/releases/latest/download/update.json";
@@ -576,12 +577,35 @@ fn updateManifestUrl(allocator: std.mem.Allocator) ![]u8 {
     return allocator.dupe(u8, default_update_manifest_url);
 }
 
-/// Return true if `url` is absolute and uses https:// (localhost exempted so
+/// Return true if `url` is absolute and uses https:// (loopback exempted so
 /// automated tests can point at a local test server).
+///
+/// The loopback exemption used to be a prefix match, so
+/// `http://localhost.evil.com/zcode.tar.gz` and
+/// `http://127.0.0.1.evil.com/update.json` were both accepted: a
+/// `ZCODE_UPDATE_MANIFEST_URL` override -- or a compromised manifest naming
+/// such an asset URL -- downgraded the whole update flow (manifest AND
+/// binary, whose checksum comes from that same manifest) to cleartext against
+/// an attacker-controlled host. Parse the authority and compare the host
+/// exactly, matching `egress.zig`'s rule for plaintext schemes.
 fn isHttpsUrl(url: []const u8) bool {
-    if (std.mem.startsWith(u8, url, "https://")) return true;
-    if (std.mem.startsWith(u8, url, "http://127.0.0.1")) return true;
-    if (std.mem.startsWith(u8, url, "http://localhost")) return true;
+    if (std.ascii.startsWithIgnoreCase(url, "https://")) return true;
+    if (!std.ascii.startsWithIgnoreCase(url, "http://")) return false;
+    const host = ssrf_guard.extractHost(url) orelse return false;
+    return hostIsLoopback(host);
+}
+
+/// Exact loopback-host test. Mirrors the identically-named private helper in
+/// `core/egress.zig`; `localhost.evil.com` and `127.0.0.1@evil.com` both fail
+/// here where a prefix match let them through.
+fn hostIsLoopback(host: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (std.Io.net.IpAddress.parse(host, 0)) |addr| {
+        switch (addr) {
+            .ip4 => |ip4| return ip4.bytes[0] == 127,
+            .ip6 => |ip6| return std.mem.eql(u8, &ip6.bytes, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }),
+        }
+    } else |_| {}
     return false;
 }
 
@@ -738,6 +762,24 @@ test "compareVersions handles semver ordering" {
     try testing.expect(compareVersions("0.5.0", "0.5.0") == .eq);
     try testing.expect(compareVersions("0.5.1", "0.5.0") == .gt);
     try testing.expect(compareVersions("0.4.17", "0.5.0") == .lt);
+}
+
+test "isHttpsUrl accepts https and real loopback only" {
+    try testing.expect(isHttpsUrl("https://github.com/Softorize/zcode/releases/latest/download/update.json"));
+    try testing.expect(isHttpsUrl("http://127.0.0.1:8123/update.json"));
+    try testing.expect(isHttpsUrl("http://localhost:8123/update.json"));
+    try testing.expect(isHttpsUrl("http://[::1]:8123/update.json"));
+    try testing.expect(!isHttpsUrl("http://example.test/update.json"));
+    try testing.expect(!isHttpsUrl("update.json"));
+}
+
+test "isHttpsUrl rejects loopback-looking hostnames" {
+    // These passed the old prefix match and downgraded the update flow to
+    // cleartext against an attacker-controlled host.
+    try testing.expect(!isHttpsUrl("http://localhost.evil.com/update.json"));
+    try testing.expect(!isHttpsUrl("http://127.0.0.1.evil.com/zcode-linux-x86_64"));
+    try testing.expect(!isHttpsUrl("http://localhost-evil.com/update.json"));
+    try testing.expect(!isHttpsUrl("http://127.0.0.1@evil.com/update.json"));
 }
 
 test "parse manifest release info prefers inline asset checksum" {
