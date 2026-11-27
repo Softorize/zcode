@@ -121,6 +121,14 @@ fn normalizeCommandSynonyms(buf: *[128]u8, command: []const u8) []const u8 {
     return command;
 }
 
+/// permissions-settings-006: what every in-session route into a
+/// permission-bypass posture answers with when managed settings forbid it.
+/// Shared so the refusal reads the same whether it came from `/yolo`, the
+/// auto-mode dialog or `/permissions mode bypassPermissions`.
+pub const BYPASS_DISABLED_BY_MANAGED_SETTINGS =
+    "permission bypass is disabled on this machine by managed settings " ++
+    "(permissions.disableBypassPermissionsMode). Approvals stay on.";
+
 /// True when `arg` looks like a request for help: `help`, `-h`,
 /// `--help`. Ported from COMMON_HELP_ARGS in
 /// claude-code-main/src/constants/xml.ts. Used by the
@@ -239,6 +247,19 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         return null;
     }
     if (std.mem.eql(u8, command, "__yolo_on")) {
+        // permissions-settings-006: `__yolo_on` is the single chokepoint every
+        // yolo/auto-mode affordance funnels through -- `/yolo`, the
+        // fullscreen auto-mode dialog, and the command-palette/runtime-panel
+        // entries that dispatch `/yolo`. Yolo mode auto-approves every tool,
+        // which IS the posture `permissions.disableBypassPermissionsMode`
+        // exists to forbid, so the managed kill switch has to hold here too.
+        // Gating the chokepoint rather than each caller means a new UI
+        // affordance cannot reintroduce the hole.
+        if (permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd)) {
+            runtime.yolo_mode = false;
+            runtime.auto_approve_high = runtime.original_auto_approve_high;
+            return @as(?[]u8, try allocator.dupe(u8, BYPASS_DISABLED_BY_MANAGED_SETTINGS));
+        }
         runtime.yolo_mode = true;
         runtime.auto_approve_high = true;
         return null;
@@ -3420,6 +3441,21 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
             allocator,
             "invalid permission mode: {s}\nexpected one of: tiered-auto, manual, strict, acceptEdits, plan, bypassPermissions, dontAsk",
             .{requested},
+        );
+    }
+
+    // permissions-settings-006: the managed bypass kill switch has to hold
+    // here too. Startup refuses `-y` / `--permission-mode bypassPermissions`
+    // when managed settings disable bypass; without this, a session could
+    // simply switch into it afterwards -- and `/permissions mode` PERSISTS the
+    // mode, so the next startup would inherit it.
+    if (permission_rules_mod.isBypassModeName(requested) and
+        permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd))
+    {
+        return allocator.dupe(
+            u8,
+            "permission bypass is disabled on this machine by managed settings " ++
+                "(permissions.disableBypassPermissionsMode). The permission mode is unchanged.",
         );
     }
 
@@ -9380,6 +9416,53 @@ test "/status renders a sectioned Title-Case panel, not a snake_case dump" {
     // No leftover snake_case dump keys on the human-readable path.
     try testing.expect(std.mem.indexOf(u8, out.?, "provider=") == null);
     try testing.expect(std.mem.indexOf(u8, out.?, "ui_status_show_workspace=") == null);
+}
+
+test "permissions-settings-006: __yolo_on is refused when managed settings disable bypass" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    defer env_mod.clearOverrides();
+    // Deterministic baseline: no managed settings file on this machine.
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", "/nonexistent/no-managed-settings.json");
+
+    // Baseline: with nothing managed, `/yolo` still turns auto-approval on.
+    // (Skipped on a machine whose own policy file really does set the key --
+    // the point of the key is that a test cannot talk it out of applying.)
+    if (!permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd)) {
+        try testing.expect((try replCommandCallback(runtime, allocator, "__yolo_on")) == null);
+        try testing.expect(runtime.yolo_mode);
+        try testing.expect(runtime.auto_approve_high);
+        try testing.expect((try replCommandCallback(runtime, allocator, "__yolo_off")) == null);
+        try testing.expect(!runtime.yolo_mode);
+    }
+
+    // Now a fleet forbids permission bypass. `/yolo`, the fullscreen auto-mode
+    // dialog and the command-palette entry all dispatch `__yolo_on`, and yolo
+    // mode auto-approves every tool -- exactly the posture the key exists to
+    // forbid -- so the chokepoint has to refuse instead of flipping the flags.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "managed-settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}",
+    });
+    const managed = try std.fs.path.join(allocator, &.{ root, "managed-settings.json" });
+    defer allocator.free(managed);
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", managed);
+
+    const refusal = try replCommandCallback(runtime, allocator, "__yolo_on");
+    try testing.expect(refusal != null);
+    defer allocator.free(refusal.?);
+    try testing.expect(std.mem.indexOf(u8, refusal.?, "disableBypassPermissionsMode") != null);
+    try testing.expect(!runtime.yolo_mode);
+    try testing.expect(!runtime.auto_approve_high);
 }
 
 test "/status raw preserves the original snake_case key=value dump for scripting" {

@@ -13,6 +13,25 @@ pub fn getArg(input_args: []const u8, key: []const u8) ?[]const u8 {
     return getArgDepth(input_args, key, 0);
 }
 
+/// permissions-settings-007: the argument names a file tool reads its target
+/// path from, in the ONE resolution order the whole product uses. `path` is
+/// zcode's own name; `file_path` and `notebook_path` are the reference
+/// schema's names, which models trained on it emit.
+///
+/// The dispatcher's handlers and `core/permission_rules`'s path matcher both
+/// resolve through this list. They used to carry their own copies in
+/// different orders, which meant a call could name two of these keys and have
+/// the gate approve one file while the dispatcher opened the other.
+pub const PATH_ARG_KEYS = [_][]const u8{ "path", "file_path", "notebook_path" };
+
+/// The path argument of `input_args`, resolved in `PATH_ARG_KEYS` order.
+pub fn primaryPathArg(input_args: []const u8) ?[]const u8 {
+    for (PATH_ARG_KEYS) |key| {
+        if (getArg(input_args, key)) |value| return value;
+    }
+    return null;
+}
+
 fn getArgDepth(input_args: []const u8, key: []const u8, depth: usize) ?[]const u8 {
     var i: usize = 0;
     while (i < input_args.len) {
