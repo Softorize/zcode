@@ -6,6 +6,39 @@ const common = @import("common.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
+const model_alias = @import("../core/model_alias.zig");
+
+/// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
+/// modifier that both widens the local context budget AND has to be asked for
+/// on the wire; without this token the API keeps the standard 200k window even
+/// when the caller believes it has a megatoken.
+const context_1m_beta = "context-1m-2025-08-07";
+
+/// How a model id reaches the wire, and whether this request wants the
+/// 1M-context beta.
+///
+/// `[1m]` used to be sent to the API as part of the model id -- `/model
+/// sonnet[1m]` produced `"model":"claude-sonnet-4-6[1m]"`, which the Messages
+/// API rejects as an unknown model, so the feature could not work at all -- and
+/// the beta token was never emitted. The suffix is stripped here and turned
+/// into the header it actually means.
+const WireModel = struct {
+    /// The id with any `[1m]` suffix removed; safe to emit verbatim.
+    id: []const u8,
+    /// True when the 1M beta token belongs on `anthropic-beta`. Requires the
+    /// suffix, a family that has a 1M variant, and no
+    /// CLAUDE_CODE_DISABLE_1M_CONTEXT override (both checked by model_alias).
+    one_m: bool,
+};
+
+fn wireModel(model: []const u8) WireModel {
+    if (!model_alias.endsWithOneM(model)) return .{ .id = model, .one_m = false };
+    const base = model_alias.stripOneM(model);
+    return .{
+        .id = base,
+        .one_m = model_alias.has1mContext(model) and model_alias.modelSupports1M(base),
+    };
+}
 
 const AnthropicAdapter = struct {
     api_key: ?[]u8,
@@ -53,7 +86,7 @@ fn deinit(ctx: *anyopaque, allocator: std.mem.Allocator) void {
 /// active (caller must skip the header entirely in that case -- an
 /// empty string is rejected by the API). Kept in one place so the 3
 /// request-emitting entrypoints (send/stream/streamLive) cannot drift.
-fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_thinking: bool) !?[]u8 {
+fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_thinking: bool, want_1m: bool) !?[]u8 {
     // PRD #533: ZCODE_ANTHROPIC_BETA is an opt-in passthrough for additional
     // anthropic-beta tokens (comma-separated), e.g. Anthropic's context-
     // management / cache-editing beta for microcompaction cache edits. Default
@@ -65,7 +98,7 @@ fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_
     const extra_trimmed = if (extra) |e| std.mem.trim(u8, e, " \t\r\n") else "";
     const has_extra = extra_trimmed.len > 0;
 
-    if (!want_cache and !want_thinking and !has_extra) return null;
+    if (!want_cache and !want_thinking and !want_1m and !has_extra) return null;
     var buf = std_io.StringBuilder.init(allocator);
     errdefer buf.deinit();
     var wrote = false;
@@ -76,6 +109,11 @@ fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_
     if (want_thinking) {
         if (wrote) try buf.writer().writeAll(",");
         try buf.writer().writeAll("interleaved-thinking-2025-05-14");
+        wrote = true;
+    }
+    if (want_1m) {
+        if (wrote) try buf.writer().writeAll(",");
+        try buf.writer().writeAll(context_1m_beta);
         wrote = true;
     }
     if (has_extra) {
@@ -205,7 +243,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         try writeRequestBody(body_buf.writer(), allocator, request, try_cache_directive);
 
         const want_thinking = request.reasoning_effort != .auto and modelSupportsInterleavedThinking(request.model);
-        const beta_value = try buildAnthropicBetaValue(allocator, try_cache_directive, want_thinking);
+        const beta_value = try buildAnthropicBetaValue(allocator, try_cache_directive, want_thinking, wireModel(request.model).one_m);
         defer if (beta_value) |v| allocator.free(v);
         const beta_header = if (beta_value) |v| try std.fmt.allocPrint(allocator, "anthropic-beta: {s}", .{v}) else null;
         defer if (beta_header) |h| allocator.free(h);
@@ -287,7 +325,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     try spliceStreamFlag(&body_buf);
 
     const want_thinking = request.reasoning_effort != .auto and modelSupportsInterleavedThinking(request.model);
-    const beta_value = try buildAnthropicBetaValue(allocator, use_cache, want_thinking);
+    const beta_value = try buildAnthropicBetaValue(allocator, use_cache, want_thinking, wireModel(request.model).one_m);
     defer if (beta_value) |v| allocator.free(v);
     const beta_header = if (beta_value) |v| try std.fmt.allocPrint(allocator, "anthropic-beta: {s}", .{v}) else null;
     defer if (beta_header) |h| allocator.free(h);
@@ -320,7 +358,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     try spliceStreamFlag(&body_buf);
 
     const want_thinking = request.reasoning_effort != .auto and modelSupportsInterleavedThinking(request.model);
-    const beta_value = try buildAnthropicBetaValue(allocator, use_cache, want_thinking);
+    const beta_value = try buildAnthropicBetaValue(allocator, use_cache, want_thinking, wireModel(request.model).one_m);
     defer if (beta_value) |v| allocator.free(v);
     const beta_header = if (beta_value) |v| try std.fmt.allocPrint(allocator, "anthropic-beta: {s}", .{v}) else null;
     defer if (beta_header) |h| allocator.free(h);
@@ -453,7 +491,10 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     const has_reprompt = reprompt_buf.items().len > 0;
 
     try writer.writeAll("{\"model\":");
-    try writer.print("{f}", .{std.json.fmt(request.model, .{})});
+    // The stripped id: `[1m]` is a zcode session modifier, and emitting
+    // `claude-sonnet-4-6[1m]` here made the API reject the request outright.
+    // The suffix becomes the `context-1m` beta token on the header instead.
+    try writer.print("{f}", .{std.json.fmt(wireModel(request.model).id, .{})});
     try writer.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
     // Extended thinking demands temperature=1.0 or the API errors with
     // `temperature must be 1.0 when thinking is enabled`. When thinking
@@ -659,6 +700,61 @@ fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8) ![]type
 }
 
 const testing = std.testing;
+
+test "writeRequestBody never emits a [1m] suffix in the model id" {
+    // The regression: `/model sonnet[1m]` resolved to `claude-sonnet-4-6[1m]`
+    // and that string went straight onto the wire, so the Messages API rejected
+    // every request as an unknown model and the whole long-context feature was
+    // unusable. The suffix is a zcode session modifier; it belongs on the
+    // anthropic-beta header, not in the model id.
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-6[1m]",
+        .prompt = "[SYSTEM]\nsys\n\n[USER]\nhello",
+        .max_output_tokens = 256,
+    };
+
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "[1m]") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"model\":\"claude-sonnet-4-6\"") != null);
+}
+
+test "buildAnthropicBetaValue asks for the 1M context beta when [1m] is set" {
+    const allocator = testing.allocator;
+
+    // `[1m]` on a family that has a 1M variant: the beta token is required, or
+    // the API silently keeps the standard 200k window.
+    const wire = wireModel("claude-sonnet-4-6[1m]");
+    try testing.expectEqualStrings("claude-sonnet-4-6", wire.id);
+    try testing.expect(wire.one_m);
+
+    const value = try buildAnthropicBetaValue(allocator, false, false, true);
+    try testing.expect(value != null);
+    defer allocator.free(value.?);
+    try testing.expectEqualStrings(context_1m_beta, value.?);
+
+    // Composes with the other betas rather than replacing them.
+    const combined = try buildAnthropicBetaValue(allocator, true, false, true);
+    try testing.expect(combined != null);
+    defer allocator.free(combined.?);
+    try testing.expect(std.mem.indexOf(u8, combined.?, "prompt-caching-2024-07-31") != null);
+    try testing.expect(std.mem.indexOf(u8, combined.?, context_1m_beta) != null);
+
+    // No suffix: nothing changes, and no beta header at all when nothing else
+    // is on (an empty anthropic-beta value is rejected by the API).
+    const plain = wireModel("claude-sonnet-4-6");
+    try testing.expectEqualStrings("claude-sonnet-4-6", plain.id);
+    try testing.expect(!plain.one_m);
+    try testing.expect(try buildAnthropicBetaValue(allocator, false, false, false) == null);
+
+    // A family with no 1M variant keeps the id clean but must NOT request the
+    // beta -- the API would reject it.
+    const haiku = wireModel("claude-haiku-4-5[1m]");
+    try testing.expectEqualStrings("claude-haiku-4-5", haiku.id);
+    try testing.expect(!haiku.one_m);
+}
 
 test "writeRequestBody includes cache_control when enabled" {
     var buf = std_io.StringBuilder.init(testing.allocator);
