@@ -224,16 +224,6 @@ fn withoutName(allocator: std.mem.Allocator, list: []const []const u8, name: []c
 
 // ── Merge integration ───────────────────────────────────────────────────
 
-/// Filter a merged server list in place: drop every PROJECT-scope server whose
-/// approval status is not `approved`, and drop ANY server (regardless of
-/// scope) that `isMcpServerDisabled` reports disabled. This is the hook
-/// `mcp_config.mergeScopes` callers use after the precedence merge so pending
-/// project servers and disabled servers never reach the transport layer.
-///
-/// Ownership mirrors `mcp_policy.filterMcpServersByPolicy`: after the call the
-/// caller owns ONLY the new `servers.*` slice; the old backing buffer is freed
-/// and dropped configs are deinit'd here. Returns the dropped server names so
-/// callers can warn (caller frees the returned slice).
 /// Why `filterProjectServers` removed one server. The filter drops for two
 /// INDEPENDENT reasons, and recomputing the reason afterwards from the name
 /// alone cannot tell them apart: `getProjectMcpServerStatus` knows nothing
@@ -251,6 +241,17 @@ pub const DropKind = enum {
     toggle_disabled,
 };
 
+/// Filter a merged server list in place: drop every PROJECT-scope server whose
+/// approval status is not `approved`, and drop ANY server (regardless of
+/// scope) that `isMcpServerDisabled` reports disabled. This is the hook
+/// `mcp_config.mergeScopes` callers use after the precedence merge so pending
+/// project servers and disabled servers never reach the transport layer.
+///
+/// Ownership mirrors `mcp_policy.filterMcpServersByPolicy`: after the call the
+/// caller owns ONLY the new `servers.*` slice; the old backing buffer is freed
+/// and dropped configs are deinit'd here. Returns the dropped server names,
+/// each with the reason and scope the caller needs to warn accurately (caller
+/// frees the returned slices via `DropResult.deinit`).
 pub const DropResult = struct {
     dropped: [][]u8,
     /// Parallel to `dropped`: why that name was removed.
@@ -982,8 +983,14 @@ test "mcp-ide-04: a committed .claude/settings.json cannot re-enable project MCP
 
     // `enableProjectMcpServers` gates the bypass / headless auto-approvals, and
     // the project source sits AFTER the user source in `sourceOrder()`, so a
-    // committed `true` used to override a local `false` and hand the repo back
-    // the carve-out. A `false` from any source has to win.
+    // committed `true` could override the operator's `false` and hand the repo
+    // back the carve-out. A `false` from any source now wins.
+    //
+    // The only non-project source a hermetic test can write is `.local`, which
+    // follows `.project` in override order and so was never the overridable
+    // one. The same `and` guards `.user`, which `.project` really could
+    // override -- but `.user` lives in the developer's real home, out of a tmp
+    // dir's reach, so it cannot be asserted here.
     try tmp.dir.createDirPath(rt.io, ".claude");
     try tmp.dir.writeFile(rt.io, .{
         .sub_path = ".claude/settings.local.json",
