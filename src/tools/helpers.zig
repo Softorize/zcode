@@ -224,6 +224,24 @@ pub fn jsonEscapeAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
         '\n' => try out.appendSlice("\\n"),
         '\r' => try out.appendSlice("\\r"),
         '\t' => try out.appendSlice("\\t"),
+        // RFC 8259 requires every code point below 0x20 to be escaped. These
+        // were passed through raw, so a single control byte made the document
+        // unparseable. The reachable path is `tools/notebook.zig`, which
+        // escapes notebook source lines -- arbitrary file content -- so one
+        // control byte in a cell wrote a .ipynb no notebook reader can open.
+        //
+        // Deliberately NOT shared with `escapeTextAlloc` above, despite the
+        // near-identical switch: that one has a paired decoder
+        // (`unescapeTextAlloc`) which does not understand `\u00XX`, and
+        // `tools/task.zig` uses the pair for its append-log format. Adding
+        // this arm there would write escaped and read back literal,
+        // corrupting task records.
+        0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
+            const hex = "0123456789abcdef";
+            try out.appendSlice("\\u00");
+            try out.append(hex[(ch >> 4) & 0x0f]);
+            try out.append(hex[ch & 0x0f]);
+        },
         else => try out.append(ch),
     };
     return out.toOwnedSlice();
@@ -346,4 +364,44 @@ test "normalizePath leaves non-tilde paths unchanged" {
         defer testing.allocator.free(got);
         try testing.expectEqualStrings("/some/cwd/~alice/file.txt", got);
     }
+}
+
+test "jsonEscapeAlloc escapes C0 control bytes so the result is valid JSON" {
+    // Regression: the escaper handled only " \ \n \r \t and passed every
+    // other byte through, so one control byte produced a document no JSON
+    // parser accepts. The reachable caller escapes notebook source lines,
+    // i.e. arbitrary file content, and wrote an unopenable .ipynb.
+    //
+    // Asserted by parsing the wrapped document back, not by comparing the
+    // escaped string: a differently-broken encoding would pass the latter.
+    const raw = "bell\x07 vtab\x0b nul\x00 esc\x1b del\x7f quote\" back\\ tab\t ok";
+    const esc = try jsonEscapeAlloc(testing.allocator, raw);
+    defer testing.allocator.free(esc);
+
+    try testing.expect(std.mem.indexOf(u8, esc, "\\u0007") != null);
+    try testing.expect(std.mem.indexOf(u8, esc, "\\u000b") != null);
+    try testing.expect(std.mem.indexOf(u8, esc, "\\u0000") != null);
+    try testing.expect(std.mem.indexOf(u8, esc, "\\u001b") != null);
+    // No raw C0 byte survives: an escaped newline is the two characters
+    // '\\' and 'n', never a literal 0x0a.
+    for (esc) |c| try testing.expect(c >= 0x20);
+
+    const doc = try std.fmt.allocPrint(testing.allocator, "{{\"v\":\"{s}\"}}", .{esc});
+    defer testing.allocator.free(doc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, doc, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(raw, parsed.value.object.get("v").?.string);
+}
+
+test "escapeTextAlloc deliberately keeps its lossless round trip" {
+    // Guard on the comment in `jsonEscapeAlloc`: `escapeTextAlloc` must NOT
+    // grow a `\u00XX` arm, because `unescapeTextAlloc` cannot decode one and
+    // `tools/task.zig` uses the pair for its append-log format. If someone
+    // "fixes" the sibling switch for consistency, this fails.
+    const raw = "line\x0bone\nline\ttwo\\end";
+    const esc = try escapeTextAlloc(testing.allocator, raw);
+    defer testing.allocator.free(esc);
+    const back = try unescapeTextAlloc(testing.allocator, esc);
+    defer testing.allocator.free(back);
+    try testing.expectEqualStrings(raw, back);
 }
