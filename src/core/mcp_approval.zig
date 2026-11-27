@@ -34,8 +34,13 @@
 //! diverging.
 
 const std = @import("std");
+const rt = @import("zcode_runtime");
 const settings_sources = @import("settings_sources.zig");
 const mcp_config = @import("mcp_config.zig");
+const parse_helpers = @import("parse_helpers.zig");
+const paths = @import("paths.zig");
+const clock = @import("clock.zig");
+const std_io = @import("std_io.zig");
 
 /// The approval state of a project-scope MCP server. Mirrors the
 /// `approved`/`rejected`/`pending` triad in the reference.
@@ -410,6 +415,220 @@ pub fn loadToggleSettings(allocator: std.mem.Allocator, cwd: []const u8) !Loaded
     return .{ .disabled_mcp_servers = disabled, .enabled_mcp_servers = enabled };
 }
 
+// ── Persisting the operator's choice (mcp-ide-04) ───────────────────────
+
+const max_settings_bytes: usize = 1 * 1024 * 1024;
+
+const disabled_key = "disabledMcpjsonServers";
+const enabled_key = "enabledMcpjsonServers";
+
+/// The operator's decision about one project (`.mcp.json`) MCP server.
+pub const ProjectChoice = enum { approve, reject };
+
+/// Path of the per-checkout, untracked settings file the choice is written to.
+/// Deliberately `settings.local.json` and not `.claude/settings.json`: an
+/// approval must not be committed back into the repository that asked to be
+/// trusted, or cloning it would carry the approval along.
+fn localSettingsPath(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    return std.fs.path.join(allocator, &.{ cwd, ".claude", "settings.local.json" });
+}
+
+/// Record `choice` for the project server `name` in `<cwd>/.claude/
+/// settings.local.json`: approving adds it to `enabledMcpjsonServers` and
+/// removes it from `disabledMcpjsonServers`, rejecting does the reverse. Every
+/// other settings key in the file is preserved. The write is atomic (tmp +
+/// rename) so a crash mid-write cannot leave a half-written settings file that
+/// would then fail to parse and silently lose every stored choice.
+pub fn setProjectServerChoice(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    choice: ProjectChoice,
+) !void {
+    const enabled_add = choice == .approve;
+    try rewriteLocalChoices(allocator, cwd, name, enabled_add, !enabled_add);
+}
+
+/// Clear BOTH project-server choice lists in `<cwd>/.claude/
+/// settings.local.json`, so every `.mcp.json` server goes back to pending and
+/// is asked about again. Returns how many names were removed (0 when there was
+/// nothing stored, in which case the file is left untouched).
+pub fn resetProjectChoices(allocator: std.mem.Allocator, cwd: []const u8) !usize {
+    return rewriteLocalChoicesReset(allocator, cwd);
+}
+
+/// Shared read-modify-write core. `add_enabled` / `add_disabled` say which list
+/// `name` ends up in; it is removed from the other one either way.
+fn rewriteLocalChoices(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    add_enabled: bool,
+    add_disabled: bool,
+) !void {
+    const path = try localSettingsPath(allocator, cwd);
+    defer allocator.free(path);
+
+    var doc = try LocalSettings.load(allocator, path);
+    defer doc.deinit();
+
+    const enabled = try doc.names(enabled_key);
+    defer freeNameList(allocator, enabled);
+    const disabled = try doc.names(disabled_key);
+    defer freeNameList(allocator, disabled);
+
+    const new_enabled = if (add_enabled)
+        try withName(allocator, enabled, name)
+    else
+        try withoutName(allocator, enabled, name);
+    defer freeNameList(allocator, new_enabled);
+
+    const new_disabled = if (add_disabled)
+        try withName(allocator, disabled, name)
+    else
+        try withoutName(allocator, disabled, name);
+    defer freeNameList(allocator, new_disabled);
+
+    try doc.write(path, new_enabled, new_disabled);
+}
+
+fn rewriteLocalChoicesReset(allocator: std.mem.Allocator, cwd: []const u8) !usize {
+    const path = try localSettingsPath(allocator, cwd);
+    defer allocator.free(path);
+
+    var doc = try LocalSettings.load(allocator, path);
+    defer doc.deinit();
+
+    const enabled = try doc.names(enabled_key);
+    defer freeNameList(allocator, enabled);
+    const disabled = try doc.names(disabled_key);
+    defer freeNameList(allocator, disabled);
+
+    const cleared = enabled.len + disabled.len;
+    if (cleared == 0) return 0;
+
+    try doc.write(path, &.{}, &.{});
+    return cleared;
+}
+
+/// A loaded `settings.local.json`, with just enough structure to read the two
+/// choice lists out of it and write the whole document back with those two
+/// keys replaced. A missing or malformed file reads as an empty document --
+/// losing an unparseable file's contents is bad, but refusing to record an
+/// approval because of it is worse, and the atomic write means zcode itself
+/// cannot be what corrupted it.
+const LocalSettings = struct {
+    allocator: std.mem.Allocator,
+    bytes: []u8,
+    parsed: ?std.json.Parsed(std.json.Value),
+
+    fn load(allocator: std.mem.Allocator, path: []const u8) !LocalSettings {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(max_settings_bytes)) catch |err| switch (err) {
+            error.FileNotFound => try allocator.dupe(u8, ""),
+            else => return err,
+        };
+        errdefer allocator.free(bytes);
+
+        var parsed: ?std.json.Parsed(std.json.Value) = null;
+        if (bytes.len > 0) {
+            if (parse_helpers.parseJsonBounded(std.json.Value, allocator, parse_helpers.stripBom(bytes))) |p| {
+                parsed = p;
+            } else |_| {}
+        }
+        return .{ .allocator = allocator, .bytes = bytes, .parsed = parsed };
+    }
+
+    fn deinit(self: *LocalSettings) void {
+        if (self.parsed) |*p| p.deinit();
+        self.allocator.free(self.bytes);
+        self.* = undefined;
+    }
+
+    /// The current contents of one string-array key. Caller owns the result.
+    fn names(self: *const LocalSettings, key: []const u8) ![][]u8 {
+        var list = std.array_list.Managed([]u8).init(self.allocator);
+        errdefer {
+            for (list.items) |n| self.allocator.free(n);
+            list.deinit();
+        }
+        if (self.parsed) |p| {
+            if (settings_sources.getArray(p.value, key)) |arr| {
+                for (arr) |item| switch (item) {
+                    .string => |s| try list.append(try self.allocator.dupe(u8, s)),
+                    else => {},
+                };
+            }
+        }
+        return list.toOwnedSlice();
+    }
+
+    /// Write the document back with the two choice keys replaced by
+    /// `new_enabled` / `new_disabled`. A key whose new list is empty is omitted
+    /// entirely rather than written as `[]`, so a reset leaves a clean file.
+    fn write(
+        self: *const LocalSettings,
+        path: []const u8,
+        new_enabled: []const []const u8,
+        new_disabled: []const []const u8,
+    ) !void {
+        const allocator = self.allocator;
+
+        // Rebuild rather than mutate: taking a value copy of a parsed
+        // ObjectMap and putting into it desyncs the entries pointer when the
+        // map reallocates (CLAUDE.md).
+        var root: std.json.ObjectMap = .empty;
+        defer root.deinit(allocator);
+
+        // `std.json.Array` is a *managed* array list (it carries its own
+        // allocator), unlike the unmanaged `std.json.ObjectMap` above.
+        var enabled_arr = std.json.Array.init(allocator);
+        defer enabled_arr.deinit();
+        var disabled_arr = std.json.Array.init(allocator);
+        defer disabled_arr.deinit();
+
+        if (self.parsed) |p| {
+            if (p.value == .object) {
+                var it = p.value.object.iterator();
+                while (it.next()) |kv| {
+                    const k = kv.key_ptr.*;
+                    if (std.mem.eql(u8, k, enabled_key) or std.mem.eql(u8, k, disabled_key)) continue;
+                    try root.put(allocator, k, kv.value_ptr.*);
+                }
+            }
+        }
+
+        for (new_enabled) |n| try enabled_arr.append(.{ .string = n });
+        for (new_disabled) |n| try disabled_arr.append(.{ .string = n });
+        if (enabled_arr.items.len > 0) try root.put(allocator, enabled_key, .{ .array = enabled_arr });
+        if (disabled_arr.items.len > 0) try root.put(allocator, disabled_key, .{ .array = disabled_arr });
+
+        var out = std_io.StringBuilder.init(allocator);
+        defer out.deinit();
+        try std.json.Stringify.value(std.json.Value{ .object = root }, .{ .whitespace = .indent_2 }, out.writer());
+        try out.writer().writeByte('\n');
+
+        try paths.ensureDir(std.fs.path.dirname(path) orelse return error.InvalidPath);
+        try writeAtomic(allocator, path, out.items());
+    }
+};
+
+fn writeAtomic(allocator: std.mem.Allocator, path: []const u8, data: []const u8) !void {
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ path, clock.nowNanos() });
+    defer allocator.free(tmp_path);
+    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
+
+    {
+        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{
+            .truncate = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, data);
+        file.sync(rt.io) catch {};
+    }
+    try std.Io.Dir.renameAbsolute(tmp_path, path, rt.io);
+}
+
 // ----------------------------------------------------------------------------
 // Tests
 // ----------------------------------------------------------------------------
@@ -613,4 +832,63 @@ fn findByName(servers: []mcp_config.ServerConfig, name: []const u8) ?*mcp_config
         if (std.mem.eql(u8, s.name, name)) return s;
     }
     return null;
+}
+
+test "mcp-ide-04: setProjectServerChoice records approve, then reject, in local settings" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(cwd);
+
+    try setProjectServerChoice(allocator, cwd, "repo", .approve);
+    {
+        var loaded = try loadProjectApprovalSettings(allocator, cwd);
+        defer loaded.deinit(allocator);
+        const view = loaded.view();
+        try testing.expectEqual(ProjectServerStatus.approved, getProjectMcpServerStatus("repo", &view, .interactive));
+    }
+
+    // Reversing the decision moves the name between lists rather than leaving
+    // it in both (where "disabled wins" would silently override an approval).
+    try setProjectServerChoice(allocator, cwd, "repo", .reject);
+    {
+        var loaded = try loadProjectApprovalSettings(allocator, cwd);
+        defer loaded.deinit(allocator);
+        const view = loaded.view();
+        try testing.expectEqual(@as(usize, 0), view.enabled_mcpjson_servers.len);
+        try testing.expectEqual(ProjectServerStatus.rejected, getProjectMcpServerStatus("repo", &view, .non_interactive));
+    }
+}
+
+test "mcp-ide-04: resetProjectChoices clears both lists and preserves unrelated settings" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(cwd);
+
+    // An unrelated key already in the file must survive the rewrite.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.local.json",
+        .data = "{\"model\":\"opus\"}",
+    });
+
+    try setProjectServerChoice(allocator, cwd, "yes", .approve);
+    try setProjectServerChoice(allocator, cwd, "no", .reject);
+
+    try testing.expectEqual(@as(usize, 2), try resetProjectChoices(allocator, cwd));
+
+    var loaded = try loadProjectApprovalSettings(allocator, cwd);
+    defer loaded.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), loaded.enabled_mcpjson_servers.len);
+    try testing.expectEqual(@as(usize, 0), loaded.disabled_mcpjson_servers.len);
+
+    const bytes = try tmp.dir.readFileAlloc(rt.io, ".claude/settings.local.json", allocator, .limited(64 * 1024));
+    defer allocator.free(bytes);
+    try testing.expect(std.mem.indexOf(u8, bytes, "\"opus\"") != null);
+
+    // A second reset has nothing left to clear.
+    try testing.expectEqual(@as(usize, 0), try resetProjectChoices(allocator, cwd));
 }

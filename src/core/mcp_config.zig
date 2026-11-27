@@ -1012,7 +1012,47 @@ pub const MergeInput = struct {
     /// win; between two plugins the first-loaded wins. Mirrors
     /// `dedupPluginMcpServers` (`services/mcp/config.ts:223-266`).
     dedup_plugins: bool = false,
+    /// mcp-ide-03: optional out-parameter. When non-null, `finishMerged`
+    /// appends one entry per server REMOVED by the policy or approval filters,
+    /// so the caller can refuse that name at connect time with an accurate
+    /// reason instead of treating it as "not configured" (or, worse, falling
+    /// back to an unpoliced path). The caller owns the list and every
+    /// `DroppedServer.name` appended to it.
+    dropped_out: ?*std.array_list.Managed(DroppedServer) = null,
 };
+
+/// Why the scoped-config merge removed a server (mcp-ide-03 / mcp-ide-04).
+pub const DropReason = enum {
+    /// Refused by the enterprise allow/deny policy (`allowedMcpServers` /
+    /// `deniedMcpServers`).
+    policy,
+    /// A project `.mcp.json` server awaiting the operator's approval.
+    pending_approval,
+    /// Explicitly rejected (`disabledMcpjsonServers`) or disabled
+    /// (`disabledMcpServers`).
+    rejected_or_disabled,
+
+    pub fn describe(self: DropReason) []const u8 {
+        return switch (self) {
+            .policy => "blocked by enterprise policy",
+            .pending_approval => "pending approval",
+            .rejected_or_disabled => "disabled",
+        };
+    }
+};
+
+/// A server that was configured but deliberately not merged into the connectable
+/// set. `name` is owned by whoever owns the containing list.
+pub const DroppedServer = struct {
+    name: []u8,
+    reason: DropReason,
+};
+
+/// Free a `[]DroppedServer` (each name, then the backing slice).
+pub fn freeDroppedServers(allocator: std.mem.Allocator, list: []DroppedServer) void {
+    for (list) |d| allocator.free(d.name);
+    if (list.len > 0) allocator.free(list);
+}
 
 /// Inputs for the post-merge approval/disable filter (mcp-06). Borrows the
 /// project-approval and toggle settings (no ownership transfer); valid for the
@@ -1164,6 +1204,7 @@ fn finishMerged(
             filtered.blocked,
             "mcp server '{s}' blocked by enterprise policy",
         );
+        try recordDrops(allocator, input.dropped_out, filtered.blocked, .policy);
     }
 
     // 2. Per-project approval + enable/disable filter (mcp-06).
@@ -1176,16 +1217,58 @@ fn finishMerged(
             ap.mode,
         );
         defer drop.deinit(allocator);
-        try appendDropWarnings(
-            allocator,
-            &result,
-            .project,
-            drop.dropped,
-            "mcp server '{s}' not approved or disabled; not connecting",
-        );
+        // mcp-ide-04: "pending approval" and "you turned this off" are very
+        // different operator situations, and the old single message said
+        // neither clearly. Split them, and in the pending case name the command
+        // that resolves it -- a server that silently fails to appear after this
+        // fix would otherwise look like a zcode bug. The status is recomputed
+        // from the name alone (it is a pure function of the settings + mode),
+        // since `filterProjectServers` has already freed the dropped configs.
+        for (drop.dropped) |name| {
+            const pending = mcp_approval.getProjectMcpServerStatus(
+                name,
+                ap.project_settings,
+                ap.mode,
+            ) == .pending;
+            const msg = if (pending)
+                try std.fmt.allocPrint(
+                    allocator,
+                    "mcp server '{s}' from .mcp.json is pending approval; not connecting (allow it with `zcode mcp approve {s}`)",
+                    .{ name, name },
+                )
+            else
+                try std.fmt.allocPrint(
+                    allocator,
+                    "mcp server '{s}' is disabled; not connecting",
+                    .{name},
+                );
+            try appendServerWarning(allocator, &result, .project, name, msg);
+            try recordDrops(
+                allocator,
+                input.dropped_out,
+                &.{name},
+                if (pending) .pending_approval else .rejected_or_disabled,
+            );
+        }
     }
 
     return result;
+}
+
+/// Append one `DroppedServer` per name to the caller's optional out-list. A
+/// no-op when the caller did not ask for the drop record.
+fn recordDrops(
+    allocator: std.mem.Allocator,
+    out: ?*std.array_list.Managed(DroppedServer),
+    names: []const []const u8,
+    reason: DropReason,
+) !void {
+    const list = out orelse return;
+    for (names) |name| {
+        try list.ensureUnusedCapacity(1);
+        const owned = try allocator.dupe(u8, name);
+        list.appendAssumeCapacity(.{ .name = owned, .reason = reason });
+    }
 }
 
 /// Append one `warning`-severity `ValidationError` per dropped server name,
@@ -1218,6 +1301,40 @@ fn appendDropWarnings(
             .severity = .warning,
         });
     }
+    // The old errors backing slice has been element-wise moved into `errs`.
+    if (result.errors.len > 0) allocator.free(result.errors);
+    result.errors = try errs.toOwnedSlice();
+}
+
+/// Append one `warning`-severity `ValidationError` for `name` carrying an
+/// already-formatted `msg` (ownership of which transfers to the error list).
+/// Used where the message is not a single uniform format string over the whole
+/// dropped set.
+fn appendServerWarning(
+    allocator: std.mem.Allocator,
+    result: *ParseResult,
+    scope: ConfigScope,
+    name: []const u8,
+    msg: []u8,
+) !void {
+    errdefer allocator.free(msg);
+
+    var errs = std.array_list.Managed(ValidationError).init(allocator);
+    errdefer {
+        for (errs.items) |*e| e.deinit(allocator);
+        errs.deinit();
+    }
+    for (result.errors) |e| try errs.append(e);
+
+    const owned_name = try allocator.dupe(u8, name);
+    errdefer allocator.free(owned_name);
+    try errs.append(.{
+        .scope = scope,
+        .server_name = owned_name,
+        .message = msg,
+        .severity = .warning,
+    });
+
     // The old errors backing slice has been element-wise moved into `errs`.
     if (result.errors.len > 0) allocator.free(result.errors);
     result.errors = try errs.toOwnedSlice();
