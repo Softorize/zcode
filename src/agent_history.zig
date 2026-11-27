@@ -2054,6 +2054,10 @@ pub fn forkSessionImpl(
     return message;
 }
 
+/// `workspace_restored_out`, when given, reports whether the working tree was
+/// actually rolled back (repl-slash-05). It is false for a checkpoint that
+/// carries no workspace capture: the conversation is restored, the tree is
+/// untouched, and the caller must say so rather than claim a code restore.
 pub fn restoreCheckpointImpl(
     allocator: std.mem.Allocator,
     store: *session_store.Store,
@@ -2062,6 +2066,7 @@ pub fn restoreCheckpointImpl(
     history: *History,
     snapshot: *@import("core/types.zig").SessionSnapshot,
     checkpoint_id: ?[]const u8,
+    workspace_restored_out: ?*bool,
 ) ![]u8 {
     var restored = try session_bundles.undoToCheckpoint(
         allocator,
@@ -2071,6 +2076,7 @@ pub fn restoreCheckpointImpl(
         checkpoint_id,
     );
     defer restored.deinit(allocator);
+    if (workspace_restored_out) |out| out.* = restored.workspace_restored;
 
     var loaded = try store.load(restored.session_id);
     defer loaded.deinit(allocator);

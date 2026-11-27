@@ -17,6 +17,14 @@ const env_mod = @import("../core/env.zig");
 const env_validation = @import("../core/env_validation.zig");
 const config_mod = @import("../core/config.zig");
 const tmux_socket = @import("../core/tmux_socket.zig");
+const streaming_child = @import("../core/streaming_child.zig");
+
+/// reliability-06: the cancel probe handed to `streaming_child`. Reads the
+/// same `cancel_requested` flag the spinner thread sets on Esc-Esc / Ctrl+C,
+/// which is what already made cancellation work during a *model* call.
+fn shellCancelRequested(_: ?*anyopaque) bool {
+    return http_common.isCancelRequested();
+}
 
 /// Settings-sourced env pairs (settings-02) applied to spawned tools before
 /// the session env. Borrowed; the backing slices outlive the plan (they live
@@ -240,12 +248,16 @@ pub fn runWithSnapshotAndEnv(
     var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, settings_env);
     defer plan.deinit(allocator);
 
-    // The pre-0.16 impl wrapped a long-poll select() so the user could
-    // Ctrl-C a runaway shell tool from the REPL. std.process.run is now
-    // a single blocking call with a kernel-enforced timeout; mid-call
-    // user-cancel is gone but the timeout still bounds the wait. The
-    // `cancelled` branch below stays as the extension point for when
-    // we re-thread an interrupt path through std.Io.
+    // reliability-06: the interrupt path, restored. This used to be a single
+    // blocking `std.process.run` with only a kernel timeout, so a model that
+    // asked for `timeout_seconds: 3600` parked the REPL's one thread for an
+    // hour: no repaint, no Esc, nothing to do but kill zcode (which, before
+    // reliability-03, also left the terminal in raw mode). `streaming_child`
+    // spawns into its own process group and polls, checking
+    // `http_common.isCancelRequested` -- the same flag the spinner thread sets
+    // on Esc-Esc / Ctrl+C, which already worked during a model call -- so a
+    // runaway shell tool is now interruptible, its descendants die with it,
+    // and whatever it printed first is still returned.
     const timeout_ns: u64 = @as(u64, effective_timeout_seconds) * std.time.ns_per_s;
     // Non-interactive bash must not hang waiting on a TTY. `std.process.run`
     // always points the child's stdin at /dev/null (process.zig:506), which
@@ -262,12 +274,12 @@ pub fn runWithSnapshotAndEnv(
     // cap is at most BASH_MAX_OUTPUT_UPPER) so a runaway command cannot
     // exhaust memory.
     const capture_ceiling = max_output_bytes + 64 * 1024;
-    var run_opts: std.process.RunOptions = .{
+    var run_opts: streaming_child.Options = .{
         .argv = plan.argv,
-        .cwd = .{ .path = plan.child_cwd },
-        .stdout_limit = .limited(capture_ceiling),
-        .stderr_limit = .limited(capture_ceiling),
-        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = timeout_ns }, .clock = .awake } },
+        .cwd = plan.child_cwd,
+        .max_bytes = capture_ceiling,
+        .timeout_ns = timeout_ns,
+        .cancel = shellCancelRequested,
     };
     if (plan.env_map) |*env_map| run_opts.environ_map = env_map;
 
@@ -277,22 +289,19 @@ pub fn runWithSnapshotAndEnv(
     defer stderr.deinit(allocator);
 
     var timed_out = false;
-    const cancelled = false;
+    var cancelled = false;
     var term: std.process.Child.Term = .{ .signal = std.posix.SIG.TERM };
-    const result = std.process.run(allocator, rt.io, run_opts) catch |err| switch (err) {
-        error.Timeout => blk: {
-            timed_out = true;
-            break :blk null;
-        },
-        error.StreamTooLong => null,
-        else => return err,
-    };
-    if (result) |r| {
-        defer allocator.free(r.stdout);
-        defer allocator.free(r.stderr);
-        try stdout.appendSlice(allocator, r.stdout);
-        try stderr.appendSlice(allocator, r.stderr);
-        term = r.term;
+    {
+        var result = try streaming_child.run(allocator, run_opts);
+        defer result.deinit(allocator);
+        try stdout.appendSlice(allocator, result.stdout);
+        try stderr.appendSlice(allocator, result.stderr);
+        term = result.term;
+        switch (result.outcome) {
+            .exited => {},
+            .timed_out => timed_out = true,
+            .cancelled => cancelled = true,
+        }
     }
 
     var out = std_io.StringBuilder.init(allocator);
@@ -1493,6 +1502,44 @@ test "shell run truncates long stdout with a lines-truncated note" {
     try testing.expect(std.mem.indexOf(u8, result, "lines truncated") != null);
     try testing.expect(std.mem.indexOf(u8, result, "\"output_truncated\":true") != null);
     try testing.expect(std.mem.indexOf(u8, result, "\"truncated_lines\":") != null);
+}
+
+test "reliability-06: a cancel terminates a long-running shell tool instead of blocking on it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const started = clock.nowNanos();
+    // Arm the same flag the spinner thread sets on Esc-Esc / Ctrl+C. Set
+    // directly rather than via requestCancel so the cancel *reason* global is
+    // left alone for other tests.
+    http_common.cancel_requested.store(true, .release);
+    defer http_common.beginNewRequest();
+
+    // A 600s sleep with a 600s timeout: before this, the call blocked for the
+    // full ten minutes with no way out.
+    const result = try run(testing.allocator, ".", "sleep 600", 600, "danger-full-access");
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "[cancelled by user]") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"cancelled\":true") != null);
+
+    const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 30_000);
+}
+
+test "reliability-06: a command that outruns its timeout is terminated and reported" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    http_common.beginNewRequest();
+    const started = clock.nowNanos();
+    // 1s is the floor `effective_timeout_seconds` clamps to.
+    const result = try run(testing.allocator, ".", "sleep 600", 1, "danger-full-access");
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "[timeout=1s]") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"timed_out\":true") != null);
+
+    const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 30_000);
 }
 
 test "envKeyLooksSensitive flags common secret patterns" {

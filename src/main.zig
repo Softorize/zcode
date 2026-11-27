@@ -4,6 +4,9 @@ const std_io = @import("core/std_io.zig");
 const rt = @import("zcode_runtime");
 const build_options = @import("build_options");
 const log_runtime = @import("core/log_runtime.zig");
+const term_restore = @import("core/term_restore.zig");
+const streaming_child = @import("core/streaming_child.zig");
+const http_common = @import("providers/common.zig");
 
 /// Install our runtime-configurable log function so `--log-level`
 /// and `--log-format` can redirect std.log output at startup without
@@ -375,22 +378,154 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     if (@import("builtin").os.tag == .windows) {
         std.process.exit(128);
     }
-    // Only emit ANSI restore when stderr is a real terminal. Emitting
-    // escape codes to a CI log or file would pollute the record with
-    // garbage that looks like output corruption on re-read.
-    // 0.16 dropped std.posix.isatty; call libc directly (we link libc).
-    if (std.c.isatty(std.posix.STDERR_FILENO) != 0) {
-        const restore = "\x1b[?25h" ++ // show cursor
-            "\x1b[0m" ++ // reset attributes
-            "\x1b[?1049l"; // leave alt screen
-        _ = std.c.write(std.posix.STDERR_FILENO, restore.ptr, restore.len);
-    }
+    // reliability-03: the full restore -- `tcsetattr` back to the saved
+    // termios plus the reset string for mouse reporting, bracketed paste,
+    // the alt screen, the cursor, SGR attributes and the Kitty keyboard
+    // protocol. It used to emit only cursor/attributes/alt-screen, which
+    // left the inheriting shell with ECHO and ICANON off. Everything
+    // `term_restore.restore` does is async-signal-safe (tcsetattr + write)
+    // and it is a no-op when stderr/stdout is not a tty, so a CI log never
+    // gets escape garbage.
+    term_restore.restore();
+    // A Ctrl+C that lands during a tool call leaves the tracked child (the
+    // shell/curl this process spawned) running once we exit; SIGTERM it on
+    // the way out. `kill` is async-signal-safe. The MCP/LSP registries are
+    // NOT reachable from here (draining them allocates), so long-lived
+    // stdio servers are still re-parented to init on a hard signal.
+    http_common.killActiveChild();
+    // Same for a shell tool / `!cmd` child: it runs in its own process group
+    // (so a cancel can take its whole tree down), which also means the tty's
+    // Ctrl+C never reaches it. Take the group with us.
+    streaming_child.killActiveGroup();
     // Exit via the default signal action would be cleaner (preserves
     // WIFSIGNALED for parent shells), but that requires un-installing
     // the handler and re-raising - enough complexity that a direct
     // exit with the conventional code is preferable here.
     std.process.exit(@intCast(128 + @as(u8, @intCast(@backingInt(signo) & 0xff))));
 }
+
+/// The fault signals this process installs a terminal-restoring handler for.
+/// SEGV/ILL/BUS/FPE are the ones `std.debug` also owns whenever
+/// `runtime_safety` is on -- which includes the shipped `-Doptimize=ReleaseSafe`
+/// build -- so the previous action for each is captured and chained back to.
+const fault_signals = [_]std.posix.SIG{
+    std.posix.SIG.SEGV,
+    std.posix.SIG.BUS,
+    std.posix.SIG.ILL,
+    std.posix.SIG.ABRT,
+    std.posix.SIG.FPE,
+};
+
+/// The disposition each entry of `fault_signals` had before
+/// `installInterruptHandlers` replaced it. Written once, before the handlers
+/// go in, and read only from inside a handler.
+var prev_fault_actions: [fault_signals.len]std.posix.Sigaction = undefined;
+var prev_fault_actions_captured: bool = false;
+
+fn faultSignalIndex(signo: std.posix.SIG) ?usize {
+    for (fault_signals, 0..) |candidate, idx| {
+        if (@backingInt(candidate) == @backingInt(signo)) return idx;
+    }
+    return null;
+}
+
+/// The default (`SIG_DFL`) disposition, as an action to install.
+fn defaultFaultAction() std.posix.Sigaction {
+    return .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+}
+
+/// The action the one-shot fault handler installs before returning, so the
+/// re-triggered fault is handled by whoever should have had it.
+///
+/// A real handler owned the signal before us -- in a `runtime_safety` build
+/// that is `std.debug`'s segfault reporter, whose "Segmentation fault at
+/// address ..." message plus stack trace is the whole diagnostic -- so put it
+/// back and the fault lands there. `SIG_DFL` and `SIG_IGN` both hand over to
+/// `SIG_DFL`: that is the core dump and `WIFSIGNALED` status the process would
+/// have had without us, and re-installing `SIG_IGN` on a synchronous fault
+/// would spin on the faulting instruction forever.
+///
+/// Installing explicitly rather than relying on `SA_RESETHAND` having already
+/// done it: Darwin does not even report the flag back through `sigaction`, and
+/// correctness here should not rest on a flag whose effect cannot be observed.
+fn faultHandoffAction(prev: std.posix.Sigaction) std.posix.Sigaction {
+    const handler = prev.handler.handler;
+    if (handler == std.posix.SIG.DFL or handler == std.posix.SIG.IGN) return defaultFaultAction();
+    return prev;
+}
+
+/// The action `installFaultHandlers` installs. `SA_RESETHAND` keeps it
+/// one-shot so a fault *inside* the handler cannot loop; `SA_ONSTACK` lets it
+/// run on the alternate signal stack when one is configured, which is the only
+/// way a stack-overflow SIGSEGV can reach it at all.
+fn faultSigaction() std.posix.Sigaction {
+    return .{
+        .handler = .{ .handler = restoreTermAndReraise },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESETHAND | std.posix.SA.ONSTACK,
+    };
+}
+
+/// reliability-03: a crash is the worst case for terminal state -- `defer`s do
+/// not run, so nothing un-does raw mode. Restore first, then let the fault
+/// happen again so the crash reporting, the core dump and the `WIFSIGNALED`
+/// exit status are all exactly what they would have been.
+///
+/// What used to be here was a `raise` followed by `std.process.exit`, which
+/// destroyed both crash paths it claimed to preserve: `raise` inside the
+/// handler only marks the signal pending (it is blocked for the duration of
+/// the handler without `SA_NODEFER`) and the `exit` then terminated the process
+/// before delivery, so the shell saw a normal exit with status 128+n and no
+/// core file -- and because this handler had replaced `std.debug`'s, the
+/// "Segmentation fault at address ..." message and stack trace were gone too.
+///
+/// What it does instead: restore the terminal, hand the signal back to
+/// whoever owned it, and RETURN. Returning re-executes the faulting
+/// instruction with the handed-back action in place, so the fault is reported
+/// with its real siginfo. Measured on macOS against a null dereference in a
+/// ReleaseSafe build, this reproduces the un-instrumented
+/// crash byte for byte -- same "Segmentation fault at address 0x8", same
+/// faulting frame in the trace, same exit status -- and with no previous owner
+/// the process dies by the signal itself (status 139, core dump per `ulimit`).
+///
+/// An explicit unblock-and-`raise` from inside the handler was tried and is
+/// worse: the report then carries the re-raise's siginfo (address 0x0, a trace
+/// rooted in `pthread_kill`/`__sigtramp`) and the stack walk through the nested
+/// signal frame spins instead of finishing.
+///
+/// The one behaviour difference: a fault signal delivered by hand
+/// (`kill -SEGV`) interrupts nothing, so returning resumes normally and the
+/// process survives that first one. The handed-back action takes the next.
+/// `abort()` is unaffected -- libc re-raises SIGABRT itself once a handler
+/// returns.
+fn restoreTermAndReraise(signo: std.posix.SIG) callconv(.c) void {
+    term_restore.restore();
+    if (@import("builtin").os.tag == .windows) return;
+    handOffFaultSignal(signo);
+}
+
+/// Install the action that should handle `signo` from here on. Split out of
+/// the handler so a test can exercise the hand-back without going through
+/// `term_restore`.
+fn handOffFaultSignal(signo: std.posix.SIG) void {
+    const idx = if (prev_fault_actions_captured) faultSignalIndex(signo) else null;
+    const handoff = if (idx) |i| faultHandoffAction(prev_fault_actions[i]) else defaultFaultAction();
+    std.posix.sigaction(signo, &handoff, null);
+}
+
+/// reliability-03: a Zig panic also skips every `defer`. Put the terminal back
+/// before the default panic handler prints the trace, so the trace is readable
+/// and the shell that gets the tty afterwards is usable.
+fn restoreTermAndPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    term_restore.restore();
+    std.debug.defaultPanic(msg, first_trace_addr);
+}
+
+pub const panic = std.debug.FullPanic(restoreTermAndPanic);
 
 fn installInterruptHandlers() void {
     if (@import("builtin").os.tag == .windows) return;
@@ -417,6 +552,29 @@ fn installInterruptHandlers() void {
     // Route to restoreTermAndExit so a Ctrl+\ on a stuck REPL
     // leaves the terminal in a usable state.
     std.posix.sigaction(std.posix.SIG.QUIT, &act, null);
+
+    // reliability-03: the fault signals. Nothing used to cover an abnormal
+    // exit at all -- a SIGSEGV/SIGBUS/SIGILL/SIGABRT/SIGFPE inside a
+    // fullscreen session wrecked the terminal with no restore whatsoever.
+    // SA_RESETHAND makes each one-shot, so a fault *inside* the handler takes
+    // the default action instead of looping; SA_ONSTACK lets the handler run
+    // on the alternate signal stack when one is configured, which is the only
+    // way a stack-overflow SIGSEGV can reach it at all.
+    //
+    // The third argument captures what owned each signal before us -- in a
+    // `runtime_safety` build (Debug AND the shipped ReleaseSafe) that is
+    // `std.debug`'s segfault reporter -- so `restoreTermAndReraise` can hand
+    // the fault back to it instead of silently swallowing the trace.
+    installFaultHandlers();
+}
+
+fn installFaultHandlers() void {
+    if (@import("builtin").os.tag == .windows) return;
+    const fault_act = faultSigaction();
+    for (fault_signals, 0..) |signo, idx| {
+        std.posix.sigaction(signo, &fault_act, &prev_fault_actions[idx]);
+    }
+    prev_fault_actions_captured = true;
 }
 
 /// cli-flags-06: read every `--mcp-config <configs...>` entry (each already
@@ -2746,4 +2904,96 @@ test "cli-headless-02: resume notices leave stdout to the NDJSON under every SDK
     try testing.expect(json_notices.to_stderr);
     const text_notices = NoticeWriter{ .to_stderr = noticesGoToStderr(.{ .output_format = .text, .input_format = .text }) };
     try testing.expect(!text_notices.to_stderr);
+}
+
+/// A stand-in for the crash reporter `std.debug` installs whenever
+/// `runtime_safety` is on. Never actually invoked: the test only checks that
+/// its disposition survives `installFaultHandlers` and is put back by the
+/// handler.
+fn faultChainTestHandler(_: std.posix.SIG) callconv(.c) void {}
+
+// reliability-03 (reviewer follow-up): the fault handler used to re-raise with
+// the signal still blocked and then call `std.process.exit`, so the process
+// died by exit(128+n) with no core dump -- and it overwrote `std.debug`'s
+// SEGV/ILL/BUS/FPE handler outright, losing the "Segmentation fault at
+// address ..." message and the stack trace in Debug AND in the shipped
+// ReleaseSafe build.
+test "reliability-03: a fault signal is handed back to its previous owner" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    // Leave this process's own dispositions exactly as they were found.
+    var saved: [fault_signals.len]std.posix.Sigaction = undefined;
+    for (fault_signals, 0..) |signo, idx| std.posix.sigaction(signo, null, &saved[idx]);
+    const saved_captured = prev_fault_actions_captured;
+    defer {
+        for (fault_signals, 0..) |signo, idx| std.posix.sigaction(signo, &saved[idx], null);
+        prev_fault_actions_captured = saved_captured;
+    }
+
+    // Stand in for std.debug's reporter so the assertion does not depend on
+    // which build mode the test runs in.
+    const owner = std.posix.Sigaction{
+        .handler = .{ .handler = faultChainTestHandler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.SEGV, &owner, null);
+
+    installFaultHandlers();
+    try testing.expect(prev_fault_actions_captured);
+
+    // The previous owner was captured, not discarded...
+    const segv_idx = faultSignalIndex(std.posix.SIG.SEGV).?;
+    try testing.expect(prev_fault_actions[segv_idx].handler.handler == @as(
+        ?std.posix.Sigaction.handler_fn,
+        faultChainTestHandler,
+    ));
+    try testing.expect(faultHandoffAction(prev_fault_actions[segv_idx]).handler.handler == @as(
+        ?std.posix.Sigaction.handler_fn,
+        faultChainTestHandler,
+    ));
+
+    // ...the handler goes in one-shot and on the alternate stack. Asserted on
+    // the action we pass to `sigaction`, because Darwin does not report
+    // SA_RESETHAND back through the `oact` argument.
+    try testing.expect(faultSigaction().flags & std.posix.SA.RESETHAND != 0);
+    try testing.expect(faultSigaction().flags & std.posix.SA.ONSTACK != 0);
+
+    // ...and the hand-back puts the real crash reporter in charge again, so
+    // the re-executed faulting instruction lands in it instead of in a
+    // `process.exit`.
+    handOffFaultSignal(std.posix.SIG.SEGV);
+    var after: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.SEGV, null, &after);
+    try testing.expect(after.handler.handler == @as(
+        ?std.posix.Sigaction.handler_fn,
+        faultChainTestHandler,
+    ));
+
+    // SIG_DFL / SIG_IGN both hand over to SIG_DFL -- the core dump and
+    // WIFSIGNALED status the process would have had without us. Re-installing
+    // SIG_IGN on a synchronous fault would spin on the faulting instruction
+    // forever.
+    var plain = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    try testing.expect(faultHandoffAction(plain).handler.handler == std.posix.SIG.DFL);
+    plain.handler = .{ .handler = std.posix.SIG.IGN };
+    try testing.expect(faultHandoffAction(plain).handler.handler == std.posix.SIG.DFL);
+
+    // A fault signal nobody owned before hands over to SIG_DFL too, even
+    // without a capture (the handler must never leave itself installed).
+    prev_fault_actions_captured = false;
+    const bus_act = faultSigaction();
+    std.posix.sigaction(std.posix.SIG.BUS, &bus_act, null);
+    handOffFaultSignal(std.posix.SIG.BUS);
+    var bus_after: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.BUS, null, &bus_after);
+    try testing.expect(bus_after.handler.handler == std.posix.SIG.DFL);
+
+    // Every signal the installer covers must be resolvable by the handler.
+    for (fault_signals) |signo| try testing.expect(faultSignalIndex(signo) != null);
+    try testing.expect(faultSignalIndex(std.posix.SIG.INT) == null);
 }

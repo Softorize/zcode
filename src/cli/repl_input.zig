@@ -5,6 +5,8 @@ const keybindings = @import("keybindings.zig");
 const removed_commands = @import("../core/removed_commands.zig");
 const terminal_response = @import("../core/terminal_response.zig");
 const terminal_caps = @import("../core/terminal_caps.zig");
+const term_restore = @import("../core/term_restore.zig");
+const repl_help = @import("repl_help.zig");
 
 pub const TerminalRawMode = struct {
     enabled: bool = false,
@@ -33,6 +35,11 @@ pub const TerminalRawMode = struct {
 
         std.posix.tcsetattr(fd, .NOW, raw) catch return;
         self.enabled = true;
+        // reliability-03: publish the pre-raw termios to process scope so the
+        // signal / panic / fault handlers in main.zig can put the terminal
+        // back. `self.saved` lives in repl.run's frame and is unreachable
+        // from a handler.
+        term_restore.remember(fd, current);
         const stdout_h = std.Io.File.stdout().handle;
         // Enable Kitty keyboard protocol (level 1: disambiguate keys)
         // so Shift+Enter, Shift+Tab send explicit CSI sequences with modifier info
@@ -70,8 +77,15 @@ pub const TerminalRawMode = struct {
         // shell prompt as literal text like `ghostty 1.3.1`, and leaves them in
         // the shell's line buffer as if they had been typed.
         drainPendingInput(fd);
+        // repl-slash-04: type-ahead captured by the `!cmd` probe belongs to the
+        // prompt that is going away with the raw mode; dropping it here matches
+        // what `drainPendingInput` does to the tty's own buffer.
+        clearPushBack();
         std.posix.tcsetattr(fd, .NOW, self.saved) catch {};
         self.enabled = false;
+        // reliability-03: the tty is the user's again -- a later signal must
+        // not re-apply a now-stale termios over it.
+        term_restore.forget();
     }
 };
 
@@ -330,6 +344,10 @@ fn storePendingPromptChord(existing: ?[]const u8, chord: []const u8) bool {
 fn fallbackEventForChord(chord: []const u8) InputEvent {
     if (std.mem.eql(u8, chord, "enter")) return .submit;
     if (std.mem.eql(u8, chord, "shift+enter")) return .insert_newline;
+    // repl-slash-02: Ctrl+J is the one newline key that needs no terminal
+    // support at all (it is a bare LF byte), so it is the documented default
+    // for "insert newline" and must never submit.
+    if (std.mem.eql(u8, chord, "ctrl+j")) return .insert_newline;
     if (std.mem.eql(u8, chord, "escape")) return .escape;
     if (std.mem.eql(u8, chord, "backspace")) return .backspace;
     if (std.mem.eql(u8, chord, "up")) return .history_prev;
@@ -715,7 +733,49 @@ fn debugInputLog() ?std.Io.File {
     return debug_input_log;
 }
 
+/// repl-slash-04: bytes read off the tty by something other than the input
+/// loop (the `!cmd` interrupt probe) and handed back so the next `readOneByte`
+/// sees them. Without this, every keystroke typed while a `!cmd` ran -- the
+/// whole next prompt, if the user types ahead -- was read by the probe and
+/// dropped on the floor. Bounded: a terminal streaming input forever must not
+/// grow this without limit, and past the cap the oldest surplus is what gets
+/// lost rather than the newest.
+var pushback_buf: [512]u8 = undefined;
+var pushback_len: usize = 0;
+var pushback_pos: usize = 0;
+
+/// Queue `bytes` to be returned by the next `readOneByte` calls, in order.
+pub fn pushBackBytes(bytes: []const u8) void {
+    // Compact first: anything already consumed is free space.
+    if (pushback_pos > 0) {
+        const remaining = pushback_len - pushback_pos;
+        std.mem.copyForwards(u8, pushback_buf[0..remaining], pushback_buf[pushback_pos..pushback_len]);
+        pushback_len = remaining;
+        pushback_pos = 0;
+    }
+    const room = pushback_buf.len - pushback_len;
+    const take = @min(room, bytes.len);
+    if (take == 0) return;
+    @memcpy(pushback_buf[pushback_len..][0..take], bytes[0..take]);
+    pushback_len += take;
+}
+
+pub fn pendingPushBack() []const u8 {
+    return pushback_buf[pushback_pos..pushback_len];
+}
+
+pub fn clearPushBack() void {
+    pushback_len = 0;
+    pushback_pos = 0;
+}
+
 pub fn readOneByte(fd: std.posix.fd_t) !u8 {
+    if (pushback_pos < pushback_len) {
+        const byte = pushback_buf[pushback_pos];
+        pushback_pos += 1;
+        if (pushback_pos == pushback_len) clearPushBack();
+        return byte;
+    }
     var byte: [1]u8 = undefined;
     while (true) {
         const n = std.posix.read(fd, &byte) catch |err| switch (err) {
@@ -1107,6 +1167,11 @@ fn parseEscapeSequenceCursorInternal(
                 if (key.mods > 1) {
                     return resolvePromptBinding(bindings, prompt_context, attachment_active, "shift+enter", .insert_newline);
                 }
+                // repl-slash-02: an unmodified LF keypress is Ctrl+J, not
+                // Enter -- same split as the raw-byte path above.
+                if (key.codepoint == 10) {
+                    return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+j", .insert_newline);
+                }
                 return resolvePromptBinding(bindings, prompt_context, attachment_active, "enter", .submit);
             }
             if (key.codepoint == 27) return resolvePromptBinding(bindings, prompt_context, attachment_active, "escape", .interrupt);
@@ -1223,7 +1288,14 @@ pub fn readFullScreenInputEventCursorWithBindings(
     const ch = try readOneByte(fd);
 
     switch (ch) {
-        '\r', '\n' => return resolvePromptBinding(bindings, prompt_context, attachment_active, "enter", .submit),
+        // repl-slash-02: CR is Enter (raw mode clears ICRNL, so Enter always
+        // arrives as 0x0D). A bare LF is Ctrl+J, which used to be swallowed by
+        // this arm: it submitted the half-written prompt and could not even be
+        // rebound, because the byte resolved under the chord name "enter". It
+        // now resolves as "ctrl+j" and inserts a newline -- the one multiline
+        // key that works in every terminal with no configuration.
+        '\r' => return resolvePromptBinding(bindings, prompt_context, attachment_active, "enter", .submit),
+        '\n' => return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+j", .insert_newline),
         '\t' => return resolvePromptBinding(bindings, prompt_context, attachment_active, "tab", .autocomplete),
         0x7f, 0x08 => return resolvePromptBinding(bindings, prompt_context, attachment_active, "backspace", .backspace),
         0x1b => return parseEscapeSequenceCursorInternal(fd, input_buf, cursor, bindings, prompt_context, attachment_active),
@@ -1279,6 +1351,35 @@ test "literal control bytes prefer enter tab and backspace over ctrl chords" {
     try testing.expectEqual(InputEvent.backspace, resolvePromptBinding(null, null, false, "backspace", .backspace));
     try testing.expectEqual(InputEvent.autocomplete, InputEvent.autocomplete);
     try testing.expectEqualStrings("ctrl+m", ctrlChord(13, &buf).?);
+}
+
+test "repl-slash-02: ctrl+j inserts a newline instead of submitting" {
+    // The raw LF byte (0x0A) used to resolve under the chord name "enter" and
+    // submit the half-written prompt, so a `\"ctrl+j\": \"chat:newline\"`
+    // entry in keybindings.json could never match either. Both halves are
+    // asserted here: the default fallback and the chord name the decoder now
+    // resolves the byte under.
+    try testing.expectEqual(InputEvent.insert_newline, fallbackEventForChord("ctrl+j"));
+    try testing.expectEqual(
+        InputEvent.insert_newline,
+        resolvePromptBinding(null, null, false, "ctrl+j", .insert_newline),
+    );
+    // Enter itself is unchanged.
+    try testing.expectEqual(InputEvent.submit, fallbackEventForChord("enter"));
+
+    // And a user binding on "ctrl+j" is now reachable, because the chord name
+    // is "ctrl+j" and not "enter".
+    var key_buf = [_]u8{ 'c', 't', 'r', 'l', '+', 'j' };
+    var entries = [_]keybindings.RuntimeBinding{.{
+        .context = .Chat,
+        .key = key_buf[0..],
+        .action = .chat_clear_line,
+    }};
+    const kb = keybindings.RuntimeKeybindings{ .entries = entries[0..], .owned = false };
+    try testing.expectEqual(
+        InputEvent.clear_line,
+        resolvePromptBinding(&kb, .Chat, false, "ctrl+j", .insert_newline),
+    );
 }
 
 test "confirm_cycle_mode binding resolves to toggle_permission_mode" {
@@ -1347,6 +1448,27 @@ pub fn deletePreviousWord(input_buf: *std_io.StringBuilder) void {
 }
 
 pub const slash_autocomplete_commands = [_][]const u8{
+    // repl-slash-03: commands that dispatch but have no row in the `/help`
+    // catalog, so `repl_help.builtin_slash_names` cannot find them. Listed
+    // here rather than added to the catalog, because adding them there would
+    // also change the model-facing "Available commands" prompt section --
+    // a separate decision from making them typeable.
+    "/undo",
+    "/stop",
+    "/loop",
+    "/checkpoint",
+    "/statusline",
+    "/bug",
+    "/import",
+    "/subtask",
+    "/background",
+    "/list-agents",
+    "/goal",
+    "/settings",
+    "/share",
+    "/recap",
+    "/btw",
+    "/output-style",
     "/help",
     "/exit",
     "/quit",
@@ -1510,6 +1632,56 @@ pub fn slashAutocompleteQuery(input_text: []const u8) ?[]const u8 {
     return input_text;
 }
 
+/// repl-slash-03: the builtin half of the "/" menu, in menu order.
+///
+/// `slash_autocomplete_commands` comes first because it is the curated table:
+/// it carries the subcommand completions ("/mode execution", "/advisor on",
+/// "/! ") that no single command name can express. Everything documented in
+/// the `/help` catalog follows, which is what closes the gap -- the curated
+/// literal had drifted ~36 working commands behind the dispatcher, so
+/// `/clear`, `/doctor`, `/usage`, `/permissions`, `/rewind` and `/export`
+/// dispatched fine but never appeared when you typed "/".
+const builtin_suggestion_tables = [_][]const []const u8{
+    &slash_autocomplete_commands,
+    repl_help.builtin_slash_names,
+};
+
+fn tableContainsCommand(table: []const []const u8, cmd: []const u8) bool {
+    for (table) |entry| {
+        if (std.mem.eql(u8, entry, cmd)) return true;
+    }
+    return false;
+}
+
+/// Single enumeration of the builtin suggestions matching `query`, shared by
+/// `collectSlashSuggestions` and `slashSuggestionAt` so the preview window and
+/// the index-addressed lookup can never disagree about ordering.
+const BuiltinSuggestionIter = struct {
+    query: []const u8,
+    table_idx: usize = 0,
+    entry_idx: usize = 0,
+
+    fn next(self: *BuiltinSuggestionIter) ?[]const u8 {
+        while (self.table_idx < builtin_suggestion_tables.len) {
+            const table = builtin_suggestion_tables[self.table_idx];
+            if (self.entry_idx >= table.len) {
+                self.table_idx += 1;
+                self.entry_idx = 0;
+                continue;
+            }
+            const cmd = table[self.entry_idx];
+            self.entry_idx += 1;
+            if (removed_commands.isRemoved(cmd)) continue; // PRD #534
+            if (!std.mem.startsWith(u8, cmd, self.query)) continue;
+            // Cross-table dedupe: the curated table wins, so "/mode" is
+            // listed once even though both tables name it.
+            if (self.table_idx > 0 and tableContainsCommand(builtin_suggestion_tables[0], cmd)) continue;
+            return cmd;
+        }
+        return null;
+    }
+};
+
 pub fn collectSlashSuggestions(input_text: []const u8) SlashSuggestions {
     const query = slashAutocompleteQuery(input_text) orelse return .{};
 
@@ -1517,9 +1689,8 @@ pub fn collectSlashSuggestions(input_text: []const u8) SlashSuggestions {
         .query = query,
     };
 
-    for (slash_autocomplete_commands) |cmd| {
-        if (removed_commands.isRemoved(cmd)) continue; // don't suggest removed commands (PRD #534)
-        if (!std.mem.startsWith(u8, cmd, query)) continue;
+    var it = BuiltinSuggestionIter{ .query = query };
+    while (it.next()) |cmd| {
         if (out.total_matches < out.matches.len) {
             out.matches[out.total_matches] = cmd;
         }
@@ -1529,13 +1700,32 @@ pub fn collectSlashSuggestions(input_text: []const u8) SlashSuggestions {
     return out;
 }
 
+/// repl-slash-03: every builtin suggestion matching `input_text`, in menu
+/// order, written into `out` and returned as the filled prefix.
+///
+/// `collectSlashSuggestions` caps at `MAX_SLASH_SUGGESTIONS` (5) because it
+/// feeds the one-line inline preview strip. The merged "/" menu ranks and
+/// scrolls its candidates, so feeding it that same five-entry window meant
+/// only the first five commands in table order were ever reachable there, no
+/// matter how complete the table was.
+pub fn collectAllSlashSuggestions(input_text: []const u8, out: [][]const u8) [][]const u8 {
+    const query = slashAutocompleteQuery(input_text) orelse return out[0..0];
+    var n: usize = 0;
+    var it = BuiltinSuggestionIter{ .query = query };
+    while (it.next()) |cmd| {
+        if (n >= out.len) break;
+        out[n] = cmd;
+        n += 1;
+    }
+    return out[0..n];
+}
+
 pub fn slashSuggestionAt(input_text: []const u8, match_index: usize) ?[]const u8 {
     const query = slashAutocompleteQuery(input_text) orelse return null;
 
     var seen: usize = 0;
-    for (slash_autocomplete_commands) |cmd| {
-        if (removed_commands.isRemoved(cmd)) continue; // skip removed commands (PRD #534)
-        if (!std.mem.startsWith(u8, cmd, query)) continue;
+    var it = BuiltinSuggestionIter{ .query = query };
+    while (it.next()) |cmd| {
         if (seen == match_index) return cmd;
         seen += 1;
     }
@@ -1745,6 +1935,56 @@ test "collectSlashSuggestions ignores multiline slash input" {
     const suggestions = collectSlashSuggestions("/help\nmore");
     try testing.expectEqual(@as(usize, 0), suggestions.total_matches);
     try testing.expectEqual(@as(usize, 0), suggestions.visibleCount());
+}
+
+test "repl-slash-03: the builtin menu offers every command that dispatches" {
+    // These 36 all have a real handler but were absent from the hand-
+    // maintained autocomplete literal, so typing "/" never revealed them.
+    const expected = [_][]const u8{
+        "/clear",         "/new",             "/resume",      "/commit",
+        "/pr",            "/diff",            "/copy",        "/undo",
+        "/stop",          "/loop",            "/effort",      "/usage",
+        "/doctor",        "/rewind",          "/checkpoint",  "/permissions",
+        "/statusline",    "/export",          "/keybindings", "/skills",
+        "/release-notes", "/feedback",        "/bug",         "/import",
+        "/subtask",       "/background",      "/list-agents", "/goal",
+        "/settings",      "/share",           "/recap",       "/btw",
+        "/pr-comments",   "/security-review", "/worktree",    "/output-style",
+    };
+
+    var buf: [512][]const u8 = undefined;
+    const all = collectAllSlashSuggestions("/", buf[0..]);
+    for (expected) |want| {
+        if (removed_commands.isRemoved(want)) continue;
+        var found = false;
+        for (all) |got| {
+            if (std.mem.eql(u8, got, want)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std.debug.print("\"{s}\" dispatches but is not suggested\n", .{want});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Sanity: the merged set is the union of both tables, not just one.
+    try testing.expect(all.len > slash_autocomplete_commands.len);
+}
+
+test "repl-slash-03: prefix queries reach past the five-entry preview window" {
+    // "/s" matches far more than MAX_SLASH_SUGGESTIONS builtins; the full
+    // collector must return them all so the ranked menu can pick.
+    var buf: [512][]const u8 = undefined;
+    const all = collectAllSlashSuggestions("/s", buf[0..]);
+    try testing.expect(all.len > MAX_SLASH_SUGGESTIONS);
+    for (all) |cmd| try testing.expect(std.mem.startsWith(u8, cmd, "/s"));
+
+    // Each entry appears exactly once even though both source tables name
+    // some of the same commands.
+    for (all, 0..) |a, i| {
+        for (all[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a, b));
+    }
 }
 
 test "slashSuggestionAt returns indexed match beyond preview window" {
