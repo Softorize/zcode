@@ -3,6 +3,7 @@ const comptime_str = @import("core/comptime_str.zig");
 const clock = @import("core/clock.zig");
 const std_io = @import("core/std_io.zig");
 const metrics = @import("core/metrics.zig");
+const audit_logger = @import("core/logger.zig");
 const telemetry_attributes = @import("core/telemetry_attributes.zig");
 
 const types = @import("core/types.zig");
@@ -2103,8 +2104,21 @@ fn runApprovedToolTrace(
 /// that a pathological argument blob cannot dominate the log.
 const audit_args_cap: usize = 4096;
 
+/// Cut at the cap, but never mid-codepoint: a fixed byte boundary turns a
+/// perfectly valid UTF-8 argument string into an invalid one, and
+/// `std.json` serialises an invalid `[]const u8` as an array of byte
+/// integers rather than a string -- which both defeats secret redaction
+/// and trips the audit logger's fail-closed privacy pass.
 fn truncateAuditArgs(args: []const u8) []const u8 {
-    return args[0..@min(args.len, audit_args_cap)];
+    return args[0..audit_logger.utf8TruncateLen(args, audit_args_cap)];
+}
+
+/// The `args` field exactly as it goes into an audit payload: capped on a
+/// codepoint boundary, then UTF-8-sanitised so the serialiser always
+/// emits a JSON string and both audit redactors can see it. Caller owns
+/// the result.
+fn auditArgsAlloc(allocator: std.mem.Allocator, args: []const u8) ![]u8 {
+    return audit_logger.sanitizeUtf8Alloc(allocator, truncateAuditArgs(args));
 }
 
 /// Hex SHA-256 of the full (untruncated) arguments, written into `buf`.
@@ -2173,6 +2187,16 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
 
     var args_digest_buf: [64]u8 = undefined;
     const args_digest = argsSha256Hex(trace.args, &args_digest_buf);
+    const audit_args = auditArgsAlloc(allocator, trace.args) catch {
+        std.log.warn("audit: failed to build tool_invocation payload (OOM)", .{});
+        return;
+    };
+    defer allocator.free(audit_args);
+    const audit_output = audit_logger.sanitizeUtf8Alloc(allocator, trace.output) catch {
+        std.log.warn("audit: failed to build tool_invocation payload (OOM)", .{});
+        return;
+    };
+    defer allocator.free(audit_output);
     const payload = std.fmt.allocPrint(
         allocator,
         "{f}",
@@ -2185,7 +2209,7 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
             // Capped, secret-redacted by the audit logger, and blanked
             // under privacy_redact_prompt_bodies (the `args` key is on
             // the redactor's list).
-            .args = truncateAuditArgs(trace.args),
+            .args = audit_args,
             .args_truncated = trace.args.len > audit_args_cap,
             // SHA-256 over the full arguments, so the digest is a real
             // commitment an auditor can check a candidate string
@@ -2196,7 +2220,7 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
             .start_ts = record.start_ts,
             .end_ts = record.end_ts,
             .exit_status = record.exit_status,
-            .output = trace.output,
+            .output = audit_output,
         }, .{})},
     ) catch {
         std.log.warn("audit: failed to build tool_invocation payload (OOM)", .{});
@@ -2240,7 +2264,9 @@ fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: type
     try w.objectField("args_hash");
     try w.write(record.args_hash);
     try w.objectField("args");
-    try w.write(truncateAuditArgs(trace.args));
+    const audit_args = try auditArgsAlloc(allocator, trace.args);
+    defer allocator.free(audit_args);
+    try w.write(audit_args);
     try w.objectField("args_truncated");
     try w.write(trace.args.len > audit_args_cap);
     var args_digest_buf: [64]u8 = undefined;
@@ -2253,7 +2279,9 @@ fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: type
     try w.objectField("exit_status");
     try w.write(record.exit_status);
     try w.objectField("output");
-    try w.write(trace.output);
+    const audit_output = try audit_logger.sanitizeUtf8Alloc(allocator, trace.output);
+    defer allocator.free(audit_output);
+    try w.write(audit_output);
     try w.endObject();
 
     return allocator.dupe(u8, out.written());
@@ -4361,6 +4389,40 @@ const containsIgnoreCase = parse_helpers.containsIgnoreCase;
 // --- Tests ---
 
 const testing = std.testing;
+
+test "enterprise-ops-002: the audit args field is always a valid UTF-8 string" {
+    // `truncateAuditArgs` used to cut at a fixed 4096-byte boundary, which
+    // manufactures invalid UTF-8 out of a perfectly valid argument string --
+    // and `std.json` serialises an invalid `[]const u8` as an array of byte
+    // integers rather than a string, which defeats secret redaction and the
+    // audit logger's privacy pass alike.
+    const allocator = testing.allocator;
+
+    // 4095 ASCII bytes then a 3-byte codepoint, so the cap lands on its
+    // first continuation byte.
+    var args = try allocator.alloc(u8, 4095 + 3);
+    defer allocator.free(args);
+    @memset(args[0..4095], 'a');
+    @memcpy(args[4095..], "\u{2713}");
+
+    const truncated = truncateAuditArgs(args);
+    try testing.expectEqual(@as(usize, 4095), truncated.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(truncated));
+
+    const audit_args = try auditArgsAlloc(allocator, args);
+    defer allocator.free(audit_args);
+    try testing.expect(std.unicode.utf8ValidateSlice(audit_args));
+
+    // Already-invalid input (a shell argument carrying raw bytes) is
+    // sanitised, so the serialiser still emits a JSON string.
+    const invalid = "cat \xff\xfe/tmp/x";
+    const sanitised = try auditArgsAlloc(allocator, invalid);
+    defer allocator.free(sanitised);
+    try testing.expect(std.unicode.utf8ValidateSlice(sanitised));
+    const payload = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{ .args = sanitised }, .{})});
+    defer allocator.free(payload);
+    try testing.expect(std.mem.startsWith(u8, payload, "{\"args\":\""));
+}
 
 test "isGitTool recognizes git tools (for non-git workspace filtering)" {
     try testing.expect(isGitTool("git_status"));

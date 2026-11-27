@@ -189,7 +189,23 @@ pub const AuditLogger = struct {
     /// redactors run inside this function, so the caller's copy is
     /// un-redacted, and the HMAC is only computable here.
     pub fn logEntry(self: *AuditLogger, event_type: []const u8, payload: []const u8) !Entry {
-        const secret_redacted = try redactSecrets(self.allocator, payload);
+        // An audit payload has to be a JSON *string* on the wire and on
+        // disk. `std.json` serialises a byte slice that fails
+        // `utf8ValidateSlice` as an array of byte integers, so a payload
+        // carrying one stray byte -- shell output, a binary file read --
+        // produced `"payload":[123,34,...]`, which `verifyLog` rejects
+        // with "payload not string" and which then breaks chain
+        // verification for every line after it. Callers are expected to
+        // sanitise their own bodies (see `sanitizeUtf8Alloc`); this is the
+        // logger's own backstop, and it costs nothing when the payload is
+        // already valid.
+        const sanitized: ?[]u8 = if (std.unicode.utf8ValidateSlice(payload))
+            null
+        else
+            try sanitizeUtf8Alloc(self.allocator, payload);
+        defer if (sanitized) |owned| self.allocator.free(owned);
+
+        const secret_redacted = try redactSecrets(self.allocator, sanitized orelse payload);
         defer self.allocator.free(secret_redacted);
         const redacted_payload = if (self.redact_prompt_bodies)
             try redactForPrivacy(self.allocator, secret_redacted)
@@ -293,24 +309,110 @@ fn osUserAlloc(allocator: std.mem.Allocator) ![]u8 {
 
 /// Privacy-mode redaction, fail-closed.
 ///
-/// `redactPromptBodies` only knows how to blank the value that follows a
-/// known JSON key, so a payload that is NOT a JSON object is
-/// un-redactable by key and used to be copied through verbatim -- which
-/// is exactly how `model_prompt` / `model_response` (bare prompt text)
-/// leaked the whole prompt into the audit log with
-/// `privacy_redact_prompt_bodies = true` set and `doctor enterprise`
-/// reporting PASS. Anything that is not a JSON object is now replaced
-/// wholesale.
+/// A payload that is NOT a JSON object is un-redactable by key and used
+/// to be copied through verbatim -- which is exactly how `model_prompt` /
+/// `model_response` (bare prompt text) leaked the whole prompt into the
+/// audit log with `privacy_redact_prompt_bodies = true` set and
+/// `doctor enterprise` reporting PASS. Anything that is not a JSON object
+/// is replaced wholesale.
+///
+/// Within a JSON object the redaction is *structural*, not textual: the
+/// payload is parsed and every value under a body-bearing key is replaced
+/// with the sentinel whatever its JSON type. The textual pass it replaced
+/// only blanked a value when the byte after the colon was `"`, and
+/// `std.json` serialises a `[]const u8` that fails `utf8ValidateSlice` as
+/// an *array of byte integers* rather than a string -- so a prompt
+/// containing a single invalid UTF-8 byte came out as
+/// `{"prompt":[83,69,67,...]}` and sailed through fully recoverable. Any
+/// non-string body (array, object, number) is now blanked too, so a
+/// serialiser quirk cannot reopen that hole.
+///
+/// If the payload does not parse (OOM, depth limit, malformed), it is
+/// blanked wholesale rather than passed through.
 fn redactForPrivacy(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
     if (payload.len == 0) return allocator.dupe(u8, "");
     if (!isJsonObject(allocator, payload)) return allocator.dupe(u8, "[REDACTED-BODY]");
-    return redactPromptBodies(allocator, payload);
+    return redactBodiesStructural(allocator, payload) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => allocator.dupe(u8, "[REDACTED-BODY]"),
+    };
 }
 
 fn isJsonObject(allocator: std.mem.Allocator, payload: []const u8) bool {
     const trimmed = std.mem.trimStart(u8, payload, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') return false;
     return std.json.validate(allocator, payload) catch false;
+}
+
+/// JSON keys whose value is model-facing text (or a model-facing blob)
+/// and must not survive privacy mode. Shared by the structural redactor
+/// and the textual `redactPromptBodies` fallback so the two can never
+/// disagree about what counts as a body.
+const sensitive_body_keys = [_][]const u8{
+    "prompt",
+    "text",
+    "content",
+    "input",
+    "output",
+    "response",
+    "message",
+    "body",
+    "system",
+    "user_message",
+    "assistant_message",
+    // Tool arguments and MCP notification params are model-facing
+    // text just like a prompt body: the audit log records them so an
+    // auditor can see which command ran, and privacy mode has to be
+    // able to take them back out again.
+    "args",
+    "params",
+};
+
+fn isSensitiveBodyKey(key: []const u8) bool {
+    for (sensitive_body_keys) |candidate| {
+        if (std.mem.eql(u8, key, candidate)) return true;
+    }
+    return false;
+}
+
+const redacted_body_sentinel = "[REDACTED-BODY]";
+
+/// Parse `payload`, blank every body-bearing value at any depth and any
+/// JSON type, and re-serialise. Caller owns the result.
+fn redactBodiesStructural(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.NotAnObject;
+
+    blankBodyValues(&parsed.value);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var stringify = std.json.Stringify{ .writer = &out.writer };
+    try stringify.write(parsed.value);
+    return allocator.dupe(u8, out.written());
+}
+
+/// Recursively replace every value under a sensitive key with the
+/// sentinel. Values are overwritten in place; the arena owned by the
+/// `Parsed` still owns whatever they pointed at, so nothing leaks.
+fn blankBodyValues(value: *std.json.Value) void {
+    switch (value.*) {
+        .object => |*obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                if (isSensitiveBodyKey(entry.key_ptr.*)) {
+                    entry.value_ptr.* = .{ .string = redacted_body_sentinel };
+                } else {
+                    blankBodyValues(entry.value_ptr);
+                }
+            }
+        },
+        .array => |*arr| {
+            for (arr.items) |*item| blankBodyValues(item);
+        },
+        else => {},
+    }
 }
 
 pub const VerifyResult = struct {
@@ -650,25 +752,7 @@ fn cleanupOldLogs(allocator: std.mem.Allocator, log_dir: []const u8, current_buc
 /// separate lets secret redaction stay on for every entry even when
 /// privacy mode is off.
 fn redactPromptBodies(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
-    const sensitive_keys = [_][]const u8{
-        "prompt",
-        "text",
-        "content",
-        "input",
-        "output",
-        "response",
-        "message",
-        "body",
-        "system",
-        "user_message",
-        "assistant_message",
-        // Tool arguments and MCP notification params are model-facing
-        // text just like a prompt body: the audit log records them so an
-        // auditor can see which command ran, and privacy mode has to be
-        // able to take them back out again.
-        "args",
-        "params",
-    };
+    const sensitive_keys = sensitive_body_keys;
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
 
@@ -711,6 +795,74 @@ fn redactPromptBodies(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
     }
 
     return out.toOwnedSlice();
+}
+
+/// U+FFFD REPLACEMENT CHARACTER, the standard stand-in for a byte
+/// sequence that is not valid UTF-8.
+const utf8_replacement = "\u{FFFD}";
+
+/// Return `text` with every invalid UTF-8 sequence replaced by U+FFFD.
+/// Caller owns the result.
+///
+/// Call this on any model-facing blob before handing it to
+/// `std.json.fmt` / `std.json.Stringify` for an audit payload.
+/// `Stringify` serialises a `[]const u8` that fails
+/// `utf8ValidateSlice` as a JSON **array of byte integers**, not a
+/// string, and that breaks both audit redactors at once:
+///
+///   * `redactSecrets` scans text, so a `ghp_...` token that has been
+///     turned into `[103,104,112,95,...]` matches no known prefix and
+///     ships to the log in the clear;
+///   * the privacy pass has no string value to blank.
+///
+/// One invalid byte anywhere in a prompt is enough, and prompts routinely
+/// carry shell output and file contents that zcode never validated. The
+/// structural privacy redactor fails closed on the array form, but secret
+/// redaction cannot, so the only sound fix is to never produce it:
+/// sanitise here, at the point of serialisation.
+pub fn sanitizeUtf8Alloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return allocator.dupe(u8, text);
+
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    try out.ensureTotalCapacity(text.len);
+
+    var i: usize = 0;
+    while (i < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            try out.appendSlice(utf8_replacement);
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > text.len) {
+            // Truncated sequence at the end of the slice.
+            try out.appendSlice(utf8_replacement);
+            i += 1;
+            continue;
+        }
+        _ = std.unicode.utf8Decode(text[i..][0..seq_len]) catch {
+            try out.appendSlice(utf8_replacement);
+            i += 1;
+            continue;
+        };
+        try out.appendSlice(text[i..][0..seq_len]);
+        i += seq_len;
+    }
+
+    return out.toOwnedSlice();
+}
+
+/// Largest `n <= limit` such that `text[0..n]` does not end inside a
+/// UTF-8 sequence. Cutting a blob at a fixed byte cap otherwise
+/// *manufactures* invalid UTF-8 out of a perfectly valid input, which is
+/// the `sanitizeUtf8Alloc` hazard above with extra steps.
+pub fn utf8TruncateLen(text: []const u8, limit: usize) usize {
+    if (text.len <= limit) return text.len;
+    var end = limit;
+    // Walk back off any continuation byte (0b10xxxxxx) to the lead byte
+    // that started the sequence straddling the cap, and cut there.
+    while (end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
+    return end;
 }
 
 fn redactSecrets(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
@@ -1147,6 +1299,156 @@ test "redactSecrets strips JSON fields matching sensitive key names" {
     const r3 = try redactSecrets(allocator, ws);
     defer allocator.free(r3);
     try testing.expect(std.mem.indexOf(u8, r3, "hidden-12345") == null);
+}
+
+test "a payload with invalid UTF-8 still writes a verifiable string payload" {
+    // `std.json` serialises a byte slice that fails `utf8ValidateSlice` as an
+    // array of byte integers, so a payload carrying one stray byte produced
+    // `"payload":[123,34,...]` on disk -- which `verifyLog` rejects with
+    // "payload not string", breaking chain verification for every later line.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(log_dir);
+
+    var audit = try AuditLogger.initWithRetention(testing.allocator, log_dir, 90);
+    defer audit.deinit();
+
+    try audit.log("tool_invocation", "{\"tool_name\":\"shell\",\"note\":\"raw \xff\xfe bytes\"}");
+    try audit.log("tool_invocation", "{\"tool_name\":\"shell\",\"note\":\"plain\"}");
+
+    const log_path = try testAuditLogPath(testing.allocator, log_dir);
+    defer testing.allocator.free(log_path);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(raw);
+
+    // Never the byte-array form.
+    try testing.expect(std.mem.indexOf(u8, raw, "\"payload\":[") == null);
+    try testing.expect(std.mem.indexOf(u8, raw, "\"payload\":\"") != null);
+    // Metadata beside the bad byte survives, and the chain still verifies.
+    try testing.expect(std.mem.indexOf(u8, raw, "shell") != null);
+
+    const result = try verifyLog(testing.allocator, log_dir, log_path);
+    try testing.expect(result.ok);
+    try testing.expectEqual(@as(usize, 2), result.entries);
+}
+
+test "privacy mode blanks a body std.json serialised as a byte array" {
+    // Regression (enterprise-ops-001 bypass): `std.json.Stringify` writes a
+    // `[]const u8` that fails `utf8ValidateSlice` as a JSON *array of byte
+    // integers* instead of a string, so `model_prompt` came out as
+    // `{"prompt":[83,69,67,...],"chars":N}`. The old textual redactor only
+    // blanked a value when the byte after the colon was `"`, so the byte
+    // array was copied through verbatim and the prompt was fully
+    // recoverable with privacy_redact_prompt_bodies = true.
+    const allocator = testing.allocator;
+
+    const as_array = "{\"prompt\":[83,69,67,82,69,84],\"chars\":6}";
+    const red = try redactForPrivacy(allocator, as_array);
+    defer allocator.free(red);
+    try testing.expect(std.mem.indexOf(u8, red, "83,69,67") == null);
+    try testing.expect(std.mem.indexOf(u8, red, "\"prompt\":\"[REDACTED-BODY]\"") != null);
+    // Metadata beside the body still survives.
+    try testing.expect(std.mem.indexOf(u8, red, "\"chars\":6") != null);
+}
+
+test "privacy mode blanks a non-string body of any JSON type, at any depth" {
+    const allocator = testing.allocator;
+
+    // Object-valued and number-valued bodies are blanked too: the check is
+    // structural now, so no serialiser quirk can reopen the hole.
+    const nested =
+        \\{"tool_name":"shell","call":{"args":{"cmd":"cat /etc/shadow"},"ok":true},"output":12345}
+    ;
+    const red = try redactForPrivacy(allocator, nested);
+    defer allocator.free(red);
+    try testing.expect(std.mem.indexOf(u8, red, "/etc/shadow") == null);
+    try testing.expect(std.mem.indexOf(u8, red, "12345") == null);
+    try testing.expect(std.mem.indexOf(u8, red, "\"args\":\"[REDACTED-BODY]\"") != null);
+    try testing.expect(std.mem.indexOf(u8, red, "\"output\":\"[REDACTED-BODY]\"") != null);
+    try testing.expect(std.mem.indexOf(u8, red, "\"tool_name\":\"shell\"") != null);
+    try testing.expect(std.mem.indexOf(u8, red, "\"ok\":true") != null);
+
+    // A body inside an array element is reached as well.
+    const in_array =
+        \\{"messages":[{"role":"user","content":"SECRETSENTINEL"}]}
+    ;
+    const red2 = try redactForPrivacy(allocator, in_array);
+    defer allocator.free(red2);
+    try testing.expect(std.mem.indexOf(u8, red2, "SECRETSENTINEL") == null);
+    try testing.expect(std.mem.indexOf(u8, red2, "\"role\":\"user\"") != null);
+}
+
+test "sanitizeUtf8Alloc keeps non-UTF-8 bodies scannable by redactSecrets" {
+    // The byte-array serialisation also defeats `redactSecrets`: a `ghp_`
+    // token inside a non-UTF-8 prompt becomes a list of numbers, matches no
+    // known prefix, and ships to the log in the clear. Secret redaction
+    // cannot fail closed the way the privacy pass does, so the fix is to
+    // never produce the array form -- sanitise before serialising.
+    const allocator = testing.allocator;
+    const token = "gh" ++ "p_" ++ "demoToken1234567890";
+    const raw = token ++ " \xff\xfe trailing";
+
+    // Document the serialiser behaviour this guards against.
+    const unsanitised = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{ .prompt = raw }, .{})});
+    defer allocator.free(unsanitised);
+    try testing.expect(std.mem.startsWith(u8, unsanitised, "{\"prompt\":["));
+
+    const clean = try sanitizeUtf8Alloc(allocator, raw);
+    defer allocator.free(clean);
+    try testing.expect(std.unicode.utf8ValidateSlice(clean));
+    try testing.expect(std.mem.startsWith(u8, clean, token));
+
+    const sanitised = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{ .prompt = clean }, .{})});
+    defer allocator.free(sanitised);
+    try testing.expect(std.mem.startsWith(u8, sanitised, "{\"prompt\":\""));
+
+    const secret_redacted = try redactSecrets(allocator, sanitised);
+    defer allocator.free(secret_redacted);
+    try testing.expect(std.mem.indexOf(u8, secret_redacted, "demoToken") == null);
+    try testing.expect(std.mem.indexOf(u8, secret_redacted, "[REDACTED]") != null);
+
+    // Valid input is passed through unchanged.
+    const ok = try sanitizeUtf8Alloc(allocator, "héllo ✓");
+    defer allocator.free(ok);
+    try testing.expectEqualStrings("héllo ✓", ok);
+}
+
+test "utf8TruncateLen never cuts inside a codepoint" {
+    // `truncateAuditArgs` used to cut at a fixed 4096-byte boundary, which
+    // *manufactures* invalid UTF-8 out of a valid argument string.
+    const two_byte = "é"; // 0xC3 0xA9
+    const three_byte = "✓"; // 0xE2 0x9C 0x93
+
+    // Cap landing on the second byte of a 2-byte sequence.
+    const a = "ab" ++ two_byte ++ "cd";
+    try testing.expectEqual(@as(usize, 2), utf8TruncateLen(a, 3));
+    try testing.expect(std.unicode.utf8ValidateSlice(a[0..utf8TruncateLen(a, 3)]));
+
+    // Cap landing inside a 3-byte sequence, at either continuation byte.
+    const b = "x" ++ three_byte ++ "y";
+    try testing.expectEqual(@as(usize, 1), utf8TruncateLen(b, 2));
+    try testing.expectEqual(@as(usize, 1), utf8TruncateLen(b, 3));
+    // Cap exactly on the boundary after the sequence keeps it whole.
+    try testing.expectEqual(@as(usize, 4), utf8TruncateLen(b, 4));
+
+    // Shorter than the cap is returned whole; ASCII is never moved.
+    try testing.expectEqual(@as(usize, 3), utf8TruncateLen("abc", 99));
+    try testing.expectEqual(@as(usize, 2), utf8TruncateLen("abcd", 2));
+}
+
+test "privacy mode survives a payload that is JSON but not an object" {
+    const allocator = testing.allocator;
+    // A bare array or string is un-redactable by key -> blanked wholesale.
+    for ([_][]const u8{ "[1,2,3]", "\"bare string\"", "42", "{not json", "" }) |payload| {
+        const red = try redactForPrivacy(allocator, payload);
+        defer allocator.free(red);
+        if (payload.len == 0) {
+            try testing.expectEqualStrings("", red);
+        } else {
+            try testing.expectEqualStrings("[REDACTED-BODY]", red);
+        }
+    }
 }
 
 test "redactPromptBodies strips prompt-like fields but preserves metadata" {

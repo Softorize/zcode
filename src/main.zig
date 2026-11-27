@@ -199,6 +199,7 @@ comptime {
     _ = @import("core/hook_events.zig");
     _ = @import("core/hooks_lifecycle_test.zig");
     _ = @import("core/hooks_runtime_wire_test.zig");
+    _ = @import("core/audit_session_events_test.zig");
     _ = @import("core/settings_sources.zig");
     _ = @import("core/status_line.zig");
     _ = @import("core/config_migrations.zig");

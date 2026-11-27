@@ -78,6 +78,78 @@ pub const Metrics = struct {
         return self.gauges.get(name) orelse 0.0;
     }
 
+    /// A point-in-time copy of every counter and gauge, with the names
+    /// owned by the snapshot.
+    ///
+    /// Exists because a renderer must not iterate the live maps. The
+    /// OTLP renderer used to take a `*const Metrics` -- which made taking
+    /// the mutex impossible -- and walk `counters` / `gauges` directly
+    /// from the push exporter's background thread, holding
+    /// `entry.key_ptr` into backing storage that the main thread's
+    /// `incrementBy` is free to rehash and free on the next new metric
+    /// name. That is a use-after-free read: garbage names, or a crash.
+    /// Copy under the lock, render from the copy.
+    pub const Snapshot = struct {
+        allocator: std.mem.Allocator,
+        counters: []const Counter,
+        gauges: []const Gauge,
+
+        pub const Counter = struct { name: []const u8, value: u64 };
+        pub const Gauge = struct { name: []const u8, value: f64 };
+
+        pub fn deinit(self: *Snapshot) void {
+            for (self.counters) |c| self.allocator.free(c.name);
+            for (self.gauges) |g| self.allocator.free(g.name);
+            self.allocator.free(self.counters);
+            self.allocator.free(self.gauges);
+            self.* = undefined;
+        }
+    };
+
+    /// Copy every counter and gauge under the mutex. Caller owns the
+    /// result and must `deinit` it.
+    pub fn snapshot(self: *Metrics, allocator: std.mem.Allocator) !Snapshot {
+        var counters: std.ArrayListUnmanaged(Snapshot.Counter) = .empty;
+        errdefer {
+            for (counters.items) |c| allocator.free(c.name);
+            counters.deinit(allocator);
+        }
+        var gauges: std.ArrayListUnmanaged(Snapshot.Gauge) = .empty;
+        errdefer {
+            for (gauges.items) |g| allocator.free(g.name);
+            gauges.deinit(allocator);
+        }
+
+        {
+            self.mutex.lock(rt.io) catch {};
+            defer self.mutex.unlock(rt.io);
+
+            try counters.ensureTotalCapacity(allocator, self.counters.count());
+            var c_it = self.counters.iterator();
+            while (c_it.next()) |entry| {
+                counters.appendAssumeCapacity(.{
+                    .name = try allocator.dupe(u8, entry.key_ptr.*),
+                    .value = entry.value_ptr.*,
+                });
+            }
+
+            try gauges.ensureTotalCapacity(allocator, self.gauges.count());
+            var g_it = self.gauges.iterator();
+            while (g_it.next()) |entry| {
+                gauges.appendAssumeCapacity(.{
+                    .name = try allocator.dupe(u8, entry.key_ptr.*),
+                    .value = entry.value_ptr.*,
+                });
+            }
+        }
+
+        return .{
+            .allocator = allocator,
+            .counters = try counters.toOwnedSlice(allocator),
+            .gauges = try gauges.toOwnedSlice(allocator),
+        };
+    }
+
     /// Render all metrics in Prometheus text exposition format.
     pub fn renderPrometheus(self: *Metrics, allocator: std.mem.Allocator) ![]u8 {
         self.mutex.lock(rt.io) catch {};

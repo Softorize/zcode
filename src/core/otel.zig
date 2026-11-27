@@ -29,7 +29,23 @@ pub fn renderOtlpJson(allocator: std.mem.Allocator) ![]u8 {
 }
 
 /// Render a specific Metrics instance as OTLP JSON.
-pub fn renderMetricsOtlpJson(allocator: std.mem.Allocator, m: *const metrics_mod.Metrics) ![]u8 {
+///
+/// Takes a locked snapshot first and renders from that. This used to walk
+/// `m.counters` / `m.gauges` straight off a `*const Metrics` -- which made
+/// locking impossible -- from two background threads (the OTLP push
+/// exporter and the daemon's `/otel` worker) while the main thread's
+/// `incrementBy` rehashed and freed the very backing storage the iterator
+/// held `key_ptr` into. `renderPrometheus` always locked; this is the same
+/// discipline, expressed as a copy so the mutex is not held across the
+/// whole render.
+pub fn renderMetricsOtlpJson(allocator: std.mem.Allocator, m: *metrics_mod.Metrics) ![]u8 {
+    var snap = try m.snapshot(allocator);
+    defer snap.deinit();
+    return renderSnapshotOtlpJson(allocator, snap);
+}
+
+/// Render an already-taken metrics snapshot as OTLP JSON.
+pub fn renderSnapshotOtlpJson(allocator: std.mem.Allocator, snap: metrics_mod.Metrics.Snapshot) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
     const w = out.writer();
@@ -43,25 +59,23 @@ pub fn renderMetricsOtlpJson(allocator: std.mem.Allocator, m: *const metrics_mod
     try w.writeAll("\"metrics\":[");
 
     var first = true;
-    var c_it = m.counters.iterator();
-    while (c_it.next()) |entry| {
+    for (snap.counters) |entry| {
         if (!first) try w.writeByte(',');
         first = false;
-        try writeCounter(w, entry.key_ptr.*, entry.value_ptr.*);
+        try writeCounter(w, entry.name, entry.value);
         // Emit the same counter a second time under its documented
         // OTel name, so a collector/dashboard built on the published
         // metric schema sees it without zcode renaming its own
         // Prometheus series (which /metrics consumers depend on).
-        if (claudeCodeAlias(entry.key_ptr.*)) |alias| {
+        if (claudeCodeAlias(entry.name)) |alias| {
             try w.writeByte(',');
-            try writeAliasCounter(w, alias, entry.value_ptr.*);
+            try writeAliasCounter(w, alias, entry.value);
         }
     }
-    var g_it = m.gauges.iterator();
-    while (g_it.next()) |entry| {
+    for (snap.gauges) |entry| {
         if (!first) try w.writeByte(',');
         first = false;
-        try writeGauge(w, entry.key_ptr.*, entry.value_ptr.*);
+        try writeGauge(w, entry.name, entry.value);
     }
 
     try w.writeAll("]}]}]}");
@@ -290,6 +304,84 @@ fn writeLabelsAsAttributes(w: anytype, labels: []const u8) !void {
 }
 
 const testing = std.testing;
+
+test "enterprise-ops-003: the OTLP renderer does not race a concurrent writer" {
+    // Regression: `renderMetricsOtlpJson` took a `*const Metrics` -- so it
+    // could not take `Metrics.mutex` -- and iterated `counters` / `gauges`
+    // directly from the OTLP push exporter's background thread. Meanwhile
+    // `incrementBy` on the main thread does `counters.put(...)` under the
+    // mutex, which rehashes and frees the old backing storage out from under
+    // the iterator's `entry.key_ptr`: a use-after-free read producing garbage
+    // metric names or a crash. `renderPrometheus` always locked.
+    //
+    // The writer thread inserts a few thousand DISTINCT names, so the maps
+    // rehash (and free their old storage) many times over while the renderer
+    // runs. Every render must produce parseable JSON with intact names.
+    const Writer = struct {
+        fn run(m: *metrics_mod.Metrics, stop: *std.atomic.Value(bool)) void {
+            var i: usize = 0;
+            while (!stop.load(.acquire) and i < 4000) : (i += 1) {
+                var buf: [64]u8 = undefined;
+                const name = std.fmt.bufPrint(&buf, "zcode_race_counter_{d}", .{i}) catch continue;
+                m.incrementBy(name, 1);
+                const gauge = std.fmt.bufPrint(&buf, "zcode_race_gauge_{d}", .{i}) catch continue;
+                m.setGauge(gauge, @floatFromInt(i));
+            }
+        }
+    };
+
+    var m = metrics_mod.Metrics.init(testing.allocator);
+    defer m.deinit();
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, Writer.run, .{ &m, &stop });
+    defer {
+        stop.store(true, .release);
+        thread.join();
+    }
+
+    var round: usize = 0;
+    while (round < 200) : (round += 1) {
+        const json = try renderMetricsOtlpJson(testing.allocator, &m);
+        defer testing.allocator.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value == .object);
+        try testing.expect(parsed.value.object.get("resourceMetrics") != null);
+        // Any name that survived the copy must still look like one of ours;
+        // a torn key_ptr read shows up as a truncated or garbage name.
+        try testing.expect(std.mem.indexOf(u8, json, "zcode_race_counter_") != null or
+            std.mem.indexOf(u8, json, "\"metrics\":[]") != null);
+    }
+}
+
+test "snapshot copies names so a later rehash cannot invalidate them" {
+    var m = metrics_mod.Metrics.init(testing.allocator);
+    defer m.deinit();
+    m.incrementBy("zcode_snap_a", 3);
+    m.setGauge("zcode_snap_g", 1.5);
+
+    var snap = try m.snapshot(testing.allocator);
+    defer snap.deinit();
+
+    // Force many rehashes of the live maps; the snapshot must be unaffected.
+    var i: usize = 0;
+    while (i < 512) : (i += 1) {
+        var buf: [64]u8 = undefined;
+        m.increment(std.fmt.bufPrint(&buf, "zcode_snap_filler_{d}", .{i}) catch unreachable);
+    }
+
+    try testing.expectEqual(@as(usize, 1), snap.counters.len);
+    try testing.expectEqualStrings("zcode_snap_a", snap.counters[0].name);
+    try testing.expectEqual(@as(u64, 3), snap.counters[0].value);
+    try testing.expectEqual(@as(usize, 1), snap.gauges.len);
+    try testing.expectEqualStrings("zcode_snap_g", snap.gauges[0].name);
+
+    const json = try renderSnapshotOtlpJson(testing.allocator, snap);
+    defer testing.allocator.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "\"zcode_snap_a\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "zcode_snap_filler_") == null);
+}
 
 test "render empty metrics produces valid JSON" {
     var m = metrics_mod.Metrics.init(testing.allocator);

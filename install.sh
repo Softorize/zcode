@@ -1,5 +1,12 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+# POSIX sh only. The documented install path is
+# `curl -fsSL .../install.sh | sh` (docs/RELEASES.md), and /bin/sh is dash on
+# Debian/Ubuntu, so bash arrays, `[[ ]]`, `set -o pipefail` and friends are all
+# off limits here -- they are either a parse error or an "Illegal option" abort
+# under dash. `bash -n install.sh` cannot see any of that; the POSIX gate is
+# scripts/ci/check_install_sh.sh, which parses and runs this script under a
+# real POSIX shell.
+set -eu
 
 repo="${ZCODE_REPO:-Softorize/zcode}"
 version="${ZCODE_VERSION:-}"
@@ -37,6 +44,13 @@ detect_arch() {
       exit 1
       ;;
   esac
+}
+
+# --proto/--proto-redir pin every hop to https, so a redirect cannot
+# downgrade the download (or the checksum manifest) to cleartext. A function
+# rather than an argument array: arrays are a bashism.
+curl_https() {
+  curl -fsSL --proto '=https' --proto-redir '=https' "$@"
 }
 
 sha256_file() {
@@ -101,19 +115,16 @@ asset_path="$tmpdir/$asset"
 bundle_path="$tmpdir/$asset.bundle"
 checksums_path="$tmpdir/SHA256SUMS"
 
-# --proto/--proto-redir pin every hop to https, so a redirect cannot
-# downgrade the download (or the checksum manifest) to cleartext.
-curl_https=(curl -fsSL --proto "=https" --proto-redir "=https")
-
 echo "Downloading $asset..."
-"${curl_https[@]}" -o "$asset_path" "$base_url/$asset"
-"${curl_https[@]}" -o "$checksums_path" "$base_url/SHA256SUMS"
-if [ "$require_signature" = "1" ]; then
-  "${curl_https[@]}" -o "$bundle_path" "$base_url/$asset.bundle"
-else
-  if ! "${curl_https[@]}" -o "$bundle_path" "$base_url/$asset.bundle" 2>/dev/null; then
-    rm -f "$bundle_path"
-  fi
+curl_https -o "$asset_path" "$base_url/$asset"
+curl_https -o "$checksums_path" "$base_url/SHA256SUMS"
+# An absent `.bundle` asset must reach verify_signature_if_available as an
+# empty/missing file, not as a `set -e` abort on curl's exit 22: the refusal
+# text (and the ZCODE_ALLOW_UNSIGNED_INSTALL hint) lives there, and with
+# require_signature defaulting to 1 an unguarded download made that message
+# unreachable -- the operator saw only curl's 404.
+if ! curl_https -o "$bundle_path" "$base_url/$asset.bundle" 2>/dev/null; then
+  rm -f "$bundle_path"
 fi
 
 expected_sha="$(awk -v asset="$asset" '

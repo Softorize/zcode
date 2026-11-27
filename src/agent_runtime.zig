@@ -1094,6 +1094,31 @@ pub const AgentRuntime = struct {
     /// in runSessionMemory for the duration of the fork.
     session_mem_file_restriction: ?[]const u8 = null,
 
+    /// Write one session-lifecycle audit record (`session_start` /
+    /// `session_resume`) for `session_id`. Best-effort: a failed audit
+    /// write must not stop a session from starting, and the logger has
+    /// already reported the failure itself.
+    fn logSessionLifecycleEvent(
+        allocator: std.mem.Allocator,
+        audit: *logger_mod.AuditLogger,
+        event: []const u8,
+        session_id: []const u8,
+        cwd: []const u8,
+        cfg: *const config_mod.Config,
+        interactive: bool,
+    ) void {
+        if (std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{
+            .session = session_id,
+            .cwd = cwd,
+            .provider = cfg.default_provider,
+            .model = cfg.default_model,
+            .interactive = interactive,
+        }, .{})})) |payload| {
+            defer allocator.free(payload);
+            audit.log(event, payload) catch {};
+        } else |_| {}
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         cwd: []const u8,
@@ -1107,6 +1132,34 @@ pub const AgentRuntime = struct {
         auto_approve_high: bool,
         strict: bool,
         yolo_mode: bool,
+    ) !AgentRuntime {
+        return initInternal(allocator, cwd, cfg, policy, audit, store, mcp, browser, interactive, auto_approve_high, strict, yolo_mode, true);
+    }
+
+    /// `init`, plus control over the session-lifecycle audit record.
+    ///
+    /// `initFromSession` runs this constructor first and *then* replaces
+    /// the freshly minted session id with the resumed one, so a
+    /// `session_start` written in here would name a session that is
+    /// discarded microseconds later while every subsequent line on disk
+    /// carries the resumed id -- a SIEM could never join the opening
+    /// event to the session it opens. The resume path therefore passes
+    /// `emit_session_start = false` and writes `session_resume` for the
+    /// real id once the swap is done.
+    fn initInternal(
+        allocator: std.mem.Allocator,
+        cwd: []const u8,
+        cfg: *const config_mod.Config,
+        policy: *policy_mod.Policy,
+        audit: *logger_mod.AuditLogger,
+        store: *session_store.Store,
+        mcp: *mcp_client.Client,
+        browser: ?*browser_bridge_mod.BrowserBridge,
+        interactive: bool,
+        auto_approve_high: bool,
+        strict: bool,
+        yolo_mode: bool,
+        emit_session_start: bool,
     ) !AgentRuntime {
         // Validate the requested output_style up front. Without this
         // check, a typo in `--output-style investigate` (missing 'd')
@@ -1201,16 +1254,12 @@ pub const AgentRuntime = struct {
         // SOC2 CC7.2 mapping assumes exists. Best-effort: a failed audit
         // write must not stop a session from starting (the write failure
         // is already logged by the logger itself).
-        if (std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{
-            .session = session_id,
-            .cwd = cwd,
-            .provider = cfg.default_provider,
-            .model = cfg.default_model,
-            .interactive = interactive,
-        }, .{})})) |session_payload| {
-            defer allocator.free(session_payload);
-            audit.log("session_start", session_payload) catch {};
-        } else |_| {}
+        //
+        // Suppressed on the resume path, which emits `session_resume`
+        // for the resumed id instead; see `initInternal`'s doc comment.
+        if (emit_session_start) {
+            logSessionLifecycleEvent(allocator, audit, "session_start", session_id, cwd, cfg, interactive);
+        }
 
         return .{
             .allocator = allocator,
@@ -1307,7 +1356,10 @@ pub const AgentRuntime = struct {
         strict: bool,
         yolo_mode: bool,
     ) !AgentRuntime {
-        var rt = try AgentRuntime.init(allocator, cwd, cfg, policy, audit, store, mcp, browser, interactive, auto_approve_high, strict, yolo_mode);
+        // `emit_session_start = false`: the id this constructor mints is
+        // thrown away a few lines down, so the lifecycle record is
+        // written after the swap, as `session_resume` for the real id.
+        var rt = try AgentRuntime.initInternal(allocator, cwd, cfg, policy, audit, store, mcp, browser, interactive, auto_approve_high, strict, yolo_mode, false);
         errdefer rt.deinit();
 
         // Clone the snapshot first so we don't leave rt.snapshot dangling if the
@@ -1320,6 +1372,13 @@ pub const AgentRuntime = struct {
         // Resumed session: re-point audit attribution at the resumed id.
         audit.setSessionId(sid);
         @import("core/otel.zig").setSessionId(sid);
+
+        // The session-lifecycle record for a resumed session, written
+        // only now that `sid` is final. Same payload shape as
+        // `session_start` so a SIEM can treat the two uniformly, under a
+        // distinct event name so "opened fresh" and "reopened" stay
+        // distinguishable.
+        logSessionLifecycleEvent(allocator, audit, "session_resume", sid, cwd, cfg, interactive);
 
         // cost-limits-03: restore the accumulated input/output token totals for
         // this resumed session so /cost reflects the whole session, not just the
@@ -2592,16 +2651,29 @@ pub const AgentRuntime = struct {
                 // set. As JSON the bodies sit under `prompt` / `response`
                 // (both on the redactor's key list) and the metadata
                 // beside them survives redaction.
+                //
+                // Both bodies are UTF-8-sanitised first. A prompt carries
+                // shell output and file contents that nothing in this
+                // tree validated, and `std.json` serialises a
+                // non-UTF-8 `[]const u8` as an array of byte integers,
+                // which defeats secret redaction outright (see
+                // logger.sanitizeUtf8Alloc). `chars` stays the length of
+                // the real body, so the metadata does not lie about what
+                // was sent.
                 {
+                    const prompt_text = try logger_mod.sanitizeUtf8Alloc(self.allocator, rendered_prompt.full);
+                    defer self.allocator.free(prompt_text);
                     const prompt_payload = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
-                        .prompt = rendered_prompt.full,
+                        .prompt = prompt_text,
                         .chars = rendered_prompt.full.len,
                     }, .{})});
                     defer self.allocator.free(prompt_payload);
                     try self.syncAudit("model_prompt", prompt_payload);
 
+                    const response_text = try logger_mod.sanitizeUtf8Alloc(self.allocator, response.text);
+                    defer self.allocator.free(response_text);
                     const response_payload = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
-                        .response = response.text,
+                        .response = response_text,
                         .chars = response.text.len,
                     }, .{})});
                     defer self.allocator.free(response_payload);

@@ -90,6 +90,37 @@ entirety by `"[REDACTED-BODY]"`. Every event zcode writes uses a JSON
 payload for this reason; a non-JSON payload loses its metadata rather
 than leaking a body.
 
+Inside a JSON object the pass is **structural**, not textual: the payload
+is parsed and the value under a body-bearing key is replaced whatever its
+JSON type -- string, array, object or number -- at any nesting depth. A
+textual pass that only blanked string values would have left a body
+behind whenever the serialiser chose another shape for it, and it does:
+`std.json` writes a byte slice that is not valid UTF-8 as an **array of
+byte integers** rather than a string, so one invalid byte anywhere in a
+prompt used to turn `{"prompt":"..."}` into
+`{"prompt":[83,69,67,...]}` and carry the whole body through.
+
+For the same reason every model-facing blob (prompt, response, tool
+arguments, tool output) is UTF-8-sanitised before it is serialised --
+invalid sequences become U+FFFD, and the `args` cap cuts on a codepoint
+boundary. `redactSecrets` scans *text*, so it cannot fail closed the way
+the privacy pass does: a `ghp_...` token rendered as a list of numbers
+matches no known prefix. Sanitising at the point of serialisation is what
+keeps both redactors effective.
+
+## Session lifecycle events
+
+| Event | Written when |
+|---|---|
+| `session_start` | A new session is created |
+| `session_resume` | An existing session is reopened (`--resume` / `--continue`) |
+
+Both carry `{session, cwd, provider, model, interactive}`, and the
+`session` value always matches the `actor.session` on every following
+line, so a SIEM can join the opening event to the session it opens. A
+resumed run emits `session_resume` only: `session_start` is never written
+for a session that already existed.
+
 ## Tool arguments
 
 `tool_invocation` records the tool arguments three ways:
