@@ -534,12 +534,17 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
 
     if (std.mem.startsWith(u8, command, "/session checkpoint")) {
         const raw_label = std.mem.trim(u8, command["/session checkpoint".len..], " \t");
-        var saved = try session_bundles.saveCheckpoint(
+        // repl-slash-05: record where in the conversation this snapshot sits,
+        // so `/rewind`'s code-restore can resolve a picked prompt to it.
+        // `history.len()` is the position AFTER the last turn: the workspace
+        // as captured here is the state any later prompt starts from.
+        var saved = try session_bundles.saveCheckpointAt(
             allocator,
             runtime.store,
             runtime.cwd,
             runtime.session_id,
             if (raw_label.len > 0) raw_label else null,
+            runtime.history.len(),
         );
         defer saved.deinit(allocator);
         return @as(?[]u8, try std.fmt.allocPrint(
@@ -5746,12 +5751,20 @@ fn handleRewindToHistoryIndex(allocator: std.mem.Allocator, runtime: *AgentRunti
 /// explicitly opts in via the rewind selector (default stays
 /// conversation-only), so this path is never the silent default.
 ///
-/// Mapping a history index to a checkpoint: zcode checkpoints do not
-/// carry a per-turn history index, so we resolve the target to the
-/// most recent checkpoint (the same default `/session restore` uses).
-/// When no checkpoint exists we cannot roll the working tree back, so
-/// we degrade gracefully to a conversation-only truncation and say so
-/// rather than failing the whole rewind.
+/// Mapping a history index to a checkpoint (repl-slash-05): checkpoints now
+/// record the history position they were taken at (`CheckpointEntry
+/// .history_index`, written by the automatic pre-edit path and by
+/// `/session checkpoint`), so the selected prompt resolves to the newest
+/// checkpoint at or before it. Three cases, all reported honestly:
+///
+///   * a positioned checkpoint covers the selection -> restore THAT one;
+///   * positioned checkpoints exist but none predates the selection -> refuse
+///     the code restore and rewind the conversation only. Restoring some
+///     other point here is what made this a silent-wrong-success bug: it
+///     looked like it worked;
+///   * no checkpoint carries a position at all (a session whose only
+///     checkpoints predate the field, or were written by a path that has no
+///     history position) -> restore the most recent one, saying so plainly.
 fn handleRewindToHistoryIndexWithCode(allocator: std.mem.Allocator, runtime: *AgentRuntime, history_index: usize) ![]u8 {
     if (history_index >= runtime.history.len()) {
         return allocator.dupe(u8, "rewind failed: selected prompt no longer exists");
@@ -5760,15 +5773,33 @@ fn handleRewindToHistoryIndexWithCode(allocator: std.mem.Allocator, runtime: *Ag
         return allocator.dupe(u8, "rewind failed: selection is not a user prompt");
     }
 
-    // restoreCheckpoint replaces the in-memory history with the
-    // checkpoint's transcript AND rolls back the workspace, so we do
-    // NOT separately truncate here -- the checkpoint defines both the
-    // code state and the conversation state at that point.
-    const restore_msg = runtime.restoreCheckpoint(null) catch |err| switch (err) {
-        // No checkpoint to restore code from: fall back to a
-        // conversation-only truncation so the user is not left with a
-        // half-applied rewind, and tell them the working tree was left
-        // alone because there was nothing to restore it to.
+    const checkpoints = try session_bundles.listCheckpointsForStore(allocator, runtime.store, runtime.session_id);
+    defer session_bundles.freeCheckpointEntries(allocator, checkpoints);
+
+    if (checkpoints.len == 0) {
+        // Nothing to roll the working tree back to: degrade to a
+        // conversation-only truncation rather than failing the whole rewind.
+        runtime.history.truncateFrom(history_index);
+        return allocator.dupe(
+            u8,
+            "no checkpoint found to restore code from; rewound the conversation only. Working tree is unchanged.",
+        );
+    }
+
+    const positioned = session_bundles.findCheckpointAtOrBefore(checkpoints, history_index);
+    if (positioned == null and session_bundles.hasIndexedCheckpoint(checkpoints)) {
+        runtime.history.truncateFrom(history_index);
+        return allocator.dupe(
+            u8,
+            "no checkpoint covers the selected prompt (every checkpoint in this session is newer than it); " ++
+                "rewound the conversation only. Working tree is unchanged.",
+        );
+    }
+
+    // restoreCheckpoint replaces the in-memory history with the checkpoint's
+    // transcript AND rolls back the workspace.
+    const target_id: ?[]const u8 = if (positioned) |entry| entry.id else null;
+    const restore_msg = runtime.restoreCheckpoint(target_id) catch |err| switch (err) {
         error.CheckpointNotFound => {
             runtime.history.truncateFrom(history_index);
             return allocator.dupe(
@@ -5780,9 +5811,24 @@ fn handleRewindToHistoryIndexWithCode(allocator: std.mem.Allocator, runtime: *Ag
     };
     defer allocator.free(restore_msg);
 
+    if (positioned != null) {
+        // The checkpoint's transcript ends at (or inside) the selected turn,
+        // so drop the selected prompt and anything after it -- the same
+        // "rewound to before the selected prompt" contract the
+        // conversation-only path has. The rewind picker puts the prompt text
+        // back in the composer, so leaving it in history would duplicate it.
+        runtime.history.truncateFrom(history_index);
+        return std.fmt.allocPrint(
+            allocator,
+            "restored code and conversation to before the selected prompt. {s}",
+            .{restore_msg},
+        );
+    }
+
     return std.fmt.allocPrint(
         allocator,
-        "restored code and conversation to the most recent checkpoint. {s}",
+        "restored code and conversation to the most recent checkpoint " ++
+            "(no checkpoint in this session records which prompt it belongs to). {s}",
         .{restore_msg},
     );
 }
@@ -9165,6 +9211,171 @@ test "/rewind code-restore reverts the working tree to the checkpoint" {
     defer allocator.free(final);
     try testing.expectEqualStrings("original\n", final);
     try testing.expect(!rewindTestFileExists(untracked));
+}
+
+test "repl-slash-05: code-restore reverts to the checkpoint covering the picked prompt" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const tracked = try std.fs.path.join(allocator, &.{ runtime.cwd, "tracked.txt" });
+    defer allocator.free(tracked);
+    try rewindTestWriteFile(tracked, "v0\n");
+    rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "init" }) catch return error.SkipZigTest;
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.email", "test@example.com" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.name", "zcode test" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "add", "tracked.txt" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "commit", "-m", "init" });
+
+    var snapshot = session_store_mod.emptySnapshot();
+
+    // Turn 1: prompt at history index 0. Snapshot the tree as it was before
+    // the turn's edit, then let the "model" change the file.
+    try runtime.history.append(runtime.session_id, .user, "first prompt");
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+    var cp_first = try session_bundles.saveCheckpointAt(allocator, runtime.store, runtime.cwd, runtime.session_id, "auto", 0);
+    defer cp_first.deinit(allocator);
+    try rewindTestWriteFile(tracked, "v1\n");
+    try runtime.history.append(runtime.session_id, .assistant, "wrote v1");
+
+    // Turn 2: prompt at history index 2, same shape.
+    try runtime.history.append(runtime.session_id, .user, "second prompt");
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+    var cp_second = try session_bundles.saveCheckpointAt(allocator, runtime.store, runtime.cwd, runtime.session_id, "auto", 2);
+    defer cp_second.deinit(allocator);
+    try rewindTestWriteFile(tracked, "v2\n");
+    try runtime.history.append(runtime.session_id, .assistant, "wrote v2");
+
+    // Rewinding to the SECOND prompt must land on v1 (the tree as it was
+    // before that prompt was answered) -- not on v2, which is what restoring
+    // "the most recent checkpoint" used to produce.
+    const msg = try handleRewindToHistoryIndexWithCode(allocator, runtime, 2);
+    defer allocator.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "to before the selected prompt") != null);
+
+    const after = try std.Io.Dir.cwd().readFileAlloc(@import("zcode_runtime").io, tracked, allocator, .limited(1024));
+    defer allocator.free(after);
+    try testing.expectEqualStrings("v1\n", after);
+
+    // And the conversation is rewound to before that prompt, not to whatever
+    // transcript the newest checkpoint happened to carry.
+    try testing.expectEqual(@as(usize, 2), runtime.history.len());
+}
+
+test "repl-slash-05: code-restore refuses rather than restoring an unrelated point" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const sentinel = try std.fs.path.join(allocator, &.{ runtime.cwd, "keep.txt" });
+    defer allocator.free(sentinel);
+    try rewindTestWriteFile(sentinel, "current\n");
+
+    // The tmp workspace lives under the repo's own .zig-cache, so without its
+    // own repo the checkpoint capture below would diff the whole zcode tree.
+    rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "init" }) catch return error.SkipZigTest;
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.email", "test@example.com" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.name", "zcode test" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "add", "keep.txt" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "commit", "-m", "init" });
+
+    try runtime.history.append(runtime.session_id, .user, "first prompt");
+    try runtime.history.append(runtime.session_id, .assistant, "first answer");
+    try runtime.history.append(runtime.session_id, .user, "second prompt");
+    try runtime.history.append(runtime.session_id, .assistant, "second answer");
+    var snapshot = session_store_mod.emptySnapshot();
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+
+    // The only checkpoint in the session sits AFTER the prompt being picked.
+    var late = try session_bundles.saveCheckpointAt(allocator, runtime.store, runtime.cwd, runtime.session_id, "auto", 3);
+    defer late.deinit(allocator);
+
+    const msg = try handleRewindToHistoryIndexWithCode(allocator, runtime, 0);
+    defer allocator.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "no checkpoint covers the selected prompt") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "Working tree is unchanged") != null);
+
+    // Working tree untouched, conversation rewound only.
+    const after = try std.Io.Dir.cwd().readFileAlloc(@import("zcode_runtime").io, sentinel, allocator, .limited(1024));
+    defer allocator.free(after);
+    try testing.expectEqualStrings("current\n", after);
+    try testing.expectEqual(@as(usize, 0), runtime.history.len());
+}
+
+test "repl-slash-01: a mutating tool arms and takes exactly one checkpoint per turn" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const auto_checkpoint = @import("session/auto_checkpoint.zig");
+    defer auto_checkpoint.disarm();
+
+    // Own git repo, so the capture does not diff the enclosing zcode tree.
+    const seed = try std.fs.path.join(allocator, &.{ runtime.cwd, "seed.txt" });
+    defer allocator.free(seed);
+    try rewindTestWriteFile(seed, "seed\n");
+    rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "init" }) catch return error.SkipZigTest;
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.email", "test@example.com" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.name", "zcode test" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "add", "seed.txt" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "commit", "-m", "init" });
+
+    try runtime.history.append(runtime.session_id, .user, "edit something");
+    var snapshot = session_store_mod.emptySnapshot();
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+
+    // Before arming, nothing is written no matter what runs.
+    auto_checkpoint.disarm();
+    auto_checkpoint.beforeTool(allocator, "Write", "file_path=a");
+    {
+        const entries = try session_bundles.listCheckpointsForStore(allocator, runtime.store, runtime.session_id);
+        defer session_bundles.freeCheckpointEntries(allocator, entries);
+        try testing.expectEqual(@as(usize, 0), entries.len);
+    }
+
+    auto_checkpoint.arm(runtime.store, runtime.cwd, runtime.session_id, 0);
+
+    // A read-only tool still writes nothing.
+    auto_checkpoint.beforeTool(allocator, "Read", "file_path=a");
+    auto_checkpoint.beforeTool(allocator, "Bash", "command=git status");
+    {
+        const entries = try session_bundles.listCheckpointsForStore(allocator, runtime.store, runtime.session_id);
+        defer session_bundles.freeCheckpointEntries(allocator, entries);
+        try testing.expectEqual(@as(usize, 0), entries.len);
+    }
+
+    // The first file-mutating tool takes the turn's checkpoint...
+    auto_checkpoint.beforeTool(allocator, "Write", "file_path=a");
+    // ...and later edits in the same turn do not add more.
+    auto_checkpoint.beforeTool(allocator, "Edit", "file_path=b");
+    auto_checkpoint.beforeTool(allocator, "Bash", "command=rm -rf out");
+
+    const entries = try session_bundles.listCheckpointsForStore(allocator, runtime.store, runtime.session_id);
+    defer session_bundles.freeCheckpointEntries(allocator, entries);
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expectEqualStrings(auto_checkpoint.auto_label, entries[0].label);
+    try testing.expectEqual(@as(?usize, 0), entries[0].history_index);
 }
 
 test "/rewind conversation-only leaves the working tree untouched" {
