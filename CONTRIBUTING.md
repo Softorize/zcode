@@ -6,7 +6,7 @@ Thanks for contributing.
 
 Prerequisites:
 
-- Zig `0.16.0`
+- Zig `0.17.1`
 - Node.js `22` for the VS Code extension
 - Git
 

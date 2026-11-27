@@ -6,7 +6,7 @@ Enterprise-first coding agent CLI written in Zig.
 
 ## Requirements
 
-- **Zig 0.16.0** ("Juicy Main") or newer. zcode uses `std.Io`, the redesigned I/O interface introduced in 0.16.
+- **Zig 0.17.1** or newer. zcode uses `std.Io`, the redesigned I/O interface introduced in 0.16, and the 0.17 build system and `@splat`/`@backingInt` builtins, so neither 0.15 nor 0.16 will build the tree. See [`docs/MIGRATION_0.17.md`](docs/MIGRATION_0.17.md).
 
 ## Quick start
 
