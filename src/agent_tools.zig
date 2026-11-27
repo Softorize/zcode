@@ -1189,20 +1189,20 @@ fn pathWithin(base: []const u8, path: []const u8) bool {
 }
 
 fn pathSafetyGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: i64) !?ToolTrace {
-    if (!approval_mod.isEditTool(name)) return null;
+    // Delegates to approval_mod so the floor sees the same tool set and the
+    // same argument keys as workspace containment does. The previous shape --
+    // `isEditTool` plus a `path`/`file_path` lookup -- missed two whole
+    // classes: `Delete`/`Move`/`Copy` are not edit tools, and `Move(from=...)`
+    // / `Copy(dst=...)` hide the dangerous side of the operation in a key a
+    // two-key probe never reads.
+    const hit = approval_mod.pathSafetyVerdict(name, args) orelse return null;
+    const path = hit.path;
 
-    const path = arg_parse.getArg(args, "path") orelse
-        arg_parse.getArg(args, "file_path") orelse
-        return null;
-
-    const verdict = path_safety_mod.check(path);
-    if (verdict.isSafe()) return null;
-
-    const detail = switch (verdict) {
+    const detail = switch (hit.verdict) {
         .safe => unreachable,
-        .dangerous_dir => |dir| try std.fmt.allocPrint(ctx.allocator, "'{s}' is inside the sensitive directory '{s}'", .{ path, dir }),
-        .dangerous_file => |f| try std.fmt.allocPrint(ctx.allocator, "'{s}' is a sensitive file ({s})", .{ path, f }),
-        .suspicious_pattern => try std.fmt.allocPrint(ctx.allocator, "'{s}' contains a suspicious path pattern", .{path}),
+        .dangerous_dir => |dir| try std.fmt.allocPrint(ctx.allocator, "'{s}' ({s}=) is inside the sensitive directory '{s}'", .{ path, hit.key, dir }),
+        .dangerous_file => |f| try std.fmt.allocPrint(ctx.allocator, "'{s}' ({s}=) is a sensitive file ({s})", .{ path, hit.key, f }),
+        .suspicious_pattern => try std.fmt.allocPrint(ctx.allocator, "'{s}' ({s}=) contains a suspicious path pattern", .{ path, hit.key }),
     };
     defer ctx.allocator.free(detail);
 

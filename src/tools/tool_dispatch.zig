@@ -15,6 +15,7 @@ const todo_write = @import("todo_write.zig");
 const mcp_auth = @import("mcp_auth.zig");
 const repl_tool = @import("repl_tool.zig");
 const fs_extra = @import("fs_extra.zig");
+const path_safety = @import("../core/path_safety.zig");
 const git_extra = @import("git_extra.zig");
 const http_tool = @import("http.zig");
 const web_summarize = @import("web_summarize.zig");
@@ -929,9 +930,51 @@ fn handleSendMessage(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: 
 
 // --- Filesystem extra handlers ---
 
+/// Bypass-immune path-safety floor for the destructive filesystem tools.
+///
+/// `tools/file.zig` runs `path_safety.check` itself as a hard floor on the
+/// write and edit paths, but Move/Copy/Delete went straight to `fs_extra`
+/// with no check at all, so `Delete(path=".git/config")` succeeded where the
+/// byte-identical `Write` was refused. The gate in `agent_tools.pathSafetyGate`
+/// now covers these tools, but it only guards the gated dispatch path --
+/// anything reaching `dispatch` directly (the parallel read-only batch, the
+/// API server, a future caller) would still skip it. Enforce here too, so the
+/// floor holds no matter which route reached the handler.
+///
+/// Returns the refusal string to hand back as the tool result, or null when
+/// every supplied path is safe.
+fn fsPathSafetyRefusal(allocator: std.mem.Allocator, paths: []const ?[]const u8) !?[]u8 {
+    for (paths) |maybe| {
+        const path = maybe orelse continue;
+        const verdict = path_safety.check(path);
+        if (verdict.isSafe()) continue;
+        return switch (verdict) {
+            .safe => unreachable,
+            .dangerous_dir => |dir| try std.fmt.allocPrint(
+                allocator,
+                "error: operation on '{s}' blocked: it is inside the sensitive directory '{s}'. Deleting, moving or overwriting files there (config, hooks, credentials) is a code-execution and exfiltration vector and requires explicit user approval. This guard applies even in bypass/yolo mode.",
+                .{ path, dir },
+            ),
+            .dangerous_file => |f| try std.fmt.allocPrint(
+                allocator,
+                "error: operation on '{s}' blocked: '{s}' is a sensitive file (shell/git/MCP config). Deleting, moving or overwriting it is a code-execution and exfiltration vector and requires explicit user approval. This guard applies even in bypass/yolo mode.",
+                .{ path, f },
+            ),
+            .suspicious_pattern => try std.fmt.allocPrint(
+                allocator,
+                "error: operation on '{s}' blocked: the path contains a suspicious pattern (trailing dot/space, DOS device name, 8.3 short name, three-dot component, or UNC prefix) that could bypass safety checks. It requires explicit user approval.",
+                .{path},
+            ),
+        };
+    }
+    return null;
+}
+
 fn handleMove(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
     const from_path = getArg(req.args, "from") orelse getArg(req.args, "src") orelse return missingArg(allocator, "from");
     const to_path = getArg(req.args, "to") orelse getArg(req.args, "dst") orelse return missingArg(allocator, "to");
+    // Both ends matter: the source is destroyed and the destination overwritten.
+    if (try fsPathSafetyRefusal(allocator, &.{ from_path, to_path })) |refusal| return refusal;
     return fs_extra.move(allocator, req.cwd, from_path, to_path);
 }
 
@@ -939,12 +982,16 @@ fn handleCopy(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExe
     const from_path = getArg(req.args, "from") orelse getArg(req.args, "src") orelse return missingArg(allocator, "from");
     const to_path = getArg(req.args, "to") orelse getArg(req.args, "dst") orelse return missingArg(allocator, "to");
     const recursive = parseBool(getArg(req.args, "recursive") orelse "false");
+    // Only the destination is written, but reading a sensitive source into a
+    // model-visible location is the exfiltration half of the same vector.
+    if (try fsPathSafetyRefusal(allocator, &.{ from_path, to_path })) |refusal| return refusal;
     return fs_extra.copy(allocator, req.cwd, from_path, to_path, recursive);
 }
 
 fn handleDelete(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
     const path = getArg(req.args, "path") orelse return missingArg(allocator, "path");
     const recursive = parseBool(getArg(req.args, "recursive") orelse "false");
+    if (try fsPathSafetyRefusal(allocator, &.{path})) |refusal| return refusal;
     return fs_extra.deletePath(allocator, req.cwd, path, recursive);
 }
 
@@ -2838,4 +2885,32 @@ test "tools-13: ReadMcpResourceDirTool lists only direct children of a directory
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "dir://a/one") != null);
     try testing.expect(std.mem.indexOf(u8, out, "dir://a/two") != null and std.mem.indexOf(u8, out, "dir://a/two/deep") == null);
+}
+
+test "destructive fs handlers refuse sensitive paths in every path-bearing argument" {
+    const a = testing.allocator;
+
+    // Delete: the single-path case. `.git/config` is refused for Write by the
+    // floor in tools/file.zig; before this gate the byte-identical Delete
+    // reached fs_extra unchecked.
+    const del = (try fsPathSafetyRefusal(a, &.{".git/config"})).?;
+    defer a.free(del);
+    try testing.expect(std.mem.startsWith(u8, del, "error: operation on"));
+    try testing.expect(std.mem.indexOf(u8, del, "even in bypass/yolo mode") != null);
+
+    // Move/Copy hide the dangerous end in `to`/`dst`, which a one-key `path`
+    // probe never reads. Both ends must be inspected.
+    const to_side = (try fsPathSafetyRefusal(a, &.{ "notes.txt", "~/.ssh/authorized_keys" })).?;
+    defer a.free(to_side);
+    try testing.expect(std.mem.indexOf(u8, to_side, "authorized_keys") != null);
+
+    const from_side = (try fsPathSafetyRefusal(a, &.{ ".git/hooks/pre-commit", "notes.txt" })).?;
+    defer a.free(from_side);
+    try testing.expect(std.mem.indexOf(u8, from_side, "pre-commit") != null);
+
+    // A null argument (an absent optional key) is skipped, not treated as a path.
+    try testing.expect((try fsPathSafetyRefusal(a, &.{ "src/main.zig", null })) == null);
+
+    // Ordinary workspace paths stay allowed -- the floor must not over-block.
+    try testing.expect((try fsPathSafetyRefusal(a, &.{ "src/a.zig", "src/b.zig" })) == null);
 }

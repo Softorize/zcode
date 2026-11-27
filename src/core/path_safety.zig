@@ -23,13 +23,59 @@ const std = @import("std");
 /// Dangerous directories that must not be auto-edited. Matched
 /// case-insensitively against every path segment. `.zcode` is added
 /// to the reference list since zcode's own config dir is equally
-/// sensitive (a code-exec / exfil vector via settings/hooks).
+/// sensitive (a code-exec / exfil vector via settings/hooks) -- that
+/// entry is what covers `~/.zcode`.
+///
+/// The credential directories (`.ssh`, `.aws`, `.gnupg`, `.kube`) are
+/// zcode additions. They are the highest-value exfiltration and
+/// persistence targets on a developer machine: an append to
+/// `~/.ssh/authorized_keys` is a permanent backdoor, and none of them
+/// has any business being auto-edited by an agent. A single unqualified
+/// segment match is right here because these names are unambiguous --
+/// a repo does not legitimately carry a `.ssh/` directory.
 const dangerous_dirs = [_][]const u8{
     ".git",
     ".vscode",
     ".idea",
     ".claude",
     ".zcode",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+};
+
+/// A dangerous directory that can only be identified by a SEQUENCE of
+/// consecutive segments, because the leading segment on its own is far
+/// too common to ban.
+const DangerousSequence = struct {
+    /// Segments that must appear consecutively, matched case-insensitively.
+    segments: []const []const u8,
+    /// Human-facing name reported in the verdict.
+    name: []const u8,
+};
+
+/// zcode's own XDG config/cache/state/data homes, plus the user bin dir.
+/// These matter because checkpoint bundles, trust records and settings
+/// live there (see core/xdg.zig and core/trust.zig) and the agent can
+/// otherwise author them -- editing `~/.config/zcode/settings.json`
+/// rewrites the very policy that is supposed to be constraining the
+/// edit, and dropping a file in `~/.local/bin` puts an executable on
+/// $PATH.
+///
+/// Matched as sequences rather than single segments so a repo-local
+/// `.config/nextest.toml` or `.local/share/fixtures/` is not swept up.
+///
+/// This module is pure by contract (no IO, no env), so the DEFAULT XDG
+/// layout is what is matched. A host that overrides XDG_CONFIG_HOME &
+/// friends to a non-default location still has workspace containment in
+/// core/sandbox.zig between the agent and those files.
+const dangerous_dir_sequences = [_]DangerousSequence{
+    .{ .segments = &.{ ".config", "zcode" }, .name = ".config/zcode" },
+    .{ .segments = &.{ ".cache", "zcode" }, .name = ".cache/zcode" },
+    .{ .segments = &.{ ".local", "state", "zcode" }, .name = ".local/state/zcode" },
+    .{ .segments = &.{ ".local", "share", "zcode" }, .name = ".local/share/zcode" },
+    .{ .segments = &.{ ".local", "bin" }, .name = ".local/bin" },
 };
 
 /// Dangerous files that must not be auto-edited. Matched
@@ -140,7 +186,11 @@ pub fn check(path: []const u8) Verdict {
     // but keep checking other segments (a nested .claude inside the
     // worktree is still blocked).
     var it = SegmentIterator{ .path = path };
-    while (it.next()) |seg| {
+    while (true) {
+        // Capture the cursor BEFORE consuming so the multi-segment
+        // sequence match can restart from this segment.
+        const seg_start = it.idx;
+        const seg = it.next() orelse break;
         if (seg.len == 0) continue;
         for (dangerous_dirs) |dir| {
             if (!std.ascii.eqlIgnoreCase(seg, dir)) continue;
@@ -153,6 +203,11 @@ pub fn check(path: []const u8) Verdict {
                 }
             }
             return .{ .dangerous_dir = dir };
+        }
+        for (dangerous_dir_sequences) |seq| {
+            if (matchesSequenceAt(path, seg_start, seq.segments)) {
+                return .{ .dangerous_dir = seq.name };
+            }
         }
     }
 
@@ -204,6 +259,21 @@ const SegmentIterator = struct {
         return null;
     }
 };
+
+/// True when the segments starting at byte offset `start_idx` match
+/// `segments` consecutively (case-insensitive). Empty segments produced
+/// by doubled separators are skipped so `.config//zcode` still matches.
+fn matchesSequenceAt(path: []const u8, start_idx: usize, segments: []const []const u8) bool {
+    var it = SegmentIterator{ .path = path, .idx = start_idx };
+    var i: usize = 0;
+    while (i < segments.len) {
+        const seg = it.next() orelse return false;
+        if (seg.len == 0) continue;
+        if (!std.ascii.eqlIgnoreCase(seg, segments[i])) return false;
+        i += 1;
+    }
+    return true;
+}
 
 /// Final path component (text after the last '/' or '\\').
 fn lastSegment(path: []const u8) []const u8 {
@@ -355,4 +425,44 @@ test "check flags .mcp.json and .claude.json files" {
 
 test "empty path is safe" {
     try testing.expect(check("") == .safe);
+}
+
+test "check flags credential directories" {
+    // The highest-value exfil/persistence targets. Every one of these was
+    // reachable by an auto-approved Write before they were listed.
+    const ssh = check("/home/u/.ssh/authorized_keys");
+    try testing.expect(ssh == .dangerous_dir);
+    try testing.expectEqualStrings(".ssh", ssh.dangerous_dir);
+
+    try testing.expect(check("/home/u/.aws/credentials") == .dangerous_dir);
+    try testing.expect(check("/home/u/.gnupg/secring.gpg") == .dangerous_dir);
+    try testing.expect(check("/home/u/.kube/config") == .dangerous_dir);
+    // Unexpanded tilde form (what a model actually emits) too.
+    try testing.expect(check("~/.ssh/authorized_keys") == .dangerous_dir);
+}
+
+test "check flags zcode's XDG config, cache, state and data homes" {
+    const cfg = check("/home/u/.config/zcode/settings.json");
+    try testing.expect(cfg == .dangerous_dir);
+    try testing.expectEqualStrings(".config/zcode", cfg.dangerous_dir);
+
+    try testing.expect(check("/home/u/.cache/zcode/models.json") == .dangerous_dir);
+    try testing.expect(check("/home/u/.local/state/zcode/session.json") == .dangerous_dir);
+    try testing.expect(check("/home/u/.local/share/zcode/checkpoints/a.bundle") == .dangerous_dir);
+    try testing.expect(check("/home/u/.local/bin/zcode") == .dangerous_dir);
+    // `~/.zcode` is covered by the plain `.zcode` segment entry.
+    try testing.expect(check("~/.zcode/settings.json") == .dangerous_dir);
+}
+
+test "check does not over-block unrelated .config or .local paths" {
+    // Sequence matching (not a bare `.config` ban) keeps ordinary repo
+    // content editable.
+    try testing.expect(check("repo/.config/nextest.toml") == .safe);
+    try testing.expect(check("repo/.local/share/fixtures/data.json") == .safe);
+    try testing.expect(check("repo/.config/zcodex/other.json") == .safe);
+    try testing.expect(check("src/main.zig") == .safe);
+}
+
+test "matchesSequenceAt tolerates doubled separators" {
+    try testing.expect(check("/home/u/.config//zcode/settings.json") == .dangerous_dir);
 }
