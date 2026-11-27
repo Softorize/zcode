@@ -104,6 +104,9 @@ jobs:
         run: |
           bash -n install.sh
           find scripts -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          # install.sh is served to `curl | sh`, so it has to parse and run
+          # under a real POSIX shell -- `bash -n` above is blind to bashisms.
+          bash scripts/ci/check_install_sh.sh
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe

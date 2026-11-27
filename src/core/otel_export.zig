@@ -244,6 +244,42 @@ pub fn isPushEnabled(config: ?*const ExporterConfig, cloud_telemetry_opt_in: boo
     return cloud_telemetry_opt_in;
 }
 
+/// Standard "turn telemetry on" switch. `ZCODE_ENABLE_TELEMETRY` is ours;
+/// `CLAUDE_CODE_ENABLE_TELEMETRY` is accepted so a fleet that already sets
+/// the documented variable for its collector gets the same behaviour
+/// without a second rollout.
+pub fn telemetryEnabledByEnv() bool {
+    return envTruthy("ZCODE_ENABLE_TELEMETRY") or envTruthy("CLAUDE_CODE_ENABLE_TELEMETRY");
+}
+
+fn envTruthy(name: []const u8) bool {
+    const raw = env_mod.getenv(name) orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return std.mem.eql(u8, trimmed, "1") or
+        std.ascii.eqlIgnoreCase(trimmed, "true") or
+        std.ascii.eqlIgnoreCase(trimmed, "yes") or
+        std.ascii.eqlIgnoreCase(trimmed, "on");
+}
+
+/// Whether this process should run the push exporter.
+///
+/// An endpoint alone is not enough -- pushing telemetry to a remote needs
+/// explicit consent, from either `cloud_telemetry_opt_in` in config or
+/// the enable-telemetry environment switch. Without an endpoint the
+/// exporter stays inert, which is the default.
+///
+/// This is the gate `main` uses. `isPushEnabled` remains the
+/// config-only form.
+pub fn shouldPush(
+    config: ?*const ExporterConfig,
+    cloud_telemetry_opt_in: bool,
+    env_enabled: bool,
+) bool {
+    const cfg = config orelse return false;
+    if (cfg.endpoint.len == 0) return false;
+    return cloud_telemetry_opt_in or env_enabled;
+}
+
 // --- Background push loop --------------------------------------------
 //
 // Spawned only when isPushEnabled() returns true. Pushes one batch every
@@ -281,7 +317,10 @@ pub const PushLoop = struct {
             var slept: u64 = 0;
             while (slept < self.config.interval_ms and !self.stop.load(.acquire)) {
                 const slice_ms: u64 = @min(@as(u64, 250), self.config.interval_ms - slept);
-                std.Thread.sleep(slice_ms * std.time.ns_per_ms);
+                // std.Thread.sleep is gone in 0.17; core/clock.zig routes
+                // via libc nanosleep. (This loop had never been started by
+                // anything, so the dead call survived the migration.)
+                clock.sleepNanos(slice_ms * std.time.ns_per_ms);
                 slept += slice_ms;
             }
             if (self.stop.load(.acquire)) break;
@@ -311,6 +350,27 @@ const TestEnv = struct {
         return null;
     }
 };
+
+test "shouldPush gates the exporter on an endpoint plus explicit consent" {
+    // Regression: nothing in the tree ever started the push loop, so the
+    // standard OTEL_EXPORTER_OTLP_ENDPOINT was inert for every CLI run.
+    // main.zig starts it through this gate, which must stay closed
+    // unless an endpoint AND consent are present.
+    const pairs = [_][2][]const u8{
+        .{ "OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example.com" },
+    };
+    TestEnv.pairs = &pairs;
+    var cfg = (try parseFromGetter(testing.allocator, &TestEnv.get)).?;
+    defer cfg.deinit();
+
+    // No endpoint at all: inert regardless of consent.
+    try testing.expect(!shouldPush(null, true, true));
+    // Endpoint but no consent: still inert.
+    try testing.expect(!shouldPush(&cfg, false, false));
+    // Either form of consent is enough.
+    try testing.expect(shouldPush(&cfg, true, false));
+    try testing.expect(shouldPush(&cfg, false, true));
+}
 
 test "parseFromGetter returns null when no endpoint configured" {
     TestEnv.pairs = &.{};

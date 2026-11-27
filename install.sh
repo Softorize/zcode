@@ -1,10 +1,26 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+# POSIX sh only. The documented install path is
+# `curl -fsSL .../install.sh | sh` (docs/RELEASES.md), and /bin/sh is dash on
+# Debian/Ubuntu, so bash arrays, `[[ ]]`, `set -o pipefail` and friends are all
+# off limits here -- they are either a parse error or an "Illegal option" abort
+# under dash. `bash -n install.sh` cannot see any of that; the POSIX gate is
+# scripts/ci/check_install_sh.sh, which parses and runs this script under a
+# real POSIX shell.
+set -eu
 
 repo="${ZCODE_REPO:-Softorize/zcode}"
 version="${ZCODE_VERSION:-}"
 install_dir="${ZCODE_INSTALL_DIR:-$HOME/.local/bin}"
-require_signature="${ZCODE_INSTALL_REQUIRE_SIGNATURE:-0}"
+# Signature verification is required by default. The SHA256SUMS this script
+# enforces is published from the same GitHub release as the binary, so it
+# proves the download is intact but says nothing about where it came from;
+# only the cosign/Sigstore bundle binds the artifact to zcode's release
+# workflow. ZCODE_ALLOW_UNSIGNED_INSTALL=1 is the documented escape hatch
+# (ZCODE_INSTALL_REQUIRE_SIGNATURE=0 keeps working for existing automation).
+require_signature="${ZCODE_INSTALL_REQUIRE_SIGNATURE:-1}"
+if [ "${ZCODE_ALLOW_UNSIGNED_INSTALL:-0}" = "1" ]; then
+  require_signature=0
+fi
 cosign_identity_re="${ZCODE_INSTALL_COSIGN_IDENTITY_RE:-^https://github.com/Softorize/zcode/\\.github/workflows/release\\.yml@refs/tags/v.*$}"
 cosign_oidc_issuer="${ZCODE_INSTALL_COSIGN_OIDC_ISSUER:-https://token.actions.githubusercontent.com}"
 
@@ -30,6 +46,13 @@ detect_arch() {
   esac
 }
 
+# --proto/--proto-redir pin every hop to https, so a redirect cannot
+# downgrade the download (or the checksum manifest) to cleartext. A function
+# rather than an argument array: arrays are a bashism.
+curl_https() {
+  curl -fsSL --proto '=https' --proto-redir '=https' "$@"
+}
+
 sha256_file() {
   local path="$1"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -48,19 +71,22 @@ verify_signature_if_available() {
 
   if [ ! -s "$bundle_path" ]; then
     if [ "$require_signature" = "1" ]; then
-      echo "signature bundle for $asset not found; refusing install because ZCODE_INSTALL_REQUIRE_SIGNATURE=1" >&2
+      echo "no Sigstore bundle published for $asset, so this download cannot be verified; refusing to install" >&2
+      echo "  to install unverified anyway: ZCODE_ALLOW_UNSIGNED_INSTALL=1" >&2
       exit 1
     fi
-    echo "Warning: signature bundle for $asset not found; checksum-only install." >&2
+    echo "Warning: signature bundle for $asset not found; installing on the checksum alone, which carries no authenticity." >&2
     return 0
   fi
 
   if ! command -v cosign >/dev/null 2>&1; then
     if [ "$require_signature" = "1" ]; then
-      echo "cosign is required because ZCODE_INSTALL_REQUIRE_SIGNATURE=1" >&2
+      echo "cosign is not installed, so this download cannot be verified; refusing to install" >&2
+      echo "  install cosign (https://github.com/sigstore/cosign) and re-run this script," >&2
+      echo "  or install unverified anyway with: ZCODE_ALLOW_UNSIGNED_INSTALL=1" >&2
       exit 1
     fi
-    echo "Warning: cosign not found; checksum-only install. Set ZCODE_INSTALL_REQUIRE_SIGNATURE=1 to enforce signatures." >&2
+    echo "Warning: cosign not found; installing on the checksum alone, which carries no authenticity." >&2
     return 0
   fi
 
@@ -90,14 +116,15 @@ bundle_path="$tmpdir/$asset.bundle"
 checksums_path="$tmpdir/SHA256SUMS"
 
 echo "Downloading $asset..."
-curl -fsSL -o "$asset_path" "$base_url/$asset"
-curl -fsSL -o "$checksums_path" "$base_url/SHA256SUMS"
-if [ "$require_signature" = "1" ]; then
-  curl -fsSL -o "$bundle_path" "$base_url/$asset.bundle"
-else
-  if ! curl -fsSL -o "$bundle_path" "$base_url/$asset.bundle" 2>/dev/null; then
-    rm -f "$bundle_path"
-  fi
+curl_https -o "$asset_path" "$base_url/$asset"
+curl_https -o "$checksums_path" "$base_url/SHA256SUMS"
+# An absent `.bundle` asset must reach verify_signature_if_available as an
+# empty/missing file, not as a `set -e` abort on curl's exit 22: the refusal
+# text (and the ZCODE_ALLOW_UNSIGNED_INSTALL hint) lives there, and with
+# require_signature defaulting to 1 an unguarded download made that message
+# unreachable -- the operator saw only curl's 404.
+if ! curl_https -o "$bundle_path" "$base_url/$asset.bundle" 2>/dev/null; then
+  rm -f "$bundle_path"
 fi
 
 expected_sha="$(awk -v asset="$asset" '

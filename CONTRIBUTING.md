@@ -45,6 +45,9 @@ npm run package
 
 - Use the `mock` provider for deterministic CLI and REPL verification where possible.
 - If you change release or GitHub automation scripts, validate them with `bash -n`.
+- If you change `install.sh`, run `bash scripts/ci/check_install_sh.sh`. That
+  file is piped into `sh`, so it must be POSIX (no arrays, no `[[ ]]`, no
+  `set -o pipefail`); `bash -n` cannot see any of those.
 - If you change MCP, session, or updater behavior, include a smoke test path in the PR description.
 - Security-sensitive changes should document file-permission, auth, and failure-mode impacts.
 

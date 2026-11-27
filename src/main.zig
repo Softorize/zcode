@@ -18,6 +18,7 @@ pub const std_options: std.Options = .{
 const cli = @import("cli/args.zig");
 const config_mod = @import("core/config.zig");
 const logger_mod = @import("core/logger.zig");
+const otel_export = @import("core/otel_export.zig");
 const model_fallback_suggestion = @import("core/model_fallback_suggestion.zig");
 const control_plane = @import("core/control_plane.zig");
 const enterprise_doctor = @import("core/enterprise_doctor.zig");
@@ -203,6 +204,7 @@ comptime {
     _ = @import("core/hook_events.zig");
     _ = @import("core/hooks_lifecycle_test.zig");
     _ = @import("core/hooks_runtime_wire_test.zig");
+    _ = @import("core/audit_session_events_test.zig");
     _ = @import("core/settings_sources.zig");
     _ = @import("core/status_line.zig");
     _ = @import("core/config_migrations.zig");
@@ -1360,6 +1362,36 @@ pub fn main(init: std.process.Init) !void {
     };
     defer audit.deinit();
     audit.setRedactPromptBodies(loaded_cfg.config.privacy_redact_prompt_bodies);
+
+    // enterprise-ops-002: start the OTLP push exporter.
+    //
+    // core/otel_export.zig had a complete push exporter that nothing ever
+    // called, so setting the standard OTEL_EXPORTER_OTLP_ENDPOINT did
+    // nothing for a normal `zcode run` / REPL invocation: the only live
+    // consumers were the daemon's pull endpoints, and no collector can
+    // scrape a short-lived CLI process. The loop is started here and
+    // flushed on the way out (stopAndFlush pushes a final batch), so even
+    // a one-shot run delivers its metrics.
+    //
+    // Inert unless an endpoint is configured AND consent is given, by
+    // cloud_telemetry_opt_in or ZCODE_ENABLE_TELEMETRY /
+    // CLAUDE_CODE_ENABLE_TELEMETRY.
+    var otel_exporter_cfg = otel_export.parseFromEnv(allocator) catch null;
+    defer if (otel_exporter_cfg) |*exporter_cfg| exporter_cfg.deinit();
+    var otel_push_loop: otel_export.PushLoop = undefined;
+    var otel_push_started = false;
+    defer if (otel_push_started) otel_push_loop.stopAndFlush();
+    if (otel_exporter_cfg) |*exporter_cfg| {
+        if (otel_export.shouldPush(
+            exporter_cfg,
+            loaded_cfg.config.cloud_telemetry_opt_in,
+            otel_export.telemetryEnabledByEnv(),
+        )) {
+            otel_push_loop = .{ .config = exporter_cfg, .transport = otel_export.defaultTransport };
+            otel_push_loop.start();
+            otel_push_started = true;
+        }
+    }
 
     var store = session_store.Store.init(allocator, loaded_cfg.paths.sessions_dir, loaded_cfg.config.session_encryption_enabled) catch |err| switch (err) {
         error.SessionKeyPersistFailed => {

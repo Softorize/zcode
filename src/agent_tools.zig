@@ -3,6 +3,7 @@ const comptime_str = @import("core/comptime_str.zig");
 const clock = @import("core/clock.zig");
 const std_io = @import("core/std_io.zig");
 const metrics = @import("core/metrics.zig");
+const audit_logger = @import("core/logger.zig");
 const telemetry_attributes = @import("core/telemetry_attributes.zig");
 
 const types = @import("core/types.zig");
@@ -2438,6 +2439,43 @@ fn runApprovedToolTrace(
     return trace;
 }
 
+/// Cap on the tool-argument string recorded in the audit payload. Long
+/// enough for any realistic command line or edit header, short enough
+/// that a pathological argument blob cannot dominate the log.
+const audit_args_cap: usize = 4096;
+
+/// Cut at the cap, but never mid-codepoint: a fixed byte boundary turns a
+/// perfectly valid UTF-8 argument string into an invalid one, and
+/// `std.json` serialises an invalid `[]const u8` as an array of byte
+/// integers rather than a string -- which both defeats secret redaction
+/// and trips the audit logger's fail-closed privacy pass.
+fn truncateAuditArgs(args: []const u8) []const u8 {
+    return args[0..audit_logger.utf8TruncateLen(args, audit_args_cap)];
+}
+
+/// The `args` field exactly as it goes into an audit payload: capped on a
+/// codepoint boundary, then UTF-8-sanitised so the serialiser always
+/// emits a JSON string and both audit redactors can see it. Caller owns
+/// the result.
+fn auditArgsAlloc(allocator: std.mem.Allocator, args: []const u8) ![]u8 {
+    return audit_logger.sanitizeUtf8Alloc(allocator, truncateAuditArgs(args));
+}
+
+/// Hex SHA-256 of the full (untruncated) arguments, written into `buf`.
+/// Unlike the Wyhash `args_hash` this is a cryptographic commitment, so
+/// an auditor holding a candidate argument string can prove it is the
+/// one that ran.
+fn argsSha256Hex(args: []const u8, buf: *[64]u8) []const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(args, &digest, .{});
+    const hex_digits = "0123456789abcdef";
+    for (digest, 0..) |byte, idx| {
+        buf[idx * 2] = hex_digits[(byte >> 4) & 0x0f];
+        buf[idx * 2 + 1] = hex_digits[byte & 0x0f];
+    }
+    return buf[0..];
+}
+
 pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("core/logger.zig").AuditLogger, cloud_telemetry_opt_in: bool, control_plane_url: []const u8, control_plane_token: []const u8, trace: ToolTrace, start_ts: i64, end_ts: i64, exit_status: i32) void {
     // This function is best-effort: if we cannot build the payload or
     // deliver it, log a warning and return normally. Returning an error
@@ -2487,18 +2525,42 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
         return;
     }
 
+    var args_digest_buf: [64]u8 = undefined;
+    const args_digest = argsSha256Hex(trace.args, &args_digest_buf);
+    const audit_args = auditArgsAlloc(allocator, trace.args) catch {
+        std.log.warn("audit: failed to build tool_invocation payload (OOM)", .{});
+        return;
+    };
+    defer allocator.free(audit_args);
+    const audit_output = audit_logger.sanitizeUtf8Alloc(allocator, trace.output) catch {
+        std.log.warn("audit: failed to build tool_invocation payload (OOM)", .{});
+        return;
+    };
+    defer allocator.free(audit_output);
     const payload = std.fmt.allocPrint(
         allocator,
         "{f}",
         .{std.json.fmt(.{
             .tool_name = record.tool_name,
             .args_hash = record.args_hash,
+            // The arguments themselves: "which shell command ran, which
+            // file was written" is the first question asked after an
+            // incident, and a 64-bit Wyhash of them answers none of it.
+            // Capped, secret-redacted by the audit logger, and blanked
+            // under privacy_redact_prompt_bodies (the `args` key is on
+            // the redactor's list).
+            .args = audit_args,
+            .args_truncated = trace.args.len > audit_args_cap,
+            // SHA-256 over the full arguments, so the digest is a real
+            // commitment an auditor can check a candidate string
+            // against; args_hash stays for existing consumers.
+            .args_sha256 = args_digest,
             .risk_tier = types.riskTierToString(record.risk_tier),
             .approval_state = approvalStateToString(record.approval_state),
             .start_ts = record.start_ts,
             .end_ts = record.end_ts,
             .exit_status = record.exit_status,
-            .output = trace.output,
+            .output = audit_output,
         }, .{})},
     ) catch {
         std.log.warn("audit: failed to build tool_invocation payload (OOM)", .{});
@@ -2541,6 +2603,15 @@ fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: type
     // the u64 directly). Stringify.write handles the integer width.
     try w.objectField("args_hash");
     try w.write(record.args_hash);
+    try w.objectField("args");
+    const audit_args = try auditArgsAlloc(allocator, trace.args);
+    defer allocator.free(audit_args);
+    try w.write(audit_args);
+    try w.objectField("args_truncated");
+    try w.write(trace.args.len > audit_args_cap);
+    var args_digest_buf: [64]u8 = undefined;
+    try w.objectField("args_sha256");
+    try w.write(argsSha256Hex(trace.args, &args_digest_buf));
     try w.objectField("start_ts");
     try w.write(record.start_ts);
     try w.objectField("end_ts");
@@ -2548,17 +2619,22 @@ fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: type
     try w.objectField("exit_status");
     try w.write(record.exit_status);
     try w.objectField("output");
-    try w.write(trace.output);
+    const audit_output = try audit_logger.sanitizeUtf8Alloc(allocator, trace.output);
+    defer allocator.free(audit_output);
+    try w.write(audit_output);
     try w.endObject();
 
     return allocator.dupe(u8, out.written());
 }
 
 fn syncAuditDirect(audit: *@import("core/logger.zig").AuditLogger, cloud_telemetry_opt_in: bool, allocator: std.mem.Allocator, control_plane_url: []const u8, control_plane_token: []const u8, event: []const u8, payload: []const u8) !void {
-    try audit.log(event, payload);
+    // logEntry (not log) so the control-plane copy is the redacted,
+    // HMAC-carrying entry the local line holds: see syncAuditEntry.
+    var entry = try audit.logEntry(event, payload);
+    defer entry.deinit();
     if (cloud_telemetry_opt_in and control_plane_url.len > 0) {
         const control_plane = @import("core/control_plane.zig");
-        control_plane.syncAuditEvent(allocator, control_plane_url, control_plane_token, event, payload) catch |err| {
+        control_plane.syncAuditEntry(allocator, control_plane_url, control_plane_token, &entry) catch |err| {
             std.log.warn("audit sync failed: {s}", .{@errorName(err)});
             // Also record to the in-memory error ring so a future
             // /errors slash command (or bug report attachment) can
@@ -4653,6 +4729,40 @@ const containsIgnoreCase = parse_helpers.containsIgnoreCase;
 // --- Tests ---
 
 const testing = std.testing;
+
+test "enterprise-ops-002: the audit args field is always a valid UTF-8 string" {
+    // `truncateAuditArgs` used to cut at a fixed 4096-byte boundary, which
+    // manufactures invalid UTF-8 out of a perfectly valid argument string --
+    // and `std.json` serialises an invalid `[]const u8` as an array of byte
+    // integers rather than a string, which defeats secret redaction and the
+    // audit logger's privacy pass alike.
+    const allocator = testing.allocator;
+
+    // 4095 ASCII bytes then a 3-byte codepoint, so the cap lands on its
+    // first continuation byte.
+    var args = try allocator.alloc(u8, 4095 + 3);
+    defer allocator.free(args);
+    @memset(args[0..4095], 'a');
+    @memcpy(args[4095..], "\u{2713}");
+
+    const truncated = truncateAuditArgs(args);
+    try testing.expectEqual(@as(usize, 4095), truncated.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(truncated));
+
+    const audit_args = try auditArgsAlloc(allocator, args);
+    defer allocator.free(audit_args);
+    try testing.expect(std.unicode.utf8ValidateSlice(audit_args));
+
+    // Already-invalid input (a shell argument carrying raw bytes) is
+    // sanitised, so the serialiser still emits a JSON string.
+    const invalid = "cat \xff\xfe/tmp/x";
+    const sanitised = try auditArgsAlloc(allocator, invalid);
+    defer allocator.free(sanitised);
+    try testing.expect(std.unicode.utf8ValidateSlice(sanitised));
+    const payload = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{ .args = sanitised }, .{})});
+    defer allocator.free(payload);
+    try testing.expect(std.mem.startsWith(u8, payload, "{\"args\":\""));
+}
 
 test "isGitTool recognizes git tools (for non-git workspace filtering)" {
     try testing.expect(isGitTool("git_status"));
@@ -7039,6 +7149,52 @@ test "logToolInvocationRecord increments the tool_executions_total counter" {
     logToolInvocationRecord(alloc, &audit, false, "", "", trace, 0, 0, 0);
 
     try testing.expectEqual(before + 1, m.getCounter(labeled));
+}
+
+test "tool_invocation audit payload records the arguments and a SHA-256 commitment" {
+    // Regression: the arguments were reduced to a 64-bit Wyhash, so the
+    // log could not say which command ran, and the hash was not a
+    // cryptographic commitment either.
+    const alloc = testing.allocator;
+    const test_helpers = @import("core/test_helpers.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const logs_dir = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(logs_dir);
+
+    var audit = try logger_mod.AuditLogger.init(alloc, logs_dir);
+    defer audit.deinit();
+
+    var trace = ToolTrace{
+        .name = try alloc.dupe(u8, "Bash"),
+        .args = try alloc.dupe(u8, "command=rm -rf /tmp/zcode-audit-probe"),
+        .risk = .HIGH,
+        .approval_state = .user_approved,
+        .executed = true,
+        .duration_ms = 0,
+        .output = try alloc.dupe(u8, "ok"),
+    };
+    defer trace.deinit(alloc);
+
+    logToolInvocationRecord(alloc, &audit, false, "", "", trace, 0, 0, 0);
+
+    const bucket = @divTrunc(@import("core/clock.zig").nowSeconds(), 86_400);
+    const filename = try std.fmt.allocPrint(alloc, "audit-{d}.jsonl", .{bucket});
+    defer alloc.free(filename);
+    const log_path = try std.fs.path.join(alloc, &.{ logs_dir, filename });
+    defer alloc.free(log_path);
+    const rt = @import("zcode_runtime");
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, alloc, .limited(64 * 1024));
+    defer alloc.free(raw);
+
+    try testing.expect(std.mem.indexOf(u8, raw, "rm -rf /tmp/zcode-audit-probe") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "args_sha256") != null);
+
+    var expected: [64]u8 = undefined;
+    const digest = argsSha256Hex(trace.args, &expected);
+    try testing.expect(std.mem.indexOf(u8, raw, digest) != null);
 }
 
 test "analytics-10: telemetry attribute allowlist drops non-allowlisted string fields from the payload" {

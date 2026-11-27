@@ -6,6 +6,7 @@ const clock = @import("clock.zig");
 const egress = @import("egress.zig");
 const ssrf_guard = @import("ssrf_guard.zig");
 const url_host = @import("url_host.zig");
+const logger_mod = @import("logger.zig");
 const http_common = @import("../providers/common.zig");
 
 /// True when a bearer token may be attached to a request for this URL.
@@ -54,12 +55,26 @@ fn ensureEgressAllowed(allocator: std.mem.Allocator, endpoint: []const u8) !void
     }
 }
 
-pub fn syncAuditEvent(
+/// Ship one audit entry to the control plane.
+///
+/// Takes the `logger.Entry` the local write produced rather than the
+/// event/payload the caller passed to the logger. That is deliberate and
+/// load-bearing:
+///
+///   - the payload is the redacted one (both redactSecrets and, under
+///     privacy mode, the prompt-body redactor run inside AuditLogger.log,
+///     so the caller's copy still holds secrets the local line removed);
+///   - `ts` is the timestamp of the local line, not a second clock read,
+///     so the documented `(ts, event, hmac)` dedupe tuple matches;
+///   - `hmac` is forwarded, so an auditor can re-verify the chain after
+///     ingest -- which docs/security/AUDIT_LOG.md promises and is the
+///     whole point of shipping to a SIEM: the local copy sits on the
+///     endpoint an attacker controls.
+pub fn syncAuditEntry(
     allocator: std.mem.Allocator,
     control_plane_url: []const u8,
     token: []const u8,
-    event: []const u8,
-    payload: []const u8,
+    entry: *const logger_mod.Entry,
 ) !void {
     if (control_plane_url.len == 0) return;
 
@@ -88,26 +103,45 @@ pub fn syncAuditEvent(
         for (headers.items) |h| allocator.free(h);
     }
 
-    var body_buf = std_io.StringBuilder.init(allocator);
-    defer body_buf.deinit();
-
-    try body_buf.writer().print("{f}", .{std.json.fmt(.{
-        .event = event,
-        .payload = payload,
-        .ts = clock.nowSeconds(),
-    }, .{})});
+    const body = try buildAuditEventBody(allocator, entry);
+    defer allocator.free(body);
 
     const response = http_common.callHttpJson(
         allocator,
         endpoint,
         headers.items,
-        body_buf.items(),
+        body,
         2_000,
     ) catch |err| {
         std.log.warn("control_plane: audit sync failed: {s}", .{@errorName(err)});
         return;
     };
     allocator.free(response);
+}
+
+/// The JSON body POSTed to `<control_plane>/v1/audit/events`, built from
+/// the written entry. Separated out so the wire contract is testable
+/// without a live collector.
+fn buildAuditEventBody(allocator: std.mem.Allocator, entry: *const logger_mod.Entry) ![]u8 {
+    var body_buf = std_io.StringBuilder.init(allocator);
+    defer body_buf.deinit();
+    try body_buf.writer().print("{f}", .{std.json.fmt(.{
+        .event = entry.event,
+        .payload = entry.payload,
+        .ts = entry.ts,
+        .hmac = entry.hmac,
+        // The attribution envelope is part of the HMAC input, so the
+        // remote record has to carry it or the ingest cannot recompute
+        // the MAC.
+        .actor = .{
+            .host = entry.actor.host,
+            .user = entry.actor.user,
+            .pid = entry.actor.pid,
+            .version = entry.actor.version,
+            .session = entry.actor.session_id,
+        },
+    }, .{})});
+    return allocator.dupe(u8, body_buf.items());
 }
 
 pub fn syncPolicyBundle(
@@ -326,6 +360,38 @@ fn constantTimeHexEqlIgnoreCase(a: []const u8, b: []const u8) bool {
 }
 
 const testing = std.testing;
+
+test "shipped audit record carries the hmac, the local ts and the redacted payload" {
+    // Regression: the POST body was exactly {event, payload, ts} with a
+    // second clock read for ts and the caller's *un-redacted* payload, so
+    // the SIEM copy was unauthenticated, un-chainable and could contain
+    // secrets the local line had removed.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(log_dir);
+
+    var audit = try logger_mod.AuditLogger.initWithRetention(testing.allocator, log_dir, 90);
+    defer audit.deinit();
+    audit.setSessionId("sess-body");
+
+    var entry = try audit.logEntry("tool_invocation",
+        \\{"tool_name":"shell","token":"ghp_0123456789012345678901234567890123456789"}
+    );
+    defer entry.deinit();
+
+    const body = try buildAuditEventBody(testing.allocator, &entry);
+    defer testing.allocator.free(body);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings(entry.hmac, obj.get("hmac").?.string);
+    try testing.expectEqual(entry.ts, obj.get("ts").?.integer);
+    try testing.expectEqualStrings(entry.payload, obj.get("payload").?.string);
+    try testing.expect(std.mem.indexOf(u8, body, "ghp_") == null);
+    try testing.expectEqualStrings("sess-body", obj.get("actor").?.object.get("session").?.string);
+}
 
 test "control plane token transport requires https or loopback" {
     try testing.expect(tokenTransportAllowed("https://control.example.com"));

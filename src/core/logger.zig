@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
 const rng = @import("rng.zig");
@@ -6,12 +8,65 @@ const clock = @import("clock.zig");
 const paths = @import("paths.zig");
 const parse_helpers = @import("parse_helpers.zig");
 
+/// Per-process attribution stamped onto every audit line.
+///
+/// The on-disk entry used to be `{ts, event, payload, hmac}` only, which
+/// answered "something happened" but never "on whose machine, in which
+/// process, under which session" -- the first question any incident
+/// response asks, and the one docs/compliance/SOC2_CONTROLS.md maps
+/// CC7.2 onto. Stamped once at `AuditLogger` init so the per-event cost
+/// is a struct copy.
+pub const Attribution = struct {
+    host: []const u8 = "",
+    user: []const u8 = "",
+    pid: i64 = 0,
+    version: []const u8 = "",
+    session_id: []const u8 = "",
+
+    /// True when nothing is set. An empty attribution contributes
+    /// nothing to the entry HMAC and emits no `actor` object, so logs
+    /// written before attribution existed still verify byte-for-byte.
+    pub fn isEmpty(self: Attribution) bool {
+        return self.host.len == 0 and self.user.len == 0 and self.pid == 0 and
+            self.version.len == 0 and self.session_id.len == 0;
+    }
+};
+
+/// One audit entry exactly as it was written to disk.
+///
+/// `log()` used to compute the HMAC privately and return nothing, so the
+/// control-plane copy of an event was built from the *original* payload
+/// with no hmac: unauthenticated, unchained, and bypassing both
+/// redactors. Returning the written entry lets the remote record be the
+/// same bytes the local line holds, and therefore re-verifiable.
+pub const Entry = struct {
+    allocator: std.mem.Allocator,
+    ts: i64,
+    /// Borrowed from the caller (event names are static strings).
+    event: []const u8,
+    /// Owned: the payload after secret + privacy redaction.
+    payload: []u8,
+    /// Owned: hex HMAC of this entry, as written.
+    hmac: []u8,
+    /// Borrowed from the logger; valid for the logger's lifetime.
+    actor: Attribution,
+
+    pub fn deinit(self: *Entry) void {
+        self.allocator.free(self.payload);
+        self.allocator.free(self.hmac);
+    }
+};
+
 pub const AuditLogger = struct {
     allocator: std.mem.Allocator,
     file: std.Io.File,
     hmac_key: [32]u8,
     prev_hash: [32]u8,
     redact_prompt_bodies: bool = false,
+    attribution: Attribution = .{},
+    host_owned: ?[]u8 = null,
+    user_owned: ?[]u8 = null,
+    session_owned: ?[]u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, log_dir: []const u8) !AuditLogger {
         return initWithRetention(allocator, log_dir, 90);
@@ -19,6 +74,30 @@ pub const AuditLogger = struct {
 
     pub fn setRedactPromptBodies(self: *AuditLogger, value: bool) void {
         self.redact_prompt_bodies = value;
+    }
+
+    /// Attach the active session id to every subsequent entry. Called
+    /// once the session is known (it is not known at logger init).
+    pub fn setSessionId(self: *AuditLogger, session_id: []const u8) void {
+        const owned = self.allocator.dupe(u8, session_id) catch return;
+        if (self.session_owned) |old| self.allocator.free(old);
+        self.session_owned = owned;
+        self.attribution.session_id = owned;
+    }
+
+    /// Fill in host / OS user / pid / version. Best effort: a field that
+    /// cannot be resolved stays empty rather than failing the logger.
+    fn installProcessAttribution(self: *AuditLogger) void {
+        self.attribution.version = build_options.app_version;
+        self.attribution.pid = currentPid();
+        if (hostnameAlloc(self.allocator)) |host| {
+            self.host_owned = host;
+            self.attribution.host = host;
+        } else |_| {}
+        if (osUserAlloc(self.allocator)) |user| {
+            self.user_owned = user;
+            self.attribution.user = user;
+        } else |_| {}
     }
 
     pub fn initWithRetention(allocator: std.mem.Allocator, log_dir: []const u8, retention_days: u32) !AuditLogger {
@@ -77,32 +156,68 @@ pub const AuditLogger = struct {
             };
         }
 
-        return .{
+        var logger: AuditLogger = .{
             .allocator = allocator,
             .file = file,
             .hmac_key = hmac_key,
             .prev_hash = prev_hash,
         };
+        logger.installProcessAttribution();
+        return logger;
     }
 
     pub fn deinit(self: *AuditLogger) void {
+        if (self.host_owned) |v| self.allocator.free(v);
+        if (self.user_owned) |v| self.allocator.free(v);
+        if (self.session_owned) |v| self.allocator.free(v);
+        self.host_owned = null;
+        self.user_owned = null;
+        self.session_owned = null;
+        self.attribution = .{};
         self.file.close(rt.io);
     }
 
     pub fn log(self: *AuditLogger, event_type: []const u8, payload: []const u8) !void {
-        const secret_redacted = try redactSecrets(self.allocator, payload);
+        var entry = try self.logEntry(event_type, payload);
+        entry.deinit();
+    }
+
+    /// Write one audit entry and return it exactly as written -- the
+    /// redacted payload, the entry timestamp, and the HMAC. Callers that
+    /// ship audit events onwards (control plane / SIEM) must use this and
+    /// forward the returned entry, never the payload they passed in: the
+    /// redactors run inside this function, so the caller's copy is
+    /// un-redacted, and the HMAC is only computable here.
+    pub fn logEntry(self: *AuditLogger, event_type: []const u8, payload: []const u8) !Entry {
+        // An audit payload has to be a JSON *string* on the wire and on
+        // disk. `std.json` serialises a byte slice that fails
+        // `utf8ValidateSlice` as an array of byte integers, so a payload
+        // carrying one stray byte -- shell output, a binary file read --
+        // produced `"payload":[123,34,...]`, which `verifyLog` rejects
+        // with "payload not string" and which then breaks chain
+        // verification for every line after it. Callers are expected to
+        // sanitise their own bodies (see `sanitizeUtf8Alloc`); this is the
+        // logger's own backstop, and it costs nothing when the payload is
+        // already valid.
+        const sanitized: ?[]u8 = if (std.unicode.utf8ValidateSlice(payload))
+            null
+        else
+            try sanitizeUtf8Alloc(self.allocator, payload);
+        defer if (sanitized) |owned| self.allocator.free(owned);
+
+        const secret_redacted = try redactSecrets(self.allocator, sanitized orelse payload);
         defer self.allocator.free(secret_redacted);
         const redacted_payload = if (self.redact_prompt_bodies)
-            try redactPromptBodies(self.allocator, secret_redacted)
+            try redactForPrivacy(self.allocator, secret_redacted)
         else
             try self.allocator.dupe(u8, secret_redacted);
-        defer self.allocator.free(redacted_payload);
+        errdefer self.allocator.free(redacted_payload);
 
         const ts = clock.nowSeconds();
 
-        // Compute HMAC over: prev_hash ++ ts ++ event ++ payload.
-        const hmac_hex = try computeEntryHmac(self.allocator, self.hmac_key, self.prev_hash, ts, event_type, redacted_payload);
-        defer self.allocator.free(hmac_hex);
+        // Compute HMAC over: prev_hash ++ ts ++ event ++ payload ++ actor.
+        const hmac_hex = try computeEntryHmac(self.allocator, self.hmac_key, self.prev_hash, ts, event_type, redacted_payload, self.attribution);
+        errdefer self.allocator.free(hmac_hex);
 
         // Stage the JSON into a scratch buffer so we can run the
         // ndjson-safe post-processor over it before appending to the
@@ -112,12 +227,28 @@ pub const AuditLogger = struct {
         // code points. Matches the reference's ndjsonSafeStringify.
         var scratch = std_io.StringBuilder.init(self.allocator);
         defer scratch.deinit();
-        try scratch.writer().print("{f}", .{std.json.fmt(.{
-            .ts = ts,
-            .event = event_type,
-            .payload = redacted_payload,
-            .hmac = hmac_hex,
-        }, .{})});
+        if (self.attribution.isEmpty()) {
+            try scratch.writer().print("{f}", .{std.json.fmt(.{
+                .ts = ts,
+                .event = event_type,
+                .payload = redacted_payload,
+                .hmac = hmac_hex,
+            }, .{})});
+        } else {
+            try scratch.writer().print("{f}", .{std.json.fmt(.{
+                .ts = ts,
+                .event = event_type,
+                .payload = redacted_payload,
+                .hmac = hmac_hex,
+                .actor = .{
+                    .host = self.attribution.host,
+                    .user = self.attribution.user,
+                    .pid = self.attribution.pid,
+                    .version = self.attribution.version,
+                    .session = self.attribution.session_id,
+                },
+            }, .{})});
+        }
 
         var buf = std_io.StringBuilder.init(self.allocator);
         defer buf.deinit();
@@ -131,8 +262,158 @@ pub const AuditLogger = struct {
         const eof = try self.file.length(rt.io);
         _ = try self.file.writePositionalAll(rt.io, buf.items(), eof);
         try self.file.sync(rt.io);
+
+        return .{
+            .allocator = self.allocator,
+            .ts = ts,
+            .event = event_type,
+            .payload = redacted_payload,
+            .hmac = hmac_hex,
+            .actor = self.attribution,
+        };
     }
 };
+
+fn currentPid() i64 {
+    return switch (builtin.os.tag) {
+        .linux => @intCast(std.os.linux.getpid()),
+        else => @intCast(std.c.getpid()),
+    };
+}
+
+fn hostnameAlloc(allocator: std.mem.Allocator) ![]u8 {
+    var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const name = try std.posix.gethostname(&buf);
+    return allocator.dupe(u8, name);
+}
+
+/// The OS principal the process runs as. `USER` / `LOGNAME` when set (an
+/// operator-visible name), otherwise the numeric uid, which always
+/// resolves and is what a SIEM can join against.
+fn osUserAlloc(allocator: std.mem.Allocator) ![]u8 {
+    const env_mod = @import("env.zig");
+    if (env_mod.getenv("USER")) |value| {
+        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
+    }
+    if (env_mod.getenv("LOGNAME")) |value| {
+        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
+    }
+    const uid: u32 = switch (builtin.os.tag) {
+        .linux => std.os.linux.getuid(),
+        else => std.c.getuid(),
+    };
+    return std.fmt.allocPrint(allocator, "uid:{d}", .{uid});
+}
+
+/// Privacy-mode redaction, fail-closed.
+///
+/// A payload that is NOT a JSON object is un-redactable by key and used
+/// to be copied through verbatim -- which is exactly how `model_prompt` /
+/// `model_response` (bare prompt text) leaked the whole prompt into the
+/// audit log with `privacy_redact_prompt_bodies = true` set and
+/// `doctor enterprise` reporting PASS. Anything that is not a JSON object
+/// is replaced wholesale.
+///
+/// Within a JSON object the redaction is *structural*, not textual: the
+/// payload is parsed and every value under a body-bearing key is replaced
+/// with the sentinel whatever its JSON type. The textual pass it replaced
+/// only blanked a value when the byte after the colon was `"`, and
+/// `std.json` serialises a `[]const u8` that fails `utf8ValidateSlice` as
+/// an *array of byte integers* rather than a string -- so a prompt
+/// containing a single invalid UTF-8 byte came out as
+/// `{"prompt":[83,69,67,...]}` and sailed through fully recoverable. Any
+/// non-string body (array, object, number) is now blanked too, so a
+/// serialiser quirk cannot reopen that hole.
+///
+/// If the payload does not parse (OOM, depth limit, malformed), it is
+/// blanked wholesale rather than passed through.
+fn redactForPrivacy(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
+    if (payload.len == 0) return allocator.dupe(u8, "");
+    if (!isJsonObject(allocator, payload)) return allocator.dupe(u8, "[REDACTED-BODY]");
+    return redactBodiesStructural(allocator, payload) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => allocator.dupe(u8, "[REDACTED-BODY]"),
+    };
+}
+
+fn isJsonObject(allocator: std.mem.Allocator, payload: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, payload, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '{') return false;
+    return std.json.validate(allocator, payload) catch false;
+}
+
+/// JSON keys whose value is model-facing text (or a model-facing blob)
+/// and must not survive privacy mode. Shared by the structural redactor
+/// and the textual `redactPromptBodies` fallback so the two can never
+/// disagree about what counts as a body.
+const sensitive_body_keys = [_][]const u8{
+    "prompt",
+    "text",
+    "content",
+    "input",
+    "output",
+    "response",
+    "message",
+    "body",
+    "system",
+    "user_message",
+    "assistant_message",
+    // Tool arguments and MCP notification params are model-facing
+    // text just like a prompt body: the audit log records them so an
+    // auditor can see which command ran, and privacy mode has to be
+    // able to take them back out again.
+    "args",
+    "params",
+};
+
+fn isSensitiveBodyKey(key: []const u8) bool {
+    for (sensitive_body_keys) |candidate| {
+        if (std.mem.eql(u8, key, candidate)) return true;
+    }
+    return false;
+}
+
+const redacted_body_sentinel = "[REDACTED-BODY]";
+
+/// Parse `payload`, blank every body-bearing value at any depth and any
+/// JSON type, and re-serialise. Caller owns the result.
+fn redactBodiesStructural(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.NotAnObject;
+
+    blankBodyValues(&parsed.value);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var stringify = std.json.Stringify{ .writer = &out.writer };
+    try stringify.write(parsed.value);
+    return allocator.dupe(u8, out.written());
+}
+
+/// Recursively replace every value under a sensitive key with the
+/// sentinel. Values are overwritten in place; the arena owned by the
+/// `Parsed` still owns whatever they pointed at, so nothing leaks.
+fn blankBodyValues(value: *std.json.Value) void {
+    switch (value.*) {
+        .object => |*obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                if (isSensitiveBodyKey(entry.key_ptr.*)) {
+                    entry.value_ptr.* = .{ .string = redacted_body_sentinel };
+                } else {
+                    blankBodyValues(entry.value_ptr);
+                }
+            }
+        },
+        .array => |*arr| {
+            for (arr.items) |*item| blankBodyValues(item);
+        },
+        else => {},
+    }
+}
 
 pub const VerifyResult = struct {
     entries: usize,
@@ -198,7 +479,27 @@ pub fn verifyLog(
             else => return .{ .entries = line_no, .ok = false, .first_bad_line = line_no, .reason = "hmac not string" },
         };
 
-        const expected_hmac = try computeEntryHmac(allocator, key, prev_hash, ts_val.integer, event_str, payload_str);
+        // The attribution envelope, when present, is part of the HMAC
+        // input. A line without `actor` verifies with an empty
+        // attribution, which is what pre-envelope logs hashed.
+        var actor: Attribution = .{};
+        if (obj.get("actor")) |actor_val| {
+            if (actor_val != .object) {
+                return .{ .entries = line_no, .ok = false, .first_bad_line = line_no, .reason = "actor not object" };
+            }
+            actor = .{
+                .host = jsonStringField(actor_val.object, "host"),
+                .user = jsonStringField(actor_val.object, "user"),
+                .pid = switch (actor_val.object.get("pid") orelse std.json.Value{ .integer = 0 }) {
+                    .integer => |n| n,
+                    else => 0,
+                },
+                .version = jsonStringField(actor_val.object, "version"),
+                .session_id = jsonStringField(actor_val.object, "session"),
+            };
+        }
+
+        const expected_hmac = try computeEntryHmac(allocator, key, prev_hash, ts_val.integer, event_str, payload_str, actor);
         defer allocator.free(expected_hmac);
         // Constant-time compare. HMAC verification with std.mem.eql
         // short-circuits on the first mismatched byte; an attacker who
@@ -221,6 +522,14 @@ pub fn verifyLog(
     }
 
     return .{ .entries = line_no, .ok = true };
+}
+
+fn jsonStringField(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const value = obj.get(key) orelse return "";
+    return switch (value) {
+        .string => |s| s,
+        else => "",
+    };
 }
 
 /// Re-derive the chain hash that `log()` would have produced for the last
@@ -285,7 +594,15 @@ fn constantTimeBytesEql(a: []const u8, b: []const u8) bool {
     return diff == 0;
 }
 
-fn computeEntryHmac(allocator: std.mem.Allocator, key: [32]u8, prev_hash: [32]u8, ts: i64, event: []const u8, payload: []const u8) ![]u8 {
+fn computeEntryHmac(
+    allocator: std.mem.Allocator,
+    key: [32]u8,
+    prev_hash: [32]u8,
+    ts: i64,
+    event: []const u8,
+    payload: []const u8,
+    actor: Attribution,
+) ![]u8 {
     var hasher = std.crypto.auth.hmac.sha2.HmacSha256.init(&key);
     hasher.update(&prev_hash);
     var ts_buf: [20]u8 = undefined;
@@ -293,6 +610,19 @@ fn computeEntryHmac(allocator: std.mem.Allocator, key: [32]u8, prev_hash: [32]u8
     hasher.update(ts_str);
     hasher.update(event);
     hasher.update(payload);
+    // The attribution envelope is covered by the HMAC so a line cannot be
+    // re-attributed to another host/user/session without detection. An
+    // empty attribution contributes nothing, which keeps every entry
+    // written before the envelope existed verifiable unchanged. Fields
+    // are separated by 0x1f so adjacent values cannot be re-partitioned.
+    if (!actor.isEmpty()) {
+        var pid_buf: [20]u8 = undefined;
+        const pid_str = std.fmt.bufPrint(&pid_buf, "{d}", .{actor.pid}) catch "0";
+        for ([_][]const u8{ actor.host, actor.user, pid_str, actor.version, actor.session_id }) |field| {
+            hasher.update("\x1f");
+            hasher.update(field);
+        }
+    }
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
 
@@ -422,19 +752,7 @@ fn cleanupOldLogs(allocator: std.mem.Allocator, log_dir: []const u8, current_buc
 /// separate lets secret redaction stay on for every entry even when
 /// privacy mode is off.
 fn redactPromptBodies(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
-    const sensitive_keys = [_][]const u8{
-        "prompt",
-        "text",
-        "content",
-        "input",
-        "output",
-        "response",
-        "message",
-        "body",
-        "system",
-        "user_message",
-        "assistant_message",
-    };
+    const sensitive_keys = sensitive_body_keys;
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
 
@@ -477,6 +795,74 @@ fn redactPromptBodies(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
     }
 
     return out.toOwnedSlice();
+}
+
+/// U+FFFD REPLACEMENT CHARACTER, the standard stand-in for a byte
+/// sequence that is not valid UTF-8.
+const utf8_replacement = "\u{FFFD}";
+
+/// Return `text` with every invalid UTF-8 sequence replaced by U+FFFD.
+/// Caller owns the result.
+///
+/// Call this on any model-facing blob before handing it to
+/// `std.json.fmt` / `std.json.Stringify` for an audit payload.
+/// `Stringify` serialises a `[]const u8` that fails
+/// `utf8ValidateSlice` as a JSON **array of byte integers**, not a
+/// string, and that breaks both audit redactors at once:
+///
+///   * `redactSecrets` scans text, so a `ghp_...` token that has been
+///     turned into `[103,104,112,95,...]` matches no known prefix and
+///     ships to the log in the clear;
+///   * the privacy pass has no string value to blank.
+///
+/// One invalid byte anywhere in a prompt is enough, and prompts routinely
+/// carry shell output and file contents that zcode never validated. The
+/// structural privacy redactor fails closed on the array form, but secret
+/// redaction cannot, so the only sound fix is to never produce it:
+/// sanitise here, at the point of serialisation.
+pub fn sanitizeUtf8Alloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return allocator.dupe(u8, text);
+
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    try out.ensureTotalCapacity(text.len);
+
+    var i: usize = 0;
+    while (i < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            try out.appendSlice(utf8_replacement);
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > text.len) {
+            // Truncated sequence at the end of the slice.
+            try out.appendSlice(utf8_replacement);
+            i += 1;
+            continue;
+        }
+        _ = std.unicode.utf8Decode(text[i..][0..seq_len]) catch {
+            try out.appendSlice(utf8_replacement);
+            i += 1;
+            continue;
+        };
+        try out.appendSlice(text[i..][0..seq_len]);
+        i += seq_len;
+    }
+
+    return out.toOwnedSlice();
+}
+
+/// Largest `n <= limit` such that `text[0..n]` does not end inside a
+/// UTF-8 sequence. Cutting a blob at a fixed byte cap otherwise
+/// *manufactures* invalid UTF-8 out of a perfectly valid input, which is
+/// the `sanitizeUtf8Alloc` hazard above with extra steps.
+pub fn utf8TruncateLen(text: []const u8, limit: usize) usize {
+    if (text.len <= limit) return text.len;
+    var end = limit;
+    // Walk back off any continuation byte (0b10xxxxxx) to the lead byte
+    // that started the sequence straddling the cap, and cut there.
+    while (end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
+    return end;
 }
 
 fn redactSecrets(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
@@ -671,6 +1057,144 @@ fn isSecretChar(c: u8) bool {
 
 const testing = std.testing;
 
+/// Absolute path of the audit file `AuditLogger` writes right now.
+fn testAuditLogPath(allocator: std.mem.Allocator, log_dir: []const u8) ![]u8 {
+    const bucket = @divTrunc(clock.nowSeconds(), 86_400);
+    const filename = try std.fmt.allocPrint(allocator, "audit-{d}.jsonl", .{bucket});
+    defer allocator.free(filename);
+    return std.fs.path.join(allocator, &.{ log_dir, filename });
+}
+
+test "privacy mode redacts a bare-text payload wholesale" {
+    // Regression: `privacy_redact_prompt_bodies = true` left the two
+    // events that actually carry the prompt bodies (model_prompt /
+    // model_response, written as bare text) completely in the clear,
+    // because the redactor only blanks the value after a known JSON key.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(log_dir);
+
+    var audit = try AuditLogger.initWithRetention(testing.allocator, log_dir, 90);
+    defer audit.deinit();
+    audit.setRedactPromptBodies(true);
+
+    try audit.log("model_prompt", "[SYSTEM]\nyou are zcode\n[USER]\nSECRETSENTINEL123 please");
+    try audit.log("model_response", "sure, SECRETSENTINEL123");
+
+    const log_path = try testAuditLogPath(testing.allocator, log_dir);
+    defer testing.allocator.free(log_path);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(raw);
+
+    try testing.expect(std.mem.indexOf(u8, raw, "SECRETSENTINEL123") == null);
+    try testing.expect(std.mem.indexOf(u8, raw, "you are zcode") == null);
+    try testing.expect(std.mem.indexOf(u8, raw, "[REDACTED-BODY]") != null);
+    // The event name is metadata and must survive, so the decision trail
+    // is still readable with bodies redacted.
+    try testing.expect(std.mem.indexOf(u8, raw, "model_prompt") != null);
+}
+
+test "privacy mode keeps JSON metadata and blanks only body-bearing keys" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(log_dir);
+
+    var audit = try AuditLogger.initWithRetention(testing.allocator, log_dir, 90);
+    defer audit.deinit();
+    audit.setRedactPromptBodies(true);
+
+    try audit.log("tool_invocation",
+        \\{"tool_name":"shell","args":"cat /etc/shadow","risk_tier":"high","exit_status":0}
+    );
+
+    const log_path = try testAuditLogPath(testing.allocator, log_dir);
+    defer testing.allocator.free(log_path);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(raw);
+
+    try testing.expect(std.mem.indexOf(u8, raw, "/etc/shadow") == null);
+    try testing.expect(std.mem.indexOf(u8, raw, "[REDACTED-BODY]") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "shell") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "high") != null);
+}
+
+test "logEntry returns the redacted payload, ts and hmac that were written" {
+    // Regression: the control-plane copy was built from the caller's
+    // original payload with no hmac, so it bypassed both redactors and
+    // could not be re-verified after ingest.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(log_dir);
+
+    var audit = try AuditLogger.initWithRetention(testing.allocator, log_dir, 90);
+    defer audit.deinit();
+
+    var entry = try audit.logEntry("tool_invocation",
+        \\{"tool_name":"shell","token":"ghp_0123456789012345678901234567890123456789"}
+    );
+    defer entry.deinit();
+
+    // The secret the local line redacts must also be gone from what the
+    // caller is handed to ship onwards.
+    try testing.expect(std.mem.indexOf(u8, entry.payload, "ghp_") == null);
+    try testing.expect(std.mem.indexOf(u8, entry.payload, "[REDACTED]") != null);
+    try testing.expectEqual(@as(usize, 64), entry.hmac.len);
+
+    const log_path = try testAuditLogPath(testing.allocator, log_dir);
+    defer testing.allocator.free(log_path);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(raw);
+
+    // Same hmac and same ts as the on-disk line: the dedupe tuple
+    // (ts, event, hmac) the SIEM is documented to key on is now
+    // reconstructible from the shipped record.
+    try testing.expect(std.mem.indexOf(u8, raw, entry.hmac) != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, std.mem.trimEnd(u8, raw, "\n"), .{});
+    defer parsed.deinit();
+    try testing.expectEqual(entry.ts, parsed.value.object.get("ts").?.integer);
+    try testing.expectEqualStrings(entry.payload, parsed.value.object.get("payload").?.string);
+}
+
+test "audit entries carry attribution and the HMAC covers it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(log_dir);
+
+    const log_path = try testAuditLogPath(testing.allocator, log_dir);
+    defer testing.allocator.free(log_path);
+
+    {
+        var audit = try AuditLogger.initWithRetention(testing.allocator, log_dir, 90);
+        defer audit.deinit();
+        audit.setSessionId("sess-abc123");
+        try testing.expect(audit.attribution.pid != 0);
+        try audit.log("session_start", "{\"mode\":\"test\"}");
+        try audit.log("tool_invocation", "{\"tool_name\":\"shell\"}");
+    }
+
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(raw);
+    try testing.expect(std.mem.indexOf(u8, raw, "\"actor\"") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "sess-abc123") != null);
+
+    const ok = try verifyLog(testing.allocator, log_dir, log_path);
+    try testing.expect(ok.ok);
+    try testing.expectEqual(@as(usize, 2), ok.entries);
+
+    // Re-attributing a line to another session must break verification:
+    // the envelope is inside the HMAC, not just the chain hash.
+    const tampered = try std.mem.replaceOwned(u8, testing.allocator, raw, "sess-abc123", "sess-xxxxxx");
+    defer testing.allocator.free(tampered);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = log_path, .data = tampered });
+    const bad = try verifyLog(testing.allocator, log_dir, log_path);
+    try testing.expect(!bad.ok);
+    try testing.expectEqual(@as(usize, 1), bad.first_bad_line);
+}
+
 test "reseedPrevHashFromFile returns zero on empty file" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -775,6 +1299,156 @@ test "redactSecrets strips JSON fields matching sensitive key names" {
     const r3 = try redactSecrets(allocator, ws);
     defer allocator.free(r3);
     try testing.expect(std.mem.indexOf(u8, r3, "hidden-12345") == null);
+}
+
+test "a payload with invalid UTF-8 still writes a verifiable string payload" {
+    // `std.json` serialises a byte slice that fails `utf8ValidateSlice` as an
+    // array of byte integers, so a payload carrying one stray byte produced
+    // `"payload":[123,34,...]` on disk -- which `verifyLog` rejects with
+    // "payload not string", breaking chain verification for every later line.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(log_dir);
+
+    var audit = try AuditLogger.initWithRetention(testing.allocator, log_dir, 90);
+    defer audit.deinit();
+
+    try audit.log("tool_invocation", "{\"tool_name\":\"shell\",\"note\":\"raw \xff\xfe bytes\"}");
+    try audit.log("tool_invocation", "{\"tool_name\":\"shell\",\"note\":\"plain\"}");
+
+    const log_path = try testAuditLogPath(testing.allocator, log_dir);
+    defer testing.allocator.free(log_path);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(raw);
+
+    // Never the byte-array form.
+    try testing.expect(std.mem.indexOf(u8, raw, "\"payload\":[") == null);
+    try testing.expect(std.mem.indexOf(u8, raw, "\"payload\":\"") != null);
+    // Metadata beside the bad byte survives, and the chain still verifies.
+    try testing.expect(std.mem.indexOf(u8, raw, "shell") != null);
+
+    const result = try verifyLog(testing.allocator, log_dir, log_path);
+    try testing.expect(result.ok);
+    try testing.expectEqual(@as(usize, 2), result.entries);
+}
+
+test "privacy mode blanks a body std.json serialised as a byte array" {
+    // Regression (enterprise-ops-001 bypass): `std.json.Stringify` writes a
+    // `[]const u8` that fails `utf8ValidateSlice` as a JSON *array of byte
+    // integers* instead of a string, so `model_prompt` came out as
+    // `{"prompt":[83,69,67,...],"chars":N}`. The old textual redactor only
+    // blanked a value when the byte after the colon was `"`, so the byte
+    // array was copied through verbatim and the prompt was fully
+    // recoverable with privacy_redact_prompt_bodies = true.
+    const allocator = testing.allocator;
+
+    const as_array = "{\"prompt\":[83,69,67,82,69,84],\"chars\":6}";
+    const red = try redactForPrivacy(allocator, as_array);
+    defer allocator.free(red);
+    try testing.expect(std.mem.indexOf(u8, red, "83,69,67") == null);
+    try testing.expect(std.mem.indexOf(u8, red, "\"prompt\":\"[REDACTED-BODY]\"") != null);
+    // Metadata beside the body still survives.
+    try testing.expect(std.mem.indexOf(u8, red, "\"chars\":6") != null);
+}
+
+test "privacy mode blanks a non-string body of any JSON type, at any depth" {
+    const allocator = testing.allocator;
+
+    // Object-valued and number-valued bodies are blanked too: the check is
+    // structural now, so no serialiser quirk can reopen the hole.
+    const nested =
+        \\{"tool_name":"shell","call":{"args":{"cmd":"cat /etc/shadow"},"ok":true},"output":12345}
+    ;
+    const red = try redactForPrivacy(allocator, nested);
+    defer allocator.free(red);
+    try testing.expect(std.mem.indexOf(u8, red, "/etc/shadow") == null);
+    try testing.expect(std.mem.indexOf(u8, red, "12345") == null);
+    try testing.expect(std.mem.indexOf(u8, red, "\"args\":\"[REDACTED-BODY]\"") != null);
+    try testing.expect(std.mem.indexOf(u8, red, "\"output\":\"[REDACTED-BODY]\"") != null);
+    try testing.expect(std.mem.indexOf(u8, red, "\"tool_name\":\"shell\"") != null);
+    try testing.expect(std.mem.indexOf(u8, red, "\"ok\":true") != null);
+
+    // A body inside an array element is reached as well.
+    const in_array =
+        \\{"messages":[{"role":"user","content":"SECRETSENTINEL"}]}
+    ;
+    const red2 = try redactForPrivacy(allocator, in_array);
+    defer allocator.free(red2);
+    try testing.expect(std.mem.indexOf(u8, red2, "SECRETSENTINEL") == null);
+    try testing.expect(std.mem.indexOf(u8, red2, "\"role\":\"user\"") != null);
+}
+
+test "sanitizeUtf8Alloc keeps non-UTF-8 bodies scannable by redactSecrets" {
+    // The byte-array serialisation also defeats `redactSecrets`: a `ghp_`
+    // token inside a non-UTF-8 prompt becomes a list of numbers, matches no
+    // known prefix, and ships to the log in the clear. Secret redaction
+    // cannot fail closed the way the privacy pass does, so the fix is to
+    // never produce the array form -- sanitise before serialising.
+    const allocator = testing.allocator;
+    const token = "gh" ++ "p_" ++ "demoToken1234567890";
+    const raw = token ++ " \xff\xfe trailing";
+
+    // Document the serialiser behaviour this guards against.
+    const unsanitised = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{ .prompt = raw }, .{})});
+    defer allocator.free(unsanitised);
+    try testing.expect(std.mem.startsWith(u8, unsanitised, "{\"prompt\":["));
+
+    const clean = try sanitizeUtf8Alloc(allocator, raw);
+    defer allocator.free(clean);
+    try testing.expect(std.unicode.utf8ValidateSlice(clean));
+    try testing.expect(std.mem.startsWith(u8, clean, token));
+
+    const sanitised = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{ .prompt = clean }, .{})});
+    defer allocator.free(sanitised);
+    try testing.expect(std.mem.startsWith(u8, sanitised, "{\"prompt\":\""));
+
+    const secret_redacted = try redactSecrets(allocator, sanitised);
+    defer allocator.free(secret_redacted);
+    try testing.expect(std.mem.indexOf(u8, secret_redacted, "demoToken") == null);
+    try testing.expect(std.mem.indexOf(u8, secret_redacted, "[REDACTED]") != null);
+
+    // Valid input is passed through unchanged.
+    const ok = try sanitizeUtf8Alloc(allocator, "héllo ✓");
+    defer allocator.free(ok);
+    try testing.expectEqualStrings("héllo ✓", ok);
+}
+
+test "utf8TruncateLen never cuts inside a codepoint" {
+    // `truncateAuditArgs` used to cut at a fixed 4096-byte boundary, which
+    // *manufactures* invalid UTF-8 out of a valid argument string.
+    const two_byte = "é"; // 0xC3 0xA9
+    const three_byte = "✓"; // 0xE2 0x9C 0x93
+
+    // Cap landing on the second byte of a 2-byte sequence.
+    const a = "ab" ++ two_byte ++ "cd";
+    try testing.expectEqual(@as(usize, 2), utf8TruncateLen(a, 3));
+    try testing.expect(std.unicode.utf8ValidateSlice(a[0..utf8TruncateLen(a, 3)]));
+
+    // Cap landing inside a 3-byte sequence, at either continuation byte.
+    const b = "x" ++ three_byte ++ "y";
+    try testing.expectEqual(@as(usize, 1), utf8TruncateLen(b, 2));
+    try testing.expectEqual(@as(usize, 1), utf8TruncateLen(b, 3));
+    // Cap exactly on the boundary after the sequence keeps it whole.
+    try testing.expectEqual(@as(usize, 4), utf8TruncateLen(b, 4));
+
+    // Shorter than the cap is returned whole; ASCII is never moved.
+    try testing.expectEqual(@as(usize, 3), utf8TruncateLen("abc", 99));
+    try testing.expectEqual(@as(usize, 2), utf8TruncateLen("abcd", 2));
+}
+
+test "privacy mode survives a payload that is JSON but not an object" {
+    const allocator = testing.allocator;
+    // A bare array or string is un-redactable by key -> blanked wholesale.
+    for ([_][]const u8{ "[1,2,3]", "\"bare string\"", "42", "{not json", "" }) |payload| {
+        const red = try redactForPrivacy(allocator, payload);
+        defer allocator.free(red);
+        if (payload.len == 0) {
+            try testing.expectEqualStrings("", red);
+        } else {
+            try testing.expectEqualStrings("[REDACTED-BODY]", red);
+        }
+    }
 }
 
 test "redactPromptBodies strips prompt-like fields but preserves metadata" {

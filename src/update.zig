@@ -45,10 +45,13 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
     try writer.print("Current version: {s}\n", .{current_version});
     try writer.writeAll("Checking for updates...\n");
     const allow_unsigned_update = envFlag("ZCODE_ALLOW_UNSIGNED_UPDATE");
-    // When set, require cosign signature verification to succeed before
-    // overwriting the binary. Default is advisory (warn if verification
-    // fails but don't block) to ease rollout; enterprise deployments can
-    // flip this via managed config or env var.
+    // Signature verification is REQUIRED by default. The checksum the
+    // updater enforces comes from the same GitHub release as the binary,
+    // so it proves integrity of the download but carries no authenticity:
+    // whoever can replace the asset can replace SHA256SUMS/update.json
+    // beside it. Only the cosign/Fulcio signature binds the artifact to
+    // zcode's release workflow. ZCODE_ALLOW_UNSIGNED_UPDATE=1 is the
+    // single documented escape hatch.
     const require_signature = requireSignaturePolicy(cfg_opt);
     const pinned_version = pinnedUpdateVersion(cfg_opt);
 
@@ -264,7 +267,7 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
     // release workflow on GitHub (see cosign_identity_regexp), so a
     // forged manifest cannot forge a matching cosign signature without
     // also compromising the Softorize/zcode GitHub Actions identity.
-    const sig_result = verifyCosignSignature(allocator, writer, release_info.asset_url, update_path) catch SignatureResult.missing;
+    const sig_result = verifyCosignSignature(allocator, writer, release_info.asset_url, update_path) catch SignatureResult.signature_missing;
     switch (sig_result) {
         .verified => {},
         .mismatch => {
@@ -272,16 +275,14 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
             try writer.writeAll("Signature verification FAILED. Update aborted.\n");
             return;
         },
-        .missing => {
+        .tool_missing, .signature_missing => {
             if (require_signature) {
                 std.Io.Dir.cwd().deleteFile(rt.io, update_path) catch {};
-                try writer.writeAll(
-                    "Signature missing or cosign unavailable. Update aborted because update_require_signature is enabled.\n",
-                );
+                try writer.writeAll(signatureUnverifiedAbortMessage(sig_result));
                 return;
             }
             try writer.writeAll(
-                "Warning: cosign signature not verified (cosign missing or signature assets absent). Proceeding; set update_require_signature=true to enforce.\n",
+                "Warning: cosign signature NOT verified; installing on the checksum alone, which is published from the same release as the binary and so proves nothing about its origin. Proceeding because signature enforcement was explicitly disabled.\n",
             );
         },
     }
@@ -301,15 +302,61 @@ pub fn cmdUpdateWithConfig(allocator: std.mem.Allocator, cfg_opt: ?*const config
     try writer.print("Updated to v{s}. Restart zcode to use the new version.\n", .{remote_version});
 }
 
+/// The abort text for an update that could not be verified, naming the
+/// actual blocker so the operator knows whether to install cosign or to
+/// chase a release that shipped without signature assets.
+fn signatureUnverifiedAbortMessage(result: SignatureResult) []const u8 {
+    return switch (result) {
+        .tool_missing =>
+        \\cosign is not installed, so this update cannot be verified. Update aborted.
+        \\  - Install cosign (https://github.com/sigstore/cosign) and re-run `zcode update`.
+        \\  - The release SHA256SUMS alone is not authenticity: it ships from the same
+        \\    release as the binary, so it cannot attest where the binary came from.
+        \\  - To install unverified anyway: ZCODE_ALLOW_UNSIGNED_UPDATE=1 zcode update
+        \\
+        ,
+        else =>
+        \\No cosign signature was found for this release, so the download cannot be
+        \\verified. Update aborted.
+        \\  - The release may be missing its .bundle/.sig/.pem assets.
+        \\  - To install unverified anyway: ZCODE_ALLOW_UNSIGNED_UPDATE=1 zcode update
+        \\
+        ,
+    };
+}
+
+/// Whether the cosign signature must verify before the binary is
+/// replaced. Fail closed: the answer is yes unless somebody opts out
+/// explicitly.
+///
+/// Precedence:
+///   1. `update_require_signature = true` (config or managed policy) --
+///      always enforce, and a managed lock cannot be talked out of it by
+///      an environment variable.
+///   2. A managed policy that locks `update_require_signature = false` --
+///      an administrator-level opt-out.
+///   3. `ZCODE_UPDATE_REQUIRE_SIGNATURE` -- enforce.
+///   4. `ZCODE_ALLOW_UNSIGNED_UPDATE=1` -- the documented escape hatch.
+///   5. Otherwise: enforce.
 fn requireSignaturePolicy(cfg_opt: ?*const config_mod.Config) bool {
     if (cfg_opt) |cfg| {
         if (cfg.update_require_signature) return true;
         if (cfg.isManagedLocked("update_require_signature")) return false;
     }
-    return envFlag("ZCODE_UPDATE_REQUIRE_SIGNATURE");
+    if (envFlag("ZCODE_UPDATE_REQUIRE_SIGNATURE")) return true;
+    if (envFlag("ZCODE_ALLOW_UNSIGNED_UPDATE")) return false;
+    return true;
 }
 
-const SignatureResult = enum { verified, mismatch, missing };
+/// Outcome of signature verification.
+///
+/// `tool_missing` and `signature_missing` used to collapse into one
+/// `missing` value, so "cosign is not installed on this machine" (the
+/// normal state on a developer laptop) was indistinguishable from "this
+/// release has no signature" -- and both silently degraded to a
+/// checksum-only install. They are separate now so the message can tell
+/// the operator exactly what to do.
+const SignatureResult = enum { verified, mismatch, tool_missing, signature_missing };
 
 fn verifyCosignSignature(
     allocator: std.mem.Allocator,
@@ -317,22 +364,23 @@ fn verifyCosignSignature(
     asset_url: []const u8,
     artifact_path: []const u8,
 ) !SignatureResult {
-    if (!isHttpsUrl(asset_url)) return SignatureResult.missing;
+    if (!isHttpsUrl(asset_url)) return SignatureResult.signature_missing;
 
     // cosign must be on PATH; without it we cannot verify and defer
     // to the require_signature policy in cmdUpdate. Invoking cosign
     // directly avoids shell-specific PATH probes and works on both
-    // macOS and Linux.
+    // macOS and Linux. Reported as `tool_missing` so the caller can say
+    // "install cosign" rather than "this release is unsigned".
     const which = std.process.run(allocator, rt.io, .{
         .argv = &[_][]const u8{ "cosign", "--version" },
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(4096),
-    }) catch return SignatureResult.missing;
+    }) catch return SignatureResult.tool_missing;
     defer allocator.free(which.stdout);
     defer allocator.free(which.stderr);
     switch (which.term) {
-        .exited => |code| if (code != 0) return SignatureResult.missing,
-        else => return SignatureResult.missing,
+        .exited => |code| if (code != 0) return SignatureResult.tool_missing,
+        else => return SignatureResult.tool_missing,
     }
 
     const bundle_url = try std.fmt.allocPrint(allocator, "{s}.bundle", .{asset_url});
@@ -379,8 +427,8 @@ fn verifyCosignSignature(
     defer std.Io.Dir.cwd().deleteFile(rt.io, sig_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(rt.io, pem_path) catch {};
 
-    downloadViaCurl(allocator, sig_url, sig_path) catch return SignatureResult.missing;
-    downloadViaCurl(allocator, pem_url, pem_path) catch return SignatureResult.missing;
+    downloadViaCurl(allocator, sig_url, sig_path) catch return SignatureResult.signature_missing;
+    downloadViaCurl(allocator, pem_url, pem_path) catch return SignatureResult.signature_missing;
 
     try writer.writeAll("Verifying cosign signature...\n");
 
@@ -832,4 +880,38 @@ test "parse github api release info finds checksum manifest fallback" {
     try testing.expect(parsed.checksum == null);
     try testing.expectEqualStrings("https://example.test/SHA256SUMS", parsed.checksum_manifest_url.?);
     try testing.expect(parsed.source == .github_api);
+}
+
+test "signature verification is required on a default install" {
+    // Regression: requireSignaturePolicy returned true only when
+    // `update_require_signature` or ZCODE_UPDATE_REQUIRE_SIGNATURE was
+    // set, i.e. never on a default install, so `zcode update` replaced
+    // the running binary on the strength of a checksum published from
+    // the same release as the binary itself.
+    try testing.expect(requireSignaturePolicy(null));
+
+    // An unset config is still enforce-by-default: the config key is a
+    // bool with no "unset" state, so only a managed lock or the
+    // documented env escape hatch can turn enforcement off.
+    const allocator = testing.allocator;
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try testing.expect(!cfg.update_require_signature);
+    try testing.expect(requireSignaturePolicy(&cfg));
+
+    cfg.update_require_signature = true;
+    try testing.expect(requireSignaturePolicy(&cfg));
+}
+
+test "an unverifiable update names the actual blocker" {
+    // `missing` used to mean both "cosign is not installed" and "this
+    // release has no signature", and both degraded to a checksum-only
+    // install with the same warning.
+    const tool = signatureUnverifiedAbortMessage(.tool_missing);
+    try testing.expect(std.mem.indexOf(u8, tool, "cosign is not installed") != null);
+    const unsigned = signatureUnverifiedAbortMessage(.signature_missing);
+    try testing.expect(std.mem.indexOf(u8, unsigned, "No cosign signature") != null);
+    // Both must point at the single documented escape hatch.
+    try testing.expect(std.mem.indexOf(u8, tool, "ZCODE_ALLOW_UNSIGNED_UPDATE=1") != null);
+    try testing.expect(std.mem.indexOf(u8, unsigned, "ZCODE_ALLOW_UNSIGNED_UPDATE=1") != null);
 }
