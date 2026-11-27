@@ -5,9 +5,24 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    # Action families must move as one PR. github/codeql-action/init and
+    # github/codeql-action/analyze have to be the same version: ungrouped,
+    # dependabot opens one PR per path and each branch then runs a
+    # mismatched init/analyze pair, so both CodeQL jobs fail by
+    # construction and the PR can never go green on its own.
+    groups:
+      codeql:
+        patterns:
+          - "github/codeql-action*"
+      actions-core:
+        patterns:
+          - "actions/*"
 
   - package-ecosystem: npm
     directory: /extensions/vscode
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      vscode-dev-dependencies:
+        dependency-type: development
