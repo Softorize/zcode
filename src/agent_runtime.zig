@@ -1189,6 +1189,29 @@ pub const AgentRuntime = struct {
         errdefer allocator.free(session_id);
         const transcript_path = store.sessionPath(session_id) catch try allocator.dupe(u8, "");
 
+        // Attribute every audit line written from here on to this session,
+        // so "which session did this" is answerable from the log alone.
+        audit.setSessionId(session_id);
+        // Same id on the OTLP resource block, so exported metrics can be
+        // sliced per session.
+        @import("core/otel.zig").setSessionId(session_id);
+
+        // A session-start record, so the audit log says when a session
+        // began, where, and against which model -- the event the log's
+        // SOC2 CC7.2 mapping assumes exists. Best-effort: a failed audit
+        // write must not stop a session from starting (the write failure
+        // is already logged by the logger itself).
+        if (std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{
+            .session = session_id,
+            .cwd = cwd,
+            .provider = cfg.default_provider,
+            .model = cfg.default_model,
+            .interactive = interactive,
+        }, .{})})) |session_payload| {
+            defer allocator.free(session_payload);
+            audit.log("session_start", session_payload) catch {};
+        } else |_| {}
+
         return .{
             .allocator = allocator,
             .cwd = cwd,
@@ -1294,6 +1317,9 @@ pub const AgentRuntime = struct {
         const sid = try allocator.dupe(u8, loaded.id);
         rt.allocator.free(rt.session_id);
         rt.session_id = sid;
+        // Resumed session: re-point audit attribution at the resumed id.
+        audit.setSessionId(sid);
+        @import("core/otel.zig").setSessionId(sid);
 
         // cost-limits-03: restore the accumulated input/output token totals for
         // this resumed session so /cost reflects the whole session, not just the
@@ -1696,7 +1722,14 @@ pub const AgentRuntime = struct {
         if (std.mem.eql(u8, method, "notifications/elicitation/complete")) {
             _ = self.handleElicitationCompleteNotification(params_json) catch false;
         }
-        const payload = try std.fmt.allocPrint(self.allocator, "server={s}\nmethod={s}\nparams={s}", .{ server_name, method, params_json });
+        // JSON rather than `k=v` text so privacy mode can blank the
+        // params body (which is model-facing content) while keeping the
+        // server and method, which are the audit-relevant metadata.
+        const payload = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
+            .server = server_name,
+            .method = method,
+            .params = params_json,
+        }, .{})});
         defer self.allocator.free(payload);
         try self.syncAudit("mcp_notification", payload);
         if (self.current_reporter) |reporter| {
@@ -2240,11 +2273,12 @@ pub const AgentRuntime = struct {
                         summary_text,
                     );
                     if (preprocessor_result) |pr| {
-                        const pr_log = try std.fmt.allocPrint(
-                            self.allocator,
-                            "intent={s} focus={s} scores={d} tokens={d}",
-                            .{ pr.intent, pr.focus_directive, pr.context_scores.len, pr.tokens_used },
-                        );
+                        const pr_log = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
+                            .intent = pr.intent,
+                            .focus = pr.focus_directive,
+                            .scores = pr.context_scores.len,
+                            .tokens = pr.tokens_used,
+                        }, .{})});
                         defer self.allocator.free(pr_log);
                         try self.syncAudit("preprocessor_result", pr_log);
 
@@ -2551,8 +2585,28 @@ pub const AgentRuntime = struct {
                 // TurnResult (and the exec/CI JSON) exactly like a proactive compaction.
                 if (self.last_call_reactive_compacted) compaction_applied_any = true;
 
-                try self.syncAudit("model_prompt", rendered_prompt.full);
-                try self.syncAudit("model_response", response.text);
+                // Structured payloads, not bare text: the audit log's
+                // privacy redactor works by JSON key, so a bare-text
+                // payload could not be redacted at all and leaked the
+                // whole prompt even with privacy_redact_prompt_bodies
+                // set. As JSON the bodies sit under `prompt` / `response`
+                // (both on the redactor's key list) and the metadata
+                // beside them survives redaction.
+                {
+                    const prompt_payload = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
+                        .prompt = rendered_prompt.full,
+                        .chars = rendered_prompt.full.len,
+                    }, .{})});
+                    defer self.allocator.free(prompt_payload);
+                    try self.syncAudit("model_prompt", prompt_payload);
+
+                    const response_payload = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
+                        .response = response.text,
+                        .chars = response.text.len,
+                    }, .{})});
+                    defer self.allocator.free(response_payload);
+                    try self.syncAudit("model_response", response_payload);
+                }
 
                 var parsed = try model_output.parseWithNativeToolCalls(self.allocator, response.text, response.tool_calls_json);
                 defer parsed.deinit(self.allocator);
@@ -4839,7 +4893,11 @@ pub const AgentRuntime = struct {
             const msg = try self.renderMcpInstructionDeltaMessage(delta.instructions[0..delta.count], removed_names[0..removed_count]);
             defer self.allocator.free(msg);
             try self.appendHistoryTurn(.system, msg);
-            try self.syncAudit("mcp_instructions_delta", msg);
+            const delta_payload = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(.{
+                .message = msg,
+            }, .{})});
+            defer self.allocator.free(delta_payload);
+            try self.syncAudit("mcp_instructions_delta", delta_payload);
             self.prompt_sections_registry.invalidate(.mcp);
         }
 

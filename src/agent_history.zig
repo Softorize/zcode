@@ -1186,9 +1186,12 @@ pub fn providerAdapterOverrides(cfg: *const config_mod.Config, provider_name: []
 // --- Audit helper ---
 
 pub fn syncAudit(audit: *logger_mod.AuditLogger, cfg: *const config_mod.Config, allocator: std.mem.Allocator, event: []const u8, payload: []const u8) !void {
-    try audit.log(event, payload);
+    // Ship the entry the logger actually wrote (redacted payload, its
+    // ts, its hmac) rather than the raw payload: see syncAuditEntry.
+    var entry = try audit.logEntry(event, payload);
+    defer entry.deinit();
     if (cfg.cloud_telemetry_opt_in and cfg.control_plane_url.len > 0) {
-        control_plane.syncAuditEvent(allocator, cfg.control_plane_url, cfg.control_plane_token, event, payload) catch |err| {
+        control_plane.syncAuditEntry(allocator, cfg.control_plane_url, cfg.control_plane_token, &entry) catch |err| {
             std.log.warn("audit sync failed: {s}", .{@errorName(err)});
         };
     }

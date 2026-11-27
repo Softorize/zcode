@@ -2098,6 +2098,30 @@ fn runApprovedToolTrace(
     return trace;
 }
 
+/// Cap on the tool-argument string recorded in the audit payload. Long
+/// enough for any realistic command line or edit header, short enough
+/// that a pathological argument blob cannot dominate the log.
+const audit_args_cap: usize = 4096;
+
+fn truncateAuditArgs(args: []const u8) []const u8 {
+    return args[0..@min(args.len, audit_args_cap)];
+}
+
+/// Hex SHA-256 of the full (untruncated) arguments, written into `buf`.
+/// Unlike the Wyhash `args_hash` this is a cryptographic commitment, so
+/// an auditor holding a candidate argument string can prove it is the
+/// one that ran.
+fn argsSha256Hex(args: []const u8, buf: *[64]u8) []const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(args, &digest, .{});
+    const hex_digits = "0123456789abcdef";
+    for (digest, 0..) |byte, idx| {
+        buf[idx * 2] = hex_digits[(byte >> 4) & 0x0f];
+        buf[idx * 2 + 1] = hex_digits[byte & 0x0f];
+    }
+    return buf[0..];
+}
+
 pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("core/logger.zig").AuditLogger, cloud_telemetry_opt_in: bool, control_plane_url: []const u8, control_plane_token: []const u8, trace: ToolTrace, start_ts: i64, end_ts: i64, exit_status: i32) void {
     // This function is best-effort: if we cannot build the payload or
     // deliver it, log a warning and return normally. Returning an error
@@ -2147,12 +2171,26 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
         return;
     }
 
+    var args_digest_buf: [64]u8 = undefined;
+    const args_digest = argsSha256Hex(trace.args, &args_digest_buf);
     const payload = std.fmt.allocPrint(
         allocator,
         "{f}",
         .{std.json.fmt(.{
             .tool_name = record.tool_name,
             .args_hash = record.args_hash,
+            // The arguments themselves: "which shell command ran, which
+            // file was written" is the first question asked after an
+            // incident, and a 64-bit Wyhash of them answers none of it.
+            // Capped, secret-redacted by the audit logger, and blanked
+            // under privacy_redact_prompt_bodies (the `args` key is on
+            // the redactor's list).
+            .args = truncateAuditArgs(trace.args),
+            .args_truncated = trace.args.len > audit_args_cap,
+            // SHA-256 over the full arguments, so the digest is a real
+            // commitment an auditor can check a candidate string
+            // against; args_hash stays for existing consumers.
+            .args_sha256 = args_digest,
             .risk_tier = types.riskTierToString(record.risk_tier),
             .approval_state = approvalStateToString(record.approval_state),
             .start_ts = record.start_ts,
@@ -2201,6 +2239,13 @@ fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: type
     // the u64 directly). Stringify.write handles the integer width.
     try w.objectField("args_hash");
     try w.write(record.args_hash);
+    try w.objectField("args");
+    try w.write(truncateAuditArgs(trace.args));
+    try w.objectField("args_truncated");
+    try w.write(trace.args.len > audit_args_cap);
+    var args_digest_buf: [64]u8 = undefined;
+    try w.objectField("args_sha256");
+    try w.write(argsSha256Hex(trace.args, &args_digest_buf));
     try w.objectField("start_ts");
     try w.write(record.start_ts);
     try w.objectField("end_ts");
@@ -2215,10 +2260,13 @@ fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: type
 }
 
 fn syncAuditDirect(audit: *@import("core/logger.zig").AuditLogger, cloud_telemetry_opt_in: bool, allocator: std.mem.Allocator, control_plane_url: []const u8, control_plane_token: []const u8, event: []const u8, payload: []const u8) !void {
-    try audit.log(event, payload);
+    // logEntry (not log) so the control-plane copy is the redacted,
+    // HMAC-carrying entry the local line holds: see syncAuditEntry.
+    var entry = try audit.logEntry(event, payload);
+    defer entry.deinit();
     if (cloud_telemetry_opt_in and control_plane_url.len > 0) {
         const control_plane = @import("core/control_plane.zig");
-        control_plane.syncAuditEvent(allocator, control_plane_url, control_plane_token, event, payload) catch |err| {
+        control_plane.syncAuditEntry(allocator, control_plane_url, control_plane_token, &entry) catch |err| {
             std.log.warn("audit sync failed: {s}", .{@errorName(err)});
             // Also record to the in-memory error ring so a future
             // /errors slash command (or bug report attachment) can
@@ -6462,6 +6510,52 @@ test "logToolInvocationRecord increments the tool_executions_total counter" {
     logToolInvocationRecord(alloc, &audit, false, "", "", trace, 0, 0, 0);
 
     try testing.expectEqual(before + 1, m.getCounter(labeled));
+}
+
+test "tool_invocation audit payload records the arguments and a SHA-256 commitment" {
+    // Regression: the arguments were reduced to a 64-bit Wyhash, so the
+    // log could not say which command ran, and the hash was not a
+    // cryptographic commitment either.
+    const alloc = testing.allocator;
+    const test_helpers = @import("core/test_helpers.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const logs_dir = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(logs_dir);
+
+    var audit = try logger_mod.AuditLogger.init(alloc, logs_dir);
+    defer audit.deinit();
+
+    var trace = ToolTrace{
+        .name = try alloc.dupe(u8, "Bash"),
+        .args = try alloc.dupe(u8, "command=rm -rf /tmp/zcode-audit-probe"),
+        .risk = .HIGH,
+        .approval_state = .user_approved,
+        .executed = true,
+        .duration_ms = 0,
+        .output = try alloc.dupe(u8, "ok"),
+    };
+    defer trace.deinit(alloc);
+
+    logToolInvocationRecord(alloc, &audit, false, "", "", trace, 0, 0, 0);
+
+    const bucket = @divTrunc(@import("core/clock.zig").nowSeconds(), 86_400);
+    const filename = try std.fmt.allocPrint(alloc, "audit-{d}.jsonl", .{bucket});
+    defer alloc.free(filename);
+    const log_path = try std.fs.path.join(alloc, &.{ logs_dir, filename });
+    defer alloc.free(log_path);
+    const rt = @import("zcode_runtime");
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, alloc, .limited(64 * 1024));
+    defer alloc.free(raw);
+
+    try testing.expect(std.mem.indexOf(u8, raw, "rm -rf /tmp/zcode-audit-probe") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "args_sha256") != null);
+
+    var expected: [64]u8 = undefined;
+    const digest = argsSha256Hex(trace.args, &expected);
+    try testing.expect(std.mem.indexOf(u8, raw, digest) != null);
 }
 
 test "analytics-10: telemetry attribute allowlist drops non-allowlisted string fields from the payload" {
