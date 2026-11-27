@@ -126,7 +126,32 @@ fn isArgumentContainerKey(key: []const u8) bool {
         std.mem.eql(u8, key, "schema");
 }
 
+/// True when a bash tool-call args blob asks for its own sandbox to be turned
+/// off -- the model-facing `dangerouslyDisableSandbox` boolean on the
+/// `Bash`/`shell` schema, which the argument flattening has already reduced to
+/// `dangerouslyDisableSandbox=true` by the time any gate sees it.
+///
+/// This lives next to the parser because two modules have to agree about it:
+/// `policy.classifyTool` prices a call carrying the flag at HIGH so the user is
+/// always asked, and `agent_tools.resolveBashSandboxProfile` is what actually
+/// swaps in the `danger-full-access` profile. If those two ever disagreed about
+/// which spellings of "true" count, a call could take the profile without
+/// taking the prompt -- exactly the hole the HIGH classification exists to
+/// close. One predicate, one answer.
+pub fn sandboxDisableRequested(args: []const u8) bool {
+    const raw = getArg(args, "dangerouslyDisableSandbox") orelse return false;
+    return parseBool(raw);
+}
+
 const testing = std.testing;
+
+test "sandboxDisableRequested recognizes every spelling parseBool accepts" {
+    try testing.expect(sandboxDisableRequested("command=ls,dangerouslyDisableSandbox=true"));
+    try testing.expect(sandboxDisableRequested("command=ls,dangerouslyDisableSandbox=1"));
+    try testing.expect(sandboxDisableRequested("command=ls,dangerouslyDisableSandbox=yes"));
+    try testing.expect(!sandboxDisableRequested("command=ls,dangerouslyDisableSandbox=false"));
+    try testing.expect(!sandboxDisableRequested("command=ls"));
+}
 
 test "parse key value args" {
     try testing.expectEqualStrings("src/main.zig", getArg("path=src/main.zig;append=false", "path").?);

@@ -700,6 +700,16 @@ fn buildApprovalDescription(allocator: std.mem.Allocator, out: []u8, name: []con
     // commands (git force-push, rm -rf, DROP TABLE, ...). Advisory only -- this
     // does not change risk tier or auto-approval.
     if (matchesToolName(name, &.{ "shell", "Bash", "bash" })) {
+        // The prompt has to say what is actually being approved. A call
+        // carrying `dangerouslyDisableSandbox` runs outside sandbox-exec/bwrap
+        // with full host access, and nothing else on screen shows it: the REPL
+        // footer reports the SESSION profile, which a per-call override does
+        // not change. Without this line the user answers "approve `npm
+        // install`?" while the real question is "approve `npm install` with no
+        // isolation?".
+        if (arg_parse.sandboxDisableRequested(args)) {
+            appendApprovalLine(out, &pos, "WARNING: runs with the sandbox DISABLED -- full host access, outside the workspace");
+        }
         if (tool_registry.getArg(args, "command")) |command| {
             if (destructive_warning.warning(command)) |note| {
                 appendApprovalLine(out, &pos, note);
@@ -944,6 +954,12 @@ pub const SandboxProfileResolution = struct {
 ///
 /// Pure decision (no IO). Non-bash tools and a missing/false flag pass the base
 /// profile through unchanged.
+///
+/// Note what this function deliberately does NOT do: it does not decide whether
+/// the call may run. By the time it is reached the approval gate has already
+/// passed, so the guarantee that a human saw the request lives entirely in
+/// `policy.classifyTool`, which prices any bash call carrying the flag at HIGH.
+/// Drop that and this becomes a silent, model-driven sandbox switch again.
 fn resolveBashSandboxProfile(
     effective_name: []const u8,
     args: []const u8,
@@ -953,8 +969,7 @@ fn resolveBashSandboxProfile(
     if (!matchesToolName(effective_name, &.{ "shell", "Bash", "bash" })) {
         return .{ .profile = base_profile };
     }
-    const raw = tool_registry.getArg(args, "dangerouslyDisableSandbox") orelse return .{ .profile = base_profile };
-    if (!arg_parse.parseBool(raw)) return .{ .profile = base_profile };
+    if (!arg_parse.sandboxDisableRequested(args)) return .{ .profile = base_profile };
     if (policy_locks_sandbox) {
         // Admin locked the sandbox key; ignore the model's override request.
         return .{ .profile = base_profile, .ignored_by_policy = true };
@@ -4392,6 +4407,26 @@ test "buildApprovalDescription appends destructive advisory note for Bash" {
     // advisory note appended
     try testing.expect(parse_helpers.containsIgnoreCase(desc, "Note:"));
     try testing.expect(parse_helpers.containsIgnoreCase(desc, "remote history"));
+}
+
+test "buildApprovalDescription warns when the call disables its own sandbox" {
+    // The REPL footer shows the SESSION sandbox profile, which a per-call
+    // `dangerouslyDisableSandbox` does not change, so the prompt itself is the
+    // only place the user can learn that this command runs unisolated.
+    var buf: [512]u8 = undefined;
+    const desc = buildApprovalDescription(
+        testing.allocator,
+        &buf,
+        "Bash",
+        "command=\"npm install\",dangerouslyDisableSandbox=true",
+        .HIGH,
+    );
+    try testing.expect(parse_helpers.containsIgnoreCase(desc, "sandbox DISABLED"));
+
+    // No flag, no warning.
+    var plain_buf: [512]u8 = undefined;
+    const plain = buildApprovalDescription(testing.allocator, &plain_buf, "Bash", "command=\"ls\"", .MEDIUM);
+    try testing.expect(!parse_helpers.containsIgnoreCase(plain, "sandbox DISABLED"));
 }
 
 test "buildApprovalDescription omits note for benign Bash command" {
