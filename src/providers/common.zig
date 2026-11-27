@@ -54,7 +54,7 @@ pub var cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(f
 /// load (`isCancelRequested`), while abort paths that need to discriminate a
 /// submit-interrupt from a hard interrupt read this via `cancelReason()`.
 /// Set by `requestCancel`, cleared to `.none` by `beginNewRequest`.
-pub var cancel_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(CancelReason.none));
+pub var cancel_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(CancelReason.none));
 
 /// The parsed inbound headers from the most recent HTTP error response
 /// (status >= 400). The retry path in `agent_history.callWithAdapter` consults
@@ -170,7 +170,7 @@ pub fn clearChildPid() void {
 /// cannot cause the new call to abort mid-flight.
 pub fn beginNewRequest() void {
     cancel_requested.store(false, .release);
-    cancel_reason.store(@intFromEnum(CancelReason.none), .release);
+    cancel_reason.store(@backingInt(CancelReason.none), .release);
     // Drop any error-response headers stashed by an earlier turn so they
     // cannot influence this turn's retry timing, and free the heap slice.
     clearLastResponseHeaders();
@@ -202,7 +202,7 @@ pub fn cancelReason() CancelReason {
 pub fn requestCancel(reason: CancelReason) void {
     // Store the reason before the bool so a reader that observes the bool set
     // also sees a non-stale reason.
-    cancel_reason.store(@intFromEnum(reason), .release);
+    cancel_reason.store(@backingInt(reason), .release);
     killActiveChild();
 }
 

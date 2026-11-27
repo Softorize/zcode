@@ -734,7 +734,7 @@ fn persistShellOutput(allocator: std.mem.Allocator, output: []const u8, command:
 /// (including EPERM for "not yours") means it's still around.
 fn backgroundPidIsAlive(pid: i32) bool {
     const pid_t: std.posix.pid_t = @intCast(pid);
-    if (std.c.kill(pid_t, @enumFromInt(0)) != 0) {
+    if (std.c.kill(pid_t, @fromBackingInt(@intCast(0))) != 0) {
         // ESRCH means the process is gone; anything else (EPERM etc.)
         // implies it exists. Treat any non-ESRCH errno as alive.
         const e = std.posix.errno(@as(c_int, -1));

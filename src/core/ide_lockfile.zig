@@ -425,7 +425,7 @@ fn getpid() i32 {
 /// reference's process-running check.
 fn pidAlive(pid: i32) bool {
     const pid_t: std.posix.pid_t = @intCast(pid);
-    std.posix.kill(pid_t, @enumFromInt(0)) catch |err| switch (err) {
+    std.posix.kill(pid_t, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
         error.PermissionDenied => return true,
         else => return false,
     };

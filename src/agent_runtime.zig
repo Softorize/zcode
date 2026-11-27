@@ -2282,7 +2282,7 @@ pub const AgentRuntime = struct {
                     self.allocator.free(hints_storage.context_scores);
                 };
 
-                const instruction_epoch = self.prompt_sections_registry.epochs[@intFromEnum(prompt_sections.Axis.instructions)];
+                const instruction_epoch = self.prompt_sections_registry.epochs[@backingInt(prompt_sections.Axis.instructions)];
                 // types.PromptMode mirrors cli/repl.SessionMode variant-for-
                 // variant so the prompt layer doesn't need to import the
                 // REPL module. comptime-assert the invariant so any
@@ -2297,7 +2297,7 @@ pub const AgentRuntime = struct {
                         if (s_value != d_value) @compileError("SessionMode/PromptMode ordinal mismatch for " ++ s_name);
                     }
                 }
-                const prompt_mode: types.PromptMode = @enumFromInt(@intFromEnum(effective_mode));
+                const prompt_mode: types.PromptMode = @fromBackingInt(@intCast(@backingInt(effective_mode)));
                 const working_context = try self.buildWorkingContext(prompt, .{
                     .round = rounds + 1,
                     .mode = effective_mode,
@@ -6982,7 +6982,7 @@ pub const AgentRuntime = struct {
         });
         defer self.allocator.free(working_context);
 
-        const instruction_epoch = self.prompt_sections_registry.epochs[@intFromEnum(prompt_sections.Axis.instructions)];
+        const instruction_epoch = self.prompt_sections_registry.epochs[@backingInt(prompt_sections.Axis.instructions)];
         var built = try prompt_engine.build(
             self.allocator,
             self.cfg,
@@ -7000,7 +7000,7 @@ pub const AgentRuntime = struct {
             instruction_epoch,
             &self.git_capture_cache,
             working_context,
-            @enumFromInt(@intFromEnum(effective_mode)),
+            @fromBackingInt(@intCast(@backingInt(effective_mode))),
             !self.interactive,
         );
         defer built.envelope.deinit();

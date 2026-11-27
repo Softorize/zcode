@@ -387,7 +387,7 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     // WIFSIGNALED for parent shells), but that requires un-installing
     // the handler and re-raising - enough complexity that a direct
     // exit with the conventional code is preferable here.
-    std.process.exit(@intCast(128 + @as(u8, @intCast(@intFromEnum(signo) & 0xff))));
+    std.process.exit(@intCast(128 + @as(u8, @intCast(@backingInt(signo) & 0xff))));
 }
 
 fn installInterruptHandlers() void {

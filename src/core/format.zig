@@ -178,7 +178,7 @@ pub fn formatBriefTimestamp(buf: []u8, event_ts: i64, now_ts: i64) []const u8 {
     const minute = e_day_secs.getMinutesIntoHour();
     // std.time.epoch.Month is 1-indexed (jan = 1), so subtract 1 to
     // index into the short-name array.
-    const month_idx: usize = @intFromEnum(e_month_day.month) - 1;
+    const month_idx: usize = @backingInt(e_month_day.month) - 1;
     const day_of_month: u5 = e_month_day.day_index + 1;
 
     // Zeller-like weekday computation via days-since-epoch: 1970-01-01

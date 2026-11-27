@@ -1109,7 +1109,7 @@ fn randomHex(allocator: std.mem.Allocator, byte_len: usize) ![]u8 {
 }
 
 fn isPidRunning(pid: i32) bool {
-    if (std.c.kill(pid, @enumFromInt(0)) != 0) return false;
+    if (std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0) return false;
     return true;
 }
 

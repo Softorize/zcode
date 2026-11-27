@@ -22,7 +22,26 @@ pub fn fuzz(
     return;
 }
 
-pub fn main() void {
+pub fn main(init: std.process.Init.Minimal) void {
+    // 0.17: `std.testing.allocator_instance` is a `SafeAllocator` left
+    // `undefined` for the runner to initialise -- in 0.16 it was a
+    // `DebugAllocator` with a default `.init` value, so a runner that never
+    // touched it still got a working `std.testing.allocator`. Skipping this
+    // now segfaults inside `SafeAllocator.alloc` on the first test
+    // allocation. `io_instance` has always been the runner's job; wiring it
+    // up here is what makes `std.testing.tmpDir` safe.
+    //
+    // Initialised once for the whole run rather than per test, matching what
+    // this runner did under 0.16. Upstream's terminal runner re-inits per
+    // test to attribute leaks; adopting that is a deliberate behaviour change
+    // and not part of the 0.17 migration.
+    std.testing.allocator_instance = .init(std.heap.page_allocator, .{});
+    std.testing.io_instance = .init(std.testing.allocator, .{
+        .argv0 = .init(init.args),
+        .environ = init.environ,
+    });
+    std.testing.environ = init.environ;
+
     rt.installForTest();
 
     const test_fns = builtin.test_functions;

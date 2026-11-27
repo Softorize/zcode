@@ -28,8 +28,8 @@ pub const TerminalRawMode = struct {
         raw.lflag.ISIG = false; // Ctrl+C sends 0x03 byte instead of SIGINT
         raw.iflag.IXON = false;
         raw.iflag.ICRNL = false;
-        raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
-        raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+        raw.cc[@backingInt(std.posix.V.MIN)] = 1;
+        raw.cc[@backingInt(std.posix.V.TIME)] = 0;
 
         std.posix.tcsetattr(fd, .NOW, raw) catch return;
         self.enabled = true;

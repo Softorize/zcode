@@ -989,7 +989,7 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
             // turn finishes normally; the reason is only consulted by the
             // abort path if a hard interrupt later sets the bool flag.
             http_common.cancel_reason.store(
-                @intFromEnum(http_common.CancelReason.submit_interrupt),
+                @backingInt(http_common.CancelReason.submit_interrupt),
                 .release,
             );
             var msg_buf: [64]u8 = undefined;

@@ -211,7 +211,7 @@ pub fn currentPid() i32 {
 }
 
 pub fn isPidRunning(pid: i32) bool {
-    return std.c.kill(pid, @enumFromInt(0)) == 0;
+    return std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0;
 }
 
 // ===========================================================================

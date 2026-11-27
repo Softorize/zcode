@@ -2458,7 +2458,7 @@ fn parseIso8601ToEpoch(s: []const u8) ?i64 {
 
     var m: u4 = 1;
     while (m < month) : (m += 1) {
-        days += std.time.epoch.getDaysInMonth(year, @enumFromInt(m));
+        days += std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(m)));
     }
     days += @as(i64, day) - 1;
 

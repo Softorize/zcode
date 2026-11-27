@@ -40,7 +40,7 @@ pub const Role = enum(u8) {
     }
 
     pub fn atLeast(self: Role, minimum: Role) bool {
-        return @intFromEnum(self) >= @intFromEnum(minimum);
+        return @backingInt(self) >= @backingInt(minimum);
     }
 };
 

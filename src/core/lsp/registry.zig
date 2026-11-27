@@ -74,7 +74,7 @@ pub const Severity = enum(u8) {
     /// Sort rank: Error first (lowest), Hint last. Mirrors the reference's
     /// severity-ascending order (Error=1..Hint=4).
     pub fn rank(self: Severity) u8 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -482,7 +482,7 @@ fn severityLess(_: void, a: Diagnostic, b: Diagnostic) bool {
 fn contentKey(allocator: std.mem.Allocator, d: Diagnostic) ![]const u8 {
     return std.fmt.allocPrint(allocator, "{s}|{d}|{d}:{d}-{d}:{d}|{s}|{s}", .{
         d.message,
-        @intFromEnum(d.severity),
+        @backingInt(d.severity),
         d.line,
         d.col,
         d.end_line,
