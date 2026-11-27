@@ -84,7 +84,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
 
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(request.model, .{})});
+    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
@@ -167,7 +167,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
 
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(request.model, .{})});
+    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
@@ -195,7 +195,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
 
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(request.model, .{})});
+    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});

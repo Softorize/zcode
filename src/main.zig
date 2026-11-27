@@ -645,6 +645,9 @@ pub fn main(init: std.process.Init) !void {
     // the run's LAST error has no following request to free it, so it lingers
     // until exit and the leak check flags it. Free it here.
     defer @import("providers/common.zig").deinitRequestGlobals();
+    // Same pattern for the credential-helper TTL cache: it holds the last
+    // credential the helper minted for the life of the process.
+    defer @import("core/credential_helper.zig").deinitGlobals();
     const allocator = init.gpa;
 
     // Convert init.minimal.args.vector ([*:0]const u8 sentinel ptrs)

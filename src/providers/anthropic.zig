@@ -6,13 +6,60 @@ const common = @import("common.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
+const model_alias = @import("../core/model_alias.zig");
+const prompt_engine = @import("../core/prompt_engine.zig");
+const comptime_str = @import("../core/comptime_str.zig");
+
+/// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
+/// modifier that both widens the local context budget AND has to be asked for
+/// on the wire; without this token the API keeps the standard 200k window even
+/// when the caller believes it has a megatoken.
+const context_1m_beta = "context-1m-2025-08-07";
+
+/// How a model id reaches the wire, and whether this request wants the
+/// 1M-context beta.
+///
+/// `[1m]` used to be sent to the API as part of the model id -- `/model
+/// sonnet[1m]` produced `"model":"claude-sonnet-4-6[1m]"`, which the Messages
+/// API rejects as an unknown model, so the feature could not work at all -- and
+/// the beta token was never emitted. The suffix is stripped here and turned
+/// into the header it actually means.
+const WireModel = struct {
+    /// The id with any `[1m]` suffix removed; safe to emit verbatim.
+    id: []const u8,
+    /// True when the 1M beta token belongs on `anthropic-beta`. Requires the
+    /// suffix, a family that has a 1M variant, and no
+    /// CLAUDE_CODE_DISABLE_1M_CONTEXT override (both checked by model_alias).
+    one_m: bool,
+};
+
+fn wireModel(model: []const u8) WireModel {
+    if (!model_alias.endsWithOneM(model)) return .{ .id = model, .one_m = false };
+    const base = model_alias.stripOneM(model);
+    return .{
+        .id = base,
+        .one_m = model_alias.has1mContext(model) and model_alias.modelSupports1M(base),
+    };
+}
 
 const AnthropicAdapter = struct {
     api_key: ?[]u8,
     base_url: []u8,
     timeout_ms: u32,
     retry_count: u8,
+    auth_scheme: types.AuthScheme,
     cb: circuit_breaker.CircuitBreaker,
+
+    /// The auth header line for this adapter's credential. `x-api-key` for a
+    /// plain API key; `Authorization: Bearer` when the credential is an OAuth /
+    /// gateway bearer token (ANTHROPIC_AUTH_TOKEN), which the Messages API
+    /// accepts and which `x-api-key` would reject. Caller owns the result.
+    fn authHeader(self: *const AnthropicAdapter, allocator: std.mem.Allocator, key: []const u8) ![]u8 {
+        return switch (self.auth_scheme) {
+            .api_key => std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key}),
+            .bearer => std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{key}),
+        };
+    }
 };
 
 pub fn create(allocator: std.mem.Allocator, cfg: types.ProviderConfig) !types.ProviderAdapter {
@@ -22,6 +69,7 @@ pub fn create(allocator: std.mem.Allocator, cfg: types.ProviderConfig) !types.Pr
         .base_url = if (cfg.base_url) |v| try allocator.dupe(u8, v) else try allocator.dupe(u8, "https://api.anthropic.com"),
         .timeout_ms = cfg.timeout_ms,
         .retry_count = cfg.retry_count,
+        .auth_scheme = cfg.auth_scheme,
         .cb = circuit_breaker.CircuitBreaker.init(5, 30),
     };
 
@@ -53,7 +101,7 @@ fn deinit(ctx: *anyopaque, allocator: std.mem.Allocator) void {
 /// active (caller must skip the header entirely in that case -- an
 /// empty string is rejected by the API). Kept in one place so the 3
 /// request-emitting entrypoints (send/stream/streamLive) cannot drift.
-fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_thinking: bool) !?[]u8 {
+fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_thinking: bool, want_1m: bool) !?[]u8 {
     // PRD #533: ZCODE_ANTHROPIC_BETA is an opt-in passthrough for additional
     // anthropic-beta tokens (comma-separated), e.g. Anthropic's context-
     // management / cache-editing beta for microcompaction cache edits. Default
@@ -65,7 +113,7 @@ fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_
     const extra_trimmed = if (extra) |e| std.mem.trim(u8, e, " \t\r\n") else "";
     const has_extra = extra_trimmed.len > 0;
 
-    if (!want_cache and !want_thinking and !has_extra) return null;
+    if (!want_cache and !want_thinking and !want_1m and !has_extra) return null;
     var buf = std_io.StringBuilder.init(allocator);
     errdefer buf.deinit();
     var wrote = false;
@@ -76,6 +124,11 @@ fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_
     if (want_thinking) {
         if (wrote) try buf.writer().writeAll(",");
         try buf.writer().writeAll("interleaved-thinking-2025-05-14");
+        wrote = true;
+    }
+    if (want_1m) {
+        if (wrote) try buf.writer().writeAll(",");
+        try buf.writer().writeAll(context_1m_beta);
         wrote = true;
     }
     if (has_extra) {
@@ -162,7 +215,7 @@ fn listModels(ctx: *anyopaque, allocator: std.mem.Allocator) ![]types.ModelInfo 
     const self: *AnthropicAdapter = @ptrCast(@alignCast(ctx));
 
     if (self.api_key) |key| {
-        const key_header = try std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key});
+        const key_header = try self.authHeader(allocator, key);
         defer allocator.free(key_header);
 
         const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/models", .{self.base_url});
@@ -188,7 +241,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
     const self: *AnthropicAdapter = @ptrCast(@alignCast(ctx));
 
     const key = self.api_key orelse return error.MissingApiKey;
-    const key_header = try std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key});
+    const key_header = try self.authHeader(allocator, key);
     defer allocator.free(key_header);
 
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/messages", .{self.base_url});
@@ -205,7 +258,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         try writeRequestBody(body_buf.writer(), allocator, request, try_cache_directive);
 
         const want_thinking = request.reasoning_effort != .auto and modelSupportsInterleavedThinking(request.model);
-        const beta_value = try buildAnthropicBetaValue(allocator, try_cache_directive, want_thinking);
+        const beta_value = try buildAnthropicBetaValue(allocator, try_cache_directive, want_thinking, wireModel(request.model).one_m);
         defer if (beta_value) |v| allocator.free(v);
         const beta_header = if (beta_value) |v| try std.fmt.allocPrint(allocator, "anthropic-beta: {s}", .{v}) else null;
         defer if (beta_header) |h| allocator.free(h);
@@ -255,6 +308,12 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
                 .text = text,
                 .usage_input_tokens = usage.input_tokens orelse (tokenizer.estimateText("anthropic", request.model, request.system_prompt) + tokenizer.estimateText("anthropic", request.model, request.prompt)),
                 .usage_output_tokens = usage.output_tokens orelse tokenizer.estimateText("anthropic", request.model, text),
+                // The cache split was parsed here and then dropped on the floor,
+                // so every cached session was priced as if the cache were free:
+                // a read bills at 0.1x of input and a write at 1.25x, and
+                // `input_tokens` excludes both.
+                .usage_cache_read_tokens = usage.cache_read_input_tokens orelse 0,
+                .usage_cache_creation_tokens = usage.cache_creation_input_tokens orelse 0,
                 .tool_calls_json = native_tool_calls,
                 .truncated = truncated,
             };
@@ -271,7 +330,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     const self: *AnthropicAdapter = @ptrCast(@alignCast(ctx));
 
     const key = self.api_key orelse return error.MissingApiKey;
-    const key_header = try std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key});
+    const key_header = try self.authHeader(allocator, key);
     defer allocator.free(key_header);
 
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/messages", .{self.base_url});
@@ -287,7 +346,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     try spliceStreamFlag(&body_buf);
 
     const want_thinking = request.reasoning_effort != .auto and modelSupportsInterleavedThinking(request.model);
-    const beta_value = try buildAnthropicBetaValue(allocator, use_cache, want_thinking);
+    const beta_value = try buildAnthropicBetaValue(allocator, use_cache, want_thinking, wireModel(request.model).one_m);
     defer if (beta_value) |v| allocator.free(v);
     const beta_header = if (beta_value) |v| try std.fmt.allocPrint(allocator, "anthropic-beta: {s}", .{v}) else null;
     defer if (beta_header) |h| allocator.free(h);
@@ -307,7 +366,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     const self: *AnthropicAdapter = @ptrCast(@alignCast(ctx));
 
     const key = self.api_key orelse return error.MissingApiKey;
-    const key_header = try std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key});
+    const key_header = try self.authHeader(allocator, key);
     defer allocator.free(key_header);
 
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/messages", .{self.base_url});
@@ -320,7 +379,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     try spliceStreamFlag(&body_buf);
 
     const want_thinking = request.reasoning_effort != .auto and modelSupportsInterleavedThinking(request.model);
-    const beta_value = try buildAnthropicBetaValue(allocator, use_cache, want_thinking);
+    const beta_value = try buildAnthropicBetaValue(allocator, use_cache, want_thinking, wireModel(request.model).one_m);
     defer if (beta_value) |v| allocator.free(v);
     const beta_header = if (beta_value) |v| try std.fmt.allocPrint(allocator, "anthropic-beta: {s}", .{v}) else null;
     defer if (beta_header) |h| allocator.free(h);
@@ -355,11 +414,38 @@ const PromptSplit = struct {
     volatile_suffix: []const u8,
 };
 
+/// Anthropic will not create a cache entry for a prefix below ~1024 tokens
+/// (the published minimum for Sonnet/Opus), and a `cache_control` on a prefix
+/// under that is simply ignored. The old gate was 1024 BYTES -- roughly 256
+/// tokens -- so it let through prompts that could never be cached. Four bytes
+/// per token is the tokenizer module's own rule of thumb.
+const MIN_CACHEABLE_BYTES: usize = 1_024 * 4;
+
 fn shouldApplyCacheDirectives(prompt: []const u8) bool {
-    return prompt.len >= 1_024;
+    // Measured on the part that would actually carry the breakpoint, not on
+    // the whole prompt: a 6 KB prompt whose stable head is 200 bytes has
+    // nothing worth caching.
+    const split = splitPromptForCache(prompt);
+    const prefix = if (split.stable_prefix.len > 0) split.stable_prefix else prompt;
+    return prefix.len >= MIN_CACHEABLE_BYTES;
 }
 
 fn splitPromptForCache(prompt: []const u8) PromptSplit {
+    // The prompt engine marks where the stable head of the user packet ends.
+    // Prefer it: splitting at `[USER]` put the breakpoint after the per-round
+    // volatile blocks ([BUDGET], [WORKING_CONTEXT], [PREPROCESSOR_HINTS]), so
+    // the cached prefix changed on every single round -- never a cache read,
+    // always a 1.25x cache write. The `[USER]` fallbacks below stay for
+    // prompts that did not come from renderUserPromptPacket.
+    const boundary = prompt_engine.user_packet_static_boundary;
+    if (std.mem.indexOf(u8, prompt, boundary)) |bidx| {
+        const split_at = bidx + boundary.len;
+        return .{
+            .stable_prefix = prompt[0..split_at],
+            .volatile_suffix = prompt[split_at..],
+        };
+    }
+
     if (std.mem.indexOf(u8, prompt, "[USER]\n")) |idx| {
         return .{
             .stable_prefix = prompt[0..idx],
@@ -453,7 +539,10 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     const has_reprompt = reprompt_buf.items().len > 0;
 
     try writer.writeAll("{\"model\":");
-    try writer.print("{f}", .{std.json.fmt(request.model, .{})});
+    // The stripped id: `[1m]` is a zcode session modifier, and emitting
+    // `claude-sonnet-4-6[1m]` here made the API reject the request outright.
+    // The suffix becomes the `context-1m` beta token on the header instead.
+    try writer.print("{f}", .{std.json.fmt(wireModel(request.model).id, .{})});
     try writer.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
     // Extended thinking demands temperature=1.0 or the API errors with
     // `temperature must be 1.0 when thinking is enabled`. When thinking
@@ -659,6 +748,143 @@ fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8) ![]type
 }
 
 const testing = std.testing;
+
+test "the auth header follows the credential's scheme, not the provider" {
+    // A gateway that mints short-lived OAuth bearer tokens had no supported
+    // path: the adapter hard-coded `x-api-key`, which the Messages API rejects
+    // for a bearer token. ANTHROPIC_AUTH_TOKEN now selects the Authorization
+    // form while a plain API key keeps x-api-key.
+    const allocator = testing.allocator;
+
+    var api_key_adapter = try create(allocator, .{
+        .name = "anthropic",
+        .api_key = "sk-ant-test", // sast: allow -- test fixture, not a real key
+        .base_url = null,
+    });
+    defer api_key_adapter.deinit(allocator);
+    {
+        const self: *AnthropicAdapter = @ptrCast(@alignCast(api_key_adapter.ctx));
+        const h = try self.authHeader(allocator, "sk-ant-test");
+        defer allocator.free(h);
+        try testing.expectEqualStrings("x-api-key: sk-ant-test", h);
+    }
+
+    var bearer_adapter = try create(allocator, .{
+        .name = "anthropic",
+        .api_key = "oauth-token-abc", // sast: allow -- test fixture, not a real token
+        .base_url = null,
+        .auth_scheme = .bearer,
+    });
+    defer bearer_adapter.deinit(allocator);
+    {
+        const self: *AnthropicAdapter = @ptrCast(@alignCast(bearer_adapter.ctx));
+        const h = try self.authHeader(allocator, "oauth-token-abc");
+        defer allocator.free(h);
+        try testing.expectEqualStrings("Authorization: Bearer oauth-token-abc", h);
+        // The key must not also go out as x-api-key: two credentials on one
+        // request is how a gateway ends up forwarding the wrong one.
+        try testing.expect(std.mem.indexOf(u8, h, "x-api-key") == null);
+    }
+}
+
+test "splitPromptForCache breaks at the static boundary, not after the volatile tail" {
+    // The regression: the breakpoint was `[USER]`, i.e. after everything, while
+    // [BUDGET] / [WORKING_CONTEXT] -- regenerated every single round -- sat
+    // near the FRONT of the packet. So the cached prefix differed on every
+    // request: no cache read was ever possible, and cache_control was still
+    // written on that prefix, so each request paid a 1.25x cache write. The
+    // breakpoint has to land at the end of the stable region.
+    const boundary = prompt_engine.user_packet_static_boundary;
+    const stable = "[PROMPT_GUIDE]\nguide\n\n[TOOLS]\nRead :: reads\n\n[HISTORY]\nuser: hi\n\n";
+    const prompt = stable ++ boundary ++ "\n\n[BUDGET]\nctx_window=200000\n\n[USER]\nnow do it\n";
+
+    const split = splitPromptForCache(prompt);
+    try testing.expectEqualStrings(stable ++ boundary, split.stable_prefix);
+    try testing.expect(std.mem.startsWith(u8, split.volatile_suffix, "\n\n[BUDGET]"));
+    // The volatile blocks must be entirely outside the cached prefix.
+    try testing.expect(std.mem.indexOf(u8, split.stable_prefix, "[BUDGET]") == null);
+    try testing.expect(std.mem.indexOf(u8, split.stable_prefix, "[USER]") == null);
+    // ... and the stable blocks entirely inside it, so a second round whose
+    // only change is below the boundary still hits the cached prefix.
+    try testing.expect(std.mem.indexOf(u8, split.stable_prefix, "[HISTORY]") != null);
+    try testing.expect(std.mem.indexOf(u8, split.stable_prefix, "[TOOLS]") != null);
+
+    // A prompt that never went through renderUserPromptPacket keeps the old
+    // `[USER]` behavior rather than losing caching entirely.
+    const legacy = "[PROMPT_GUIDE]\nguide\n\n[USER]\nhello\n";
+    const legacy_split = splitPromptForCache(legacy);
+    try testing.expectEqualStrings("[PROMPT_GUIDE]\nguide\n\n", legacy_split.stable_prefix);
+}
+
+test "shouldApplyCacheDirectives measures the cacheable prefix against the API minimum" {
+    const boundary = prompt_engine.user_packet_static_boundary;
+    // Anthropic creates no cache entry below ~1024 tokens, so a prompt whose
+    // stable head is a few hundred bytes must not get a cache_control -- the
+    // old 1024-BYTE gate (~256 tokens) wrote one anyway.
+    const small_head = "[PROMPT_GUIDE]\nguide\n\n" ++ boundary ++ "\n\n[USER]\n" ++ comptime_str.repeat("x", 8000);
+    try testing.expect(!shouldApplyCacheDirectives(small_head));
+
+    // A genuinely large stable head is worth caching even when the volatile
+    // tail is tiny.
+    const big_head = "[PROMPT_GUIDE]\n" ++ comptime_str.repeat("tool schema line\n", 400) ++ boundary ++ "\n\n[USER]\nhi\n";
+    try testing.expect(big_head.len > MIN_CACHEABLE_BYTES);
+    try testing.expect(shouldApplyCacheDirectives(big_head));
+}
+
+test "writeRequestBody never emits a [1m] suffix in the model id" {
+    // The regression: `/model sonnet[1m]` resolved to `claude-sonnet-4-6[1m]`
+    // and that string went straight onto the wire, so the Messages API rejected
+    // every request as an unknown model and the whole long-context feature was
+    // unusable. The suffix is a zcode session modifier; it belongs on the
+    // anthropic-beta header, not in the model id.
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-6[1m]",
+        .prompt = "[SYSTEM]\nsys\n\n[USER]\nhello",
+        .max_output_tokens = 256,
+    };
+
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "[1m]") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"model\":\"claude-sonnet-4-6\"") != null);
+}
+
+test "buildAnthropicBetaValue asks for the 1M context beta when [1m] is set" {
+    const allocator = testing.allocator;
+
+    // `[1m]` on a family that has a 1M variant: the beta token is required, or
+    // the API silently keeps the standard 200k window.
+    const wire = wireModel("claude-sonnet-4-6[1m]");
+    try testing.expectEqualStrings("claude-sonnet-4-6", wire.id);
+    try testing.expect(wire.one_m);
+
+    const value = try buildAnthropicBetaValue(allocator, false, false, true);
+    try testing.expect(value != null);
+    defer allocator.free(value.?);
+    try testing.expectEqualStrings(context_1m_beta, value.?);
+
+    // Composes with the other betas rather than replacing them.
+    const combined = try buildAnthropicBetaValue(allocator, true, false, true);
+    try testing.expect(combined != null);
+    defer allocator.free(combined.?);
+    try testing.expect(std.mem.indexOf(u8, combined.?, "prompt-caching-2024-07-31") != null);
+    try testing.expect(std.mem.indexOf(u8, combined.?, context_1m_beta) != null);
+
+    // No suffix: nothing changes, and no beta header at all when nothing else
+    // is on (an empty anthropic-beta value is rejected by the API).
+    const plain = wireModel("claude-sonnet-4-6");
+    try testing.expectEqualStrings("claude-sonnet-4-6", plain.id);
+    try testing.expect(!plain.one_m);
+    try testing.expect(try buildAnthropicBetaValue(allocator, false, false, false) == null);
+
+    // A family with no 1M variant keeps the id clean but must NOT request the
+    // beta -- the API would reject it.
+    const haiku = wireModel("claude-haiku-4-5[1m]");
+    try testing.expectEqualStrings("claude-haiku-4-5", haiku.id);
+    try testing.expect(!haiku.one_m);
+}
 
 test "writeRequestBody includes cache_control when enabled" {
     var buf = std_io.StringBuilder.init(testing.allocator);

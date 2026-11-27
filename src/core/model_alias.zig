@@ -67,8 +67,9 @@ pub const Resolved = struct {
 };
 
 /// Returns true if `s` ends with the `[1m]` suffix (case-insensitive),
-/// ignoring trailing whitespace.
-fn endsWithOneM(s: []const u8) bool {
+/// ignoring trailing whitespace. Public so a provider adapter can tell a
+/// suffixed id apart from a plain one before putting it on the wire.
+pub fn endsWithOneM(s: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, s, " \t");
     if (trimmed.len < ONE_M_SUFFIX.len) return false;
     const tail = trimmed[trimmed.len - ONE_M_SUFFIX.len ..];
@@ -77,7 +78,11 @@ fn endsWithOneM(s: []const u8) bool {
 
 /// Strips a trailing `[1m]` suffix (case-insensitive) and any whitespace around
 /// it. Returns the base slice into `s`.
-fn stripOneM(s: []const u8) []const u8 {
+///
+/// Public because `[1m]` is a zcode-side session modifier, not part of any
+/// model id: the Messages API rejects `claude-sonnet-4-6[1m]` as an unknown
+/// model, so every request builder must strip it before emitting `"model"`.
+pub fn stripOneM(s: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, s, " \t");
     if (trimmed.len < ONE_M_SUFFIX.len) return trimmed;
     const tail = trimmed[trimmed.len - ONE_M_SUFFIX.len ..];

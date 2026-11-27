@@ -64,6 +64,75 @@ pub fn extractTokenUsage(allocator: std.mem.Allocator, response_json: []const u8
     return .{};
 }
 
+/// Pull the authoritative token usage out of a RAW SSE / JSONL stream body.
+///
+/// Streaming providers report usage in frames, not in a single response object:
+/// Anthropic puts the prompt-side counts (including the cache read/creation
+/// split) on `message_start`'s nested `message.usage` and the final output count
+/// on `message_delta`'s top-level `usage`; OpenAI-compatible servers with
+/// `stream_options.include_usage` emit one trailing chunk with a top-level
+/// `usage`. The interactive path used to have no access to any of it -- the raw
+/// frames were discarded before it ran -- and fell back to a tokenizer
+/// estimate, which made `/cost`, the context meter and the budget cap guesses.
+///
+/// Fields are merged by maximum across frames: every one of these counters is
+/// monotonic within a single response (Anthropic's `message_start` reports
+/// `output_tokens: 1` and `message_delta` the final total), so the max is the
+/// final value and frame ordering does not matter. A counter no frame reported
+/// stays null, so the caller can tell "provider sent no usage" from "zero".
+pub fn extractSseTokenUsage(allocator: std.mem.Allocator, raw: []const u8) TokenUsage {
+    var out: TokenUsage = .{};
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        // SSE frames are `data: {...}`; Ollama-style JSONL is a bare object.
+        const data = if (std.mem.startsWith(u8, trimmed, "data:"))
+            std.mem.trim(u8, trimmed["data:".len..], " \t")
+        else
+            trimmed;
+        if (data.len == 0 or data[0] != '{') continue;
+        // Cheap pre-filter: the vast majority of frames are text deltas.
+        if (std.mem.indexOf(u8, data, "usage") == null) continue;
+
+        _ = arena.reset(.retain_capacity);
+        var parsed = parse_helpers.parseJsonBounded(std.json.Value, arena.allocator(), data) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const root = parsed.value.object;
+
+        mergeUsageFrom(root, &out);
+        // Anthropic `message_start` nests the real usage one level down.
+        if (root.get("message")) |msg| {
+            if (msg == .object) mergeUsageFrom(msg.object, &out);
+        }
+    }
+
+    return out;
+}
+
+fn mergeUsageFrom(obj: std.json.ObjectMap, out: *TokenUsage) void {
+    const usage = obj.get("usage") orelse return;
+    if (usage != .object) return;
+    var frame: TokenUsage = .{};
+    frame.input_tokens = getIntField(usage.object, "prompt_tokens") orelse getIntField(usage.object, "input_tokens");
+    frame.output_tokens = getIntField(usage.object, "completion_tokens") orelse getIntField(usage.object, "output_tokens");
+    extractAnthropicCacheFields(usage.object, &frame);
+    mergeMax(&out.input_tokens, frame.input_tokens);
+    mergeMax(&out.output_tokens, frame.output_tokens);
+    mergeMax(&out.cache_read_input_tokens, frame.cache_read_input_tokens);
+    mergeMax(&out.cache_creation_input_tokens, frame.cache_creation_input_tokens);
+    mergeMax(&out.web_search_requests, frame.web_search_requests);
+}
+
+fn mergeMax(dst: *?usize, src: ?usize) void {
+    const v = src orelse return;
+    dst.* = if (dst.*) |existing| @max(existing, v) else v;
+}
+
 /// Pull Anthropic cache-token and web-search counts out of a `usage` object.
 /// `cache_read_input_tokens` / `cache_creation_input_tokens` sit directly on
 /// the usage object; `web_search_requests` is nested under `server_tool_use`.
@@ -180,6 +249,19 @@ pub fn parseSseText(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
             defer allocator.free(piece);
             try out.writer().writeAll(piece);
         } else {
+            // A mid-stream `event: error` frame means the generation failed;
+            // it carries no text, so it used to fall into the
+            // "json payload without extractable text" bucket below and vanish.
+            // The turn then just ended short -- empty or truncated, with no
+            // indication of failure -- and none of the retry / fallback stack
+            // could react. Surface it as the typed error instead.
+            if (sseErrorFrameError(allocator, data)) |stream_err| {
+                std.log.warn("provider stream error frame ({s}): {s}", .{
+                    @errorName(stream_err),
+                    data[0..@min(data.len, 512)],
+                });
+                return stream_err;
+            }
             if (looksLikeJsonPayload(data)) {
                 saw_json_payload_without_text = true;
                 continue;
@@ -198,27 +280,85 @@ pub fn parseSseText(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
+/// Upper bound on concurrent tool calls reassembled from one stream. The old
+/// implementation had a fixed 16 slots and SILENTLY dropped call 17 and beyond,
+/// so an over-eager parallel turn lost work with no trace. The list grows on
+/// demand up to this bound, and going over it is logged rather than swallowed.
+const MAX_STREAM_TOOL_CALLS: usize = 128;
+
+/// One tool call being reassembled from stream frames.
+const PendingToolCall = struct {
+    /// The slot the STREAM assigned: OpenAI's `delta.tool_calls[].index`, or
+    /// Anthropic's `content_block` `index`. `null` when a frame carried none,
+    /// in which case arrival order is used as before.
+    index: ?i64,
+    name: []u8,
+    /// The provider's tool-call id (`tool_call_id` / `tool_use.id`), or "" when
+    /// the stream did not supply one. Carried so a correct tool-role reply can
+    /// be built; the old code read only `name` and `arguments`.
+    id: []u8,
+    args: std_io.StringBuilder,
+    /// Set when an argument append failed (OOM). A half-written `args` string
+    /// is NOT safe to pass on: `parse_json.parseArgumentsField` falls back to
+    /// treating unparseable args as a raw key=value blob, so a truncated call
+    /// would be dispatched with silently wrong arguments. One failed slot
+    /// therefore discards the whole batch -- the turn then looks like "no tool
+    /// calls", which the agent loop already handles visibly.
+    args_failed: bool,
+};
+
 /// Extract tool calls from raw SSE event data. Handles both:
 /// - Anthropic: content_block_start(tool_use) + input_json_delta events
 /// - OpenAI: delta.tool_calls with accumulated function.arguments
 ///
-/// Returns a JSON array string like `[{"name":"Read","args":"{...}"}]`
-/// or empty string if no tool calls found.
+/// Returns a JSON array string like
+/// `[{"name":"Read","id":"toolu_1","args":"{...}"}]`, or an empty string when
+/// the stream carried no tool calls.
+///
+/// Slots are keyed on the index the stream supplies, NOT on arrival order.
+/// OpenAI names a call only in its first chunk and then interleaves argument
+/// fragments for indices 0, 1, 2...; appending every fragment to the
+/// most-recently-named call (what this did before) concatenated index 0's later
+/// fragments onto index 1, producing two malformed argument strings for any
+/// turn with parallel tool calls. Anthropic blocks happen to arrive
+/// sequentially, so they were unaffected in practice -- they are keyed by index
+/// here too, rather than relying on that.
 pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
-    // Track up to 16 concurrent tool calls
-    var names: [16][]u8 = undefined; // owned dupes, not arena-borrowed
-    var names_owned: usize = 0;
-    var args_bufs: [16]std_io.StringBuilder = undefined;
-    var tool_count: usize = 0;
-
-    // Initialize args buffers
-    for (&args_bufs) |*buf| {
-        buf.* = std_io.StringBuilder.init(allocator);
-    }
+    var calls: std.ArrayList(PendingToolCall) = .empty;
     defer {
-        for (args_bufs[0..tool_count]) |*buf| buf.deinit();
-        for (names[0..names_owned]) |n| allocator.free(n);
+        for (calls.items) |*c| {
+            allocator.free(c.name);
+            allocator.free(c.id);
+            c.args.deinit();
+        }
+        calls.deinit(allocator);
     }
+    var over_cap = false;
+
+    // Find (or create) the accumulator for a stream-supplied index. A null
+    // index means "the frame did not say", which falls back to the most recent
+    // slot for a delta and to a fresh slot for a start.
+    const Slots = struct {
+        fn find(list: *std.ArrayList(PendingToolCall), index: ?i64) ?*PendingToolCall {
+            if (index) |want| {
+                for (list.items) |*c| {
+                    if (c.index != null and c.index.? == want) return c;
+                }
+                // A gateway that named the call in an index-less frame and then
+                // indexed its argument fragments would otherwise lose every
+                // fragment. Adopt the one un-indexed slot -- safe because a
+                // stream with SEVERAL parallel calls always indexes them, so
+                // this can only ever be the single-call case.
+                if (list.items.len == 1 and list.items[0].index == null) {
+                    list.items[0].index = want;
+                    return &list.items[0];
+                }
+                return null;
+            }
+            if (list.items.len == 0) return null;
+            return &list.items[list.items.len - 1];
+        }
+    };
 
     // Single arena for all JSON parsing -- previous version created one
     // per SSE line which was wasteful on streams with hundreds of lines.
@@ -239,6 +379,8 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
         defer parsed.deinit();
         const obj = if (parsed.value == .object) parsed.value.object else continue;
 
+        const frame_index = getIntegerField(obj, "index");
+
         // Anthropic: content_block_start with tool_use
         if (obj.get("type")) |typ| {
             if (typ == .string and std.mem.eql(u8, typ.string, "content_block_start")) {
@@ -247,10 +389,14 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
                         if (cb.object.get("type")) |cbt| {
                             if (cbt == .string and std.mem.eql(u8, cbt.string, "tool_use")) {
                                 if (cb.object.get("name")) |name_val| {
-                                    if (name_val == .string and tool_count < names.len) {
-                                        names[tool_count] = allocator.dupe(u8, name_val.string) catch continue;
-                                        names_owned = tool_count + 1;
-                                        tool_count += 1;
+                                    if (name_val == .string) {
+                                        const id_str: []const u8 = if (cb.object.get("id")) |iv|
+                                            (if (iv == .string) iv.string else "")
+                                        else
+                                            "";
+                                        if (!openSlot(allocator, &calls, frame_index, name_val.string, id_str)) {
+                                            over_cap = true;
+                                        }
                                     }
                                 }
                             }
@@ -265,8 +411,12 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
                         if (delta.object.get("type")) |dt| {
                             if (dt == .string and std.mem.eql(u8, dt.string, "input_json_delta")) {
                                 if (delta.object.get("partial_json")) |pj| {
-                                    if (pj == .string and tool_count > 0) {
-                                        args_bufs[tool_count - 1].appendSlice(pj.string) catch {};
+                                    if (pj == .string) {
+                                        if (Slots.find(&calls, frame_index)) |slot| {
+                                            slot.args.appendSlice(pj.string) catch {
+                                                slot.args_failed = true;
+                                            };
+                                        }
                                     }
                                 }
                             }
@@ -287,19 +437,30 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
                                 if (tc == .array) {
                                     for (tc.array.items) |tc_item| {
                                         if (tc_item != .object) continue;
-                                        // New tool call
+                                        // Per-entry index, not the frame's: one
+                                        // chunk can carry fragments for several
+                                        // parallel calls at once.
+                                        const item_index = getIntegerField(tc_item.object, "index") orelse frame_index;
+                                        const item_id: []const u8 = if (tc_item.object.get("id")) |iv|
+                                            (if (iv == .string) iv.string else "")
+                                        else
+                                            "";
                                         if (tc_item.object.get("function")) |func| {
                                             if (func == .object) {
                                                 if (func.object.get("name")) |name_val| {
-                                                    if (name_val == .string and tool_count < names.len) {
-                                                        names[tool_count] = allocator.dupe(u8, name_val.string) catch continue;
-                                                        names_owned = tool_count + 1;
-                                                        tool_count += 1;
+                                                    if (name_val == .string and name_val.string.len > 0) {
+                                                        if (!openSlot(allocator, &calls, item_index, name_val.string, item_id)) {
+                                                            over_cap = true;
+                                                        }
                                                     }
                                                 }
                                                 if (func.object.get("arguments")) |args_val| {
-                                                    if (args_val == .string and tool_count > 0) {
-                                                        args_bufs[tool_count - 1].appendSlice(args_val.string) catch {};
+                                                    if (args_val == .string) {
+                                                        if (Slots.find(&calls, item_index)) |slot| {
+                                                            slot.args.appendSlice(args_val.string) catch {
+                                                                slot.args_failed = true;
+                                                            };
+                                                        }
                                                     }
                                                 }
                                             }
@@ -314,21 +475,164 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
         }
     }
 
-    if (tool_count == 0) return allocator.dupe(u8, "") catch "";
+    if (over_cap) {
+        std.log.warn("provider stream carried more than {d} tool calls; the extras were dropped", .{MAX_STREAM_TOOL_CALLS});
+    }
+    if (calls.items.len == 0) return allocator.dupe(u8, "") catch "";
+    for (calls.items) |c| {
+        if (c.args_failed) {
+            // Fail closed: see PendingToolCall.args_failed.
+            std.log.warn("tool-call argument reassembly ran out of memory; dropping this turn's tool calls rather than dispatching truncated arguments", .{});
+            return allocator.dupe(u8, "") catch "";
+        }
+    }
 
     // Build the tool_calls JSON array
     var out = std_io.StringBuilder.init(allocator);
     out.writer().writeByte('[') catch return allocator.dupe(u8, "") catch "";
-    for (names[0..tool_count], 0..) |name, i| {
+    for (calls.items, 0..) |c, i| {
         if (i > 0) out.writer().writeAll(",") catch {};
         out.writer().writeAll("{\"name\":\"") catch {};
-        writeJsonEscapedString(&out, name);
+        writeJsonEscapedString(&out, c.name);
+        if (c.id.len > 0) {
+            out.writer().writeAll("\",\"id\":\"") catch {};
+            writeJsonEscapedString(&out, c.id);
+        }
         out.writer().writeAll("\",\"args\":\"") catch {};
-        writeJsonEscapedString(&out, args_bufs[i].items());
+        writeJsonEscapedString(&out, c.args.items());
         out.writer().writeAll("\"}") catch {};
     }
     out.writer().writeByte(']') catch {};
     return out.toOwnedSlice() catch allocator.dupe(u8, "") catch "";
+}
+
+/// Start (or complete) the slot for `index`. A slot already opened at that
+/// index keeps its accumulated arguments and only fills in a name/id it did not
+/// have -- OpenAI can send the id in one chunk and the name in the next.
+/// Returns false only when the per-stream cap is already full.
+fn openSlot(
+    allocator: std.mem.Allocator,
+    calls: *std.ArrayList(PendingToolCall),
+    index: ?i64,
+    name: []const u8,
+    id: []const u8,
+) bool {
+    if (index) |want| {
+        for (calls.items) |*c| {
+            if (c.index != null and c.index.? == want) {
+                if (c.name.len == 0 and name.len > 0) {
+                    c.name = allocator.dupe(u8, name) catch c.name;
+                }
+                if (c.id.len == 0 and id.len > 0) {
+                    c.id = allocator.dupe(u8, id) catch c.id;
+                }
+                return true;
+            }
+        }
+        // Deliberately NO "adopt the un-indexed slot" here, unlike
+        // Slots.find: a frame carrying a NAME is a new call, so merging it
+        // into an existing slot would silently lose one of two distinct tool
+        // calls. An extra slot at worst produces one call with empty
+        // arguments, which the dispatcher rejects visibly.
+    }
+    if (calls.items.len >= MAX_STREAM_TOOL_CALLS) return false;
+    const name_owned = allocator.dupe(u8, name) catch return true;
+    const id_owned = allocator.dupe(u8, id) catch {
+        allocator.free(name_owned);
+        return true;
+    };
+    calls.append(allocator, .{
+        .index = index,
+        .name = name_owned,
+        .id = id_owned,
+        .args = std_io.StringBuilder.init(allocator),
+        .args_failed = false,
+    }) catch {
+        allocator.free(name_owned);
+        allocator.free(id_owned);
+    };
+    return true;
+}
+
+fn getIntegerField(obj: std.json.ObjectMap, key: []const u8) ?i64 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |n| n,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
+        else => null,
+    };
+}
+
+/// Classify one SSE `data:` payload as a provider error frame, returning the
+/// typed error it maps to (or null when the payload is not an error frame).
+///
+/// Anthropic can abort a stream at any point with
+///   event: error
+///   data: {"type":"error","error":{"type":"overloaded_error","message":"..."}}
+/// and OpenAI-compatible gateways emit a bare `{"error":{...}}` frame for the
+/// same situation. Both arrive with HTTP 200 already on the wire, so the status
+/// check cannot catch them -- this is the only place the failure is visible.
+///
+/// The mapping targets the errors the retry stack already understands, so a
+/// mid-stream overload behaves exactly like a 529 (retry, then fallback_model)
+/// and a mid-stream rate limit exactly like a 429. Anything unrecognized
+/// becomes `error.StreamErrorEvent`: not retriable, but at least reported.
+///
+/// Pre-filters on the literal `"error"` before parsing, so the ordinary frames
+/// that dominate a stream cost one substring scan and no allocation.
+pub fn sseErrorFrameError(allocator: std.mem.Allocator, data: []const u8) ?anyerror {
+    if (data.len == 0 or data[0] != '{') return null;
+    if (std.mem.indexOf(u8, data, "\"error\"") == null) return null;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var parsed = parse_helpers.parseJsonBounded(std.json.Value, arena.allocator(), data) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const root = parsed.value.object;
+
+    // Anthropic: {"type":"error","error":{"type":"overloaded_error",...}}.
+    // Require either the top-level type marker or a populated `error` field, so
+    // a frame that merely carries `"error":null` (how some gateways mark
+    // success) is not mistaken for a failure.
+    const err_field = root.get("error");
+    const err_obj: ?std.json.ObjectMap = if (err_field) |e|
+        (if (e == .object) e.object else null)
+    else
+        null;
+    const has_error_payload = err_obj != null or
+        (if (err_field) |e| e == .string and e.string.len > 0 else false);
+    const typed_error_frame = if (root.get("type")) |t|
+        t == .string and std.mem.eql(u8, t.string, "error")
+    else
+        false;
+    if (!has_error_payload and !typed_error_frame) return null;
+
+    const err_type: []const u8 = if (err_obj) |o| blk: {
+        // Anthropic uses `error.type`; OpenAI-style gateways use `error.code`.
+        if (o.get("type")) |t| {
+            if (t == .string) break :blk t.string;
+        }
+        if (o.get("code")) |c| {
+            if (c == .string) break :blk c.string;
+        }
+        break :blk "";
+    } else "";
+
+    return mapSseErrorType(err_type);
+}
+
+fn mapSseErrorType(err_type: []const u8) anyerror {
+    if (std.mem.eql(u8, err_type, "overloaded_error")) return error.ServerOverloaded;
+    if (std.mem.eql(u8, err_type, "rate_limit_error") or
+        std.mem.eql(u8, err_type, "rate_limit_exceeded")) return error.RateLimited;
+    if (std.mem.eql(u8, err_type, "authentication_error") or
+        std.mem.eql(u8, err_type, "permission_error")) return error.AuthenticationFailed;
+    // `api_error` / `timeout_error` are Anthropic's transient server-side
+    // classes; HttpTransport is the retriable bucket in shouldRetryHttpError.
+    if (std.mem.eql(u8, err_type, "api_error") or
+        std.mem.eql(u8, err_type, "timeout_error")) return error.HttpTransport;
+    return error.StreamErrorEvent;
 }
 
 fn looksLikeJsonPayload(data: []const u8) bool {
@@ -877,6 +1181,184 @@ test "parseSseText returns empty for json payloads without extractable text" {
     defer allocator.free(parsed);
 
     try testing.expectEqualStrings("", parsed);
+}
+
+test "parseSseToolCalls keys parallel OpenAI tool calls on the stream index" {
+    // The regression: argument fragments were appended to the most recently
+    // NAMED call, and OpenAI names a call only in its first chunk and then
+    // interleaves fragments for indices 0, 1, 2... So index 0's later
+    // fragments landed in index 1's buffer and BOTH calls came out with
+    // malformed arguments -- then got dispatched, because
+    // parse_json.parseArgumentsField falls back to treating unparseable args
+    // as a raw key=value blob rather than refusing them.
+    const allocator = testing.allocator;
+    const raw =
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"Read\",\"arguments\":\"\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"Bash\",\"arguments\":\"\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"file_path\\\":\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"/tmp/a.zig\\\"}\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n" ++
+        "data: [DONE]\n";
+
+    const out = parseSseToolCalls(allocator, raw);
+    defer allocator.free(out);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.array.items;
+    try testing.expectEqual(@as(usize, 2), arr.len);
+
+    try testing.expectEqualStrings("Read", arr[0].object.get("name").?.string);
+    try testing.expectEqualStrings("call_a", arr[0].object.get("id").?.string);
+    // Each call's fragments stayed in its own slot: complete, parseable JSON.
+    try testing.expectEqualStrings("{\"file_path\":\"/tmp/a.zig\"}", arr[0].object.get("args").?.string);
+
+    try testing.expectEqualStrings("Bash", arr[1].object.get("name").?.string);
+    try testing.expectEqualStrings("call_b", arr[1].object.get("id").?.string);
+    try testing.expectEqualStrings("{\"command\":\"ls\"}", arr[1].object.get("args").?.string);
+}
+
+test "parseSseToolCalls reassembles Anthropic tool_use blocks by index" {
+    const allocator = testing.allocator;
+    const raw =
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"Read\",\"input\":{}}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\"}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"/tmp/x.zig\\\"}\"}}\n" ++
+        "data: {\"type\":\"message_stop\"}\n";
+
+    const out = parseSseToolCalls(allocator, raw);
+    defer allocator.free(out);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.array.items;
+    try testing.expectEqual(@as(usize, 1), arr.len);
+    try testing.expectEqualStrings("Read", arr[0].object.get("name").?.string);
+    try testing.expectEqualStrings("toolu_01", arr[0].object.get("id").?.string);
+    try testing.expectEqualStrings("{\"file_path\":\"/tmp/x.zig\"}", arr[0].object.get("args").?.string);
+}
+
+test "parseSseToolCalls keeps a single call whose name frame carried no index" {
+    // Some OpenAI-compatible gateways omit `index` on the chunk that names the
+    // call and then put it on the argument fragments. Keying strictly on the
+    // index would drop every fragment, so the single un-indexed slot is
+    // adopted -- unambiguous, because a stream with several parallel calls
+    // always indexes them.
+    const allocator = testing.allocator;
+    const raw =
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"Bash\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}\n";
+
+    const out = parseSseToolCalls(allocator, raw);
+    defer allocator.free(out);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.array.items;
+    try testing.expectEqual(@as(usize, 1), arr.len);
+    try testing.expectEqualStrings("Bash", arr[0].object.get("name").?.string);
+    try testing.expectEqualStrings("{\"command\":\"ls\"}", arr[0].object.get("args").?.string);
+}
+
+test "parseSseToolCalls returns nothing for a stream with no tool calls" {
+    const allocator = testing.allocator;
+    const out = parseSseToolCalls(allocator, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\ndata: [DONE]\n");
+    defer allocator.free(out);
+    try testing.expectEqualStrings("", out);
+}
+
+test "parseSseText surfaces a mid-stream Anthropic error frame as ServerOverloaded" {
+    // Anthropic aborts a 200 stream with `event: error`. The frame carries no
+    // text, so it used to be filed as "json payload without extractable text"
+    // and dropped: the turn ended with the partial preamble (or nothing) and
+    // no retry, fallback or user-visible failure. It must map onto the same
+    // typed error a 529 produces so the existing overload -> fallback_model
+    // path fires.
+    const allocator = testing.allocator;
+    const raw =
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Let me \"}}\n" ++
+        "\n" ++
+        "event: error\n" ++
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n";
+
+    try testing.expectError(error.ServerOverloaded, parseSseText(allocator, raw));
+}
+
+test "parseSseText maps stream error frames onto the retry stack's typed errors" {
+    const allocator = testing.allocator;
+    const cases = [_]struct { data: []const u8, expected: anyerror }{
+        .{ .data = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}", .expected = error.RateLimited },
+        .{ .data = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}", .expected = error.AuthenticationFailed },
+        .{ .data = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"internal\"}}", .expected = error.HttpTransport },
+        // OpenAI-compatible gateways send a bare error object with a `code`.
+        .{ .data = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}", .expected = error.RateLimited },
+        // Unrecognized class: still reported rather than silently swallowed.
+        .{ .data = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"nope\"}}", .expected = error.StreamErrorEvent },
+    };
+    for (cases) |c| {
+        const raw = try std.fmt.allocPrint(allocator, "data: {s}\n", .{c.data});
+        defer allocator.free(raw);
+        try testing.expectError(c.expected, parseSseText(allocator, raw));
+    }
+}
+
+test "sseErrorFrameError ignores ordinary frames" {
+    const allocator = testing.allocator;
+    // No `error` key at all.
+    try testing.expect(sseErrorFrameError(allocator, "{\"type\":\"message_stop\"}") == null);
+    // `error: null` is how some gateways mark success -- must not trip.
+    try testing.expect(sseErrorFrameError(allocator, "{\"error\":null,\"choices\":[]}") == null);
+    // The word appears only inside content, and the frame is not an error frame.
+    try testing.expect(sseErrorFrameError(allocator, "{\"choices\":[{\"delta\":{\"content\":\"an \\\"error\\\" occurred\"}}]}") == null);
+    // Not JSON at all.
+    try testing.expect(sseErrorFrameError(allocator, "[DONE]") == null);
+}
+
+test "extractSseTokenUsage reads real usage out of Anthropic stream frames" {
+    // The interactive path used to estimate token usage with the tokenizer
+    // because the raw frames were discarded before anything could read them,
+    // so /cost, the context meter and --max-budget-usd were all guesses and
+    // the cache read/creation split (which bills at 0.1x / 1.25x) was lost
+    // entirely. message_start carries the prompt side, message_delta the
+    // final output count.
+    const allocator = testing.allocator;
+    const raw =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":37,\"cache_read_input_tokens\":8192,\"cache_creation_input_tokens\":1024,\"output_tokens\":1}}}\n" ++
+        "\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n" ++
+        "\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":412}}\n";
+
+    const usage = extractSseTokenUsage(allocator, raw);
+    try testing.expectEqual(@as(?usize, 37), usage.input_tokens);
+    try testing.expectEqual(@as(?usize, 412), usage.output_tokens);
+    try testing.expectEqual(@as(?usize, 8192), usage.cache_read_input_tokens);
+    try testing.expectEqual(@as(?usize, 1024), usage.cache_creation_input_tokens);
+}
+
+test "extractSseTokenUsage reads an OpenAI include_usage trailer and stays null otherwise" {
+    const allocator = testing.allocator;
+    const openai =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n" ++
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5}}\n" ++
+        "data: [DONE]\n";
+    const usage = extractSseTokenUsage(allocator, openai);
+    try testing.expectEqual(@as(?usize, 11), usage.input_tokens);
+    try testing.expectEqual(@as(?usize, 5), usage.output_tokens);
+    // No cache fields on this provider: null, not a misleading zero.
+    try testing.expectEqual(@as(?usize, null), usage.cache_read_input_tokens);
+
+    // A stream with no usage frame at all leaves everything null so the caller
+    // knows to fall back to its estimate.
+    const none = extractSseTokenUsage(allocator, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n");
+    try testing.expectEqual(@as(?usize, null), none.input_tokens);
+    try testing.expectEqual(@as(?usize, null), none.output_tokens);
 }
 
 test "parseSseText keeps non-json token streams" {

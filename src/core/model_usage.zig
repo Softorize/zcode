@@ -72,8 +72,8 @@ pub const ModelUsageMap = struct {
     }
 
     /// Convenience: accumulate from raw token counts plus a provider/model so the
-    /// per-model cost is computed the same way the session totals are. Cache and
-    /// web-search counts default to zero (not yet plumbed through ModelResponse).
+    /// per-model cost is computed the same way the session totals are. Thin
+    /// wrapper over `addTokensWithCache` for callers with no cache numbers.
     pub fn addTokens(
         self: *ModelUsageMap,
         provider: []const u8,
@@ -81,10 +81,39 @@ pub const ModelUsageMap = struct {
         input_tokens: usize,
         output_tokens: usize,
     ) !void {
-        const usd = cost.estimateCost(provider, model, input_tokens, output_tokens);
+        return self.addTokensWithCache(provider, model, input_tokens, output_tokens, 0, 0);
+    }
+
+    /// Accumulate a response's full usage, prompt cache included.
+    ///
+    /// Anthropic's `input_tokens` EXCLUDES cached tokens, and the two cache
+    /// counters bill at different rates (0.1x for a read, 1.25x for a write).
+    /// While this took only input/output, a long cached session's reported
+    /// spend omitted the entire cache-write premium and all cache-read cost,
+    /// and the "cache read" line in `/cost` could never render because the
+    /// counter was always zero.
+    pub fn addTokensWithCache(
+        self: *ModelUsageMap,
+        provider: []const u8,
+        model: []const u8,
+        input_tokens: usize,
+        output_tokens: usize,
+        cache_read_tokens: usize,
+        cache_write_tokens: usize,
+    ) !void {
+        const usd = cost.estimateCostWithCache(
+            provider,
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        );
         try self.add(model, .{
             .input_tokens = input_tokens,
             .output_tokens = output_tokens,
+            .cache_read_tokens = cache_read_tokens,
+            .cache_write_tokens = cache_write_tokens,
             .cost_usd = usd,
         });
     }
@@ -157,6 +186,29 @@ test "ModelUsageMap two different models produce two entries" {
     try testing.expectEqual(@as(usize, 2), m.count());
     try testing.expect(m.map.get("claude-sonnet-4") != null);
     try testing.expect(m.map.get("gpt-4.1") != null);
+}
+
+test "ModelUsageMap addTokensWithCache prices the cache read and write" {
+    // The regression: cache counts were parsed off the response and then
+    // dropped, so addTokens priced a cached session as if the cache were free
+    // and the "cache read" line in /cost could never render. claude-sonnet-4 is
+    // $3/M input, so a read is $0.30/M (0.1x) and a write $3.75/M (1.25x).
+    var m = ModelUsageMap.init(testing.allocator);
+    defer m.deinit();
+
+    try m.addTokensWithCache("anthropic", "claude-sonnet-4-6", 0, 0, 1_000_000, 1_000_000);
+    const u = m.map.get("claude-sonnet-4-6").?;
+    try testing.expectEqual(@as(usize, 1_000_000), u.cache_read_tokens);
+    try testing.expectEqual(@as(usize, 1_000_000), u.cache_write_tokens);
+    try testing.expectApproxEqAbs(@as(f64, 0.30 + 3.75), u.cost_usd, 0.001);
+
+    // addTokens stays the zero-cache wrapper, so the old call sites are
+    // unaffected and a provider that reports no cache usage costs the same.
+    var plain = ModelUsageMap.init(testing.allocator);
+    defer plain.deinit();
+    try plain.addTokens("anthropic", "claude-sonnet-4-6", 1_000_000, 0);
+    try testing.expectApproxEqAbs(@as(f64, 3.00), plain.map.get("claude-sonnet-4-6").?.cost_usd, 0.001);
+    try testing.expectEqual(@as(usize, 0), plain.map.get("claude-sonnet-4-6").?.cache_read_tokens);
 }
 
 test "ModelUsageMap addTokens computes cost" {

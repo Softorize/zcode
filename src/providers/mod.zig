@@ -10,6 +10,7 @@ const groq = @import("groq.zig");
 const openrouter = @import("openrouter.zig");
 const azure = @import("azure.zig");
 const mock = @import("mock.zig");
+const credential_helper = @import("../core/credential_helper.zig");
 
 pub const AdapterOverrides = struct {
     api_key: ?[]const u8 = null,
@@ -93,6 +94,7 @@ const ProviderConfigOwned = struct {
     base_url: ?[]u8,
     timeout_ms: u32,
     retry_count: u8,
+    auth_scheme: types.AuthScheme = .api_key,
 
     pub fn deinit(self: *ProviderConfigOwned, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -107,6 +109,7 @@ const ProviderConfigOwned = struct {
             .base_url = if (self.base_url) |v| v else null,
             .timeout_ms = self.timeout_ms,
             .retry_count = self.retry_count,
+            .auth_scheme = self.auth_scheme,
         };
     }
 };
@@ -115,6 +118,7 @@ fn makeProviderConfig(allocator: std.mem.Allocator, provider_name: []const u8, o
     const name = try allocator.dupe(u8, provider_name);
 
     var api_key: ?[]u8 = null;
+    var auth_scheme: types.AuthScheme = .api_key;
     if (std.mem.eql(u8, provider_name, "openai")) {
         api_key = @import("../core/env.zig").getOwned(allocator, "OPENAI_API_KEY") catch null;
     } else if (std.mem.eql(u8, provider_name, "openai-compatible")) {
@@ -123,6 +127,17 @@ fn makeProviderConfig(allocator: std.mem.Allocator, provider_name: []const u8, o
         api_key = @import("../core/env.zig").getOwned(allocator, "DEEPSEEK_API_KEY") catch null;
     } else if (std.mem.eql(u8, provider_name, "anthropic")) {
         api_key = @import("../core/env.zig").getOwned(allocator, "ANTHROPIC_API_KEY") catch null;
+        // ANTHROPIC_AUTH_TOKEN: an OAuth / gateway bearer token rather than an
+        // API key. Previously this name appeared in exactly one place in the
+        // tree -- managed_env's strip list -- so a gateway minting short-lived
+        // bearer tokens had no supported path at all. ANTHROPIC_API_KEY still
+        // wins when both are set (an explicit key is the more specific intent).
+        if (api_key == null) {
+            if (@import("../core/env.zig").getOwned(allocator, "ANTHROPIC_AUTH_TOKEN") catch null) |tok| {
+                api_key = tok;
+                auth_scheme = .bearer;
+            }
+        }
     } else if (std.mem.eql(u8, provider_name, "gemini")) {
         api_key = @import("../core/env.zig").getOwned(allocator, "GEMINI_API_KEY") catch null;
     } else if (std.mem.eql(u8, provider_name, "groq")) {
@@ -131,6 +146,20 @@ fn makeProviderConfig(allocator: std.mem.Allocator, provider_name: []const u8, o
         api_key = @import("../core/env.zig").getOwned(allocator, "OPENROUTER_API_KEY") catch null;
     } else if (std.mem.eql(u8, provider_name, "azure") or std.mem.eql(u8, provider_name, "azure-openai")) {
         api_key = @import("../core/env.zig").getOwned(allocator, "AZURE_OPENAI_API_KEY") catch null;
+    }
+
+    // Credential-helper fallback: a command whose stdout is the credential,
+    // configured via ZCODE_API_KEY_HELPER. This is the only source that can
+    // produce a SHORT-LIVED credential -- the env vars above and the keychain
+    // below both hold a long-lived static secret, which left every deployment
+    // behind a token-minting gateway (or on SSO-backed cloud credentials) with
+    // no supported path. It sits ahead of the keychain deliberately: a freshly
+    // minted token beats a possibly-stale stored one. See
+    // core/credential_helper.zig for why the command is env-only.
+    if (api_key == null and overrides.api_key == null) {
+        if (credential_helper.fetch(allocator)) |from_helper| {
+            api_key = from_helper;
+        }
     }
 
     // OS keychain fallback: if no env var is set and no explicit
@@ -190,6 +219,10 @@ fn makeProviderConfig(allocator: std.mem.Allocator, provider_name: []const u8, o
         .base_url = base_url,
         .timeout_ms = overrides.timeout_ms orelse 60_000,
         .retry_count = overrides.retry_count orelse 2,
+        // An explicit override replaces the credential, so it also replaces the
+        // scheme: an injected key is an API key, not the bearer token
+        // ANTHROPIC_AUTH_TOKEN would have supplied.
+        .auth_scheme = if (overrides.api_key != null) .api_key else auth_scheme,
     };
 }
 

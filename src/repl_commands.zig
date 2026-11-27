@@ -4178,8 +4178,38 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     } else {
         try out.writer().writeAll("  NODE_EXTRA_CA_CERTS: (not set)\n");
     }
-    if (curl_ca == null and ssl_cert == null) {
+    // Say which variable is actually in effect. Listing all three under one
+    // heading made an operator who had set only NODE_EXTRA_CA_CERTS believe
+    // they were done; curl does not read that one, so zcode now applies it
+    // itself -- but only when neither curl-native variable is set, and the
+    // user needs to be able to see which of the three won.
+    if (curl_ca != null) {
+        try out.writer().writeAll("  in effect: CURL_CA_BUNDLE\n");
+    } else if (ssl_cert != null) {
+        try out.writer().writeAll("  in effect: SSL_CERT_FILE\n");
+    } else if (node_extra != null) {
+        try out.writer().writeAll("  in effect: NODE_EXTRA_CA_CERTS (applied as curl's cacert by zcode)\n");
+    } else {
+        try out.writer().writeAll("  in effect: none (system trust store)\n");
         try out.writer().writeAll("  [hint] behind a corporate TLS proxy? export CURL_CA_BUNDLE=/path/to/ca.pem\n");
+    }
+
+    // Mutual TLS. Reported next to the CA bundle because a gateway that wants
+    // a client certificate fails with the same opaque SslError when it is
+    // missing.
+    const client_cert = @import("core/env.zig").getenv("ZCODE_CLIENT_CERT") orelse
+        @import("core/env.zig").getenv("CLAUDE_CODE_CLIENT_CERT");
+    if (client_cert) |val| {
+        const client_key = @import("core/env.zig").getenv("ZCODE_CLIENT_KEY") orelse
+            @import("core/env.zig").getenv("CLAUDE_CODE_CLIENT_KEY");
+        try out.writer().print("  client cert (mTLS): {s}\n", .{val});
+        if (client_key) |kv| {
+            try out.writer().print("  client key: {s}\n", .{kv});
+        } else {
+            try out.writer().writeAll("  client key: (not set -- set ZCODE_CLIENT_KEY, or the cert file must contain the key)\n");
+        }
+    } else {
+        try out.writer().writeAll("  client cert (mTLS): (not set)\n");
     }
 
     // HTTP proxy status. Same ergonomics rationale as the TLS block

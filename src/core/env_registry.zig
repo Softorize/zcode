@@ -41,6 +41,9 @@ pub const entries = [_]EnvEntry{
     .{ .name = "OPENROUTER_API_KEY", .category = .provider_key, .description = "OpenRouter key", .sensitive = true },
     .{ .name = "AZURE_OPENAI_API_KEY", .category = .provider_key, .description = "Azure OpenAI key", .sensitive = true },
     .{ .name = "OPENAI_COMPAT_API_KEY", .category = .provider_key, .description = "Generic OpenAI-compatible endpoint key", .sensitive = true },
+    .{ .name = "ANTHROPIC_AUTH_TOKEN", .category = .provider_key, .description = "Anthropic OAuth/gateway bearer token (sent as Authorization: Bearer instead of x-api-key)", .sensitive = true },
+    .{ .name = "ZCODE_API_KEY_HELPER", .category = .provider_key, .description = "Command whose stdout is the provider credential; re-run on a TTL and on 401/403", .sensitive = true },
+    .{ .name = "ZCODE_API_KEY_HELPER_TTL_MS", .category = .provider_key, .description = "How long a credential from ZCODE_API_KEY_HELPER is reused (default 300000, max 3600000)", .sensitive = false },
 
     // ── Provider base URLs (not sensitive) ────────────────────────
     .{ .name = "OPENAI_BASE_URL", .category = .provider_endpoint, .description = "Override OpenAI base URL", .sensitive = false },
@@ -132,7 +135,12 @@ pub const entries = [_]EnvEntry{
     .{ .name = "HTTPS_PROXY", .category = .system, .description = "Proxy URL for HTTPS requests, inherited by every curl-based fetch (same set of call sites as HTTP_PROXY)", .sensitive = false },
     .{ .name = "CURL_CA_BUNDLE", .category = .system, .description = "Path to a CA bundle curl uses to verify TLS certificates; lets corporate MITM proxies trust the inspected certs", .sensitive = false },
     .{ .name = "SSL_CERT_FILE", .category = .system, .description = "Path to a CA bundle file (OpenSSL convention); curl honors this when CURL_CA_BUNDLE is unset", .sensitive = false },
-    .{ .name = "NODE_EXTRA_CA_CERTS", .category = .system, .description = "Additional CA certs file (Node.js convention); diagnostic display only -- curl does not honor this directly, but operators set it for sibling tools", .sensitive = false },
+    .{ .name = "NODE_EXTRA_CA_CERTS", .category = .system, .description = "Additional CA certs file (Node.js convention); applied as curl's cacert when CURL_CA_BUNDLE and SSL_CERT_FILE are both unset", .sensitive = false },
+    .{ .name = "ZCODE_CLIENT_CERT", .category = .system, .description = "Client certificate (PEM) for mutual-TLS gateways; passed to curl via its config file, never argv", .sensitive = false },
+    .{ .name = "ZCODE_CLIENT_KEY", .category = .system, .description = "Private key for ZCODE_CLIENT_CERT", .sensitive = false },
+    .{ .name = "ZCODE_CLIENT_KEY_PASSPHRASE", .category = .system, .description = "Passphrase for ZCODE_CLIENT_KEY; travels in curl's 0600 config file so it stays off the command line", .sensitive = true },
+    .{ .name = "ZCODE_CUSTOM_HEADERS", .category = .provider_endpoint, .description = "Newline-separated 'Name: Value' headers added to every provider request (gateway routing/tenant attribution)", .sensitive = false },
+    .{ .name = "ANTHROPIC_CUSTOM_HEADERS", .category = .provider_endpoint, .description = "Alias for ZCODE_CUSTOM_HEADERS, so a gateway runbook written for the Anthropic env names works verbatim", .sensitive = false },
     .{ .name = "REDUCE_MOTION", .category = .system, .description = "Any non-empty value disables animations (same effect as ZCODE_REDUCE_MOTION)", .sensitive = false },
     .{ .name = "PATH", .category = .system, .description = "Searched when launching subprocesses (shell tool, MCP servers)", .sensitive = false },
     .{ .name = "PATHEXT", .category = .system, .description = "Windows-only: executable-extension search list used by zcode's PATH-lookup helper", .sensitive = false },
