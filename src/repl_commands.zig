@@ -1835,10 +1835,6 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         return @as(?[]u8, try runtime.handlePrompt(prompt));
     }
 
-    if (std.mem.eql(u8, command, "/stickers")) {
-        return @as(?[]u8, try openStickersPage(allocator));
-    }
-
     // commands-10: /restart is the reference's alias for /update.
     if (isUpdateCommand(command)) {
         return @as(?[]u8, try handleUpgrade(allocator, runtime.cfg));
@@ -2196,12 +2192,6 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // commands-07: /checkup is the reference's alias for /doctor.
     if (std.mem.eql(u8, command, "/doctor") or std.mem.eql(u8, command, "/checkup")) {
         return @as(?[]u8, try runDoctorDiagnostics(allocator, runtime));
-    }
-
-    // #566: /stickers - open the sticker order page in the user's browser.
-    // Direct port of reference src/commands/stickers/stickers.ts.
-    if (std.mem.eql(u8, command, "/stickers")) {
-        return @as(?[]u8, try openStickerPage(allocator));
     }
 
     // #566: /good-claude - record positive feedback. The reference's
@@ -4044,30 +4034,6 @@ fn shellSandboxReady(profile: []const u8) bool {
     if (std.mem.eql(u8, profile, "danger-full-access")) return true;
     if (!sandbox_mod.requiresEnforcedShellSandbox(profile)) return true;
     return sandbox_mod.hasShellSandboxBackend(profile);
-}
-
-/// #566: Open the Claude Code sticker order page in the user's browser.
-/// Direct port of reference src/commands/stickers/stickers.ts call().
-fn openStickerPage(allocator: std.mem.Allocator) ![]u8 {
-    const url = "https://www.stickermule.com/claudecode";
-    const argv = switch (@import("builtin").os.tag) {
-        .macos => [_][]const u8{ "open", url },
-        .linux => [_][]const u8{ "xdg-open", url },
-        else => return allocator.dupe(u8, "Sticker page URL: " ++ url),
-    };
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    }) catch {
-        return allocator.dupe(u8, "Failed to open browser. Visit: " ++ url);
-    };
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    if (!(result.term == .exited and result.term.exited == 0)) {
-        return allocator.dupe(u8, "Failed to open browser. Visit: " ++ url);
-    }
-    return allocator.dupe(u8, "Opening sticker page in browser...");
 }
 
 fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
@@ -7447,44 +7413,6 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     }
 
     return out.toOwnedSlice();
-}
-
-/// Claude Code's /stickers: opens the Claude Code sticker order page
-/// in the default browser. Small easter-egg command but users like
-/// feature parity, and it's a zero-cost port.
-fn openStickersPage(allocator: std.mem.Allocator) ![]u8 {
-    const url = "https://www.stickermule.com/claudecode";
-    const argv = switch (@import("builtin").os.tag) {
-        .macos => [_][]const u8{ "open", url },
-        .linux => [_][]const u8{ "xdg-open", url },
-        .windows => [_][]const u8{ "rundll32", "url.dll,FileProtocolHandler", url },
-        else => return allocator.dupe(u8, "Visit https://www.stickermule.com/claudecode to order stickers"),
-    };
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
-        .stdout_limit = .limited(4 * 1024),
-        .stderr_limit = .limited(4 * 1024),
-    }) catch {
-        return std.fmt.allocPrint(
-            allocator,
-            "failed to open browser. Visit: {s}",
-            .{url},
-        );
-    };
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    if (result.term == .exited and result.term.exited == 0) {
-        return std.fmt.allocPrint(
-            allocator,
-            "opening sticker page in browser: {s}",
-            .{url},
-        );
-    }
-    return std.fmt.allocPrint(
-        allocator,
-        "failed to open browser. Visit: {s}",
-        .{url},
-    );
 }
 
 /// Claude Code's /rewind (alias /checkpoint): drops the last N

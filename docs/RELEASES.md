@@ -1,5 +1,12 @@
 # Release Packaging
 
+> **Status: no release published yet.** This repository has no tags, so every
+> `https://github.com/Softorize/zcode/releases/...` URL on this page returns
+> 404 today. The packaging, checksum, cosign, SLSA and air-gap paths described
+> here are implemented and will work from the first tag onwards. Until then,
+> build from source -- see
+> [getting started](getting-started.md).
+
 `zcode` release packaging is driven from the repository itself.
 
 ## What Ships
@@ -15,6 +22,8 @@
 - `update.json`
 - `zcode.rb` Homebrew formula artifact
 - `install.sh`
+- `zcode.1` man page (hashed into `SHA256SUMS`, so `install.sh` can verify it
+  before writing it into a shared man directory)
 - `zcode.intoto.jsonl` SLSA provenance
 - `sbom.cdx.json` plus cosign signature/certificate/bundle
 - Air-gapped tarballs with fail-closed verification installers
@@ -27,9 +36,9 @@
 - Matrix builds the release binaries with a plain semantic version via `-Dapp_version_override`
 - macOS runners can sign and notarize release binaries when Apple Developer ID and notary secrets are configured
 - Release jobs generate GitHub artifact attestations for the shipped binaries
-- SBOM generation and signing happen before metadata generation, so
-  `SHA256SUMS` covers binaries, binary signatures/certs/bundles,
-  provenance, and SBOM artifacts
+- SBOM generation and signing, and staging the man page, all happen before
+  metadata generation, so `SHA256SUMS` covers binaries, binary
+  signatures/certs/bundles, provenance, SBOM artifacts, and `zcode.1`
 - Metadata generation writes the manifest consumed by `zcode update` and
   the Homebrew formula consumed by the tap sync step
 - Release artifact audit fails the workflow if required signatures,

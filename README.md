@@ -4,23 +4,45 @@ Enterprise-first coding agent CLI written in Zig.
 
 `zcode` is a terminal-first coding agent for local development, CI, and repository automation. It is built around safe tool execution, strong session management, MCP interoperability, and a product surface that can be scripted as easily as it can be driven interactively.
 
+- **Drop-in compatible with an existing `.claude` configuration.** zcode reads
+  `~/.claude/settings.json`, `.claude/settings.json`,
+  `.claude/settings.local.json`, `~/.claude/plugins`, `.claude/skills`,
+  `.mcp.json`, `~/.claude.json` and `CLAUDE.md` in place -- nothing to import
+  or convert. See
+  [docs/guides/coming-from-claude-code.md](docs/guides/coming-from-claude-code.md).
+- **Documentation:** [docs/README.md](docs/README.md) -
+  [getting started](docs/getting-started.md),
+  [CLI reference](docs/reference/cli.md),
+  [slash commands](docs/reference/slash-commands.md),
+  [configuration](docs/reference/configuration.md),
+  [troubleshooting](docs/troubleshooting.md).
+
 ## Requirements
 
 - **Zig 0.17.1** or newer. zcode uses `std.Io`, the redesigned I/O interface introduced in 0.16, and the 0.17 build system and `@splat`/`@backingInt` builtins, so neither 0.15 nor 0.16 will build the tree. See [`docs/MIGRATION_0.17.md`](docs/MIGRATION_0.17.md).
 
 ## Quick start
 
-```bash
-zig build -Doptimize=ReleaseSafe --prefix ~/.local
-export OPENAI_API_KEY=...
-~/.local/bin/zcode run "summarize this repository"
-```
-
-For deterministic local verification without API keys:
+No release has been published yet, so install from source. You need Zig 0.17.1.
 
 ```bash
-zig build run -- --provider mock --model mock-agent exec --json "check repo status"
+zig build -Doptimize=ReleaseSafe --prefix ~/.local   # 1. build and install
+zcode keychain set anthropic <your-key>              # 2. provision a key
+zcode run "summarize this repository"                # 3. one-shot prompt
+zcode                                                # 4. interactive session
 ```
+
+Keys live in the OS keychain, not in a config file. The resolution order is
+environment variable (e.g. `ANTHROPIC_API_KEY`) > keychain entry > plaintext
+config. Run `zcode keychain` for the provider list.
+
+No key? Everything works against the deterministic mock provider:
+
+```bash
+zcode --provider mock --model mock-agent exec --json "check repo status"
+```
+
+Full walkthrough: [docs/getting-started.md](docs/getting-started.md).
 
 ## Current v1 foundation
 
@@ -59,7 +81,7 @@ zig build run -- --provider mock --model mock-agent exec --json "check repo stat
 - JSON-lines stdio API surface for editor and automation integrations
 - First-party VS Code extension with session picker, diff apply flow, and VSIX release packaging
 - Session fork support for checkpoint-style branch workflows
-- Interactive slash commands (`/status`, `/session`, `/session checkpoint`, `/session checkpoints`, `/session restore`, `/session fork`, `/marketplace`, `/agents`, `/agent`, `/hooks`, `/styles`, `/style`, `/plugins`, `/plugins marketplace`, `/plugin`, `/plugin install`, `/plugin uninstall`, `/plugin update`, `/commands`, `/commands marketplace`, `/command`, `/command install`, `/command uninstall`, `/command update`, `/trust`, `/review`, `/compact`, `/models`, `/model`, `/preprocessor`, `/mcp`, `/mcp tools`, `/mcp resources`, `/mcp templates`, `/mcp read`, `/mcp prompts`, `/mcp prompt`, `/mcp complete`, `/mcp subscribe`, `/mcp unsubscribe`, `/mcp log-level`, `/mcp notifications`, `/policy`)
+- 174 interactive slash commands, grouped by topic -- `/help` in a session, or [docs/reference/slash-commands.md](docs/reference/slash-commands.md)
 - Official GitHub Action wrapper plus PR review, issue triage, scheduled review, and `@zcode` mention workflow examples
 - GitHub App onboarding/rendering helpers plus app-authenticated branch/PR automation scripts
 - Policy and audit logging baseline
@@ -89,20 +111,49 @@ zig build -Doptimize=ReleaseSafe --prefix ~/.local
 ~/.local/bin/zcode version
 ```
 
-If `~/.local/bin` is already on your `PATH`, the installed command is simply:
+If `~/.local/bin` is already on your `PATH`, the installed command is simply
+`zcode version`.
+
+**macOS:** when re-installing over an existing binary, `rm -f` the destination
+first. Overwriting in place can invalidate the ad-hoc code signature and the
+next run is SIGKILLed with no output at all (exit 137).
 
 ```bash
-zcode version
+rm -f ~/.local/bin/zcode && cp zig-out/bin/zcode ~/.local/bin/zcode
 ```
+
+### Binary install (not yet available)
+
+`install.sh`, `zcode install [target]` and `zcode update` download from GitHub
+release assets:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Softorize/zcode/main/install.sh | sh
+```
+
+**No release has been published yet** -- the repository has no tags -- so that
+command and the asset URLs in
+[docs/RELEASES.md](docs/RELEASES.md), [docs/fleet/](docs/fleet/) and
+[docs/security/VERIFY_RELEASE.md](docs/security/VERIFY_RELEASE.md) do not
+resolve today. The packaging, checksum, cosign, SLSA and air-gap paths they
+describe are implemented and will work from the first tag onwards. Until then,
+build from source.
 
 ## Platform support
 
-- Tested in CI on macOS and Linux
-- Release binaries currently ship for macOS (`x86_64`, `aarch64`) and Linux (`x86_64`, `aarch64`)
-- macOS release workflow supports Developer ID signing and notarization when Apple credentials are configured
+- CI builds and runs the full unit and integration suites on macOS and Linux
+  (`ubuntu-latest`, `macos-latest`), plus the 211-check CLI smoke suite and a
+  byte-for-byte reproducible `x86_64-linux` ReleaseSafe build. One test with a
+  known Linux-only hang skips itself there by name.
+- Windows is not supported: the codebase uses POSIX-only APIs (`tcgetattr`,
+  signals, `poll`).
+- The release workflow is set up to build macOS (`x86_64`, `aarch64`) and Linux
+  (`x86_64`, `aarch64`) binaries, with Developer ID signing and notarization
+  when Apple credentials are configured. No release has been published yet.
 
 ## Community
 
+- Documentation index: [docs/README.md](docs/README.md)
 - Contribution guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Governance: [GOVERNANCE.md](GOVERNANCE.md)
 - Community support: [SUPPORT.md](SUPPORT.md)
@@ -122,67 +173,65 @@ zcode version
 
 ## Run
 
+The examples below use the installed `zcode` binary. From a source checkout
+without installing, `zig build run -- <args>` passes arguments through.
+
 ```bash
-zig build run
-zig build run -- run "fix failing tests in src/core/context.zig"
-zig build run -- exec --json "summarize repository"
-zig build run -- --provider mock --model mock-agent --output-style investigative exec --json "implement the fix, keep a todo checklist, and verify before finishing"
-zig build run -- version
-zig build run -- --strict exec --json "apply fix with hard policy gates"
-zig build run -- benchmark run
-zig build run -- agents list
-zig build run -- hooks list
-zig build run -- plugins list
-zig build run -- plugins marketplace
-zig build run -- marketplace sources
-zig build run -- marketplace add official https://example.com/catalog.json <sha256>
-zig build run -- plugins install review-plus
-zig build run -- plugins update review-plus
-zig build run -- plugins uninstall review-plus
-zig build run -- commands list
-zig build run -- commands marketplace
-zig build run -- commands install triage
-zig build run -- commands update triage
-zig build run -- commands uninstall triage
-zig build run -- commands run review src/main.zig fast
-zig build run -- trust status
-zig build run -- trust allow
-zig build run -- api schema
-zig build run -- review working
-zig build run -- session export <session_id>
-zig build run -- session checkpoint <session_id> "pre-release"
-zig build run -- session restore <session_id> pre-release
-zig build run -- session share <session_id> handoff
-zig build run -- session undo <session_id>
-zig build run -- session fork <session_id> release-candidate
-zig build run -- session import http://127.0.0.1:8766/share/<bundle>.json?token=...
-zig build run -- daemon start
-zig build run -- daemon handoff <session_id> editor-handoff
-zig build run -- mcp tools <server>
-zig build run -- mcp resources <server>
-zig build run -- mcp templates <server>
-zig build run -- mcp read <server> <uri>
-zig build run -- mcp prompts <server>
-zig build run -- mcp prompt <server> <name> '{"nodeId":"123"}'
-zig build run -- mcp complete <server> '{"type":"ref/prompt","name":"code_review"}' language py
-zig build run -- mcp subscribe <server> <uri>
-zig build run -- mcp notifications <server>
-zig build run -- mcp unsubscribe <server> <uri>
-zig build run -- mcp log-level <server> info
-zig build run -- mcp auth status
-zig build run -- mcp auth login <server>
-zig build run -- mcp auth login <server> oauth:https://example.com/auth?redirect_uri={{callback_url}}
-zig build run -- mcp add figma ws://127.0.0.1:8765/mcp
-zig build run -- mcp add figma https://mcp.figma.com/mcp
-zig build run -- --preprocessor --preprocessor-model gemini/gemini-2.5-flash run "audit the repo"
-zig build run -- --preprocessor-provider openrouter --preprocessor-model anthropic/claude-sonnet-4 run "summarize context"
-zig build run -- --output-style investigative run "audit the repo and distinguish evidence from inference"
-zig build run -- --agent reviewer run "analyze the latest changes"
-zig build run -- --no-fullscreen --no-spinner run "quick one-shot without TUI"
-zig build run -- --prompt-label "zc>" --transcript-max-lines 1500
+# interactive, one-shot, machine-readable
+zcode
+zcode run "fix failing tests in src/core/context.zig"
+zcode exec --json "summarize repository" | jq .
+
+# headless / CI
+zcode --print --output-format json "what changed on this branch?"
+zcode --print --max-turns 8 --max-budget-usd 0.50 "fix the failing test"
+zcode --strict exec --json "apply fix with hard policy gates"
+
+# scope what the agent may do
+zcode --sandbox no-network --approval-mode strict run "audit the repo"
+zcode --allowedTools "Read,Grep,Bash(git status)" --print "what changed?"
+zcode --worktree=review --tmux run "review the branch"
+
+# review, sessions, background sessions
+zcode review working
+zcode session list
+zcode session checkpoint <session_id> "pre-release"
+zcode ps
+zcode attach <id>
+
+# extensions
+zcode skills list
+zcode agents list
+zcode hooks list
+zcode plugins list
+zcode mcp add figma https://mcp.figma.com/mcp
+zcode mcp tools figma
+
+# diagnostics
+zcode doctor
+zcode doctor enterprise --json
+zcode config show
+zcode prompt inspect --json
 ```
 
+Every subcommand and flag: [docs/reference/cli.md](docs/reference/cli.md), or
+`zcode --help`. Per-subcommand help is the subcommand with no arguments, e.g.
+`zcode keychain`, `zcode config`, `zcode mcp`.
+
 ## Provider keys
+
+Preferred: store keys in the OS keychain.
+
+```bash
+zcode keychain set anthropic <your-key>
+zcode keychain list
+zcode keychain delete anthropic
+```
+
+Providers: `openai`, `openai-compatible`, `anthropic`, `gemini`, `deepseek`,
+`groq`, `openrouter`, `azure`.
+
+Environment variables also work, and take precedence over the keychain:
 
 ```bash
 export OPENAI_API_KEY=...
@@ -203,10 +252,13 @@ export GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta
 export OLLAMA_BASE_URL=http://127.0.0.1:11434
 ```
 
+`zcode --list-env` prints every environment variable zcode reads, with the
+current value, secrets redacted.
+
 For deterministic local testing without API keys:
 
 ```bash
-zig build run -- --provider mock --model mock-agent exec --json "check repo status"
+zcode --provider mock --model mock-agent exec --json "check repo status"
 ```
 
 ## Versioning
@@ -218,6 +270,12 @@ zig build run -- --provider mock --model mock-agent exec --json "check repo stat
 - The fullscreen REPL status line always shows this version so you can verify you are on the latest binary.
 
 ## Config files
+
+Run `zcode config path` for the list this machine actually reads, in
+precedence order, and `zcode config show` for the resolved result. Full
+reference: [docs/reference/configuration.md](docs/reference/configuration.md).
+
+zcode-native (`config.toml` layer):
 
 - User config: `~/.zcode/config.toml`
 - Workspace config: `.zcode/config.toml`
@@ -238,6 +296,21 @@ zig build run -- --provider mock --model mock-agent exec --json "check repo stat
 - MCP auth store: `~/.zcode/mcp/auth.json`
 - Trust store: `~/.zcode/trust/repos.json`
 - Logs: `~/.zcode/logs/audit-*.jsonl`
+- Managed (strict, highest precedence): `/Library/Application Support/zcode/managed.toml` and `managed.d/*.toml` on macOS, the platform equivalent elsewhere
+
+`settings.json` layer (`permissions`, `hooks`, `env`, `availableModels`) -- read
+from the Claude Code locations as well, so an existing setup works unchanged:
+
+- User: `~/.zcode/settings.json` and `~/.claude/settings.json` (merged; `~/.zcode` wins a shared key)
+- Project: `.claude/settings.json`
+- Local: `.claude/settings.local.json`
+- Flag: `--settings <file-or-json>`
+- Policy: `~/.zcode/policy/settings.json` and the OS managed-settings file
+
+Also read from the Claude Code locations: `~/.claude/skills`,
+`.claude/skills`, `~/.claude/agents`, `~/.claude/commands`,
+`~/.claude/plugins`, `~/.claude/output-styles`, `.mcp.json`, `~/.claude.json`.
+See [docs/guides/coming-from-claude-code.md](docs/guides/coming-from-claude-code.md).
 
 Instruction discovery follows a layered stack:
 - Search `ZCODE.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` from current directory up to repo root

@@ -50,6 +50,9 @@ jobs:
       - name: Check workflow action pins
         run: bash scripts/ci/check_workflow_pins.sh
 
+      - name: Check CI gate wiring
+        run: bash scripts/ci/check_ci_gates.sh
+
   build-and-test:
     name: build-and-test (${{ matrix.os }})
     timeout-minutes: 25
@@ -98,7 +101,7 @@ jobs:
           fi
 
       - name: Check formatting
-        run: zig fmt --check build.zig src tests
+        run: zig fmt --check build.zig src tests tools
 
       - name: Validate shell scripts
         run: |
@@ -111,12 +114,28 @@ jobs:
       - name: Build
         run: zig build -Doptimize=ReleaseSafe
 
+      # The shipped-binary behavioural suite. It asserts exit codes against
+      # the ReleaseSafe build shape, so it has to run BEFORE `zig build test`
+      # reinstalls a Debug binary over zig-out/bin/zcode (the DebugAllocator
+      # turns latent memory-safety issues into aborts and the exit-code
+      # assertions then fail for unrelated reasons).
+      - name: Run CLI smoke suite
+        run: bash scripts/ci/cli_smoke.sh
+
+      - name: Check generated man page is current
+        run: bash scripts/ci/gen_man.sh --check
+
+      - name: Check generated command reference is current
+        run: bash scripts/ci/check_docs_commands.sh
+
+      # Runs on Linux too. ubuntu is the only platform with a distinct
+      # sandbox backend (bubblewrap, installed above) and is the dominant
+      # deployment target, so skipping the suite there left it untested. The
+      # one test with a known Linux-only hang (#527) skips itself by name.
       - name: Run tests
-        if: runner.os != 'Linux'
         run: zig build test
 
       - name: Run integration tests
-        if: runner.os != 'Linux'
         run: zig build test-integration
 
       - name: Run live local provider smoke

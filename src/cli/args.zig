@@ -2818,6 +2818,9 @@ pub fn printUsage(writer: anytype) !void {
         \\  4. Machine-readable output:   zcode exec --json "<prompt>" | jq .
         \\  5. Install shell completion:  zcode completion zsh > ~/.zfunc/_zcode
         \\
+        \\Per-command help: run a command group with no arguments, e.g.
+        \\`zcode config`, `zcode keychain`, `zcode mcp`, `zcode trust`.
+        \\
         \\Usage:
         \\  zcode                            Start interactive session
         \\  zcode --continue                 Resume most recent session
@@ -2826,6 +2829,9 @@ pub fn printUsage(writer: anytype) !void {
         \\  zcode version                    Print version
         \\  zcode run "<prompt>"             Run one-shot prompt
         \\  zcode exec --json "<prompt>"     Run one-shot and emit JSON
+        \\  zcode keychain set|get|delete|list [provider] [secret]
+        \\  zcode completion bash|zsh|fish
+        \\  zcode config show|path|schema
         \\  zcode models list|test [model]
         \\  zcode agents list|show [name]
         \\  zcode hooks list

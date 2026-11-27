@@ -46,11 +46,16 @@ assets=( "$dist_dir"/zcode-* )
 if [ -f "$dist_dir/zcode.intoto.jsonl" ]; then
   assets+=( "$dist_dir/zcode.intoto.jsonl" )
 fi
+# zcode.1 is staged into $output_dir by the release workflow. install.sh
+# installs the man page into a shared man directory, and refuses to do so
+# unless it can match the downloaded bytes against a SHA256SUMS entry, so the
+# page has to be hashed here like every other shipped asset.
 for release_artifact in \
   "$output_dir/sbom.cdx.json" \
   "$output_dir/sbom.cdx.json.sig" \
   "$output_dir/sbom.cdx.json.pem" \
-  "$output_dir/sbom.cdx.json.bundle"
+  "$output_dir/sbom.cdx.json.bundle" \
+  "$output_dir/zcode.1"
 do
   if [ -f "$release_artifact" ]; then
     assets+=( "$release_artifact" )
@@ -84,7 +89,7 @@ for path in "${assets[@]}"; do
       arch="${arch%.exe}"
       include_in_update_json=1
       ;;
-    *.sig|*.pem|*.bundle|*.intoto.jsonl|sbom.cdx.json)
+    *.sig|*.pem|*.bundle|*.intoto.jsonl|sbom.cdx.json|zcode.1)
       ;;
     *)
       echo "skipping non-installable zcode-prefixed artifact in update.json: $name" >&2

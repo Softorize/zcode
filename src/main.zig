@@ -2738,6 +2738,7 @@ comptime {
     _ = @import("core/metrics.zig");
     _ = @import("core/otel.zig");
     _ = @import("core/fuzz_tests.zig");
+    _ = @import("core/fuzz_budget_test.zig");
     _ = @import("core/compaction.zig");
     _ = @import("core/context.zig");
     _ = @import("core/preprocessor.zig");

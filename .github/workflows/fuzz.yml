@@ -5,13 +5,22 @@ on:
     # Nightly 02:13 UTC. Long-enough budget to shake out new parser
     # regressions that the seconds-scale CI fuzz passes would miss.
     - cron: '13 2 * * *'
+  # Short-budget run on every PR, so a harness that stops compiling (or a
+  # parser regression a 60s budget can reach) is caught at review time
+  # instead of by a nightly job nobody is watching.
+  pull_request:
+    branches: [main]
   # Manual trigger so a reviewer can rerun on an open PR branch.
   workflow_dispatch:
     inputs:
       duration_seconds:
-        description: "Fuzz budget per parser, in seconds"
+        description: "Fuzz budget per matrix leg, in seconds (divided across that leg's harnesses)"
         required: false
         default: "900"
+      seed:
+        description: "PRNG seed, to replay a previous run's generated inputs"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -47,23 +56,41 @@ jobs:
 
       - name: Run fuzz harness (${{ matrix.target }})
         env:
-          ZCODE_FUZZ_DURATION_SECONDS: ${{ inputs.duration_seconds || '900' }}
-          ZCODE_FUZZ_TARGET: ${{ matrix.target }}
+          # Total wall-clock budget for this leg's generated-input phase.
+          # `tools/test_runner.zig` reads it (via src/core/fuzz_budget.zig),
+          # divides it across the harnesses the filter selected, and keeps
+          # feeding each one pseudo-random inputs until its slice is spent.
+          # Before 2026-11 nothing in the tree read this variable, so the
+          # advertised 15 minutes was really "replay the seed corpus once".
+          ZCODE_FUZZ_DURATION_SECONDS: ${{ inputs.duration_seconds || (github.event_name == 'pull_request' && '60' || '900') }}
+          ZCODE_FUZZ_SEED: ${{ inputs.seed || '' }}
         run: |
-          mkdir -p zig-out
-          # The fuzz_tests.zig modules live at src/<target>/fuzz_tests.zig.
-          # Running them under `zig test` exercises every harness in the
-          # module; ZCODE_FUZZ_DURATION_SECONDS is consumed by the harness
-          # itself where it drives an input-generation loop. Any crash or
-          # std.debug.assert failure becomes a non-zero exit, which bubbles
+          # Must go through `zig build`, not a bare
+          # `zig test src/<target>/fuzz_tests.zig`: rooting the module at
+          # src/<target>/ makes every `@import("../core/...")` an "import of
+          # file outside module path" error (that is what kept the mcp leg red
+          # for ~40 consecutive nights), and a bare `zig test` never
+          # configures the `zcode_runtime` module the shims import.
+          #
+          # Any crash, assert, or leak becomes a non-zero exit, which bubbles
           # up as a GitHub Actions failure and opens an auto-issue via the
-          # triage workflow.
-          zig test "src/${{ matrix.target }}/fuzz_tests.zig" \
-            --test-filter fuzz \
-            -femit-bin=zig-out/fuzz-${{ matrix.target }} || {
+          # triage workflow. The runner prints the PRNG seed for every
+          # harness, so a failure can be replayed with ZCODE_FUZZ_SEED.
+          start=$(date +%s)
+          zig build fuzz-${{ matrix.target }} || {
             echo "::error title=fuzz crash::${{ matrix.target }} fuzz harness failed"
             exit 1
           }
+          elapsed=$(( $(date +%s) - start ))
+          budget="${ZCODE_FUZZ_DURATION_SECONDS}"
+          echo "fuzz (${{ matrix.target }}) ran for ${elapsed}s against a ${budget}s budget"
+          # Guard against the budget silently going inert again (the old job
+          # finished in 15-30s against a 900s budget for weeks). Build time is
+          # included in `elapsed`, so only a floor is asserted.
+          if [ "$elapsed" -lt "$budget" ]; then
+            echo "::error title=fuzz budget inert::ran ${elapsed}s against a ${budget}s budget -- ZCODE_FUZZ_DURATION_SECONDS is not reaching the harnesses" >&2
+            exit 1
+          fi
 
       - name: Upload crash artifacts on failure
         if: failure()
@@ -71,7 +98,7 @@ jobs:
         with:
           name: fuzz-crashes-${{ matrix.target }}-${{ github.run_id }}
           path: |
-            zig-out/fuzz-*
+            zig-out/**
             .zig-cache/**
           if-no-files-found: ignore
           retention-days: 14
