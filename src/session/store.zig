@@ -1703,6 +1703,20 @@ pub const Store = struct {
                 if (entry.kind != .file) continue;
                 if (!std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
 
+                // The id is a readdir filename -- attacker-influenceable
+                // input -- and it is about to be joined into a path that
+                // `deleteSessionArtifacts` hands to `deleteTree`.
+                // `std.fs.path.join` does not normalise and `deleteTree` has
+                // no `..` guard, so a file literally named `...jsonl` yields
+                // the id ".." and would have the sweep recursively delete
+                // `<zcode_home>/checkpoints/..`, i.e. all of `<zcode_home>`.
+                // `validateSessionId` is the repo's existing guard for
+                // exactly this (it rejects a leading '.' and anything outside
+                // [A-Za-z0-9._:-]); fail CLOSED here, before the name can
+                // reach any destructive call.
+                const id = entry.name[0 .. entry.name.len - ".jsonl".len];
+                validateSessionId(id) catch continue;
+
                 const file_path = try std.fs.path.join(self.allocator, &.{ dir_path, entry.name });
                 defer self.allocator.free(file_path);
 
@@ -1712,7 +1726,7 @@ pub const Store = struct {
                 };
                 if (stat.mtime.toNanoseconds() >= cutoff_ns) continue;
 
-                try expired.append(try self.allocator.dupe(u8, entry.name[0 .. entry.name.len - ".jsonl".len]));
+                try expired.append(try self.allocator.dupe(u8, id));
             }
         }
 
@@ -1747,6 +1761,16 @@ pub const Store = struct {
     /// directory (and, since the `.jsonl` is already gone, to a
     /// not-yet-existing path).
     fn deleteSessionArtifacts(self: *Store, dir_path: []const u8, session_id: []const u8, result: *CleanupResult) void {
+        // Second, independent check of the same invariant the caller already
+        // enforces. This function joins `session_id` into a path it then
+        // `deleteTree`s, so it must not rely on its caller having validated:
+        // a future caller that forgets would otherwise get a path-traversal
+        // primitive for free.
+        validateSessionId(session_id) catch {
+            result.errors += 1;
+            return;
+        };
+
         for (SIDECAR_SUFFIXES) |suffix| {
             const name = std.fmt.allocPrint(self.allocator, "{s}{s}", .{ session_id, suffix }) catch {
                 result.errors += 1;
@@ -3623,6 +3647,86 @@ test "cleanupOldSessions prunes the per-project buckets, not just the legacy dir
     try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "home/checkpoints/bucketed/1700000000-wip.json", .{}));
     // The fresh neighbour in the same bucket is untouched.
     try tmp.dir.access(rt.io, "home/projects/some-project/fresh.jsonl", .{});
+}
+
+test "cleanupOldSessions refuses a traversal-shaped id instead of deleting the tree" {
+    // sessions-memory-04. The sweep derives the session id from a readdir
+    // filename (`<id>.jsonl`) and joins it into
+    // `<zcode_home>/checkpoints/<id>`, which it then `deleteTree`s.
+    // `std.fs.path.join` does not normalise and `deleteTree` has no `..`
+    // guard, so a file named `...jsonl` (id "..") pointed that recursive
+    // delete at `<zcode_home>` itself -- every session, every project
+    // bucket, every sidecar -- and `..jsonl` (id ".") at the whole
+    // checkpoints tree. Neither is reported: `deleteTree` returns success.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/sessions");
+    try tmp.dir.createDirPath(rt.io, "home/projects/some-project");
+    try tmp.dir.createDirPath(rt.io, "home/checkpoints/keepme");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/checkpoints/keepme/1700000000-wip.json", .data = "{}\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/projects/some-project/keepme.jsonl", .data = "{}\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/sessions/legacy.jsonl", .data = "{}\n" });
+
+    // The two hostile names, both aged past the cutoff. "...jsonl" -> id
+    // ".."; "..jsonl" -> id ".".
+    const hostile = [_][]const u8{ "home/sessions/...jsonl", "home/projects/some-project/..jsonl" };
+    const sixty_days_ago_ns: i128 = clock.nowNanos() - 60 * std.time.ns_per_s * 24 * 60 * 60;
+    for (hostile) |sub_path| {
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = sub_path, .data = "{}\n" });
+        const f = try tmp.dir.openFile(rt.io, sub_path, .{ .mode = .read_write });
+        defer f.close(rt.io);
+        f.setTimestamps(rt.io, .{
+            .access_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } },
+            .modify_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } },
+        }) catch {};
+    }
+
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home/sessions");
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const result = try store.cleanupOldSessions(30);
+
+    // Nothing was deleted: neither name is a session id, so neither is
+    // eligible, and the sweep must say so rather than silently doing
+    // something destructive.
+    try testing.expectEqual(@as(usize, 0), result.deleted);
+    // Both directories were still visited.
+    try testing.expectEqual(@as(usize, 2), result.dirs_scanned);
+
+    // The checkpoint bundle of an unrelated, live session survives...
+    try tmp.dir.access(rt.io, "home/checkpoints/keepme/1700000000-wip.json", .{});
+    // ...as does every live transcript, in both layouts...
+    try tmp.dir.access(rt.io, "home/projects/some-project/keepme.jsonl", .{});
+    try tmp.dir.access(rt.io, "home/sessions/legacy.jsonl", .{});
+    // ...and the odd files themselves are left alone, not swept.
+    try tmp.dir.access(rt.io, "home/sessions/...jsonl", .{});
+    try tmp.dir.access(rt.io, "home/projects/some-project/..jsonl", .{});
+}
+
+test "deleteSessionArtifacts rejects a traversal id on its own" {
+    // Defence in depth: the guard lives in the caller AND here, because this
+    // is the function that owns the `deleteTree` call.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/sessions");
+    try tmp.dir.createDirPath(rt.io, "home/checkpoints/keepme");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/checkpoints/keepme/1700000000-wip.json", .data = "{}\n" });
+
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home/sessions");
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    var result: Store.CleanupResult = .{};
+    store.deleteSessionArtifacts(sessions_dir, "..", &result);
+    try testing.expectEqual(@as(usize, 1), result.errors);
+    try tmp.dir.access(rt.io, "home/checkpoints/keepme/1700000000-wip.json", .{});
 }
 
 test "cleanupOldSessions reports zero scanned directories when there is nowhere to look" {

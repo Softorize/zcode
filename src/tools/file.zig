@@ -509,7 +509,14 @@ fn readPdfAsText(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
         return std.fmt.allocPrint(allocator, "PDF '{s}' contains no extractable text (may be image-only).", .{path});
     }
 
-    return result.stdout; // caller owns
+    // pdftotext preserves whatever codepoints the PDF's /ToUnicode mapping
+    // produces -- tag characters (U+E00xx), zero-width spaces, BiDi
+    // overrides -- so this is file content reaching the model exactly like
+    // Read's text branch, and it gets the same filter. It used to be the one
+    // Read path that returned before any sanitizing ran, which left the
+    // HackerOne #3086545 channel open behind a `.pdf` extension.
+    // `sanitizedFileText` takes ownership of `result.stdout`.
+    return sanitizedFileText(allocator, result.stdout);
 }
 
 /// Case-insensitive so .PNG and .png both match.
@@ -1059,9 +1066,29 @@ fn readTokenCap() usize {
     return FILE_READ_MAX_TOKENS_DEFAULT;
 }
 
-/// Line-number a slab of file bytes and strip the invisible-Unicode
-/// ranges from it. The ONE place Read renders content, so there is one
-/// place the sanitizer can be missed from.
+/// Line-number a slab of file bytes, then hand it to `sanitizedFileText`.
+///
+/// This is where Read's TEXT branch renders content. It is not the only
+/// branch: `readRange` returns early for an image (base64, which cannot
+/// carry a raw codepoint) and for a PDF, and the PDF branch
+/// (`readPdfAsText`) returns `pdftotext` output -- which preserves tag
+/// characters, ZWSP and BiDi overrides verbatim -- so it filters through
+/// `sanitizedFileText` itself. Both content branches of Read therefore
+/// end in that one function; see `core/unicode_sanitize.zig`'s COVERAGE
+/// note.
+///
+/// Sanitizing AFTER `addLineNumbers` is deliberate. The U+2192 arrow
+/// separator the prefix emits is not in any stripped range, so it
+/// survives, and doing it in this order means the truncation footers
+/// built from `numbered` inherit clean bytes too.
+fn numberedReadOutput(allocator: std.mem.Allocator, text: []const u8, start_line: usize) ![]u8 {
+    const numbered = try format.addLineNumbers(allocator, text, start_line);
+    return sanitizedFileText(allocator, numbered);
+}
+
+/// Strip the invisible-Unicode ranges from model-facing file content and
+/// say so when anything was removed. Takes OWNERSHIP of `owned`: it is
+/// either handed back unchanged or freed.
 ///
 /// `core/unicode_sanitize.zig` names file content in its threat model
 /// and MCP tool results already route through it, but Read spliced file
@@ -1069,17 +1096,14 @@ fn readTokenCap() usize {
 /// dependency README carrying U+E0020-range tag characters delivered its
 /// payload intact while the terminal showed nothing (HackerOne
 /// #3086545's exact shape). Grep had the same hole; see tools/grep.zig.
-///
-/// Sanitizing AFTER `addLineNumbers` is deliberate. The U+2192 arrow
-/// separator the prefix emits is not in any stripped range, so it
-/// survives, and doing it in this order means the truncation footers
-/// built from `numbered` inherit clean bytes too.
+/// A `.pdf` path had it for longer still, because `readPdfAsText`
+/// returns before Read's text rendering runs at all.
 ///
 /// Cost on ordinary source is one linear scan (the pure-ASCII fast path
 /// in `stripDangerousUnicode` returns a straight dupe) plus, on a file
 /// with any non-ASCII byte at all, one filtered copy.
-fn numberedReadOutput(allocator: std.mem.Allocator, text: []const u8, start_line: usize) ![]u8 {
-    const numbered = try format.addLineNumbers(allocator, text, start_line);
+fn sanitizedFileText(allocator: std.mem.Allocator, owned: []u8) ![]u8 {
+    const numbered = owned;
     const clean = unicode_sanitize.stripDangerousUnicode(allocator, numbered) catch |err| {
         allocator.free(numbered);
         return err;
@@ -3090,6 +3114,92 @@ test "read leaves ordinary non-ASCII text alone" {
 
     try testing.expect(std.mem.indexOf(u8, result, "caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xf0\x9f\x9a\x80") != null);
     try testing.expect(std.mem.indexOf(u8, result, "<system-reminder>") == null);
+}
+
+/// A minimal one-page PDF whose font carries a /ToUnicode CMap mapping the
+/// glyph `A` to U+E0041 TAG LATIN CAPITAL LETTER A. `pdftotext` honours the
+/// mapping, so the extracted text is `HI ` followed by an invisible tag
+/// character -- the HackerOne #3086545 channel, delivered through a file
+/// extension rather than through the file's own bytes.
+///
+/// No xref table: poppler reconstructs one, and leaving it out keeps the
+/// fixture free of the trailing-space lines an xref needs.
+const TAG_SMUGGLING_PDF =
+    \\%PDF-1.4
+    \\1 0 obj
+    \\<< /Type /Catalog /Pages 2 0 R >>
+    \\endobj
+    \\2 0 obj
+    \\<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+    \\endobj
+    \\3 0 obj
+    \\<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+    \\endobj
+    \\4 0 obj
+    \\<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>
+    \\endobj
+    \\5 0 obj
+    \\<< /Length 36 >>
+    \\stream
+    \\BT /F1 24 Tf 10 100 Td (HI A) Tj ET
+    \\endstream
+    \\endobj
+    \\6 0 obj
+    \\<< /Length 251 >>
+    \\stream
+    \\/CIDInit /ProcSet findresource begin
+    \\12 dict begin
+    \\begincmap
+    \\/CMapName /TagMap def
+    \\/CMapType 2 def
+    \\1 begincodespacerange
+    \\<00> <ff>
+    \\endcodespacerange
+    \\1 beginbfchar
+    \\<41> <DB40DC41>
+    \\endbfchar
+    \\endcmap
+    \\CMapName currentdict /CMap defineresource pop
+    \\end
+    \\end
+    \\endstream
+    \\endobj
+    \\trailer
+    \\<< /Size 7 /Root 1 0 R >>
+    \\%%EOF
+    \\
+;
+
+test "read strips smuggled invisible Unicode out of a PDF too" {
+    // lost-work-08: `readRange` returns `readPdfAsText` BEFORE reaching any
+    // of the code that renders Read's text output, so a `.pdf` path skipped
+    // the invisible-Unicode filter entirely while the text path was closed.
+    // pdftotext hands back its stdout verbatim, and it preserves tag
+    // characters, ZWSP and BiDi overrides.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "smuggled.pdf", .data = TAG_SMUGGLING_PDF });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try read(testing.allocator, cwd, "smuggled.pdf", 4096);
+    defer testing.allocator.free(result);
+
+    // Skip when poppler is not installed, the same way the ripgrep-less host
+    // skips the end-to-end Grep case.
+    if (std.mem.indexOf(u8, result, "pdftotext not found") != null) return error.SkipZigTest;
+    if (std.mem.indexOf(u8, result, "pdftotext failed") != null) return error.SkipZigTest;
+    if (std.mem.indexOf(u8, result, "no extractable text") != null) return error.SkipZigTest;
+
+    // The visible text survives...
+    try testing.expect(std.mem.indexOf(u8, result, "HI") != null);
+    // ...the tag character does not...
+    try testing.expect(std.mem.indexOf(u8, result, "\xf3\xa0\x81\x81") == null);
+    // ...and the model is told the extracted text was edited, exactly as on
+    // the text branch.
+    try testing.expect(std.mem.indexOf(u8, result, "<system-reminder>") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "stripped") != null);
 }
 
 test "edit accepts find_text with line-number prefixes" {

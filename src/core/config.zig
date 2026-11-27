@@ -148,6 +148,13 @@ pub const Config = struct {
     /// the earlier conversation while the context window sat nearly empty.
     /// Set a non-zero value only to deliberately keep the prompt shorter
     /// than the budget allows.
+    ///
+    /// sessions-memory-01: that token budget is what is LEFT of
+    /// `BudgetPlan.input_budget` once the non-history parts of the request
+    /// (system policy, tool schemas, instruction files, working context) have
+    /// been measured, capped at `prompt_engine.HISTORY_BUDGET_PERCENT`. So a
+    /// small `model_context_window` shrinks the conversation window instead of
+    /// over-committing the request and taking a provider 413.
     max_history_turns: usize,
     /// Time-based (cache-staleness) microcompaction (compaction-10). When
     /// enabled, an aggressive tool-result clear fires once the gap since the

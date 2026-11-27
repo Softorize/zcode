@@ -47,11 +47,16 @@ const std_io = @import("std_io.zig");
 /// every tool that pulls untrusted bytes into the context on the
 /// model's behalf:
 ///
-///   * Read  -> `src/tools/file.zig::numberedReadOutput`, applied AFTER
-///     `addLineNumbers` so the U+2192 separator (not in any stripped
-///     range) survives and the Edit round-trip still works. Appends a
+///   * Read  -> `src/tools/file.zig::sanitizedFileText`, which appends a
 ///     `<system-reminder>` naming the stripped byte count when anything
-///     was actually removed.
+///     was actually removed. Read has TWO content branches and both end
+///     there: the text branch via `::numberedReadOutput` (sanitizing
+///     AFTER `addLineNumbers`, so the U+2192 separator -- not in any
+///     stripped range -- survives and the Edit round-trip still works),
+///     and the `.pdf` branch via `::readPdfAsText`, whose `pdftotext`
+///     output carries whatever codepoints the PDF's /ToUnicode mapping
+///     names and which returns before the text branch runs at all. The
+///     image branch returns base64, which cannot carry a raw codepoint.
 ///   * Grep  -> `src/tools/grep.zig::sanitizeOwned`, wrapping the whole
 ///     search so rg's stdout, the paginated view of it and the
 ///     stderr-bearing failure message are all covered.

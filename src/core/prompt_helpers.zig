@@ -123,15 +123,31 @@ pub fn buildCompactedHistory(
     max_history_turns: usize,
     token_budget: usize,
 ) ![]types.HistoryTurn {
-    const tail = history[historyWindowStart(history, max_history_turns, token_budget)..];
-
-    const out = try allocator.alloc(types.HistoryTurn, tail.len + 1);
     // Phase 8 (compaction-16): the inserted summary turn now carries the full
     // continuation directive (resume-without-asking) instead of the bare
     // "compacted_summary:" prefix. `suppress_questions=true` is the
     // auto-compaction default; `transcript_path` is null here because the
     // per-turn prompt build does not thread the session transcript path through.
     const directive = try buildContinuationDirective(allocator, summary, null, true);
+    errdefer allocator.free(directive);
+
+    // sessions-memory-01: the summary turn is part of the history the window
+    // is sizing, so it is charged against the SAME budget rather than added
+    // on top of a full window. It is built first for exactly that reason: on
+    // a small context window the directive plus a rule-based summary is a
+    // meaningful share of the window, and the caller's budget is what is left
+    // of `input_budget` after the non-history sections were measured -- there
+    // is nothing spare to absorb it. A 0 budget still means "unbounded by
+    // tokens" (tests, tooling); otherwise the tail keeps at least 1 token of
+    // room so `historyWindowStart`'s always-keep floor applies to the newest
+    // real turn rather than to nothing.
+    const tail_budget = if (token_budget == 0)
+        0
+    else
+        @max(1, token_budget -| types.estimateTokens(directive));
+    const tail = history[historyWindowStart(history, max_history_turns, tail_budget)..];
+
+    const out = try allocator.alloc(types.HistoryTurn, tail.len + 1);
     out[0] = .{
         .role = .system,
         .content = directive,
