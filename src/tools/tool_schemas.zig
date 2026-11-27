@@ -280,8 +280,9 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "TaskOutput",
-        .description = "Get or set task output",
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"output\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+        .description = "Poll a task's (or background shell's) output, or record a final result. Polling is INCREMENTAL: each call returns only the bytes written since the previous call, so repeated polls do not re-send what you already have. Pass `filter` to keep only matching lines, or `full=true` to re-read the log from the start. Passing `output` instead records a result and marks the task done.",
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Task (or background shell) id.\"},\"bash_id\":{\"type\":\"string\",\"description\":\"Alias for id, for polling a background shell.\"},\"filter\":{\"type\":\"string\",\"description\":\"Regular expression; only matching lines of the new output are returned.\"},\"full\":{\"type\":\"boolean\",\"description\":\"Re-read the log from the start instead of only what is new. Default false.\"},\"output\":{\"type\":\"string\",\"description\":\"WRITE path: record this as the task's result and mark it done. Omit when polling.\"}},\"required\":[\"id\"]}",
+        .usage_hint = "Use to watch a background Bash (run_in_background) or a running task. Each poll returns only new output, with a note when output had to be skipped because more arrived than one poll carries. Use `filter` to watch for a specific line (e.g. 'error|FAIL') in a chatty dev server. Do not pass `output` unless you mean to end the task.",
     },
     .{
         .name = "TodoWrite",

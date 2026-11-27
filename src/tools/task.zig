@@ -6,6 +6,7 @@ const std_io = @import("../core/std_io.zig");
 const backoff = @import("../core/backoff.zig");
 const task_list_id = @import("../core/task_list_id.zig");
 const hooks = @import("../core/hooks.zig");
+const mini_regex = @import("../core/mini_regex.zig");
 const helpers = @import("helpers.zig");
 
 const TASKS_SUBPATH = helpers.TASKS_SUBPATH;
@@ -36,6 +37,13 @@ const TaskRecord = struct {
     run_pid: i64,
     output_path: []u8,
     exit_path: []u8,
+    /// Byte offset in `output_path` that has already been handed to the
+    /// caller by `taskOutput`. Polling a background shell used to re-read a
+    /// fixed 16 KiB tail on every call, so each poll re-injected the same
+    /// bytes, the model could not tell new output from old, and anything a
+    /// chatty process emitted beyond that window between two polls was
+    /// unreachable. The cursor makes a poll incremental.
+    output_cursor: i64,
     started_ts: i64,
     finished_ts: i64,
     progress: u8,
@@ -61,6 +69,7 @@ const TaskRecord = struct {
             .run_pid = 0,
             .output_path = try allocator.dupe(u8, ""),
             .exit_path = try allocator.dupe(u8, ""),
+            .output_cursor = 0,
             .started_ts = 0,
             .finished_ts = 0,
             .progress = 0,
@@ -445,7 +454,115 @@ pub fn taskStop(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) !
     return formatTaskRecord(allocator, &rec);
 }
 
-pub fn taskOutput(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8, new_output: ?[]const u8) ![]u8 {
+/// How much of a background task's log one poll may return.
+const TASK_OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
+
+/// One poll's worth of a background task's log.
+const OutputChunk = struct {
+    /// The bytes to show. Owned by the caller.
+    bytes: []u8,
+    /// Offset to store back on the record.
+    next_cursor: i64,
+    /// Bytes between the old cursor and `bytes` that did not fit in this
+    /// poll, so the caller can say so instead of silently losing them.
+    skipped: u64,
+    /// The log got shorter than the cursor (truncated or rotated), so the
+    /// cursor was reset to 0 and this chunk starts from the beginning.
+    restarted: bool,
+};
+
+/// Read the part of `output_path` the caller has not seen yet.
+///
+/// `from` is the stored cursor; `full` ignores it and re-reads the tail of
+/// the whole log. Either way `next_cursor` ends up at EOF, so the poll after
+/// a `full` one is incremental again.
+fn readOutputChunk(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    output_path: []const u8,
+    from: i64,
+    full: bool,
+) !OutputChunk {
+    const abs = try helpers.resolvePathAlloc(allocator, cwd, output_path);
+    defer allocator.free(abs);
+
+    const file = try std.Io.Dir.cwd().openFile(rt.io, abs, .{});
+    defer file.close(rt.io);
+    const size: u64 = (try file.stat(rt.io)).size;
+
+    var cursor: u64 = if (from <= 0) 0 else @intCast(from);
+    var restarted = false;
+    if (full) {
+        cursor = 0;
+    } else if (cursor > size) {
+        // The log was truncated or rotated under us. Starting over is the
+        // only honest option -- the alternative is reporting "no new
+        // output" forever.
+        cursor = 0;
+        restarted = true;
+    }
+
+    const available = size - cursor;
+    const take: usize = @intCast(@min(available, @as(u64, TASK_OUTPUT_CHUNK_BYTES)));
+    const skipped: u64 = available - take;
+    // When more is pending than one poll carries, show the NEWEST bytes --
+    // a watcher cares about the latest lines -- and report the gap.
+    const start: u64 = cursor + skipped;
+
+    if (take == 0) {
+        return .{ .bytes = try allocator.alloc(u8, 0), .next_cursor = @intCast(size), .skipped = 0, .restarted = restarted };
+    }
+
+    const buf = try allocator.alloc(u8, take);
+    errdefer allocator.free(buf);
+    const n = try file.readPositionalAll(rt.io, buf, start);
+    if (n == buf.len) {
+        return .{ .bytes = buf, .next_cursor = @intCast(start + n), .skipped = skipped, .restarted = restarted };
+    }
+    const clipped = try allocator.alloc(u8, n);
+    @memcpy(clipped, buf[0..n]);
+    allocator.free(buf);
+    return .{ .bytes = clipped, .next_cursor = @intCast(start + n), .skipped = skipped, .restarted = restarted };
+}
+
+/// Keep only the lines of `text` that match `pattern`, and report how many
+/// of how many survived. An invalid pattern is a hard error so a typo does
+/// not silently filter everything away.
+fn filterLinesAlloc(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    pattern: []const u8,
+    matched: *usize,
+    total: *usize,
+) !?[]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    matched.* = 0;
+    total.* = 0;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        total.* += 1;
+        const hit = mini_regex.matchesChecked(pattern, line) catch {
+            out.deinit();
+            return null;
+        };
+        if (!hit) continue;
+        matched.* += 1;
+        try out.appendSlice(line);
+        try out.append('\n');
+    }
+    return try out.toOwnedSlice();
+}
+
+pub fn taskOutput(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    id: []const u8,
+    new_output: ?[]const u8,
+    filter: ?[]const u8,
+    full: bool,
+) ![]u8 {
     if (new_output) |out| return taskUpdate(allocator, cwd, id, null, null, "done", out, null);
     const task_path = try taskPathAlloc(allocator, cwd, id);
     defer allocator.free(task_path);
@@ -458,12 +575,48 @@ pub fn taskOutput(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8,
     const formatted = try formatTaskRecord(allocator, &rec);
     defer allocator.free(formatted);
     try out.appendSlice(formatted);
+
     if (rec.output_path.len > 0) {
-        const tail = helpers.readFileTailAlloc(allocator, cwd, rec.output_path, 16 * 1024) catch null;
-        if (tail) |chunk| {
-            defer allocator.free(chunk);
-            try out.writer().writeAll("\n\noutput_tail:\n");
-            try out.appendSlice(chunk);
+        const chunk = readOutputChunk(allocator, cwd, rec.output_path, rec.output_cursor, full) catch null;
+        if (chunk) |c| {
+            defer allocator.free(c.bytes);
+            const w = out.writer();
+
+            if (c.restarted) {
+                try w.writeAll("\n\noutput_note: the log is shorter than the last poll's position (truncated or rotated); reading from the start again.");
+            }
+            if (c.skipped > 0) {
+                try w.print(
+                    "\n\noutput_note: {d} byte(s) of new output did not fit in this poll and were skipped; the newest {d} byte(s) follow. Poll more often, or use `full=true` to re-read the log from the start.",
+                    .{ c.skipped, c.bytes.len },
+                );
+            }
+
+            if (filter) |pattern| {
+                var matched: usize = 0;
+                var total: usize = 0;
+                const kept = try filterLinesAlloc(allocator, c.bytes, pattern, &matched, &total);
+                if (kept) |lines| {
+                    defer allocator.free(lines);
+                    try w.print("\n\noutput_new (filter={s}, {d}/{d} line(s) matched):\n", .{ pattern, matched, total });
+                    try out.appendSlice(lines);
+                } else {
+                    try w.print("\n\noutput_error: filter '{s}' is not a valid regular expression; no output was filtered out. Re-issue without `filter`, or fix the pattern.", .{pattern});
+                }
+            } else if (c.bytes.len == 0) {
+                try w.writeAll("\n\noutput_new: (no new output since the last poll)");
+            } else {
+                try w.writeAll("\n\noutput_new:\n");
+                try out.appendSlice(c.bytes);
+            }
+
+            // Advance the cursor so the next poll continues where this one
+            // stopped. Persisted even when a filter dropped every line --
+            // the bytes WERE delivered, they just did not match.
+            if (c.next_cursor != rec.output_cursor) {
+                rec.output_cursor = c.next_cursor;
+                try writeTaskRecord(allocator, task_path, &rec);
+            }
         }
     }
     return out.toOwnedSlice();
@@ -1371,6 +1524,8 @@ fn writeTaskRecord(allocator: std.mem.Allocator, path: []const u8, rec: *const T
     try w.writeAll(",\n  ");
     try writeJsonStringField(w, "exit_path", rec.exit_path);
     try w.writeAll(",\n  ");
+    try w.print("\"output_cursor\": {d}", .{rec.output_cursor});
+    try w.writeAll(",\n  ");
     try w.print("\"started_ts\": {d}", .{rec.started_ts});
     try w.writeAll(",\n  ");
     try w.print("\"finished_ts\": {d}", .{rec.finished_ts});
@@ -1489,6 +1644,7 @@ fn parseJsonTaskRecord(allocator: std.mem.Allocator, data: []const u8) !TaskReco
     }
 
     if (jsonGetInt(obj, "run_pid")) |n| rec.run_pid = n;
+    if (jsonGetInt(obj, "output_cursor")) |n| rec.output_cursor = @max(@as(i64, 0), n);
     if (jsonGetInt(obj, "started_ts")) |n| rec.started_ts = n;
     if (jsonGetInt(obj, "finished_ts")) |n| rec.finished_ts = n;
     if (jsonGetInt(obj, "created_ts")) |n| rec.created_ts = n;
@@ -1568,6 +1724,8 @@ fn parseLegacyTaskRecord(allocator: std.mem.Allocator, data: []const u8) !TaskRe
             try helpers.replaceOwned(allocator, &rec.exit_path, value);
         } else if (std.mem.eql(u8, key, "run_pid")) {
             rec.run_pid = std.fmt.parseInt(i64, value, 10) catch 0;
+        } else if (std.mem.eql(u8, key, "output_cursor")) {
+            rec.output_cursor = @max(@as(i64, 0), std.fmt.parseInt(i64, value, 10) catch 0);
         } else if (std.mem.eql(u8, key, "started_ts")) {
             rec.started_ts = std.fmt.parseInt(i64, value, 10) catch rec.started_ts;
         } else if (std.mem.eql(u8, key, "finished_ts")) {
@@ -2582,4 +2740,199 @@ test "killProcessTree reports false when the pid is gone or invalid" {
 
     // An unused pid is already "gone", which is a successful stop.
     try testing.expect(try killProcessTree(allocator, cwd, 2147483646));
+}
+
+/// Create a task with an attached log file and return its id. The caller owns
+/// the id. `log_rel` is workspace-relative, as `output_path` always is.
+fn seedTaskWithLog(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    log_rel: []const u8,
+    initial: []const u8,
+) ![]u8 {
+    const create = try taskCreateWithOptions(allocator, cwd, "poller", "", "", "normal", "", null, "", "");
+    defer allocator.free(create);
+    const id = extractFieldValue(create, "id") orelse return error.MissingTaskId;
+    const id_owned = try allocator.dupe(u8, id);
+    errdefer allocator.free(id_owned);
+
+    const log_abs = try helpers.resolvePathAlloc(allocator, cwd, log_rel);
+    defer allocator.free(log_abs);
+    if (std.fs.path.dirname(log_abs)) |parent| {
+        std.Io.Dir.cwd().createDirPath(rt.io, parent) catch {};
+    }
+    {
+        const file = try std.Io.Dir.cwd().createFile(rt.io, log_abs, .{ .truncate = true });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, initial);
+    }
+
+    const task_path = try taskPathAlloc(allocator, cwd, id_owned);
+    defer allocator.free(task_path);
+    var rec = try readTaskRecord(allocator, task_path);
+    defer rec.deinit(allocator);
+    try helpers.replaceOwned(allocator, &rec.output_path, log_rel);
+    try writeTaskRecord(allocator, task_path, &rec);
+    return id_owned;
+}
+
+fn appendToLog(allocator: std.mem.Allocator, cwd: []const u8, log_rel: []const u8, extra: []const u8) !void {
+    const log_abs = try helpers.resolvePathAlloc(allocator, cwd, log_rel);
+    defer allocator.free(log_abs);
+    const existing = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_abs, allocator, .limited(1024 * 1024));
+    defer allocator.free(existing);
+    const file = try std.Io.Dir.cwd().createFile(rt.io, log_abs, .{ .truncate = true });
+    defer file.close(rt.io);
+    try file.writeStreamingAll(rt.io, existing);
+    try file.writeStreamingAll(rt.io, extra);
+}
+
+test "taskOutput returns only what is new since the previous poll" {
+    // Regression: every poll re-read the same fixed 16 KiB tail with no
+    // cursor, so each call re-injected output the model already had and it
+    // could not tell new lines from old.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const id = try seedTaskWithLog(allocator, cwd, "server.log", "listening on 3000\n");
+    defer allocator.free(id);
+
+    const first = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "listening on 3000") != null);
+
+    // Nothing new: the first poll's bytes are NOT repeated.
+    const idle = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(idle);
+    try testing.expect(std.mem.indexOf(u8, idle, "no new output") != null);
+    try testing.expect(std.mem.indexOf(u8, idle, "listening on 3000") == null);
+
+    try appendToLog(allocator, cwd, "server.log", "GET /health 200\n");
+    const second = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(second);
+    try testing.expect(std.mem.indexOf(u8, second, "GET /health 200") != null);
+    try testing.expect(std.mem.indexOf(u8, second, "listening on 3000") == null);
+
+    // full=true is the escape hatch back to the whole log.
+    const whole = try taskOutput(allocator, cwd, id, null, null, true);
+    defer allocator.free(whole);
+    try testing.expect(std.mem.indexOf(u8, whole, "listening on 3000") != null);
+    try testing.expect(std.mem.indexOf(u8, whole, "GET /health 200") != null);
+}
+
+test "taskOutput reports skipped bytes instead of losing them silently" {
+    // A chatty process can emit more between two polls than one poll
+    // carries. The newest bytes are shown and the gap is stated, rather than
+    // the old behaviour of a fixed tail with no indication anything was lost.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    var noisy = std_io.StringBuilder.init(allocator);
+    defer noisy.deinit();
+    var n: usize = 0;
+    while (noisy.items().len < TASK_OUTPUT_CHUNK_BYTES * 2) : (n += 1) {
+        try noisy.writer().print("chatter line {d}\n", .{n});
+    }
+    try noisy.writer().writeAll("FINAL MARKER\n");
+
+    const id = try seedTaskWithLog(allocator, cwd, "noisy.log", noisy.items());
+    defer allocator.free(id);
+
+    const polled = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(polled);
+    try testing.expect(std.mem.indexOf(u8, polled, "did not fit in this poll") != null);
+    // The newest bytes are what we show.
+    try testing.expect(std.mem.indexOf(u8, polled, "FINAL MARKER") != null);
+    try testing.expect(std.mem.indexOf(u8, polled, "chatter line 0\n") == null);
+}
+
+test "taskOutput filter keeps only matching lines and rejects a bad pattern" {
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const id = try seedTaskWithLog(
+        allocator,
+        cwd,
+        "build.log",
+        "compiling foo\ncompiling bar\nERROR: bar failed\ncompiling baz\n",
+    );
+    defer allocator.free(id);
+
+    const filtered = try taskOutput(allocator, cwd, id, null, "ERROR", false);
+    defer allocator.free(filtered);
+    try testing.expect(std.mem.indexOf(u8, filtered, "ERROR: bar failed") != null);
+    try testing.expect(std.mem.indexOf(u8, filtered, "compiling foo") == null);
+    try testing.expect(std.mem.indexOf(u8, filtered, "1/") != null);
+
+    // An invalid pattern says so rather than quietly filtering everything out.
+    try appendToLog(allocator, cwd, "build.log", "tail line\n");
+    const bad = try taskOutput(allocator, cwd, id, null, "a[", false);
+    defer allocator.free(bad);
+    try testing.expect(std.mem.indexOf(u8, bad, "not a valid regular expression") != null);
+}
+
+test "taskOutput restarts from the beginning when the log is truncated" {
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const id = try seedTaskWithLog(allocator, cwd, "rot.log", "aaaaaaaaaaaaaaaaaaaaaaaa\n");
+    defer allocator.free(id);
+
+    const first = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "aaaa") != null);
+
+    // Rotation: the file is replaced with something shorter.
+    const log_abs = try helpers.resolvePathAlloc(allocator, cwd, "rot.log");
+    defer allocator.free(log_abs);
+    {
+        const file = try std.Io.Dir.cwd().createFile(rt.io, log_abs, .{ .truncate = true });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, "fresh\n");
+    }
+
+    const after = try taskOutput(allocator, cwd, id, null, null, false);
+    defer allocator.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "truncated or rotated") != null);
+    try testing.expect(std.mem.indexOf(u8, after, "fresh") != null);
 }

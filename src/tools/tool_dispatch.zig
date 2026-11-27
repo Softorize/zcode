@@ -142,8 +142,14 @@ const dispatch_table = [_]DispatchEntry{
     .{ .names = &.{ "TaskGet", "task_get", "task_poll" }, .handler = handleTaskGet },
     .{ .names = &.{ "TaskUpdate", "task_update" }, .handler = handleTaskUpdate },
     .{ .names = &.{ "TaskList", "task_list" }, .handler = handleTaskList },
-    .{ .names = &.{ "TaskStop", "task_stop" }, .handler = handleTaskStop },
-    .{ .names = &.{ "TaskOutput", "task_output" }, .handler = handleTaskOutput },
+    // `KillShell`/`KillBash` and `BashOutput`/`BashOutputTool` are the
+    // reference-facing names for stopping and polling a background shell.
+    // They were listed only in core/tool_name_map.zig, which nothing
+    // consults for dispatch, so a model that used them got
+    // `unknown tool 'BashOutput'` and had no way to reach a background
+    // shell it had started without discovering zcode's own Task* names.
+    .{ .names = &.{ "TaskStop", "task_stop", "KillShell", "KillBash", "kill_shell" }, .handler = handleTaskStop },
+    .{ .names = &.{ "TaskOutput", "task_output", "BashOutput", "BashOutputTool", "bash_output" }, .handler = handleTaskOutput },
     .{ .names = &.{ "TaskRun", "task_run" }, .handler = handleTaskRun },
     .{ .names = &.{ "TaskClaim", "task_claim" }, .handler = handleTaskClaim },
     .{ .names = &.{ "EnterPlanMode", "enter_plan_mode" }, .handler = handleEnterPlanMode },
@@ -841,13 +847,49 @@ fn applyDependencyEdges(
 }
 
 fn taskStop(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
-    const id = getArg(req.args, "taskId") orelse getArg(req.args, "id") orelse return missingArg(allocator, "taskId");
+    // `shell_id`/`bash_id` are the reference's field names for the
+    // background shell to kill; they name the same thing as zcode's `id`.
+    const id = getArg(req.args, "taskId") orelse
+        getArg(req.args, "id") orelse
+        getArg(req.args, "shell_id") orelse
+        getArg(req.args, "bash_id") orelse
+        return missingArg(allocator, "taskId");
     return ext_tool.taskStop(allocator, req.cwd, id);
 }
 
+/// True for the reference-facing shell-polling spellings of TaskOutput.
+/// Those are read-only by contract, so a `output=` argument on one of them
+/// is a mistake -- honouring it would force the task to `done`.
+fn isBashOutputAlias(name: []const u8) bool {
+    return matchesName(name, &.{ "BashOutput", "BashOutputTool", "bash_output" });
+}
+
 fn taskOutput(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
-    const id = getArg(req.args, "taskId") orelse getArg(req.args, "id") orelse return missingArg(allocator, "taskId");
-    return ext_tool.taskOutput(allocator, req.cwd, id, getArg(req.args, "output"));
+    // `bash_id` is the reference's field name for the background shell to
+    // poll; it names the same thing as zcode's `id`.
+    const id = getArg(req.args, "taskId") orelse
+        getArg(req.args, "id") orelse
+        getArg(req.args, "bash_id") orelse
+        return missingArg(allocator, "taskId");
+    const new_output = getArg(req.args, "output");
+    if (new_output != null and isBashOutputAlias(req.name)) {
+        // Writing through this name would force the task to `done` (see
+        // task.taskOutput), silently ending a background shell the caller
+        // only meant to read. Refuse instead of mutating.
+        return std.fmt.allocPrint(
+            allocator,
+            "error: {s} is read-only -- it polls a background shell's output and cannot set it. Drop the `output` argument (or use TaskOutput/TaskUpdate if you really meant to record a result and mark the task done).",
+            .{req.name},
+        );
+    }
+    return ext_tool.taskOutput(
+        allocator,
+        req.cwd,
+        id,
+        new_output,
+        getArg(req.args, "filter"),
+        parseBool(getArg(req.args, "full") orelse "false"),
+    );
 }
 
 fn taskRun(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
@@ -2928,4 +2970,47 @@ test "tools-13: ReadMcpResourceDirTool lists only direct children of a directory
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "dir://a/one") != null);
     try testing.expect(std.mem.indexOf(u8, out, "dir://a/two") != null and std.mem.indexOf(u8, out, "dir://a/two/deep") == null);
+}
+
+test "BashOutput and KillShell are routable and BashOutput refuses to write" {
+    // Regression: these reference-facing names existed only in
+    // core/tool_name_map.zig, which nothing consults for dispatch, so a
+    // model that had started a background shell got
+    // `unknown tool 'BashOutput'` and could not poll or kill it without
+    // discovering zcode's own Task* names.
+    if (@import("builtin").os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Routable: a missing task reports "task not found", not "unknown tool".
+    const polled = try dispatch(testing.allocator, null, .{
+        .name = "BashOutput",
+        .args = "bash_id=no-such-task",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(polled);
+    try testing.expect(std.mem.indexOf(u8, polled, "unknown tool") == null);
+    try testing.expect(std.mem.indexOf(u8, polled, "task not found") != null);
+
+    const killed = try dispatch(testing.allocator, null, .{
+        .name = "KillShell",
+        .args = "shell_id=no-such-task",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(killed);
+    try testing.expect(std.mem.indexOf(u8, killed, "unknown tool") == null);
+    try testing.expect(std.mem.indexOf(u8, killed, "task not found") != null);
+
+    // Read-only: `output` through this name would force the task to `done`,
+    // ending a background shell the caller only meant to read.
+    const refused = try dispatch(testing.allocator, null, .{
+        .name = "BashOutput",
+        .args = "bash_id=no-such-task;output=whatever",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "read-only") != null);
 }

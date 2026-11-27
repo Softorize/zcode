@@ -4800,7 +4800,10 @@ fn renderTasksOverlayData(allocator: std.mem.Allocator, runtime: *AgentRuntime) 
     }
 
     for (snapshots, 0..) |snapshot, idx| {
-        const detail = try task_mod.taskOutput(allocator, runtime.cwd, snapshot.id, null);
+        // `full=true`: this is the REPL's task viewer, not an agent poll, so
+        // it shows the log rather than only the bytes new since the agent's
+        // last poll.
+        const detail = try task_mod.taskOutput(allocator, runtime.cwd, snapshot.id, null, null, true);
         items[idx] = .{
             .id = snapshot.id,
             .title = snapshot.title,
