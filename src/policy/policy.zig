@@ -151,6 +151,38 @@ pub const Policy = struct {
                 if (std.mem.indexOf(u8, args, pattern.*) != null) return .BLOCKED;
             }
 
+            // A bash call that asks to switch its own sandbox off is HIGH no
+            // matter how harmless the command text looks. The flag is
+            // model-facing -- `dangerouslyDisableSandbox` is a property of the
+            // Bash/shell JSON schema, so the model sets it unprompted -- and
+            // `agent_tools.resolveBashSandboxProfile` maps it to the
+            // `danger-full-access` profile for that one invocation: no
+            // sandbox-exec/bwrap wrapper, and the destructive-shell,
+            // interactive and redirect-tool guards in shell.zig and
+            // registry.zig all skipped along with it.
+            //
+            // Priced at MEDIUM the default `tiered-auto` mode auto-approved
+            // it, so the model could drop its own isolation with nothing shown
+            // to the user at all -- while SECURITY.md treats unsandboxed
+            // execution as expected behavior only when the USER opted in via
+            // `--sandbox danger-full-access` / `-y, --yolo`.
+            //
+            // HIGH is what makes the DEFAULT `tiered-auto` path prompt
+            // instead of auto-approving at MEDIUM. It is not, on its own, the
+            // guarantee that a human saw the call: four approval paths in
+            // `agent_tools.executeToolCall` (a PreToolUse hook `allow`, a
+            // permission-rule `.allow`, acceptEdits auto-allow, and a blanket
+            // session grant on the bare tool name) short-circuit to
+            // `runApprovedToolTrace` without reading the tier at all. What
+            // closes those is `agent_tools.sandboxDisableGate`, which runs
+            // above every one of them, plus `resolveBashSandboxProfile`
+            // refusing the profile swap unless that gate recorded an approval.
+            // This tier and that gate are complementary: do not delete either
+            // on the strength of the other.
+            if (sandboxDisableRequested(args)) {
+                return .HIGH;
+            }
+
             if (self.block_destructive_shell and isDestructiveShell(args)) {
                 return .HIGH;
             }
@@ -328,6 +360,17 @@ fn isDestructiveShell(args: []const u8) bool {
     return bash_security.isDestructive(command);
 }
 
+/// True when the bash args carry `dangerouslyDisableSandbox: true`. Thin
+/// delegate to the shared predicate in `arg_parse` -- the classifier only needs
+/// to know the request was made; the mapping to `danger-full-access` lives in
+/// `agent_tools.resolveBashSandboxProfile`. Reads the module's single
+/// container-level `arg_parse` import: the tool-args decoder is now shared by
+/// `parseArgValue` and `isDestructiveShell` too, so a second function-local
+/// copy of the import would only shadow it.
+fn sandboxDisableRequested(args: []const u8) bool {
+    return arg_parse.sandboxDisableRequested(args);
+}
+
 fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
     for (needles) |needle| {
         if (std.mem.indexOf(u8, haystack, needle) != null) return true;
@@ -441,6 +484,32 @@ test "classify destructive shell as high" {
     defer p.deinit();
 
     try testing.expect(p.classifyTool("shell", "rm -rf /") == .HIGH);
+}
+
+test "a bash call asking to disable its own sandbox classifies HIGH" {
+    // The default `tiered-auto` mode auto-approves LOW and MEDIUM, so a
+    // sandbox-disabling call priced at MEDIUM ran with no prompt at all. HIGH
+    // is what makes the default path ask, so pin it: the command text is
+    // deliberately the most innocuous thing there is.
+    //
+    // This tier alone does NOT prove a human was asked -- the hook-allow,
+    // rule-allow, acceptEdits and session-grant paths never read it. The
+    // tests that pin THAT live next to the gate in agent_tools.zig ("a
+    // session grant does not hand dangerouslyDisableSandbox an unsandboxed
+    // shell" and friends); this one only pins the tier.
+    const allocator = testing.allocator;
+    var p = try Policy.init(allocator);
+    defer p.deinit();
+
+    try testing.expect(p.classifyTool("Bash", "command=ls,dangerouslyDisableSandbox=true") == .HIGH);
+    try testing.expect(p.classifyTool("shell", "command=ls,dangerouslyDisableSandbox=true") == .HIGH);
+    // parseBool also accepts `1` and `yes`; the resolver honors those spellings
+    // too, so the classifier has to see them as well.
+    try testing.expect(p.classifyTool("bash", "command=ls,dangerouslyDisableSandbox=1") == .HIGH);
+
+    // An ordinary bash call is untouched, and so is an explicit opt-out.
+    try testing.expect(p.classifyTool("Bash", "command=ls") == .MEDIUM);
+    try testing.expect(p.classifyTool("Bash", "command=ls,dangerouslyDisableSandbox=false") == .MEDIUM);
 }
 
 test "unknown policy key fails validation" {

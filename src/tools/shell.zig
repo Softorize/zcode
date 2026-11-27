@@ -799,10 +799,14 @@ fn wrapWithSnapshot(
 /// Apply settings-sourced env (settings-02) and then session-scoped env vars
 /// to a plan's env_map. Used by every execution plan path so config `[env]`
 /// values and `/env set` values reach the child process regardless of whether
-/// we're sandboxed or not. If the plan didn't already have an env_map we create
-/// one from the inherited process env first. No-op when both the settings env
-/// and the session store are empty, so unsandboxed commands keep inheriting the
-/// raw process env without paying a copy.
+/// we're sandboxed or not. If the plan didn't already have an env_map we seed
+/// one from the PARENT process env first -- `environ_map` REPLACES the child
+/// environment rather than extending it, so building from empty stripped
+/// PATH/HOME/LANG/SSH_AUTH_SOCK from the child the moment anything at all
+/// (one session var, one settings `[env]` entry, or merely having tmux on
+/// PATH) triggered the custom-env plan. No-op when nothing needs overriding,
+/// so unsandboxed commands keep inheriting the raw process env without paying
+/// a copy.
 ///
 /// Precedence: settings env is applied FIRST, then session env on top, so
 /// `/env set FOO=...` overrides a `[env] FOO = ...` config value (matching the
@@ -820,7 +824,9 @@ fn applySessionEnvToPlan(allocator: std.mem.Allocator, plan: *ExecutionPlan, set
         if (session_env.count() == 0 and settings_env.len == 0 and !tmux_socket.tmuxAvailable(allocator)) {
             return;
         }
-        plan.env_map = std.process.Environ.Map.init(allocator);
+        // Seed from the parent environment, then layer the overrides on top:
+        // an override must ADD to the child's environment, not replace it.
+        plan.env_map = try env_mod.parentEnvMap(allocator);
     }
     // Settings env first (lower precedence). The backing slices live on
     // Config, which outlives the plan, so put() borrowing them is safe.
@@ -881,10 +887,14 @@ fn buildMacosSeatbeltPlan(
     var env_map: ?std.process.Environ.Map = null;
     errdefer if (env_map) |*map| map.deinit();
 
+    // Only the WRITABLE scratch dir is profile-conditional. The env map is
+    // built for every enforced profile, read-only included: it is what strips
+    // the provider keys, cloud credentials and CI tokens from the child, and
+    // skipping it meant the child inherited the full parent environment.
     if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
         temp_dir = try createScopedTempDir(allocator);
-        env_map = try buildSandboxedEnvMap(allocator, temp_dir.?);
     }
+    env_map = try buildSandboxedEnvMap(allocator, temp_dir);
 
     const profile_text = try buildMacosProfile(allocator, cwd, resolved_cwd, sandbox_profile, temp_dir);
     defer allocator.free(profile_text);
@@ -919,10 +929,14 @@ fn buildLinuxBwrapPlan(
     var env_map: ?std.process.Environ.Map = null;
     errdefer if (env_map) |*map| map.deinit();
 
+    // Only the WRITABLE scratch dir is profile-conditional. The env map is
+    // built for every enforced profile, read-only included: it is what strips
+    // the provider keys, cloud credentials and CI tokens from the child, and
+    // skipping it meant the child inherited the full parent environment.
     if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
         temp_dir = try createScopedTempDir(allocator);
-        env_map = try buildSandboxedEnvMap(allocator, temp_dir.?);
     }
+    env_map = try buildSandboxedEnvMap(allocator, temp_dir);
 
     var argv = std.array_list.Managed([]const u8).init(allocator);
     defer {
@@ -1136,31 +1150,91 @@ fn sbplQuote(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn buildSandboxedEnvMap(allocator: std.mem.Allocator, temp_dir: []const u8) !std.process.Environ.Map {
+/// Build the environment handed to a sandbox-wrapped child shell.
+///
+/// `temp_dir` is null for the `read-only` profile, which has no writable
+/// scratch directory: that profile gets the same allowlisted environment,
+/// just without the TMPDIR/HOME redirection. It used to get NO map at all,
+/// which meant `std.process.spawn` inherited the FULL parent environment and
+/// `env | grep TOKEN` inside the most restrictive profile printed every
+/// provider key on the box.
+fn buildSandboxedEnvMap(allocator: std.mem.Allocator, temp_dir: ?[]const u8) !std.process.Environ.Map {
+    // ALLOWLIST, not parent-env-minus-denylist.
+    //
+    // `environ_map` REPLACES the child's environment, so a map built from
+    // empty gave the sandboxed shell no PATH/HOME/LANG at all and `git`, `rg`
+    // and `npm` became "command not found". Copying the whole parent env and
+    // deleting the names that look secret fixes that, but it fails open: the
+    // parent env of a developer shell is full of secret-bearing names that no
+    // prefix/substring heuristic knows (DATABASE_URL, REDIS_URL, MONGODB_URI,
+    // SENTRY_DSN, a bare OPENROUTER_KEY), and every one of them would reach a
+    // shell whose entire purpose is to be untrusted.
+    //
+    // So: name the handful of variables a build/test command genuinely needs,
+    // copy only those, and run the secret scrub over the result anyway as a
+    // second pass (cheap, and it keeps a future allowlist entry from
+    // reintroducing a leak). Anything else a command needs can be exported
+    // inside the command itself, which is explicit and visible in the
+    // transcript.
     var env_map = std.process.Environ.Map.init(allocator);
     errdefer env_map.deinit();
+    try copyAllowlistedParentEnv(&env_map);
 
-    // Strip secret-bearing env vars before forwarding to the child shell.
-    // Previously `buildSandboxedEnvMap` copied the full parent env which
-    // leaked provider API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, ...),
-    // cloud credentials (AWS_*, AZURE_*, GCP_*), CI tokens (GITHUB_TOKEN,
-    // GH_TOKEN), and zcode's own ZCODE_* configuration into any command
-    // the user or model ran under `shell`. A sandboxed shell that can
-    // run `env | grep TOKEN` is no sandbox at all.
+    // Second pass. No allowlisted name matches the heuristic today, so this
+    // is belt-and-braces: it only matters when the allowlist grows.
     scrubSecretEnvVars(&env_map);
 
-    const home_dir = try std.fs.path.join(allocator, &.{ temp_dir, "home" });
+    const dir = temp_dir orelse return env_map;
+
+    const home_dir = try std.fs.path.join(allocator, &.{ dir, "home" });
     defer allocator.free(home_dir);
     std.Io.Dir.createDirAbsolute(rt.io, home_dir, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
 
-    try env_map.put("TMPDIR", temp_dir);
-    try env_map.put("TMP", temp_dir);
-    try env_map.put("TEMP", temp_dir);
+    try env_map.put("TMPDIR", dir);
+    try env_map.put("TMP", dir);
+    try env_map.put("TEMP", dir);
     try env_map.put("HOME", home_dir);
     return env_map;
+}
+
+/// Parent-environment names a sandbox-wrapped child shell may inherit.
+///
+/// Everything a `cc`/`git`/`npm`/`pytest` invocation needs to find its tools
+/// and render output correctly, and nothing that carries credentials. `HOME`
+/// is here for the `read-only` profile, which has no scratch directory to
+/// redirect it into; the other profiles overwrite it below.
+const sandbox_env_allowlist = [_][]const u8{
+    "PATH",     "HOME",    "SHELL",     "USER",
+    "LOGNAME",  "TERM",    "TERMINFO",  "LANG",
+    "LANGUAGE", "TZ",      "COLORTERM", "NO_COLOR",
+    "CLICOLOR", "PWD",     "SHLVL",     "HOSTNAME",
+    "LINES",    "COLUMNS",
+    // Locale split-outs (LC_ALL, LC_CTYPE, ...) are matched by prefix below.
+};
+
+/// True when `name` is allowlisted for the sandboxed child: an exact match in
+/// `sandbox_env_allowlist`, or an `LC_` locale variable.
+fn sandboxEnvAllowed(name: []const u8) bool {
+    if (name.len > 3 and std.mem.startsWith(u8, name, "LC_")) return true;
+    for (sandbox_env_allowlist) |allowed| {
+        if (std.mem.eql(u8, name, allowed)) return true;
+    }
+    return false;
+}
+
+/// Copy the allowlisted subset of the parent environment into `env_map`.
+fn copyAllowlistedParentEnv(env_map: *std.process.Environ.Map) !void {
+    var parent = try env_mod.parentEnvMap(env_map.allocator);
+    defer parent.deinit();
+    var it = parent.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!sandboxEnvAllowed(key)) continue;
+        try env_map.put(key, entry.value_ptr.*);
+    }
 }
 
 fn scrubSecretEnvVars(env_map: *std.process.Environ.Map) void {
@@ -1842,6 +1916,154 @@ test "settings-02: applySessionEnvToPlan applies settings env, session env wins"
     // Session FOO overrides settings FOO; BAZ from settings passes through.
     try testing.expectEqualStrings("session", plan.env_map.?.get("FOO").?);
     try testing.expectEqualStrings("settings", plan.env_map.?.get("BAZ").?);
+}
+
+test "applySessionEnvToPlan seeds the child env from the parent process env" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    // The regression: any override at all (one session var, one settings
+    // `[env]` entry, or merely tmux being installed) built the map from EMPTY,
+    // and `environ_map` replaces rather than extends the child environment --
+    // so the shell lost PATH, HOME, LANG and SSH_AUTH_SOCK and `git`, `rg`,
+    // `npm` all became "command not found".
+    _ = setenv("ZCODE_SHELL_ENV_PARENT_MARKER", "inherited", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_PARENT_MARKER");
+    try session_env.set(testing.allocator, "FOO", "session");
+
+    var plan: ExecutionPlan = .{
+        .argv = try duplicateArgv(testing.allocator, &.{ "/bin/sh", "-c", "true" }),
+        .child_cwd = try testing.allocator.dupe(u8, "."),
+    };
+    defer plan.deinit(testing.allocator);
+
+    try applySessionEnvToPlan(testing.allocator, &plan, &.{});
+
+    try testing.expectEqualStrings("session", plan.env_map.?.get("FOO").?);
+    try testing.expectEqualStrings("inherited", plan.env_map.?.get("ZCODE_SHELL_ENV_PARENT_MARKER").?);
+    try testing.expect(plan.env_map.?.get("PATH") != null);
+}
+
+test "buildSandboxedEnvMap inherits the parent env and strips secrets" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    var env_map = try buildSandboxedEnvMap(testing.allocator, dir);
+    defer env_map.deinit();
+
+    // Inherited: the sandboxed shell needs a real PATH to find any binary.
+    try testing.expect(env_map.get("PATH") != null);
+    // Scrubbed: the scrubber ran against an empty map before this change, so
+    // its whole comment about stripping API keys described a no-op.
+    try testing.expect(env_map.get("ZCODE_SHELL_ENV_FAKE_TOKEN") == null);
+    // Redirected into the sandbox scratch dir.
+    try testing.expect(std.mem.startsWith(u8, env_map.get("HOME").?, dir));
+    try testing.expectEqualStrings(dir, env_map.get("TMPDIR").?);
+}
+
+test "buildSandboxedEnvMap forwards only allowlisted names, not parent-env-minus-denylist" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The regression this pins: seeding the child env from the FULL parent
+    // environment and then deleting names that match a prefix/substring
+    // heuristic fails open. None of these four names matches the denylist
+    // (no AWS_/ZCODE_/GH_ prefix, no TOKEN/SECRET/API_KEY/AUTH substring),
+    // yet every one of them carries a credential in a real developer shell --
+    // and the sandboxed shell can run `env`.
+    _ = setenv("DATABASE_URL", "postgres://user:pa55w0rd@db/app", 1);
+    defer _ = unsetenv("DATABASE_URL");
+    _ = setenv("REDIS_URL", "redis://:pa55w0rd@cache:6379", 1);
+    defer _ = unsetenv("REDIS_URL");
+    _ = setenv("MONGODB_URI", "mongodb://user:pa55w0rd@mongo/db", 1);
+    defer _ = unsetenv("MONGODB_URI");
+    _ = setenv("OPENROUTER_KEY", "sk-or-v1-deadbeef", 1);
+    defer _ = unsetenv("OPENROUTER_KEY");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    // Both shapes: with a scratch dir (workspace-write / no-network) and
+    // without one (read-only). Neither may widen the child environment.
+    for ([_]?[]const u8{ dir, null }) |maybe_dir| {
+        var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir);
+        defer env_map.deinit();
+
+        try testing.expect(env_map.get("DATABASE_URL") == null);
+        try testing.expect(env_map.get("REDIS_URL") == null);
+        try testing.expect(env_map.get("MONGODB_URI") == null);
+        try testing.expect(env_map.get("OPENROUTER_KEY") == null);
+
+        // What the allowlist exists for: a usable toolchain environment.
+        try testing.expect(env_map.get("PATH") != null);
+    }
+}
+
+test "sandboxEnvAllowed admits the toolchain names and refuses the rest" {
+    try testing.expect(sandboxEnvAllowed("PATH"));
+    try testing.expect(sandboxEnvAllowed("HOME"));
+    try testing.expect(sandboxEnvAllowed("TERM"));
+    try testing.expect(sandboxEnvAllowed("LANG"));
+    try testing.expect(sandboxEnvAllowed("LC_ALL"));
+    try testing.expect(sandboxEnvAllowed("LC_CTYPE"));
+
+    try testing.expect(!sandboxEnvAllowed("LC_"));
+    try testing.expect(!sandboxEnvAllowed("DATABASE_URL"));
+    try testing.expect(!sandboxEnvAllowed("SENTRY_DSN"));
+    try testing.expect(!sandboxEnvAllowed("ANTHROPIC_API_KEY"));
+    try testing.expect(!sandboxEnvAllowed("SSH_AUTH_SOCK"));
+    // Prefix-adjacent names must not sneak in on a startsWith match.
+    try testing.expect(!sandboxEnvAllowed("PATHEXT"));
+    try testing.expect(!sandboxEnvAllowed("HOMEBREW_PREFIX"));
+}
+
+test "the read-only profile also gets a scrubbed env map, not the raw parent env" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // read-only was the ONE enforced profile that built no env map at all, so
+    // std.process.spawn inherited the full parent environment and
+    // `env | grep TOKEN` inside the strictest sandbox printed every provider
+    // key on the box. It has no writable scratch dir, hence the null.
+    _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
+
+    var env_map = try buildSandboxedEnvMap(testing.allocator, null);
+    defer env_map.deinit();
+
+    try testing.expect(env_map.get("ZCODE_SHELL_ENV_FAKE_TOKEN") == null);
+    try testing.expect(env_map.get("PATH") != null);
+}
+
+test "an enforced-sandbox plan always carries an env map, read-only included" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!sandbox_mod.hasShellSandboxBackend("read-only")) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
+        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, &.{});
+        defer plan.deinit(testing.allocator);
+        // A null env_map means "inherit the parent environment wholesale",
+        // which for an enforced profile hands the child every secret we hold.
+        try testing.expect(plan.env_map != null);
+        try testing.expect(plan.env_map.?.get("ZCODE_SHELL_ENV_FAKE_TOKEN") == null);
+    }
 }
 
 test "settings-02: applySessionEnvToPlan with empty settings and no session is a no-op" {

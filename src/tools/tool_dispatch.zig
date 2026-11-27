@@ -15,6 +15,7 @@ const todo_write = @import("todo_write.zig");
 const mcp_auth = @import("mcp_auth.zig");
 const repl_tool = @import("repl_tool.zig");
 const fs_extra = @import("fs_extra.zig");
+const path_safety = @import("../core/path_safety.zig");
 const git_extra = @import("git_extra.zig");
 const http_tool = @import("http.zig");
 const web_summarize = @import("web_summarize.zig");
@@ -112,6 +113,18 @@ pub const ToolExecutionRequest = struct {
     /// when no schema is active -- StructuredOutput then accepts any object
     /// (passthrough). Borrowed -- the runtime owns the lifetime.
     response_schema: ?[]const u8 = null,
+    /// True when a human was shown this exact call's sensitive path and
+    /// approved it (`agent_tools.pathSafetyGate`). The handler-level
+    /// path-safety floor then steps aside: it exists to catch callers that
+    /// never reached that gate, not to overrule the answer the user gave.
+    ///
+    /// Without this, approving the gate's prompt was followed by
+    /// "...requires explicit user approval" from the handler, so a legitimate
+    /// `Delete(path=".git/index.lock")` could not be completed through the
+    /// tool at all. Defaults false, so every direct caller of `dispatch` (the
+    /// parallel read-only batch, the API server, a future caller) keeps the
+    /// floor it has today.
+    path_safety_approved: bool = false,
 };
 
 const HandlerFn = *const fn (std.mem.Allocator, ?*mcp_client.Client, ToolExecutionRequest) anyerror![]u8;
@@ -119,21 +132,36 @@ const HandlerFn = *const fn (std.mem.Allocator, ?*mcp_client.Client, ToolExecuti
 const DispatchEntry = struct {
     names: []const []const u8,
     handler: HandlerFn,
+    /// True when this handler treats one of `core/sandbox.zig`'s
+    /// `path_arg_keys` values as a filesystem path -- it reads, writes,
+    /// searches, creates or removes what the argument names.
+    ///
+    /// Workspace containment is keyed by dispatch NAME, so a path-bearing
+    /// handler missing from `sandbox.workspacePathRequired` is never handed
+    /// to `validateWorkspacePaths` at all: it is uncontained, silently, with
+    /// no error anywhere to notice. Marking it here is what the test
+    /// "every path-bearing dispatch handler is workspace-contained" checks
+    /// against that list, so adding a handler and forgetting containment is
+    /// a test failure instead of a hole.
+    ///
+    /// Deliberately FALSE where a `path_arg_keys` name means something else:
+    /// `SendMessage(from=, to=)` are agent names, not paths.
+    reads_path: bool = false,
 };
 
 const dispatch_table = [_]DispatchEntry{
     .{ .names = &.{ "shell", "Bash", "bash" }, .handler = handleShell },
-    .{ .names = &.{ "file_read", "Read", "read" }, .handler = handleFileRead },
-    .{ .names = &.{ "file_write", "Write", "write" }, .handler = handleFileWrite },
-    .{ .names = &.{ "file_edit", "Edit", "edit" }, .handler = handleFileEdit },
-    .{ .names = &.{ "MultiEdit", "multi_edit", "file_multi_edit" }, .handler = handleFileMultiEdit },
+    .{ .names = &.{ "file_read", "Read", "read" }, .handler = handleFileRead, .reads_path = true },
+    .{ .names = &.{ "file_write", "Write", "write" }, .handler = handleFileWrite, .reads_path = true },
+    .{ .names = &.{ "file_edit", "Edit", "edit" }, .handler = handleFileEdit, .reads_path = true },
+    .{ .names = &.{ "MultiEdit", "multi_edit", "file_multi_edit" }, .handler = handleFileMultiEdit, .reads_path = true },
     .{ .names = &.{"git_status"}, .handler = handleGitStatus },
     .{ .names = &.{ "git_apply", "GitApply" }, .handler = handleGitApply },
-    .{ .names = &.{ "Glob", "glob" }, .handler = handleGlob },
-    .{ .names = &.{ "Grep", "grep" }, .handler = handleGrep },
+    .{ .names = &.{ "Glob", "glob" }, .handler = handleGlob, .reads_path = true },
+    .{ .names = &.{ "Grep", "grep" }, .handler = handleGrep, .reads_path = true },
     .{ .names = &.{ "WebFetch", "web_fetch" }, .handler = handleWebFetch },
     .{ .names = &.{ "WebSearch", "web_search" }, .handler = handleWebSearch },
-    .{ .names = &.{ "NotebookEdit", "notebook_edit" }, .handler = handleNotebookEdit },
+    .{ .names = &.{ "NotebookEdit", "notebook_edit" }, .handler = handleNotebookEdit, .reads_path = true },
     .{ .names = &.{ "Task", "task" }, .handler = handleTask },
     .{ .names = &.{ "TaskCreate", "task_create" }, .handler = handleTaskCreate },
     // "task_poll" is a legacy dispatch-only alias (never advertised): its
@@ -160,24 +188,24 @@ const dispatch_table = [_]DispatchEntry{
     .{ .names = &.{ "TeamCreate", "team_create" }, .handler = handleTeamCreate },
     .{ .names = &.{ "TeamDelete", "team_delete" }, .handler = handleTeamDelete },
     .{ .names = &.{ "SendMessage", "send_message" }, .handler = handleSendMessage },
-    .{ .names = &.{ "Move", "move" }, .handler = handleMove },
-    .{ .names = &.{ "Copy", "copy" }, .handler = handleCopy },
-    .{ .names = &.{ "Delete", "delete" }, .handler = handleDelete },
-    .{ .names = &.{ "ListDir", "list_dir" }, .handler = handleListDir },
-    .{ .names = &.{ "Stat", "stat" }, .handler = handleStat },
+    .{ .names = &.{ "Move", "move" }, .handler = handleMove, .reads_path = true },
+    .{ .names = &.{ "Copy", "copy" }, .handler = handleCopy, .reads_path = true },
+    .{ .names = &.{ "Delete", "delete" }, .handler = handleDelete, .reads_path = true },
+    .{ .names = &.{ "ListDir", "list_dir" }, .handler = handleListDir, .reads_path = true },
+    .{ .names = &.{ "Stat", "stat" }, .handler = handleStat, .reads_path = true },
     .{ .names = &.{ "RunTests", "run_tests" }, .handler = handleRunTests },
     .{ .names = &.{ "GitCommit", "git_commit" }, .handler = handleGitCommit },
-    .{ .names = &.{ "GitDiff", "git_diff" }, .handler = handleGitDiff },
+    .{ .names = &.{ "GitDiff", "git_diff" }, .handler = handleGitDiff, .reads_path = true },
     .{ .names = &.{ "GitLog", "git_log" }, .handler = handleGitLog },
     .{ .names = &.{ "OpenPR", "open_pr" }, .handler = handleOpenPR },
     .{ .names = &.{ "HttpRequest", "http_request" }, .handler = handleHttpRequest },
-    .{ .names = &.{ "JsonQuery", "json_query" }, .handler = handleJsonQuery },
+    .{ .names = &.{ "JsonQuery", "json_query" }, .handler = handleJsonQuery, .reads_path = true },
     // tools-01: "Agent" is the reference-exact advertised name; "AgentRun"/
     // "agent_run" stay dispatch-only legacy synonyms.
     .{ .names = &.{ "AgentRun", "agent_run", "Agent", "agent" }, .handler = handleAgentRun },
     .{ .names = &.{ "Sleep", "sleep" }, .handler = handleSleep },
-    .{ .names = &.{ "EnterWorktree", "enter_worktree" }, .handler = handleEnterWorktree },
-    .{ .names = &.{ "ExitWorktree", "exit_worktree" }, .handler = handleExitWorktree },
+    .{ .names = &.{ "EnterWorktree", "enter_worktree" }, .handler = handleEnterWorktree, .reads_path = true },
+    .{ .names = &.{ "ExitWorktree", "exit_worktree" }, .handler = handleExitWorktree, .reads_path = true },
     .{ .names = &.{ "mcp_servers_list", "McpServersList" }, .handler = handleMcpServersList },
     .{ .names = &.{ "mcp_tools_list", "McpToolsList" }, .handler = handleMcpToolsList },
     .{ .names = &.{"mcp_invoke"}, .handler = handleMcpInvoke },
@@ -201,19 +229,19 @@ const dispatch_table = [_]DispatchEntry{
     // zcode's file-attachment tool; "Brief"/"brief" stay dispatch-only
     // legacy synonyms for it (they are NOT the reference's SendUserMessage
     // alias -- that's a distinct, unrelated tool, added separately below).
-    .{ .names = &.{ "AttachContext", "attach_context", "Brief", "brief" }, .handler = handleBrief },
+    .{ .names = &.{ "AttachContext", "attach_context", "Brief", "brief" }, .handler = handleBrief, .reads_path = true },
     .{ .names = &.{ "SendUserMessage", "send_user_message" }, .handler = handleSendUserMessage },
     .{ .names = &.{ "Monitor", "monitor" }, .handler = handleMonitor },
     .{ .names = &.{ "ScheduleWakeup", "schedule_wakeup" }, .handler = handleScheduleWakeup },
     .{ .names = &.{ "ListAgents", "list_agents" }, .handler = handleListAgents },
     .{ .names = &.{ "ReportFindings", "report_findings" }, .handler = handleReportFindings },
     .{ .names = &.{ "PushNotification", "push_notification" }, .handler = handlePushNotification },
-    .{ .names = &.{ "SendUserFile", "send_user_file" }, .handler = handleSendUserFile },
+    .{ .names = &.{ "SendUserFile", "send_user_file" }, .handler = handleSendUserFile, .reads_path = true },
     .{ .names = &.{ "EndConversation", "end_conversation" }, .handler = handleEndConversation },
     .{ .names = &.{ "TodoWrite", "todo_write" }, .handler = handleTodoWrite },
     .{ .names = &.{ "McpAuth", "mcp_auth" }, .handler = handleMcpAuth },
     .{ .names = &.{ "REPL", "repl" }, .handler = handleRepl },
-    .{ .names = &.{ "LSP", "lsp" }, .handler = handleLsp },
+    .{ .names = &.{ "LSP", "lsp" }, .handler = handleLsp, .reads_path = true },
     .{ .names = &.{ "CronCreate", "cron_create" }, .handler = handleCronCreate },
     .{ .names = &.{ "CronDelete", "cron_delete" }, .handler = handleCronDelete },
     .{ .names = &.{ "CronList", "cron_list" }, .handler = handleCronList },
@@ -480,7 +508,7 @@ fn handleFileWrite(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: To
         return missingArg(allocator, "path");
     const content = getArg(req.args, "content") orelse return missingArg(allocator, "content");
     const append_mode = parseBool(getArg(req.args, "append") orelse "false");
-    return file_tool.write(allocator, req.cwd, path, content, append_mode) catch |err| switch (err) {
+    return file_tool.writeApproved(allocator, req.cwd, path, content, append_mode, req.path_safety_approved) catch |err| switch (err) {
         error.WriteRequiresPriorRead => std.fmt.allocPrint(
             allocator,
             "write failed: file '{s}' already exists and has not been read yet in this session. Call Read('{s}') first so the tool can verify you're not clobbering external changes. Use append=true to add without reading, or set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check.",
@@ -525,7 +553,7 @@ fn handleFileEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Too
             getArg(req.args, "replace_all") orelse
             "false",
     );
-    return file_tool.edit(allocator, req.cwd, path, find_text, replace_text, replace_all);
+    return file_tool.editApproved(allocator, req.cwd, path, find_text, replace_text, replace_all, req.path_safety_approved);
 }
 
 fn handleFileMultiEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -991,9 +1019,60 @@ fn handleSendMessage(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: 
 
 // --- Filesystem extra handlers ---
 
+/// Bypass-immune path-safety floor for the destructive filesystem tools.
+///
+/// `tools/file.zig` runs `path_safety.check` itself as a hard floor on the
+/// write and edit paths, but Move/Copy/Delete went straight to `fs_extra`
+/// with no check at all, so `Delete(path=".git/config")` succeeded where the
+/// byte-identical `Write` was refused. The gate in `agent_tools.pathSafetyGate`
+/// now covers these tools, but it only guards the gated dispatch path --
+/// anything reaching `dispatch` directly (the parallel read-only batch, the
+/// API server, a future caller) would still skip it. Enforce here too, so the
+/// floor holds no matter which route reached the handler.
+///
+/// `approved` is the verdict the gate already obtained from the user for this
+/// exact call (`ToolExecutionRequest.path_safety_approved`). When it is set
+/// the floor steps aside: it was unconditional, which made the gate's prompt
+/// a lie -- the user approved and dispatch refused anyway ("requires explicit
+/// user approval"), leaving no way to complete a legitimate
+/// `Delete(path=".git/index.lock")`. It is false for every caller that did not
+/// go through the gate, which is the case the floor is actually for.
+///
+/// Returns the refusal string to hand back as the tool result, or null when
+/// every supplied path is safe (or the user approved it).
+fn fsPathSafetyRefusal(allocator: std.mem.Allocator, approved: bool, paths: []const ?[]const u8) !?[]u8 {
+    if (approved) return null;
+    for (paths) |maybe| {
+        const path = maybe orelse continue;
+        const verdict = path_safety.check(path);
+        if (verdict.isSafe()) continue;
+        return switch (verdict) {
+            .safe => unreachable,
+            .dangerous_dir => |dir| try std.fmt.allocPrint(
+                allocator,
+                "error: operation on '{s}' blocked: it is inside the sensitive directory '{s}'. Deleting, moving or overwriting files there (config, hooks, credentials) is a code-execution and exfiltration vector and requires explicit user approval. This guard applies even in bypass/yolo mode.",
+                .{ path, dir },
+            ),
+            .dangerous_file => |f| try std.fmt.allocPrint(
+                allocator,
+                "error: operation on '{s}' blocked: '{s}' is a sensitive file (shell/git/MCP config). Deleting, moving or overwriting it is a code-execution and exfiltration vector and requires explicit user approval. This guard applies even in bypass/yolo mode.",
+                .{ path, f },
+            ),
+            .suspicious_pattern => try std.fmt.allocPrint(
+                allocator,
+                "error: operation on '{s}' blocked: the path contains a suspicious pattern (trailing dot/space, DOS device name, 8.3 short name, three-dot component, or UNC prefix) that could bypass safety checks. It requires explicit user approval.",
+                .{path},
+            ),
+        };
+    }
+    return null;
+}
+
 fn handleMove(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
     const from_path = getArg(req.args, "from") orelse getArg(req.args, "src") orelse return missingArg(allocator, "from");
     const to_path = getArg(req.args, "to") orelse getArg(req.args, "dst") orelse return missingArg(allocator, "to");
+    // Both ends matter: the source is destroyed and the destination overwritten.
+    if (try fsPathSafetyRefusal(allocator, req.path_safety_approved, &.{ from_path, to_path })) |refusal| return refusal;
     return fs_extra.move(allocator, req.cwd, from_path, to_path);
 }
 
@@ -1001,12 +1080,16 @@ fn handleCopy(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExe
     const from_path = getArg(req.args, "from") orelse getArg(req.args, "src") orelse return missingArg(allocator, "from");
     const to_path = getArg(req.args, "to") orelse getArg(req.args, "dst") orelse return missingArg(allocator, "to");
     const recursive = parseBool(getArg(req.args, "recursive") orelse "false");
+    // Only the destination is written, but reading a sensitive source into a
+    // model-visible location is the exfiltration half of the same vector.
+    if (try fsPathSafetyRefusal(allocator, req.path_safety_approved, &.{ from_path, to_path })) |refusal| return refusal;
     return fs_extra.copy(allocator, req.cwd, from_path, to_path, recursive);
 }
 
 fn handleDelete(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
     const path = getArg(req.args, "path") orelse return missingArg(allocator, "path");
     const recursive = parseBool(getArg(req.args, "recursive") orelse "false");
+    if (try fsPathSafetyRefusal(allocator, req.path_safety_approved, &.{path})) |refusal| return refusal;
     return fs_extra.deletePath(allocator, req.cwd, path, recursive);
 }
 
@@ -3096,4 +3179,115 @@ test "Grep rejects an unknown output_mode instead of silently using content" {
         defer testing.allocator.free(ok);
         try testing.expect(std.mem.indexOf(u8, ok, "unknown output_mode") == null);
     }
+}
+test "every path-bearing dispatch handler is workspace-contained" {
+    // The root cause behind security-01/security-03: workspace containment is
+    // keyed by dispatch NAME, so a path-bearing handler that is absent from
+    // `sandbox.workspacePathRequired` is never passed to
+    // `validateWorkspacePaths` at all -- it is uncontained with no error
+    // anywhere. Fixing the instances found by hand (Grep/Glob, then
+    // AttachContext/LSP/JsonQuery/worktrees) does not stop the next handler
+    // reintroducing it, so enumerate the registration table instead.
+    //
+    // EVERY spelling matters: `matchesToolName` is exact, so an alias missing
+    // from the containment list is a live bypass even when its sibling name
+    // is covered.
+    const sandbox = @import("../core/sandbox.zig");
+    for (dispatch_table) |entry| {
+        if (!entry.reads_path) continue;
+        for (entry.names) |name| {
+            if (!sandbox.workspacePathRequired(name)) {
+                std.debug.print(
+                    "dispatch name '{s}' reads a filesystem path argument but is missing from sandbox.workspacePathRequired\n",
+                    .{name},
+                );
+                return error.UncontainedPathBearingTool;
+            }
+        }
+    }
+}
+
+test "the path-bearing marks cover the handlers that actually read a path key" {
+    // The companion to the test above: that one proves every MARKED handler
+    // is contained, this one proves the marks themselves are not quietly
+    // wrong. Spot-check the instances the reviewer found uncontained, so a
+    // future edit cannot silence the enumeration by clearing a flag.
+    const want = [_][]const u8{
+        "AttachContext", "attach_context", "Brief",        "brief",
+        "LSP",           "lsp",            "JsonQuery",    "json_query",
+        "EnterWorktree", "ExitWorktree",   "SendUserFile", "Read",
+        "Grep",          "Glob",
+    };
+    for (want) |name| {
+        var marked = false;
+        for (dispatch_table) |entry| {
+            if (!matchesName(name, entry.names)) continue;
+            marked = entry.reads_path;
+            break;
+        }
+        if (!marked) {
+            std.debug.print("dispatch name '{s}' is no longer marked path-bearing\n", .{name});
+            return error.PathBearingMarkMissing;
+        }
+    }
+
+    // And the deliberate non-marks: `SendMessage(from=, to=)` are agent
+    // names, so marking it would force a bogus containment entry.
+    for (dispatch_table) |entry| {
+        if (matchesName("SendMessage", entry.names)) {
+            try testing.expect(!entry.reads_path);
+        }
+    }
+}
+
+test "destructive fs handlers refuse sensitive paths in every path-bearing argument" {
+    const a = testing.allocator;
+
+    // Delete: the single-path case. `.git/config` is refused for Write by the
+    // floor in tools/file.zig; before this gate the byte-identical Delete
+    // reached fs_extra unchecked.
+    const del = (try fsPathSafetyRefusal(a, false, &.{".git/config"})).?;
+    defer a.free(del);
+    try testing.expect(std.mem.startsWith(u8, del, "error: operation on"));
+    try testing.expect(std.mem.indexOf(u8, del, "even in bypass/yolo mode") != null);
+
+    // Move/Copy hide the dangerous end in `to`/`dst`, which a one-key `path`
+    // probe never reads. Both ends must be inspected.
+    const to_side = (try fsPathSafetyRefusal(a, false, &.{ "notes.txt", "~/.ssh/authorized_keys" })).?;
+    defer a.free(to_side);
+    try testing.expect(std.mem.indexOf(u8, to_side, "authorized_keys") != null);
+
+    const from_side = (try fsPathSafetyRefusal(a, false, &.{ ".git/hooks/pre-commit", "notes.txt" })).?;
+    defer a.free(from_side);
+    try testing.expect(std.mem.indexOf(u8, from_side, "pre-commit") != null);
+
+    // A null argument (an absent optional key) is skipped, not treated as a path.
+    try testing.expect((try fsPathSafetyRefusal(a, false, &.{ "src/main.zig", null })) == null);
+
+    // Ordinary workspace paths stay allowed -- the floor must not over-block.
+    try testing.expect((try fsPathSafetyRefusal(a, false, &.{ "src/a.zig", "src/b.zig" })) == null);
+}
+
+test "an approved path-safety verdict is not then refused by the floor" {
+    // lost-work-05: the floor was unconditional, so the interactive branch of
+    // `agent_tools.pathSafetyGate` was unreachable for Move/Copy/Delete -- the
+    // user was prompted (twice: once by the gate, once by the HIGH tier),
+    // approved, and dispatch refused anyway with a message telling them the
+    // operation "requires explicit user approval". A stale
+    // `Delete(path=".git/index.lock")` could not be completed through the tool
+    // at all. With the gate's verdict threaded in, the floor steps aside.
+    const a = testing.allocator;
+
+    try testing.expect((try fsPathSafetyRefusal(a, true, &.{".git/index.lock"})) == null);
+    try testing.expect((try fsPathSafetyRefusal(a, true, &.{ ".git/config", "notes.txt" })) == null);
+    try testing.expect((try fsPathSafetyRefusal(a, true, &.{ "notes.txt", "~/.ssh/authorized_keys" })) == null);
+
+    // ...and only when it was actually approved. The default is false, which
+    // is what every caller that never reached the gate passes.
+    const unapproved = (try fsPathSafetyRefusal(a, false, &.{".git/index.lock"})).?;
+    defer a.free(unapproved);
+    try testing.expect(std.mem.indexOf(u8, unapproved, "requires explicit user approval") != null);
+
+    const default_request = ToolExecutionRequest{ .name = "Delete", .args = "path=.git/index.lock", .cwd = "." };
+    try testing.expect(!default_request.path_safety_approved);
 }
