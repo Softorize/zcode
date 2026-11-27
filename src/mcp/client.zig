@@ -866,7 +866,6 @@ pub const Client = struct {
         return st.trusted;
     }
 
-
     /// mcp-ide-04: install the run's real interactivity before scoped config is
     /// loaded. `.interactive` means "there is an operator who could be asked".
     /// Writes the SAME field `setConsentContext` does, so the project-approval
