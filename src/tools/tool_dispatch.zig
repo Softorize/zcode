@@ -662,13 +662,17 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
         return missingArg(allocator, "source");
     };
     const cell_type = getArg(req.args, "cell_type") orelse "code";
-    // `cell_id` is the reference's field name; accept as synonym for
-    // `cell_number`. Both are 0-indexed.
-    const cell_number = parseUsize(
+    // `cell_number` is zcode's 0-based position; `cell_id` is the
+    // reference's field, which carries the notebook's OWN nbformat cell
+    // identifier (a string). Both land here, so the value is classified
+    // rather than forced through `parseUsize(..., 0)` -- that fallback
+    // turned `cell_id:"bbb222"` into "cell 0" and destroyed an unrelated
+    // cell while reporting success. An unresolvable target is refused by
+    // notebookEditAt; nothing is written.
+    const target = notebook_tool.CellTarget.parse(
         getArg(req.args, "cell_number") orelse getArg(req.args, "cell_id"),
-        0,
     );
-    return notebook_tool.notebookEditAt(allocator, req.cwd, path, source, cell_type, cell_number, edit_mode);
+    return notebook_tool.notebookEditAt(allocator, req.cwd, path, source, cell_type, target, edit_mode);
 }
 
 // --- Task handlers ---
