@@ -109,6 +109,9 @@ pub const CommandKind = enum {
     mcp_add,
     mcp_remove,
     mcp_test,
+    mcp_approve,
+    mcp_reject,
+    mcp_reset_project_choices,
     mcp_auth_login,
     mcp_auth_status,
     mcp_auth_logout,
@@ -554,6 +557,35 @@ pub const CliOptions = struct {
     respawn_all: bool = false,
 
     _owned_prompt: ?[]u8 = null,
+
+    /// mcp-ide-04: whether this parsed command ends up in the INTERACTIVE
+    /// REPL, i.e. whether there is an operator who could be prompted.
+    ///
+    /// Four commands reach `session_mgmt.runInteractive` /
+    /// `resumeSessionInteractive`, not one: `.repl` (bare `zcode`),
+    /// `.session_continue` (`-c` / `--continue`), `.session_resume` (`-r <id>`,
+    /// `--resume <id>`, `zcode session resume <id>`) and `.attach` (which
+    /// deliberately reuses the `--resume` path). Deriving interactivity from
+    /// `command == .repl` alone marked three of them headless, and the headless
+    /// carve-out is what auto-approves a repo-committed `.mcp.json` server --
+    /// so `git clone untrusted && cd untrusted && zcode --continue` spawned its
+    /// `command`/`args` with the full parent environment, unprompted.
+    ///
+    /// `--print` is the one thing that takes those commands back off the
+    /// interactive path (see the `opts.print` branches in `main.dispatch`).
+    /// Everything else -- every non-session subcommand -- is headless.
+    ///
+    /// Deliberately errs toward `true`: a `.session_resume` that turns out to
+    /// be a background-session resume (`resumeSessionHeadless`) is reported
+    /// interactive here, which only ever leaves an unapproved project server
+    /// pending. That is the fail-closed direction.
+    pub fn entersInteractiveRepl(self: *const CliOptions) bool {
+        if (self.print) return false;
+        return switch (self.command) {
+            .repl, .session_continue, .session_resume, .attach => true,
+            else => false,
+        };
+    }
 
     pub fn deinit(self: *CliOptions, allocator: std.mem.Allocator) void {
         if (self._owned_prompt) |owned| {
@@ -2244,6 +2276,11 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\  remove <name>                          Unregister a server.
                 \\  test <name>                            Handshake check.
                 \\
+                \\Project (.mcp.json) approval:
+                \\  approve <name>                         Allow a pending project server.
+                \\  reject <name>                          Refuse a project server.
+                \\  reset-project-choices                  Forget every approve/reject choice.
+                \\
                 \\Auth (OAuth):
                 \\  auth login <server>                    Start the browser OAuth flow.
                 \\  auth status <server>                   Show stored token state.
@@ -2348,6 +2385,24 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
             if (positional.items.len < 3) return reportUsageError("mcp test", "<name>", "mcp test <name>");
             options.command = .mcp_test;
             options.subject = positional.items[2];
+            return options;
+        }
+        // mcp-ide-04: the operator's approve/reject decision for a project
+        // `.mcp.json` server, and a way to take every such decision back.
+        if (std.mem.eql(u8, positional.items[1], "approve")) {
+            if (positional.items.len < 3) return reportUsageError("mcp approve", "<name>", "mcp approve <name>");
+            options.command = .mcp_approve;
+            options.subject = positional.items[2];
+            return options;
+        }
+        if (std.mem.eql(u8, positional.items[1], "reject")) {
+            if (positional.items.len < 3) return reportUsageError("mcp reject", "<name>", "mcp reject <name>");
+            options.command = .mcp_reject;
+            options.subject = positional.items[2];
+            return options;
+        }
+        if (std.mem.eql(u8, positional.items[1], "reset-project-choices")) {
+            options.command = .mcp_reset_project_choices;
             return options;
         }
         if (std.mem.eql(u8, positional.items[1], "auth")) {
@@ -3551,6 +3606,51 @@ test "sessions-storage-12: --resume <id> --print <prompt> captures the queued pr
     try testing.expect(opts.fork_session);
     try testing.expect(opts.print);
     try testing.expectEqualStrings("third turn", opts.prompt.?);
+}
+
+test "mcp-ide-04: entersInteractiveRepl is true for every command that reaches the REPL" {
+    const allocator = testing.allocator;
+
+    // Every argv below ends up in `session_mgmt.runInteractive` or
+    // `resumeSessionInteractive`, so every one of them has an operator who can
+    // be asked about a repo-committed `.mcp.json` server. Testing
+    // `command == .repl` instead left `-c`, `-r` and `attach` on the headless
+    // auto-approve carve-out.
+    const interactive = [_][]const []const u8{
+        &.{},
+        &.{"-c"},
+        &.{"--continue"},
+        &.{ "-c", "fix", "the", "bug" },
+        &.{ "-r", "abc123" },
+        &.{ "--resume", "abc123" },
+        &.{"--resume=abc123"},
+        &.{ "session", "resume", "abc123" },
+        &.{ "attach", "abc123" },
+    };
+    for (interactive) |argv| {
+        var opts = try parse(allocator, argv);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.entersInteractiveRepl());
+    }
+
+    // `--print` takes the same commands back off the interactive path (see the
+    // `opts.print` branches in `main.dispatch`), and no other subcommand ever
+    // opens the REPL.
+    const headless = [_][]const []const u8{
+        &.{ "-c", "--print", "hello" },
+        &.{ "--continue", "--print", "hello" },
+        &.{ "--resume", "abc123", "--print", "hello" },
+        &.{ "--print", "hello" },
+        &.{ "run", "hello" },
+        &.{ "mcp", "list" },
+        &.{ "session", "list" },
+        &.{"version"},
+    };
+    for (headless) |argv| {
+        var opts = try parse(allocator, argv);
+        defer opts.deinit(allocator);
+        try testing.expect(!opts.entersInteractiveRepl());
+    }
 }
 
 test "parse --resume with session id and no trailing prompt leaves prompt null" {

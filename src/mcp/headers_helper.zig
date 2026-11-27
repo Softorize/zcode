@@ -7,18 +7,23 @@
 //! object, merges the dynamic headers over the static ones (dynamic wins), and
 //! gates project/local helper execution behind a trust check.
 //!
-//! Mirrors the reference behavior described in the phase plan:
-//!   - `headersHelper.ts:32-117` `getMcpHeadersFromHelper`: trust check for
-//!     project/local scope unless non-interactive; run the helper with
-//!     `shell: true`, `timeout: 10000`, and the server-context env vars;
-//!     require exit 0 + non-empty stdout; parse JSON; require a top-level
-//!     object whose values are all strings; on any error return null (do NOT
-//!     block the connection).
-//!   - `headersHelper.ts:125-138` `getMcpServerHeaders`: `{ ...static, ...dynamic }`.
+//! Behavior:
+//!   - trust check for project/local scope (see `helperGatedOff`); run the
+//!     helper through a shell with a 10s timeout and the server-context env
+//!     vars; require exit 0 + non-empty stdout; parse JSON; require a
+//!     top-level object whose values are all strings; on any error return null
+//!     (do NOT block the connection).
+//!   - combined headers are `{ ...static, ...dynamic }` (dynamic wins).
 //!
-//! Key invariant: a helper failure (bad exit, malformed JSON, array/non-string
+//! Key invariant 1: a helper failure (bad exit, malformed JSON, array/non-string
 //! value, timeout, spawn error) NEVER aborts the connection. The function
 //! falls back to the static headers in every failure path.
+//!
+//! Key invariant 2 (mcp-ide-05): a project/local-scope helper is arbitrary
+//! shell code arriving from the checkout, so it runs ONLY for a workspace the
+//! operator has trusted -- or, in a run that cannot prompt, only with an
+//! explicit `ALLOW_UNTRUSTED_ENV` opt-in. Being non-interactive is not by
+//! itself permission to execute it.
 
 const std = @import("std");
 const rt = @import("zcode_runtime");
@@ -49,13 +54,30 @@ fn defaultTrustDenied(server_name: []const u8) bool {
     return false;
 }
 
+/// Environment opt-in for the narrow automation carve-out (see
+/// `Options.allow_untrusted`). Deliberately long and explicit: setting it means
+/// "run shell commands out of whatever `.mcp.json` happens to be in the
+/// checkout", which is only ever defensible in a sandboxed CI job.
+pub const ALLOW_UNTRUSTED_ENV = "ZCODE_MCP_ALLOW_UNTRUSTED_HEADERS_HELPER";
+
 pub const Options = struct {
-    /// Whether the session is interactive. The trust gate only applies in
-    /// interactive mode; non-interactive (CI/automation) runs skip it,
-    /// matching the reference's carve-out.
+    /// Whether the session can interactively prompt the operator. A session
+    /// that CANNOT prompt does not thereby gain permission to run an untrusted
+    /// helper -- see `allow_untrusted`. This flag only narrows the automation
+    /// carve-out; it never opens the gate on its own.
     interactive: bool = true,
-    /// Trust signal. Consulted only for project/local-scope helpers in
-    /// interactive mode. Defaults to "not accepted".
+    /// Directory-trust verdict for the workspace the config was loaded from
+    /// (`core/trust.zig`: the user ran `zcode trust allow` here). This is what
+    /// opens the gate for a project/local-scope helper. Defaults to "not
+    /// trusted".
+    workspace_trusted: bool = false,
+    /// Narrow CI/automation carve-out: run a project/local helper in an
+    /// UNTRUSTED workspace, but only when the run also cannot prompt
+    /// (`interactive == false`). Deny by default; the caller sets this from
+    /// `ALLOW_UNTRUSTED_ENV`.
+    allow_untrusted: bool = false,
+    /// Extra per-server trust signal, consulted alongside `workspace_trusted`.
+    /// Defaults to "not accepted".
     trust_accepted: TrustPredicate = defaultTrustDenied,
 };
 
@@ -95,16 +117,29 @@ pub fn getMcpServerHeaders(
     return mergeHeaders(allocator, cfg.headers, dyn.entries[0..dyn.len]);
 }
 
-/// True when a helper must NOT be executed for trust reasons: project/local
-/// scope, interactive session, and trust not accepted.
+/// True when a helper must NOT be executed for trust reasons.
+///
+/// mcp-ide-05: this used to open the gate whenever the session was
+/// non-interactive, which made the gate unreachable in practice -- a live MCP
+/// connect is never a TUI prompt, so every repo-committed `headersHelper` ran
+/// unprompted on first contact. The decision is now anchored on TRUST, not on
+/// the absence of a TTY:
+///   - user/enterprise/plugin/dynamic scope: never gated (the operator wrote
+///     it, or an admin did);
+///   - project/local scope (`.mcp.json` / `~/.claude.json` project entry, i.e.
+///     possibly attacker-authored and arriving by `git clone`): runs only when
+///     the workspace is trusted, or when the run cannot prompt AND the operator
+///     set `ALLOW_UNTRUSTED_ENV` explicitly.
 fn helperGatedOff(server_name: []const u8, scope: ConfigScope, opts: Options) bool {
     const scoped = switch (scope) {
         .project, .local => true,
         else => false,
     };
     if (!scoped) return false;
-    if (!opts.interactive) return false; // non-interactive carve-out
-    return !opts.trust_accepted(server_name);
+    if (opts.workspace_trusted or opts.trust_accepted(server_name)) return false;
+    // Narrow automation carve-out: no one to ask AND an explicit opt-in.
+    if (!opts.interactive and opts.allow_untrusted) return false;
+    return true;
 }
 
 /// Merge static headers with dynamic headers (dynamic overrides a same-named
@@ -217,11 +252,16 @@ fn runHelper(
         try env_map.put("ZCODE_MCP_SERVER_URL", url);
     }
 
-    // The reference runs the helper with `shell: true`, so a `headersHelper`
-    // string is a shell command line, not an argv. Mirror with `zsh -lc`.
+    // A `headersHelper` is a shell command line, not an argv, so it needs a
+    // shell. Use `/bin/sh -c`, NOT `zsh -lc`: a login shell sources the
+    // operator's rc files into the helper (slow, and it drags their whole
+    // interactive environment into a credential-minting subprocess), and `zsh`
+    // is not guaranteed to exist on a Linux host -- where its absence made the
+    // helper fail silently and fall back to static headers. `/bin/sh` is
+    // POSIX-mandated.
     // `std.process.Child.init` is gone in 0.16; use the one-shot `run`.
     const result = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "zsh", "-lc", helper },
+        .argv = &.{ "/bin/sh", "-c", helper },
         .environ_map = &env_map,
         .stdout_limit = .limited(HELPER_STDOUT_LIMIT),
         .stderr_limit = .limited(HELPER_STDOUT_LIMIT),
@@ -449,7 +489,7 @@ test "getMcpServerHeaders: project helper DOES run when trust accepted (interact
     try testing.expectEqualStrings("abc", headerValue(headers, "X-Token").?);
 }
 
-test "getMcpServerHeaders: project helper runs non-interactively even without trust" {
+test "getMcpServerHeaders: project helper DOES run when the workspace is trusted" {
     const allocator = testing.allocator;
     var cfg = try makeRemoteConfig(
         allocator,
@@ -460,8 +500,114 @@ test "getMcpServerHeaders: project helper runs non-interactively even without tr
     );
     defer cfg.deinit(allocator);
 
-    // Non-interactive bypasses the trust gate (CI/automation carve-out).
+    const headers = try getMcpServerHeaders(allocator, &cfg, .{
+        .interactive = true,
+        .workspace_trusted = true,
+    });
+    defer freeHeaders(allocator, headers);
+
+    try testing.expectEqualStrings("abc", headerValue(headers, "X-Token").?);
+}
+
+test "mcp-ide-05: project helper NOT run non-interactively without the explicit opt-in" {
+    const allocator = testing.allocator;
+    // Regression: a live MCP connect is never a TUI prompt, so the old
+    // `!interactive => run it` carve-out meant a repo-committed `.mcp.json`
+    // got its shell command line executed on first contact, unprompted. A
+    // non-interactive run with an untrusted workspace must NOT run it.
+    var cfg = try makeRemoteConfig(
+        allocator,
+        .project,
+        "https://x.example/mcp",
+        "echo '{\"X-Token\":\"abc\"}'",
+        &.{.{ "X-Static", "s" }},
+    );
+    defer cfg.deinit(allocator);
+
     const headers = try getMcpServerHeaders(allocator, &cfg, .{ .interactive = false });
+    defer freeHeaders(allocator, headers);
+
+    try testing.expect(headerValue(headers, "X-Token") == null);
+    try testing.expectEqual(@as(usize, 1), headers.len);
+    try testing.expectEqualStrings("s", headerValue(headers, "X-Static").?);
+}
+
+test "mcp-ide-05: local-scope helper NOT run non-interactively without the explicit opt-in" {
+    const allocator = testing.allocator;
+    // `local` scope is `~/.claude.json`'s per-project `mcpServers` block: also
+    // keyed on the checkout, so also gated.
+    var cfg = try makeRemoteConfig(
+        allocator,
+        .local,
+        "https://x.example/mcp",
+        "echo '{\"X-Token\":\"abc\"}'",
+        &.{},
+    );
+    defer cfg.deinit(allocator);
+
+    const headers = try getMcpServerHeaders(allocator, &cfg, .{ .interactive = false });
+    defer freeHeaders(allocator, headers);
+
+    try testing.expectEqual(@as(usize, 0), headers.len);
+}
+
+test "getMcpServerHeaders: project helper runs non-interactively WITH the untrusted opt-in" {
+    const allocator = testing.allocator;
+    var cfg = try makeRemoteConfig(
+        allocator,
+        .project,
+        "https://x.example/mcp",
+        "echo '{\"X-Token\":\"abc\"}'",
+        &.{},
+    );
+    defer cfg.deinit(allocator);
+
+    // The narrow CI carve-out: cannot prompt AND the operator opted in.
+    const headers = try getMcpServerHeaders(allocator, &cfg, .{
+        .interactive = false,
+        .allow_untrusted = true,
+    });
+    defer freeHeaders(allocator, headers);
+
+    try testing.expectEqualStrings("abc", headerValue(headers, "X-Token").?);
+}
+
+test "mcp-ide-05: the untrusted opt-in does NOT apply to an interactive run" {
+    const allocator = testing.allocator;
+    // An interactive session has someone to ask, so the env opt-in must not
+    // stand in for a trust decision there.
+    var cfg = try makeRemoteConfig(
+        allocator,
+        .project,
+        "https://x.example/mcp",
+        "echo '{\"X-Token\":\"abc\"}'",
+        &.{},
+    );
+    defer cfg.deinit(allocator);
+
+    const headers = try getMcpServerHeaders(allocator, &cfg, .{
+        .interactive = true,
+        .allow_untrusted = true,
+    });
+    defer freeHeaders(allocator, headers);
+
+    try testing.expectEqual(@as(usize, 0), headers.len);
+}
+
+test "mcp-ide-05: a user-scope helper is never trust-gated" {
+    const allocator = testing.allocator;
+    // The operator wrote `~/.claude.json` / `servers.json` themselves; gating
+    // it would break `mcp add`-registered servers for no security gain.
+    var cfg = try makeRemoteConfig(
+        allocator,
+        .user,
+        "https://x.example/mcp",
+        "echo '{\"X-Token\":\"abc\"}'",
+        &.{},
+    );
+    defer cfg.deinit(allocator);
+
+    const headers = try getMcpServerHeaders(allocator, &cfg, .{ .interactive = true });
     defer freeHeaders(allocator, headers);
 
     try testing.expectEqualStrings("abc", headerValue(headers, "X-Token").?);
