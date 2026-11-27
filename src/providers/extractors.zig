@@ -280,27 +280,76 @@ pub fn parseSseText(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
+/// Upper bound on concurrent tool calls reassembled from one stream. The old
+/// implementation had a fixed 16 slots and SILENTLY dropped call 17 and beyond,
+/// so an over-eager parallel turn lost work with no trace. The list grows on
+/// demand up to this bound, and going over it is logged rather than swallowed.
+const MAX_STREAM_TOOL_CALLS: usize = 128;
+
+/// One tool call being reassembled from stream frames.
+const PendingToolCall = struct {
+    /// The slot the STREAM assigned: OpenAI's `delta.tool_calls[].index`, or
+    /// Anthropic's `content_block` `index`. `null` when a frame carried none,
+    /// in which case arrival order is used as before.
+    index: ?i64,
+    name: []u8,
+    /// The provider's tool-call id (`tool_call_id` / `tool_use.id`), or "" when
+    /// the stream did not supply one. Carried so a correct tool-role reply can
+    /// be built; the old code read only `name` and `arguments`.
+    id: []u8,
+    args: std_io.StringBuilder,
+    /// Set when an argument append failed (OOM). A half-written `args` string
+    /// is NOT safe to pass on: `parse_json.parseArgumentsField` falls back to
+    /// treating unparseable args as a raw key=value blob, so a truncated call
+    /// would be dispatched with silently wrong arguments. One failed slot
+    /// therefore discards the whole batch -- the turn then looks like "no tool
+    /// calls", which the agent loop already handles visibly.
+    args_failed: bool,
+};
+
 /// Extract tool calls from raw SSE event data. Handles both:
 /// - Anthropic: content_block_start(tool_use) + input_json_delta events
 /// - OpenAI: delta.tool_calls with accumulated function.arguments
 ///
-/// Returns a JSON array string like `[{"name":"Read","args":"{...}"}]`
-/// or empty string if no tool calls found.
+/// Returns a JSON array string like
+/// `[{"name":"Read","id":"toolu_1","args":"{...}"}]`, or an empty string when
+/// the stream carried no tool calls.
+///
+/// Slots are keyed on the index the stream supplies, NOT on arrival order.
+/// OpenAI names a call only in its first chunk and then interleaves argument
+/// fragments for indices 0, 1, 2...; appending every fragment to the
+/// most-recently-named call (what this did before) concatenated index 0's later
+/// fragments onto index 1, producing two malformed argument strings for any
+/// turn with parallel tool calls. Anthropic blocks happen to arrive
+/// sequentially, so they were unaffected in practice -- they are keyed by index
+/// here too, rather than relying on that.
 pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
-    // Track up to 16 concurrent tool calls
-    var names: [16][]u8 = undefined; // owned dupes, not arena-borrowed
-    var names_owned: usize = 0;
-    var args_bufs: [16]std_io.StringBuilder = undefined;
-    var tool_count: usize = 0;
-
-    // Initialize args buffers
-    for (&args_bufs) |*buf| {
-        buf.* = std_io.StringBuilder.init(allocator);
-    }
+    var calls: std.ArrayList(PendingToolCall) = .empty;
     defer {
-        for (args_bufs[0..tool_count]) |*buf| buf.deinit();
-        for (names[0..names_owned]) |n| allocator.free(n);
+        for (calls.items) |*c| {
+            allocator.free(c.name);
+            allocator.free(c.id);
+            c.args.deinit();
+        }
+        calls.deinit(allocator);
     }
+    var over_cap = false;
+
+    // Find (or create) the accumulator for a stream-supplied index. A null
+    // index means "the frame did not say", which falls back to the most recent
+    // slot for a delta and to a fresh slot for a start.
+    const Slots = struct {
+        fn find(list: *std.ArrayList(PendingToolCall), index: ?i64) ?*PendingToolCall {
+            if (index) |want| {
+                for (list.items) |*c| {
+                    if (c.index != null and c.index.? == want) return c;
+                }
+                return null;
+            }
+            if (list.items.len == 0) return null;
+            return &list.items[list.items.len - 1];
+        }
+    };
 
     // Single arena for all JSON parsing -- previous version created one
     // per SSE line which was wasteful on streams with hundreds of lines.
@@ -321,6 +370,8 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
         defer parsed.deinit();
         const obj = if (parsed.value == .object) parsed.value.object else continue;
 
+        const frame_index = getIntegerField(obj, "index");
+
         // Anthropic: content_block_start with tool_use
         if (obj.get("type")) |typ| {
             if (typ == .string and std.mem.eql(u8, typ.string, "content_block_start")) {
@@ -329,10 +380,14 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
                         if (cb.object.get("type")) |cbt| {
                             if (cbt == .string and std.mem.eql(u8, cbt.string, "tool_use")) {
                                 if (cb.object.get("name")) |name_val| {
-                                    if (name_val == .string and tool_count < names.len) {
-                                        names[tool_count] = allocator.dupe(u8, name_val.string) catch continue;
-                                        names_owned = tool_count + 1;
-                                        tool_count += 1;
+                                    if (name_val == .string) {
+                                        const id_str: []const u8 = if (cb.object.get("id")) |iv|
+                                            (if (iv == .string) iv.string else "")
+                                        else
+                                            "";
+                                        if (!openSlot(allocator, &calls, frame_index, name_val.string, id_str)) {
+                                            over_cap = true;
+                                        }
                                     }
                                 }
                             }
@@ -347,8 +402,12 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
                         if (delta.object.get("type")) |dt| {
                             if (dt == .string and std.mem.eql(u8, dt.string, "input_json_delta")) {
                                 if (delta.object.get("partial_json")) |pj| {
-                                    if (pj == .string and tool_count > 0) {
-                                        args_bufs[tool_count - 1].appendSlice(pj.string) catch {};
+                                    if (pj == .string) {
+                                        if (Slots.find(&calls, frame_index)) |slot| {
+                                            slot.args.appendSlice(pj.string) catch {
+                                                slot.args_failed = true;
+                                            };
+                                        }
                                     }
                                 }
                             }
@@ -369,19 +428,30 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
                                 if (tc == .array) {
                                     for (tc.array.items) |tc_item| {
                                         if (tc_item != .object) continue;
-                                        // New tool call
+                                        // Per-entry index, not the frame's: one
+                                        // chunk can carry fragments for several
+                                        // parallel calls at once.
+                                        const item_index = getIntegerField(tc_item.object, "index") orelse frame_index;
+                                        const item_id: []const u8 = if (tc_item.object.get("id")) |iv|
+                                            (if (iv == .string) iv.string else "")
+                                        else
+                                            "";
                                         if (tc_item.object.get("function")) |func| {
                                             if (func == .object) {
                                                 if (func.object.get("name")) |name_val| {
-                                                    if (name_val == .string and tool_count < names.len) {
-                                                        names[tool_count] = allocator.dupe(u8, name_val.string) catch continue;
-                                                        names_owned = tool_count + 1;
-                                                        tool_count += 1;
+                                                    if (name_val == .string and name_val.string.len > 0) {
+                                                        if (!openSlot(allocator, &calls, item_index, name_val.string, item_id)) {
+                                                            over_cap = true;
+                                                        }
                                                     }
                                                 }
                                                 if (func.object.get("arguments")) |args_val| {
-                                                    if (args_val == .string and tool_count > 0) {
-                                                        args_bufs[tool_count - 1].appendSlice(args_val.string) catch {};
+                                                    if (args_val == .string) {
+                                                        if (Slots.find(&calls, item_index)) |slot| {
+                                                            slot.args.appendSlice(args_val.string) catch {
+                                                                slot.args_failed = true;
+                                                            };
+                                                        }
                                                     }
                                                 }
                                             }
@@ -396,21 +466,87 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
         }
     }
 
-    if (tool_count == 0) return allocator.dupe(u8, "") catch "";
+    if (over_cap) {
+        std.log.warn("provider stream carried more than {d} tool calls; the extras were dropped", .{MAX_STREAM_TOOL_CALLS});
+    }
+    if (calls.items.len == 0) return allocator.dupe(u8, "") catch "";
+    for (calls.items) |c| {
+        if (c.args_failed) {
+            // Fail closed: see PendingToolCall.args_failed.
+            std.log.warn("tool-call argument reassembly ran out of memory; dropping this turn's tool calls rather than dispatching truncated arguments", .{});
+            return allocator.dupe(u8, "") catch "";
+        }
+    }
 
     // Build the tool_calls JSON array
     var out = std_io.StringBuilder.init(allocator);
     out.writer().writeByte('[') catch return allocator.dupe(u8, "") catch "";
-    for (names[0..tool_count], 0..) |name, i| {
+    for (calls.items, 0..) |c, i| {
         if (i > 0) out.writer().writeAll(",") catch {};
         out.writer().writeAll("{\"name\":\"") catch {};
-        writeJsonEscapedString(&out, name);
+        writeJsonEscapedString(&out, c.name);
+        if (c.id.len > 0) {
+            out.writer().writeAll("\",\"id\":\"") catch {};
+            writeJsonEscapedString(&out, c.id);
+        }
         out.writer().writeAll("\",\"args\":\"") catch {};
-        writeJsonEscapedString(&out, args_bufs[i].items());
+        writeJsonEscapedString(&out, c.args.items());
         out.writer().writeAll("\"}") catch {};
     }
     out.writer().writeByte(']') catch {};
     return out.toOwnedSlice() catch allocator.dupe(u8, "") catch "";
+}
+
+/// Start (or complete) the slot for `index`. A slot already opened at that
+/// index keeps its accumulated arguments and only fills in a name/id it did not
+/// have -- OpenAI can send the id in one chunk and the name in the next.
+/// Returns false only when the per-stream cap is already full.
+fn openSlot(
+    allocator: std.mem.Allocator,
+    calls: *std.ArrayList(PendingToolCall),
+    index: ?i64,
+    name: []const u8,
+    id: []const u8,
+) bool {
+    if (index) |want| {
+        for (calls.items) |*c| {
+            if (c.index != null and c.index.? == want) {
+                if (c.name.len == 0 and name.len > 0) {
+                    c.name = allocator.dupe(u8, name) catch c.name;
+                }
+                if (c.id.len == 0 and id.len > 0) {
+                    c.id = allocator.dupe(u8, id) catch c.id;
+                }
+                return true;
+            }
+        }
+    }
+    if (calls.items.len >= MAX_STREAM_TOOL_CALLS) return false;
+    const name_owned = allocator.dupe(u8, name) catch return true;
+    const id_owned = allocator.dupe(u8, id) catch {
+        allocator.free(name_owned);
+        return true;
+    };
+    calls.append(allocator, .{
+        .index = index,
+        .name = name_owned,
+        .id = id_owned,
+        .args = std_io.StringBuilder.init(allocator),
+        .args_failed = false,
+    }) catch {
+        allocator.free(name_owned);
+        allocator.free(id_owned);
+    };
+    return true;
+}
+
+fn getIntegerField(obj: std.json.ObjectMap, key: []const u8) ?i64 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |n| n,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
+        else => null,
+    };
 }
 
 /// Classify one SSE `data:` payload as a provider error frame, returning the
@@ -1031,6 +1167,70 @@ test "parseSseText returns empty for json payloads without extractable text" {
     defer allocator.free(parsed);
 
     try testing.expectEqualStrings("", parsed);
+}
+
+test "parseSseToolCalls keys parallel OpenAI tool calls on the stream index" {
+    // The regression: argument fragments were appended to the most recently
+    // NAMED call, and OpenAI names a call only in its first chunk and then
+    // interleaves fragments for indices 0, 1, 2... So index 0's later
+    // fragments landed in index 1's buffer and BOTH calls came out with
+    // malformed arguments -- then got dispatched, because
+    // parse_json.parseArgumentsField falls back to treating unparseable args
+    // as a raw key=value blob rather than refusing them.
+    const allocator = testing.allocator;
+    const raw =
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"Read\",\"arguments\":\"\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"Bash\",\"arguments\":\"\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"file_path\\\":\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"/tmp/a.zig\\\"}\"}}]}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n" ++
+        "data: [DONE]\n";
+
+    const out = parseSseToolCalls(allocator, raw);
+    defer allocator.free(out);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.array.items;
+    try testing.expectEqual(@as(usize, 2), arr.len);
+
+    try testing.expectEqualStrings("Read", arr[0].object.get("name").?.string);
+    try testing.expectEqualStrings("call_a", arr[0].object.get("id").?.string);
+    // Each call's fragments stayed in its own slot: complete, parseable JSON.
+    try testing.expectEqualStrings("{\"file_path\":\"/tmp/a.zig\"}", arr[0].object.get("args").?.string);
+
+    try testing.expectEqualStrings("Bash", arr[1].object.get("name").?.string);
+    try testing.expectEqualStrings("call_b", arr[1].object.get("id").?.string);
+    try testing.expectEqualStrings("{\"command\":\"ls\"}", arr[1].object.get("args").?.string);
+}
+
+test "parseSseToolCalls reassembles Anthropic tool_use blocks by index" {
+    const allocator = testing.allocator;
+    const raw =
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"Read\",\"input\":{}}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\"}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"/tmp/x.zig\\\"}\"}}\n" ++
+        "data: {\"type\":\"message_stop\"}\n";
+
+    const out = parseSseToolCalls(allocator, raw);
+    defer allocator.free(out);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.array.items;
+    try testing.expectEqual(@as(usize, 1), arr.len);
+    try testing.expectEqualStrings("Read", arr[0].object.get("name").?.string);
+    try testing.expectEqualStrings("toolu_01", arr[0].object.get("id").?.string);
+    try testing.expectEqualStrings("{\"file_path\":\"/tmp/x.zig\"}", arr[0].object.get("args").?.string);
+}
+
+test "parseSseToolCalls returns nothing for a stream with no tool calls" {
+    const allocator = testing.allocator;
+    const out = parseSseToolCalls(allocator, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\ndata: [DONE]\n");
+    defer allocator.free(out);
+    try testing.expectEqualStrings("", out);
 }
 
 test "parseSseText surfaces a mid-stream Anthropic error frame as ServerOverloaded" {
