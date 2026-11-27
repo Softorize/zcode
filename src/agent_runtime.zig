@@ -226,6 +226,14 @@ pub const TerminalReason = enum {
     max_budget_usd,
     max_structured_output_retries,
     aborted,
+    /// cli-headless-01: the turn ended because the provider/model call failed
+    /// hard (missing credentials, auth rejected, connection refused, ...).
+    /// The human-readable "Model error: ..." text still lands in `final_text`
+    /// -- this is the machine-readable signal that that text is a FAILURE and
+    /// not an assistant answer, which is what lets a headless `result`
+    /// message report `is_error:true` and the process exit non-zero instead
+    /// of telling CI the run succeeded.
+    api_error,
 };
 
 pub const TurnResult = struct {
@@ -326,6 +334,12 @@ pub const OneShotOutput = struct {
     /// is ever built -- see `sdk_headless.removeSessionArtifacts`. Callers
     /// that don't need it still own it and must free it like `body`.
     session_id: []u8,
+    /// cli-headless-01: why the turn ended, carried out of the runtime the
+    /// same way `strict_violation` is. The LEGACY `--print`/`run`/`exec`
+    /// paths emit no SDK `result` message, so this is the only thing that
+    /// tells their caller whether `body` is an answer or a failure -- and
+    /// the only thing main.zig can derive a non-zero exit code from.
+    terminal_reason: TerminalReason = .completed,
 };
 
 pub const TokenStatus = struct {
@@ -2507,6 +2521,11 @@ pub const AgentRuntime = struct {
                     // Phase 22 (agent-loop-deep-12): mark this as an API-error stop so
                     // the turn-end Stop hook is skipped (death-spiral guard).
                     api_error_break = true;
+                    // cli-headless-01: and record it in the machine-readable
+                    // terminal reason, so the headless `result` message can
+                    // report this as an error instead of an ordinary turn
+                    // whose answer happens to begin "Model error:".
+                    terminal_reason = .api_error;
                     break;
                 };
                 defer self.allocator.free(response.raw);

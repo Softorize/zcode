@@ -490,6 +490,39 @@ pub fn runEvent(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
     return run(allocator, ctx);
 }
 
+/// cli-headless-07: what an observer is told about one dispatched hook event.
+/// Borrowed for the duration of the callback only.
+pub const EventObservation = struct {
+    event: HookEvent,
+    tool_name: []const u8,
+    /// True when at least one configured hook actually ran for the event.
+    ran: bool,
+    /// True when a hook blocked the turn.
+    blocked: bool,
+};
+
+/// cli-headless-07 (`--include-hook-events`): an optional process-wide
+/// observer notified once per dispatched hook event. Installed by
+/// sdk/headless.zig for the duration of a headless turn so a stream-json run
+/// can emit a real `system`/`hook_event` line per hook that fired -- the flag
+/// was documented in `--help`, parsed, and then read by nothing at all.
+///
+/// Single transitional global, deliberately matching the existing
+/// `providers/common.setGlobalRetryStatusCallback` pattern, rather than
+/// threading an observer parameter through every lifecycle hook call site in
+/// the tree. Null (the default) means nothing observes and dispatch behaves
+/// exactly as before.
+pub const EventObserver = struct {
+    ctx: *anyopaque,
+    onEvent: *const fn (ctx: *anyopaque, obs: EventObservation) void,
+};
+
+var event_observer: ?EventObserver = null;
+
+pub fn setEventObserver(observer: ?EventObserver) void {
+    event_observer = observer;
+}
+
 /// Outcome of a `TaskCreated` hook gate (swarm-tasks-15). `blocked` is true when
 /// a configured TaskCreated hook returned a blocking error (exit 2 or a
 /// `decision:"block"` stdout); `message` is the owned block reason (empty when
@@ -553,7 +586,22 @@ pub fn runTaskCompletedHook(allocator: std.mem.Allocator, cwd: []const u8, task_
     result.deinit(allocator);
 }
 
+/// Dispatch one hook event, then notify the `--include-hook-events` observer
+/// (cli-headless-07) with what happened. The dispatch itself is unchanged --
+/// `runDispatch` below is the original body -- so an error path reports
+/// nothing and behaves exactly as it did before.
 pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
+    const result = try runDispatch(allocator, ctx);
+    if (event_observer) |obs| obs.onEvent(obs.ctx, .{
+        .event = ctx.event,
+        .tool_name = ctx.tool_name,
+        .ran = result.ran,
+        .blocked = result.blocked,
+    });
+    return result;
+}
+
+fn runDispatch(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
     const hooks = try list(allocator, ctx.cwd);
     defer freeList(allocator, hooks);
 
@@ -2059,6 +2107,62 @@ test "Task 5: command hook sees CLAUDE_PROJECT_DIR resolved to the repo root" {
     const expect_line = try std.fmt.allocPrint(alloc, "PROJECTDIR={s}", .{cwd});
     defer alloc.free(expect_line);
     try testing.expect(std.mem.indexOf(u8, result.output, expect_line) != null);
+}
+
+test "cli-headless-07: setEventObserver is notified for every dispatched hook event" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"true"}]}]}}
+    );
+
+    const Spy = struct {
+        var seen: usize = 0;
+        var last_event: HookEvent = .stop;
+        var last_tool: [64]u8 = undefined;
+        var last_tool_len: usize = 0;
+        var last_ran: bool = false;
+
+        fn onEvent(ctx: *anyopaque, obs: EventObservation) void {
+            _ = ctx;
+            seen += 1;
+            last_event = obs.event;
+            last_ran = obs.ran;
+            last_tool_len = @min(obs.tool_name.len, last_tool.len);
+            @memcpy(last_tool[0..last_tool_len], obs.tool_name[0..last_tool_len]);
+        }
+    };
+    Spy.seen = 0;
+
+    var sink: u8 = 0;
+    setEventObserver(.{ .ctx = @ptrCast(&sink), .onEvent = Spy.onEvent });
+    defer setEventObserver(null);
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+
+    try testing.expectEqual(@as(usize, 1), Spy.seen);
+    try testing.expectEqual(HookEvent.pre_tool_use, Spy.last_event);
+    try testing.expectEqualStrings("Read", Spy.last_tool[0..Spy.last_tool_len]);
+    try testing.expect(Spy.last_ran);
+
+    // Clearing it really clears it: the next dispatch notifies nobody.
+    setEventObserver(null);
+    var second = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer second.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), Spy.seen);
 }
 
 test "Task 5: CLAUDE_ENV_FILE exports written by a hook reach the session env" {
