@@ -55,6 +55,12 @@ pub const DiscoveryCache = struct {
     cwd: []u8 = &.{},
     fingerprint: u64 = 0,
     axis_epoch: u64 = 0,
+    /// Hash of the `target_paths` set the cached entries were computed
+    /// under. The conditional `.claude/rules/*.md` gate is a function of
+    /// that set, so a cache keyed only on cwd + stat fingerprint would
+    /// keep serving a path-scoped rule's include/exclude decision from a
+    /// turn whose edited-file set was different.
+    targets_hash: u64 = 0,
     entries: []types.InstructionEntry = &.{},
     hits: u64 = 0,
     misses: u64 = 0,
@@ -80,8 +86,21 @@ pub const DiscoveryCache = struct {
         }
         self.fingerprint = 0;
         self.axis_epoch = 0;
+        self.targets_hash = 0;
     }
 };
+
+/// Order-sensitive hash of a `target_paths` set, used as part of the
+/// discovery cache key. Order-sensitive is fine: the producer builds the
+/// set deterministically (cwd first, then the session's file focus).
+fn hashTargets(targets: []const []const u8) u64 {
+    var h = std.hash.Wyhash.init(0x7a_c0_de);
+    for (targets) |t| {
+        h.update(t);
+        h.update(&[_]u8{0});
+    }
+    return h.final();
+}
 
 const candidates = [_]Candidate{
     .{ .name = primary_instruction_name, .precedence = 100 },
@@ -123,6 +142,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         if (cache.has_entry and
             cache.fingerprint == fp and
             cache.axis_epoch == opts.axis_epoch and
+            cache.targets_hash == hashTargets(opts.target_paths) and
             std.mem.eql(u8, cache.cwd, key))
         {
             cache.hits += 1;
@@ -236,7 +256,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         const cwd_abs_opt = toAbsolutePath(allocator, cwd) catch null;
         defer if (cwd_abs_opt) |p| allocator.free(p);
         const key = if (cwd_abs_opt) |p| p else cwd;
-        cacheStore(cache, key, fp_post, opts.axis_epoch, list.items) catch |err| {
+        cacheStore(cache, key, fp_post, opts.axis_epoch, hashTargets(opts.target_paths), list.items) catch |err| {
             std.log.warn("instructions cache store failed: {s}", .{@errorName(err)});
         };
     }
@@ -1385,6 +1405,7 @@ fn cacheStore(
     cwd_abs: []const u8,
     fingerprint: u64,
     axis_epoch: u64,
+    targets_hash: u64,
     entries: []const types.InstructionEntry,
 ) !void {
     // Reset any previous content under the cache's allocator.
@@ -1396,6 +1417,7 @@ fn cacheStore(
     cache.entries = cached_entries;
     cache.fingerprint = fingerprint;
     cache.axis_epoch = axis_epoch;
+    cache.targets_hash = targets_hash;
     cache.has_entry = true;
 }
 
