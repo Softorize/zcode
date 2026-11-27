@@ -79,6 +79,11 @@ An unknown profile name is refused outright (`unknown sandbox profile`), not
 treated as permissive. `-y` / `--yolo` bypasses the sandbox entirely, which is
 equivalent to `danger-full-access`.
 
+`sandbox = "none"` is also accepted by config validation, but it is not one of
+the four profiles the authorizer implements, so it lands in that
+unknown-profile branch and every tool call is refused. Use
+`danger-full-access` if no sandbox is what you want.
+
 `--cwd <path>` sets the workspace root and `--add-dir <dir>` (repeatable) adds
 further directories tools may reach.
 
