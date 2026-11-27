@@ -4,6 +4,9 @@ const std_io = @import("core/std_io.zig");
 const rt = @import("zcode_runtime");
 const build_options = @import("build_options");
 const log_runtime = @import("core/log_runtime.zig");
+const term_restore = @import("core/term_restore.zig");
+const streaming_child = @import("core/streaming_child.zig");
+const http_common = @import("providers/common.zig");
 
 /// Install our runtime-configurable log function so `--log-level`
 /// and `--log-format` can redirect std.log output at startup without
@@ -373,22 +376,57 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     if (@import("builtin").os.tag == .windows) {
         std.process.exit(128);
     }
-    // Only emit ANSI restore when stderr is a real terminal. Emitting
-    // escape codes to a CI log or file would pollute the record with
-    // garbage that looks like output corruption on re-read.
-    // 0.16 dropped std.posix.isatty; call libc directly (we link libc).
-    if (std.c.isatty(std.posix.STDERR_FILENO) != 0) {
-        const restore = "\x1b[?25h" ++ // show cursor
-            "\x1b[0m" ++ // reset attributes
-            "\x1b[?1049l"; // leave alt screen
-        _ = std.c.write(std.posix.STDERR_FILENO, restore.ptr, restore.len);
-    }
+    // reliability-03: the full restore -- `tcsetattr` back to the saved
+    // termios plus the reset string for mouse reporting, bracketed paste,
+    // the alt screen, the cursor, SGR attributes and the Kitty keyboard
+    // protocol. It used to emit only cursor/attributes/alt-screen, which
+    // left the inheriting shell with ECHO and ICANON off. Everything
+    // `term_restore.restore` does is async-signal-safe (tcsetattr + write)
+    // and it is a no-op when stderr/stdout is not a tty, so a CI log never
+    // gets escape garbage.
+    term_restore.restore();
+    // A Ctrl+C that lands during a tool call leaves the tracked child (the
+    // shell/curl this process spawned) running once we exit; SIGTERM it on
+    // the way out. `kill` is async-signal-safe. The MCP/LSP registries are
+    // NOT reachable from here (draining them allocates), so long-lived
+    // stdio servers are still re-parented to init on a hard signal.
+    http_common.killActiveChild();
+    // Same for a shell tool / `!cmd` child: it runs in its own process group
+    // (so a cancel can take its whole tree down), which also means the tty's
+    // Ctrl+C never reaches it. Take the group with us.
+    streaming_child.killActiveGroup();
     // Exit via the default signal action would be cleaner (preserves
     // WIFSIGNALED for parent shells), but that requires un-installing
     // the handler and re-raising - enough complexity that a direct
     // exit with the conventional code is preferable here.
     std.process.exit(@intCast(128 + @as(u8, @intCast(@backingInt(signo) & 0xff))));
 }
+
+/// reliability-03: a crash is the worst case for terminal state -- `defer`s do
+/// not run, so nothing un-does raw mode. Restore first, then hand over to the
+/// default fault handler so the trace / core dump is unchanged. Installed with
+/// `SA_RESETHAND`, so if restoring itself faults the second fault takes the
+/// default action instead of looping.
+fn restoreTermAndReraise(signo: std.posix.SIG) callconv(.c) void {
+    term_restore.restore();
+    if (@import("builtin").os.tag != .windows) {
+        // The handler is one-shot (SA_RESETHAND), so re-raising now runs the
+        // default action: the process dies with the right WIFSIGNALED status
+        // and the OS writes the core dump it would have written anyway.
+        std.posix.raise(signo) catch {};
+    }
+    std.process.exit(@intCast(128 + @as(u8, @intCast(@backingInt(signo) & 0xff))));
+}
+
+/// reliability-03: a Zig panic also skips every `defer`. Put the terminal back
+/// before the default panic handler prints the trace, so the trace is readable
+/// and the shell that gets the tty afterwards is usable.
+fn restoreTermAndPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    term_restore.restore();
+    std.debug.defaultPanic(msg, first_trace_addr);
+}
+
+pub const panic = std.debug.FullPanic(restoreTermAndPanic);
 
 fn installInterruptHandlers() void {
     if (@import("builtin").os.tag == .windows) return;
@@ -415,6 +453,27 @@ fn installInterruptHandlers() void {
     // Route to restoreTermAndExit so a Ctrl+\ on a stuck REPL
     // leaves the terminal in a usable state.
     std.posix.sigaction(std.posix.SIG.QUIT, &act, null);
+
+    // reliability-03: the fault signals. Nothing used to cover an abnormal
+    // exit at all -- a SIGSEGV/SIGBUS/SIGILL/SIGABRT/SIGFPE inside a
+    // fullscreen session wrecked the terminal with no restore whatsoever.
+    // SA_RESETHAND makes each one-shot: the handler restores the terminal and
+    // re-raises, so the default action (core dump, correct exit status) still
+    // happens and a fault *inside* the handler cannot loop.
+    const fault_act = std.posix.Sigaction{
+        .handler = .{ .handler = restoreTermAndReraise },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESETHAND,
+    };
+    for ([_]std.posix.SIG{
+        std.posix.SIG.SEGV,
+        std.posix.SIG.BUS,
+        std.posix.SIG.ILL,
+        std.posix.SIG.ABRT,
+        std.posix.SIG.FPE,
+    }) |signo| {
+        std.posix.sigaction(signo, &fault_act, null);
+    }
 }
 
 /// cli-flags-06: read every `--mcp-config <configs...>` entry (each already

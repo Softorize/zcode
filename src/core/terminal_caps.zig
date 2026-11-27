@@ -323,7 +323,77 @@ pub fn render(allocator: std.mem.Allocator) ![]u8 {
         try w.writeAll("note: file:line links will render as plain text here. `/files` still copies paths.\n");
     }
 
+    try writeNewlineKeySetup(w, term_program, supportsExtendedKeys());
+
     return out.toOwnedSlice();
+}
+
+/// repl-slash-02: `/terminal-setup` used to print a capability report and
+/// nothing else, so a user whose terminal cannot send Shift+Enter had no way
+/// to find out which key inserts a newline. Report the keys that always work,
+/// and -- for the terminals that need a config entry for Shift+Enter -- the
+/// exact snippet to paste, naming the file. We deliberately do not edit the
+/// user's editor/terminal config from a REPL command; the snippet is printed
+/// so the change stays theirs.
+fn writeNewlineKeySetup(w: anytype, term_program: []const u8, extended: bool) !void {
+    try w.writeAll("\nnewline keys (multiline compose)\n");
+    try w.writeAll("  Ctrl+J          always works -- no terminal configuration needed\n");
+    try w.writeAll("  \\ then Enter    always works -- the trailing backslash becomes a newline\n");
+    try w.writeAll("  Option/Alt+Enter works wherever the terminal sends ESC+CR\n");
+    try w.writeAll("  Shift+Enter     needs a terminal that reports modified Enter (see below)\n");
+
+    if (extended) {
+        try w.print(
+            "\nShift+Enter: {s} reports modified keys, so it already works here.\n",
+            .{if (term_program.len > 0 and !std.mem.eql(u8, term_program, "(none)")) term_program else "this terminal"},
+        );
+        return;
+    }
+
+    try w.writeAll("\nShift+Enter: this terminal does not report modified Enter. To enable it:\n");
+    if (std.ascii.eqlIgnoreCase(term_program, "vscode") or
+        std.ascii.eqlIgnoreCase(term_program, "cursor") or
+        std.ascii.eqlIgnoreCase(term_program, "windsurf"))
+    {
+        try w.writeAll(
+            \\  add to keybindings.json (Preferences: Open Keyboard Shortcuts (JSON)):
+            \\    {
+            \\      "key": "shift+enter",
+            \\      "command": "workbench.action.terminal.sendSequence",
+            \\      "args": { "text": "\u001b\r" },
+            \\      "when": "terminalFocus"
+            \\    }
+            \\
+        );
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(term_program, "Apple_Terminal")) {
+        try w.writeAll(
+            \\  Terminal.app has no modified-Enter reporting. Settings > Profiles >
+            \\  Keyboard > + and map shift-Enter to the escape sequence \033\r,
+            \\  or just use Ctrl+J.
+            \\
+        );
+        return;
+    }
+    if (std.mem.indexOf(u8, term_program, "Alacritty") != null or
+        std.ascii.eqlIgnoreCase(term_program, "alacritty"))
+    {
+        try w.writeAll(
+            \\  add to ~/.config/alacritty/alacritty.toml:
+            \\    [[keyboard.bindings]]
+            \\    key = "Enter"
+            \\    mods = "Shift"
+            \\    chars = "\u001b\r"
+            \\
+        );
+        return;
+    }
+    try w.writeAll(
+        \\  map Shift+Enter to the escape sequence ESC CR (\033\r) in your
+        \\  terminal's key bindings, or use Ctrl+J, which needs no setup.
+        \\
+    );
 }
 
 fn bool_str(b: bool) []const u8 {
@@ -509,4 +579,24 @@ test "semverGte: major/minor/patch ordering" {
     try std.testing.expect(!semverGte("3.6.5+build", 3, 6, 6));
     // Skips a non-digit prefix.
     try std.testing.expect(semverGte("v1.2.0", 1, 2, 0));
+}
+
+test "repl-slash-02: /terminal-setup tells the user which keys insert a newline" {
+    var out = std_io.StringBuilder.init(std.testing.allocator);
+    defer out.deinit();
+    try writeNewlineKeySetup(out.writer(), "(none)", false);
+    const text = out.items();
+    // The two keys that need no terminal support at all must both be named.
+    try std.testing.expect(std.mem.indexOf(u8, text, "Ctrl+J") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Enter") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Option/Alt+Enter") != null);
+}
+
+test "repl-slash-02: /terminal-setup prints the VS Code sendSequence snippet" {
+    var out = std_io.StringBuilder.init(std.testing.allocator);
+    defer out.deinit();
+    try writeNewlineKeySetup(out.writer(), "vscode", false);
+    const text = out.items();
+    try std.testing.expect(std.mem.indexOf(u8, text, "keybindings.json") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "workbench.action.terminal.sendSequence") != null);
 }

@@ -4819,3 +4819,39 @@ test "renderUserWrappedLineRows (r4-transcript-01) draws the pointer only on the
     try testing.expectEqualStrings("> hello w", first);
     try testing.expectEqualStrings("  orld", second);
 }
+
+test "reliability-03: term_restore.reset_sequence turns off every mode enterAltScreen turns on" {
+    const term_restore = @import("../core/term_restore.zig");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    try enterAltScreen(buf.writer());
+    const entered = buf.items();
+
+    // Walk every `ESC [ ? <digits> h` in the enter sequence and require the
+    // matching `ESC [ ? <digits> l` in the signal/panic reset string. This is
+    // the drift guard: adding a new private mode to enterAltScreen without
+    // teaching term_restore to undo it fails here instead of in the user's
+    // shell after a `kill -TERM`.
+    var checked: usize = 0;
+    var idx: usize = 0;
+    while (std.mem.indexOfPos(u8, entered, idx, "\x1b[?")) |start| {
+        var end = start + 3;
+        while (end < entered.len and std.ascii.isDigit(entered[end])) end += 1;
+        if (end >= entered.len or entered[end] != 'h') {
+            idx = start + 3;
+            continue;
+        }
+        const digits = entered[start + 3 .. end];
+        var needle_buf: [16]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&needle_buf, "\x1b[?{s}l", .{digits});
+        if (std.mem.indexOf(u8, term_restore.reset_sequence, needle) == null) {
+            std.debug.print("mode ?{s}h is enabled but never reset\n", .{digits});
+            return error.TestUnexpectedResult;
+        }
+        checked += 1;
+        idx = end;
+    }
+    // Sanity: the scan actually found modes (2004, 1049, 1000, 1002, 1006).
+    try testing.expect(checked >= 5);
+}

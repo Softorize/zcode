@@ -1283,6 +1283,10 @@ fn defaultRuntimeKeybindings(allocator: std.mem.Allocator) !RuntimeKeybindings {
         .{ .context = .Global, .key = "cmd+shift+p", .action = .app_quick_open },
         .{ .context = .Chat, .key = "enter", .action = .chat_submit },
         .{ .context = .Chat, .key = "shift+enter", .action = .chat_newline },
+        // repl-slash-02: Ctrl+J is a bare LF byte, so it is the only newline
+        // key that needs no terminal support or configuration. It used to be
+        // swallowed by the Enter arm of the decoder and submit the prompt.
+        .{ .context = .Chat, .key = "ctrl+j", .action = .chat_newline },
         .{ .context = .Chat, .key = "shift+tab", .action = .chat_cycle_mode },
         .{ .context = .Chat, .key = "tab tab", .action = .chat_density_toggle },
         .{ .context = .Chat, .key = "up", .action = .history_previous },
@@ -1729,6 +1733,9 @@ fn defaultActionFor(context: BindingContext, chord: []const u8) ?BindingAction {
         .Chat => &[_]DefaultBinding{
             .{ .key = "enter", .action = .chat_submit },
             .{ .key = "shift+enter", .action = .chat_newline },
+            // repl-slash-02: see defaultRuntimeKeybindings -- Ctrl+J is the
+            // configuration-free newline key.
+            .{ .key = "ctrl+j", .action = .chat_newline },
             .{ .key = "shift+tab", .action = .chat_cycle_mode },
             .{ .key = "tab tab", .action = .chat_density_toggle },
             .{ .key = "up", .action = .history_previous },
@@ -2133,6 +2140,15 @@ test "findReservedConflict flags NON_REBINDABLE keys as errors" {
         try testing.expect(std.mem.indexOf(u8, conflict.reason, "hardcoded") != null or
             std.mem.indexOf(u8, conflict.reason, "Enter") != null);
     }
+}
+
+test "repl-slash-02: ctrl+j is a Chat default bound to chat_newline and is rebindable" {
+    try testing.expectEqual(BindingAction.chat_newline, defaultActionFor(.Chat, "ctrl+j").?);
+    // Enter stays the submit default.
+    try testing.expectEqual(BindingAction.chat_submit, defaultActionFor(.Chat, "enter").?);
+    // Unlike ctrl+m (which IS Enter), ctrl+j must not be reserved -- a user
+    // has to be able to rebind it.
+    try testing.expectEqual(@as(?ReservedShortcut, null), try findReservedConflict(testing.allocator, "ctrl+j"));
 }
 
 test "findReservedConflict flags terminal-reserved keys as warnings" {
