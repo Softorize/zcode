@@ -117,26 +117,32 @@ pub fn effectiveMode(active_agent: ?@import("core/agents.zig").AgentSpec, curren
 // Canonical source for read-only tool classification.
 // Also reflected as is_read_only=true on ToolSchema for metadata.
 
+/// NOTE on membership: this set is what plan mode enforces ("no side
+/// effects"), so a tool that can change state outside zcode does not belong
+/// here no matter how read-like its name is. `HttpRequest`/`http_request` used
+/// to be listed and is not: it takes a `method` and a `body`, so
+/// `HttpRequest(method="POST", body=<whatever was just read>)` is an
+/// arbitrary write to an arbitrary host -- the exfiltration half of a prompt
+/// injection, performed by the one tool class plan mode let through.
 pub const read_only_tool_names = [_][]const u8{
-    "file_read",         "Read",                        "read",
-    "Glob",              "glob",                        "Grep",
-    "grep",              "GitDiff",                     "git_diff",
-    "GitLog",            "git_log",                     "git_status",
-    "WebFetch",          "web_fetch",                   "WebSearch",
-    "web_search",        "JsonQuery",                   "json_query",
-    "AskUserQuestion",   "ask_user_question",           "HttpRequest",
-    "http_request",      "TaskGet",                     "task_get",
-    "task_poll",         "TaskOutput",                  "task_output",
-    "TodoRead",          "todo_read",                   "TodoWrite",
-    "todo_write",        "ListDir",                     "list_dir",
-    "Stat",              "stat",                        "Sleep",
-    "sleep",             "mcp_servers_list",            "McpServersList",
-    "mcp_tools_list",    "McpToolsList",                "mcp_resources_list",
-    "mcp_resource_read", "mcp_resource_templates_list", "mcp_prompts_list",
-    "mcp_prompt_get",    "mcp_notifications",           "mcp_complete",
-    "EnterPlanMode",     "ExitPlanMode",                "enter_plan_mode",
-    "exit_plan_mode",    "Skill",                       "skill",
-    "Command",           "command",
+    "file_read",          "Read",              "read",
+    "Glob",               "glob",              "Grep",
+    "grep",               "GitDiff",           "git_diff",
+    "GitLog",             "git_log",           "git_status",
+    "WebFetch",           "web_fetch",         "WebSearch",
+    "web_search",         "JsonQuery",         "json_query",
+    "AskUserQuestion",    "ask_user_question", "TaskGet",
+    "task_get",           "task_poll",         "TaskOutput",
+    "task_output",        "TodoRead",          "todo_read",
+    "TodoWrite",          "todo_write",        "ListDir",
+    "list_dir",           "Stat",              "stat",
+    "Sleep",              "sleep",             "mcp_servers_list",
+    "McpServersList",     "mcp_tools_list",    "McpToolsList",
+    "mcp_resources_list", "mcp_resource_read", "mcp_resource_templates_list",
+    "mcp_prompts_list",   "mcp_prompt_get",    "mcp_notifications",
+    "mcp_complete",       "EnterPlanMode",     "ExitPlanMode",
+    "enter_plan_mode",    "exit_plan_mode",    "Skill",
+    "skill",              "Command",           "command",
 };
 
 pub fn isReadOnlyTool(name: []const u8) bool {
@@ -171,8 +177,21 @@ pub fn isInspectionOnlyTool(name: []const u8) bool {
 /// Check if a tool can be executed in parallel with other tools.
 /// Must be read-only AND not a special-cased tool (ask user, todo, agent).
 /// MCP tools are excluded because they share a single stdio session pipe.
+///
+/// `Skill`/`Command` are excluded for the same structural reason as the mode
+/// controls: the runtime intercepts them BEFORE the generic tool gate (a skill
+/// renders its body into the conversation, registers hooks and can fork a
+/// sub-agent), and the batch pool has no way to perform that interception --
+/// it can only call the dispatch layer.
 pub fn isParallelEligible(name: []const u8) bool {
-    return isReadOnlyTool(name) and !isAskUserQuestionTool(name) and !isTodoTool(name) and !isAgentRunTool(name) and !isModeControlTool(name) and !isMcpTool(name);
+    return isReadOnlyTool(name) and !isAskUserQuestionTool(name) and !isTodoTool(name) and
+        !isAgentRunTool(name) and !isModeControlTool(name) and !isMcpTool(name) and
+        !isRuntimeInterceptedTool(name);
+}
+
+/// Tools the agent runtime handles itself, upstream of the generic tool gate.
+fn isRuntimeInterceptedTool(name: []const u8) bool {
+    return matchesToolName(name, &.{ "Skill", "skill", "Command", "command" });
 }
 
 fn isMcpTool(name: []const u8) bool {
@@ -882,6 +901,21 @@ pub const ToolExecContext = struct {
     /// `approval_handler` and the stdin fallback in `effectiveApproval`. Null at
     /// every local (non-host-driven) call site so the gate is unchanged there.
     sdk_relay: ?ApprovalHandler = null,
+    /// When true, `executeToolCall` runs the ENTIRE authorization chain -- agent
+    /// policy, CLI tool flags, path-safety floor, sandbox containment, policy
+    /// classification, PreToolUse hook/plugin, permission rules, approval -- and
+    /// then stops at the authorization boundary instead of dispatching: an
+    /// otherwise-approved call comes back as a trace whose output is
+    /// `authorized_not_executed` (see `isAuthorizedNotExecuted`), carrying the
+    /// real risk tier, approval state and (hook-rewritten) args.
+    ///
+    /// This exists for the parallel read-only batch, which must authorize on the
+    /// main thread -- approval prompts own the terminal and hooks fork processes
+    /// -- and only then hand the approved subset to worker threads. Without it
+    /// the batch called the dispatch layer directly and skipped every gate in
+    /// this file. Null/false at every other call site, so the single-call path
+    /// is unchanged.
+    decide_only: bool = false,
     /// hooks-permissions-09: the session id threaded onto every hook's stdin
     /// payload (reference `Se` base schema's `session_id`). Empty at every
     /// non-main call site (tests, forks that don't care) so the field is
@@ -1411,6 +1445,18 @@ fn buildSegmentedAskMessage(
         }
     }
     return out.toOwnedSlice();
+}
+
+/// Output marker of a `decide_only` trace: the call passed every gate and was
+/// NOT executed. Not a user-facing string -- the caller replaces it with the
+/// real tool output once it has run the call.
+pub const authorized_not_executed = "<zcode:authorized-not-executed>";
+
+/// True when `trace` is a `decide_only` approval rather than a finished call.
+/// Anything else coming out of a `decide_only` `executeToolCall` is a refusal
+/// that has already been recorded in the audit log.
+pub fn isAuthorizedNotExecuted(trace: ToolTrace) bool {
+    return !trace.executed and std.mem.eql(u8, trace.output, authorized_not_executed);
 }
 
 pub fn executeToolCall(ctx: ToolExecContext, name: []const u8, args: []const u8) !ToolTrace {
@@ -1979,6 +2025,17 @@ fn runApprovedToolTrace(
     // model proposed. `effective_args` borrows either the original `args` or the
     // hook-owned `updated_input` slice (both outlive this call).
     const effective_args: []const u8 = if (pre_hook.updated_input) |ui| ui else args;
+
+    // The authorization boundary. In `decide_only` mode every gate above has
+    // run (and so has the PreToolUse hook, whose `updatedInput` is already
+    // folded into `effective_args`) and the call is approved -- so return the
+    // decision instead of dispatching, and let the caller execute it. The
+    // parallel read-only batch is the only user: it needs the gates on the
+    // main thread and the dispatch on a worker thread.
+    if (ctx.decide_only) {
+        const output = try ctx.allocator.dupe(u8, authorized_not_executed);
+        return buildToolTrace(ctx.allocator, name, effective_args, risk, approval_state, false, 0, output);
+    }
 
     // tools-13: a model-facing `dangerouslyDisableSandbox: true` on a bash call
     // maps to the danger-full-access profile for this single invocation, unless
@@ -6770,4 +6827,96 @@ test "cli-flags-04: executeToolCall denies a call to a tool excluded by --tools"
     try testing.expectEqual(types.RiskTier.BLOCKED, trace.risk);
     try testing.expect(!trace.executed);
     try testing.expect(std.mem.indexOf(u8, trace.output, "--allowedTools/--disallowedTools/--tools") != null);
+}
+
+test "decide_only authorizes without dispatching, and still refuses an out-of-workspace read" {
+    // This is the gate the parallel read-only batch runs on the main thread.
+    // The batch used to call tool_dispatch directly, so a `Read` outside the
+    // workspace -- refused when it arrived alone -- executed as soon as a
+    // second read-only call was emitted beside it.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+    const rt = @import("zcode_runtime");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "inside.txt", .data = "hello" });
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "workspace-write");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = &rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = true,
+        .decide_only = true,
+    };
+
+    // In-workspace read: authorized, and NOT executed -- the caller (the batch
+    // pool) is what runs it.
+    var allowed = try executeToolCall(ctx, "Read", "file_path=inside.txt");
+    defer allowed.deinit(alloc);
+    try testing.expect(isAuthorizedNotExecuted(allowed));
+    try testing.expect(!allowed.executed);
+
+    // Out-of-workspace read: refused by sandbox containment, so it never
+    // reaches the pool. The refusal is a real trace, not an approval.
+    var blocked = try executeToolCall(ctx, "Read", "file_path=/etc/passwd");
+    defer blocked.deinit(alloc);
+    try testing.expect(!isAuthorizedNotExecuted(blocked));
+    try testing.expectEqual(types.RiskTier.BLOCKED, blocked.risk);
+    try testing.expect(std.mem.indexOf(u8, blocked.output, "outside workspace") != null);
+}
+
+test "parallel eligibility excludes the tools the runtime intercepts and HttpRequest" {
+    // The pool can only call the dispatch layer: a Skill renders its body into
+    // the conversation and can fork a sub-agent, which the runtime does before
+    // the generic gate, and HttpRequest(method=POST) is not read-only at all.
+    try testing.expect(isParallelEligible("Read"));
+    try testing.expect(isParallelEligible("Grep"));
+    try testing.expect(!isParallelEligible("Skill"));
+    try testing.expect(!isParallelEligible("skill"));
+    try testing.expect(!isParallelEligible("Command"));
+    try testing.expect(!isParallelEligible("HttpRequest"));
+    try testing.expect(!isParallelEligible("http_request"));
+    // Plan mode's "no side effects" contract is the same set.
+    try testing.expect(!isReadOnlyTool("HttpRequest"));
+    try testing.expect(!isReadOnlyTool("http_request"));
 }

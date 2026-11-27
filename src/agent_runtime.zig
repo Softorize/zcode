@@ -3196,59 +3196,159 @@ pub const AgentRuntime = struct {
                         }
                     }
                     if (ro_calls.items.len > 1) {
-                        emitProgressFmt(reporter, "running {d} read-only tools in parallel", .{ro_calls.items.len});
-                        var batch = try concurrent.executeParallel(self.allocator, ro_calls.items, self.shell_cwd, self.cfg.sandbox, self.mcp);
-                        defer batch.deinit(self.allocator);
+                        // AUTHORIZE FIRST, on this thread. The pool talks
+                        // straight to the dispatch layer, so a call handed to
+                        // it has had no sandbox containment, no policy
+                        // classification, no path-safety floor, no permission
+                        // rule, no approval and no PreToolUse hook -- a
+                        // `Read(~/.ssh/id_rsa)` that is refused when it arrives
+                        // alone used to succeed the moment a second read-only
+                        // call was emitted beside it, with nothing written to
+                        // the audit log. Approval prompts own the terminal and
+                        // hooks fork processes, so the chain cannot run on a
+                        // worker: it runs here, sequentially, in `decide_only`
+                        // mode, and only the approved subset is dispatched.
+                        var decide_ctx = self.buildToolExecContext();
+                        decide_ctx.decide_only = true;
 
-                        // Aggregate budget across the batch: the per-tool
-                        // history cap (50 KB) alone is not enough when many
-                        // parallel tools each return near the cap. `fairShareToolCap`
-                        // returns min(50 KB, 200 KB / batch_size) so a 10-tool
-                        // batch shrinks each result to ~20 KB to stay within
-                        // the 200 KB per-message budget, while a 2-tool
-                        // batch keeps the full per-tool cap. Ported from
-                        // claude-code-main/src/constants/toolLimits.ts
-                        // MAX_TOOL_RESULTS_PER_MESSAGE_CHARS = 200_000.
-                        const batch_cap = agent_tools.fairShareToolCap(batch.outputs.len);
+                        var approved = std.array_list.Managed(concurrent.ToolCall).init(self.allocator);
+                        defer approved.deinit();
+                        var approved_indices = std.array_list.Managed(usize).init(self.allocator);
+                        defer approved_indices.deinit();
+                        var approved_risk = std.array_list.Managed(types.RiskTier).init(self.allocator);
+                        defer approved_risk.deinit();
+                        var approved_state = std.array_list.Managed(types.ApprovalState).init(self.allocator);
+                        defer approved_state.deinit();
+                        // The decision traces own the (possibly hook-rewritten)
+                        // args the pool runs, so they outlive the batch.
+                        var decisions = std.array_list.Managed(agent_tools.ToolTrace).init(self.allocator);
+                        defer {
+                            for (decisions.items) |*d| d.deinit(self.allocator);
+                            decisions.deinit();
+                        }
 
-                        for (batch.outputs, 0..) |output, i| {
-                            any_executed = true;
-                            parallel_executed[ro_indices.items[i]] = true;
-                            if (agent_tools.isInspectionOnlyTool(output.name) and !isWebResearchTool(output.name)) {
-                                round_had_inspection_tool = true;
-                            } else {
-                                round_had_non_inspection_tool = true;
+                        for (ro_calls.items, 0..) |ro_call, ro_i| {
+                            var decision = try agent_tools.executeToolCall(decide_ctx, ro_call.name, ro_call.args);
+                            if (agent_tools.isAuthorizedNotExecuted(decision)) {
+                                try decisions.append(decision);
+                                try approved.append(.{ .name = decision.name, .args = decision.args });
+                                try approved_indices.append(ro_indices.items[ro_i]);
+                                try approved_risk.append(decision.risk);
+                                try approved_state.append(decision.approval_state);
+                                continue;
                             }
 
-                            const history_output = try self.historyOutputForToolResult(output.name, output.output, batch_cap);
-                            defer self.allocator.free(history_output);
-                            const tool_msg = try std.fmt.allocPrint(self.allocator, "tool={s}\nargs={s}\nstate=auto_approved\nrisk=LOW\noutput={s}", .{ output.name, output.args, history_output });
-                            defer self.allocator.free(tool_msg);
-                            try self.appendHistoryTurn(.tool, tool_msg);
-                            try self.pushRecentOutcome(tool_msg);
-                            // Stage each dupe into a local with its own errdefer
-                            // so a later dupe OOM (or the append itself) does not
-                            // leak earlier dupes. The previous struct-literal
-                            // form leaked `name` and `args` on any OOM after
-                            // those succeeded but before `.output` or the append
-                            // completed.
-                            const trace_name = try self.allocator.dupe(u8, output.name);
-                            errdefer self.allocator.free(trace_name);
-                            const trace_args = try self.allocator.dupe(u8, output.args);
-                            errdefer self.allocator.free(trace_args);
-                            const trace_output = try self.allocator.dupe(u8, output.output);
-                            errdefer self.allocator.free(trace_output);
-                            try traces.append(.{
-                                .name = trace_name,
-                                .args = trace_args,
-                                .risk = .LOW,
-                                .approval_state = .auto_approved,
-                                .executed = true,
-                                .duration_ms = output.duration_ms,
-                                .output = trace_output,
-                            });
-                            if (reporter != null) {
-                                agent_tools.emitToolTraceToReporter(reporter.?, output.name, output.args, output.output);
+                            // Refused by a gate. The gate already wrote the
+                            // audit record; report the real refusal to the
+                            // model and keep the sequential loop from running
+                            // the call a second time.
+                            errdefer decision.deinit(self.allocator);
+                            parallel_executed[ro_indices.items[ro_i]] = true;
+                            emitProgressFmt(reporter, "blocked {s} in parallel batch", .{decision.name});
+                            const refusal_history = try self.historyOutputForToolResult(decision.name, decision.output, agent_tools.TOOL_OUTPUT_HISTORY_CAP);
+                            defer self.allocator.free(refusal_history);
+                            const refusal_msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "tool={s}\nargs={s}\nstate={s}\nrisk={s}\noutput={s}",
+                                .{
+                                    decision.name,
+                                    decision.args,
+                                    approvalStateToString(decision.approval_state),
+                                    types.riskTierToString(decision.risk),
+                                    refusal_history,
+                                },
+                            );
+                            defer self.allocator.free(refusal_msg);
+                            try self.appendHistoryTurn(.tool, refusal_msg);
+                            try self.pushRecentOutcome(refusal_msg);
+                            try traces.append(decision);
+                        }
+
+                        if (approved.items.len > 0) {
+                            emitProgressFmt(reporter, "running {d} read-only tools in parallel", .{approved.items.len});
+                            var batch = try concurrent.executeParallel(self.allocator, approved.items, self.shell_cwd, self.cfg.sandbox, self.mcp);
+                            defer batch.deinit(self.allocator);
+
+                            // Aggregate budget across the batch: the per-tool
+                            // history cap (50 KB) alone is not enough when many
+                            // parallel tools each return near the cap. `fairShareToolCap`
+                            // returns min(50 KB, 200 KB / batch_size) so a 10-tool
+                            // batch shrinks each result to ~20 KB to stay within
+                            // the 200 KB per-message budget, while a 2-tool
+                            // batch keeps the full per-tool cap. Ported from
+                            // claude-code-main/src/constants/toolLimits.ts
+                            // MAX_TOOL_RESULTS_PER_MESSAGE_CHARS = 200_000.
+                            const batch_cap = agent_tools.fairShareToolCap(batch.outputs.len);
+
+                            for (batch.outputs, 0..) |output, i| {
+                                any_executed = true;
+                                parallel_executed[approved_indices.items[i]] = true;
+                                if (agent_tools.isInspectionOnlyTool(output.name) and !isWebResearchTool(output.name)) {
+                                    round_had_inspection_tool = true;
+                                } else {
+                                    round_had_non_inspection_tool = true;
+                                }
+
+                                const history_output = try self.historyOutputForToolResult(output.name, output.output, batch_cap);
+                                defer self.allocator.free(history_output);
+                                // The verdict is the one the gate chain actually
+                                // reached, not a hardcoded `auto_approved`/`LOW`:
+                                // the batch used to record that pair for every
+                                // call, including ones nobody had authorized.
+                                const tool_msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "tool={s}\nargs={s}\nstate={s}\nrisk={s}\noutput={s}",
+                                    .{
+                                        output.name,
+                                        output.args,
+                                        approvalStateToString(approved_state.items[i]),
+                                        types.riskTierToString(approved_risk.items[i]),
+                                        history_output,
+                                    },
+                                );
+                                defer self.allocator.free(tool_msg);
+                                try self.appendHistoryTurn(.tool, tool_msg);
+                                try self.pushRecentOutcome(tool_msg);
+                                // Stage each dupe into a local with its own errdefer
+                                // so a later dupe OOM (or the append itself) does not
+                                // leak earlier dupes. The previous struct-literal
+                                // form leaked `name` and `args` on any OOM after
+                                // those succeeded but before `.output` or the append
+                                // completed.
+                                const trace_name = try self.allocator.dupe(u8, output.name);
+                                errdefer self.allocator.free(trace_name);
+                                const trace_args = try self.allocator.dupe(u8, output.args);
+                                errdefer self.allocator.free(trace_args);
+                                const trace_output = try self.allocator.dupe(u8, output.output);
+                                errdefer self.allocator.free(trace_output);
+                                const batch_trace: agent_tools.ToolTrace = .{
+                                    .name = trace_name,
+                                    .args = trace_args,
+                                    .risk = approved_risk.items[i],
+                                    .approval_state = approved_state.items[i],
+                                    .executed = output.executed,
+                                    .duration_ms = output.duration_ms,
+                                    .output = trace_output,
+                                };
+                                // Audit record: a batched call used to leave no
+                                // trace in the invocation log at all.
+                                const audit_end = clock.nowSeconds();
+                                const audit_start = audit_end - @divTrunc(output.duration_ms, 1000);
+                                agent_tools.logToolInvocationRecord(
+                                    self.allocator,
+                                    self.audit,
+                                    self.cfg.cloud_telemetry_opt_in,
+                                    self.cfg.control_plane_url,
+                                    self.cfg.control_plane_token,
+                                    batch_trace,
+                                    audit_start,
+                                    audit_end,
+                                    if (output.executed and output.success) 0 else 1,
+                                );
+                                try traces.append(batch_trace);
+                                if (reporter != null and output.executed) {
+                                    agent_tools.emitToolTraceToReporter(reporter.?, output.name, output.args, output.output);
+                                }
                             }
                         }
                     }
