@@ -1153,24 +1153,35 @@ fn sbplQuote(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 /// Build the environment handed to a sandbox-wrapped child shell.
 ///
 /// `temp_dir` is null for the `read-only` profile, which has no writable
-/// scratch directory: that profile gets the same scrubbed parent environment,
+/// scratch directory: that profile gets the same allowlisted environment,
 /// just without the TMPDIR/HOME redirection. It used to get NO map at all,
 /// which meant `std.process.spawn` inherited the FULL parent environment and
 /// `env | grep TOKEN` inside the most restrictive profile printed every
 /// provider key on the box.
 fn buildSandboxedEnvMap(allocator: std.mem.Allocator, temp_dir: ?[]const u8) !std.process.Environ.Map {
-    // Seed from the parent env: `environ_map` REPLACES the child's
-    // environment, so a map built from empty gave the sandboxed shell no
-    // PATH/HOME/LANG at all -- and left the scrub below with nothing to
-    // iterate, so it was dead code.
-    var env_map = try env_mod.parentEnvMap(allocator);
+    // ALLOWLIST, not parent-env-minus-denylist.
+    //
+    // `environ_map` REPLACES the child's environment, so a map built from
+    // empty gave the sandboxed shell no PATH/HOME/LANG at all and `git`, `rg`
+    // and `npm` became "command not found". Copying the whole parent env and
+    // deleting the names that look secret fixes that, but it fails open: the
+    // parent env of a developer shell is full of secret-bearing names that no
+    // prefix/substring heuristic knows (DATABASE_URL, REDIS_URL, MONGODB_URI,
+    // SENTRY_DSN, a bare OPENROUTER_KEY), and every one of them would reach a
+    // shell whose entire purpose is to be untrusted.
+    //
+    // So: name the handful of variables a build/test command genuinely needs,
+    // copy only those, and run the secret scrub over the result anyway as a
+    // second pass (cheap, and it keeps a future allowlist entry from
+    // reintroducing a leak). Anything else a command needs can be exported
+    // inside the command itself, which is explicit and visible in the
+    // transcript.
+    var env_map = std.process.Environ.Map.init(allocator);
     errdefer env_map.deinit();
+    try copyAllowlistedParentEnv(&env_map);
 
-    // Strip secret-bearing env vars before forwarding to the child shell.
-    // The parent env carries provider API keys (OPENAI_API_KEY,
-    // ANTHROPIC_API_KEY, ...), cloud credentials (AWS_*, AZURE_*, GCP_*), CI
-    // tokens (GITHUB_TOKEN, GH_TOKEN) and zcode's own ZCODE_* configuration;
-    // a sandboxed shell that can run `env | grep TOKEN` is no sandbox at all.
+    // Second pass. No allowlisted name matches the heuristic today, so this
+    // is belt-and-braces: it only matters when the allowlist grows.
     scrubSecretEnvVars(&env_map);
 
     const dir = temp_dir orelse return env_map;
@@ -1187,6 +1198,43 @@ fn buildSandboxedEnvMap(allocator: std.mem.Allocator, temp_dir: ?[]const u8) !st
     try env_map.put("TEMP", dir);
     try env_map.put("HOME", home_dir);
     return env_map;
+}
+
+/// Parent-environment names a sandbox-wrapped child shell may inherit.
+///
+/// Everything a `cc`/`git`/`npm`/`pytest` invocation needs to find its tools
+/// and render output correctly, and nothing that carries credentials. `HOME`
+/// is here for the `read-only` profile, which has no scratch directory to
+/// redirect it into; the other profiles overwrite it below.
+const sandbox_env_allowlist = [_][]const u8{
+    "PATH",     "HOME",    "SHELL",     "USER",
+    "LOGNAME",  "TERM",    "TERMINFO",  "LANG",
+    "LANGUAGE", "TZ",      "COLORTERM", "NO_COLOR",
+    "CLICOLOR", "PWD",     "SHLVL",     "HOSTNAME",
+    "LINES",    "COLUMNS",
+    // Locale split-outs (LC_ALL, LC_CTYPE, ...) are matched by prefix below.
+};
+
+/// True when `name` is allowlisted for the sandboxed child: an exact match in
+/// `sandbox_env_allowlist`, or an `LC_` locale variable.
+fn sandboxEnvAllowed(name: []const u8) bool {
+    if (name.len > 3 and std.mem.startsWith(u8, name, "LC_")) return true;
+    for (sandbox_env_allowlist) |allowed| {
+        if (std.mem.eql(u8, name, allowed)) return true;
+    }
+    return false;
+}
+
+/// Copy the allowlisted subset of the parent environment into `env_map`.
+fn copyAllowlistedParentEnv(env_map: *std.process.Environ.Map) !void {
+    var parent = try env_mod.parentEnvMap(env_map.allocator);
+    defer parent.deinit();
+    var it = parent.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!sandboxEnvAllowed(key)) continue;
+        try env_map.put(key, entry.value_ptr.*);
+    }
 }
 
 fn scrubSecretEnvVars(env_map: *std.process.Environ.Map) void {
@@ -1919,6 +1967,62 @@ test "buildSandboxedEnvMap inherits the parent env and strips secrets" {
     // Redirected into the sandbox scratch dir.
     try testing.expect(std.mem.startsWith(u8, env_map.get("HOME").?, dir));
     try testing.expectEqualStrings(dir, env_map.get("TMPDIR").?);
+}
+
+test "buildSandboxedEnvMap forwards only allowlisted names, not parent-env-minus-denylist" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The regression this pins: seeding the child env from the FULL parent
+    // environment and then deleting names that match a prefix/substring
+    // heuristic fails open. None of these four names matches the denylist
+    // (no AWS_/ZCODE_/GH_ prefix, no TOKEN/SECRET/API_KEY/AUTH substring),
+    // yet every one of them carries a credential in a real developer shell --
+    // and the sandboxed shell can run `env`.
+    _ = setenv("DATABASE_URL", "postgres://user:pa55w0rd@db/app", 1);
+    defer _ = unsetenv("DATABASE_URL");
+    _ = setenv("REDIS_URL", "redis://:pa55w0rd@cache:6379", 1);
+    defer _ = unsetenv("REDIS_URL");
+    _ = setenv("MONGODB_URI", "mongodb://user:pa55w0rd@mongo/db", 1);
+    defer _ = unsetenv("MONGODB_URI");
+    _ = setenv("OPENROUTER_KEY", "sk-or-v1-deadbeef", 1);
+    defer _ = unsetenv("OPENROUTER_KEY");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    // Both shapes: with a scratch dir (workspace-write / no-network) and
+    // without one (read-only). Neither may widen the child environment.
+    for ([_]?[]const u8{ dir, null }) |maybe_dir| {
+        var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir);
+        defer env_map.deinit();
+
+        try testing.expect(env_map.get("DATABASE_URL") == null);
+        try testing.expect(env_map.get("REDIS_URL") == null);
+        try testing.expect(env_map.get("MONGODB_URI") == null);
+        try testing.expect(env_map.get("OPENROUTER_KEY") == null);
+
+        // What the allowlist exists for: a usable toolchain environment.
+        try testing.expect(env_map.get("PATH") != null);
+    }
+}
+
+test "sandboxEnvAllowed admits the toolchain names and refuses the rest" {
+    try testing.expect(sandboxEnvAllowed("PATH"));
+    try testing.expect(sandboxEnvAllowed("HOME"));
+    try testing.expect(sandboxEnvAllowed("TERM"));
+    try testing.expect(sandboxEnvAllowed("LANG"));
+    try testing.expect(sandboxEnvAllowed("LC_ALL"));
+    try testing.expect(sandboxEnvAllowed("LC_CTYPE"));
+
+    try testing.expect(!sandboxEnvAllowed("LC_"));
+    try testing.expect(!sandboxEnvAllowed("DATABASE_URL"));
+    try testing.expect(!sandboxEnvAllowed("SENTRY_DSN"));
+    try testing.expect(!sandboxEnvAllowed("ANTHROPIC_API_KEY"));
+    try testing.expect(!sandboxEnvAllowed("SSH_AUTH_SOCK"));
+    // Prefix-adjacent names must not sneak in on a startsWith match.
+    try testing.expect(!sandboxEnvAllowed("PATHEXT"));
+    try testing.expect(!sandboxEnvAllowed("HOMEBREW_PREFIX"));
 }
 
 test "the read-only profile also gets a scrubbed env map, not the raw parent env" {

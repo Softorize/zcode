@@ -206,24 +206,45 @@ pub fn allowLegacyUnisolatedShell() bool {
 /// contained. `Glob`/`Grep` are included because their `path` argument is a
 /// search ROOT -- reading /etc/passwd through `Read` is blocked, so harvesting
 /// it through `Grep(path=/etc, pattern=...)` must be too.
-fn workspacePathRequired(tool_name: []const u8) bool {
+///
+/// The failure mode this list has is silence: a path-bearing handler that is
+/// simply absent is never passed to `validateWorkspacePaths` at all, so it is
+/// uncontained with no error anywhere. `AttachContext` (aka `Brief`) was the
+/// live instance -- a model-facing tool whose REQUIRED `path` is read straight
+/// off disk and returned as content, so `AttachContext(path="~/.aws/
+/// credentials")` read a file that `Read` and `Grep` were both blocked from
+/// touching. `LSP` was the second, and it hides its target under the
+/// camelCase `filePath`. `JsonQuery(path=...)` reads and returns an arbitrary
+/// JSON file. `EnterWorktree`/`ExitWorktree` take a `path` that is where a
+/// worktree gets created or removed, and `SendUserFile` names a file for the
+/// host to hand to the user.
+///
+/// `tool_dispatch.zig` carries a test that walks its registration table and
+/// fails when a handler it has marked path-bearing is missing from here, so
+/// the next handler cannot reintroduce the same hole quietly.
+pub fn workspacePathRequired(tool_name: []const u8) bool {
     return matchesToolName(tool_name, &.{
-        "file_read",    "Read",          "read",
-        "file_write",   "Write",         "write",
-        "file_edit",    "Edit",          "edit",
-        "MultiEdit",    "multi_edit",    "file_multi_edit",
-        "NotebookEdit", "notebook_edit", "Move",
-        "move",         "Copy",          "copy",
-        "Delete",       "delete",        "ListDir",
-        "list_dir",     "Stat",          "stat",
-        "Glob",         "glob",          "Grep",
-        "grep",         "GitDiff",       "git_diff",
-        "Task",         "task",          "TaskCreate",
-        "task_create",  "TaskGet",       "task_get",
-        "TaskUpdate",   "task_update",   "TaskList",
-        "task_list",    "TaskStop",      "task_stop",
-        "TaskOutput",   "task_output",   "TaskRun",
-        "task_run",     "TaskPoll",      "task_poll",
+        "file_read",     "Read",           "read",
+        "file_write",    "Write",          "write",
+        "file_edit",     "Edit",           "edit",
+        "MultiEdit",     "multi_edit",     "file_multi_edit",
+        "NotebookEdit",  "notebook_edit",  "Move",
+        "move",          "Copy",           "copy",
+        "Delete",        "delete",         "ListDir",
+        "list_dir",      "Stat",           "stat",
+        "Glob",          "glob",           "Grep",
+        "grep",          "GitDiff",        "git_diff",
+        "Task",          "task",           "TaskCreate",
+        "task_create",   "TaskGet",        "task_get",
+        "TaskUpdate",    "task_update",    "TaskList",
+        "task_list",     "TaskStop",       "task_stop",
+        "TaskOutput",    "task_output",    "TaskRun",
+        "task_run",      "TaskPoll",       "task_poll",
+        "AttachContext", "attach_context", "Brief",
+        "brief",         "LSP",            "lsp",
+        "EnterWorktree", "enter_worktree", "ExitWorktree",
+        "exit_worktree", "JsonQuery",      "json_query",
+        "SendUserFile",  "send_user_file",
     });
 }
 
@@ -248,10 +269,15 @@ fn workspacePathRequired(tool_name: []const u8) bool {
 /// MUST stay in sync: whenever tool_dispatch.zig or agent_tools.zig learns a
 /// new `getArg(args, "<something>_path")` synonym, add it here in the same
 /// change or the sandbox will not see it.
+/// `filePath` is the camelCase spelling the LSP tool reads its target under
+/// (`tools/lsp.zig` handleLsp: `getArg(req.args, "filePath")`). A key list
+/// that only knew the snake_case synonym meant adding `LSP` to the tool list
+/// above would still not have contained it.
 pub const path_arg_keys = [_][]const u8{
-    "path", "file_path",   "notebook_path",
-    "from", "to",          "src",
-    "dst",  "output_path", "exit_path",
+    "path",      "file_path", "notebook_path",
+    "filePath",  "from",      "to",
+    "src",       "dst",       "output_path",
+    "exit_path",
 };
 
 /// Public view of the `key=value` scanner used for path arguments. Exposed so
@@ -1029,6 +1055,51 @@ test "Grep and Glob search roots are contained" {
     // The in-workspace root (and the no-root default, which means cwd) still pass.
     try testing.expect(authorizeTool("workspace-write", "/repo/work", "Grep", "pattern=todo;path=/repo/work/src").allowed);
     try testing.expect(authorizeTool("workspace-write", "/repo/work", "Grep", "pattern=todo").allowed);
+}
+
+test "AttachContext/Brief file reads are contained like Read" {
+    // AttachContext (aka Brief) is model-facing, its `path` is REQUIRED, and
+    // the handler reads that file off disk and returns the bytes as content.
+    // It was absent from workspacePathRequired, so containment never saw it:
+    // Read(file_path=~/.aws/credentials) was blocked while the byte-identical
+    // AttachContext(path=...) read the file. Every registered spelling has to
+    // be covered -- matchesToolName is exact.
+    for ([_][]const u8{ "AttachContext", "attach_context", "Brief", "brief" }) |name| {
+        try testing.expect(!authorizeTool("workspace-write", "/repo/work", name, "path=/Users/u/.aws/credentials").allowed);
+        try testing.expect(!authorizeTool("read-only", "/repo/work", name, "path=/etc/shadow").allowed);
+        // In-workspace attachments still work: the floor must not over-block.
+        try testing.expect(authorizeTool("workspace-write", "/repo/work", name, "path=/repo/work/README.md").allowed);
+    }
+}
+
+test "LSP's camelCase filePath is contained" {
+    // Two defects in one call: LSP was missing from the tool list AND its
+    // target key (`filePath`) was missing from path_arg_keys, so adding the
+    // tool alone would still not have contained it.
+    try testing.expect(!authorizeTool("workspace-write", "/repo/work", "LSP", "operation=documentSymbol,filePath=/Users/u/.ssh/id_rsa").allowed);
+    try testing.expect(!authorizeTool("workspace-write", "/repo/work", "lsp", "operation=hover,filePath=/etc/hosts,line=1,character=1").allowed);
+    // The snake_case synonym the handler also accepts.
+    try testing.expect(!authorizeTool("workspace-write", "/repo/work", "LSP", "operation=documentSymbol,file_path=/etc/hosts").allowed);
+    try testing.expect(authorizeTool("workspace-write", "/repo/work", "LSP", "operation=documentSymbol,filePath=/repo/work/src/main.zig").allowed);
+}
+
+test "JsonQuery and the worktree tools are contained" {
+    // JsonQuery(path=...) reads an arbitrary JSON file and returns selected
+    // contents; the worktree tools create/remove a directory at `path`.
+    try testing.expect(!authorizeTool("workspace-write", "/repo/work", "JsonQuery", "path=/Users/u/.config/gh/hosts.json,query=.oauth_token").allowed);
+    try testing.expect(!authorizeTool("workspace-write", "/repo/work", "json_query", "path=/etc/hosts,query=.a").allowed);
+    try testing.expect(!authorizeTool("workspace-write", "/repo/work", "EnterWorktree", "path=/Users/u/.ssh/wt,branch=x").allowed);
+    try testing.expect(!authorizeTool("workspace-write", "/repo/work", "ExitWorktree", "path=/Users/u/.ssh,action=remove").allowed);
+    // Inline JSON carries no path, so it stays allowed.
+    try testing.expect(authorizeTool("workspace-write", "/repo/work", "JsonQuery", "json={\"a\":1},query=.a").allowed);
+}
+
+test "path_arg_keys carries the camelCase filePath spelling" {
+    var found = false;
+    for (path_arg_keys) |k| {
+        if (std.mem.eql(u8, k, "filePath")) found = true;
+    }
+    try testing.expect(found);
 }
 
 test "yolo mode allows mkdir outside workspace (the reported bug)" {

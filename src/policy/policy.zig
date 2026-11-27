@@ -166,12 +166,18 @@ pub const Policy = struct {
             // execution as expected behavior only when the USER opted in via
             // `--sandbox danger-full-access` / `-y, --yolo`.
             //
-            // HIGH is what closes that: tiered-auto prompts, a non-interactive
-            // run fails closed, and a blanket `Bash:*` session grant (skill
-            // frontmatter, an installed plugin -- nobody having looked at the
-            // call) no longer stands in for the confirmation. An explicit
-            // `--approve-high` or yolo still carries, because that is the user
-            // opting in on purpose.
+            // HIGH is what makes the DEFAULT `tiered-auto` path prompt
+            // instead of auto-approving at MEDIUM. It is not, on its own, the
+            // guarantee that a human saw the call: four approval paths in
+            // `agent_tools.executeToolCall` (a PreToolUse hook `allow`, a
+            // permission-rule `.allow`, acceptEdits auto-allow, and a blanket
+            // session grant on the bare tool name) short-circuit to
+            // `runApprovedToolTrace` without reading the tier at all. What
+            // closes those is `agent_tools.sandboxDisableGate`, which runs
+            // above every one of them, plus `resolveBashSandboxProfile`
+            // refusing the profile swap unless that gate recorded an approval.
+            // This tier and that gate are complementary: do not delete either
+            // on the strength of the other.
             if (sandboxDisableRequested(args)) {
                 return .HIGH;
             }
@@ -507,8 +513,14 @@ test "classify destructive shell as high" {
 test "a bash call asking to disable its own sandbox classifies HIGH" {
     // The default `tiered-auto` mode auto-approves LOW and MEDIUM, so a
     // sandbox-disabling call priced at MEDIUM ran with no prompt at all. HIGH
-    // is the entire reason the user gets asked, so pin it: the command text is
+    // is what makes the default path ask, so pin it: the command text is
     // deliberately the most innocuous thing there is.
+    //
+    // This tier alone does NOT prove a human was asked -- the hook-allow,
+    // rule-allow, acceptEdits and session-grant paths never read it. The
+    // tests that pin THAT live next to the gate in agent_tools.zig ("a
+    // session grant does not hand dangerouslyDisableSandbox an unsandboxed
+    // shell" and friends); this one only pins the tier.
     const allocator = testing.allocator;
     var p = try Policy.init(allocator);
     defer p.deinit();

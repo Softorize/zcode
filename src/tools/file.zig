@@ -1298,6 +1298,23 @@ fn checkPathSafetyResolved(path: []const u8, abs: []const u8) path_safety.Verdic
 }
 
 pub fn write(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, content: []const u8, append_mode: bool) ![]u8 {
+    return writeApproved(allocator, cwd, path, content, append_mode, false);
+}
+
+/// `write` plus the path-safety verdict a human already gave for this exact
+/// call (`agent_tools.pathSafetyGate` -> `ToolExecutionRequest
+/// .path_safety_approved`). With `path_safety_approved` set, the bypass-immune
+/// floor below steps aside -- it is there to catch callers that never reached
+/// that gate, not to refuse what the user was asked about and allowed. `write`
+/// passes false, so every other caller keeps today's behaviour.
+pub fn writeApproved(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    path: []const u8,
+    content: []const u8,
+    append_mode: bool,
+    path_safety_approved: bool,
+) ![]u8 {
     // Size guard BEFORE any filesystem work. Catches runaway
     // generations (a model accidentally writing its entire prompt
     // in a loop, for example) before they land on disk.
@@ -1348,9 +1365,13 @@ pub fn write(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, co
     // (.git, .claude, .zcode, ...), dangerous files (.bashrc, .gitconfig,
     // .mcp.json, ...), and suspicious path patterns. This is the
     // tool-level floor for direct callers; the agent gate adds the
-    // "prompt even in yolo" behavior on top (see agent_tools.zig).
-    if (try pathSafetyRefusal(allocator, path, checkPathSafetyResolved(path, abs))) |msg| {
-        return msg;
+    // "prompt even in yolo" behavior on top (see agent_tools.zig) and, when
+    // the user answered yes, sets `path_safety_approved` so this floor does
+    // not then refuse the write they just approved.
+    if (!path_safety_approved) {
+        if (try pathSafetyRefusal(allocator, path, checkPathSafetyResolved(path, abs))) |msg| {
+            return msg;
+        }
     }
 
     // Reject directory targets up-front with a clean error. Without
@@ -1577,6 +1598,20 @@ fn contentHasShebang(content: []const u8) bool {
 }
 
 pub fn edit(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, find_text: []const u8, replace_text: []const u8, replace_all: bool) ![]u8 {
+    return editApproved(allocator, cwd, path, find_text, replace_text, replace_all, false);
+}
+
+/// `edit` plus the path-safety verdict a human already gave for this exact
+/// call. See `writeApproved`.
+pub fn editApproved(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    path: []const u8,
+    find_text: []const u8,
+    replace_text: []const u8,
+    replace_all: bool,
+    path_safety_approved: bool,
+) ![]u8 {
     if (hasBinaryExtension(path)) {
         return std.fmt.allocPrint(
             allocator,
@@ -1610,9 +1645,13 @@ pub fn edit(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, fin
     }
 
     // Bypass-immune path-safety floor: refuse edits to dangerous dirs/
-    // files and suspicious path patterns even for direct callers.
-    if (try pathSafetyRefusal(allocator, path, checkPathSafetyResolved(path, abs))) |msg| {
-        return msg;
+    // files and suspicious path patterns even for direct callers. Skipped
+    // only when the gate already asked the user about this exact path and
+    // they said yes (see writeApproved).
+    if (!path_safety_approved) {
+        if (try pathSafetyRefusal(allocator, path, checkPathSafetyResolved(path, abs))) |msg| {
+            return msg;
+        }
     }
 
     // Reject directories up-front. See the Read-tool comment for
