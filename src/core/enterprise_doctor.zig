@@ -210,7 +210,31 @@ fn checkPlatform(allocator: std.mem.Allocator, checks: *std.array_list.Managed(C
     }
 }
 
+/// An exported `ZCODE_MANAGED_CONFIG` / `ZCODE_MANAGED_SETTINGS_JSON` points
+/// the highest-authority config tier at a file of the invoking user's
+/// choosing. The loaders now ignore it once the administrator-owned file is
+/// deployed, but an auditor still needs to see that the session was started
+/// with it set -- on a machine with no managed policy it IS the managed tier.
+fn checkManagedPathOverrides(allocator: std.mem.Allocator, checks: *std.array_list.Managed(Check)) !void {
+    const env = @import("env.zig");
+    const vars = [_][]const u8{ "ZCODE_MANAGED_CONFIG", "ZCODE_MANAGED_SETTINGS_JSON" };
+    const defaults = [_]?[]const u8{ config_parse.defaultManagedConfigPath(), paths.defaultManagedSettingsJsonPath() };
+    const ids = [_][]const u8{ "managed_config_override", "managed_settings_override" };
+
+    for (vars, defaults, ids) |name, default_path, id| {
+        const raw = env.getenv(name) orelse continue;
+        const value = std.mem.trim(u8, raw, " \t\r\n");
+        if (value.len == 0) continue;
+        if (!config_parse.managedFileDeployed(default_path)) {
+            try add(checks, allocator, id, .fail, "{s} is set in the environment and no administrator-owned managed file is deployed, so the managed tier is whatever that variable points at", .{name});
+        } else {
+            try add(checks, allocator, id, .warn, "{s} is set in the environment but was ignored; the deployed managed file is authoritative", .{name});
+        }
+    }
+}
+
 fn checkManagedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
+    try checkManagedPathOverrides(allocator, checks);
     const managed_path_opt = try config_parse.resolveManagedConfigPath(allocator);
     const managed_path = managed_path_opt orelse {
         try add(checks, allocator, "managed_config", .warn, "no managed config path for this platform", .{});
@@ -549,6 +573,7 @@ fn checkKeychain(allocator: std.mem.Allocator, checks: *std.array_list.Managed(C
 }
 
 fn checkPolicyBundle(allocator: std.mem.Allocator, resolved: *const paths.PathSet, checks: *std.array_list.Managed(Check)) !void {
+    try checkPolicySettingsTier(allocator, resolved, checks);
     if (std.fs.path.dirname(resolved.policy_path)) |policy_dir| {
         if (pathExists(policy_dir)) {
             try checkDirectoryPermissions(allocator, checks, "policy_dir_permissions", policy_dir, "policy directory");
@@ -567,6 +592,32 @@ fn checkPolicyBundle(allocator: std.mem.Allocator, resolved: *const paths.PathSe
         return;
     };
     try add(checks, allocator, "policy_hash", if (sidecar_status == .verified) .pass else .warn, "policy SHA-256 sidecar is {s}", .{if (sidecar_status == .verified) "verified" else "missing"});
+}
+
+/// Which file actually backs the highest-precedence `policy` settings tier.
+/// `{zcode_home}/policy/settings.json` sits inside the home directory of the
+/// very user the tier governs, so an operator needs to see when that -- and
+/// not an administrator-owned file -- is what the session is reading.
+fn checkPolicySettingsTier(allocator: std.mem.Allocator, resolved: *const paths.PathSet, checks: *std.array_list.Managed(Check)) !void {
+    const user_tier = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "policy", "settings.json" });
+    defer allocator.free(user_tier);
+    const os_path = paths.defaultManagedSettingsJsonPath();
+    const deployed = os_path != null and pathExists(os_path.?);
+
+    if (deployed) {
+        if (pathExists(user_tier)) {
+            try add(checks, allocator, "policy_settings_tier", .warn, "managed settings are deployed at {s}; the user-writable {s} is ignored", .{ os_path.?, user_tier });
+        } else {
+            try add(checks, allocator, "policy_settings_tier", .pass, "policy settings tier is the administrator-owned {s}", .{os_path.?});
+        }
+        return;
+    }
+
+    if (pathExists(user_tier)) {
+        try add(checks, allocator, "policy_settings_tier", .fail, "the policy settings tier is {s}, which the governed user can edit; deploy {s} instead", .{ user_tier, os_path orelse "an OS managed-settings.json" });
+    } else {
+        try add(checks, allocator, "policy_settings_tier", .warn, "no managed settings deployed at {s}", .{os_path orelse "any OS path"});
+    }
 }
 
 fn checkSha256SidecarPermissions(

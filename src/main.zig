@@ -187,6 +187,7 @@ comptime {
     _ = @import("core/hook_event.zig");
     _ = @import("core/mini_regex.zig");
     _ = @import("core/hook_matcher.zig");
+    _ = @import("core/command_shell_refs.zig");
     _ = @import("core/hook_io.zig");
     _ = @import("core/hook_config.zig");
     _ = @import("core/hook_exec_prompt.zig");
@@ -1118,6 +1119,16 @@ pub fn main(init: std.process.Init) !void {
     // reject we exit(1). Non-interactive runs skip the prompt (so automation is
     // never blocked), matching the reference trust-dialog behavior.
     maybeGateManagedDangerousSettings(allocator, &loaded_cfg, &opts);
+
+    // A deployed managed-settings.json that is unusable (invalid JSON,
+    // oversize, unreadable) used to be discarded silently, dropping the whole
+    // managed deny list and the allowManaged*Only switches and starting the
+    // session fully permissive. Fail closed, the same way the managed TOML
+    // path already does. `ensurePolicySourceReadable` prints the file and the
+    // reason before returning.
+    @import("core/settings_sources.zig").ensurePolicySourceReadable(allocator) catch {
+        std.process.exit(2);
+    };
 
     @import("core/egress.zig").configureRuntimePolicy(
         loaded_cfg.config.egress_allowlist,

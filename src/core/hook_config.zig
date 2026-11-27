@@ -17,6 +17,19 @@ const hook_event = @import("hook_event.zig");
 /// not settings.json-expressible, so they are intentionally not modeled here.
 pub const HookType = enum { command, prompt, http, agent, mcp_tool, script };
 
+/// `onFailure`: what a FAILED hook means, as opposed to a hook that ran and
+/// said something. A failure is the hook not being able to start, exiting with
+/// anything other than 0 or 2, an HTTP error, an MCP failure, a timeout, or
+/// output the contract cannot parse.
+///
+/// `.proceed` (the documented default, spelled `"continue"`) is the historical
+/// behaviour: a crashed or timed-out hook is "no hook ran", so a `PreToolUse`
+/// guard that fails lets the tool call through -- the one thing a guard must
+/// never do silently. `.block` converts the failure into the outcome exit
+/// code 2 already has on that event, which is the only way to make such a
+/// guard fail closed.
+pub const OnFailure = enum { proceed, block };
+
 pub const HookDef = struct {
     event: hook_event.Event,
     matcher: []const u8 = "*",
@@ -68,6 +81,9 @@ pub const HookDef = struct {
     /// http `headers` re-serialization -- both are "capture an object verbatim"
     /// concerns keyed on the same storage list).
     mcp_input_json: []const u8 = "",
+    /// `onFailure`: see `OnFailure`. Defaults to `.proceed` so existing
+    /// configs are unchanged.
+    on_failure: OnFailure = .proceed,
     /// `script` type only: true when this def came from the inline `script`
     /// key (no `file`), meaning `body` holds raw script SOURCE TEXT rather
     /// than a path to an existing file. The executor (hooks.zig) writes this
@@ -116,6 +132,13 @@ fn typeFromString(s: []const u8) ?HookType {
     if (std.mem.eql(u8, s, "mcp_tool")) return .mcp_tool;
     if (std.mem.eql(u8, s, "script")) return .script;
     return null;
+}
+
+/// `"block"` is the only value that changes behaviour; `"continue"`, an absent
+/// key and anything unrecognized all mean `.proceed`, so a typo cannot
+/// accidentally arm a blocking failure mode.
+fn onFailureFromString(s: []const u8) OnFailure {
+    return if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, s, " \t"), "block")) .block else .proceed;
 }
 
 fn str(v: ?std.json.Value, default: []const u8) []const u8 {
@@ -303,6 +326,7 @@ pub fn parse(allocator: std.mem.Allocator, settings_json: []const u8) !Parsed {
                     .mcp_server = if (ht == .mcp_tool) str(h.object.get("server"), "") else "",
                     .mcp_tool = if (ht == .mcp_tool) str(h.object.get("tool"), "") else "",
                     .mcp_input_json = mcp_input_json,
+                    .on_failure = onFailureFromString(str(h.object.get("onFailure"), "")),
                     .script_inline = ht == .script and h.object.get("file") == null,
                 });
             }
@@ -471,4 +495,28 @@ test "parse defaults new fields and implies async from asyncRewake" {
     // asyncRewake true with no explicit async still yields is_async true.
     try testing.expect(d.async_rewake);
     try testing.expect(d.is_async);
+    // An absent `onFailure` keeps the historical fail-open behaviour.
+    try testing.expectEqual(OnFailure.proceed, d.on_failure);
+}
+
+test "parse reads onFailure, and only \"block\" arms it" {
+    const json =
+        \\{"hooks":{"PreToolUse":[{"hooks":[
+        \\  {"type":"command","command":"a","onFailure":"block"},
+        \\  {"type":"command","command":"b","onFailure":"continue"},
+        \\  {"type":"command","command":"c","onFailure":"BLOCK"},
+        \\  {"type":"command","command":"d","onFailure":"nonsense"},
+        \\  {"type":"command","command":"e","onFailure":7}
+        \\]}]}}
+    ;
+    var p = try parse(testing.allocator, json);
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 5), p.defs.len);
+    try testing.expectEqual(OnFailure.block, p.defs[0].on_failure);
+    try testing.expectEqual(OnFailure.proceed, p.defs[1].on_failure);
+    // Case-insensitive, like the other string enums in this parser.
+    try testing.expectEqual(OnFailure.block, p.defs[2].on_failure);
+    // A typo or a wrong-typed value must never accidentally arm blocking.
+    try testing.expectEqual(OnFailure.proceed, p.defs[3].on_failure);
+    try testing.expectEqual(OnFailure.proceed, p.defs[4].on_failure);
 }

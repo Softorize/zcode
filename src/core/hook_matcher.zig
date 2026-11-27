@@ -30,42 +30,99 @@ pub fn matchesTool(matcher: []const u8, tool_name: []const u8, tool_input: []con
         // glob like `git *` would never match. PRD #534 review fix.
         return pr.globContains(std.mem.trim(u8, pat, " \t"), tool_input);
     }
-    if (isExactOrPipeList(m)) return matchesPipeList(m, tool_name);
+    if (isExactOrList(m)) return matchesList(m, tool_name);
     // Anything else is a regex tested against the tool name (unanchored).
     return mini_regex.matches(m, tool_name);
 }
 
-/// True if `m` is `^[A-Za-z0-9_|]+$`: only word chars and the `|` separator,
-/// i.e. a single exact name or a pipe-separated list of exact names. This is
-/// the reference's `/^[a-zA-Z0-9_|]+$/` discriminator (`utils/hooks.ts:1360`).
-fn isExactOrPipeList(m: []const u8) bool {
+/// Which characters separate the segments of an exact-list matcher. The
+/// documented matcher table admits `|` and `,` for every event except
+/// `FileChanged` and `StopFailure`, whose values are paths / free text and
+/// which therefore list with `|` alone.
+pub const ListSeparators = enum { pipe_and_comma, pipe_only };
+
+/// True if `m` is an exact string or an exact list rather than a pattern:
+/// only letters, digits, `_`, `-`, space and the admitted separators. This is
+/// the documented discriminator -- "only letters, digits, `_`, `-`, spaces,
+/// `,` and `|`" is an exact string or a list of exact strings, anything else
+/// is a pattern. The `-`, space and `,` were missing before, so the
+/// doc-advertised `Edit, Write` fell through to the regex branch and matched
+/// nothing.
+fn isExactOrList(m: []const u8) bool {
     if (m.len == 0) return false;
     for (m) |c| {
         const ok = (c >= 'A' and c <= 'Z') or
             (c >= 'a' and c <= 'z') or
             (c >= '0' and c <= '9') or
-            c == '_' or c == '|';
+            c == '_' or c == '-' or c == '|' or c == ',' or c == ' ';
         if (!ok) return false;
     }
     return true;
 }
 
-/// Split `m` on `|` and exact-compare each segment to `tool_name`.
-fn matchesPipeList(m: []const u8, tool_name: []const u8) bool {
-    var it = std.mem.splitScalar(u8, m, '|');
-    while (it.next()) |seg| {
-        if (std.mem.eql(u8, seg, tool_name)) return true;
+/// Split `m` on `|` and `,`, trim each segment, and exact-compare it to
+/// `value`. An empty segment (a trailing separator) never matches.
+fn matchesList(m: []const u8, value: []const u8) bool {
+    var pipes = std.mem.splitScalar(u8, m, '|');
+    while (pipes.next()) |piped| {
+        var commas = std.mem.splitScalar(u8, piped, ',');
+        while (commas.next()) |seg| {
+            const trimmed = std.mem.trim(u8, seg, " \t");
+            if (trimmed.len == 0) continue;
+            if (std.mem.eql(u8, trimmed, value)) return true;
+        }
     }
     return false;
 }
 
 /// Match a non-tool-event matcher against a single field value (e.g. the
 /// SessionStart `source`, the Notification `notification_type`). Empty or "*"
-/// matches all; otherwise glob the matcher against the value.
+/// matches all; otherwise the matcher is split into `|`/`,`-separated
+/// alternatives and each one is globbed against the value.
+///
+/// The list branch is what makes the documented `startup|resume`,
+/// `Explore|Plan`, `manual|auto` and `skills|user_settings` matchers fire at
+/// all: the glob below implements only `*` and `?`, so a pipe or comma in the
+/// matcher was matched as a literal byte and the hook silently never ran.
+/// zcode keeps the glob (not an unanchored regex) as the non-list fallback,
+/// because its non-tool matchers are documented and tested as globs
+/// (`user_*`), which a regex engine would read differently.
 pub fn matchesField(matcher: []const u8, value: []const u8) bool {
+    return matchesFieldWith(matcher, value, .pipe_and_comma);
+}
+
+/// `matchesField` for the two events whose value is a path or free text, so
+/// only `|` separates list segments (`FileChanged`, `StopFailure`).
+pub fn matchesFieldPipeOnly(matcher: []const u8, value: []const u8) bool {
+    return matchesFieldWith(matcher, value, .pipe_only);
+}
+
+fn matchesFieldWith(matcher: []const u8, value: []const u8, seps: ListSeparators) bool {
     const m = std.mem.trim(u8, matcher, " \t");
     if (m.len == 0 or std.mem.eql(u8, m, "*")) return true;
-    return pr.globMatch(m, value);
+    var pipes = std.mem.splitScalar(u8, m, '|');
+    while (pipes.next()) |piped| {
+        switch (seps) {
+            .pipe_only => if (matchesFieldSegment(piped, value)) return true,
+            .pipe_and_comma => {
+                var commas = std.mem.splitScalar(u8, piped, ',');
+                while (commas.next()) |seg| {
+                    if (matchesFieldSegment(seg, value)) return true;
+                }
+            },
+        }
+    }
+    return false;
+}
+
+/// One alternative of a field matcher: trimmed, `*` matches all, otherwise
+/// globbed. An empty alternative (a trailing separator) never matches, so
+/// `startup|` cannot silently become a match-all.
+fn matchesFieldSegment(seg: []const u8, value: []const u8) bool {
+    const s = std.mem.trim(u8, seg, " \t");
+    if (s.len == 0) return false;
+    if (std.mem.eql(u8, s, "*")) return true;
+    return pr.globMatch(s, value);
 }
 
 /// Per-hook `if` permission-rule pre-filter (`schemas/hooks.ts:19-27`,
@@ -139,6 +196,48 @@ test "matchesField: exact, glob, and wildcard" {
     try testing.expect(!matchesField("startup", "resume"));
     try testing.expect(matchesField("user_*", "user_settings"));
     try testing.expect(matchesField("", "anything"));
+}
+
+test "matchesTool: comma-separated and hyphenated exact lists" {
+    // The documented `Edit, Write` and `Edit,Write` forms used to fall through
+    // to the regex branch and match nothing.
+    try testing.expect(matchesTool("Edit, Write", "Edit", "x"));
+    try testing.expect(matchesTool("Edit, Write", "Write", "x"));
+    try testing.expect(!matchesTool("Edit, Write", "Read", "x"));
+    try testing.expect(matchesTool("Edit,Write", "Write", "x"));
+    try testing.expect(!matchesTool("Edit,Write", "Read", "x"));
+    // Mixed separators, and segments carrying the `-` the old charset rejected.
+    try testing.expect(matchesTool("Edit|Write, Read", "Read", "x"));
+    try testing.expect(matchesTool("my-tool", "my-tool", "x"));
+    try testing.expect(!matchesTool("my-tool", "other", "x"));
+    // A trailing separator does not turn into an empty always-matching segment.
+    try testing.expect(!matchesTool("Edit,", "", "x"));
+}
+
+test "matchesField: pipe- and comma-separated non-tool lists fire" {
+    // SessionStart source, PreCompact trigger, SubagentStart agent type,
+    // ConfigChange source: all of these are documented as pipe lists and all
+    // of them matched nothing while the field path was a bare glob.
+    try testing.expect(matchesField("startup|resume", "startup"));
+    try testing.expect(matchesField("startup|resume", "resume"));
+    try testing.expect(!matchesField("startup|resume", "clear"));
+    try testing.expect(matchesField("manual|auto", "auto"));
+    try testing.expect(matchesField("Explore|Plan", "Plan"));
+    try testing.expect(matchesField("skills, user_settings", "user_settings"));
+    try testing.expect(!matchesField("skills, user_settings", "project_settings"));
+    // Glob behaviour on a pattern matcher is unchanged.
+    try testing.expect(matchesField("user_*", "user_settings"));
+    try testing.expect(!matchesField("user_*", "skills"));
+}
+
+test "matchesFieldPipeOnly: comma and space stay literal for paths" {
+    try testing.expect(matchesFieldPipeOnly("a.txt|b.txt", "b.txt"));
+    try testing.expect(!matchesFieldPipeOnly("a.txt|b.txt", "c.txt"));
+    // A path containing a comma is one value, not a two-segment list.
+    try testing.expect(matchesFieldPipeOnly("notes,draft", "notes,draft"));
+    try testing.expect(!matchesFieldPipeOnly("notes,draft", "notes"));
+    // Globs still work for paths.
+    try testing.expect(matchesFieldPipeOnly("src/*.zig", "src/main.zig"));
 }
 
 test "matchesIf: Tool(content) gates by tool name and input glob" {

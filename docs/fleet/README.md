@@ -13,7 +13,14 @@ Default path:
 | Linux | `/etc/zcode/managed.toml` |
 | macOS | `/Library/Application Support/zcode/managed.toml` |
 
-Override for testing with `ZCODE_MANAGED_CONFIG=/path/to/managed.toml`.
+Override for testing with `ZCODE_MANAGED_CONFIG=/path/to/managed.toml`. The
+override is honoured **only while no managed config is deployed at the path
+above**: once the administrator-owned file exists, the environment variable is
+ignored (with a warning on stderr) so the user the policy governs cannot
+redirect it at a file they wrote, or void it with
+`ZCODE_MANAGED_CONFIG=/dev/null`. `zcode doctor enterprise` reports the
+variable whenever it is set. The same rule applies to
+`ZCODE_MANAGED_SETTINGS_JSON` and the OS-standard `managed-settings.json`.
 
 The base file is TOML and uses the same key names as `~/.zcode/config.toml`.
 Drop-ins can be added beside it under `managed.d/*.toml`:
