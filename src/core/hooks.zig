@@ -926,8 +926,17 @@ fn processDef(
             var outcome = (if (def.hook_type == .agent)
                 hook_exec_prompt.runAgentHook(allocator, def, payload)
             else
-                hook_exec_prompt.runPromptHook(allocator, def, payload)) catch return null;
+                hook_exec_prompt.runPromptHook(allocator, def, payload)) catch
+                return failureResult(allocator, ctx, def, last_output, "could not run");
             defer outcome.deinit(allocator);
+
+            // A model/parse failure is a FAILURE, not a verdict: `onFailure`
+            // decides whether it proceeds or becomes the exit-2 outcome.
+            if (outcome.error_message) |msg| {
+                if (try failureResult(allocator, ctx, def, last_output, msg)) |blocked_result| {
+                    return blocked_result;
+                }
+            }
 
             // A prompt/agent verifier returning ok:false blocks the event
             // with its reason (reference: outcome 'blocking',
@@ -970,8 +979,14 @@ fn processDef(
             };
             const mcp_timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);
             const invoker: ?hook_exec_mcp_tool.Invoker = if (ctx.mcp_ctx != null) mcpToolInvoker else null;
-            var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, &fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch return null;
+            var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, &fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch
+                return failureResult(allocator, ctx, def, last_output, "could not run");
             defer outcome.deinit(allocator);
+            if (outcome.error_message) |msg| {
+                if (try failureResult(allocator, ctx, def, last_output, msg)) |blocked_result| {
+                    return blocked_result;
+                }
+            }
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
                 allocator.free(last_output.*);
@@ -1004,8 +1019,17 @@ fn processDef(
             ran.* = true;
             const allowlist = hook_exec_http.readAllowlist(allocator, ctx.cwd);
             defer hook_exec_http.freeAllowlist(allowlist, allocator);
-            var outcome = hook_exec_http.runHttpHook(allocator, def, payload, allowlist) catch return null;
+            var outcome = hook_exec_http.runHttpHook(allocator, def, payload, allowlist) catch
+                return failureResult(allocator, ctx, def, last_output, "could not run");
             defer outcome.deinit(allocator);
+
+            // A transport error, an SSRF/allowlist refusal or a non-2xx status
+            // is a failure; `onFailure` decides what it costs.
+            if (outcome.error_message) |msg| {
+                if (try failureResult(allocator, ctx, def, last_output, msg)) |blocked_result| {
+                    return blocked_result;
+                }
+            }
 
             // A response that blocks (decision:block or permission deny)
             // short-circuits the event with its reason; an injected
@@ -1089,20 +1113,21 @@ fn processDef(
         if (def.hook_type == .script and def.script_inline) {
             const p = writeInlineScriptTempFile(allocator, zcode_home, def.body) catch |err| {
                 log_hooks.debug("failed to materialize inline script hook: {s}", .{@errorName(err)});
-                return null;
+                return failureResult(allocator, ctx, def, last_output, "could not start");
             };
             inline_script_path = p;
             break :blk p;
         }
         break :blk def.body;
     };
-    const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms) catch return null;
+    const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms) catch
+        return failureResult(allocator, ctx, def, last_output, "could not start");
     defer allocator.free(run_res.stdout);
     if (run_res.timed_out) {
         // Task 16: a timed-out hook reports a `cancelled` response (reference
         // outcome 'cancelled'), so a consumer sees the run end rather than hang.
         hook_events.instance.emitResponse(engine_event, hook_id, def.body, "", "", null, .cancelled);
-        return null;
+        return failureResult(allocator, ctx, def, last_output, "timed out");
     }
 
     var parsed = hook_io.parseOutput(allocator, run_res.stdout);
@@ -1127,6 +1152,17 @@ fn processDef(
     // once here so both the contract-signal early return and the plain
     // fall-through below see a single response event.
     hook_events.instance.emitResponse(engine_event, hook_id, def.body, run_res.stdout, "", run_res.exit_code, if (blocked) .@"error" else .success);
+
+    // An exit code that is neither 0 nor the event's blocking 2 is a hook
+    // FAILURE, not a verdict: the process broke. Under the default
+    // `onFailure` it stays a non-blocking user error (stderr to the user,
+    // operation continues); under `onFailure: "block"` it becomes the
+    // exit-code-2 outcome, which is what makes a PreToolUse guard fail
+    // closed when its interpreter is missing or its script has a syntax
+    // error. Skipped when the hook already blocked on its own terms.
+    if (!blocked and disp == .user_error) {
+        if (try failureResult(allocator, ctx, def, last_output, "exited non-zero")) |failed| return failed;
+    }
 
     // A blocking hook short-circuits; a non-blocking hook that carried
     // any contract signal (continue:false, suppressOutput, a permission
@@ -1160,6 +1196,62 @@ fn processDef(
     }
 
     return null;
+}
+
+/// What a failed hook does to the event, once `onFailure` is taken into
+/// account. `.proceed` is "no hook ran", the historical behaviour.
+const FailureOutcome = enum { proceed, block, deny };
+
+/// Resolve `onFailure` for one def/event pair.
+///
+/// `onFailure: "block"` only means something where exit code 2 does, so a
+/// non-blocking-capable event proceeds. Three carve-outs:
+///   - `PermissionRequest` denies the request instead of blocking the turn.
+///   - Stop / SubagentStop / TaskCompleted / TeammateIdle are exempt: these
+///     fire as a turn ends, and blocking there turns a failed hook into a
+///     session that cannot finish.
+///   - Background hooks (`async`, `asyncRewake`) are exempt: nothing is
+///     waiting on them, so there is no decision left to influence.
+fn failureOutcomeFor(def: hook_config.HookDef, event: HookEvent) FailureOutcome {
+    if (def.on_failure != .block) return .proceed;
+    if (def.is_async or def.async_rewake) return .proceed;
+    return switch (event) {
+        .stop, .subagent_stop, .task_completed, .teammate_idle => .proceed,
+        .permission_request => .deny,
+        else => if (hook_event.isBlockingCapable(event)) .block else .proceed,
+    };
+}
+
+/// Build the result a failed `onFailure: "block"` hook produces, or null when
+/// the failure is to be ignored (the default). `what` names the failure for
+/// the operator -- a veto with no explanation is its own defect.
+fn failureResult(
+    allocator: std.mem.Allocator,
+    ctx: HookContext,
+    def: hook_config.HookDef,
+    last_output: *[]u8,
+    what: []const u8,
+) !?HookRunResult {
+    const outcome = failureOutcomeFor(def, ctx.event);
+    if (outcome == .proceed) return null;
+
+    const reason = try std.fmt.allocPrint(
+        allocator,
+        "hook failed ({s}) and is configured with onFailure: \"block\"",
+        .{what},
+    );
+    allocator.free(last_output.*);
+    last_output.* = reason;
+
+    log_hooks.debug("hook failure blocked the event ({s}) for {s}", .{ what, eventName(ctx.event) });
+    return .{
+        .ran = true,
+        .blocked = outcome == .block,
+        .output = last_output.*,
+        .stop_reason = try dupeOpt(allocator, reason),
+        .permission = if (outcome == .deny) .deny else .none,
+        .permission_reason = if (outcome == .deny) try dupeOpt(allocator, reason) else null,
+    };
 }
 
 /// Task 13 (hooks-19): dedup identity check. Returns true when `def` was already
@@ -2427,6 +2519,113 @@ test "hooks-08: a command hook with timeout_s=1 times out without blocking" {
     // bound (4s) absorbs CI scheduler jitter while still proving the timeout
     // fired rather than waiting out the full sleep.
     try testing.expect(elapsed_ms < 4_000);
+}
+
+test "onFailure block: a crashed PreToolUse hook blocks the tool call" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    // Exit 127 is "command not found" -- the hook did not make a decision, it
+    // broke. Without `onFailure` this was "no hook ran" and the tool call went
+    // through, which is the one thing a guard must never do silently.
+    var result = try runContractHook(alloc, &tmp,
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"definitely-not-a-real-binary","onFailure":"block"}]}]}}
+    );
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(result.blocked);
+    // The veto explains itself.
+    try testing.expect(std.mem.indexOf(u8, result.stop_reason.?, "onFailure") != null);
+}
+
+test "onFailure block: a timed-out PreToolUse hook blocks the tool call" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHook(alloc, &tmp,
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"sleep 5","timeout":1,"onFailure":"block"}]}]}}
+    );
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(result.blocked);
+    try testing.expect(std.mem.indexOf(u8, result.stop_reason.?, "timed out") != null);
+}
+
+test "onFailure default stays fail-open, and a successful hook is unaffected" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    // Same crashing hook with no `onFailure`: unchanged behaviour, so existing
+    // configurations do not suddenly start blocking.
+    {
+        var result = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"definitely-not-a-real-binary"}]}]}}
+        );
+        defer result.deinit(alloc);
+        try testing.expect(!result.blocked);
+    }
+
+    // And `onFailure: "block"` does not block a hook that succeeds.
+    {
+        var result = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo fine","onFailure":"block"}]}]}}
+        );
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        try testing.expect(!result.blocked);
+    }
+}
+
+test "failureOutcomeFor: event and background carve-outs" {
+    const blocking: hook_config.HookDef = .{
+        .event = .pre_tool_use,
+        .hook_type = .command,
+        .body = "x",
+        .on_failure = .block,
+    };
+    try testing.expectEqual(FailureOutcome.block, failureOutcomeFor(blocking, .pre_tool_use));
+    try testing.expectEqual(FailureOutcome.block, failureOutcomeFor(blocking, .user_prompt_submit));
+    // PermissionRequest denies the request instead of stopping the turn.
+    try testing.expectEqual(FailureOutcome.deny, failureOutcomeFor(blocking, .permission_request));
+    // Turn-ending events are exempt: a failed hook there would mean a session
+    // that cannot finish.
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(blocking, .stop));
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(blocking, .subagent_stop));
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(blocking, .task_completed));
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(blocking, .teammate_idle));
+    // An event with no exit-2 semantics has nothing to synthesise.
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(blocking, .session_end));
+
+    // Background hooks: nothing is waiting on them.
+    var background = blocking;
+    background.is_async = true;
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(background, .pre_tool_use));
+    var rewake = blocking;
+    rewake.async_rewake = true;
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(rewake, .pre_tool_use));
+
+    // The default is unchanged.
+    var default_def = blocking;
+    default_def.on_failure = .proceed;
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(default_def, .pre_tool_use));
 }
 
 // ── Task 13 (hooks-19 / hooks-07): dedup + `once` self-removal ────────────

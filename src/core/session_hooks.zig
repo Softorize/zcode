@@ -127,6 +127,12 @@ fn dupeDef(a: std.mem.Allocator, def: HookDef) !HookDef {
         for (def.allowed_env_vars, 0..) |v, i| owned[i] = try a.dupe(u8, v);
         env_vars = owned;
     }
+    var args: []const []const u8 = &.{};
+    if (def.args.len > 0) {
+        const owned = try a.alloc([]const u8, def.args.len);
+        for (def.args, 0..) |v, i| owned[i] = try a.dupe(u8, v);
+        args = owned;
+    }
     return .{
         .event = def.event,
         .matcher = try a.dupe(u8, def.matcher),
@@ -142,6 +148,17 @@ fn dupeDef(a: std.mem.Allocator, def: HookDef) !HookDef {
         .async_rewake = def.async_rewake,
         .headers_json = try a.dupe(u8, def.headers_json),
         .allowed_env_vars = env_vars,
+        // Fields the first version of this copy forgot, which silently
+        // downgraded a frontmatter hook: exec-form `args` (so it was re-parsed
+        // by a shell), the `mcp_tool` identity (so the def could not run at
+        // all), `continueOnBlock`, `onFailure` and the inline-script marker.
+        .args = args,
+        .continue_on_block = def.continue_on_block,
+        .mcp_server = try a.dupe(u8, def.mcp_server),
+        .mcp_tool = try a.dupe(u8, def.mcp_tool),
+        .mcp_input_json = try a.dupe(u8, def.mcp_input_json),
+        .on_failure = def.on_failure,
+        .script_inline = def.script_inline,
     };
 }
 
