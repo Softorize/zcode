@@ -3423,6 +3423,21 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
         );
     }
 
+    // permissions-settings-006: the managed bypass kill switch has to hold
+    // here too. Startup refuses `-y` / `--permission-mode bypassPermissions`
+    // when managed settings disable bypass; without this, a session could
+    // simply switch into it afterwards -- and `/permissions mode` PERSISTS the
+    // mode, so the next startup would inherit it.
+    if (permission_rules_mod.isBypassModeName(requested) and
+        permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd))
+    {
+        return allocator.dupe(
+            u8,
+            "permission bypass is disabled on this machine by managed settings " ++
+                "(permissions.disableBypassPermissionsMode). The permission mode is unchanged.",
+        );
+    }
+
     // Canonicalize to lowercase to match the config_parse normalization for
     // approval_mode (it stores lowercase, e.g. `tiered-auto`).
     const lowered = try std.ascii.allocLowerString(allocator, requested);

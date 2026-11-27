@@ -661,6 +661,15 @@ pub fn resolveDefaultMode(allocator: std.mem.Allocator, cwd: []const u8, flag_pa
     return resolved;
 }
 
+/// permissions-settings-006: is `name` a request for the bypass mode? Both
+/// documented spellings, case-insensitively -- `/permissions mode` lowercases
+/// the value it persists into `approval_mode`, so an exact-case compare would
+/// miss the very config it just wrote.
+pub fn isBypassModeName(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "bypassPermissions") or
+        std.ascii.eqlIgnoreCase(name, "bypass");
+}
+
 /// permissions-settings-006: `permissions.disableBypassPermissionsMode`, the
 /// managed-settings switch a fleet uses to forbid permission bypass
 /// altogether. Read from the POLICY source only (the OS managed-settings.json
@@ -1610,6 +1619,15 @@ test "permissions-settings-006: disableBypassPermissionsMode is read from the po
 
     var override = try TestHomeOverride.install(home);
     defer override.deinit();
+
+    // Both documented spellings count as a bypass request, case-insensitively:
+    // `/permissions mode` persists a lowercased `approval_mode`, so an
+    // exact-case compare would miss the config it just wrote.
+    try testing.expect(isBypassModeName("bypassPermissions"));
+    try testing.expect(isBypassModeName("bypasspermissions"));
+    try testing.expect(isBypassModeName("bypass"));
+    try testing.expect(!isBypassModeName("acceptEdits"));
+    try testing.expect(!isBypassModeName(""));
 
     // No policy file at all -> bypass stays available (nothing to enforce).
     try testing.expect(!bypassPermissionsDisabled(testing.allocator, home));
