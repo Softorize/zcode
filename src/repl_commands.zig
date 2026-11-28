@@ -42,6 +42,7 @@ const providers = @import("providers/mod.zig");
 const policy_mod = @import("policy/policy.zig");
 const mcp_client = @import("mcp/client.zig");
 const agent_runtime = @import("agent_runtime.zig");
+const agent_history = @import("agent_history.zig");
 const session_store_mod = @import("session/store.zig");
 const review_flow = @import("review_flow.zig");
 const session_bundles = @import("session/bundles.zig");
@@ -1746,6 +1747,16 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
             metrics.last_output_tokens,
             metrics.total_input_tokens,
             metrics.total_output_tokens,
+            // The cache counters are not optional extra detail: the input
+            // totals exclude them, so without them the headline would price a
+            // cached session as if the cache were free and disagree with both
+            // the status line and the --max-budget-usd cap.
+            .{
+                .last_read = metrics.last_cache_read_tokens,
+                .last_write = metrics.last_cache_creation_tokens,
+                .total_read = metrics.total_cache_read_tokens,
+                .total_write = metrics.total_cache_creation_tokens,
+            },
             &runtime.model_usage,
         ));
     }
@@ -7330,6 +7341,19 @@ fn handleUpgrade(allocator: std.mem.Allocator, cfg: *const config_mod.Config) ![
     return buf.toOwnedSlice();
 }
 
+/// Tokens the last prompt actually occupied in the context window: the
+/// provider's billable `input_tokens` plus the prompt-cache prefix it reports
+/// alongside it. Every context-window figure must use this and not
+/// `last_input_tokens` -- Anthropic reports a cache hit outside `input_tokens`,
+/// and zcode's cache breakpoint keeps the history and the tool schemas inside
+/// the cached prefix, so the billable tail stays at a few hundred tokens
+/// however large the conversation grows. Pricing is the other way round: it
+/// wants the billable part alone, with the cache counters billed at their own
+/// rates.
+fn contextOccupiedTokens(metrics: repl.StatusMetrics) usize {
+    return metrics.last_input_tokens + metrics.last_cache_read_tokens + metrics.last_cache_creation_tokens;
+}
+
 /// Claude Code's /usage: a richer view of the session's token usage
 /// than /cost. Where /cost focuses on dollar amounts, /usage surfaces
 /// the raw token accounting, the active model's context window, and
@@ -7343,8 +7367,9 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     const ctx_window = runtime.cfg.model_context_window;
     const last_total = metrics.last_input_tokens + metrics.last_output_tokens;
     const session_total = metrics.total_input_tokens + metrics.total_output_tokens;
+    const last_prompt_total = contextOccupiedTokens(metrics);
     const pct: f64 = if (ctx_window > 0)
-        (@as(f64, @floatFromInt(metrics.last_input_tokens)) * 100.0) / @as(f64, @floatFromInt(ctx_window))
+        (@as(f64, @floatFromInt(last_prompt_total)) * 100.0) / @as(f64, @floatFromInt(ctx_window))
     else
         0.0;
 
@@ -7363,8 +7388,10 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
             "  model            {s}/{s}\n" ++
             "  context window   {d} tokens\n" ++
             "  last turn        in {d}, out {d}, total {d}\n" ++
+            "  last turn cache  read {d}, write {d}\n" ++
             "  session total    in {d}, out {d}, total {d}\n" ++
-            "  context used     {d:.1}% of window (last prompt)\n" ++
+            "  session cache    read {d}, write {d}\n" ++
+            "  context used     {d:.1}% of window ({d} tokens in the last prompt)\n" ++
             "  {s}\n\n" ++
             "Tip: /compact to shrink history in place, /clear to start a fresh conversation.",
         .{
@@ -7374,10 +7401,15 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
             metrics.last_input_tokens,
             metrics.last_output_tokens,
             last_total,
+            metrics.last_cache_read_tokens,
+            metrics.last_cache_creation_tokens,
             metrics.total_input_tokens,
             metrics.total_output_tokens,
             session_total,
+            metrics.total_cache_read_tokens,
+            metrics.total_cache_creation_tokens,
             pct,
+            last_prompt_total,
             bar,
         },
     );
@@ -7397,7 +7429,7 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     const data = context_suggestions.ContextData{
         .percentage = pct_u8,
         .raw_max_tokens = ctx_window,
-        .used_tokens = metrics.last_input_tokens,
+        .used_tokens = last_prompt_total,
         .compact_threshold_percent = 60,
         .force_threshold_percent = 80,
         .auto_compact_enabled = runtime.cfg.auto_compact_enabled,
@@ -11309,4 +11341,97 @@ test "commands-21: /pause-memory (and its aliases) toggle the session flag" {
     try testing.expect(paused_again != null);
     defer allocator.free(paused_again.?);
     try testing.expect(std.mem.indexOf(u8, paused_again.?, "automemory paused") != null);
+}
+
+test "provider-5: /cost prices the session's prompt-cache tokens into session_cost" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    // The default model is anthropic/claude-opus-4-6 -- $15/M input, $75/M
+    // output -- so a cache read costs $1.50/M (0.1x) and a cache write
+    // $18.75/M (1.25x). 20k in + 8k out is $0.90 on its own; the 1m cache
+    // reads and 40k cache writes add $1.50 + $0.75, for $3.15 in all. Pricing
+    // the headline from the input totals alone reported $0.90 and contradicted
+    // both the status line and the --max-budget-usd cap, which count the cache.
+    runtime.token_status.total_input_tokens = 20_000;
+    runtime.token_status.total_output_tokens = 8_000;
+    runtime.token_status.total_cache_read_tokens = 1_000_000;
+    runtime.token_status.total_cache_creation_tokens = 40_000;
+
+    const out = (try replCommandCallback(runtime, allocator, "/cost")).?;
+    defer allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "session_cost=$3.15") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "session_cache_read_tokens=1m (1000000)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "session_cache_write_tokens=40k (40000)") != null);
+}
+
+test "provider-4: /usage measures the context window against the whole prompt, cache included" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    h.cfg.model_context_window = 200_000;
+
+    // A cache-warm turn: the provider bills 900 input tokens and reports the
+    // other 149.1k of the prompt as cache read + cache creation. The window
+    // holds 150k of 200k, so /usage must say 75%, not the 0.5% the billable
+    // tail alone would have shown -- and the compact advisory must fire.
+    runtime.token_status.last_input_tokens = 900;
+    runtime.token_status.last_output_tokens = 500;
+    runtime.token_status.last_cache_read_tokens = 148_000;
+    runtime.token_status.last_cache_creation_tokens = 1_100;
+
+    const out = (try replCommandCallback(runtime, allocator, "/usage")).?;
+    defer allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "75.0% of window (150000 tokens in the last prompt)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "last turn cache  read 148000, write 1100") != null);
+}
+
+test "provider-4/5: a recorded response hands every surface the counter it needs" {
+    // The root of both defects: Anthropic reports a cache hit OUTSIDE
+    // input_tokens, so one response has to feed two different questions --
+    // "what do I owe" (billable input, cache priced separately) and "how full
+    // is the window" (the whole prompt). statusMetrics must carry both.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    agent_history.recordResponseUsage(&runtime.token_status, &runtime.token_status_lock, 900, 500, 148_000, 1_100);
+
+    const metrics = runtime.statusMetrics();
+    // Billable input stays billable: the cache tokens are not folded in.
+    try testing.expectEqual(@as(usize, 900), metrics.last_input_tokens);
+    try testing.expectEqual(@as(usize, 900), metrics.total_input_tokens);
+    // The per-turn split rides along for the context-window surfaces...
+    try testing.expectEqual(@as(usize, 148_000), metrics.last_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 1_100), metrics.last_cache_creation_tokens);
+    try testing.expectEqual(@as(usize, 150_000), contextOccupiedTokens(metrics));
+    // ...and the session totals for the cost surfaces.
+    try testing.expectEqual(@as(usize, 148_000), metrics.total_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 1_100), metrics.total_cache_creation_tokens);
+
+    // A second response replaces the per-turn split and adds to the totals.
+    agent_history.recordResponseUsage(&runtime.token_status, &runtime.token_status_lock, 400, 200, 150_000, 0);
+    const next = runtime.statusMetrics();
+    try testing.expectEqual(@as(usize, 150_000), next.last_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 0), next.last_cache_creation_tokens);
+    try testing.expectEqual(@as(usize, 298_000), next.total_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 150_400), contextOccupiedTokens(next));
 }
