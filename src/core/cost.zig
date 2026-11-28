@@ -255,8 +255,10 @@ pub fn renderCostReport(
 
     // Unknown-model cost warning (cost-limits-04). Only warn when tokens were
     // actually produced -- a fresh session with zero usage should not be
-    // flagged as inaccurate. estimateCost silently returns $0 for unknown
-    // models, so without this note the report would understate cost.
+    // flagged as inaccurate. The estimator silently returns $0 for unknown
+    // models, so without this note the report would understate cost. The cache
+    // counters count as usage too: a session served entirely from cache has no
+    // billable input at all and must still be flagged.
     if ((total_input + total_output + cache.total_read + cache.total_write) > 0 and !isKnownModel(provider, model)) {
         try w.print("cost_inaccurate=true\n", .{});
         try w.print("cost_inaccurate_note=costs may be inaccurate due to usage of unknown models\n", .{});
