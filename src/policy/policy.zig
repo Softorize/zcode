@@ -2,6 +2,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const types = @import("../core/types.zig");
 const arg_parse = @import("../tools/arg_parse.zig");
+const tool_name_map = @import("../core/tool_name_map.zig");
 
 pub const Policy = struct {
     allocator: std.mem.Allocator,
@@ -86,7 +87,14 @@ pub const Policy = struct {
             self.block_destructive_shell = try parseBoolStrict(value);
         } else if (std.mem.eql(u8, key, "blocked_tool")) {
             if (value.len == 0) return error.InvalidBlockedTool;
-            try putUniqueKey(self.allocator, &self.blocked_tools, value);
+            // Stored canonical, and `classifyTool` canonicalizes the call name
+            // the same way, so the admin-owned deny list covers a tool under
+            // every spelling dispatch accepts for it. Spelled raw, the list was
+            // both leaky and unwritable: `blocked_tool = "TaskStop"` did not
+            // stop a byte-equivalent `KillShell` call, and the obvious fix --
+            // `blocked_tool = "KillShell"` -- was rejected by `validate`
+            // below, so no working configuration existed for the alias.
+            try putUniqueKey(self.allocator, &self.blocked_tools, tool_name_map.canonicalCallName(value));
         } else if (std.mem.eql(u8, key, "blocked_shell_pattern")) {
             if (std.mem.trim(u8, value, " \t").len == 0) return error.InvalidBlockedShellPattern;
             try putUniqueKey(self.allocator, &self.blocked_shell_patterns, value);
@@ -96,7 +104,9 @@ pub const Policy = struct {
     }
 
     pub fn classifyTool(self: *const Policy, tool_name: []const u8, args: []const u8) types.RiskTier {
-        if (self.blocked_tools.contains(tool_name)) {
+        if (self.blocked_tools.contains(tool_name) or
+            self.blocked_tools.contains(tool_name_map.canonicalCallName(tool_name)))
+        {
             return .BLOCKED;
         }
 
@@ -109,22 +119,30 @@ pub const Policy = struct {
         }
 
         if (matchesToolName(tool_name, &.{
-            "file_read",          "Read",              "read",
-            "git_status",         "Glob",              "glob",
-            "Grep",               "grep",              "TaskGet",
-            "task_get",           "TaskList",          "task_list",
-            "TaskOutput",         "task_output",       "Skill",
-            "skill",              "Command",           "command",
-            "AskUserQuestion",    "ask_user_question", "EnterPlanMode",
-            "enter_plan_mode",    "ExitPlanMode",      "exit_plan_mode",
-            "ListDir",            "list_dir",          "Stat",
-            "stat",               "GitDiff",           "git_diff",
-            "GitLog",             "git_log",           "task_poll",
-            "JsonQuery",          "json_query",        "mcp_servers_list",
-            "McpServersList",     "mcp_tools_list",    "McpToolsList",
-            "mcp_resources_list", "mcp_resource_read", "mcp_resource_templates_list",
-            "mcp_prompts_list",   "mcp_prompt_get",    "mcp_notifications",
-            "mcp_complete",       "Sleep",             "sleep",
+            "file_read",             "Read",                "read",
+            "git_status",            "Glob",                "glob",
+            "Grep",                  "grep",                "TaskGet",
+            "task_get",              "TaskList",            "task_list",
+            "TaskOutput",            "task_output",         "BashOutput",
+            "BashOutputTool",        "bash_output",         "Skill",
+            "skill",                 "Command",             "command",
+            "AskUserQuestion",       "ask_user_question",   "EnterPlanMode",
+            "enter_plan_mode",       "ExitPlanMode",        "exit_plan_mode",
+            "ListDir",               "list_dir",            "Stat",
+            "stat",                  "GitDiff",             "git_diff",
+            "GitLog",                "git_log",             "task_poll",
+            "JsonQuery",             "json_query",          "mcp_servers_list",
+            "McpServersList",        "mcp_tools_list",      "McpToolsList",
+            "mcp_resources_list",    "mcp_resource_read",   "mcp_resource_templates_list",
+            // The reference-exact spellings of the same three read-only MCP
+            // resource handlers. `McpServersList`/`McpToolsList` were already
+            // listed beside their snake_case twins; these were not, so the
+            // name the schema builder actually advertises to the model fell
+            // through to HIGH while the legacy internal name was LOW.
+            "ListMcpResourcesTool",  "ReadMcpResourceTool", "ReadMcpResourceDirTool",
+            "mcp_resource_read_dir", "mcp_prompts_list",    "mcp_prompt_get",
+            "mcp_notifications",     "mcp_complete",        "Sleep",
+            "sleep",
         })) {
             return .LOW;
         }
@@ -135,7 +153,8 @@ pub const Policy = struct {
             "NotebookEdit", "notebook_edit", "git_apply",
             "GitApply",     "TaskCreate",    "task_create",
             "TaskUpdate",   "task_update",   "TaskStop",
-            "task_stop",    "Task",          "task",
+            "task_stop",    "KillShell",     "KillBash",
+            "kill_shell",   "Task",          "task",
             "TeamCreate",   "team_create",   "TeamDelete",
             "team_delete",  "SendMessage",   "send_message",
             "Move",         "move",          "Copy",
@@ -459,8 +478,10 @@ fn isKnownToolName(name: []const u8) bool {
         "task",              "TaskCreate",     "task_create",
         "TaskGet",           "task_get",       "TaskUpdate",
         "task_update",       "TaskList",       "task_list",
-        "TaskStop",          "task_stop",      "TaskOutput",
-        "task_output",       "TaskRun",        "task_run",
+        "TaskStop",          "task_stop",      "KillShell",
+        "KillBash",          "kill_shell",     "TaskOutput",
+        "task_output",       "BashOutput",     "BashOutputTool",
+        "bash_output",       "TaskRun",        "task_run",
         "task_poll",         "Skill",          "skill",
         "Command",           "command",        "AskUserQuestion",
         "ask_user_question", "EnterPlanMode",  "enter_plan_mode",
@@ -528,6 +549,46 @@ test "a bash call asking to disable its own sandbox classifies HIGH" {
     // An ordinary bash call is untouched, and so is an explicit opt-out.
     try testing.expect(p.classifyTool("Bash", "command=ls") == .MEDIUM);
     try testing.expect(p.classifyTool("Bash", "command=ls,dangerouslyDisableSandbox=false") == .MEDIUM);
+}
+
+test "merge-resolutions-003: an admin deny list covers every spelling of a tool" {
+    // `blocked_tool` is the one control that survives bypassPermissions, and
+    // it was both leaky and unwritable for an alias: dispatch routes
+    // `KillShell`/`KillBash`/`kill_shell` to the TaskStop handler, but
+    // `blocked_tool = "TaskStop"` is an exact lookup and did not stop them --
+    // while the obvious operator fix, `blocked_tool = "KillShell"`, failed
+    // `isKnownToolName` and made main.zig exit 2 on the whole policy file.
+    const allocator = testing.allocator;
+    {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        try p.parseLine("blocked_tool = \"TaskStop\"");
+        try p.validate();
+        try testing.expect(p.classifyTool("TaskStop", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("KillShell", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("KillBash", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("kill_shell", "") == .BLOCKED);
+    }
+    {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        try p.parseLine("blocked_tool = \"BashOutput\"");
+        try p.validate();
+        try testing.expect(p.classifyTool("BashOutput", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("bash_output", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("TaskOutput", "") == .BLOCKED);
+    }
+    // zcode's own `Task` CRUD tool must NOT be folded onto `Agent` here: an
+    // operator blocking the subagent launcher has not asked for task
+    // bookkeeping to be blocked, nor the other way round.
+    {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        try p.parseLine("blocked_tool = \"Task\"");
+        try p.validate();
+        try testing.expect(p.classifyTool("Task", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("Agent", "") != .BLOCKED);
+    }
 }
 
 test "unknown policy key fails validation" {

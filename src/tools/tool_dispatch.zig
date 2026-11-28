@@ -3201,6 +3201,57 @@ test "every path-bearing dispatch handler is workspace-contained" {
     }
 }
 
+test "every gate keyed on a dispatch name treats a handler's aliases alike" {
+    // merge-resolutions-002/003. The `reads_path` loop above cannot catch this
+    // class: a handler with no path argument is skipped entirely, so when the
+    // Task handlers learned `KillShell`/`KillBash`/`kill_shell` and
+    // `BashOutput`/`BashOutputTool`/`bash_output`, nothing noticed that
+    // `sandbox.readOnlyMutationTool` and `policy.classifyTool` still knew only
+    // the `TaskStop`/`TaskOutput` spellings. Both gates are exact string
+    // matches, so `TaskStop` was refused by a read-only sandbox while the
+    // byte-equivalent `KillShell` killed the background process tree.
+    //
+    // The invariant is per ENTRY, not per name: whatever a gate decides for
+    // one spelling of a handler it must decide for all of them, because they
+    // reach the identical handler with the identical arguments. Stated this
+    // way the test needs no list of its own to drift.
+    const sandbox = @import("../core/sandbox.zig");
+    const policy_mod = @import("../policy/policy.zig");
+
+    var pol = try policy_mod.Policy.init(testing.allocator);
+    defer pol.deinit();
+
+    for (dispatch_table) |entry| {
+        const first = entry.names[0];
+        const want_read_only = sandbox.readOnlyMutationTool(first);
+        const want_contained = sandbox.workspacePathRequired(first);
+        const want_tier = pol.classifyTool(first, "");
+        for (entry.names[1..]) |name| {
+            if (sandbox.readOnlyMutationTool(name) != want_read_only) {
+                std.debug.print(
+                    "dispatch aliases '{s}' and '{s}' reach one handler but disagree in sandbox.readOnlyMutationTool\n",
+                    .{ first, name },
+                );
+                return error.AliasGateDrift;
+            }
+            if (sandbox.workspacePathRequired(name) != want_contained) {
+                std.debug.print(
+                    "dispatch aliases '{s}' and '{s}' reach one handler but disagree in sandbox.workspacePathRequired\n",
+                    .{ first, name },
+                );
+                return error.AliasGateDrift;
+            }
+            if (pol.classifyTool(name, "") != want_tier) {
+                std.debug.print(
+                    "dispatch aliases '{s}' and '{s}' reach one handler but classify as {s} vs {s}\n",
+                    .{ first, name, @tagName(want_tier), @tagName(pol.classifyTool(name, "")) },
+                );
+                return error.AliasGateDrift;
+            }
+        }
+    }
+}
+
 test "the path-bearing marks cover the handlers that actually read a path key" {
     // The companion to the test above: that one proves every MARKED handler
     // is contained, this one proves the marks themselves are not quietly

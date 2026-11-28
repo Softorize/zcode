@@ -99,33 +99,7 @@ pub fn authorizeToolYoloDirs(
     }
 
     if (std.mem.eql(u8, profile, "read-only")) {
-        // Every tool_dispatch handler that can change bytes on disk (or drive
-        // another agent that can) has to appear here, under EVERY spelling
-        // dispatch accepts -- `matchesToolName` is exact, so a missing synonym
-        // is a hole, not a near miss. `MultiEdit`/`multi_edit`/`file_multi_edit`
-        // (tool_dispatch.zig handleFileMultiEdit) were absent while the
-        // single-edit `Edit` was blocked, so a read-only sandbox refused
-        // `Edit(path=x)` and then happily applied the byte-identical change
-        // through `MultiEdit(path=x, edits=[...])`.
-        if (matchesToolName(tool_name, &.{
-            "file_write",     "Write",         "write",
-            "file_edit",      "Edit",          "edit",
-            "MultiEdit",      "multi_edit",    "file_multi_edit",
-            "NotebookEdit",   "notebook_edit", "git_apply",
-            "GitApply",       "Task",          "task",
-            "TaskCreate",     "task_create",   "TaskUpdate",
-            "task_update",    "TaskStop",      "task_stop",
-            "TaskOutput",     "task_output",   "TaskRun",
-            "task_run",       "TeamCreate",    "team_create",
-            "TeamDelete",     "team_delete",   "SendMessage",
-            "send_message",   "Move",          "move",
-            "Copy",           "copy",          "Delete",
-            "delete",         "GitCommit",     "git_commit",
-            "RunTests",       "run_tests",     "EnterWorktree",
-            "enter_worktree", "ExitWorktree",  "exit_worktree",
-            "CronCreate",     "cron_create",   "CronDelete",
-            "cron_delete",    "OpenPR",        "open_pr",
-        })) {
+        if (readOnlyMutationTool(tool_name)) {
             return .{ .allowed = false, .reason = "read-only sandbox blocks mutations" };
         }
 
@@ -199,6 +173,50 @@ pub fn allowLegacyUnisolatedShell() bool {
     return envFlag("ZCODE_ALLOW_UNISOLATED_SHELL");
 }
 
+/// Tools the `read-only` profile refuses outright.
+///
+/// Every tool_dispatch handler that can change bytes on disk (or drive another
+/// agent that can) has to appear here, under EVERY spelling dispatch accepts --
+/// `matchesToolName` is exact, so a missing synonym is a hole, not a near miss.
+/// `MultiEdit`/`multi_edit`/`file_multi_edit` (tool_dispatch.zig
+/// handleFileMultiEdit) were absent while the single-edit `Edit` was blocked,
+/// so a read-only sandbox refused `Edit(path=x)` and then happily applied the
+/// byte-identical change through `MultiEdit(path=x, edits=[...])`.
+///
+/// `KillShell`/`KillBash`/`kill_shell` and `BashOutput`/`BashOutputTool`/
+/// `bash_output` are the reference-facing spellings dispatch routes to
+/// `handleTaskStop`/`handleTaskOutput`. They reached dispatch in the same
+/// release that rewrote this list and were missed, so `TaskStop(taskId=t1)`
+/// was refused while the byte-equivalent `KillShell(shell_id=t1)` killed the
+/// background process tree and rewrote the task record -- a read-only bypass
+/// decided purely by which synonym the model emitted.
+///
+/// `tool_dispatch.zig` carries a test that walks its registration table and
+/// fails when one spelling of a handler is listed here and a sibling is not.
+pub fn readOnlyMutationTool(tool_name: []const u8) bool {
+    return matchesToolName(tool_name, &.{
+        "file_write",     "Write",         "write",
+        "file_edit",      "Edit",          "edit",
+        "MultiEdit",      "multi_edit",    "file_multi_edit",
+        "NotebookEdit",   "notebook_edit", "git_apply",
+        "GitApply",       "Task",          "task",
+        "TaskCreate",     "task_create",   "TaskUpdate",
+        "task_update",    "TaskStop",      "task_stop",
+        "KillShell",      "KillBash",      "kill_shell",
+        "TaskOutput",     "task_output",   "BashOutput",
+        "BashOutputTool", "bash_output",   "TaskRun",
+        "task_run",       "TeamCreate",    "team_create",
+        "TeamDelete",     "team_delete",   "SendMessage",
+        "send_message",   "Move",          "move",
+        "Copy",           "copy",          "Delete",
+        "delete",         "GitCommit",     "git_commit",
+        "RunTests",       "run_tests",     "EnterWorktree",
+        "enter_worktree", "ExitWorktree",  "exit_worktree",
+        "CronCreate",     "cron_create",   "CronDelete",
+        "cron_delete",    "OpenPR",        "open_pr",
+    });
+}
+
 /// Tools whose path arguments must resolve inside the workspace.
 ///
 /// Membership is by dispatch NAME and `matchesToolName` is exact, so every
@@ -225,27 +243,29 @@ pub fn allowLegacyUnisolatedShell() bool {
 /// the next handler cannot reintroduce the same hole quietly.
 pub fn workspacePathRequired(tool_name: []const u8) bool {
     return matchesToolName(tool_name, &.{
-        "file_read",     "Read",           "read",
-        "file_write",    "Write",          "write",
-        "file_edit",     "Edit",           "edit",
-        "MultiEdit",     "multi_edit",     "file_multi_edit",
-        "NotebookEdit",  "notebook_edit",  "Move",
-        "move",          "Copy",           "copy",
-        "Delete",        "delete",         "ListDir",
-        "list_dir",      "Stat",           "stat",
-        "Glob",          "glob",           "Grep",
-        "grep",          "GitDiff",        "git_diff",
-        "Task",          "task",           "TaskCreate",
-        "task_create",   "TaskGet",        "task_get",
-        "TaskUpdate",    "task_update",    "TaskList",
-        "task_list",     "TaskStop",       "task_stop",
-        "TaskOutput",    "task_output",    "TaskRun",
-        "task_run",      "TaskPoll",       "task_poll",
-        "AttachContext", "attach_context", "Brief",
-        "brief",         "LSP",            "lsp",
-        "EnterWorktree", "enter_worktree", "ExitWorktree",
-        "exit_worktree", "JsonQuery",      "json_query",
-        "SendUserFile",  "send_user_file",
+        "file_read",      "Read",           "read",
+        "file_write",     "Write",          "write",
+        "file_edit",      "Edit",           "edit",
+        "MultiEdit",      "multi_edit",     "file_multi_edit",
+        "NotebookEdit",   "notebook_edit",  "Move",
+        "move",           "Copy",           "copy",
+        "Delete",         "delete",         "ListDir",
+        "list_dir",       "Stat",           "stat",
+        "Glob",           "glob",           "Grep",
+        "grep",           "GitDiff",        "git_diff",
+        "Task",           "task",           "TaskCreate",
+        "task_create",    "TaskGet",        "task_get",
+        "TaskUpdate",     "task_update",    "TaskList",
+        "task_list",      "TaskStop",       "task_stop",
+        "KillShell",      "KillBash",       "kill_shell",
+        "TaskOutput",     "task_output",    "BashOutput",
+        "BashOutputTool", "bash_output",    "TaskRun",
+        "task_run",       "TaskPoll",       "task_poll",
+        "AttachContext",  "attach_context", "Brief",
+        "brief",          "LSP",            "lsp",
+        "EnterWorktree",  "enter_worktree", "ExitWorktree",
+        "exit_worktree",  "JsonQuery",      "json_query",
+        "SendUserFile",   "send_user_file",
     });
 }
 
@@ -599,6 +619,28 @@ const testing = std.testing;
 test "read-only blocks file_write" {
     const d = authorizeTool("read-only", ".", "file_write", "path=a;content=b");
     try testing.expect(!d.allowed);
+}
+
+test "merge-resolutions-002: read-only blocks the background-shell aliases" {
+    // Dispatch routes KillShell/KillBash/kill_shell to handleTaskStop and
+    // BashOutput/BashOutputTool/bash_output to handleTaskOutput, but this list
+    // knew only the Task* spellings -- and it is exact string equality. So
+    // `TaskStop(taskId=t1)` was refused while the byte-equivalent
+    // `KillShell(shell_id=t1)` killed the background process tree and rewrote
+    // the task record on disk: a read-only bypass chosen by synonym.
+    const aliases = [_][]const u8{
+        "TaskStop",    "task_stop",  "KillShell",
+        "KillBash",    "kill_shell", "TaskOutput",
+        "task_output", "BashOutput", "BashOutputTool",
+        "bash_output",
+    };
+    for (aliases) |name| {
+        const d = authorizeTool("read-only", ".", name, "shell_id=t1");
+        if (d.allowed) {
+            std.debug.print("read-only sandbox allowed the mutation '{s}'\n", .{name});
+            return error.ReadOnlySandboxBypassed;
+        }
+    }
 }
 
 test "danger allows shell" {
