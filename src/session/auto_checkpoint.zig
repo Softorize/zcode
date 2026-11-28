@@ -150,23 +150,30 @@ pub fn isArmed() bool {
 /// build tool, package manager and `./script`) counts as mutating. The cost of
 /// a false positive is one cheap snapshot; the cost of a false negative is the
 /// user's work.
+///
+/// `find` and `yq` were on this list and are not: both write. `yq -i` /
+/// `yq --inplace` rewrites its input file, and `find` has `-delete`,
+/// `-exec`/`-execdir` and `-fprint`. `bash_security.bannedSegmentReason`
+/// normally refuses `find` before it runs, but `ZCODE_ALLOW_BASH_BANNED=1` is
+/// documented in that very file as the escape hatch "for one-off power-user
+/// scripts that genuinely need `find -delete`" -- and with it set,
+/// `find . -delete` was classified read-only and took no snapshot.
 const read_only_commands = [_][]const u8{
-    ":",        "basename", "bat",       "cat",
-    "cd",       "cksum",    "cmp",       "column",
-    "comm",     "cut",      "date",      "df",
-    "diff",     "dirname",  "du",        "echo",
-    "false",    "file",     "find",      "fgrep",
-    "egrep",    "grep",     "groups",    "head",
-    "hostname", "id",       "jq",        "ls",
-    "md5",      "md5sum",   "nl",        "od",
-    "popd",     "printenv", "printf",    "ps",
-    "pushd",    "pwd",      "readlink",  "realpath",
-    "rg",       "sha1sum",  "sha256sum", "shasum",
-    "sleep",    "sort",     "stat",      "strings",
-    "tail",     "test",     "tr",        "tree",
-    "true",     "uname",    "uniq",      "uptime",
-    "wc",       "which",    "whoami",    "xxd",
-    "yq",
+    ":",        "basename",  "bat",      "cat",
+    "cd",       "cksum",     "cmp",      "column",
+    "comm",     "cut",       "date",     "df",
+    "diff",     "dirname",   "du",       "echo",
+    "false",    "file",      "fgrep",    "egrep",
+    "grep",     "groups",    "head",     "hostname",
+    "id",       "jq",        "ls",       "md5",
+    "md5sum",   "nl",        "od",       "popd",
+    "printenv", "printf",    "ps",       "pushd",
+    "pwd",      "readlink",  "realpath", "rg",
+    "sha1sum",  "sha256sum", "shasum",   "sleep",
+    "sort",     "stat",      "strings",  "tail",
+    "test",     "tr",        "tree",     "true",
+    "uname",    "uniq",      "uptime",   "wc",
+    "which",    "whoami",    "xxd",
 };
 
 /// `git` subcommands that only read. Everything else (`add`, `commit`,
@@ -181,11 +188,16 @@ const read_only_git_subcommands = [_][]const u8{
     "status",        "symbolic-ref", "var",        "version",    "whatchanged",
 };
 
-/// Flags that make an otherwise read-only command write a file (`sort -o f`,
-/// `diff --output=f`). Matched on the whole segment. `-i` is deliberately
-/// absent: it means "ignore case" to `grep`/`sort`, and the commands where it
-/// means "in place" (`sed`, `perl`) are not on the allowlist at all.
-const in_place_flag_cues = [_][]const u8{ " -o ", " -o=", " --output", " --in-place", " --write" };
+/// Long-form flags that make an otherwise read-only command write a file,
+/// matched as a prefix of the flag body: `--output`, `--output=f`,
+/// `--output-file`, `--in-place`, `--inplace`, `--inplace=.bak`, `--write`.
+///
+/// These used to be space-delimited substrings of the whole segment, which
+/// missed two shapes outright: `sort -oout.txt in.txt` (the cue was `" -o "`,
+/// with a trailing space) and `yq --inplace` (the cue was `" --in-place"`,
+/// which is not a substring of `--inplace`). `tokenIsWriteFlag` matches per
+/// token instead.
+const write_flag_bodies = [_][]const u8{ "output", "in-place", "inplace", "write" };
 
 /// Non-command keys the shell tools' argument payload can carry
 /// (`core/parse_helpers.argsToKvText` renders the whole call as `k=v;k=v`).
@@ -236,13 +248,43 @@ fn hasOutputRedirect(text: []const u8) bool {
     return false;
 }
 
+/// True when `token` is a flag that redirects a command's output into a file
+/// or rewrites its input in place.
+///
+/// `-i` counts, which the old cue list refused to do on the grounds that it
+/// means "ignore case" to `grep`/`sort`. That reasoning only held while no
+/// allowlisted command took `-i` as "in place" -- `yq` did. Telling the two
+/// apart needs per-command flag knowledge this classifier deliberately does
+/// not have, so it over-fires: `grep -i needle` is now classified mutating.
+/// That is the cheap mistake. A false positive is one extra snapshot, taken
+/// BEFORE a command that changes nothing (so the restore point is, if
+/// anything, more faithful); a false negative is the user's work.
+fn tokenIsWriteFlag(token: []const u8) bool {
+    if (token.len < 2 or token[0] != '-') return false;
+    if (token[1] == '-') {
+        const body = token[2..];
+        for (write_flag_bodies) |cue| {
+            if (std.mem.startsWith(u8, body, cue)) return true;
+        }
+        return false;
+    }
+    // A short flag, a cluster, or a flag with its value glued on (`-oout.txt`,
+    // `-i.bak`). Where the flag letters end and the value begins is
+    // per-command knowledge, so any `o`/`i` in the token decides it.
+    for (token[1..]) |c| {
+        if (c == 'o' or c == 'i') return true;
+    }
+    return false;
+}
+
 /// One stage of a command line (between `|`, `&&`, `||`, `;` or a newline).
 fn segmentIsReadOnly(segment: []const u8) bool {
     var rest = std.mem.trim(u8, segment, " \t\r\n&");
     if (rest.len == 0) return true;
 
-    for (in_place_flag_cues) |cue| {
-        if (std.mem.indexOf(u8, rest, cue) != null) return false;
+    var flag_tokens = std.mem.tokenizeAny(u8, rest, " \t\r\n");
+    while (flag_tokens.next()) |token| {
+        if (tokenIsWriteFlag(token)) return false;
     }
 
     // Skip `FOO=bar` environment-assignment prefixes: they change shell state,
@@ -519,6 +561,7 @@ test "isMutatingTool: ordinary shell mutators that match no danger cue" {
         "command=cat x | tee y",
         "command=echo $(rm -rf out)",
         "command=sort -o sorted.txt in.txt",
+        "command=find . -name *.zig",
     };
     for (mutating) |args| {
         testing.expect(isMutatingTool("Bash", args)) catch |err| {
@@ -537,7 +580,10 @@ test "isMutatingTool: ordinary shell mutators that match no danger cue" {
         "command=cd sub",
         "command=grep -rn needle src",
         "command=cat README.md | head -20",
-        "command=find . -name *.zig",
+        // cli-repl-sessions-03: `find . -name *.zig` used to be listed here.
+        // `find` left the allowlist because it writes (`-delete`, `-exec`,
+        // `-fprint`), so it belongs in the mutating set above -- a tightening
+        // of this classifier, not a weakening of this test.
         "command=wc -l src/main.zig 2>/dev/null",
         "command=echo hello",
         "command=git status;description=check the tree;timeout=120000",
@@ -548,6 +594,75 @@ test "isMutatingTool: ordinary shell mutators that match no danger cue" {
             return err;
         };
     }
+}
+
+test "cli-repl-sessions-03: an allowlisted command that writes in place is mutating" {
+    // A turn that ran `yq -i ... values.yaml` and then edited a file took its
+    // one snapshot at the EDIT, i.e. after the yq write -- so `/rewind` to
+    // that prompt restored a tree that still contained the yq change while
+    // reporting "restored code and conversation to before the selected
+    // prompt". `yq` and `find` are off the allowlist: both write.
+    const mutating = [_][]const u8{
+        "command=yq -i '.image.tag = \"v2\"' deploy/values.yaml",
+        "command=yq --inplace '.a = 1' x.yaml",
+        "command=yq --in-place '.a = 1' x.yaml",
+        "command=find . -delete",
+        "command=find . -name *.tmp -exec rm {} ;",
+        "command=find build -type f -delete",
+        // The unspaced forms the space-delimited cue list walked past.
+        "command=sort -oout.txt in.txt",
+        "command=sort -o=out.txt in.txt",
+        "command=diff --output=patch.txt a b",
+        // Deliberate over-fire: `-i` is "ignore case" to grep, but telling
+        // that apart from `yq -i` needs per-command flag knowledge this
+        // classifier does not have, and one spare snapshot is the cheap
+        // mistake. Pinned here so the tradeoff is explicit, not accidental.
+        "command=grep -i needle src",
+    };
+    for (mutating) |args| {
+        testing.expect(isMutatingTool("Bash", args)) catch |err| {
+            std.debug.print("expected mutating: {s}\n", .{args});
+            return err;
+        };
+    }
+
+    // Flags that merely look similar still cost nothing.
+    const read_only = [_][]const u8{
+        "command=git log --oneline -5",
+        "command=jq -r .name package.json",
+        "command=head -n 20 README.md",
+        "command=wc -l src/main.zig",
+        "command=git status --porcelain",
+    };
+    for (read_only) |args| {
+        testing.expect(!isMutatingTool("Bash", args)) catch |err| {
+            std.debug.print("expected read-only: {s}\n", .{args});
+            return err;
+        };
+    }
+}
+
+test "cli-repl-sessions-03: tokenIsWriteFlag matches per token, not by spacing" {
+    try testing.expect(tokenIsWriteFlag("-o"));
+    try testing.expect(tokenIsWriteFlag("-oout.txt"));
+    try testing.expect(tokenIsWriteFlag("-o=out.txt"));
+    try testing.expect(tokenIsWriteFlag("-i"));
+    try testing.expect(tokenIsWriteFlag("-i.bak"));
+    try testing.expect(tokenIsWriteFlag("--inplace"));
+    try testing.expect(tokenIsWriteFlag("--in-place"));
+    try testing.expect(tokenIsWriteFlag("--output"));
+    try testing.expect(tokenIsWriteFlag("--output=x"));
+    try testing.expect(tokenIsWriteFlag("--output-file"));
+    try testing.expect(tokenIsWriteFlag("--write"));
+
+    try testing.expect(!tokenIsWriteFlag("-"));
+    try testing.expect(!tokenIsWriteFlag("-l"));
+    try testing.expect(!tokenIsWriteFlag("-rn"));
+    try testing.expect(!tokenIsWriteFlag("-n20"));
+    try testing.expect(!tokenIsWriteFlag("--oneline"));
+    try testing.expect(!tokenIsWriteFlag("--porcelain"));
+    try testing.expect(!tokenIsWriteFlag("out.txt"));
+    try testing.expect(!tokenIsWriteFlag(""));
 }
 
 test "shellCommandIsReadOnly fails closed on anything it cannot recognise" {
