@@ -1726,9 +1726,13 @@ pub const Store = struct {
 
         var result: CleanupResult = .{};
 
-        // One liveness snapshot for the whole sweep: taken before anything is
-        // deleted, so a session that registers mid-sweep is simply swept on
-        // the next run rather than half-deleted on this one.
+        // One liveness snapshot for the whole sweep, taken before anything is
+        // deleted. A process that registers AFTER the snapshot is not covered
+        // by it -- a millisecond-wide window against someone resuming an
+        // already-expired session at the exact moment this sweep runs.
+        // Re-reading the registry per directory, or per candidate, would
+        // narrow that window without closing it, and would turn a sweep over
+        // N project buckets into N registry scans.
         const guard = self.liveSessionGuard();
         defer guard.live.deinit(self.allocator);
 

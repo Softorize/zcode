@@ -356,7 +356,7 @@ comptime {
 /// Esc or host interrupt.
 ///
 /// Set it, then let the command return normally. `std.process.exit` is called
-/// exactly once, from `installExitStatus`'s defer.
+/// exactly once, from the defer `main` registers for it.
 var requested_exit_code: u8 = 0;
 
 /// Record a non-zero exit status without unwinding the process. Never lowers
