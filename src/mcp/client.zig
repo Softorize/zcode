@@ -2408,7 +2408,9 @@ pub const Client = struct {
 
         const headers = try authHeaders(self.allocator, auth_token);
         defer freeOwnedStrings(self.allocator, headers);
-        const raw = try http_common.callHttpJson(self.allocator, endpoint, headers, body, connectionTimeoutMs());
+        // No client certificate, for the same reason as the Streamable-HTTP
+        // transport below: the host is whatever the registration named.
+        const raw = try http_common.callHttpJsonWithoutClientCert(self.allocator, endpoint, headers, body, connectionTimeoutMs());
         defer self.allocator.free(raw);
         return extractToolCallResultText(self.allocator, raw);
     }
@@ -2419,7 +2421,7 @@ pub const Client = struct {
 
         const headers = try authHeaders(self.allocator, auth_token);
         defer freeOwnedStrings(self.allocator, headers);
-        const raw = try http_common.callHttpJson(self.allocator, endpoint, headers, "{}", connectionTimeoutMs());
+        const raw = try http_common.callHttpJsonWithoutClientCert(self.allocator, endpoint, headers, "{}", connectionTimeoutMs());
         defer self.allocator.free(raw);
         return parseToolsResponse(self.allocator, raw);
     }
@@ -2720,6 +2722,13 @@ pub const Client = struct {
         defer self.allocator.free(header_slices);
         for (owned_headers.items, 0..) |h, i| header_slices[i] = h;
 
+        // `.withhold`: an MCP transport URL comes from a registered server, and
+        // nothing in the registration says that server is the enterprise peer
+        // the mTLS identity was issued for -- a plugin-, project- or
+        // marketplace-supplied `mcp add` entry names an arbitrary host. Fail
+        // closed and keep the identity for the peers the operator named (see
+        // `http_common.ClientCert`); a genuine mTLS MCP endpoint still works
+        // through the global `~/.curlrc`, which zcode does not suppress.
         const secrets = try http_common.writeCurlRequestFiles(
             self.allocator,
             "POST",
@@ -2727,6 +2736,7 @@ pub const Client = struct {
             header_slices,
             body,
             .POST,
+            .withhold,
         );
         defer secrets.cleanup(self.allocator);
 
