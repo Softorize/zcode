@@ -10,6 +10,7 @@ const paths = @import("../core/paths.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const keychain = @import("../core/keychain.zig");
 const git_fs = @import("../core/git_fs.zig");
+const session_registry = @import("../core/session_registry.zig");
 const build_options = @import("build_options");
 const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 const session_key_env = "ZCODE_SESSION_KEY";
@@ -114,6 +115,17 @@ pub const Store = struct {
     /// cap by default; a test can shrink this to exercise the trim path
     /// without writing hundreds of megabytes.
     max_session_bytes: u64 = 256 * 1024 * 1024,
+    /// cli-repl-sessions-01: session ids THIS process is about to open,
+    /// resume or continue, which `cleanupOldSessions` must spare however old
+    /// their transcript looks -- the startup sweep runs before the command
+    /// switch, so it would otherwise be free to delete the very session the
+    /// invocation was launched to resume. Matched exactly or as an id prefix,
+    /// because `--resume <prefix>` takes one. Borrowed (main.zig points this
+    /// at argv/config strings that outlive the Store) and empty by default,
+    /// so a caller that knows of no such session is unaffected. Live
+    /// sessions in OTHER processes come from the registry instead; see
+    /// `liveSessionGuard`.
+    retention_protected_ids: []const []const u8 = &.{},
 
     pub fn init(allocator: std.mem.Allocator, sessions_dir: []const u8, encryption_enabled: bool) !Store {
         try paths.ensureDir(sessions_dir);
@@ -1608,7 +1620,64 @@ pub const Store = struct {
         /// being written to `<zcode_home>/projects/<slug>/` and it only
         /// ever read `<zcode_home>/sessions/`.
         dirs_scanned: usize = 0,
+        /// How many expired-by-mtime sessions the sweep deliberately left
+        /// alone because a live process still holds them (or because
+        /// liveness could not be established at all). Lets a caller tell
+        /// "nothing was old enough" apart from "something was old enough and
+        /// still in use", which are very different answers.
+        spared_live: usize = 0,
     };
+
+    /// Which sessions the retention sweep is forbidden to touch, and whether
+    /// that list can be trusted.
+    ///
+    /// Eligibility below is decided from the transcript's mtime, which says
+    /// how long ago a session was last WRITTEN -- not whether somebody still
+    /// has it open. A session left open in another terminal whose last prompt
+    /// predates the retention window is "expired" by mtime and very much
+    /// alive in fact, and the sweep no longer just unlinks one transcript: it
+    /// takes the ten sidecars and `deleteTree`s the session's entire
+    /// checkpoint-bundle directory with it, which no amount of in-memory REPL
+    /// history can reconstruct. So age is not allowed to stand in for
+    /// liveness, and when liveness is unknown the sweep does nothing.
+    const LiveGuard = struct {
+        /// Ids a live process holds, owned by `session_registry`.
+        live: session_registry.LiveSessions,
+        /// Ids/prefixes this process itself is about to use (borrowed).
+        mine: []const []const u8,
+
+        fn protects(self: *const LiveGuard, id: []const u8) bool {
+            // Fail CLOSED. Skipping one sweep costs the user a day of
+            // retention; getting it wrong costs them every restore point of
+            // a session they are still typing into. (A dead process's stale
+            // or corrupt registry file does NOT reach this branch -- see
+            // `LiveSessions.unknown` -- so one crashed session cannot make
+            // retention permanently inert.)
+            if (self.live.unknown) return true;
+            if (self.live.holds(id)) return true;
+            for (self.mine) |p| {
+                if (p.len == 0) continue;
+                if (std.mem.startsWith(u8, id, p)) return true;
+            }
+            return false;
+        }
+    };
+
+    /// Ask the cross-session registry which sessions other live zcode
+    /// processes are holding. Resolved from this Store's own `sessions_dir`
+    /// (plus the `ZCODE_SESSIONS_DIR` override the registry writers honor) so
+    /// the sweep reads the same registry those writers wrote, without
+    /// re-deriving `$HOME`.
+    fn liveSessionGuard(self: *Store) LiveGuard {
+        const registry_dir = session_registry.registryDirFor(self.allocator, self.sessions_dir) catch {
+            return .{ .live = .{ .unknown = true }, .mine = self.retention_protected_ids };
+        };
+        defer self.allocator.free(registry_dir);
+        return .{
+            .live = session_registry.liveSessionIdsIn(self.allocator, registry_dir),
+            .mine = self.retention_protected_ids,
+        };
+    }
 
     /// Every `<id>.<suffix>` metadata file written next to a session's
     /// `.jsonl`. ONE list: the retention sweep has to delete all of them,
@@ -1632,10 +1701,14 @@ pub const Store = struct {
 
     /// Delete sessions older than `retention_days` based on the `.jsonl`
     /// mtime, together with every sidecar and checkpoint bundle belonging
-    /// to them. Returns how many sessions were removed, how many failed,
-    /// and how many directories were scanned. `retention_days = 0`
-    /// disables cleanup (no-op) so the caller can wire this up
-    /// unconditionally and let the user opt in via config.
+    /// to them. Returns how many sessions were removed, how many were spared
+    /// for being in use, how many failed, and how many directories were
+    /// scanned. `retention_days = 0` disables cleanup (no-op) so the caller
+    /// can wire this up unconditionally and let the user opt in via config.
+    ///
+    /// A session a live process holds is never eligible, however old its
+    /// transcript is, and neither is one named in `retention_protected_ids`:
+    /// see `LiveGuard`.
     ///
     /// Scans the SAME set of directories `listAllProjects` does: the
     /// legacy flat `sessions_dir` plus every `<zcode_home>/projects/<slug>/`
@@ -1653,9 +1726,19 @@ pub const Store = struct {
 
         var result: CleanupResult = .{};
 
+        // One liveness snapshot for the whole sweep, taken before anything is
+        // deleted. A process that registers AFTER the snapshot is not covered
+        // by it -- a millisecond-wide window against someone resuming an
+        // already-expired session at the exact moment this sweep runs.
+        // Re-reading the registry per directory, or per candidate, would
+        // narrow that window without closing it, and would turn a sweep over
+        // N project buckets into N registry scans.
+        const guard = self.liveSessionGuard();
+        defer guard.live.deinit(self.allocator);
+
         // Legacy flat layout first: a session sitting there predates
         // sharding (or was written by a caller that never set `active_cwd`).
-        try self.cleanupSessionDir(self.sessions_dir, cutoff_ns, &result);
+        try self.cleanupSessionDir(self.sessions_dir, cutoff_ns, &guard, &result);
 
         const projects_root = try std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects" });
         defer self.allocator.free(projects_root);
@@ -1671,7 +1754,7 @@ pub const Store = struct {
             const sub_dir = try std.fs.path.join(self.allocator, &.{ projects_root, entry.name });
             defer self.allocator.free(sub_dir);
             // One unreadable bucket must not abort the whole sweep.
-            self.cleanupSessionDir(sub_dir, cutoff_ns, &result) catch {
+            self.cleanupSessionDir(sub_dir, cutoff_ns, &guard, &result) catch {
                 result.errors += 1;
             };
         }
@@ -1683,7 +1766,7 @@ pub const Store = struct {
     /// `iterate()` is exactly the shape that makes a readdir loop skip
     /// files -- and the sweep now unlinks up to eleven files per session,
     /// not one.
-    fn cleanupSessionDir(self: *Store, dir_path: []const u8, cutoff_ns: i128, result: *CleanupResult) !void {
+    fn cleanupSessionDir(self: *Store, dir_path: []const u8, cutoff_ns: i128, guard: *const LiveGuard, result: *CleanupResult) !void {
         var dir = std.Io.Dir.cwd().openDir(rt.io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
@@ -1725,6 +1808,14 @@ pub const Store = struct {
                     continue;
                 };
                 if (stat.mtime.toNanoseconds() >= cutoff_ns) continue;
+
+                // Old enough is not the same as unused. `LiveGuard` is the
+                // only thing between a session another terminal still has
+                // open and the loss of its whole checkpoint tree.
+                if (guard.protects(id)) {
+                    result.spared_live += 1;
+                    continue;
+                }
 
                 try expired.append(try self.allocator.dupe(u8, id));
             }
@@ -3647,6 +3738,165 @@ test "cleanupOldSessions prunes the per-project buckets, not just the legacy dir
     try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "home/checkpoints/bucketed/1700000000-wip.json", .{}));
     // The fresh neighbour in the same bucket is untouched.
     try tmp.dir.access(rt.io, "home/projects/some-project/fresh.jsonl", .{});
+}
+
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// `registryDirFor` honors `ZCODE_SESSIONS_DIR` (the registry's writers do),
+/// so a sibling test that left it pointing at its own tmp dir would send the
+/// sweep looking for liveness in the wrong place. Pin it to "unset" so these
+/// tests read `<sessions_dir>/registry`, which is where they wrote it.
+fn clearSessionsDirOverride() void {
+    @import("../core/env.zig").clearOverrides();
+    _ = unsetenv("ZCODE_SESSIONS_DIR");
+}
+
+/// cli-repl-sessions-01 helpers: the sweep's eligibility test is a transcript
+/// mtime, so a live session is one whose transcript is OLD. Backdating is how
+/// a test says "its last prompt was sixty days ago" without sleeping.
+fn backdateSixtyDays(tmp: *std.testing.TmpDir, sub_path: []const u8) !void {
+    const sixty_days_ago_ns: i128 = clock.nowNanos() - 60 * std.time.ns_per_s * 24 * 60 * 60;
+    const f = try tmp.dir.openFile(rt.io, sub_path, .{ .mode = .read_write });
+    defer f.close(rt.io);
+    try f.setTimestamps(rt.io, .{
+        .access_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } },
+        .modify_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } },
+    });
+}
+
+/// Write a registry entry for `pid` holding `session_id`, the way a live
+/// interactive session registers itself (`session_mgmt.runInteractive`).
+fn writeRegistryEntry(tmp: *std.testing.TmpDir, pid: i32, session_id: ?[]const u8) !void {
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "home/sessions/registry/{d}.json", .{pid});
+    var body_buf: [512]u8 = undefined;
+    const body = if (session_id) |sid|
+        try std.fmt.bufPrint(&body_buf, "{{\"pid\":{d},\"sessionId\":\"{s}\",\"cwd\":\"/repo\",\"kind\":\"interactive\"}}\n", .{ pid, sid })
+    else
+        try std.fmt.bufPrint(&body_buf, "{{\"pid\":{d},\"cwd\":\"/repo\",\"kind\":\"interactive\"}}\n", .{pid});
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = name, .data = body });
+}
+
+test "cli-repl-sessions-01: the sweep spares a session a live process still holds" {
+    clearSessionsDirOverride();
+    // The sweep decided eligibility purely from the transcript's mtime, which
+    // is an AGE test, not a liveness test. So an interactive session open in
+    // another terminal whose last prompt predated `session_retention_days`
+    // had its transcript, its ten sidecars and its WHOLE checkpoint tree
+    // deleted by the next `zcode run` -- after which `/rewind` there answers
+    // "no checkpoint found to restore code from" and no amount of in-memory
+    // REPL history brings the bundles back.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/sessions/registry");
+    try tmp.dir.createDirPath(rt.io, "home/projects/some-project");
+    try tmp.dir.createDirPath(rt.io, "home/checkpoints/open-in-terminal-a");
+    try tmp.dir.createDirPath(rt.io, "home/checkpoints/nobody-holds-this");
+
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home/sessions");
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    // Two equally ancient sessions in the same bucket. The registry says a
+    // running process holds the first one and nothing holds the second.
+    for ([_][]const u8{ "open-in-terminal-a", "nobody-holds-this" }) |id| {
+        var buf: [128]u8 = undefined;
+        const jsonl = try std.fmt.bufPrint(&buf, "home/projects/some-project/{s}.jsonl", .{id});
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = jsonl, .data = "{}\n" });
+        var label_buf: [128]u8 = undefined;
+        const label = try std.fmt.bufPrint(&label_buf, "home/projects/some-project/{s}.label", .{id});
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = label, .data = "a label\n" });
+        var bundle_buf: [128]u8 = undefined;
+        const bundle = try std.fmt.bufPrint(&bundle_buf, "home/checkpoints/{s}/1700000000-auto.json", .{id});
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = bundle, .data = "{}\n" });
+        try backdateSixtyDays(&tmp, jsonl);
+    }
+
+    // This test process is, by definition, running.
+    try writeRegistryEntry(&tmp, session_registry.currentPid(), "open-in-terminal-a");
+    // A crashed session's leftover file: its pid is long gone, so it protects
+    // nothing and -- crucially -- does not make the sweep inert either.
+    try writeRegistryEntry(&tmp, 2147483646, "crashed-long-ago");
+
+    const result = try store.cleanupOldSessions(30);
+    try testing.expectEqual(@as(usize, 1), result.deleted);
+    try testing.expectEqual(@as(usize, 1), result.spared_live);
+    try testing.expectEqual(@as(usize, 0), result.errors);
+
+    // The live session keeps its transcript, its sidecars and its bundles.
+    try tmp.dir.access(rt.io, "home/projects/some-project/open-in-terminal-a.jsonl", .{});
+    try tmp.dir.access(rt.io, "home/projects/some-project/open-in-terminal-a.label", .{});
+    try tmp.dir.access(rt.io, "home/checkpoints/open-in-terminal-a/1700000000-auto.json", .{});
+
+    // The genuinely unused one is still pruned: liveness must not switch
+    // retention off wholesale.
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "home/projects/some-project/nobody-holds-this.jsonl", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "home/checkpoints/nobody-holds-this/1700000000-auto.json", .{}));
+}
+
+test "cli-repl-sessions-01: the sweep spares the session this process is about to resume" {
+    clearSessionsDirOverride();
+    // The sweep runs at startup, BEFORE the command switch, so without this
+    // it could delete the transcript the same invocation was launched to
+    // `--resume`. `--resume` takes an id prefix, so a prefix has to protect.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/sessions");
+    try tmp.dir.createDirPath(rt.io, "home/projects/some-project");
+
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home/sessions");
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/projects/some-project/resume-me-now.jsonl", .data = "{}\n" });
+    try backdateSixtyDays(&tmp, "home/projects/some-project/resume-me-now.jsonl");
+
+    const protected = [_][]const u8{"resume-me"};
+    store.retention_protected_ids = &protected;
+
+    const result = try store.cleanupOldSessions(30);
+    try testing.expectEqual(@as(usize, 0), result.deleted);
+    try testing.expectEqual(@as(usize, 1), result.spared_live);
+    try tmp.dir.access(rt.io, "home/projects/some-project/resume-me-now.jsonl", .{});
+}
+
+test "cli-repl-sessions-01: the sweep deletes nothing when liveness cannot be established" {
+    clearSessionsDirOverride();
+    // Fail closed. A live pid whose registry entry will not parse means "we
+    // cannot tell which session that process holds" -- and an mtime-only
+    // predicate is not a liveness predicate once the sweep destroys
+    // checkpoint bundles. Skipping a sweep costs a day of retention; being
+    // wrong costs the user their restore points.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/sessions/registry");
+    try tmp.dir.createDirPath(rt.io, "home/projects/some-project");
+
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "home/sessions");
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "home/projects/some-project/ancient.jsonl", .data = "{}\n" });
+    try backdateSixtyDays(&tmp, "home/projects/some-project/ancient.jsonl");
+
+    // A running process (this one) with an unreadable entry.
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "home/sessions/registry/{d}.json", .{session_registry.currentPid()});
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = name, .data = "this is not json\n" });
+
+    const result = try store.cleanupOldSessions(30);
+    try testing.expectEqual(@as(usize, 0), result.deleted);
+    try testing.expectEqual(@as(usize, 1), result.spared_live);
+    try tmp.dir.access(rt.io, "home/projects/some-project/ancient.jsonl", .{});
 }
 
 test "cleanupOldSessions refuses a traversal-shaped id instead of deleting the tree" {

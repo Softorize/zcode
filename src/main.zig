@@ -342,7 +342,30 @@ comptime {
     _ = @import("core/import_agent_config.zig");
 }
 
-const RETENTION_SUMMARY_FMT = "session retention: deleted={d} errors={d} dirs_scanned={d} retention_days={d}";
+/// cli-repl-sessions-02: the exit status the command asked for, applied by
+/// `main`'s first-registered defer -- which, defers being LIFO, runs last, so
+/// every teardown defer below it has already run by the time the process
+/// actually exits.
+///
+/// `std.process.exit` from inside `dispatch` skipped all of them, including
+/// `defer mcp.deinit()` (the only non-error path that `child.kill`s a spawned
+/// stdio MCP server) and the OTLP exporter's final flush -- which this PR
+/// added precisely "so even a one-shot run delivers its metrics". And those
+/// exits fire on the most ordinary outcomes there are: `terminal_reason ==
+/// .max_turns` from the default `max_tool_rounds` ceiling, `.aborted` from any
+/// Esc or host interrupt.
+///
+/// Set it, then let the command return normally. `std.process.exit` is called
+/// exactly once, from the defer `main` registers for it.
+var requested_exit_code: u8 = 0;
+
+/// Record a non-zero exit status without unwinding the process. Never lowers
+/// an already-requested status: the first failure to be reported wins.
+fn requestExitCode(code: u8) void {
+    if (code != 0 and requested_exit_code == 0) requested_exit_code = code;
+}
+
+const RETENTION_SUMMARY_FMT = "session retention: deleted={d} spared_live={d} errors={d} dirs_scanned={d} retention_days={d}";
 
 const RetentionLogLevel = enum { info, warn };
 
@@ -808,6 +831,13 @@ pub fn main(init: std.process.Init) !void {
     // failures are swallowed inside applyParentLimits since hosts
     // with stricter pre-existing rlimits will simply keep theirs.
     @import("core/resource_limits.zig").applyParentLimits();
+
+    // cli-repl-sessions-02: FIRST defer registered, therefore LAST to run.
+    // Everything below -- the OTLP final flush, `mcp.deinit()` (which kills
+    // spawned stdio MCP servers), the audit logger, the browser bridge -- has
+    // finished before the process carries the status out. See
+    // `requested_exit_code`.
+    defer if (requested_exit_code != 0) std.process.exit(requested_exit_code);
 
     defer tool_dispatch.deinitCronStore();
     // regression fix: core/env.zig's in-process override map (populated by
@@ -1416,6 +1446,37 @@ pub fn main(init: std.process.Init) !void {
     // Failures are logged and swallowed so a broken sweep can't block
     // session storage from working.
     if (loaded_cfg.config.session_retention_days > 0) {
+        // cli-repl-sessions-01: the sweep spares any session a live process
+        // holds (it reads the cross-session registry itself), but it cannot
+        // know about the session THIS process is about to open -- we have not
+        // registered yet, and the sweep runs before the command switch, so
+        // without this it is free to delete the very transcript the
+        // invocation was launched to resume. Collected here rather than in
+        // the store because argv is what names it.
+        var protected: std.ArrayList([]const u8) = .empty;
+        defer protected.deinit(allocator);
+        // `--session-id <uuid>` pins the id this run will create or reopen.
+        if (loaded_cfg.config.session_id.len > 0) try protected.append(allocator, loaded_cfg.config.session_id);
+        // Every `session <sub> <id>` command and `--resume <id>` carry the
+        // target in `subject`; it may be an id PREFIX, which the store
+        // matches as one.
+        if (opts.subject) |subject| try protected.append(allocator, subject);
+        // `--continue` (and a bare `--resume`) name no id at all: the target
+        // is whatever the project's most recent session is.
+        const continue_target: ?[]u8 = switch (opts.command) {
+            .session_continue, .session_resume => blk: {
+                const saved_cwd = store.active_cwd;
+                store.active_cwd = cwd;
+                defer store.active_cwd = saved_cwd;
+                break :blk session_mgmt.session_cmds.resolveContinueTarget(allocator, &store, opts.all_projects) catch null;
+            },
+            else => null,
+        };
+        defer if (continue_target) |target| allocator.free(target);
+        if (continue_target) |target| try protected.append(allocator, target);
+        store.retention_protected_ids = protected.items;
+        defer store.retention_protected_ids = &.{};
+
         const cleanup_result = store.cleanupOldSessions(loaded_cfg.config.session_retention_days) catch |err| blk: {
             std.log.warn("session retention sweep failed: {s}", .{@errorName(err)});
             break :blk session_store.Store.CleanupResult{};
@@ -1427,7 +1488,7 @@ pub fn main(init: std.process.Init) !void {
         // log line must NOT be gated on `deleted > 0 or errors > 0`, which is
         // exactly the case it has to report. See `retentionSweepLogLevel`.
         if (retentionSweepLogLevel(verboseLogsEnabled(&opts), cleanup_result)) |level| {
-            const args = .{ cleanup_result.deleted, cleanup_result.errors, cleanup_result.dirs_scanned, loaded_cfg.config.session_retention_days };
+            const args = .{ cleanup_result.deleted, cleanup_result.spared_live, cleanup_result.errors, cleanup_result.dirs_scanned, loaded_cfg.config.session_retention_days };
             switch (level) {
                 .info => std.log.info(RETENTION_SUMMARY_FMT, args),
                 .warn => std.log.warn(RETENTION_SUMMARY_FMT ++
@@ -1523,26 +1584,38 @@ pub fn main(init: std.process.Init) !void {
         &mcp,
         browser_ptr,
     ) catch |err| {
+        // cli-repl-sessions-02: this catch-all had the same hole `dispatch`
+        // did -- it exited straight out of `main`, so none of `main`'s own
+        // teardown defers ran on a failed run either. Every arm records the
+        // status and RETURNS; `requested_exit_code`'s defer carries it out.
+        //
         // AgentNotFound: activateAgentByNameStrict already printed
         // a targeted stderr line naming the missing agent; exit 2
         // without dumping the (provider=..., model=...) envelope
         // since it's a CLI argument problem, not a provider crash.
-        if (err == error.AgentNotFound) std.process.exit(2);
+        if (err == error.AgentNotFound) {
+            requestExitCode(2);
+            return;
+        }
         // UnknownOutputStyle: AgentRuntime.init already printed a
         // targeted stderr line. Same reasoning as AgentNotFound --
         // it is a CLI argument problem.
-        if (err == error.UnknownOutputStyle) std.process.exit(2);
+        if (err == error.UnknownOutputStyle) {
+            requestExitCode(2);
+            return;
+        }
         // A closed stdout pipe (`zcode prompt inspect | head`) is not
         // a model/provider failure. Treat it like standard Unix tools:
         // stop writing and exit cleanly without the provider envelope.
-        if (err == error.BrokenPipe) std.process.exit(0);
+        if (err == error.BrokenPipe) return;
         const common = @import("providers/common.zig");
         const stderr = std_io.stderrWriter();
         const provider = loaded_cfg.config.default_provider;
         const model = loaded_cfg.config.default_model;
         const description = common.describeProviderError(err);
         try stderr.print("\nerror: {s} (provider={s}, model={s})\n\n{s}\n", .{ @errorName(err), provider, model, description });
-        std.process.exit(1);
+        requestExitCode(1);
+        return;
     };
 }
 
@@ -1623,7 +1696,7 @@ fn dispatch(
             // emit no SDK `result` message, so the turn's terminal reason is
             // the only exit-code signal. A run that never reached the model
             // must fail the step that invoked it.
-            if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) std.process.exit(1);
+            if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
         },
         .exec => {
             // sdk-headless: same transport routing as `.run`. With a transport
@@ -1656,7 +1729,7 @@ fn dispatch(
             // emit no SDK `result` message, so the turn's terminal reason is
             // the only exit-code signal. A run that never reached the model
             // must fail the step that invoked it.
-            if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) std.process.exit(1);
+            if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
         },
         .models_list => try session_mgmt.cmdModelsList(allocator, cfg, stdout),
         .models_test => blk: {
@@ -2010,7 +2083,7 @@ fn dispatch(
                 try renderOneShotText(allocator, stdout, one_shot.body);
                 // cli-headless-01: same terminal-reason exit code as the
                 // plain `.run`/`.exec` legacy paths above.
-                if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) std.process.exit(1);
+                if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
                 break :blk;
             }
             try session_mgmt.cmdSessionContinue(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent, opts.all_projects, opts.fork_session);
@@ -2508,7 +2581,7 @@ fn runResumeOrContinuePrint(
     try renderOneShotText(allocator, stdout, result.result_text);
     // cli-headless-01: the resumed turn's exit code follows its outcome,
     // exactly as a fresh `--print` run's does.
-    if (result.subtype.isError()) std.process.exit(1);
+    if (result.subtype.isError()) requestExitCode(1);
 }
 
 /// sdk-headless LIVE wiring entry. Routes a `.run`/`.exec` invocation into the
@@ -2660,7 +2733,7 @@ fn runHeadlessDispatch(
     // max-budget, abort) must fail the CI step that invoked it instead of
     // exiting 0 with the failure text sitting in the `error` field. Done
     // after the stdout guard's scope above so the emitted lines are flushed.
-    if (subtype.isError()) std.process.exit(1);
+    if (subtype.isError()) requestExitCode(1);
     return true;
 }
 
@@ -3120,4 +3193,37 @@ test "the retention sweep summary is visible in the deleted=0 errors=0 case" {
         @as(?RetentionLogLevel, null),
         retentionSweepLogLevel(false, .{ .deleted = 3, .errors = 0, .dirs_scanned = 2 }),
     );
+}
+
+test "cli-repl-sessions-02: a non-zero status is recorded, not exited on" {
+    // Five `std.process.exit(1)` calls inside `dispatch` -- reached on the
+    // most ordinary outcomes there are (`.max_turns` from the default
+    // `max_tool_rounds` ceiling, `.aborted` from any Esc) -- skipped every
+    // defer `main` had registered, including `mcp.deinit()` (the only
+    // non-error path that kills a spawned stdio MCP server) and the OTLP
+    // exporter's final flush. They now record the status instead, and
+    // `main`'s first-registered defer (therefore the last to run) is the one
+    // place the process exits from.
+    const saved = requested_exit_code;
+    defer requested_exit_code = saved;
+
+    requested_exit_code = 0;
+    requestExitCode(0);
+    try testing.expectEqual(@as(u8, 0), requested_exit_code);
+
+    requestExitCode(1);
+    try testing.expectEqual(@as(u8, 1), requested_exit_code);
+
+    // The first failure reported wins: a later teardown step cannot mask an
+    // earlier failure, nor can it downgrade one.
+    requestExitCode(2);
+    try testing.expectEqual(@as(u8, 1), requested_exit_code);
+    requestExitCode(0);
+    try testing.expectEqual(@as(u8, 1), requested_exit_code);
+
+    // The terminal reasons the five call sites test on. `.max_turns` is the
+    // one that made this a day-to-day problem rather than a crash-only one.
+    try testing.expect(sdk_headless.mapTerminalReason(.max_turns).subtype.isError());
+    try testing.expect(sdk_headless.mapTerminalReason(.aborted).subtype.isError());
+    try testing.expect(!sdk_headless.mapTerminalReason(.completed).subtype.isError());
 }
