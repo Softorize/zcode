@@ -57,6 +57,33 @@ stripped_workflow_lines() {
   done
 }
 
+# Materialised ONCE, deliberately: re-running the producer per rule spawns one
+# awk per workflow file per rule, and whichever rule reads it must not be able
+# to stop reading early. See the `-q` note on rule 2 below.
+all_workflow_lines="$(stripped_workflow_lines)"
+
+# No reader in this file may exit before its writer has finished.
+#
+# `<producer> | grep -q <pat>` is a SIGPIPE trap under `set -o pipefail`:
+# `grep -q` exits on its FIRST match, the writer dies on EPIPE, the pipeline
+# status becomes 141, and `if ! <pipeline>` then turns that into a *true*
+# branch -- the rule reports a failure it never detected. It is also
+# order-dependent, so it fired on Linux (where `find` enumerated ci.yml early
+# enough for the match to land in grep's first read chunk) and passed on macOS
+# (where ci.yml came last and the writer finished first).
+#
+# Materialising the lines first is NOT sufficient: `printf` is a builtin, but
+# bash runs it in a pipeline subshell with SIGPIPE at its default disposition,
+# so once the payload outgrows the pipe buffer `printf ... | grep -q` returns
+# 141 exactly like awk did. Reproduced with a 15 MB payload: status 141, and
+# the `if !` branch claimed "no match" on a string that contained the match.
+#
+# So: match with a grep that DRAINS its input (no `-q`, output discarded), and
+# use `sed -n '1p'` rather than `head -n 1`, which also exits early.
+lines_match() { # lines_match <extended-regex> -- reads $all_workflow_lines
+  printf '%s\n' "$all_workflow_lines" | grep -E "$1" >/dev/null
+}
+
 # ---------------------------------------------------------------- 1. zig test
 # A bare `zig test <path>` roots the module at that path's directory and never
 # configures the `zcode_runtime` module every shim imports. Tests and fuzz
@@ -68,7 +95,7 @@ stripped_workflow_lines() {
 # `zig test -femit-bin=/tmp/f src/mcp/fuzz_tests.zig` are caught as well as
 # the verbatim `zig test src/mcp/fuzz_tests.zig` that kept the nightly fuzz
 # job red for ~40 nights.
-bare_zig_test="$(stripped_workflow_lines |
+bare_zig_test="$(printf '%s\n' "$all_workflow_lines" |
   grep -E '(^|[^-[:alnum:]_])zig test[[:space:]]+[^;&|]*(\.zig([[:space:]]|$)|(^|[^[:alnum:]_])(src|tests)/)' || true)"
 if [ -n "$bare_zig_test" ]; then
   fail "a workflow runs a bare 'zig test' on a path inside the module tree."
@@ -87,7 +114,7 @@ smoke_invocation='(^|[[:space:]])(bash|sh|source)[[:space:]]+[^[:space:]]*cli_sm
 smoke_invocation="$smoke_invocation|(^|[[:space:]])\.?/[^[:space:]]*cli_smoke\.sh"
 smoke_invocation="$smoke_invocation|run:[[:space:]]*[^[:space:]]*cli_smoke\.sh"
 smoke_invocation="$smoke_invocation|^[^:]*:[0-9]+:[[:space:]]*[^[:space:]]*cli_smoke\.sh([[:space:]]|\$)"
-if ! stripped_workflow_lines | grep -qE "$smoke_invocation"; then
+if ! lines_match "$smoke_invocation"; then
   fail "no workflow invokes scripts/ci/cli_smoke.sh on a non-comment line."
 fi
 
@@ -124,7 +151,7 @@ if [ -n "$os_gated_test_steps" ]; then
 fi
 
 # --------------------------------------------------------- 4. toolchain pinning
-declared="$(sed -n 's/.*\.minimum_zig_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest" | head -n 1)"
+declared="$(sed -n 's/.*\.minimum_zig_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest" | sed -n '1p')"
 if [ -z "$declared" ]; then
   fail "could not read .minimum_zig_version from $manifest."
 else
@@ -135,7 +162,7 @@ else
     rest="${hit#*:}"
     lineno="${rest%%:*}"
     # setup-zig's `version:` is within the next few lines of the `uses:` line.
-    found="$(sed -n "$((lineno)),$((lineno + 6))p" "$file" | sed -n 's/.*version:[[:space:]]*"\{0,1\}\([0-9][0-9.]*\)"\{0,1\}.*/\1/p' | head -n 1)"
+    found="$(sed -n "$((lineno)),$((lineno + 6))p" "$file" | sed -n 's/.*version:[[:space:]]*"\{0,1\}\([0-9][0-9.]*\)"\{0,1\}.*/\1/p' | sed -n '1p')"
     if [ -z "$found" ]; then
       fail "$file:$lineno pins setup-zig but declares no version."
     elif [ "$found" != "$declared" ]; then
