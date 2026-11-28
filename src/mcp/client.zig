@@ -565,21 +565,40 @@ fn transportLooksShellLike(transport: []const u8) bool {
 /// string. If the string is a plain `command arg arg ...` it is tokenized on
 /// whitespace into command + args and spawned directly (so it inherits the
 /// parent env and per-server env behavior). If it contains shell
-/// metacharacters it falls back to `["zsh","-lc",transport]` so existing
-/// shell-style entries keep working.
+/// metacharacters it is run under a login shell (`zsh`, falling back to
+/// `/bin/sh` where zsh is not installed) so existing shell-style entries keep
+/// working.
 fn spawnStdioSessionFromTransport(
     allocator: std.mem.Allocator,
     transport: []const u8,
     auth_token: ?[]const u8,
 ) !StdioSession {
     if (transportLooksShellLike(transport)) {
+        // `zsh` first, unchanged: a transport that relies on the user's login
+        // environment (a PATH set in `.zshrc` for an nvm-installed `npx`,
+        // say) must keep resolving exactly as it did. But zsh is a macOS
+        // assumption -- it is not installed on a stock Debian/Ubuntu, where
+        // every shell-style entry then failed to spawn and surfaced as a
+        // server that would not connect rather than a missing shell. Falling
+        // back only when zsh is genuinely absent cannot change any
+        // environment that already worked. `/bin/sh` is guaranteed present,
+        // and its `-l` is honoured by both dash and bash-as-sh.
         return spawnStdioSession(
             allocator,
             "zsh",
             &[_][]const u8{ "-lc", transport },
             &.{},
             auth_token,
-        );
+        ) catch |err| switch (err) {
+            error.FileNotFound => spawnStdioSession(
+                allocator,
+                "/bin/sh",
+                &[_][]const u8{ "-lc", transport },
+                &.{},
+                auth_token,
+            ),
+            else => err,
+        };
     }
 
     // Tokenize on whitespace into command + args.

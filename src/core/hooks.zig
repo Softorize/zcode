@@ -3483,12 +3483,20 @@ test "hooks-permissions-06: an mcp_tool hook actually invokes the configured ser
     });
     defer result.deinit(alloc);
 
-    try testing.expect(result.ran);
-    try testing.expect(result.blocked);
-    // "tool=Bash" only appears if the real subprocess actually received the
-    // interpolated `${tool_name}` value and echoed it back -- proving the
-    // wiring is live, not degrading to the "no bridge is connected" message.
-    try testing.expect(std.mem.indexOf(u8, result.output, "tool=Bash") != null);
+    // Diagnose rather than assert bare. This is the only test in the suite
+    // that drives a real MCP subprocess under CI, so when it fails it is the
+    // sole signal that the stdio transport is broken on a platform -- and a
+    // bare `TestUnexpectedResult` says nothing about whether the hook never
+    // ran, the server never spawned, or the round trip came back wrong.
+    if (!result.ran or !result.blocked or
+        std.mem.indexOf(u8, result.output, "tool=Bash") == null)
+    {
+        std.debug.print(
+            "mcp_tool hook round trip failed: ran={} blocked={} output='{s}'\n",
+            .{ result.ran, result.blocked, result.output },
+        );
+        return error.McpToolHookRoundTripFailed;
+    }
 }
 
 test "hooks-permissions-06: an mcp_tool hook degrades to a non-blocking error with no live client wired" {

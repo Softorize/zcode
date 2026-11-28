@@ -1961,6 +1961,18 @@ const STRIP_TEXT_WIDTH = 192;
 const PromptStripItems = struct {
     items: [MAX_PROMPT_STRIP_ITEMS]repl_footer_mod.StripItem = undefined,
     count: usize = 0,
+    /// Backing storage for the three strip titles that have to be formatted
+    /// rather than pointed at an existing string (the sandbox-violation
+    /// count, and the two "+N more" overflow titles). A `StripItem.title` is
+    /// a borrowed slice, so formatting into a
+    /// buffer local to the branch that builds it left the pushed item
+    /// pointing into a dead stack frame -- it read correctly on macOS purely
+    /// because nothing had reused those bytes yet, and read as garbage on
+    /// Linux. Same shape as `QueuePreviewSnapshot`, which keeps its row
+    /// bytes beside the slices for exactly this reason.
+    sandbox_title_buf: [64]u8 = undefined,
+    queue_overflow_title_buf: [48]u8 = undefined,
+    task_overflow_title_buf: [48]u8 = undefined,
 
     fn push(self: *@This(), item: repl_footer_mod.StripItem) void {
         if (self.count >= self.items.len) return;
@@ -2550,8 +2562,7 @@ fn buildPromptStripItems(
         });
     }
     if (queue_snapshot.overflow_count > 0) {
-        var overflow_buf: [48]u8 = undefined;
-        const title = std.fmt.bufPrint(&overflow_buf, "+{d} more queued", .{queue_snapshot.overflow_count}) catch "more queued";
+        const title = std.fmt.bufPrint(&strip.queue_overflow_title_buf, "+{d} more queued", .{queue_snapshot.overflow_count}) catch "more queued";
         strip.push(.{
             .kind = .queue,
             .title = title,
@@ -2574,8 +2585,7 @@ fn buildPromptStripItems(
         });
     }
     if (task_notifications.overflow_count > 0) {
-        var overflow_buf: [48]u8 = undefined;
-        const title = std.fmt.bufPrint(&overflow_buf, "+{d} more task updates", .{task_notifications.overflow_count}) catch "more task updates";
+        const title = std.fmt.bufPrint(&strip.task_overflow_title_buf, "+{d} more task updates", .{task_notifications.overflow_count}) catch "more task updates";
         strip.push(.{
             .kind = .task,
             .title = title,
@@ -2615,9 +2625,10 @@ fn buildPromptStripItems(
     // SandboxPromptFooterHint and avoids spamming the footer on a burst of
     // denials.
     if (sandbox_violations > 0) {
-        var sandbox_buf: [64]u8 = undefined;
         const noun = if (sandbox_violations == 1) "violation" else "violations";
-        const title = std.fmt.bufPrint(&sandbox_buf, "{d} sandbox {s}", .{ sandbox_violations, noun }) catch "sandbox violations";
+        // Formatted into the caller-owned struct, not a local: see
+        // `PromptStripItems.sandbox_title_buf`.
+        const title = std.fmt.bufPrint(&strip.sandbox_title_buf, "{d} sandbox {s}", .{ sandbox_violations, noun }) catch "sandbox violations";
         strip.push(.{
             .kind = .notification,
             .title = title,

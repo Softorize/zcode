@@ -1350,14 +1350,24 @@ fn killProcessTree(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) !boo
     // then KILL both and wait again for the group to drain (a KILLed
     // process is visible to `kill -0` until its parent or init reaps it).
     // `exit 0` means "nothing in the tree is left".
+    // No `--` before the negative pid. It reads as belt-and-braces, but
+    // dash -- which IS `/bin/sh` on Debian/Ubuntu -- has a `kill` builtin
+    // that does not accept `--` at all: `kill -0 -- -123` fails with
+    // "Illegal number: -" and exit 2. So on Linux every GROUP signal here
+    // was a parse error, `alive()` fell through to the bare-pid probe, and
+    // `killProcessTree` degraded to exactly the bug it was written to fix:
+    // one TERM to the wrapper shell, the real command and its children left
+    // running, `status=stopped` written over a live tree. A negative pid is
+    // unambiguous without `--`, and `kill -0 -<pid>` / `kill -TERM -<pid>`
+    // behave identically in dash and bash.
     const cmd = try std.fmt.allocPrint(allocator,
         \\pid={d}
         \\alive() {{
-        \\  kill -0 -- -"$pid" 2>/dev/null && return 0
+        \\  kill -0 -"$pid" 2>/dev/null && return 0
         \\  kill -0 "$pid" 2>/dev/null && return 0
         \\  return 1
         \\}}
-        \\kill -TERM -- -"$pid" 2>/dev/null
+        \\kill -TERM -"$pid" 2>/dev/null
         \\kill -TERM "$pid" 2>/dev/null
         \\i=0
         \\while [ "$i" -lt 20 ]; do
@@ -1366,7 +1376,7 @@ fn killProcessTree(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) !boo
         \\  i=$((i+1))
         \\done
         \\if alive; then
-        \\  kill -KILL -- -"$pid" 2>/dev/null
+        \\  kill -KILL -"$pid" 2>/dev/null
         \\  kill -KILL "$pid" 2>/dev/null
         \\  i=0
         \\  while [ "$i" -lt 20 ]; do
@@ -1904,7 +1914,7 @@ fn spawnDetachedScript(allocator: std.mem.Allocator, cwd: []const u8, script_pat
     // `set -m` (monitor mode) is what makes the task killable. POSIX
     // requires a shell with job control enabled to place each background
     // job in its OWN process group, so the recorded `$!` is both the
-    // wrapper shell's pid AND its pgid, and `kill -- -<pid>` reaches the
+    // wrapper shell's pid AND its pgid, and `kill -<pid>` reaches the
     // command and every grandchild it started.
     //
     // Without it the backgrounded wrapper inherited the launcher's process
@@ -2867,7 +2877,7 @@ test "killProcessTree reports false when the pid is gone or invalid" {
     const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
     defer allocator.free(cwd);
 
-    // A non-positive pid is never signalled (a bare `kill -- -0` would hit
+    // A non-positive pid is never signalled (a bare `kill -0` would hit
     // the caller's own process group).
     try testing.expect(!try killProcessTree(allocator, cwd, 0));
     try testing.expect(!try killProcessTree(allocator, cwd, -1));

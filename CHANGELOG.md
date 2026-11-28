@@ -113,6 +113,36 @@ compose.
 - Process exit no longer stalls ~5.25s on an unreachable OTLP collector: the
   shutdown flush is bounded at 500ms and skipped when no counter moved.
 
+#### Linux
+
+Three bugs that only ever ran on macOS before this PR enabled the test suite
+on Linux. All three are in shipped code, not in the tests.
+
+- **`TaskStop` now actually kills a background task's process tree on Linux.**
+  The kill script signalled the process group as `kill -TERM -- -<pid>`, and
+  dash — which *is* `/bin/sh` on Debian and Ubuntu — has a `kill` builtin that
+  rejects `--` outright ("Illegal number: -", exit 2). So every group signal
+  was a parse error, the liveness probe fell through to the bare wrapper pid,
+  and the function degraded to precisely the bug it was written to fix: one
+  SIGTERM to the wrapper shell, the real command and its children left
+  running, and `status=stopped` written over a live process tree. A dev server
+  or test watcher started with `run_in_background` could not be stopped at
+  all.
+- **An MCP server configured with a shell-style transport string now starts on
+  Linux.** Such entries were run under a hardcoded `zsh -lc`; zsh is not
+  installed on a stock Debian/Ubuntu (nor on GitHub's ubuntu runner image), so
+  the spawn failed with `FileNotFound` and surfaced as a server that would not
+  connect rather than as a missing shell. zsh is still tried first, so no
+  environment that already worked changes; the fallback is `/bin/sh -lc`,
+  which is guaranteed present and honours `-l` under both dash and
+  bash-as-sh.
+- **The footer's sandbox-violation and "+N more" strip titles no longer read
+  from freed stack memory.** Each was formatted into a buffer local to the
+  branch that built it and then pushed as a borrowed slice into a struct that
+  outlives the branch. The bytes happened to survive on macOS and were
+  garbage on Linux. The buffers now live on the struct, beside the slices, as
+  the queue-preview rows already did.
+
 #### CI and packaging
 
 - The CLI smoke suite runs on Linux and on a headless macOS runner. Its
