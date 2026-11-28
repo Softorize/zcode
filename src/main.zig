@@ -342,7 +342,7 @@ comptime {
     _ = @import("core/import_agent_config.zig");
 }
 
-const RETENTION_SUMMARY_FMT = "session retention: deleted={d} errors={d} dirs_scanned={d} retention_days={d}";
+const RETENTION_SUMMARY_FMT = "session retention: deleted={d} spared_live={d} errors={d} dirs_scanned={d} retention_days={d}";
 
 const RetentionLogLevel = enum { info, warn };
 
@@ -1416,6 +1416,37 @@ pub fn main(init: std.process.Init) !void {
     // Failures are logged and swallowed so a broken sweep can't block
     // session storage from working.
     if (loaded_cfg.config.session_retention_days > 0) {
+        // cli-repl-sessions-01: the sweep spares any session a live process
+        // holds (it reads the cross-session registry itself), but it cannot
+        // know about the session THIS process is about to open -- we have not
+        // registered yet, and the sweep runs before the command switch, so
+        // without this it is free to delete the very transcript the
+        // invocation was launched to resume. Collected here rather than in
+        // the store because argv is what names it.
+        var protected: std.ArrayList([]const u8) = .empty;
+        defer protected.deinit(allocator);
+        // `--session-id <uuid>` pins the id this run will create or reopen.
+        if (loaded_cfg.config.session_id.len > 0) try protected.append(allocator, loaded_cfg.config.session_id);
+        // Every `session <sub> <id>` command and `--resume <id>` carry the
+        // target in `subject`; it may be an id PREFIX, which the store
+        // matches as one.
+        if (opts.subject) |subject| try protected.append(allocator, subject);
+        // `--continue` (and a bare `--resume`) name no id at all: the target
+        // is whatever the project's most recent session is.
+        const continue_target: ?[]u8 = switch (opts.command) {
+            .session_continue, .session_resume => blk: {
+                const saved_cwd = store.active_cwd;
+                store.active_cwd = cwd;
+                defer store.active_cwd = saved_cwd;
+                break :blk session_mgmt.session_cmds.resolveContinueTarget(allocator, &store, opts.all_projects) catch null;
+            },
+            else => null,
+        };
+        defer if (continue_target) |target| allocator.free(target);
+        if (continue_target) |target| try protected.append(allocator, target);
+        store.retention_protected_ids = protected.items;
+        defer store.retention_protected_ids = &.{};
+
         const cleanup_result = store.cleanupOldSessions(loaded_cfg.config.session_retention_days) catch |err| blk: {
             std.log.warn("session retention sweep failed: {s}", .{@errorName(err)});
             break :blk session_store.Store.CleanupResult{};
@@ -1427,7 +1458,7 @@ pub fn main(init: std.process.Init) !void {
         // log line must NOT be gated on `deleted > 0 or errors > 0`, which is
         // exactly the case it has to report. See `retentionSweepLogLevel`.
         if (retentionSweepLogLevel(verboseLogsEnabled(&opts), cleanup_result)) |level| {
-            const args = .{ cleanup_result.deleted, cleanup_result.errors, cleanup_result.dirs_scanned, loaded_cfg.config.session_retention_days };
+            const args = .{ cleanup_result.deleted, cleanup_result.spared_live, cleanup_result.errors, cleanup_result.dirs_scanned, loaded_cfg.config.session_retention_days };
             switch (level) {
                 .info => std.log.info(RETENTION_SUMMARY_FMT, args),
                 .warn => std.log.warn(RETENTION_SUMMARY_FMT ++
