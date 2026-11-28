@@ -72,6 +72,27 @@ if grep -q '\[\[' "$code"; then
   fail "install.sh uses a bash conditional expression, which dash does not implement"
 fi
 
+# --- 1b. every fetch goes through curl_https ---------------------------------
+#
+# curl_https pins --proto/--proto-redir to https, so a redirect cannot
+# downgrade a hop to cleartext. A download added later is easy to write as a
+# bare `curl -fsSL`, which quietly opts that one asset out of the guarantee --
+# the man-page fetch shipped exactly that way, alongside three siblings that
+# did use the helper. The helper's own body is the only place bare `curl`
+# belongs, so anything else is a regression. (`curl_https` itself does not
+# match: the `_` is excluded from the character after `curl`.)
+bare_curl="$(awk '
+  /^[[:space:]]*curl_https\(\)/ { in_helper = 1; next }
+  in_helper && /^[[:space:]]*}/ { in_helper = 0; next }
+  in_helper { next }
+  $0 ~ /curl[^A-Za-z0-9_]/ || $0 ~ /curl$/ { printf "  %s\n", $0 }
+' "$code")"
+if [ -n "$bare_curl" ]; then
+  fail "install.sh calls curl directly instead of curl_https, so --proto-redir '=https' is not enforced on:
+$bare_curl"
+fi
+echo "ok: every curl invocation goes through curl_https"
+
 # --- 2. Runtime behaviour against a stub curl --------------------------------
 #
 # The stub serves files out of $ZCODE_FAKE_RELEASE and exits 22 (curl's
