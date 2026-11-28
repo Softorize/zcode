@@ -43,16 +43,103 @@ unset ZCODE_CONFIG || true
 unset ZCODE_MANAGED_CONFIG || true
 unset ZCODE_API_AUTH_REQUIRED || true
 
+# Keep every assertion away from /usr/bin/security. Any command that reaches
+# agent init goes through `Store.init` -> `loadSessionKey`
+# (src/session/store.zig), and with no key in the environment that falls
+# through to `keychain.get`, whose macOS backend shells out to
+# /usr/bin/security against the login keychain (src/core/keychain.zig). A
+# headless runner has no unlocked login keychain, so that call never returns:
+# it hung the macOS leg for 19m37s, with `security` still a live child of
+# `zcode` when the job timeout killed it.
+#
+#   ZCODE_SESSION_KEY      short-circuits loadSessionKey before keychain.get
+#   ZCODE_KEYCHAIN_BACKEND forces Backend.detect() to the file store, which
+#                          covers `zcode keychain ...` itself and every other
+#                          secret read
+#
+# Both are needed: the first covers the init path, the second covers the
+# keychain surface the assertions below exercise directly. The key is a
+# throwaway constant and only has to parse as non-zero -- parseSessionKey
+# rejects an all-zero key.
+export ZCODE_SESSION_KEY="hex:00000000000000000000000000000000000000000000000000000000000000ff"
+export ZCODE_KEYCHAIN_BACKEND=file
+
 pass=0
 fail=0
+timeouts=0
+
+# Per-invocation wall-clock cap. Nothing in this suite legitimately takes more
+# than a second or two; the ceiling is here so a hang fails its own assertion
+# with a name attached instead of sitting until the job's timeout-minutes.
+smoke_timeout="${ZCODE_SMOKE_TIMEOUT:-60}"
+
+# The suite's own stderr, kept on a dedicated fd. run_timeout's diagnostic has
+# to survive the caller's redirections -- several call sites send the command's
+# stdout AND stderr into a fixture file, which would otherwise swallow the one
+# line that says which invocation hung.
+exec 9>&2
+
+# A stock macOS runner has neither `timeout` nor `gtimeout`, so this is the
+# portable stand-in. `set -m` puts the command in its own process group so the
+# kill reaps grandchildren too -- a `zcode` blocked on a /usr/bin/security
+# child is the hang this exists for, and killing only the parent leaves
+# `security` orphaned. The watchdog polls rather than sleeping out its full
+# term, so it exits as soon as the command does, while `wait` on the command
+# itself keeps the fast path free of polling latency. The child inherits
+# run_timeout's own fds, so callers redirect `run_timeout ...` exactly as they
+# would the bare command.
+run_timeout() {
+  local secs="$1"; shift
+  local flag="$tmp/.timeout_flag"
+  rm -f "$flag"
+  set -m
+  "$@" &
+  local pid=$!
+  set +m
+  (
+    waited=0
+    while [ "$waited" -lt "$secs" ]; do
+      kill -0 "$pid" 2>/dev/null || exit 0
+      sleep 1
+      waited=$((waited + 1))
+    done
+    : >"$flag"
+    kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    sleep 2
+    kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  ) &
+  local watchdog=$!
+  local rc=0
+  # The redirection suppresses bash's own "Terminated" job notice only; the
+  # command's stderr is its own inherited fd and is untouched.
+  wait "$pid" 2>/dev/null || rc=$?
+  kill -TERM "$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || true
+  if [ -e "$flag" ]; then
+    rm -f "$flag"
+    timeouts=$((timeouts + 1))
+    printf '  TIMEOUT after %ss: %s\n' "$secs" "$*" >&9
+    return 124
+  fi
+  return "$rc"
+}
+
 check() {
   local name="$1"; shift
-  if "$@"; then
+  if run_timeout "$smoke_timeout" "$@"; then
     pass=$((pass + 1))
     printf '  ok  %s\n' "$name"
   else
     fail=$((fail + 1))
     printf '  FAIL %s\n' "$name"
+  fi
+  # A hang repeats across every assertion that reaches the same code path, and
+  # 236 assertions x the cap would still burn the whole job budget. Bail once
+  # the pattern is established -- the run has already failed either way.
+  if [ "$timeouts" -ge 5 ]; then
+    printf '\n==> aborting: %d assertions timed out after %ss each; the binary is hanging, not failing\n' \
+      "$timeouts" "$smoke_timeout" >&9
+    exit 1
   fi
 }
 
@@ -72,11 +159,11 @@ printf '==> zcode CLI smoke (%s)\n' "$BIN"
 
 # --- 1. version + top-level help --------------------------------------
 v_out="$tmp/version.txt"
-"$BIN" --version >"$v_out" 2>&1
+run_timeout "$smoke_timeout" "$BIN" --version >"$v_out" 2>&1
 check "--version emits 'zcode <semver>'" grep -Eq '^zcode [0-9]+\.[0-9]+\.[0-9]+' "$v_out"
 
 h_out="$tmp/help.txt"
-"$BIN" --help >"$h_out" 2>&1
+run_timeout "$smoke_timeout" "$BIN" --help >"$h_out" 2>&1
 check "--help contains 'Getting started'" has_text "$h_out" "Getting started"
 check "--help contains exit-code legend" has_text "$h_out" "Exit codes"
 
@@ -102,25 +189,27 @@ groups=(
 )
 for g in "${groups[@]}"; do
   out="$tmp/group_$g.txt"
-  "$BIN" "$g" >"$out" 2>&1 || true
+  run_timeout "$smoke_timeout" "$BIN" "$g" >"$out" 2>&1 || true
   check "group help: zcode $g" grep -qE "^zcode $g - " "$out"
 done
 
 # --- 3. color / tty behavior ----------------------------------------
 # --help is piped, so --no-color and NO_COLOR must produce byte-for-byte
 # identical output (no ANSI escape bytes anywhere).
-"$BIN" --help >"$tmp/plain.txt" 2>&1
+run_timeout "$smoke_timeout" "$BIN" --help >"$tmp/plain.txt" 2>&1
 check "no ANSI escapes on piped --help" \
   bash -c "! grep -q $'\x1b\[' '$tmp/plain.txt'"
-NO_COLOR=1 "$BIN" --help >"$tmp/nocolor.txt" 2>&1
+run_timeout "$smoke_timeout" env NO_COLOR=1 "$BIN" --help >"$tmp/nocolor.txt" 2>&1
 check "NO_COLOR stable help output" cmp -s "$tmp/plain.txt" "$tmp/nocolor.txt"
-"$BIN" --no-color --help >"$tmp/flag.txt" 2>&1
+run_timeout "$smoke_timeout" "$BIN" --no-color --help >"$tmp/flag.txt" 2>&1
 check "--no-color stable help output" cmp -s "$tmp/plain.txt" "$tmp/flag.txt"
 
 # Prompt diagnostics are used to debug context bloat and prompt-routing
 # failures. They must remain machine-readable and pipe-friendly.
 prompt_inspect_json="$tmp/prompt_inspect.json"
-"$BIN" prompt inspect --json --summary "fix tests" >"$prompt_inspect_json" 2>&1
+# First command in the suite that reaches agent/session init, so it is where a
+# keychain or provider stall shows up first. Capped like everything else.
+run_timeout "$smoke_timeout" "$BIN" prompt inspect --json --summary "fix tests" >"$prompt_inspect_json" 2>&1
 check "prompt inspect summary marks preprocessor skipped" has_text "$prompt_inspect_json" '"preprocessor_skipped":true'
 check "prompt inspect summary omits prompt packets" \
   bash -c "! grep -q '\"system_prompt\"' '$prompt_inspect_json' && ! grep -q '\"user_prompt_packet\"' '$prompt_inspect_json'"
@@ -830,7 +919,25 @@ check "negative integer rejected with range hint" \
 # the generic "delete the file" hint (which was dangerous advice).
 bigdir="$tmp/bigcfg"
 mkdir -p "$bigdir/.zcode"
-head -c 1100000 /dev/urandom | base64 | head -1 > "$bigdir/.zcode/config.toml"
+# Doubled in the shell rather than built with
+# `head -c /dev/urandom | base64 | head -1`: `head` closes the pipe after its
+# first line, which SIGPIPEs base64 and makes the pipeline 141 under
+# `pipefail` -- an abort that took the remaining 200 assertions and every
+# later step in the job with it. And GNU base64 wraps at 76 columns where BSD
+# base64 does not, so on Linux that first line was a 77-byte file that would
+# not have exceeded the limit anyway. No pipeline here, so there is no writer
+# left to short-circuit.
+big_config="zcode"
+while [ "${#big_config}" -lt 1200000 ]; do
+  big_config="$big_config$big_config"
+done
+printf '%s\n' "$big_config" > "$bigdir/.zcode/config.toml"
+unset big_config
+# The three assertions below only mean anything if the fixture really is over
+# the limit. `wc -c` is the portable size probe: `stat` needs -c on GNU and
+# -f on BSD.
+check "oversized config fixture exceeds 1 MiB" \
+  bash -c "[ \"\$(wc -c < '$bigdir/.zcode/config.toml')\" -gt 1048576 ]"
 check "oversized config names file + 1 MiB limit" \
   usage_err_has "exceeds the 1 MiB config size limit" env HOME="$bigdir" "$BIN" config show
 check "oversized config does NOT suggest deleting the file" \

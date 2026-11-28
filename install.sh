@@ -169,7 +169,7 @@ echo "Installed zcode to $install_dir/zcode"
 #   - unwritable man directory          -> skip the page, warn, keep going
 man_prefix="${ZCODE_MAN_DIR:-${install_dir%/bin}/share/man/man1}"
 man_tmp="$tmpdir/zcode.1"
-if curl -fsSL -o "$man_tmp" "$base_url/zcode.1" 2>/dev/null; then
+if curl_https -o "$man_tmp" "$base_url/zcode.1" 2>/dev/null; then
   expected_man_sha="$(awk '
     $2 == "zcode.1" { print $1; exit }
     $2 == "*zcode.1" { print $1; exit }

@@ -62,7 +62,14 @@ check_debug_symbols() {
   local path="$1"
 
   # Use strings heuristic to detect DWARF debug info regardless of binary format
-  if strings "$path" 2>/dev/null | grep -qE 'DW_AT_|\.debug_info|\.debug_line|\.debug_abbrev'; then
+  #
+  # `|| true` on the writer because `grep -q` exits at the first match, which
+  # SIGPIPEs `strings` partway through a multi-megabyte binary. Under
+  # `pipefail` the pipeline then reports 141 -- a non-zero status from the
+  # LEFT side -- so the `if` took the false branch and a binary that DID
+  # carry debug info was reported clean. Swallowing the writer's status
+  # leaves the match itself authoritative.
+  if { strings "$path" 2>/dev/null || true; } | grep -qE 'DW_AT_|\.debug_info|\.debug_line|\.debug_abbrev'; then
     echo "FAIL: debug symbols detected in $(basename "$path")" >&2
     fail=1
     return 1
@@ -145,7 +152,11 @@ check_secrets() {
   )
 
   for pat in "${patterns[@]}"; do
-    if strings "$path" 2>/dev/null | grep -qE "$pat"; then
+    # `|| true` on the writer for the same reason as check_debug_symbols: a
+    # `grep -q` hit SIGPIPEs `strings`, and under `pipefail` that 141 made the
+    # `if` false -- so a matching secret read as "no secret found", which is
+    # the one direction this scan must never fail in.
+    if { strings "$path" 2>/dev/null || true; } | grep -qE "$pat"; then
       echo "FAIL: potential secret pattern ($pat) found in $label $(basename "$path")" >&2
       fail=1
       return 1
@@ -231,7 +242,11 @@ check_vsix() {
   local js_content
   js_content=$(unzip -p "$path" "extension/out/extension.js" 2>/dev/null) || true
   if [ -n "$js_content" ]; then
-    if echo "$js_content" | grep -q 'sourceMappingURL'; then
+    # Here-string rather than `echo |`: a compiled extension.js runs well past
+    # the 64 KiB pipe buffer, so a `grep -q` hit could SIGPIPE the writer and
+    # invert the test under `pipefail`. Matches the `<<<` already used for
+    # "$listing" above.
+    if grep -q 'sourceMappingURL' <<<"$js_content"; then
       echo "FAIL: sourceMappingURL found in compiled JS in $(basename "$path")" >&2
       fail=1
     fi
