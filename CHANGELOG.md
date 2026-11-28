@@ -4,6 +4,308 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Review follow-up on the hardening pass (0.12.71)
+
+Twenty-three verified defects from the pre-merge review of the twelve lanes
+below, most of them drift between two lanes that merged cleanly but did not
+compose.
+
+#### Security
+
+- The bypass-immune path-safety prompt now names **every** unsafe path a call
+  will touch. It stopped at the first one and then recorded a call-wide
+  approval that disarmed the handler-level floor for the rest, so
+  `Copy(src=".git/payload", dst="~/.ssh/authorized_keys")` asked about a
+  routine-looking `.git` touch and then installed an SSH backdoor to a path no
+  prompt had named. Same shape for `Move(from=…, to=…)`.
+- A permission rule and a tool call spelled differently now meet. Rules were
+  stored under the canonical tool name while the lookup compared the raw call
+  name, so `deny: ["Bash(curl)"]` was skipped entirely for a call the model
+  spelled `shell` (a live dispatch name) — and writing the rule as
+  `shell(curl)` did not help, because the store rewrote it. zcode's own `Task`
+  CRUD tool is deliberately *not* folded onto `Agent`, so an `Agent` rule
+  still cannot cover task bookkeeping.
+- A `deny`/`ask` Bash rule is no longer defeated by one extra leading word.
+  `deny: ["Bash(curl:*)"]` — the documented spelling — did not fire on
+  `env curl …`, `A=1 curl …`, `sudo curl …` or `/usr/bin/curl …`. Leading env
+  assignments and wrapper commands are now stripped before matching, and the
+  command word is matched by basename. `allow` rules keep matching the raw
+  command only, so `allow: ["Bash(ls)"]` still does not cover `sudo ls`.
+- A `read-only` sandbox no longer lets a synonym through: dispatch routes
+  `KillShell`/`KillBash`/`kill_shell` to the TaskStop handler and
+  `BashOutput`/`BashOutputTool`/`bash_output` to TaskOutput, and the mutation
+  list knew only the `Task*` spellings — so `TaskStop` was refused while the
+  byte-equivalent `KillShell` killed the background process tree and rewrote
+  the task record.
+- `policy.toml`'s `blocked_tool` — the deny list that survives
+  `bypassPermissions` — now covers a tool under every spelling, and accepts
+  every spelling. `blocked_tool = "TaskStop"` did not stop `KillShell`, and
+  the obvious fix `blocked_tool = "KillShell"` made zcode exit 2 on the whole
+  policy file, so no working configuration existed.
+- An administrator-owned `managed-settings.json` that cannot be read now keeps
+  permission bypass **disabled** instead of re-enabling it. A fleet with
+  `permissions.disableBypassPermissionsMode` saw `/yolo` and
+  `/permissions mode bypassPermissions` start working again the moment an MDM
+  push landed with a syntax error.
+- The mutual-TLS client certificate (`ZCODE_CLIENT_CERT`) is sent to provider
+  and control-plane endpoints only. It was attached to every curl request
+  built through the shared helper, including `http_request`, whose URL the
+  model chooses — so prompt-injected content could make zcode perform TLS
+  client authentication with the corporate identity against an attacker's
+  server. MCP HTTP and MCP OAuth fail closed too; put `cert`/`key` in
+  `~/.curlrc` if an MCP server genuinely shares that identity.
+- `NODE_EXTRA_CA_CERTS` is no longer mapped onto curl's `cacert`. Node's
+  variable **adds** a root; curl's **replaces** the trust store, so an
+  operator with one internal CA and no `CURL_CA_BUNDLE` had every model call,
+  MCP call and `http_request` fail with `error.SslError`. `/doctor` now says
+  the variable is inert and names `CURL_CA_BUNDLE`.
+- A stalled stream no longer half-executes a turn. The salvage path returned a
+  truncated stream's bytes as a success, and the truncation signal was only
+  consulted when the salvaged frames carried no tool calls — so the first tool
+  call ran for real, the next was dispatched with unfinished arguments, and
+  history recorded an ordinary completed round. A stalled turn is now
+  continued, and a tool call whose arguments are not complete JSON is never
+  emitted.
+
+#### Data safety
+
+- The session retention sweep can no longer delete a **live** session. It
+  decided purely from the transcript's mtime, so with
+  `session_retention_days = 2` a session open in another terminal whose last
+  prompt was three days old lost its transcript, all ten sidecars and its
+  entire `checkpoints/<id>/` tree — irreversibly, and `/rewind` there then
+  answered "no checkpoint found". A session another running process holds is
+  now spared whatever its age, as is the session the current invocation is
+  about to open or resume, and a sweep that cannot establish liveness deletes
+  nothing. The retention log line gained `spared_live=<n>`.
+- Auto-checkpoint treats `yq` and `find` as mutating, and matches in-place and
+  output flags per token, so `yq -i`, `--inplace`, `-o<file>` and `-i<suffix>`
+  are caught. A turn that wrote through `yq -i` and then edited a file took
+  its one snapshot *after* the write, so `/rewind` restored a tree that still
+  contained the change while reporting that it had not.
+- A failing one-shot run now runs its teardown before exiting. Five
+  `std.process.exit(1)` calls reached on ordinary outcomes (`max_turns`, an
+  Esc/interrupt abort) skipped every `defer` in `main`, so spawned stdio MCP
+  servers were never killed and the final telemetry batch was dropped on
+  exactly the runs that failed. Exit codes are unchanged.
+
+#### Correctness
+
+- `/cost`'s `session_cost` and `last_turn_cost` include prompt-cache spend
+  (cache read at 0.1x, cache write at 1.25x). They were priced from the
+  non-cache token totals alone, so a cached session's headline could be ~2.7x
+  too low and disagreed with the status line, the `--max-budget-usd` cap and
+  the per-model block printed directly beneath it. Four cache-token counters
+  are now reported, and `cost_inaccurate` also fires for an unpriced model
+  whose tokens were all cache.
+- `/usage`, the footer context meter and the near-capacity warning measure the
+  whole prompt, not just the billable tail. The provider's `input_tokens`
+  excludes the cache counters, so on a cache-warm Anthropic session — the
+  default — the meter read ~0% however long the session ran and the
+  "Context low" nudge never fired. The same turn now reads 75% instead of
+  0.5%. Auto-compaction was never affected; it measures separately.
+- `OTEL_METRIC_EXPORT_INTERVAL=0` (or any value under a second) means "use the
+  60s default" instead of spinning the exporter thread with no sleep at all,
+  rendering a batch and spawning a curl per iteration for the life of the
+  process.
+- `session.id` on exported OTLP metrics can no longer be a splice of two
+  session ids read from a half-finished write.
+- Process exit no longer stalls ~5.25s on an unreachable OTLP collector: the
+  shutdown flush is bounded at 500ms and skipped when no counter moved.
+
+#### Linux
+
+Three bugs that only ever ran on macOS before this PR enabled the test suite
+on Linux. All three are in shipped code, not in the tests.
+
+- **`TaskStop` now actually kills a background task's process tree on Linux.**
+  Two independent faults, both silent and both total. The kill script
+  signalled the process group as `kill -TERM -- -<pid>`, and dash — which *is*
+  `/bin/sh` on Debian and Ubuntu — has a `kill` builtin that rejects `--`
+  outright ("Illegal number: -", exit 2), so every group signal was a parse
+  error. And addressing the group at all assumed the launching shell had put
+  the wrapper in a group of its own via `set -m`, which does not hold on
+  Linux. Either way only the bare wrapper pid was signalled: the wrapper
+  exited, the real command was reparented to pid 1 and kept running, and the
+  wait loop — which only ever asked about the group and the wrapper — saw the
+  wrapper gone and reported a successful stop. `status=stopped` was written
+  over a live process tree, which is the exact bug the function exists to
+  prevent, and a dev server or test watcher started with `run_in_background`
+  could not be stopped at all. The stop now enumerates the wrapper's whole
+  descendant set *before* it signals anything (once the wrapper dies its
+  children are reparented and the ppid chain that identifies them is gone),
+  signals each one as well as the group, treats an unreaped zombie as gone,
+  and escalates TERM to KILL only while something is genuinely still alive.
+- **An MCP server configured with a shell-style transport string now starts on
+  Linux.** Such entries were run under a hardcoded `zsh -lc`; zsh is not
+  installed on a stock Debian/Ubuntu (nor on GitHub's ubuntu runner image), so
+  the spawn failed with `FileNotFound` and surfaced as a server that would not
+  connect rather than as a missing shell. zsh is still tried first, so no
+  environment that already worked changes; the fallback is `/bin/sh -lc`,
+  which is guaranteed present and honours `-l` under both dash and
+  bash-as-sh.
+- **The footer's sandbox-violation and "+N more" strip titles no longer read
+  from freed stack memory.** Each was formatted into a buffer local to the
+  branch that built it and then pushed as a borrowed slice into a struct that
+  outlives the branch. The bytes happened to survive on macOS and were
+  garbage on Linux. The buffers now live on the struct, beside the slices, as
+  the queue-preview rows already did.
+
+#### CI and packaging
+
+- The CLI smoke suite runs on Linux and on a headless macOS runner. Its
+  oversized-config fixture used `head -c /dev/urandom | base64 | head -1`,
+  which is a SIGPIPE trap under `pipefail` and which GNU `base64` wraps at 76
+  columns, so on Linux it aborted the suite 37 assertions in and took every
+  later step of the job with it; and key resolution shelled out to
+  `/usr/bin/security`, which never returns on a runner with no unlocked login
+  keychain, hanging macOS for the job's full 25-minute budget. The suite is
+  now keychain-free, every invocation is capped by a portable pure-bash
+  timeout (macOS ships no `timeout`), and a new assertion proves the fixture
+  really exceeds 1 MiB.
+- `check_ci_gates.sh` no longer reports a failure it did not detect: its
+  `grep -q` sat downstream of a multi-file producer, so SIGPIPE under
+  `pipefail` made the rule fire on Linux and pass on macOS.
+- `scripts/release/audit_release_artifacts.sh`'s debug-symbol and secret scans
+  no longer **invert** under `pipefail` — a `grep -q` hit SIGPIPE'd `strings`
+  mid-binary and the 141 from the writer made the `if` false, so a binary that
+  did carry debug symbols or a leaked token was reported clean.
+- The fuzz "budget inert" guard asserts the harnesses' own reported generated
+  input counts instead of wall-clock elapsed, which included ~80s of
+  `zig build` and so could never fire on the 60s pull-request leg (and could
+  fail falsely on the nightly leg).
+- `install.sh`'s man-page download goes through the `curl_https` helper, so a
+  redirect cannot downgrade that one asset to cleartext; a new gate asserts
+  every `curl` in the script uses the helper. Its executable bit is restored.
+
+### Hardening pass: twelve review lanes (0.12.70)
+
+Twelve independent hardening lanes, each a confirm-then-fix pass over one
+subsystem with a reviewer follow-up. Grouped by area; within a group the
+security fail-closed changes come first.
+
+#### Security
+
+- The sandbox now contains **every** path argument a tool call can carry (`file_path`, `notebook_path`, `from`/`to`/`src`/`dst`, the LSP tool's camelCase `filePath`), expands `~/...` before checking it, resolves `..` and symlinks, and fails closed — a write or read outside the workspace is refused whichever argument name the model uses. Containment is now driven by the dispatch registration table rather than a hand-maintained list, and `AttachContext`/`Brief`, `LSP`, `JsonQuery`, `SendUserFile` and `EnterWorktree`/`ExitWorktree` — which were never passed to the workspace check at all — are covered.
+- The `read-only` sandbox profile now blocks `MultiEdit` (it previously refused `Edit` and then applied the identical change through `MultiEdit`), and `Grep`/`Glob` search roots are confined to the workspace, so the most restrictive profile no longer allows searching the whole filesystem.
+- The bypass-immune path-safety floor now applies to `Delete`, `Move` and `Copy` and inspects every path argument, and it knows the credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.gcloud`), zcode's own config/cache/state/data homes, `~/.local/bin`, the LaunchAgents/LaunchDaemons/cron.d persistence paths and the SSH/`.netrc`/`crontab` credential files. Approving a path-safety prompt now completes the operation instead of being refused again by the floor.
+- A `Bash` call that asks to turn its own sandbox off (`dangerouslyDisableSandbox`) is gated on its own explicit confirmation. A `PreToolUse` hook `allow`, a `permissions.allow: ["Bash"]` rule, acceptEdits auto-allow or a blanket "always allow for this session" grant no longer hand it an unsandboxed shell, and the prompt is shown even under `--yolo` / `--approve-high`. A session that cannot prompt runs the command under its own sandbox profile and tells the model the override was dropped; an enterprise sandbox lock still wins over everything.
+- The environment handed to a sandbox-wrapped shell is built from an **allowlist** (PATH, HOME, SHELL, USER, TERM, LANG/LC_*, TZ, …) rather than the parent environment minus a secret-name heuristic, so credential-bearing names the heuristic did not match — `DATABASE_URL`, `REDIS_URL`, `MONGODB_URI`, a bare `OPENROUTER_KEY` — no longer reach the sandboxed child. A sandboxed shell also no longer loses PATH/HOME/LANG/SSH_AUTH_SOCK when any environment override is in play.
+- Parallel read-only tool batches now pass through the same sandbox, policy, path-safety, permission, approval and audit chain as a single call, and record the verdict actually reached. `HttpRequest` is no longer treated as read-only (plan mode blocks it), and Skill/Command are no longer run from the batch pool.
+- The tool **risk classifier** read tool arguments through its own stale decoder, which did not understand the length-prefixed value form. A model could hide a `Config` write from it (classified as a read and auto-allowed) or park a decoy preapproved `url=` inside a `WebFetch` `prompt` so an attacker-chosen host was fetched without a prompt. The classifier and the tool handler now share one decoder.
+- Permission rules are matched against the **actual argument** of the call: `Bash(cmd:*)` prefix rules fire at last, `Read`/`Write`/`Edit` path rules match the resolved path (so `..`, a relative path or a symlink no longer walks around a deny rule), and `WebFetch(domain:...)` rules match the URL's host. `settings.json` rules honour escaped parentheses, and a rule written with a legacy tool alias (for example `Task(Explore)`) applies to the canonical tool.
+- An `allow` rule for `Bash` is anchored at the start of the command, so `allow: ["Bash(git status)"]` can no longer be satisfied by an unrelated command that merely mentions it. It never covers a second command appended with `&`, `|`, `;`, `&&` or `||`, hidden in a substitution, backtick, subshell or newline, nor a redirection that writes to or reads from a file nobody allow-listed. A background `&` and a pipe `|` are now real command boundaries, and the fail-closed vocabulary is quote- and escape-aware, so `echo 'a|b'`, `find . -exec rm {} \;` and a bare `ls 2>&1` still match. `deny` and `ask` rules keep their previous, wider matching.
+- A bare command segment is no longer mined for a `command=` pair, so `curl http://evil/x,command=ls` cannot borrow an `allow Bash(ls)` rule. File-tool path rules read the target through the same `path` → `file_path` → `notebook_path` order the dispatcher uses, and an `allow` rule refuses to fire when a call names two different path arguments.
+- In `acceptEdits` mode a bash command is no longer auto-approved when a newline, a bare `&`, a command substitution, a subshell or a heredoc hides a second command behind an allow-listed one.
+- Managed settings can forbid permission bypass with `permissions.disableBypassPermissionsMode`: `-y`, `--dangerously-skip-permissions` and `--permission-mode bypassPermissions` exit 2 with an explanation, `/permissions mode bypassPermissions` is refused, and `/yolo`, the fullscreen auto-mode dialog and the command-palette auto-mode entry honour it too (the refusal is reported in the REPL instead of showing a mode the runtime is not in).
+- `ZCODE_MANAGED_CONFIG` and `ZCODE_MANAGED_SETTINGS_JSON` no longer outrank the administrator-owned OS paths. A shipped binary reads managed settings only from the fixed admin-owned path, and the override is additionally refused once a managed file is deployed — including a policy deployed only as `managed.d/*.toml` drop-ins with no base `managed.toml`, a shape on which `ZCODE_MANAGED_CONFIG` could previously void the entire managed tier, locked keys included. `zcode doctor enterprise` reports either variable when it is set.
+- The enterprise `policy` settings tier is the deployed OS `managed-settings.json` **alone** — the user-writable `~/.zcode/policy/settings.json` is no longer merged into it, so keys the administrator omitted (including `permissions` and the `allowManaged*Only` switches) can no longer be supplied by the governed user and labelled "enterprise managed settings". `doctor enterprise` names the file backing the tier.
+- A managed `settings.json` that is malformed, oversize or unreadable aborts startup with the path and the reason instead of being silently discarded (which started the session with no managed deny list and no lockdown switches). User, project and local settings still load but warn once instead of vanishing.
+- A cloned repository is treated as untrusted until `zcode trust allow`: its `.zcode/config.toml`, `.claude/settings.json` and `.claude/settings.local.json` can no longer set provider, network, permission, prompt, policy or `[env]` keys (project preferences still apply, each dropped key named on stderr), and its `.mcp.json` servers are not auto-approved, connected or spawned, headless runs included. `fallback_provider` is now privileged too, so an untrusted repo cannot choose which vendor serves the fallback leg. The `[env]` lockdown previously covered only `.zcode/config.toml`, so the same payload applied verbatim from the settings.json beside it and reached the environment of every spawned tool.
+- Managed `disableAllHooks` and `allowManagedHooksOnly` gate **every** hook source — legacy `.sh` file hooks, plugin manifest hooks, settings.json hooks and session/frontmatter hooks — instead of only settings.json hooks. A workspace `SKILL.md` or agent definition must pass the hook fingerprint trust gate (`zcode trust hook-allow`) before its `command`/`script` frontmatter hooks run, matching project `settings.json` hooks.
+- A `!`cmd`` reference in a command or skill body that ships inside the repository no longer runs on the file's own `allowed-tools` frontmatter alone: the file must pass `zcode trust hook-allow`, and the resolved command is checked against the permission engine, so a `permissions.deny` rule (including an enterprise deny list) outranks what the file claims for itself. A narrow grant such as `Bash(git status:*)` can no longer be stretched over a second command hidden in a command substitution, a process substitution, a heredoc or an embedded newline.
+- Instruction files (`CLAUDE.md`, `.claude/rules/*`, `@include` targets) are resolved through symlinks and must stay inside the workspace being scanned, so a committed symlink can no longer splice an outside file such as `~/.aws/credentials` into the system prompt.
+- Marketplace plugin and command install/uninstall validate entry names as plain identifiers and assert containment before any `deleteTree`/`copyTree`, so a catalog- or CLI-supplied `../..` can no longer delete or overwrite paths outside the install root.
+- A `deny` permission rule, `--disallowedTools`, an agent's `disallowedTools`, or a `blocked_tool` entry in `policy.toml` naming an MCP tool such as `mcp__github__delete_repo` now also blocks the equivalent `mcp_invoke` call, and the approval prompt names the MCP tool being reached.
+- `http://localhost.evil.com` and `http://127.0.0.1.evil.com` are no longer treated as safe transports, so the control-plane token is not sent to them in cleartext and the updater cannot be downgraded to plaintext. Policy, managed-settings and audit sync go through the egress/SSRF check.
+- The API server's OIDC verifier no longer accepts tokens signed by a revoked key indefinitely while the identity provider is unreachable: a cached JWKS is refused once it is more than 24 hours past its TTL, and verification fails closed.
+- The remote daemon no longer serves files outside `~/.zcode/shares` through a planted symlink; share reads use the realpath-verified path and refuse to follow symlinks or open non-regular files. Its per-IP rate limit now applies per client instead of placing every client in one shared bucket, and both limiters are no longer mutated concurrently from connection threads.
+
+#### Data safety
+
+- Tool-call arguments are no longer truncated at the first `;`, `,` or newline inside a value. `Write` no longer puts only the first line of a file on disk and reports success, and `Edit` no longer applies a different substitution than the one requested.
+- `NotebookEdit` no longer writes its own error message, or a one-cell stub, over your notebook and reports `notebook updated` — a notebook it cannot parse or safely edit is left byte-identical and the failure is reported. `cell_id` now accepts the cell's own nbformat id as well as a position (an id string was previously read as cell 0, destroying an unrelated cell and dropping its `id`); an unknown id, or a replace/insert/delete with no target at all, is refused instead of defaulting to cell 0, and a replaced cell keeps its id and metadata.
+- `Read` no longer answers "file unchanged since your earlier Read" after a partial read. A sliced read, a size-truncated read or an `Edit` no longer makes the rest of a file unreachable for the session.
+- `Edit`/`MultiEdit` no longer mistake tab-separated data for `Read`'s line-number gutter, which silently dropped the first field of replacement text in `.tsv` files.
+- Stopping a background `Bash` kills the command and everything it started, instead of only the wrapper shell, and escalates to SIGKILL verified against the whole process group — a dev server or test watcher started with `run_in_background` can actually be stopped, a grandchild that ignores SIGTERM is stopped too, and a tree that survives is reported as a failed stop instead of `status=stopped`.
+- `session_retention_days` actually prunes now. The sweep scans the per-project session buckets rather than only the legacy flat directory (where a current install has no sessions at all), and deletes each expired session's sidecars and checkpoint bundle alongside its transcript — including `.firstprompt`, which held your prompt text in cleartext and previously survived retention forever. The sweep could also be made to delete the whole `~/.zcode` tree: it took the session id straight from a filename and fed it to a recursive delete without validation, so a file named `...jsonl` pointed that delete at `~/.zcode/checkpoints/..`. Ids that are not valid session ids are skipped before anything destructive runs. A sweep that found nowhere to look is now reported instead of printing nothing.
+- A transcript record and its newline are written as a single append, so a crash or a second zcode process on the same session can no longer merge two records into one unreadable line and lose both turns. A tail torn by a crash costs only the torn record.
+- `Read`, `Grep`, `WebFetch`, `WebSearch` and `HttpRequest` strip invisible and private-use Unicode (zero-width joiners, BiDi overrides, private-use areas, U+E0020-range tag characters) from everything they put in front of the model, closing the cheapest prompt-injection channel in the product. `Read` says out loud when it stripped something, and how many bytes. The `.pdf` branch returned `pdftotext` output verbatim and bypassed the filter entirely; both `Read` branches now go through it.
+- Fixed a crash ("Invalid free", exit 134 on Debug) and silent heap corruption on ReleaseSafe when loading todos, instruction files, context blocks, compaction boundaries or session stats failed partway through — seven mis-sized `ArrayList` frees, two of which were also a double free plus a read of undefined memory.
+- Fixed tool calls being silently dropped when a model's tool-call arguments contained a control byte, which made the turn look like an empty or garbled response with no error, and `notebook` writing a `.ipynb` that no reader can open when a cell's source contained one.
+- `async` command hooks no longer hang the agent indefinitely when the event payload exceeds the stdin pipe buffer — a single `Read` of a ~100 KB file was enough — and they now actually honour their timeout: the pending registry enforces it when draining, so a hook that never exits, or that leaves a grandchild holding its stdout open, can no longer hang the agent at session end.
+- `zcode kill`, `stop`, `rm` and `respawn` no longer SIGTERM an unrelated process that inherited a stopped or crashed session's recycled pid; a stale record is reported and cleaned up instead. `kill`/`stop` can signal a background session again after a first SIGTERM it survived, say when they did not signal anything instead of printing `stopped pid=N` unconditionally, and a record with no `startedAt` field is treated as "age unknown" rather than as a recycled pid.
+- Conversation history is no longer truncated to a flat 24 turns regardless of context window; the window is driven by the token budget, so a long agentic turn full of tool results stops silently dropping the earlier conversation while 90% of the window sits unused. `max_history_turns` becomes an optional override, defaulting to 0 (no turn cap). The window also no longer over-commits the request: it claimed 75% of the input budget for the conversation alone, ignoring the system prompt, tool schemas, instruction files and context blocks sharing that budget, so at a 32k window the request went out about 1,100 tokens over and came back a provider error.
+- `auto_compact_enabled = false` now actually stops automatic compaction instead of only re-wording a warning, and `--autocompact`, `/autocompact` and `auto_compact_window` genuinely move the compaction trigger point instead of only changing a displayed number. Auto-compaction also fired far too early on small context windows — the trigger compared an absolute token threshold against a percentage denominator it did not belong to, silently dropping the default from 60% to 23% of history usage at a 32k window.
+- Path-scoped rules in `.claude/rules/*.md` (`paths:` / `globs:` frontmatter) finally load. They were gated out on every turn, even when you were working inside the directory they were scoped to.
+
+#### Providers
+
+- The default interactive streaming path no longer passes your API key or your whole prompt on curl's command line, where any process running as you could read them with `ps`; this also removes the prompt-size ceiling that made large prompts fail to send at all.
+- A 401/429/500/529 during a streaming turn is recognised as an error and retried (honouring `Retry-After` and the fallback model) instead of being shown to you as the assistant's reply and saved into the session. An error status now outranks a stalled stream, so a >= 400 whose error page arrived too slowly to beat the stall detector is no longer returned as the answer with no retry, fallback or circuit-breaker, and a stalled 401 invalidates the cached credential. A provider that aborts a stream mid-answer with an error frame no longer looks like a complete, successful reply.
+- A long but healthy generation is no longer killed at `provider_timeout_ms`: the streaming timeout is a stall detector, and a stream that goes quiet keeps the partial answer — marked truncated, so the agent loop continues it from where it stopped, instead of presenting a half-finished answer as complete and writing it to history.
+- Native tool calls are no longer dropped on interactive streaming turns, so the agent stops narrating work it never performed and tool-only turns stop coming back empty. Parallel tool calls from OpenAI-compatible providers no longer have their arguments concatenated into one another, and a tool call's id is preserved.
+- Token usage on interactive turns uses the provider's own counts instead of a tokenizer estimate (which was also using the wrong model profile), so `/cost` and the context meter are accurate. `/cost`, the status-line session cost, `--max-budget-usd` and the headless result now include prompt-cache read and write costs, which were omitted entirely — a long cached session's reported spend was missing the whole cache-write premium.
+- Prompt caching now caches the stable part of the prompt, so a long session gets cache reads; previously the breakpoint sat after content that changed every round, so each request paid a cache-write premium and never got a read.
+- `/model sonnet[1m]` works: the `[1m]` suffix is no longer sent as part of the model id, and the 1M-context beta is actually requested. The suffix was also reaching OpenRouter, OpenAI-compatible gateways, Groq, DeepSeek, local servers, Gemini and Azure, all of which rejected it as an unknown model; it is stripped before the request is built, for every provider.
+- Added `ZCODE_API_KEY_HELPER` to obtain a short-lived provider credential, cached on a TTL (`ZCODE_API_KEY_HELPER_TTL_MS`, default 5 minutes) and refreshed on a 401/403; `ANTHROPIC_AUTH_TOKEN`, sent as `Authorization: Bearer`, for gateways that mint OAuth tokens; mutual-TLS client certificates via `ZCODE_CLIENT_CERT` / `ZCODE_CLIENT_KEY` / `ZCODE_CLIENT_KEY_PASSPHRASE`, sent to provider and control-plane endpoints only; and `ANTHROPIC_CUSTOM_HEADERS` as an alias for `ZCODE_CUSTOM_HEADERS`, so a gateway runbook written for the Anthropic env names works verbatim.
+
+#### Headless / SDK
+
+- `--print` exits 1 and reports `is_error: true` with an `error_*` subtype when the turn failed (hard provider/auth error, max-turns, max-budget, exhausted structured-output retries, abort), instead of exiting 0 with `subtype: "success"` and the failure text in `result`. `exec --json` carries `is_error` and `terminal_reason`, so a CI consumer can tell a failed turn from an answer.
+- `--resume`/`--continue --print` with `--output-format json|stream-json` no longer writes human-readable notices ("resumed session …", "no previous sessions, starting new session") into the JSON stream; they go to stderr, so the output parses.
+- `--resume`/`--continue --print` supports `--output-format stream-json` and `--input-format stream-json` (including `--fork-session` and the `can_use_tool` control relay) instead of exiting 2, and `--output-format json` on a resumed session returns the same full result object a fresh run does. It fires the `SessionStart` plugin event again — routing resumed runs through the SDK transport entry had taken them off the legacy runner that dispatched it.
+- `--permission-prompt-tool <mcp__server__tool>` is actually invoked to authorize tool calls on SDK-transport runs (failing closed if the tool cannot be reached), and is refused with exit 2 on the legacy plain-text `--print` path instead of being silently ignored.
+- `system:init` reports the real `permissionMode` — `--permission-mode bypassPermissions|plan|acceptEdits|dontAsk|auto` is reported as itself instead of collapsing to `"default"`.
+- `--include-partial-messages` and `--include-hook-events` emit real `stream_event` and `system`/`hook_event` lines in stream-json output instead of being parsed and ignored. Fixed a cross-thread lifetime hole in the hook-event observer: the per-turn event log's address was published to a process-wide observer while the background sub-agent threads that fire hooks are only joined at session end.
+- The `result` message's `structured_output` carries the model's validated JSON payload instead of echoing back the `--json-schema` the caller supplied.
+
+#### REPL
+
+- A crash, panic, SIGSEGV or `kill -TERM`/`-HUP` during an interactive session restores the terminal completely — termios, mouse reporting, bracketed paste, the alt screen, the cursor and the Kitty keyboard protocol — instead of leaving the next shell with echo and line editing off. The real crash report is kept: the signal is handed back to its previous owner, so the segfault message, stack trace, core dump and signal exit status are unchanged.
+- zcode takes a checkpoint automatically before the first file-changing tool of each turn, so `/rewind`'s "restore code" works without a manual `/session checkpoint`. Bounded to the 20 most recent automatic checkpoints; set `ZCODE_AUTO_CHECKPOINT=0` to disable. Bash is classified conservatively, so a turn that changes files through `npm install`, `make`, `cargo build`, a script, `patch`, `git stash`, `dd`, `tee` or `echo hi>out.txt` gets a restore point while `git status`/`ls`/`grep` still cost nothing. The per-turn slot is keyed to the turn's own thread, so a background agent cannot consume or race on the foreground turn's single snapshot.
+- `/rewind`'s "restore code" rolls the working tree back to the checkpoint covering the prompt you picked, and refuses — rewinding the conversation only — when no checkpoint covers it, instead of silently restoring the newest checkpoint. A checkpoint whose workspace capture failed is never published, a restore from one with no capture is reported as conversation-only, and when the nearest checkpoint predates your selection it says which point was restored and how many turns were discarded.
+- A long-running `Bash` tool call can be interrupted with Esc or Ctrl+C again, and its whole process tree is terminated on cancel or timeout instead of blocking the session for up to an hour. `! <command>` shell mode streams its output as it runs, is bounded by a timeout (`ZCODE_BASH_INPUT_TIMEOUT_SECONDS`, default 300s), and can be interrupted with Ctrl+C — while a lone Esc byte no longer counts, so an arrow key no longer kills the command's process group, and keystrokes typed while it runs go back to the prompt.
+- Ctrl+J inserts a newline in the composer instead of submitting the prompt, and can be rebound like any other key. `/terminal-setup` lists the keys that insert a newline and prints the exact Shift+Enter configuration snippet for the terminal it detects.
+- The `/` menu offers every built-in command that works — including `/clear`, `/doctor`, `/usage`, `/permissions`, `/rewind` and `/export` — and no longer stops at the first five matches.
+- `Grep` and `Glob` fall back to a built-in in-process search engine when ripgrep is not installed, instead of reporting the tool as unavailable. Patterns the built-in engine cannot match exactly are refused rather than answered approximately, results say which engine ran, and PCRE shorthands inside a character class (`[\d]`, `[\w-]`, `[\s]`) now translate correctly instead of being mistranslated into nested brackets that matched nothing.
+- `Grep` accepts the `-i` and `-C` flag spellings (a case-insensitive request was silently running case-sensitive), and rejects an unknown `output_mode` instead of quietly returning content mode.
+- Polling a background shell's output is incremental — each call returns only what is new, with a note when output had to be skipped — and accepts a `filter` regex, `full=true` to re-read the whole log, and the `BashOutput`/`KillShell` names with `bash_id`/`shell_id`. An invalid `filter` regex no longer consumes the output it refused to show, and `full=true` is a peek that does not move the poll position, so opening the REPL tasks overlay no longer swallows a running task's pending output.
+
+#### MCP
+
+- An MCP server blocked by enterprise policy (`allowedMcpServers` / `deniedMcpServers`) could still be connected to from inside an agent turn if it was also registered with `zcode mcp add`. The merged MCP configuration is now the only source of truth for connecting, and a refused server reports why instead of silently falling back to the flat registry.
+- MCP servers declared in a project's committed `.mcp.json` were approved automatically, so cloning a repository and starting zcode in it could spawn that repository's command with the full parent environment on the first MCP call. Approval is now gated on workspace trust: an unapproved project server stays pending and is not connected, in interactive **and** headless runs. `-c`/`--continue`, `-r`/`--resume`/`session resume` and `attach` count as interactive runs. A repo-committed `.claude/settings.json` cannot approve its own servers; a committed `false` for `enableProjectMcpServers`, and `disabledMcpjsonServers`, still apply.
+- Added `zcode mcp approve <name>`, `zcode mcp reject <name>` and `zcode mcp reset-project-choices` to record and clear per-project `.mcp.json` approval decisions, stored in the untracked `.claude/settings.local.json`. `zcode mcp list` reports configured-but-not-connected servers and the reason (pending approval, blocked by enterprise policy, disabled). A server dropped by `disabledMcpServers` is reported as disabled, in its real scope, instead of as a pending approval with a remedy that could not work.
+- A `headersHelper` in a project-scope MCP config ran its shell command line on first connect without any trust check. It now runs only in a workspace you have trusted with `zcode trust allow`, or in a non-interactive run with `ZCODE_MCP_ALLOW_UNTRUSTED_HEADERS_HELPER` set explicitly, and under `/bin/sh -c` instead of `zsh -lc`, so your login shell's rc files are no longer sourced into the helper and it works on hosts without zsh.
+- A failed MCP configuration load says MCP is disabled for the run and refuses each server with a distinct error, instead of promising a legacy-registry fallback the code no longer takes.
+
+#### Enterprise ops
+
+- `privacy_redact_prompt_bodies = true` no longer leaves prompt and response bodies in the audit log. The two events that carry them are now structured, and privacy redaction is structural and fails closed — a prompt, response, tool-argument or tool-output body is blanked whatever JSON shape it takes, and a payload it cannot redact by key is replaced in full. A single invalid UTF-8 byte used to make `std.json` serialise the body as an array of byte integers, which slipped past the redactor intact; payloads are now UTF-8-sanitised before serialisation and the tool-argument cap cuts on a codepoint boundary, so secret redaction still catches tokens inside prompts that carry raw bytes.
+- Audit events shipped to the control plane carry the `hmac` and the same `ts` as the local line, and the redacted payload, so the remote copy is re-verifiable after ingest and can no longer contain secrets the local line removed.
+- Every audit entry carries an `actor` envelope (host, OS user, pid, zcode version, session id), covered by the entry HMAC, plus `session_start` / `session_resume` events — resuming a session now names the resumed session instead of a session id that was minted and immediately discarded. Logs written before this still verify. `tool_invocation` entries record the tool arguments (capped, secret-redacted, blanked under privacy mode) and a SHA-256 commitment over them, instead of only a 64-bit non-cryptographic hash.
+- The `api serve` JSON-RPC endpoint no longer fails open: configuring `api_bearer_token` or any part of an OIDC issuer/audience/JWKS triple makes a credential mandatory, and `api serve` warns at startup when none is configured. An unset `api_profile` resolves to `read-only` instead of `full`, so the high-risk `run` and `diff.apply` methods require an explicit `editor`/`full` opt-in.
+- `zcode update` and `install.sh` require a valid cosign/Sigstore signature by default and say whether cosign is missing or the release is unsigned. `ZCODE_ALLOW_UNSIGNED_UPDATE=1` / `ZCODE_ALLOW_UNSIGNED_INSTALL=1` are the documented opt-outs; `install.sh` pins every download to https across redirects, and reports "no Sigstore bundle published … refusing to install" when a release ships no signature bundle (the unguarded bundle download used to kill the script on curl's 404 before that message could print).
+- `install.sh` is POSIX sh again: the bash array introduced for the https-pinned curl invocation was a syntax error under dash (`/bin/sh` on Debian/Ubuntu), which broke the documented `curl -fsSL … | sh` install path. `set -o pipefail` is gone for the same reason.
+- The OTLP push exporter now actually runs: with `OTEL_EXPORTER_OTLP_ENDPOINT` set plus `cloud_telemetry_opt_in` or `ZCODE_ENABLE_TELEMETRY` (`CLAUDE_CODE_ENABLE_TELEMETRY` accepted), each process pushes metrics on an interval and flushes once at exit. The resource block reports service/app version, OS, architecture, session id, `OTEL_RESOURCE_ATTRIBUTES` pairs and `host.name` under `OTEL_RESOURCE_INCLUDE_HOST`; the line counters are also exported as `claude_code.lines_of_code.count` alongside the existing `zcode_*` names. Fixed a use-after-free in the OTLP renderer, which walked the global metrics maps from the exporter's background thread without the mutex while the main thread's counter updates rehashed and freed that storage.
+- `~/.zcode/policy/policy.toml`'s `default_approval_mode` accepts `acceptEdits`, `plan`, `dontAsk` and `auto` in addition to `tiered-auto`/`manual`/`strict`; `bypassPermissions` remains unsettable from that file.
+- Hook matchers accept `|`- and `,`-separated lists on every event, so `Edit, Write`, `Edit|Write`, `startup|resume`, `manual|auto`, `Explore|Plan` and `skills, user_settings` fire instead of silently matching nothing (`FileChanged` and `StopFailure` split on `|` only). New `onFailure: "block"` turns a hook that could not start, exited non-zero, timed out, got an HTTP error or failed an MCP call into the event's blocking outcome, so a `PreToolUse` guard can fail closed.
+- An agent definition's `hooks:` frontmatter now runs, with `Stop` remapped to `SubagentStop`, and is rolled back when the agent is switched or cleared — tracked by owner rather than by position, so switching or clearing an agent no longer silently unregisters session hooks an inline skill registered afterwards. `skills:` and `memory:` warn that they have no effect instead of being parsed and ignored.
+- Commands and skills expand `!`cmd`` references in their bodies, authorised by the file's own `allowed-tools` (a compound command needs a tool-wide `Bash` grant), bounded by a timeout and output cap, and gated by the new blocking `PreSkillShellCommand` hook; a refused or failed command leaves a note naming the reason.
+- `zcode audit verify` is listed in `zcode --help` and the man page.
+
+#### Docs / CI
+
+- The nightly Fuzz workflow is green again: harnesses build through `zig build fuzz-core|fuzz-mcp|fuzz-tools` instead of a bare `zig test` that could not resolve `../core/*` imports — the mcp leg had failed to compile on every scheduled run for roughly 40 consecutive nights. `ZCODE_FUZZ_DURATION_SECONDS` is no longer a no-op: the test runner replays each harness's seed corpus and then feeds it generated inputs until its slice of the budget is spent, `ZCODE_FUZZ_SEED` replays a run, and the workflow fails if its own wall time falls below the requested budget. Fuzz also runs on pull requests with a 60-second budget.
+- CI runs the unit and integration suites on Linux as well as macOS. Both were skipped on ubuntu — the dominant deployment target and the only platform with a distinct sandbox backend. The one test with a known Linux-only hang skips itself by name instead of taking the whole suite with it.
+- CI runs the CLI smoke suite (immediately after the ReleaseSafe build, as its exit-code assertions require), plus man-page and command-reference freshness gates. New `scripts/ci/check_ci_gates.sh` fails when a documented gate script is missing, unwired from a workflow, skipped per-OS, or pinned to a Zig version that differs from `build.zig.zon`; each of its rules matches the *shape* of the regression it guards, so an OS guard written below a step's `run:` key, a `zig test ./src/...` path behind a flag, or a commented-out `cli_smoke.sh` step no longer passes. New `scripts/ci/check_install_sh.sh` parses `install.sh` with a real POSIX shell and runs it end-to-end against a stub release, so bashisms and unreachable refusal paths fail the build — `bash -n` cannot see either.
+- `install.sh` installed the release man page into a shared man directory with no integrity check, in a script whose contract is verify-before-install. `zcode.1` is now hashed into `SHA256SUMS` by the release workflow, and the installer verifies it before writing: a hash mismatch aborts the install, and a release with no entry gets the page skipped rather than installed unverified.
+- `CONTRIBUTING`'s pre-push checks list the full gate set in the order CI runs it, including the two gates that need regenerating rather than checking. The old three-command list disagreed with CI on its very first command.
+- New user documentation: `docs/README.md` (index), `docs/getting-started.md`, `docs/reference/configuration.md`, `docs/guides/coming-from-claude-code.md`, `docs/guides/permissions-and-sandbox.md`, `docs/guides/hooks.md`, `docs/guides/mcp.md` and `docs/troubleshooting.md`. New generated reference pages, gated against drift: `docs/reference/cli.md`, `docs/reference/slash-commands.md` (all 174 interactive commands) and `docs/reference/configuration-keys.md` (all 118 accepted `config.toml` keys with type and allowed values).
+- Documented that zcode reads an existing Claude Code setup in place — `~/.claude/settings.json`, `.claude/settings.json`, `.claude/settings.local.json`, `~/.claude/{skills,agents,commands,plugins,output-styles}`, `.claude/skills`, `.mcp.json`, `~/.claude.json` and `CLAUDE.md` — with the precedence rules. Nothing to import or convert.
+- The docs no longer promise release downloads that do not exist: the release, fleet and verification pages carry a "no release published yet" banner, README's install story leads with building from source, and `zcode update` no longer blames your network for a release that has never been published.
+- `zcode --help` lists `keychain`, `completion` and `config`, and points at per-command help. `man zcode` works for an installed user: `install.sh` and the release assets place `docs/man/zcode.1` under `share/man/man1`, and the page — seven months and two minor versions stale — has been regenerated and is CI-checked from here on.
+- Removed `/stickers`, which opened a third-party merch page for another vendor's product, and added a test that fails if a similarly branded command lands in the advertised help catalogue.
+- `.github/actions/zcode/action.yml` pins Zig 0.17.1 (it was still on 0.16.0), and CI fails if any `setup-zig` pin drifts from `minimum_zig_version`.
+
+- **Toolchain: zcode now requires Zig 0.17.1** (`minimum_zig_version` in `build.zig.zon`). 0.16 no longer builds the tree. The migration is behaviour-preserving; full notes, including the rule applied for each API change, are in [`docs/MIGRATION_0.17.md`](docs/MIGRATION_0.17.md).
+  - The `**` (array multiplication) operator was removed from the language. Array repeats became `@splat`; string repeats go through the new `src/core/comptime_str.zig` reuse point (`comptime_str.repeat("x", 400)`), which is the one place that knows how to materialize a repeated string literal at comptime.
+  - `build.zig`: the build system's configurer/maker split removed `b.args`, so `zig build run -- <args>` now forwards through `run_cmd.addPassthruArgs()`.
+  - `tools/test_runner.zig`: `std.testing.allocator_instance` is a `SafeAllocator` left `undefined` for the runner to initialise (it was a defaulted `DebugAllocator` under 0.16). Without the init, every test segfaulted on its first allocation. `testing.io_instance` and `testing.environ` are now wired up too, which is what makes `std.testing.tmpDir` sound.
+  - Std renames applied tree-wide: `std.meta.fields` → `@typeInfo(T).@"struct"/@"enum"` struct-of-arrays, `std.EnumSet(T).initEmpty()` → `.empty`, `Allocator.dupeZ` → `dupeSentinel(…, 0)`, `std.ascii.indexOfIgnoreCase` → `findIgnoreCase`, and `@intFromEnum`/`@enumFromInt` → `@backingInt`/`@fromBackingInt` (the latter applied by 0.17's `zig fmt`, which now performs deprecation fixups).
+  - **Behaviour change:** `Uri.getHost` moved to `std.Io.net.HostName.fromUri` and gained RFC 1123 validation. A malformed or over-long host in an MCP endpoint URL used to be `unreachable`; it is now a clean `error.InvalidHostName` / `error.NameTooLong` from `mcp` connect paths.
+
 - CLI smoke regressions from the Claude Code 2.1.261 parity pass (fix-smoke):
   - **Crash fix (highest priority):** a hand-corrupted `.zcode/agents/*.json` file (or any other loader-visible corrupt resource file once at least one earlier entry had already been collected -- builtin agents, a prior plugin, an earlier hook, etc.) aborted the whole process with `Abort trap: 6` / `panic: Invalid free` instead of returning a clean error. Root cause: `list()`'s (and equivalent loaders') `errdefer` freed `out.items` -- a slice sized to the `ArrayList`'s `.items.len` -- directly, but the list's real heap allocation is sized to `.capacity` (which grows past `.len` after the first append); freeing the shorter slice handed the allocator a size that didn't match its bookkeeping, and the DebugAllocator's canary check panicked. Fixed in the nine loaders that shared this exact pattern (`core/agents.zig`, `core/plugins.zig`, `core/hooks.zig`, `core/skills.zig`, `core/tips.zig`, `core/marketplace.zig`, `core/commands.zig`, `core/output_styles.zig`, `session/bundles.zig`): each `errdefer` now deinits every already-appended item and then calls the `ArrayList`'s own `deinit()`, which frees the correctly-sized buffer. `zcode agents list` against a corrupt agent JSON now exits 1 with `error: agents: invalid JSON in agent definition (...)` instead of crashing; new regression test in `core/agents.zig`.
   - `zcode session resume` with no session id/term now prints the usual targeted `error: session resume: missing <session-id>` usage error and exits 2 when stdin is not a TTY (scripts, CI, piped invocations) -- previously it always silently printed the session list with a resume hint, so a script that forgot the id got a 0-exit "success" instead of a catchable error. Interactive callers on a real TTY are unaffected: the session-list-plus-hint behavior is unchanged there.

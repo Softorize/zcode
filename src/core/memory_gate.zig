@@ -374,7 +374,7 @@ test "validateMemoryPath rejects bare-tilde remainders, accepts a real tilde pat
     const saved_home: ?[]u8 = if (env.getenv("HOME")) |h| try a.dupe(u8, h) else null;
     defer {
         if (saved_home) |h| {
-            const h_z = a.dupeZ(u8, h) catch unreachable;
+            const h_z = a.dupeSentinel(u8, h, 0) catch unreachable;
             defer a.free(h_z);
             _ = setenv("HOME", h_z.ptr, 1);
             a.free(h);

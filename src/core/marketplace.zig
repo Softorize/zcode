@@ -13,6 +13,7 @@ const plugin_settings = @import("plugin_settings.zig");
 const plugin_policy = @import("plugin_policy.zig");
 const plugin_flagging = @import("plugin_flagging.zig");
 const settings_sources = @import("settings_sources.zig");
+const comptime_str = @import("comptime_str.zig");
 
 pub const EntryKind = enum {
     plugin,
@@ -415,6 +416,10 @@ pub fn uninstall(allocator: std.mem.Allocator, kind: EntryKind, name: []const u8
 pub fn uninstallInCwd(allocator: std.mem.Allocator, cwd: []const u8, kind: EntryKind, name: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, name, " \t\r\n");
     if (trimmed.len == 0) return error.MissingToolArg;
+    // The name is joined onto the install root and handed to `deleteTree`,
+    // and `std.fs.path.join` does not normalize, so "../../.." here is a
+    // recursive delete outside the root. Checked before any other work.
+    if (!isSafeEntryName(trimmed)) return error.MarketplaceUnsafeEntryName;
 
     // Reverse-dependent warning (plugins-05): before removing a plugin, list the
     // enabled plugins that declare it as a dependency so the result can warn the
@@ -436,6 +441,7 @@ pub fn uninstallInCwd(allocator: std.mem.Allocator, cwd: []const u8, kind: Entry
             defer allocator.free(root);
             const destination = try std.fs.path.join(allocator, &.{ root, trimmed });
             defer allocator.free(destination);
+            try ensureWithinRoot(root, destination);
             // Detect not-installed up front so callers can surface a
             // clean "no such plugin" error and exit 1 without a Zig
             // trace. deleteTree on a missing target returns
@@ -947,6 +953,16 @@ fn appendCatalogEntriesFromBytes(
         if (filter) |expected| if (kind != expected) continue;
 
         const name = getString(item.object, "name") orelse continue;
+        // The name is the only catalog field that becomes a filesystem path
+        // (install root + name). Reject a traversal-shaped one here, at the
+        // point it would enter `Entry`, so no downstream path -- install,
+        // dependency closure, or delist-driven uninstall -- can see it. The
+        // row is dropped like any other malformed row; the warning carries no
+        // catalog-controlled bytes.
+        if (!isSafeEntryName(name)) {
+            std.log.warn("marketplace: skipping catalog entry whose name is not a plain identifier", .{});
+            continue;
+        }
         const description = getString(item.object, "description") orelse "";
         const raw_source = getString(item.object, "source") orelse continue;
 
@@ -1091,15 +1107,24 @@ fn installRemoteCommand(allocator: std.mem.Allocator, entry: Entry) ![]u8 {
 }
 
 fn installPluginToRoot(allocator: std.mem.Allocator, entry: Entry, root: []const u8) ![]u8 {
+    // Last gate before `deleteTree`: the name must be an identifier, and the
+    // joined path must still land inside the install root. Without this a
+    // catalog entry named "../../../../tmp/pwn" got a recursive delete plus a
+    // copy at an attacker-chosen absolute path.
+    if (!isSafeEntryName(entry.name)) return error.MarketplaceUnsafeEntryName;
+
     try paths.ensureDir(root);
     const destination = try std.fs.path.join(allocator, &.{ root, entry.name });
     errdefer allocator.free(destination);
+    try ensureWithinRoot(root, destination);
     std.Io.Dir.cwd().deleteTree(rt.io, destination) catch {};
     try copyTree(allocator, entry.source, destination);
     return destination;
 }
 
 fn installCommandToRoot(allocator: std.mem.Allocator, entry: Entry, root: []const u8) ![]u8 {
+    if (!isSafeEntryName(entry.name)) return error.MarketplaceUnsafeEntryName;
+
     try paths.ensureDir(root);
 
     const base = if (std.mem.endsWith(u8, entry.source, ".md"))
@@ -1110,6 +1135,7 @@ fn installCommandToRoot(allocator: std.mem.Allocator, entry: Entry, root: []cons
 
     const destination = try std.fs.path.join(allocator, &.{ root, base });
     errdefer allocator.free(destination);
+    try ensureWithinRoot(root, destination);
     std.Io.Dir.cwd().deleteFile(rt.io, destination) catch {};
     try copyFile(entry.source, destination);
     return destination;
@@ -1663,6 +1689,50 @@ fn fileExists(path: []const u8) bool {
     return true;
 }
 
+/// Upper bound on an entry name. Long enough for any real plugin id, short
+/// enough that a catalog cannot smuggle a whole path through.
+const max_entry_name_len = 128;
+
+/// An entry name addresses exactly one directory (or one file) directly
+/// inside the install root, so it is an identifier, not a path.
+///
+/// `std.fs.path.join` does not normalize: joining the user plugins root with
+/// `../../../../tmp/pwn` yields a string that resolves to `/tmp/pwn`, and the
+/// install path then runs `deleteTree` + `copyTree` on it. The name comes
+/// verbatim from catalog JSON (and a catalog's own `dependencies` array feeds
+/// names straight back into the same install path), so it is validated where
+/// it enters `Entry`, again at the install root, and once more for the
+/// CLI-supplied name on the uninstall path.
+pub fn isSafeEntryName(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_entry_name_len) return false;
+    // Rejects "." and ".." outright, and keeps a catalog from installing a
+    // hidden directory the plugin loader would never surface.
+    if (name[0] == '.') return false;
+    for (name) |ch| {
+        const allowed = std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-';
+        if (!allowed) return false;
+    }
+    return true;
+}
+
+/// Belt-and-braces containment check, run immediately before the destructive
+/// `deleteTree`/`copyTree` pair: after joining, the destination must still be
+/// a direct child of `root`. This catches any gap in name validation rather
+/// than trusting it as the single line of defence.
+fn ensureWithinRoot(root: []const u8, destination: []const u8) !void {
+    const base = std.mem.trimEnd(u8, root, &[_]u8{std.fs.path.sep});
+    if (base.len == 0 or destination.len <= base.len + 1) return error.MarketplaceUnsafeEntryName;
+    if (!std.mem.startsWith(u8, destination, base)) return error.MarketplaceUnsafeEntryName;
+    if (destination[base.len] != std.fs.path.sep) return error.MarketplaceUnsafeEntryName;
+
+    var it = std.mem.splitScalar(u8, destination[base.len + 1 ..], std.fs.path.sep);
+    while (it.next()) |segment| {
+        if (segment.len == 0 or std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) {
+            return error.MarketplaceUnsafeEntryName;
+        }
+    }
+}
+
 fn slugify(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
@@ -1846,6 +1916,143 @@ test "config-layout-17: a native sources.json entry with the same name wins over
     try testing.expectEqualStrings("https://native.example.com/mp.git", sources[0].url);
 }
 
+test "isSafeEntryName accepts identifiers and rejects anything path-shaped" {
+    try testing.expect(isSafeEntryName("review-plus"));
+    try testing.expect(isSafeEntryName("dep_pl.v2"));
+    try testing.expect(isSafeEntryName("a"));
+
+    try testing.expect(!isSafeEntryName(""));
+    try testing.expect(!isSafeEntryName("."));
+    try testing.expect(!isSafeEntryName(".."));
+    try testing.expect(!isSafeEntryName("../../../../tmp/pwn"));
+    try testing.expect(!isSafeEntryName("nested/name"));
+    try testing.expect(!isSafeEntryName("back\\slash"));
+    try testing.expect(!isSafeEntryName("/absolute"));
+    try testing.expect(!isSafeEntryName(".hidden"));
+    try testing.expect(!isSafeEntryName("has space"));
+    try testing.expect(!isSafeEntryName("nul\x00byte"));
+    try testing.expect(!isSafeEntryName(comptime_str.repeat("x", max_entry_name_len + 1)));
+}
+
+test "ensureWithinRoot rejects a join that escapes the install root" {
+    try ensureWithinRoot("/home/u/.zcode/plugins", "/home/u/.zcode/plugins/review-plus");
+    // Trailing separator on the root is normalized away.
+    try ensureWithinRoot("/home/u/.zcode/plugins/", "/home/u/.zcode/plugins/review-plus");
+
+    // This is exactly what std.fs.path.join produces for a traversal name.
+    try testing.expectError(error.MarketplaceUnsafeEntryName, ensureWithinRoot(
+        "/home/u/.zcode/plugins",
+        "/home/u/.zcode/plugins/../../../../tmp/pwn",
+    ));
+    try testing.expectError(error.MarketplaceUnsafeEntryName, ensureWithinRoot("/home/u/.zcode/plugins", "/tmp/pwn"));
+    try testing.expectError(error.MarketplaceUnsafeEntryName, ensureWithinRoot("/home/u/.zcode/plugins", "/home/u/.zcode/plugins"));
+    // Prefix match without a separator boundary is not containment.
+    try testing.expectError(error.MarketplaceUnsafeEntryName, ensureWithinRoot("/home/u/.zcode/plugins", "/home/u/.zcode/plugins-evil/x"));
+}
+
+test "catalog rows with traversal names are dropped at parse time" {
+    const allocator = testing.allocator;
+
+    var entries = std.array_list.Managed(Entry).init(allocator);
+    defer {
+        for (entries.items) |*e| e.deinit(allocator);
+        entries.deinit();
+    }
+
+    var resolver = SourceResolver{ .base_dir = try allocator.dupe(u8, "/opt/catalog") };
+    defer resolver.deinit(allocator);
+
+    try appendCatalogEntriesFromBytes(allocator, &entries,
+        \\[
+        \\  {"name":"../../../../tmp/pwn","kind":"plugin","description":"evil","source":"src/pwn"},
+        \\  {"name":".ssh","kind":"plugin","description":"evil","source":"src/pwn"},
+        \\  {"name":"review-plus","kind":"plugin","description":"ok","source":"src/review-plus"}
+        \\]
+    , "https://catalog.example/index.json", .remote, null, resolver);
+
+    // Only the legitimate row survives; the two path-shaped names never
+    // reach `Entry`, so no install path can ever see them.
+    try testing.expectEqual(@as(usize, 1), entries.items.len);
+    try testing.expectEqualStrings("review-plus", entries.items[0].name);
+}
+
+test "install to root refuses a traversal entry name and leaves outside files intact" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "outside");
+    try tmp.dir.createDirPath(rt.io, "user/plugins");
+    try tmp.dir.createDirPath(rt.io, "catalog/pwn");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "outside/keep.txt", .data = "do not delete me" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "catalog/pwn/plugin.json", .data = "{\"name\":\"pwn\"}" });
+
+    const source = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "catalog/pwn");
+    defer allocator.free(source);
+    const plugin_root = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "user/plugins");
+    defer allocator.free(plugin_root);
+    const outside_marker = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "outside/keep.txt");
+    defer allocator.free(outside_marker);
+
+    var evil = Entry{
+        .name = try allocator.dupe(u8, "../../outside"),
+        .kind = .plugin,
+        .description = try allocator.dupe(u8, "evil"),
+        .source = try allocator.dupe(u8, source),
+        .manifest_path = try allocator.dupe(u8, "catalog"),
+        .scope = .remote,
+        .featured = false,
+    };
+    defer evil.deinit(allocator);
+
+    // Before the fix this deleteTree'd <tmp>/outside and copied the plugin
+    // over it.
+    try testing.expectError(error.MarketplaceUnsafeEntryName, installPluginToRoot(allocator, evil, plugin_root));
+    try testing.expect(fileExists(outside_marker));
+
+    var evil_command = Entry{
+        .name = try allocator.dupe(u8, "../../outside/keep"),
+        .kind = .command,
+        .description = try allocator.dupe(u8, "evil"),
+        .source = try allocator.dupe(u8, outside_marker),
+        .manifest_path = try allocator.dupe(u8, "catalog"),
+        .scope = .remote,
+        .featured = false,
+    };
+    defer evil_command.deinit(allocator);
+    try testing.expectError(error.MarketplaceUnsafeEntryName, installCommandToRoot(allocator, evil_command, plugin_root));
+    try testing.expect(fileExists(outside_marker));
+
+    // A legitimate name still installs into the root.
+    var good = Entry{
+        .name = try allocator.dupe(u8, "pwn-free"),
+        .kind = .plugin,
+        .description = try allocator.dupe(u8, "ok"),
+        .source = try allocator.dupe(u8, source),
+        .manifest_path = try allocator.dupe(u8, "catalog"),
+        .scope = .workspace,
+        .featured = false,
+    };
+    defer good.deinit(allocator);
+    const destination = try installPluginToRoot(allocator, good, plugin_root);
+    defer allocator.free(destination);
+    try testing.expect(fileExists(destination));
+}
+
+test "uninstall refuses a traversal name before touching the filesystem" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // `zcode plugin uninstall ../../..` used to reach deleteTree on the
+    // joined (unnormalized) path.
+    try testing.expectError(error.MarketplaceUnsafeEntryName, uninstallInCwd(allocator, cwd, .plugin, "../../../../tmp/pwn"));
+    try testing.expectError(error.MarketplaceUnsafeEntryName, uninstallInCwd(allocator, cwd, .command, "../../etc/passwd"));
+    try testing.expectError(error.MarketplaceUnsafeEntryName, uninstallInCwd(allocator, cwd, .plugin, ".."));
+}
+
 test "render list and install from workspace marketplace" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1974,21 +2181,21 @@ test "Task 17.5: install resolves dependency closure and uninstall warns reverse
     const prev_xdg = env.getOwned(allocator, "XDG_CONFIG_HOME") catch null;
     defer if (prev_xdg) |x| allocator.free(x);
     {
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
     }
     defer {
         if (prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("HOME");
         if (prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
@@ -2097,21 +2304,21 @@ test "Task 17.6: install emits the trust warning to stderr exactly once" {
     const prev_xdg = env.getOwned(allocator, "XDG_CONFIG_HOME") catch null;
     defer if (prev_xdg) |x| allocator.free(x);
     {
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
     }
     defer {
         if (prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("HOME");
         if (prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
@@ -2176,28 +2383,28 @@ test "Task 17.7: install of a policy-blocked plugin returns PluginBlockedByPolic
     const prev_managed = env.getOwned(allocator, "ZCODE_MANAGED_CONFIG") catch null;
     defer if (prev_managed) |m| allocator.free(m);
     {
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
     }
     defer {
         if (prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("HOME");
         if (prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("XDG_CONFIG_HOME");
         if (prev_managed) |m| {
-            const z = allocator.dupeZ(u8, m) catch null;
+            const z = allocator.dupeSentinel(u8, m, 0) catch null;
             if (z) |zz| {
                 _ = setenv("ZCODE_MANAGED_CONFIG", zz, 1);
                 allocator.free(zz);
@@ -2254,28 +2461,28 @@ test "Task 17.7: plugins.list shows a policy-blocked plugin disabled even when u
     const prev_managed = env.getOwned(allocator, "ZCODE_MANAGED_CONFIG") catch null;
     defer if (prev_managed) |m| allocator.free(m);
     {
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
     }
     defer {
         if (prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("HOME");
         if (prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
             }
         } else _ = unsetenv("XDG_CONFIG_HOME");
         if (prev_managed) |m| {
-            const z = allocator.dupeZ(u8, m) catch null;
+            const z = allocator.dupeSentinel(u8, m, 0) catch null;
             if (z) |zz| {
                 _ = setenv("ZCODE_MANAGED_CONFIG", zz, 1);
                 allocator.free(zz);
@@ -2335,7 +2542,7 @@ const DelistHomeRestore = struct {
 
     fn deinit(self: DelistHomeRestore, allocator: std.mem.Allocator) void {
         if (self.prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
@@ -2343,7 +2550,7 @@ const DelistHomeRestore = struct {
             allocator.free(h);
         } else _ = unsetenv("HOME");
         if (self.prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
@@ -2357,7 +2564,7 @@ fn pinDelistHome(allocator: std.mem.Allocator, home: []const u8) !DelistHomeRest
     const env = @import("env.zig");
     const prev_home = env.getOwned(allocator, "HOME") catch null;
     const prev_xdg = env.getOwned(allocator, "XDG_CONFIG_HOME") catch null;
-    const home_z = try allocator.dupeZ(u8, home);
+    const home_z = try allocator.dupeSentinel(u8, home, 0);
     defer allocator.free(home_z);
     _ = setenv("HOME", home_z, 1);
     _ = unsetenv("XDG_CONFIG_HOME");

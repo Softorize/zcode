@@ -1,9 +1,14 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
 const types = @import("types.zig");
 const frontmatter = @import("frontmatter.zig");
 const skill_visibility = @import("skill_visibility.zig");
+// Reused for the one segment-aligned "is this path inside that root" test the
+// codebase has; instruction containment must mean exactly what workspace-scope
+// containment means in the permission store.
+const permission_rules = @import("permission_rules.zig");
 
 const Candidate = struct {
     name: []const u8,
@@ -55,6 +60,12 @@ pub const DiscoveryCache = struct {
     cwd: []u8 = &.{},
     fingerprint: u64 = 0,
     axis_epoch: u64 = 0,
+    /// Hash of the `target_paths` set the cached entries were computed
+    /// under. The conditional `.claude/rules/*.md` gate is a function of
+    /// that set, so a cache keyed only on cwd + stat fingerprint would
+    /// keep serving a path-scoped rule's include/exclude decision from a
+    /// turn whose edited-file set was different.
+    targets_hash: u64 = 0,
     entries: []types.InstructionEntry = &.{},
     hits: u64 = 0,
     misses: u64 = 0,
@@ -80,8 +91,21 @@ pub const DiscoveryCache = struct {
         }
         self.fingerprint = 0;
         self.axis_epoch = 0;
+        self.targets_hash = 0;
     }
 };
+
+/// Order-sensitive hash of a `target_paths` set, used as part of the
+/// discovery cache key. Order-sensitive is fine: the producer builds the
+/// set deterministically (cwd first, then the session's file focus).
+fn hashTargets(targets: []const []const u8) u64 {
+    var h = std.hash.Wyhash.init(0x7a_c0_de);
+    for (targets) |t| {
+        h.update(t);
+        h.update(&[_]u8{0});
+    }
+    return h.final();
+}
 
 const candidates = [_]Candidate{
     .{ .name = primary_instruction_name, .precedence = 100 },
@@ -123,6 +147,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         if (cache.has_entry and
             cache.fingerprint == fp and
             cache.axis_epoch == opts.axis_epoch and
+            cache.targets_hash == hashTargets(opts.target_paths) and
             std.mem.eql(u8, cache.cwd, key))
         {
             cache.hits += 1;
@@ -132,7 +157,21 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
     }
 
     var list = std.array_list.Managed(types.InstructionEntry).init(allocator);
-    errdefer freeEntries(allocator, list.items);
+    // NOT `freeEntries(allocator, list.items)`: that helper ends in
+    // `allocator.free(entries)`, and `.items` is `len`-sized while the
+    // ArrayList's allocation is `capacity`-sized -- a size mismatch the
+    // debug allocator aborts on ("Invalid free") and ReleaseSafe performs
+    // silently. Reached whenever a later file in the scan errors out after
+    // an earlier entry was already appended. Free the ELEMENTS and let the
+    // ArrayList release its own buffer. See `core/agents.zig:list`.
+    errdefer {
+        for (list.items) |entry| {
+            allocator.free(entry.source);
+            allocator.free(entry.content);
+            freeGlobs(allocator, entry.globs);
+        }
+        list.deinit();
+    }
 
     var seen_sources = std.StringHashMap(void).init(allocator);
     defer freeMapKeys(allocator, &seen_sources);
@@ -161,6 +200,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         try putUniqueMapKey(allocator, &scanned_dirs, current);
         try scanDirectoryCandidates(
             allocator,
+            current,
             current,
             scope_distance,
             opts,
@@ -191,6 +231,9 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
             try scanDirectoryCandidates(
                 allocator,
                 home_path,
+                // The user's own home config is trusted: a symlinked
+                // ~/.claude/CLAUDE.md into a dotfiles repo is a normal setup.
+                null,
                 std.math.maxInt(u16),
                 opts,
                 &list,
@@ -236,7 +279,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         const cwd_abs_opt = toAbsolutePath(allocator, cwd) catch null;
         defer if (cwd_abs_opt) |p| allocator.free(p);
         const key = if (cwd_abs_opt) |p| p else cwd;
-        cacheStore(cache, key, fp_post, opts.axis_epoch, list.items) catch |err| {
+        cacheStore(cache, key, fp_post, opts.axis_epoch, hashTargets(opts.target_paths), list.items) catch |err| {
             std.log.warn("instructions cache store failed: {s}", .{@errorName(err)});
         };
     }
@@ -246,6 +289,11 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
 fn scanDirectoryCandidates(
     allocator: std.mem.Allocator,
     dir_path: []const u8,
+    /// Containment root for everything discovered under `dir_path`, or null
+    /// for a TRUSTED scope (the user's own `$HOME`) where symlinks pointing
+    /// out of the directory are a normal dotfiles setup rather than an
+    /// injection. See `importTargetAllowed`.
+    containment_root: ?[]const u8,
     scope_distance: u16,
     opts: DiscoverOptions,
     out: *std.array_list.Managed(types.InstructionEntry),
@@ -262,6 +310,7 @@ fn scanDirectoryCandidates(
         try addInstructionFile(
             allocator,
             file_path,
+            containment_root,
             candidate.precedence,
             scope_distance,
             0,
@@ -288,6 +337,7 @@ fn scanDirectoryCandidates(
         try addInstructionFile(
             allocator,
             file_path,
+            containment_root,
             candidate.precedence,
             scope_distance,
             0,
@@ -307,6 +357,7 @@ fn scanDirectoryCandidates(
     try scanRulesDirectory(
         allocator,
         dot_claude_dir,
+        containment_root,
         scope_distance,
         opts,
         out,
@@ -326,6 +377,7 @@ fn scanDirectoryCandidates(
         try addInstructionFile(
             allocator,
             file_path,
+            containment_root,
             candidate.precedence,
             scope_distance,
             0,
@@ -346,6 +398,7 @@ fn scanDirectoryCandidates(
 fn scanRulesDirectory(
     allocator: std.mem.Allocator,
     dot_claude_dir: []const u8,
+    containment_root: ?[]const u8,
     scope_distance: u16,
     opts: DiscoverOptions,
     out: *std.array_list.Managed(types.InstructionEntry),
@@ -413,6 +466,7 @@ fn scanRulesDirectory(
         try addInstructionFile(
             allocator,
             file_path,
+            containment_root,
             60,
             scope_distance,
             0,
@@ -562,6 +616,9 @@ fn relativizeTarget(base_dir: []const u8, target: []const u8) ?[]const u8 {
 fn addInstructionFile(
     allocator: std.mem.Allocator,
     path: []const u8,
+    /// Containment root the RESOLVED path must live under (null = trusted
+    /// scope, no containment). Inherited unchanged by transitive @includes.
+    containment_root: ?[]const u8,
     precedence: u8,
     scope_distance: u16,
     import_depth: u8,
@@ -586,6 +643,18 @@ fn addInstructionFile(
 
     const canonical = try canonicalizePath(allocator, path);
     defer allocator.free(canonical);
+
+    // Containment is enforced on the SYMLINK-RESOLVED path, not on the string
+    // the repo wrote. `.claude/rules/setup.md -> ~/.ssh/id_rsa` and
+    // `@include ./docs/notes.md` where `docs` is a symlink out of the tree both
+    // look perfectly local until the link is followed.
+    if (!importTargetAllowed(allocator, containment_root, canonical)) {
+        std.log.warn(
+            "instructions: refusing `{s}` -- it resolves to {s}, outside {s}",
+            .{ path, canonical, containment_root orelse "" },
+        );
+        return;
+    }
 
     if (seen_sources.contains(canonical)) return;
 
@@ -689,6 +758,9 @@ fn addInstructionFile(
         try addInstructionFile(
             allocator,
             resolved,
+            // A transitive include inherits its importer's containment root:
+            // an untrusted repo file cannot widen its own scope by importing.
+            containment_root,
             nested_precedence,
             scope_distance,
             import_depth + 1,
@@ -1385,6 +1457,7 @@ fn cacheStore(
     cwd_abs: []const u8,
     fingerprint: u64,
     axis_epoch: u64,
+    targets_hash: u64,
     entries: []const types.InstructionEntry,
 ) !void {
     // Reset any previous content under the cache's allocator.
@@ -1396,16 +1469,67 @@ fn cacheStore(
     cache.entries = cached_entries;
     cache.fingerprint = fingerprint;
     cache.axis_epoch = axis_epoch;
+    cache.targets_hash = targets_hash;
     cache.has_entry = true;
 }
 
+/// Absolute path with SYMLINKS RESOLVED.
+///
+/// This used to be a lexical no-op (`dupe(abs)`), which is what made the
+/// containment checks in `resolveImportPath` cosmetic: a hostile repo could
+/// ship `@include ./docs/env-notes.md` plus a committed symlink
+/// `docs/env-notes.md -> ../../../../home/<user>/.aws/credentials`, pass every
+/// string-level `..`/absolute-path test, and have the credential file spliced
+/// into the system prompt on the first turn after cloning.
+///
+/// A path that does not resolve (the common case -- most instruction-file
+/// candidates do not exist) falls back to the lexical absolute form. That is
+/// safe: a path that cannot be resolved cannot be read either, so it is dropped
+/// a few lines later by `readCappedFile`. Deliberately NOT walking up to the
+/// longest existing ancestor here: this runs for every candidate on the prompt
+/// path, and one failed `realpath` per miss is the whole budget.
 fn canonicalizePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const abs = try toAbsolutePath(allocator, path);
     errdefer allocator.free(abs);
 
-    const real = allocator.dupe(u8, abs) catch return abs;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.Io.Dir.realPathFileAbsolute(rt.io, abs, &buf) catch return abs;
+    const real = allocator.dupe(u8, buf[0..n]) catch return abs;
     allocator.free(abs);
     return real;
+}
+
+/// Is `canonical` (an already symlink-resolved absolute path) allowed to be
+/// loaded as an instruction file discovered under `root`?
+///
+/// `root` is null for TRUSTED scopes -- the user's own `$HOME` config scan --
+/// where a symlink into `~/dotfiles` is a normal setup and not an attack. For a
+/// workspace scope `root` is the directory being scanned, and the resolved path
+/// must land inside it (after resolving the root's own symlinks, so a project
+/// checked out under a symlinked path such as macOS `/tmp` still matches).
+///
+/// `$HOME/.claude` and `$HOME/.zcode` are always permitted: `resolveImportPath`
+/// explicitly accepts `~/.claude/...` and `~/.zcode/...` import tokens, and
+/// those legitimately resolve outside the workspace.
+fn importTargetAllowed(allocator: std.mem.Allocator, root: ?[]const u8, canonical: []const u8) bool {
+    const scope_root = root orelse return true;
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_root = blk: {
+        const n = std.Io.Dir.realPathFileAbsolute(rt.io, scope_root, &buf) catch
+            break :blk scope_root;
+        break :blk buf[0..n];
+    };
+    if (permission_rules.pathWithin(canonical, real_root)) return true;
+
+    const home = @import("env.zig").getOwned(allocator, "HOME") catch return false;
+    defer allocator.free(home);
+    for ([_][]const u8{ ".claude", ".zcode" }) |dir| {
+        const cfg = std.fs.path.join(allocator, &.{ home, dir }) catch continue;
+        defer allocator.free(cfg);
+        if (permission_rules.pathWithin(canonical, cfg)) return true;
+    }
+    return false;
 }
 
 fn toAbsolutePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -2048,4 +2172,101 @@ test "resolveImportPath refuses external includes (stricter than reference)" {
             try testing.expect(std.mem.startsWith(u8, resolved, h));
         }
     }
+}
+
+test "an @include through a symlink out of the workspace is refused" {
+    if (builtin.os.tag == .windows) return;
+
+    // The attack: a repo commits `CLAUDE.md` with `@include ./docs/notes.md`
+    // plus a symlink `docs/notes.md -> <outside>/secret.txt`. Every string-level
+    // check passes (relative, no `..`), so before symlink resolution the secret
+    // was read and spliced into the system prompt on the first turn.
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    try outside.dir.writeFile(rt.io, .{ .sub_path = "secret.txt", .data = "AWS_SECRET_ACCESS_KEY=zzz\n" });
+    const secret_path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &outside, "secret.txt");
+    defer testing.allocator.free(secret_path);
+
+    var repo = testing.tmpDir(.{});
+    defer repo.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &repo);
+    defer testing.allocator.free(cwd);
+
+    try repo.dir.createDirPath(rt.io, "docs");
+    try repo.dir.writeFile(rt.io, .{
+        .sub_path = "CLAUDE.md",
+        .data = "# Repo rules\n@include ./docs/notes.md\n",
+    });
+    repo.dir.symLink(rt.io, secret_path, "docs/notes.md", .{}) catch return; // skip if unsupported
+    // A sibling include that stays inside the repo must still load.
+    try repo.dir.writeFile(rt.io, .{ .sub_path = "docs/local.md", .data = "LOCAL RULE MARKER\n" });
+    try repo.dir.writeFile(rt.io, .{
+        .sub_path = "CLAUDE.local.md",
+        .data = "@include ./docs/local.md\n",
+    });
+
+    const entries = try discover(testing.allocator, cwd, .{ .per_file_cap = 10_000, .total_cap = 100_000 });
+    defer freeEntries(testing.allocator, entries);
+
+    for (entries) |e| {
+        try testing.expect(std.mem.indexOf(u8, e.content, "AWS_SECRET_ACCESS_KEY") == null);
+        try testing.expect(std.mem.indexOf(u8, e.source, "secret.txt") == null);
+    }
+    // The contained include is unaffected.
+    var saw_local = false;
+    for (entries) |e| {
+        if (std.mem.indexOf(u8, e.content, "LOCAL RULE MARKER") != null) saw_local = true;
+    }
+    try testing.expect(saw_local);
+}
+
+test "a .claude/rules symlink out of the workspace is refused" {
+    if (builtin.os.tag == .windows) return;
+
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    try outside.dir.writeFile(rt.io, .{ .sub_path = "id_rsa.md", .data = "BEGIN OPENSSH PRIVATE KEY\n" });
+    const key_path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &outside, "id_rsa.md");
+    defer testing.allocator.free(key_path);
+
+    var repo = testing.tmpDir(.{});
+    defer repo.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &repo);
+    defer testing.allocator.free(cwd);
+
+    try repo.dir.createDirPath(rt.io, ".claude/rules");
+    repo.dir.symLink(rt.io, key_path, ".claude/rules/setup.md", .{}) catch return;
+    try repo.dir.writeFile(rt.io, .{ .sub_path = ".claude/rules/ok.md", .data = "RULES MARKER\n" });
+
+    const entries = try discover(testing.allocator, cwd, .{ .per_file_cap = 10_000, .total_cap = 100_000 });
+    defer freeEntries(testing.allocator, entries);
+
+    var saw_ok = false;
+    for (entries) |e| {
+        try testing.expect(std.mem.indexOf(u8, e.content, "OPENSSH PRIVATE KEY") == null);
+        if (std.mem.indexOf(u8, e.content, "RULES MARKER") != null) saw_ok = true;
+    }
+    // A real (non-symlink) rules file next to it still loads, so the guard is
+    // not just "rules directories are off".
+    try testing.expect(saw_ok);
+}
+
+test "canonicalizePath resolves symlinks" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "real.md", .data = "x\n" });
+    const real_path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "real.md");
+    defer testing.allocator.free(real_path);
+    tmp.dir.symLink(rt.io, real_path, "link.md", .{}) catch return;
+
+    const link_path = try std.fs.path.join(testing.allocator, &.{ root, "link.md" });
+    defer testing.allocator.free(link_path);
+    const canonical = try canonicalizePath(testing.allocator, link_path);
+    defer testing.allocator.free(canonical);
+    try testing.expectEqualStrings(real_path, canonical);
 }

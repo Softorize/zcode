@@ -1053,9 +1053,145 @@ pub fn parseArgumentsField(allocator: std.mem.Allocator, value: std.json.Value) 
 pub fn appendArgSegment(out: *std_io.StringBuilder, wrote: *bool, segment: []const u8) !void {
     const trimmed = std.mem.trim(u8, segment, " \t\r\n");
     if (trimmed.len == 0) return;
-    if (wrote.*) try out.writer().writeByte(';');
+    // A segment whose last pair was length-prefixed already ends in the
+    // encoder's own `;` (see writeKvPair) -- don't emit a second one.
+    // The trim above is safe for the same reason: the encoder never lets
+    // a raw payload sit at either end of a segment, so trimming can only
+    // ever touch structural whitespace, never a byte of a value.
+    const buffered = out.items();
+    const already_separated = buffered.len > 0 and buffered[buffered.len - 1] == ';';
+    if (wrote.* and !already_separated) try out.writer().writeByte(';');
     wrote.* = true;
     try out.writer().writeAll(trimmed);
+}
+
+// ── Flattened tool-arg encoding ────────────────────────────────────────
+//
+// Tool arguments arrive from the model as JSON but travel through the
+// agent as one flat `key=value;key=value` text blob that
+// `tools/arg_parse.getArg` re-parses on the way into a tool handler.
+// That flattening used to be lossy: values were written raw, so the
+// first top-level `;`, `,` or newline *inside* a value terminated the
+// pair and everything after it was silently dropped.
+//
+//   Write(content="const std = @import(\"std\");\npub fn main() ...")
+//     wrote 26 of 50 bytes and reported "created" -- file corruption.
+//   Edit(old_string="a = 1;\nb = 2;") became old_string="a = 1" --
+//     the tool applied a *different* edit than the model requested.
+//
+// Escaping the value is not an option at this layer: `getArg` returns a
+// borrowed sub-slice of the args text and has no allocator, so it can
+// never un-escape anything, and dozens of call sites across the repo
+// depend on that zero-copy contract. So any value the scanner cannot
+// carry verbatim is written length-prefixed instead:
+//
+//   content#50=const std = @import("std");\npub fn main() void {}\n;
+//   ^^^^^^^ ^^ ^                                                   ^
+//   key     |  50 raw bytes, byte-for-byte                         |
+//           byte count                          encoder-written separator
+//
+// `getArg` recognises `key#<len>=` and hands back exactly those bytes,
+// so the round-trip is byte-identical for any payload: quotes,
+// backslashes, separators, newlines, multi-byte UTF-8. The trailing `;`
+// is part of the encoding so that whitespace trimming further up
+// (`appendArgSegment`) can never eat the final byte of a payload that
+// ends in a newline, which would desync the count from the bytes.
+//
+// The prefix is spent only where it is actually needed. Whether the
+// cheap bare form survives is not guessed from a hand-maintained list of
+// dangerous bytes -- that list and the scanner would eventually drift,
+// and drift here means silent file corruption. Instead the encoder
+// *asks the decoder* (`barePairRoundTrips` below), so quoted shell
+// commands, JSON arrays like MultiEdit's `edits` and every other payload
+// the scanner genuinely handles stay in the readable
+// `command=printf 'x'` shape that traces, permission prompts and hook
+// payloads have always shown.
+
+/// Separates a key from its byte count in the length-prefixed pair form
+/// `key#<len>=<len raw bytes>`. Mirrored by `tools/arg_parse.zig`.
+pub const kv_length_marker: u8 = '#';
+
+/// Cheap, conservative pre-filter for `barePairRoundTrips`: true only
+/// for values that provably need no scanner analysis at all, which
+/// covers the overwhelming majority of args (paths, flags, numbers) and
+/// keeps the probe allocation off that path.
+///
+/// Every byte in the reject set is one `getArg`'s scanner reacts to:
+///   `;` `,` `\n`  top-level pair separators -- truncate the value
+///   `"` `'`       flip its in-string state; an odd count swallows every
+///                 later pair (or trips the unclosed-quote recovery)
+///   `{}[]()`      move its nesting counter; an unbalanced one hides the
+///                 separator that should end the pair
+///   `\`           escape lead-in once inside a string
+///   `\r` `\t`     trimmed off the ends of a pair before the `=` split
+/// Leading/trailing spaces are trimmed too, and `trimOuterQuotes` would
+/// strip a value that both starts and ends with a matching quote (the
+/// quote characters are already rejected above, which covers that).
+///
+/// A false answer means "not obviously safe", not "unsafe" -- the caller
+/// then defers to the decoder itself.
+pub fn kvValueIsPlain(value: []const u8) bool {
+    if (value.len == 0) return true;
+    if (std.mem.indexOfAny(u8, value, ";,\n\r\t\"'{}[]()\\") != null) return false;
+    if (value[0] == ' ' or value[value.len - 1] == ' ') return false;
+    return true;
+}
+
+/// Key used by the round-trip probe to prove the pair under test does
+/// not swallow whatever follows it.
+const kv_probe_key = "__zcode_kv_probe__";
+
+/// True when `key=value` can be written bare and read back
+/// byte-identically.
+///
+/// Rather than mirroring `getArg`'s scanner here -- two copies of that
+/// logic would eventually drift, and drift means the truncation bug
+/// comes back silently -- this *asks* the scanner. It materializes the
+/// bare pair exactly as it would appear mid-blob, with a following pair
+/// so the terminating separator is exercised too, and requires both that
+/// the value comes back unchanged and that the trailing key is still
+/// visible behind it. Anything less definite is treated as unsafe.
+fn barePairRoundTrips(allocator: std.mem.Allocator, key: []const u8, value: []const u8) bool {
+    const arg_parse = @import("../tools/arg_parse.zig");
+
+    const probe = std.fmt.allocPrint(
+        allocator,
+        "{s}={s};" ++ kv_probe_key ++ "=1",
+        .{ key, value },
+    ) catch return false;
+    defer allocator.free(probe);
+
+    const seen = arg_parse.getArg(probe, key) orelse return false;
+    if (!std.mem.eql(u8, seen, value)) return false;
+
+    const tail = arg_parse.getArg(probe, kv_probe_key) orelse return false;
+    return std.mem.eql(u8, tail, "1");
+}
+
+/// Write one `key=value` pair of the flat tool-arg text.
+///
+/// Returns true when the pair went out in the length-prefixed form,
+/// which already carries its own trailing `;`; the caller must then not
+/// write another separator before the next pair.
+pub fn writeKvPair(
+    allocator: std.mem.Allocator,
+    w: *std.Io.Writer,
+    key: []const u8,
+    value: []const u8,
+) !bool {
+    // A key that already contains the marker would make the bare form
+    // ambiguous with the length-prefixed form (`item#1=v` reads back as
+    // key `item`, count 1), so such keys always take the explicit count
+    // -- `arg_parse` splits on the *last* marker and recovers `item#1`.
+    // The probe below rejects them for exactly that reason; the explicit
+    // check just documents it.
+    const key_ok = std.mem.indexOfScalar(u8, key, kv_length_marker) == null;
+    if (key_ok and (kvValueIsPlain(value) or barePairRoundTrips(allocator, key, value))) {
+        try w.print("{s}={s}", .{ key, value });
+        return false;
+    }
+    try w.print("{s}{c}{d}={s};", .{ key, kv_length_marker, value.len, value });
+    return true;
 }
 
 pub fn inlineFieldsToKvText(allocator: std.mem.Allocator, call_obj: std.json.ObjectMap) ![]u8 {
@@ -1063,18 +1199,18 @@ pub fn inlineFieldsToKvText(allocator: std.mem.Allocator, call_obj: std.json.Obj
     defer out.deinit();
 
     var it = call_obj.iterator();
-    var first = true;
+    var needs_sep = false;
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         if (isReservedToolCallKey(key)) continue;
 
-        if (!first) try out.writer().writeByte(';');
-        first = false;
+        if (needs_sep) try out.writer().writeByte(';');
 
         const val_str = try valueToString(allocator, entry.value_ptr.*);
         defer allocator.free(val_str);
 
-        try out.writer().print("{s}={s}", .{ key, val_str });
+        const self_separated = try writeKvPair(allocator, out.writer(), key, val_str);
+        needs_sep = !self_separated;
     }
 
     return out.toOwnedSlice();
@@ -1093,15 +1229,15 @@ pub fn argsToKvText(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
     defer out.deinit();
 
     var it = value.object.iterator();
-    var first = true;
+    var needs_sep = false;
     while (it.next()) |entry| {
-        if (!first) try out.writer().writeByte(';');
-        first = false;
+        if (needs_sep) try out.writer().writeByte(';');
 
         const val_str = try valueToString(allocator, entry.value_ptr.*);
         defer allocator.free(val_str);
 
-        try out.writer().print("{s}={s}", .{ entry.key_ptr.*, val_str });
+        const self_separated = try writeKvPair(allocator, out.writer(), entry.key_ptr.*, val_str);
+        needs_sep = !self_separated;
     }
 
     return out.toOwnedSlice();
@@ -1889,6 +2025,102 @@ test "valueToString unwraps typed value objects" {
     const unwrapped = try valueToString(alloc, .{ .object = obj });
     defer alloc.free(unwrapped);
     try testing.expectEqualStrings("kali-tools", unwrapped);
+}
+
+test "kvValueIsPlain rejects every byte getArg's scanner reacts to" {
+    try testing.expect(kvValueIsPlain("src/main.zig"));
+    try testing.expect(kvValueIsPlain("ollama --version"));
+    try testing.expect(kvValueIsPlain(""));
+    try testing.expect(kvValueIsPlain("caf\xc3\xa9")); // multi-byte UTF-8 is fine
+    try testing.expect(kvValueIsPlain("a=b")); // only the *first* `=` splits a pair
+
+    try testing.expect(!kvValueIsPlain("a;b"));
+    try testing.expect(!kvValueIsPlain("a,b"));
+    try testing.expect(!kvValueIsPlain("a\nb"));
+    try testing.expect(!kvValueIsPlain("a\rb"));
+    try testing.expect(!kvValueIsPlain("a\tb"));
+    try testing.expect(!kvValueIsPlain("say \"hi\""));
+    try testing.expect(!kvValueIsPlain("it's"));
+    try testing.expect(!kvValueIsPlain("void {}"));
+    try testing.expect(!kvValueIsPlain("f(x)"));
+    try testing.expect(!kvValueIsPlain("a[0]"));
+    try testing.expect(!kvValueIsPlain("C:\\tmp"));
+    try testing.expect(!kvValueIsPlain(" leading"));
+    try testing.expect(!kvValueIsPlain("trailing "));
+}
+
+test "argsToKvText length-prefixes only the values that need it" {
+    const alloc = testing.allocator;
+
+    const json =
+        \\{"file_path":"src/foo.zig","content":"a;\nb","retries":3}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+
+    const flat = try argsToKvText(alloc, parsed.value);
+    defer alloc.free(flat);
+
+    // `content` carries a `;` and a newline so it gets an explicit byte
+    // count plus the encoder's own trailing `;`; the scalars stay bare.
+    try testing.expectEqualStrings("file_path=src/foo.zig;content#4=a;\nb;retries=3", flat);
+}
+
+test "argsToKvText keeps values the scanner genuinely survives in the bare form" {
+    const alloc = testing.allocator;
+
+    // A shell command whose newlines and `;` sit inside single quotes,
+    // and a JSON array: `getArg`'s in-string and nesting tracking carries
+    // both verbatim already, so spending a length prefix on them would
+    // only make traces and permission prompts harder to read. The
+    // encoder finds that out by asking the decoder, not by guessing.
+    const json =
+        \\{"command":"printf 'a;\nb\n'","choices":["Approve","Discuss"]}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+
+    const flat = try argsToKvText(alloc, parsed.value);
+    defer alloc.free(flat);
+    try testing.expectEqualStrings(
+        "command=printf 'a;\nb\n';choices=[\"Approve\",\"Discuss\"]",
+        flat,
+    );
+}
+
+test "argsToKvText force-prefixes keys that contain the length marker" {
+    const alloc = testing.allocator;
+
+    // `item#1=v` would otherwise read back as key `item`, count 1 -- so a
+    // key holding the marker always takes the explicit-count form, which
+    // arg_parse resolves by splitting on the *last* marker.
+    const json =
+        \\{"item#1":"v"}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+
+    const flat = try argsToKvText(alloc, parsed.value);
+    defer alloc.free(flat);
+    try testing.expectEqualStrings("item#1#1=v;", flat);
+}
+
+test "parseToolArgs joins segments without eating a payload's trailing newline" {
+    const alloc = testing.allocator;
+
+    // appendArgSegment trims whitespace off each segment; the encoder's
+    // trailing `;` is what keeps that trim from swallowing the final
+    // newline of a `content` payload (which would desync the byte count
+    // and silently drop the pair back onto the lossy scanner path).
+    const json =
+        \\{"name":"Write","arguments":{"path":"a.txt","content":"line1\nline2\n"},"note":"x"}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+
+    const flat = try parseToolArgs(alloc, parsed.value.object);
+    defer alloc.free(flat);
+    try testing.expectEqualStrings("path=a.txt;content#12=line1\nline2\n;note=x", flat);
 }
 
 test "escapeRegExp returns dupe when no metacharacters present" {

@@ -211,7 +211,131 @@ pub fn currentPid() i32 {
 }
 
 pub fn isPidRunning(pid: i32) bool {
-    return std.c.kill(pid, @enumFromInt(0)) == 0;
+    return std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0;
+}
+
+/// Verdict of `checkPidIdentity`.
+pub const PidIdentity = enum {
+    /// A live process holds the pid and its start time agrees with the
+    /// record's `started_ts`: it really is the session we registered.
+    matches,
+    /// A live process holds the pid but it started far outside the record's
+    /// window -- the recorded process is gone and the OS recycled its pid.
+    /// Callers must NOT signal it.
+    mismatch,
+    /// Nothing holds the pid. There is nothing to signal.
+    not_running,
+    /// The probe itself could not run (no `ps`, spawn failure, unparseable
+    /// output), or the record carries no usable `started_ts` to compare
+    /// against. Either way the age could not be ESTABLISHED, which is not the
+    /// same as a mismatch: callers fall back to their pre-existing behaviour,
+    /// since refusing here would break `kill` wherever the probe is
+    /// unavailable, and must never treat it as grounds to delete a record.
+    probe_failed,
+};
+
+/// How much later than `started_ts` a live process may have started and still
+/// be considered the same process. `started_ts` is written when the session
+/// registers itself, a moment after the process starts, and `ps` reports
+/// elapsed time at one-second granularity, so a few seconds of slack is
+/// needed. A recycled pid is minutes-to-days newer than the record, so this
+/// window does not weaken the check.
+const pid_start_forward_skew_seconds: i64 = 10;
+
+/// How much EARLIER than `started_ts` a live process may have started. Some
+/// sessions register well after their process starts (an interactive session
+/// registers after startup work), so this is deliberately generous; the
+/// forward bound above is what catches recycling.
+const pid_start_backward_skew_seconds: i64 = 24 * 60 * 60;
+
+/// Best-effort check that the process currently holding `pid` is the one the
+/// registry entry describes, so `kill`/`stop`/`rm`/`respawn` cannot SIGTERM a
+/// recycled pid.
+///
+/// Why this is needed: `kill`/`stop` deliberately KEEP a `.stopped` entry's
+/// file (so `attach`/`ps` can still find the conversation) and `list()`
+/// deliberately never sweeps it, because a `.stopped` pid is *expected* to be
+/// dead. A crashed session's file likewise survives until the next `list()`.
+/// Either way the recorded process is gone, the OS is free to reuse the pid --
+/// which it does quickly on macOS -- and the only gate on the single-target
+/// path was "does a registry file exist for this number".
+///
+/// The probe compares the live process's start time, derived from `ps -o
+/// etime=`, against the entry's `started_ts`. `ps` is used rather than
+/// `sysctl(KERN_PROC_PID)` / `/proc/<pid>/stat` because those need a
+/// hand-declared platform ABI (`kinfo_proc`) or a second read for the boot
+/// time, and this path runs once per interactive command.
+pub fn checkPidIdentity(allocator: std.mem.Allocator, pid: i32, started_ts: i64) PidIdentity {
+    if (pid <= 0) return .not_running;
+    if (!isPidRunning(pid)) return .not_running;
+
+    // A non-positive `started_ts` establishes no window. `readFile` defaults a
+    // record with no `startedAt`/`started_ts` field at all to 0, and comparing
+    // a live process's start time against 0 always lands past the forward skew
+    // bound -- so without this guard an entry that merely omits the field is
+    // reported as a recycled pid, which callers act on by DELETING the record.
+    // "Age unknown" is `.probe_failed`, never a verdict.
+    if (started_ts <= 0) return .probe_failed;
+
+    const elapsed = processElapsedSeconds(allocator, pid) orelse return .probe_failed;
+    const live_start = clock.nowSeconds() - elapsed;
+    if (live_start > started_ts + pid_start_forward_skew_seconds) return .mismatch;
+    if (live_start < started_ts - pid_start_backward_skew_seconds) return .mismatch;
+    return .matches;
+}
+
+/// Seconds since the process holding `pid` started, via `ps -o etime=`.
+/// Null when the probe could not produce an answer.
+fn processElapsedSeconds(allocator: std.mem.Allocator, pid: i32) ?i64 {
+    const pid_arg = std.fmt.allocPrint(allocator, "{d}", .{pid}) catch return null;
+    defer allocator.free(pid_arg);
+
+    // Absolute path first so the check does not depend on PATH; fall back to
+    // a PATH lookup only when there is no /bin/ps to run at all.
+    for ([_][]const u8{ "/bin/ps", "ps" }) |ps_bin| {
+        const res = std.process.run(allocator, rt.io, .{
+            .argv = &.{ ps_bin, "-p", pid_arg, "-o", "etime=" },
+            .stdout_limit = .limited(4 * 1024),
+            .stderr_limit = .limited(4 * 1024),
+            .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = 5 * std.time.ns_per_s }, .clock = .awake } },
+        }) catch continue;
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        if (!(res.term == .exited and res.term.exited == 0)) continue;
+        if (parseEtimeSeconds(res.stdout)) |secs| return secs;
+    }
+    return null;
+}
+
+/// Parse POSIX `ps -o etime=` output into seconds. The documented forms are
+/// `[[DD-]hh:]mm:ss`, so `05:12`, `01:02:03` and `3-04:05:06` all occur.
+fn parseEtimeSeconds(raw: []const u8) ?i64 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    var days: i64 = 0;
+    var rest = trimmed;
+    if (std.mem.indexOfScalar(u8, trimmed, '-')) |dash| {
+        days = std.fmt.parseInt(i64, trimmed[0..dash], 10) catch return null;
+        rest = trimmed[dash + 1 ..];
+    }
+
+    var parts: [3]i64 = @splat(0);
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, rest, ':');
+    while (it.next()) |field| {
+        if (n >= parts.len) return null;
+        parts[n] = std.fmt.parseInt(i64, field, 10) catch return null;
+        n += 1;
+    }
+    const seconds: i64 = switch (n) {
+        1 => parts[0],
+        2 => parts[0] * 60 + parts[1],
+        3 => parts[0] * 3600 + parts[1] * 60 + parts[2],
+        else => return null,
+    };
+    if (days < 0 or seconds < 0) return null;
+    return days * 86_400 + seconds;
 }
 
 // ===========================================================================
@@ -222,14 +346,29 @@ pub fn isPidRunning(pid: i32) bool {
 /// test/override hook (point it at a tmp dir in tests); otherwise derives
 /// `<zcode_home>/sessions/registry`.
 pub fn registryDir(allocator: std.mem.Allocator) ![]u8 {
-    if (env.getOwned(allocator, "ZCODE_SESSIONS_DIR")) |override| {
-        defer allocator.free(override);
-        if (override.len > 0) return std.fs.path.join(allocator, &.{ override, "registry" });
-    } else |_| {}
+    if (try envOverrideRegistryDir(allocator)) |dir| return dir;
 
     var ps = try paths.resolve(allocator);
     defer ps.deinit(allocator);
     return std.fs.path.join(allocator, &.{ ps.sessions_dir, "registry" });
+}
+
+/// Same resolution as `registryDir`, for a caller that already holds the
+/// sessions directory (the session retention sweep's `Store`) and should not
+/// pay `paths.resolve` -- or reach the real `$HOME` from a unit test -- to
+/// find the registry. The `ZCODE_SESSIONS_DIR` override still wins, because
+/// the processes that WRITE the registry honor it: a reader that disagreed
+/// would conclude "nothing is live" and act on it.
+pub fn registryDirFor(allocator: std.mem.Allocator, sessions_dir: []const u8) ![]u8 {
+    if (try envOverrideRegistryDir(allocator)) |dir| return dir;
+    return std.fs.path.join(allocator, &.{ sessions_dir, "registry" });
+}
+
+fn envOverrideRegistryDir(allocator: std.mem.Allocator) !?[]u8 {
+    const override = env.getOwned(allocator, "ZCODE_SESSIONS_DIR") catch return null;
+    defer allocator.free(override);
+    if (override.len == 0) return null;
+    return try std.fs.path.join(allocator, &.{ override, "registry" });
 }
 
 fn pidFilePath(allocator: std.mem.Allocator, dir: []const u8, pid: i32) ![]u8 {
@@ -242,7 +381,7 @@ fn ensureRegistryDir(allocator: std.mem.Allocator, dir: []const u8) !void {
     // users otherwise). chmod-by-path via libc rather than std.Io.Dir.chmod,
     // which on Linux panics in posix.fchmod when the dir is opened O_PATH
     // (see session_cmds.zig). Ignore failures - mode is advisory here.
-    const dir_z = allocator.dupeZ(u8, dir) catch return;
+    const dir_z = allocator.dupeSentinel(u8, dir, 0) catch return;
     defer allocator.free(dir_z);
     _ = std.c.chmod(dir_z.ptr, 0o700);
 }
@@ -462,6 +601,127 @@ pub fn read(allocator: std.mem.Allocator, pid: i32) !?Entry {
 }
 
 // ===========================================================================
+// Liveness snapshot (for callers that must not touch a session in use)
+// ===========================================================================
+
+/// Which session ids live processes currently hold, plus whether that answer
+/// can be trusted.
+///
+/// For a caller whose next step is DESTRUCTIVE -- the session retention sweep
+/// deletes a transcript, its ten sidecars and the whole checkpoint-bundle
+/// tree -- "absent from `ids`" has to mean "provably nobody holds this", not
+/// "we did not manage to find out". So the two outcomes are reported
+/// separately rather than collapsed into an empty list.
+///
+/// Deliberately not built on `list()`: that reports a `.stopped` entry (whose
+/// pid is dead by design) as if it were live, and silently drops any file it
+/// cannot parse -- both wrong answers to give a caller that deletes.
+pub const LiveSessions = struct {
+    /// Owned session ids. Free with `deinit`.
+    ids: [][]u8 = &.{},
+    /// At least one LIVE pid's session id could not be determined: the
+    /// registry directory would not open or iterate, or a running process's
+    /// entry would not parse. `ids` is then incomplete.
+    ///
+    /// A DEAD pid's unreadable or stale file does NOT set this: a process
+    /// that is gone cannot be holding a session open, so one crashed
+    /// session's leftovers can never make the caller inert forever.
+    unknown: bool = false,
+
+    pub fn deinit(self: *const LiveSessions, allocator: std.mem.Allocator) void {
+        for (self.ids) |id| allocator.free(id);
+        allocator.free(self.ids);
+    }
+
+    pub fn holds(self: *const LiveSessions, session_id: []const u8) bool {
+        for (self.ids) |id| {
+            if (std.mem.eql(u8, id, session_id)) return true;
+        }
+        return false;
+    }
+};
+
+/// Liveness snapshot for the registry this process would register into.
+pub fn liveSessionIds(allocator: std.mem.Allocator) LiveSessions {
+    const dir_path = registryDir(allocator) catch return .{ .unknown = true };
+    defer allocator.free(dir_path);
+    return liveSessionIdsIn(allocator, dir_path);
+}
+
+/// Liveness snapshot for an explicit registry directory (see `registryDirFor`).
+///
+/// Never returns an error: a caller asking "is anyone using this?" must not be
+/// able to paper over a failure with `catch {}`, so every failure is folded
+/// into `unknown` instead.
+pub fn liveSessionIdsIn(allocator: std.mem.Allocator, registry_dir: []const u8) LiveSessions {
+    var dir = std.Io.Dir.cwd().openDir(rt.io, registry_dir, .{ .iterate = true }) catch |err| switch (err) {
+        // No registry directory at all: no zcode process has ever registered
+        // in this home. That is a determinate "nothing is live", not an
+        // unknown -- otherwise a fresh install could never prune anything.
+        error.FileNotFound => return .{},
+        else => return .{ .unknown = true },
+    };
+    defer dir.close(rt.io);
+
+    // kill(0) is not a usable liveness probe under WSL interop (see `isWsl`
+    // and `list`'s stale sweep), so there every parseable entry counts as
+    // live rather than every entry counting as unknown.
+    const probe_ok = !isWsl();
+
+    var out: std.ArrayList([]u8) = .empty;
+    var unknown = false;
+    var it = dir.iterate();
+    while (true) {
+        const dirent = (it.next(rt.io) catch {
+            unknown = true;
+            break;
+        }) orelse break;
+        if (dirent.kind != .file) continue;
+        // Strict `^\d+\.json$`, same guard `list` uses: anything else is not
+        // a registry entry and must not be read as one.
+        const pid = pidFromFilename(dirent.name) orelse continue;
+        if (probe_ok and !isPidRunning(pid)) continue;
+
+        const path = std.fs.path.join(allocator, &.{ registry_dir, dirent.name }) catch {
+            unknown = true;
+            continue;
+        };
+        defer allocator.free(path);
+
+        const entry = (readFile(allocator, path) catch null) orelse {
+            unknown = true;
+            continue;
+        };
+        defer entry.deinit(allocator);
+        // A file whose name and body disagree about the pid is not a record
+        // we can reason about.
+        if (entry.pid != pid) {
+            unknown = true;
+            continue;
+        }
+        const sid = entry.session_id orelse {
+            unknown = true;
+            continue;
+        };
+        const owned = allocator.dupe(u8, sid) catch {
+            unknown = true;
+            continue;
+        };
+        out.append(allocator, owned) catch {
+            allocator.free(owned);
+            unknown = true;
+        };
+    }
+
+    const ids = out.toOwnedSlice(allocator) catch {
+        for (out.items) |id| allocator.free(id);
+        out.deinit(allocator);
+        return .{ .unknown = true };
+    };
+    return .{ .ids = ids, .unknown = unknown };
+}
+
+// ===========================================================================
 // JSON read / write
 // ===========================================================================
 
@@ -597,13 +857,157 @@ fn clearRegistryRoot() void {
     _ = unsetenv("ZCODE_SESSIONS_DIR");
 }
 
+test "parseEtimeSeconds handles every documented ps etime form" {
+    try testing.expectEqual(@as(?i64, 0), parseEtimeSeconds("00:00"));
+    try testing.expectEqual(@as(?i64, 312), parseEtimeSeconds("05:12"));
+    // Leading whitespace is how `ps -o etime=` actually right-aligns it.
+    try testing.expectEqual(@as(?i64, 312), parseEtimeSeconds("   05:12\n"));
+    try testing.expectEqual(@as(?i64, 3723), parseEtimeSeconds("01:02:03"));
+    try testing.expectEqual(@as(?i64, 3 * 86_400 + 14_706), parseEtimeSeconds("3-04:05:06"));
+    try testing.expectEqual(@as(?i64, null), parseEtimeSeconds(""));
+    try testing.expectEqual(@as(?i64, null), parseEtimeSeconds("not-a-time"));
+    try testing.expectEqual(@as(?i64, null), parseEtimeSeconds("1:2:3:4"));
+}
+
+test "checkPidIdentity separates a live session from a recycled pid" {
+    // Regression: nothing compared the live process against the record, so a
+    // registry file whose process had exited let `kill`/`rm`/`respawn`
+    // SIGTERM whoever inherited its pid.
+    const alloc = testing.allocator;
+
+    var child = std.process.spawn(rt.io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    const pid: i32 = @intCast(child.id orelse return error.SkipZigTest);
+
+    const now = clock.nowSeconds();
+
+    // A record written when the process started: same process.
+    switch (checkPidIdentity(alloc, pid, now)) {
+        .matches => {},
+        // No usable `ps` on this host; the identity check degrades to the
+        // pre-existing behaviour by design.
+        .probe_failed => {
+            child.kill(rt.io);
+            return error.SkipZigTest;
+        },
+        else => {
+            child.kill(rt.io);
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    // A record claiming the session started three days ago, against a process
+    // that started a moment ago: the pid was recycled.
+    try testing.expectEqual(PidIdentity.mismatch, checkPidIdentity(alloc, pid, now - 3 * 86_400));
+
+    // A record with no `startedAt` field parses with `started_ts = 0`
+    // (`readFile` defaults it). That establishes no window at all, so the
+    // verdict is "age unknown" -- NOT `.mismatch`, which callers act on by
+    // deleting the record of a live session.
+    try testing.expectEqual(PidIdentity.probe_failed, checkPidIdentity(alloc, pid, 0));
+    try testing.expectEqual(PidIdentity.probe_failed, checkPidIdentity(alloc, pid, -1));
+
+    // A pid nobody holds has nothing to signal.
+    child.kill(rt.io);
+    try testing.expectEqual(PidIdentity.not_running, checkPidIdentity(alloc, pid, now));
+    try testing.expectEqual(PidIdentity.not_running, checkPidIdentity(alloc, 0, now));
+}
+
+test "cli-repl-sessions-01: liveSessionIdsIn separates live holders from stale junk" {
+    // The session retention sweep deletes a transcript, its ten sidecars and
+    // its whole checkpoint tree, so "absent from `ids`" must mean "provably
+    // nobody holds this". Three distinct cases have to stay distinguishable:
+    // a live holder, a dead process's leftovers, and a live process we cannot
+    // read -- which is the only one that may stop the caller.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(rt.io, "registry");
+    const registry_root = try std.fs.path.join(alloc, &.{ root, "registry" });
+    defer alloc.free(registry_root);
+
+    // An empty registry is a determinate "nothing is live", not an unknown.
+    {
+        const snap = liveSessionIdsIn(alloc, registry_root);
+        defer snap.deinit(alloc);
+        try testing.expectEqual(@as(usize, 0), snap.ids.len);
+        try testing.expect(!snap.unknown);
+    }
+
+    // This test process is running, so its entry is a live holder.
+    var self_name: [64]u8 = undefined;
+    const self_file = try std.fmt.bufPrint(&self_name, "registry/{d}.json", .{currentPid()});
+    var self_body: [256]u8 = undefined;
+    const body = try std.fmt.bufPrint(&self_body, "{{\"pid\":{d},\"sessionId\":\"live-abc\",\"cwd\":\"/repo\"}}\n", .{currentPid()});
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = self_file, .data = body });
+    // A crashed session's leftover file, and a name that is not a pid at all.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "registry/2147483646.json",
+        .data = "{\"pid\":2147483646,\"sessionId\":\"crashed\",\"cwd\":\"/repo\"}\n",
+    });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "registry/notes.md", .data = "not an entry\n" });
+
+    {
+        const snap = liveSessionIdsIn(alloc, registry_root);
+        defer snap.deinit(alloc);
+        try testing.expectEqual(@as(usize, 1), snap.ids.len);
+        try testing.expect(snap.holds("live-abc"));
+        // Stale junk neither protects a session nor makes the answer unknown:
+        // a caller that went inert on it would never prune again.
+        try testing.expect(!snap.holds("crashed"));
+        try testing.expect(!snap.unknown);
+    }
+
+    // A RUNNING process whose entry will not parse: which session it holds is
+    // genuinely unknown, so say so.
+    var child = std.process.spawn(rt.io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    const child_pid: i32 = @intCast(child.id orelse return error.SkipZigTest);
+    defer child.kill(rt.io);
+
+    var child_name: [64]u8 = undefined;
+    const child_file = try std.fmt.bufPrint(&child_name, "registry/{d}.json", .{child_pid});
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = child_file, .data = "this is not json\n" });
+
+    const snap = liveSessionIdsIn(alloc, registry_root);
+    defer snap.deinit(alloc);
+    try testing.expect(snap.unknown);
+    // The ids it DID establish are still reported.
+    try testing.expect(snap.holds("live-abc"));
+}
+
+test "cli-repl-sessions-01: registryDirFor honors the sessions-dir override the writers honor" {
+    const alloc = testing.allocator;
+    clearRegistryRoot();
+    const plain = try registryDirFor(alloc, "/home/u/.zcode/sessions");
+    defer alloc.free(plain);
+    try testing.expectEqualStrings("/home/u/.zcode/sessions/registry", plain);
+
+    setRegistryRoot("/tmp/elsewhere");
+    defer clearRegistryRoot();
+    const overridden = try registryDirFor(alloc, "/home/u/.zcode/sessions");
+    defer alloc.free(overridden);
+    try testing.expectEqualStrings("/tmp/elsewhere/registry", overridden);
+}
+
 test "register then list round-trips the current pid" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -629,7 +1033,7 @@ test "list sweeps a dead pid file but leaves non-pid filenames untouched" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -676,7 +1080,7 @@ test "update patches status/waiting_for and advances updated_ts" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -707,7 +1111,7 @@ test "setStatusForPid rewrites an arbitrary pid's status without touching other 
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -731,7 +1135,7 @@ test "setStatusForPid on an unregistered pid is a no-op returning false" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -745,7 +1149,7 @@ test "list() keeps a dead .stopped entry but sweeps a dead .idle one (cli-flags-
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -806,7 +1210,7 @@ test "unregister removes the file and a second call is a no-op" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -856,7 +1260,7 @@ test "register honors ZCODE_SESSION_KIND when no explicit kind is passed" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -890,7 +1294,7 @@ test "register writes camelCase keys (sessionId/startedAt/updatedAt/logPath/wait
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);
@@ -933,7 +1337,7 @@ test "readFile falls back to legacy snake_case keys" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
 
     setRegistryRoot(root_z);

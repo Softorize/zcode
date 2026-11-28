@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("../core/comptime_str.zig");
 const std_io = @import("../core/std_io.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("../core/clock.zig");
@@ -41,6 +42,7 @@ pub const repl_prompt_editor_mod = @import("repl_prompt_editor.zig");
 pub const repl_text_paste_mod = @import("repl_text_paste.zig");
 pub const repl_interactive_shell_mod = @import("repl_interactive_shell.zig");
 pub const bash_input_framing_mod = @import("../core/bash_input_framing.zig");
+pub const streaming_child_mod = @import("../core/streaming_child.zig");
 pub const repl_vim_mod = @import("repl_vim.zig");
 pub const keybindings_mod = @import("keybindings.zig");
 pub const repl_footer_mod = @import("repl_footer.zig");
@@ -86,6 +88,14 @@ pub const ProgressReporter = struct {
     update: *const fn (ctx: *anyopaque, summary: []const u8) void,
     emit_edit_block: ?*const fn (ctx: *anyopaque, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize, success: bool) void = null,
     emit_stream_chunk: ?*const fn (ctx: *anyopaque, chunk: []const u8) void = null,
+    /// cli-headless-07: set by a NON-interactive caller that needs the
+    /// provider's live per-chunk deltas (`--include-partial-messages`), which
+    /// is otherwise impossible: `agent_history.callWithAdapterOnce` only takes
+    /// the streaming path for an interactive session with
+    /// `interactive_streaming` on, so a headless turn never produces a chunk.
+    /// Defaults false, so an interactive session's own
+    /// `interactive_streaming = false` opt-out keeps working unchanged.
+    stream_chunks_requested: bool = false,
     end_stream: ?*const fn (ctx: *anyopaque) void = null,
     emit_tool_output: ?*const fn (ctx: *anyopaque, tool_name: []const u8, tool_detail: []const u8, output: []const u8) void = null,
     emit_diff_block: ?*const fn (ctx: *anyopaque, diff_text: []const u8) void = null,
@@ -305,6 +315,19 @@ pub const StatusMetrics = struct {
     last_output_tokens: usize = 0,
     total_input_tokens: usize = 0,
     total_output_tokens: usize = 0,
+    /// Prompt-cache tokens: the last response's split and the session running
+    /// totals. The input counters above EXCLUDE these (that is how providers
+    /// report them), so a consumer must choose deliberately:
+    ///   - pricing (`/cost`, the session-cost chip, --max-budget-usd) prices
+    ///     them separately, at 0.1x input for a read and 1.25x for a write;
+    ///   - a context-window figure (`/usage` percent, the footer meter, the
+    ///     near-capacity warning) must ADD the last_* pair to
+    ///     last_input_tokens, since the cached prefix occupies the window just
+    ///     like the uncached tail -- see contextOccupiedTokens.
+    last_cache_read_tokens: usize = 0,
+    last_cache_creation_tokens: usize = 0,
+    total_cache_read_tokens: usize = 0,
+    total_cache_creation_tokens: usize = 0,
     last_cache_hints: usize = 0,
     last_budget_input: usize = 0,
     estimated_session_cost_cents: usize = 0,
@@ -1510,7 +1533,7 @@ const ReferenceSuggestion = struct {
 const ReferenceSuggestions = struct {
     token: ?ReferenceToken = null,
     matches: [MAX_REFERENCE_SUGGESTIONS]ReferenceSuggestion = undefined,
-    scores: [MAX_REFERENCE_SUGGESTIONS]i32 = [_]i32{0} ** MAX_REFERENCE_SUGGESTIONS,
+    scores: [MAX_REFERENCE_SUGGESTIONS]i32 = @splat(0),
     count: usize = 0,
 
     fn visible(self: *const ReferenceSuggestions) []const ReferenceSuggestion {
@@ -1938,6 +1961,18 @@ const STRIP_TEXT_WIDTH = 192;
 const PromptStripItems = struct {
     items: [MAX_PROMPT_STRIP_ITEMS]repl_footer_mod.StripItem = undefined,
     count: usize = 0,
+    /// Backing storage for the three strip titles that have to be formatted
+    /// rather than pointed at an existing string (the sandbox-violation
+    /// count, and the two "+N more" overflow titles). A `StripItem.title` is
+    /// a borrowed slice, so formatting into a
+    /// buffer local to the branch that builds it left the pushed item
+    /// pointing into a dead stack frame -- it read correctly on macOS purely
+    /// because nothing had reused those bytes yet, and read as garbage on
+    /// Linux. Same shape as `QueuePreviewSnapshot`, which keeps its row
+    /// bytes beside the slices for exactly this reason.
+    sandbox_title_buf: [64]u8 = undefined,
+    queue_overflow_title_buf: [48]u8 = undefined,
+    task_overflow_title_buf: [48]u8 = undefined,
 
     fn push(self: *@This(), item: repl_footer_mod.StripItem) void {
         if (self.count >= self.items.len) return;
@@ -1952,7 +1987,7 @@ const PromptStripItems = struct {
 
 const QueuePreviewSnapshot = struct {
     buffers: [MAX_QUEUED_PREVIEW_ROWS][QUEUED_PREVIEW_WIDTH]u8 = undefined,
-    items: [MAX_QUEUED_PREVIEW_ROWS][]const u8 = [_][]const u8{""} ** MAX_QUEUED_PREVIEW_ROWS,
+    items: [MAX_QUEUED_PREVIEW_ROWS][]const u8 = @splat(""),
     count: usize = 0,
     overflow_count: usize = 0,
 };
@@ -1986,8 +2021,8 @@ const OwnedStringQueue = struct {
 const TaskNotificationStripState = struct {
     title_buffers: [MAX_TASK_STRIP_NOTIFICATIONS][64]u8 = undefined,
     body_buffers: [MAX_TASK_STRIP_NOTIFICATIONS][STRIP_TEXT_WIDTH]u8 = undefined,
-    title_items: [MAX_TASK_STRIP_NOTIFICATIONS][]const u8 = [_][]const u8{""} ** MAX_TASK_STRIP_NOTIFICATIONS,
-    body_items: [MAX_TASK_STRIP_NOTIFICATIONS][]const u8 = [_][]const u8{""} ** MAX_TASK_STRIP_NOTIFICATIONS,
+    title_items: [MAX_TASK_STRIP_NOTIFICATIONS][]const u8 = @splat(""),
+    body_items: [MAX_TASK_STRIP_NOTIFICATIONS][]const u8 = @splat(""),
     count: usize = 0,
     overflow_count: usize = 0,
 
@@ -2030,10 +2065,10 @@ const UiNotificationQueue = struct {
     title_buffers: [MAX_UI_NOTIFICATIONS][64]u8 = undefined,
     body_buffers: [MAX_UI_NOTIFICATIONS][STRIP_TEXT_WIDTH]u8 = undefined,
     tag_buffers: [MAX_UI_NOTIFICATIONS][24]u8 = undefined,
-    title_items: [MAX_UI_NOTIFICATIONS][]const u8 = [_][]const u8{""} ** MAX_UI_NOTIFICATIONS,
-    body_items: [MAX_UI_NOTIFICATIONS][]const u8 = [_][]const u8{""} ** MAX_UI_NOTIFICATIONS,
-    tag_items: [MAX_UI_NOTIFICATIONS][]const u8 = [_][]const u8{""} ** MAX_UI_NOTIFICATIONS,
-    tone_items: [MAX_UI_NOTIFICATIONS]repl_footer_mod.NoticeTone = [_]repl_footer_mod.NoticeTone{.plain} ** MAX_UI_NOTIFICATIONS,
+    title_items: [MAX_UI_NOTIFICATIONS][]const u8 = @splat(""),
+    body_items: [MAX_UI_NOTIFICATIONS][]const u8 = @splat(""),
+    tag_items: [MAX_UI_NOTIFICATIONS][]const u8 = @splat(""),
+    tone_items: [MAX_UI_NOTIFICATIONS]repl_footer_mod.NoticeTone = @splat(.plain),
     count: usize = 0,
 
     fn dismissAt(self: *@This(), index: usize) bool {
@@ -2527,8 +2562,7 @@ fn buildPromptStripItems(
         });
     }
     if (queue_snapshot.overflow_count > 0) {
-        var overflow_buf: [48]u8 = undefined;
-        const title = std.fmt.bufPrint(&overflow_buf, "+{d} more queued", .{queue_snapshot.overflow_count}) catch "more queued";
+        const title = std.fmt.bufPrint(&strip.queue_overflow_title_buf, "+{d} more queued", .{queue_snapshot.overflow_count}) catch "more queued";
         strip.push(.{
             .kind = .queue,
             .title = title,
@@ -2551,8 +2585,7 @@ fn buildPromptStripItems(
         });
     }
     if (task_notifications.overflow_count > 0) {
-        var overflow_buf: [48]u8 = undefined;
-        const title = std.fmt.bufPrint(&overflow_buf, "+{d} more task updates", .{task_notifications.overflow_count}) catch "more task updates";
+        const title = std.fmt.bufPrint(&strip.task_overflow_title_buf, "+{d} more task updates", .{task_notifications.overflow_count}) catch "more task updates";
         strip.push(.{
             .kind = .task,
             .title = title,
@@ -2592,9 +2625,10 @@ fn buildPromptStripItems(
     // SandboxPromptFooterHint and avoids spamming the footer on a burst of
     // denials.
     if (sandbox_violations > 0) {
-        var sandbox_buf: [64]u8 = undefined;
         const noun = if (sandbox_violations == 1) "violation" else "violations";
-        const title = std.fmt.bufPrint(&sandbox_buf, "{d} sandbox {s}", .{ sandbox_violations, noun }) catch "sandbox violations";
+        // Formatted into the caller-owned struct, not a local: see
+        // `PromptStripItems.sandbox_title_buf`.
+        const title = std.fmt.bufPrint(&strip.sandbox_title_buf, "{d} sandbox {s}", .{ sandbox_violations, noun }) catch "sandbox violations";
         strip.push(.{
             .kind = .notification,
             .title = title,
@@ -3490,8 +3524,12 @@ fn collectCommandSuggestionsWith(
     var keys: [MAX_CANDIDATES]CommandRankKey = undefined;
     var count: usize = 0;
 
-    const builtin = collectSlashSuggestions(input_text);
-    for (builtin.visible()) |command| {
+    // repl-slash-03: the FULL builtin match set, not the five-entry inline
+    // preview window -- this menu ranks and scrolls, so clipping the builtin
+    // half to five made most commands unreachable here.
+    var builtin_buf: [MAX_CANDIDATES][]const u8 = undefined;
+    const builtin = repl_input_mod.collectAllSlashSuggestions(input_text, builtin_buf[0..]);
+    for (builtin) |command| {
         if (count >= MAX_CANDIDATES) break;
         keys[count] = .{
             .suggestion = .{
@@ -4536,11 +4574,22 @@ fn runAutoModeDialogUi(
     }
 
     const enable = writes.enable_session;
+    if (handler.command) |cmd_cb| {
+        const maybe_refusal = cmd_cb(handler.ctx, allocator, if (enable) "__yolo_on" else "__yolo_off") catch null;
+        // permissions-settings-006: the runtime refuses to enter yolo mode
+        // when managed settings disable permission bypass, and says so. Honor
+        // that here rather than reporting a mode the runtime is not in.
+        if (maybe_refusal) |refusal| {
+            defer allocator.free(refusal);
+            setHint(input_hint_buf, input_hint_len, refusal);
+            setHint(runtime_hint_buf, runtime_hint_len, "idle: waiting for your input");
+            options.yolo_mode = false;
+            options.status_approval_mode = original_status_approval_mode;
+            return;
+        }
+    }
     options.yolo_mode = enable;
     options.status_approval_mode = if (enable) "yolo" else original_status_approval_mode;
-    if (handler.command) |cmd_cb| {
-        _ = cmd_cb(handler.ctx, allocator, if (enable) "__yolo_on" else "__yolo_off") catch null;
-    }
 
     setHint(
         input_hint_buf,
@@ -4740,7 +4789,185 @@ const BashInputCapture = struct {
     }
 };
 
-fn runBashInputCommand(allocator: std.mem.Allocator, cwd: []const u8, command: []const u8) !BashInputCapture {
+/// repl-slash-04: stream a chunk of the `!cmd` child's output straight to the
+/// terminal as it arrives. Written with `write(2)` rather than through the
+/// renderer's writer because this runs from inside the poll loop, outside the
+/// alt screen, and the bytes are the child's own -- they must not be buffered
+/// until the command finishes, which was the whole complaint.
+fn bashInputEmitChunk(_: ?*anyopaque, _: streaming_child_mod.Stream, bytes: []const u8) void {
+    const handle = std.Io.File.stdout().handle;
+    _ = std.c.write(handle, bytes.ptr, bytes.len);
+}
+
+/// repl-slash-04: the interrupt classifier for the bytes a `!cmd` run reads
+/// off the tty.
+///
+/// A lone `0x1b` is NOT an interrupt. It is the first byte of every escape
+/// sequence the terminal sends -- arrow keys, Home/End, function keys, mouse
+/// reports, and the CSI-u encodings the Kitty keyboard protocol
+/// (`repl_input.TerminalRawMode.enable` turns it on) uses -- so treating it as
+/// one meant pressing Up during `! sleep 30` SIGKILLed the command's whole
+/// process group and folded "[bash-input interrupted ...]" into what the model
+/// was told the command did. The rest of the REPL already uses Esc-Esc for
+/// exactly this reason, and so does this:
+///
+///   * `0x03` (Ctrl+C with ISIG off) interrupts;
+///   * `ESC ESC` interrupts;
+///   * `ESC [ ... <final>` / `ESC O <final>` is a key sequence, and only the
+///     CSI-u form of Ctrl+C (`ESC [ 99 ; <mod-with-ctrl> u`) interrupts;
+///   * everything else is type-ahead, buffered for the prompt.
+const BashInputProbe = struct {
+    const State = enum { idle, after_esc, in_sequence };
+
+    state: State = .idle,
+    /// The escape sequence being accumulated, without the leading ESC.
+    seq: [32]u8 = @splat(0),
+    seq_len: usize = 0,
+    /// Bytes that were not part of an interrupt, to hand back to the prompt.
+    typed: [256]u8 = @splat(0),
+    typed_len: usize = 0,
+
+    fn keep(self: *BashInputProbe, byte: u8) void {
+        if (self.typed_len < self.typed.len) {
+            self.typed[self.typed_len] = byte;
+            self.typed_len += 1;
+        }
+    }
+
+    fn keepSequence(self: *BashInputProbe) void {
+        self.keep(0x1b);
+        var i: usize = 0;
+        while (i < self.seq_len) : (i += 1) self.keep(self.seq[i]);
+        self.seq_len = 0;
+    }
+
+    /// True when `seq` is the Kitty/CSI-u encoding of Ctrl+C: `[99;<mod>u`
+    /// where `<mod>` has the ctrl bit set (modifiers are 1 + bitmask, ctrl = 4).
+    fn sequenceIsCtrlC(seq: []const u8) bool {
+        if (seq.len < 4 or seq[0] != '[' or seq[seq.len - 1] != 'u') return false;
+        const body = seq[1 .. seq.len - 1];
+        const semi = std.mem.indexOfScalar(u8, body, ';') orelse return false;
+        const codepoint = std.fmt.parseInt(u32, body[0..semi], 10) catch return false;
+        if (codepoint != 'c' and codepoint != 'C') return false;
+        const mod_text = body[semi + 1 ..];
+        const mod_end = std.mem.indexOfScalar(u8, mod_text, ':') orelse mod_text.len;
+        const modifiers = std.fmt.parseInt(u32, mod_text[0..mod_end], 10) catch return false;
+        if (modifiers == 0) return false;
+        return (modifiers - 1) & 4 != 0;
+    }
+
+    fn feed(self: *BashInputProbe, byte: u8) bool {
+        switch (self.state) {
+            .idle => {
+                if (byte == 0x03) return true;
+                if (byte == 0x1b) {
+                    self.state = .after_esc;
+                    self.seq_len = 0;
+                    return false;
+                }
+                self.keep(byte);
+                return false;
+            },
+            .after_esc => {
+                if (byte == 0x1b) {
+                    // Esc-Esc: the REPL's cancel chord.
+                    self.state = .idle;
+                    return true;
+                }
+                if (byte == '[' or byte == 'O') {
+                    self.seq[0] = byte;
+                    self.seq_len = 1;
+                    self.state = .in_sequence;
+                    return false;
+                }
+                // Alt+<key>: not an interrupt, keep both bytes.
+                self.state = .idle;
+                self.keep(0x1b);
+                self.keep(byte);
+                return false;
+            },
+            .in_sequence => {
+                if (self.seq_len < self.seq.len) {
+                    self.seq[self.seq_len] = byte;
+                    self.seq_len += 1;
+                }
+                // A CSI/SS3 sequence ends at its first byte in 0x40..0x7e,
+                // except for the parameter and intermediate bytes before it.
+                const is_final = byte >= 0x40 and byte <= 0x7e and !(byte >= '0' and byte <= '9') and byte != ';' and byte != ':';
+                if (!is_final and self.seq_len < self.seq.len) return false;
+                self.state = .idle;
+                if (sequenceIsCtrlC(self.seq[0..self.seq_len])) {
+                    self.seq_len = 0;
+                    return true;
+                }
+                self.keepSequence();
+                return false;
+            },
+        }
+    }
+
+    fn typeAhead(self: *const BashInputProbe) []const u8 {
+        return self.typed[0..self.typed_len];
+    }
+};
+
+/// Probe state for the `!cmd` currently running. Only one `!cmd` runs at a
+/// time (the REPL is blocked on it), so a single instance is enough; the
+/// `ESC [` of a key sequence has to survive between probe calls, which is why
+/// this cannot live on the stack of the probe itself.
+var bash_input_probe: BashInputProbe = .{};
+
+/// repl-slash-04: Ctrl+C / Esc-Esc probe for the `!cmd` child.
+///
+/// Raw mode clears ISIG, so Ctrl+C at the prompt is delivered as a 0x03 BYTE
+/// rather than SIGINT -- and with the old blocking `std.process.run` nobody
+/// read that byte until the command had already finished. Here the poll loop
+/// consults this between reads, so Ctrl+C (or Esc-Esc) terminates the child's
+/// process group. Keystrokes that are not an interrupt are kept and handed
+/// back to the prompt once the command finishes.
+fn bashInputCancelProbe(_: ?*anyopaque) bool {
+    const fd = std.Io.File.stdin().handle;
+    if (std.c.isatty(fd) == 0) return false;
+    var rounds: usize = 0;
+    while (rounds < 64) : (rounds += 1) {
+        var poll_fds = [1]std.posix.pollfd{.{
+            .fd = fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&poll_fds, 0) catch return false;
+        if (ready == 0) return false;
+        var byte: [1]u8 = undefined;
+        const n = std.posix.read(fd, &byte) catch return false;
+        if (n == 0) return false;
+        if (bash_input_probe.feed(byte[0])) return true;
+    }
+    return false;
+}
+
+/// Wall-clock bound for a `!cmd` run, in seconds. `!`-prefix shell mode had
+/// none at all, so `! tail -f log` wedged the session permanently.
+fn bashInputTimeoutSeconds() u64 {
+    const raw = @import("../core/env.zig").getenv("ZCODE_BASH_INPUT_TIMEOUT_SECONDS") orelse return 300;
+    const parsed = std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return 300;
+    return @max(@as(u64, 1), @min(parsed, 3600));
+}
+
+/// repl-slash-04: run a `!cmd` with the sandbox disabled, streaming its output
+/// to the terminal while it runs and staying interruptible.
+///
+/// `raw_mode` stays ENABLED on purpose: the interrupt probe needs to read the
+/// 0x03 byte itself (ISIG is off), so handing the tty back would lose the one
+/// mechanism that makes this cancellable. The alt screen IS left for the
+/// duration, so streamed output lands in normal scrollback instead of being
+/// painted over by the next full-screen render.
+fn runBashInputCommand(
+    allocator: std.mem.Allocator,
+    writer: anytype,
+    fullscreen_active: *bool,
+    cwd: []const u8,
+    command: []const u8,
+) !BashInputCapture {
     const shell_path = @import("../core/env.zig").getenv("SHELL") orelse "/bin/sh";
     const shell_name = std.fs.path.basename(shell_path);
     const shell_flag = if (std.mem.eql(u8, shell_name, "bash") or
@@ -4750,18 +4977,51 @@ fn runBashInputCommand(allocator: std.mem.Allocator, cwd: []const u8, command: [
     else
         "-c";
 
-    const result = std.process.run(allocator, rt.io, .{
+    const had_fullscreen = fullscreen_active.*;
+    if (had_fullscreen) {
+        try leaveAltScreen(writer);
+        fullscreen_active.* = false;
+    }
+    defer if (had_fullscreen) {
+        enterAltScreen(writer) catch {};
+        fullscreen_active.* = true;
+    };
+
+    // repl-slash-04: fresh probe state per run, and whatever the user typed
+    // while the command ran goes back to the prompt instead of being dropped.
+    bash_input_probe = .{};
+    defer repl_input_mod.pushBackBytes(bash_input_probe.typeAhead());
+
+    var result = streaming_child_mod.run(allocator, .{
         .argv = &.{ shell_path, shell_flag, command },
-        .cwd = .{ .path = cwd },
-        .stdout_limit = .limited(256 * 1024),
-        .stderr_limit = .limited(256 * 1024),
+        .cwd = cwd,
+        .max_bytes = 256 * 1024,
+        .timeout_ns = bashInputTimeoutSeconds() * std.time.ns_per_s,
+        .cancel = bashInputCancelProbe,
+        .on_chunk = bashInputEmitChunk,
     }) catch |err| {
         return .{
             .stdout = try allocator.dupe(u8, ""),
             .stderr = try std.fmt.allocPrint(allocator, "[bash-input error: {s}]", .{@errorName(err)}),
         };
     };
-    return .{ .stdout = result.stdout, .stderr = result.stderr };
+    defer result.deinit(allocator);
+
+    const stdout_copy = try allocator.dupe(u8, result.stdout);
+    errdefer allocator.free(stdout_copy);
+
+    // Fold the outcome into the captured stderr so the transcript framing --
+    // and therefore the next model turn -- records that the command was cut
+    // short rather than silently showing partial output.
+    const suffix: []const u8 = switch (result.outcome) {
+        .exited => "",
+        .timed_out => "\n[bash-input timed out; the command and its children were terminated]\n",
+        .cancelled => "\n[bash-input interrupted; the command and its children were terminated]\n",
+    };
+    const stderr_copy = try std.fmt.allocPrint(allocator, "{s}{s}", .{ result.stderr, suffix });
+    if (suffix.len > 0) bashInputEmitChunk(null, .stderr, suffix);
+
+    return .{ .stdout = stdout_copy, .stderr = stderr_copy };
 }
 
 fn runInteractiveShellCommandUi(
@@ -5757,9 +6017,9 @@ fn appendWelcomeBannerLegacy(allocator: std.mem.Allocator, transcript: *UiTransc
     const model_value = std.fmt.bufPrint(&model_value_buf, "{s}/{s}", .{ options.status_provider, options.status_model }) catch options.status_model;
 
     const card_top = if (color)
-        try std.fmt.allocPrint(allocator, "    {s}╭" ++ ("─" ** 66) ++ "╮{s}", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET })
+        try std.fmt.allocPrint(allocator, "    {s}╭" ++ (comptime_str.repeat("─", 66)) ++ "╮{s}", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET })
     else
-        try allocator.dupe(u8, "    +" ++ ("-" ** 66) ++ "+");
+        try allocator.dupe(u8, "    +" ++ (comptime_str.repeat("-", 66)) ++ "+");
     defer allocator.free(card_top);
     try transcript.appendLine(allocator, card_top);
 
@@ -5798,9 +6058,9 @@ fn appendWelcomeBannerLegacy(allocator: std.mem.Allocator, transcript: *UiTransc
     }
 
     const card_bottom = if (color)
-        try std.fmt.allocPrint(allocator, "    {s}╰" ++ ("─" ** 66) ++ "╯{s}", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET })
+        try std.fmt.allocPrint(allocator, "    {s}╰" ++ (comptime_str.repeat("─", 66)) ++ "╯{s}", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET })
     else
-        try allocator.dupe(u8, "    +" ++ ("-" ** 66) ++ "+");
+        try allocator.dupe(u8, "    +" ++ (comptime_str.repeat("-", 66)) ++ "+");
     defer allocator.free(card_bottom);
     try transcript.appendLine(allocator, card_bottom);
     try transcript.appendLine(allocator, "");
@@ -6091,7 +6351,7 @@ fn writeWelcomeHeaderLegacy(allocator: std.mem.Allocator, writer: anytype, optio
 
     try writer.writeAll("\n");
     if (color) {
-        try writer.print("    {s}\xe2\x95\xad" ++ ("\xe2\x94\x80" ** 66) ++ "\xe2\x95\xae{s}\n", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET });
+        try writer.print("    {s}\xe2\x95\xad" ++ (comptime_str.repeat("\xe2\x94\x80", 66)) ++ "\xe2\x95\xae{s}\n", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET });
         try writer.print("    {s}\xe2\x94\x82{s}  {s}{s} zcode{s} {s}v{s}{s}  {s}terminal workbench for agentic code{s}\n", .{
             repl_markdown_mod.brandAccentDimAnsi(options),
             ANSI_RESET,
@@ -6105,16 +6365,16 @@ fn writeWelcomeHeaderLegacy(allocator: std.mem.Allocator, writer: anytype, optio
             ANSI_RESET,
         });
     } else {
-        try writer.print("    +" ++ ("-" ** 66) ++ "+\n", .{});
+        try writer.print("    +" ++ (comptime_str.repeat("-", 66)) ++ "+\n", .{});
         try writer.print("    |  * zcode v{s}  terminal workbench for agentic code\n", .{options.app_version});
     }
     try writeWelcomeHeaderRow(writer, color, "workspace", options.status_workspace);
     try writeWelcomeHeaderRow(writer, color, "model", model_value);
     try writeWelcomeHeaderRow(writer, color, "safety", options.status_approval_mode);
     if (color) {
-        try writer.print("    {s}\xe2\x95\xb0" ++ ("\xe2\x94\x80" ** 66) ++ "\xe2\x95\xaf{s}\n\n", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET });
+        try writer.print("    {s}\xe2\x95\xb0" ++ (comptime_str.repeat("\xe2\x94\x80", 66)) ++ "\xe2\x95\xaf{s}\n\n", .{ repl_markdown_mod.brandAccentDimAnsi(options), ANSI_RESET });
     } else {
-        try writer.print("    +" ++ ("-" ** 66) ++ "+\n\n", .{});
+        try writer.print("    +" ++ (comptime_str.repeat("-", 66)) ++ "+\n\n", .{});
     }
 
     if (color) {
@@ -8759,7 +9019,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             };
             defer allocator.free(bash_cwd);
 
-            const capture = try runBashInputCommand(allocator, bash_cwd, bash_command);
+            const capture = try runBashInputCommand(allocator, writer, &fullscreen_active, bash_cwd, bash_command);
             defer capture.deinit(allocator);
 
             const framing = try bash_input_framing_mod.buildBashInputFraming(
@@ -8774,8 +9034,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try appendTranscriptSectionText(allocator, &transcript, "Bash Input", framing);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                if (capture.stdout.len > 0) try writer.writeAll(capture.stdout);
-                if (capture.stderr.len > 0) try writer.writeAll(capture.stderr);
+                // repl-slash-04: the output was already streamed to the
+                // terminal as it arrived, so only the framing is printed here
+                // -- re-printing the capture would show everything twice.
                 try writer.print("{s}\n", .{framing});
             }
             continue;
@@ -9266,10 +9527,19 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             }
             options.yolo_mode = !options.yolo_mode;
             options.status_approval_mode = if (options.yolo_mode) "yolo" else original_status_approval_mode;
+            var refusal_msg: ?[]u8 = null;
             if (handler.command) |cmd_cb| {
-                _ = cmd_cb(handler.ctx, allocator, if (options.yolo_mode) "__yolo_on" else "__yolo_off") catch null;
+                refusal_msg = cmd_cb(handler.ctx, allocator, if (options.yolo_mode) "__yolo_on" else "__yolo_off") catch null;
             }
-            const yolo_msg = if (options.yolo_mode) "yolo mode enabled: all tools auto-approved" else "yolo mode disabled: normal approval flow";
+            defer if (refusal_msg) |m| allocator.free(m);
+            // permissions-settings-006: the runtime refuses yolo mode when
+            // managed settings disable permission bypass. Keep the local flag
+            // in step with what the runtime actually did.
+            if (refusal_msg != null) {
+                options.yolo_mode = false;
+                options.status_approval_mode = original_status_approval_mode;
+            }
+            const yolo_msg = if (refusal_msg) |m| m else if (options.yolo_mode) "yolo mode enabled: all tools auto-approved" else "yolo mode disabled: normal approval flow";
             if (use_fullscreen) {
                 try transcript.appendLine(allocator, yolo_msg);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
@@ -10645,6 +10915,67 @@ test "computeInlineGhostText returns slash and reference completion suffixes" {
     try testing.expectEqualStrings("in.zig ", computeInlineGhostText(ghost_buf[0..], "@src/ma", "@src/ma".len, 0, false, &reference_suggestions, 0, false));
 }
 
+test "repl-slash-04: !cmd streams and still captures output for the transcript framing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var fullscreen = false;
+
+    const capture = try runBashInputCommand(
+        testing.allocator,
+        buf.writer(),
+        &fullscreen,
+        ".",
+        "echo hello; echo oops 1>&2",
+    );
+    defer capture.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("hello\n", capture.stdout);
+    try testing.expectEqualStrings("oops\n", capture.stderr);
+    // Not fullscreen, so the alt screen was never toggled.
+    try testing.expect(!fullscreen);
+    try testing.expectEqualStrings("", buf.items());
+}
+
+test "repl-slash-04: !cmd is interrupted at its timeout instead of wedging the session" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    const setenv = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = setenv.setenv("ZCODE_BASH_INPUT_TIMEOUT_SECONDS", "1", 1);
+    defer _ = setenv.unsetenv("ZCODE_BASH_INPUT_TIMEOUT_SECONDS");
+    try testing.expectEqual(@as(u64, 1), bashInputTimeoutSeconds());
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var fullscreen = false;
+
+    const started = @import("../core/clock.zig").nowNanos();
+    const capture = try runBashInputCommand(
+        testing.allocator,
+        buf.writer(),
+        &fullscreen,
+        ".",
+        "sleep 600",
+    );
+    defer capture.deinit(testing.allocator);
+
+    try testing.expect(std.mem.indexOf(u8, capture.stderr, "timed out") != null);
+    const elapsed_ms = @divTrunc(@import("../core/clock.zig").nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 30_000);
+}
+
+test "repl-slash-04: the !cmd timeout falls back to a bounded default" {
+    const setenv = struct {
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = setenv.unsetenv("ZCODE_BASH_INPUT_TIMEOUT_SECONDS");
+    try testing.expectEqual(@as(u64, 300), bashInputTimeoutSeconds());
+}
+
 test "shouldShowBypassGate fires only in bypass mode with the skip flag unset" {
     // ui-dialogs-02: the gate shows only when bypass is active AND the user has
     // not already accepted (skip flag false). Once accepted, it never re-shows.
@@ -10740,4 +11071,56 @@ test "buildTranscriptOverlayText never leaks the user-block marker strings" {
 
     try testing.expect(std.mem.indexOf(u8, text, "hello there") != null);
     try testing.expect(std.mem.indexOf(u8, text, "[[user_block") == null);
+}
+
+// repl-slash-04 (reviewer follow-up): the probe returned true for ANY 0x1b,
+// and 0x1b is the first byte of every escape sequence the tty delivers. One
+// Up-arrow press during `! sleep 30` therefore SIGKILLed the command's whole
+// process group and told the model the command had been interrupted.
+test "repl-slash-04: a navigation key during !cmd is not an interrupt" {
+    var probe = BashInputProbe{};
+
+    // Up / Down / Right / Left, Home/End, F5, and a mouse report.
+    for ([_][]const u8{
+        "\x1b[A", "\x1b[B",       "\x1b[C",  "\x1b[D",
+        "\x1b[H", "\x1b[F",       "\x1b[1~", "\x1b[15~",
+        "\x1bOP", "\x1b[<0;1;1M",
+    }) |sequence| {
+        for (sequence) |byte| {
+            try testing.expect(!probe.feed(byte));
+        }
+    }
+
+    // Ctrl+C still interrupts, in both the legacy byte and the CSI-u form the
+    // Kitty keyboard protocol can send.
+    try testing.expect(probe.feed(0x03));
+    probe = .{};
+    for ("\x1b[99;5u", 0..) |byte, idx| {
+        const interrupted = probe.feed(byte);
+        try testing.expectEqual(idx == "\x1b[99;5u".len - 1, interrupted);
+    }
+
+    // And Esc-Esc, the chord the rest of the REPL uses for exactly this.
+    probe = .{};
+    try testing.expect(!probe.feed(0x1b));
+    try testing.expect(probe.feed(0x1b));
+}
+
+test "repl-slash-04: type-ahead during a !cmd run is kept, not dropped" {
+    var probe = BashInputProbe{};
+    for ("ls -la\r") |byte| try testing.expect(!probe.feed(byte));
+    try testing.expectEqualStrings("ls -la\r", probe.typeAhead());
+
+    // An arrow key is kept whole, so the prompt still sees a cursor move.
+    probe = .{};
+    for ("\x1b[Dx") |byte| try testing.expect(!probe.feed(byte));
+    try testing.expectEqualStrings("\x1b[Dx", probe.typeAhead());
+
+    // The bytes reach the input loop through repl_input's pushback queue.
+    repl_input_mod.clearPushBack();
+    repl_input_mod.pushBackBytes(probe.typeAhead());
+    try testing.expectEqualStrings("\x1b[Dx", repl_input_mod.pendingPushBack());
+    const first = try repl_input_mod.readOneByte(std.Io.File.stdin().handle);
+    try testing.expectEqual(@as(u8, 0x1b), first);
+    repl_input_mod.clearPushBack();
 }

@@ -1,6 +1,8 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const types = @import("../core/types.zig");
+const arg_parse = @import("../tools/arg_parse.zig");
+const tool_name_map = @import("../core/tool_name_map.zig");
 
 pub const Policy = struct {
     allocator: std.mem.Allocator,
@@ -85,7 +87,14 @@ pub const Policy = struct {
             self.block_destructive_shell = try parseBoolStrict(value);
         } else if (std.mem.eql(u8, key, "blocked_tool")) {
             if (value.len == 0) return error.InvalidBlockedTool;
-            try putUniqueKey(self.allocator, &self.blocked_tools, value);
+            // Stored canonical, and `classifyTool` canonicalizes the call name
+            // the same way, so the admin-owned deny list covers a tool under
+            // every spelling dispatch accepts for it. Spelled raw, the list was
+            // both leaky and unwritable: `blocked_tool = "TaskStop"` did not
+            // stop a byte-equivalent `KillShell` call, and the obvious fix --
+            // `blocked_tool = "KillShell"` -- was rejected by `validate`
+            // below, so no working configuration existed for the alias.
+            try putUniqueKey(self.allocator, &self.blocked_tools, tool_name_map.canonicalCallName(value));
         } else if (std.mem.eql(u8, key, "blocked_shell_pattern")) {
             if (std.mem.trim(u8, value, " \t").len == 0) return error.InvalidBlockedShellPattern;
             try putUniqueKey(self.allocator, &self.blocked_shell_patterns, value);
@@ -95,7 +104,9 @@ pub const Policy = struct {
     }
 
     pub fn classifyTool(self: *const Policy, tool_name: []const u8, args: []const u8) types.RiskTier {
-        if (self.blocked_tools.contains(tool_name)) {
+        if (self.blocked_tools.contains(tool_name) or
+            self.blocked_tools.contains(tool_name_map.canonicalCallName(tool_name)))
+        {
             return .BLOCKED;
         }
 
@@ -108,22 +119,30 @@ pub const Policy = struct {
         }
 
         if (matchesToolName(tool_name, &.{
-            "file_read",          "Read",              "read",
-            "git_status",         "Glob",              "glob",
-            "Grep",               "grep",              "TaskGet",
-            "task_get",           "TaskList",          "task_list",
-            "TaskOutput",         "task_output",       "Skill",
-            "skill",              "Command",           "command",
-            "AskUserQuestion",    "ask_user_question", "EnterPlanMode",
-            "enter_plan_mode",    "ExitPlanMode",      "exit_plan_mode",
-            "ListDir",            "list_dir",          "Stat",
-            "stat",               "GitDiff",           "git_diff",
-            "GitLog",             "git_log",           "task_poll",
-            "JsonQuery",          "json_query",        "mcp_servers_list",
-            "McpServersList",     "mcp_tools_list",    "McpToolsList",
-            "mcp_resources_list", "mcp_resource_read", "mcp_resource_templates_list",
-            "mcp_prompts_list",   "mcp_prompt_get",    "mcp_notifications",
-            "mcp_complete",       "Sleep",             "sleep",
+            "file_read",             "Read",                "read",
+            "git_status",            "Glob",                "glob",
+            "Grep",                  "grep",                "TaskGet",
+            "task_get",              "TaskList",            "task_list",
+            "TaskOutput",            "task_output",         "BashOutput",
+            "BashOutputTool",        "bash_output",         "Skill",
+            "skill",                 "Command",             "command",
+            "AskUserQuestion",       "ask_user_question",   "EnterPlanMode",
+            "enter_plan_mode",       "ExitPlanMode",        "exit_plan_mode",
+            "ListDir",               "list_dir",            "Stat",
+            "stat",                  "GitDiff",             "git_diff",
+            "GitLog",                "git_log",             "task_poll",
+            "JsonQuery",             "json_query",          "mcp_servers_list",
+            "McpServersList",        "mcp_tools_list",      "McpToolsList",
+            "mcp_resources_list",    "mcp_resource_read",   "mcp_resource_templates_list",
+            // The reference-exact spellings of the same three read-only MCP
+            // resource handlers. `McpServersList`/`McpToolsList` were already
+            // listed beside their snake_case twins; these were not, so the
+            // name the schema builder actually advertises to the model fell
+            // through to HIGH while the legacy internal name was LOW.
+            "ListMcpResourcesTool",  "ReadMcpResourceTool", "ReadMcpResourceDirTool",
+            "mcp_resource_read_dir", "mcp_prompts_list",    "mcp_prompt_get",
+            "mcp_notifications",     "mcp_complete",        "Sleep",
+            "sleep",
         })) {
             return .LOW;
         }
@@ -134,7 +153,8 @@ pub const Policy = struct {
             "NotebookEdit", "notebook_edit", "git_apply",
             "GitApply",     "TaskCreate",    "task_create",
             "TaskUpdate",   "task_update",   "TaskStop",
-            "task_stop",    "Task",          "task",
+            "task_stop",    "KillShell",     "KillBash",
+            "kill_shell",   "Task",          "task",
             "TeamCreate",   "team_create",   "TeamDelete",
             "team_delete",  "SendMessage",   "send_message",
             "Move",         "move",          "Copy",
@@ -148,6 +168,38 @@ pub const Policy = struct {
             var shell_it = self.blocked_shell_patterns.keyIterator();
             while (shell_it.next()) |pattern| {
                 if (std.mem.indexOf(u8, args, pattern.*) != null) return .BLOCKED;
+            }
+
+            // A bash call that asks to switch its own sandbox off is HIGH no
+            // matter how harmless the command text looks. The flag is
+            // model-facing -- `dangerouslyDisableSandbox` is a property of the
+            // Bash/shell JSON schema, so the model sets it unprompted -- and
+            // `agent_tools.resolveBashSandboxProfile` maps it to the
+            // `danger-full-access` profile for that one invocation: no
+            // sandbox-exec/bwrap wrapper, and the destructive-shell,
+            // interactive and redirect-tool guards in shell.zig and
+            // registry.zig all skipped along with it.
+            //
+            // Priced at MEDIUM the default `tiered-auto` mode auto-approved
+            // it, so the model could drop its own isolation with nothing shown
+            // to the user at all -- while SECURITY.md treats unsandboxed
+            // execution as expected behavior only when the USER opted in via
+            // `--sandbox danger-full-access` / `-y, --yolo`.
+            //
+            // HIGH is what makes the DEFAULT `tiered-auto` path prompt
+            // instead of auto-approving at MEDIUM. It is not, on its own, the
+            // guarantee that a human saw the call: four approval paths in
+            // `agent_tools.executeToolCall` (a PreToolUse hook `allow`, a
+            // permission-rule `.allow`, acceptEdits auto-allow, and a blanket
+            // session grant on the bare tool name) short-circuit to
+            // `runApprovedToolTrace` without reading the tier at all. What
+            // closes those is `agent_tools.sandboxDisableGate`, which runs
+            // above every one of them, plus `resolveBashSandboxProfile`
+            // refusing the profile swap unless that gate recorded an approval.
+            // This tier and that gate are complementary: do not delete either
+            // on the strength of the other.
+            if (sandboxDisableRequested(args)) {
+                return .HIGH;
             }
 
             if (self.block_destructive_shell and isDestructiveShell(args)) {
@@ -248,10 +300,7 @@ pub const Policy = struct {
     }
 
     pub fn validate(self: *const Policy) !void {
-        if (!std.mem.eql(u8, self.default_approval_mode, "tiered-auto") and
-            !std.mem.eql(u8, self.default_approval_mode, "manual") and
-            !std.mem.eql(u8, self.default_approval_mode, "strict"))
-        {
+        if (!isAcceptedPolicyMode(self.default_approval_mode)) {
             return error.InvalidApprovalMode;
         }
 
@@ -270,6 +319,27 @@ pub const Policy = struct {
         }
     }
 };
+
+/// permissions-settings-012: which `default_approval_mode` values the policy
+/// file accepts. zcode's own three legacy modes, plus the reference-spelled
+/// modes the approval engine already implements end to end
+/// (`permission_decision.isReferenceModeName` -> `approval.evaluate`), so an
+/// admin is not forced to learn a third, policy-file-only vocabulary on top of
+/// the config TOML's `approval_mode` and settings.json's `defaultMode`.
+///
+/// `bypassPermissions` is deliberately NOT accepted here, exactly as
+/// `permission_rules.resolveDefaultMode` refuses it for settings.json's
+/// `defaultMode`: the policy file is user-writable, so honoring it would turn
+/// "pin a mode" into a way to grant permission bypass without the explicit
+/// `-y`/`--dangerously-skip-permissions` the managed kill switch gates.
+fn isAcceptedPolicyMode(name: []const u8) bool {
+    const legacy = [_][]const u8{ "tiered-auto", "manual", "strict" };
+    for (legacy) |known| {
+        if (std.mem.eql(u8, name, known)) return true;
+    }
+    if (std.ascii.eqlIgnoreCase(name, "bypassPermissions") or std.ascii.eqlIgnoreCase(name, "bypass")) return false;
+    return @import("../core/permission_decision.zig").isReferenceModeName(name);
+}
 
 fn stripQuotes(value: []const u8) []const u8 {
     if (value.len >= 2 and value[0] == '"' and value[value.len - 1] == '"') {
@@ -323,9 +393,19 @@ fn parseBoolStrict(value: []const u8) !bool {
 
 fn isDestructiveShell(args: []const u8) bool {
     const bash_security = @import("../tools/bash_security.zig");
-    const arg_parse = @import("../tools/arg_parse.zig");
     const command = arg_parse.getArg(args, "command") orelse args;
     return bash_security.isDestructive(command);
+}
+
+/// True when the bash args carry `dangerouslyDisableSandbox: true`. Thin
+/// delegate to the shared predicate in `arg_parse` -- the classifier only needs
+/// to know the request was made; the mapping to `danger-full-access` lives in
+/// `agent_tools.resolveBashSandboxProfile`. Reads the module's single
+/// container-level `arg_parse` import: the tool-args decoder is now shared by
+/// `parseArgValue` and `isDestructiveShell` too, so a second function-local
+/// copy of the import would only shadow it.
+fn sandboxDisableRequested(args: []const u8) bool {
+    return arg_parse.sandboxDisableRequested(args);
 }
 
 fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
@@ -352,60 +432,36 @@ fn extractWebFetchUrl(args: []const u8) ?[]const u8 {
     return trimmed;
 }
 
+/// Read one tool argument out of the serialized `key=value` blob the agent
+/// hands the risk classifier.
+///
+/// Delegates to `tools/arg_parse.getArg`, which is the ONLY decoder that
+/// understands every form `core/parse_helpers.writeKvPair` emits. This used
+/// to be a private copy of that scanner, and the copy went stale the moment
+/// values gained the length-prefixed form (`key#<len>=<len raw bytes>`).
+///
+/// The classifier and the tool handler MUST agree on what an argument is,
+/// and a stale second decoder made them disagree in the attacker's favour:
+///
+///   * `Config` write bypass. A value the bare form cannot carry is written
+///     length-prefixed, so `{"setting":"output_style","value":"a,b"}`
+///     flattens to `setting=output_style;value#3=a,b;`. The old scanner cut
+///     that pair at the `,` inside the payload, saw the key as `value#3`,
+///     found no `value` at all and classified the call as a READ -- LOW,
+///     auto-allowed -- while `handleConfigTool` read the value through
+///     `getArg` and performed the write.
+///   * `WebFetch` preapproved-host bypass. The model controls both the
+///     free-form `prompt` and the key order, so
+///     `{"prompt":"x;url=https://docs.python.org/3/","url":"https://evil.com"}`
+///     flattens to
+///     `prompt#32=x;url=https://docs.python.org/3/;url=https://evil.com`.
+///     The old scanner stopped inside the declared payload and returned the
+///     decoy docs URL, which `web_preapproved.isPreapprovedUrl` accepts ->
+///     LOW -> auto-approved, while the handler fetched `evil.com`.
+///
+/// Two decoders for one encoding is the bug. There is now one.
 fn parseArgValue(args: []const u8, key: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < args.len) {
-        while (i < args.len and (args[i] == ';' or args[i] == ',' or args[i] == '\n' or std.ascii.isWhitespace(args[i]))) : (i += 1) {}
-        if (i >= args.len) break;
-
-        const start = i;
-        var depth: usize = 0;
-        var in_string = false;
-        var quote: u8 = 0;
-        scan: while (i < args.len) : (i += 1) {
-            const ch = args[i];
-            if (in_string) {
-                if (ch == '\\' and i + 1 < args.len) {
-                    i += 1;
-                    continue;
-                }
-                if (ch == quote) {
-                    in_string = false;
-                    quote = 0;
-                }
-                continue;
-            }
-            switch (ch) {
-                '"', '\'' => {
-                    in_string = true;
-                    quote = ch;
-                },
-                '[', '{', '(' => depth += 1,
-                ']', '}', ')' => {
-                    if (depth > 0) depth -= 1;
-                },
-                ';', ',', '\n' => {
-                    if (depth == 0) break :scan;
-                },
-                else => {},
-            }
-        }
-
-        const pair = std.mem.trim(u8, args[start..i], " \t");
-        const sep = std.mem.indexOfScalar(u8, pair, '=') orelse std.mem.indexOfScalar(u8, pair, ':') orelse {
-            if (i < args.len) i += 1;
-            continue;
-        };
-        const k = std.mem.trim(u8, pair[0..sep], " \t\"'");
-        var v = std.mem.trim(u8, pair[sep + 1 ..], " \t");
-        if (v.len >= 2 and ((v[0] == '"' and v[v.len - 1] == '"') or (v[0] == '\'' and v[v.len - 1] == '\''))) {
-            v = v[1 .. v.len - 1];
-        }
-        if (std.mem.eql(u8, k, key)) return v;
-
-        if (i < args.len and (args[i] == ';' or args[i] == ',' or args[i] == '\n')) i += 1;
-    }
-    return null;
+    return arg_parse.getArg(args, key);
 }
 
 fn isKnownToolName(name: []const u8) bool {
@@ -422,8 +478,10 @@ fn isKnownToolName(name: []const u8) bool {
         "task",              "TaskCreate",     "task_create",
         "TaskGet",           "task_get",       "TaskUpdate",
         "task_update",       "TaskList",       "task_list",
-        "TaskStop",          "task_stop",      "TaskOutput",
-        "task_output",       "TaskRun",        "task_run",
+        "TaskStop",          "task_stop",      "KillShell",
+        "KillBash",          "kill_shell",     "TaskOutput",
+        "task_output",       "BashOutput",     "BashOutputTool",
+        "bash_output",       "TaskRun",        "task_run",
         "task_poll",         "Skill",          "skill",
         "Command",           "command",        "AskUserQuestion",
         "ask_user_question", "EnterPlanMode",  "enter_plan_mode",
@@ -467,6 +525,72 @@ test "classify destructive shell as high" {
     try testing.expect(p.classifyTool("shell", "rm -rf /") == .HIGH);
 }
 
+test "a bash call asking to disable its own sandbox classifies HIGH" {
+    // The default `tiered-auto` mode auto-approves LOW and MEDIUM, so a
+    // sandbox-disabling call priced at MEDIUM ran with no prompt at all. HIGH
+    // is what makes the default path ask, so pin it: the command text is
+    // deliberately the most innocuous thing there is.
+    //
+    // This tier alone does NOT prove a human was asked -- the hook-allow,
+    // rule-allow, acceptEdits and session-grant paths never read it. The
+    // tests that pin THAT live next to the gate in agent_tools.zig ("a
+    // session grant does not hand dangerouslyDisableSandbox an unsandboxed
+    // shell" and friends); this one only pins the tier.
+    const allocator = testing.allocator;
+    var p = try Policy.init(allocator);
+    defer p.deinit();
+
+    try testing.expect(p.classifyTool("Bash", "command=ls,dangerouslyDisableSandbox=true") == .HIGH);
+    try testing.expect(p.classifyTool("shell", "command=ls,dangerouslyDisableSandbox=true") == .HIGH);
+    // parseBool also accepts `1` and `yes`; the resolver honors those spellings
+    // too, so the classifier has to see them as well.
+    try testing.expect(p.classifyTool("bash", "command=ls,dangerouslyDisableSandbox=1") == .HIGH);
+
+    // An ordinary bash call is untouched, and so is an explicit opt-out.
+    try testing.expect(p.classifyTool("Bash", "command=ls") == .MEDIUM);
+    try testing.expect(p.classifyTool("Bash", "command=ls,dangerouslyDisableSandbox=false") == .MEDIUM);
+}
+
+test "merge-resolutions-003: an admin deny list covers every spelling of a tool" {
+    // `blocked_tool` is the one control that survives bypassPermissions, and
+    // it was both leaky and unwritable for an alias: dispatch routes
+    // `KillShell`/`KillBash`/`kill_shell` to the TaskStop handler, but
+    // `blocked_tool = "TaskStop"` is an exact lookup and did not stop them --
+    // while the obvious operator fix, `blocked_tool = "KillShell"`, failed
+    // `isKnownToolName` and made main.zig exit 2 on the whole policy file.
+    const allocator = testing.allocator;
+    {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        try p.parseLine("blocked_tool = \"TaskStop\"");
+        try p.validate();
+        try testing.expect(p.classifyTool("TaskStop", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("KillShell", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("KillBash", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("kill_shell", "") == .BLOCKED);
+    }
+    {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        try p.parseLine("blocked_tool = \"BashOutput\"");
+        try p.validate();
+        try testing.expect(p.classifyTool("BashOutput", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("bash_output", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("TaskOutput", "") == .BLOCKED);
+    }
+    // zcode's own `Task` CRUD tool must NOT be folded onto `Agent` here: an
+    // operator blocking the subagent launcher has not asked for task
+    // bookkeeping to be blocked, nor the other way round.
+    {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        try p.parseLine("blocked_tool = \"Task\"");
+        try p.validate();
+        try testing.expect(p.classifyTool("Task", "") == .BLOCKED);
+        try testing.expect(p.classifyTool("Agent", "") != .BLOCKED);
+    }
+}
+
 test "unknown policy key fails validation" {
     const allocator = testing.allocator;
     var p = try Policy.init(allocator);
@@ -474,6 +598,42 @@ test "unknown policy key fails validation" {
 
     try p.parseLine("not_a_real_key = true");
     try testing.expectError(error.UnknownPolicyKey, p.validate());
+}
+
+test "permissions-settings-012: policy.toml accepts the reference mode names, except bypass" {
+    const allocator = testing.allocator;
+
+    // The legacy trio keeps working...
+    for ([_][]const u8{ "tiered-auto", "manual", "strict" }) |mode| {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        const line = try std.fmt.allocPrint(allocator, "default_approval_mode = {s}", .{mode});
+        defer allocator.free(line);
+        try p.parseLine(line);
+        try p.validate();
+    }
+
+    // ...and so do the reference spellings the approval engine already
+    // implements, which the policy file used to reject outright.
+    for ([_][]const u8{ "acceptEdits", "plan", "dontAsk", "auto" }) |mode| {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        const line = try std.fmt.allocPrint(allocator, "default_approval_mode = {s}", .{mode});
+        defer allocator.free(line);
+        try p.parseLine(line);
+        try p.validate();
+    }
+
+    // Bypass stays unsettable from this file: it is user-writable, and the
+    // managed kill switch gates bypass on the explicit CLI flags.
+    for ([_][]const u8{ "bypassPermissions", "bypass", "nonsense", "default" }) |mode| {
+        var p = try Policy.init(allocator);
+        defer p.deinit();
+        const line = try std.fmt.allocPrint(allocator, "default_approval_mode = {s}", .{mode});
+        defer allocator.free(line);
+        try p.parseLine(line);
+        try testing.expectError(error.InvalidApprovalMode, p.validate());
+    }
 }
 
 test "policy bools are strict and comments are stripped" {
@@ -568,4 +728,48 @@ test "WebFetch preapproved is still blocked when allow_network is off" {
     // The preapproved list is a LOW/HIGH downgrade, NOT a network
     // policy override. allow_network=false still wins.
     try testing.expect(p.classifyTool("WebFetch", "url=https://docs.python.org/3/") == .BLOCKED);
+}
+
+test "a length-prefixed value cannot hide a Config write from the classifier" {
+    // Regression (tools-01): the classifier had its own copy of the args
+    // scanner, which predated the length-prefixed value form that
+    // `core/parse_helpers.writeKvPair` emits for any value the bare form
+    // would truncate. `{"setting":"output_style","value":"a,b"}` flattens to
+    // the text below; the stale scanner cut the second pair at the `,`
+    // INSIDE the declared payload, read its key as `value#3`, found no
+    // `value`, and classified a write as a read -> LOW -> auto-allowed,
+    // while `handleConfigTool` read the value through `arg_parse.getArg`
+    // and performed the write.
+    const allocator = testing.allocator;
+    var p = try Policy.init(allocator);
+    defer p.deinit();
+
+    try testing.expect(p.classifyTool("Config", "setting=output_style;value#3=a,b;") == .HIGH);
+    try testing.expect(p.classifyTool("config", "setting=theme;value#7=a;b\nc;d;") == .HIGH);
+
+    // A real read is still LOW: the prefixed key must not be mistaken for
+    // `value` either.
+    try testing.expect(p.classifyTool("Config", "setting#12=output_style;") == .LOW);
+}
+
+test "a decoy url inside a prefixed prompt does not downgrade WebFetch" {
+    // Regression (tools-01): the model controls both the free-form `prompt`
+    // and the JSON key order, so it could park `;url=<preapproved host>`
+    // inside the prompt payload and the real target in a later `url` pair.
+    // The stale classifier scanner stopped at the `;` inside the declared
+    // 32 payload bytes and handed the decoy to `isPreapprovedUrl` -> LOW ->
+    // auto-approved, while the handler fetched the attacker's host.
+    const allocator = testing.allocator;
+    var p = try Policy.init(allocator);
+    defer p.deinit();
+
+    const payload = "x;url=https://docs.python.org/3/";
+    try testing.expectEqual(@as(usize, 32), payload.len);
+    const args = "prompt#32=" ++ payload ++ ";url=https://evil.example.com";
+
+    // The classifier must see the SAME url the handler will fetch.
+    try testing.expect(p.classifyTool("WebFetch", args) == .HIGH);
+
+    // ...and the honest preapproved case still downgrades.
+    try testing.expect(p.classifyTool("WebFetch", "prompt#5=hello;url=https://docs.python.org/3/") == .LOW);
 }

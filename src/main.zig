@@ -4,6 +4,9 @@ const std_io = @import("core/std_io.zig");
 const rt = @import("zcode_runtime");
 const build_options = @import("build_options");
 const log_runtime = @import("core/log_runtime.zig");
+const term_restore = @import("core/term_restore.zig");
+const streaming_child = @import("core/streaming_child.zig");
+const http_common = @import("providers/common.zig");
 
 /// Install our runtime-configurable log function so `--log-level`
 /// and `--log-format` can redirect std.log output at startup without
@@ -15,12 +18,14 @@ pub const std_options: std.Options = .{
 const cli = @import("cli/args.zig");
 const config_mod = @import("core/config.zig");
 const logger_mod = @import("core/logger.zig");
+const otel_export = @import("core/otel_export.zig");
 const model_fallback_suggestion = @import("core/model_fallback_suggestion.zig");
 const control_plane = @import("core/control_plane.zig");
 const enterprise_doctor = @import("core/enterprise_doctor.zig");
 const file_integrity = @import("core/file_integrity.zig");
 const jwks_cache = @import("core/jwks_cache.zig");
 const policy_mod = @import("policy/policy.zig");
+const permission_rules_mod = @import("core/permission_rules.zig");
 const session_store = @import("session/store.zig");
 const mcp_client = @import("mcp/client.zig");
 const mcp_config = @import("core/mcp_config.zig");
@@ -186,6 +191,7 @@ comptime {
     _ = @import("core/hook_event.zig");
     _ = @import("core/mini_regex.zig");
     _ = @import("core/hook_matcher.zig");
+    _ = @import("core/command_shell_refs.zig");
     _ = @import("core/hook_io.zig");
     _ = @import("core/hook_config.zig");
     _ = @import("core/hook_exec_prompt.zig");
@@ -198,6 +204,7 @@ comptime {
     _ = @import("core/hook_events.zig");
     _ = @import("core/hooks_lifecycle_test.zig");
     _ = @import("core/hooks_runtime_wire_test.zig");
+    _ = @import("core/audit_session_events_test.zig");
     _ = @import("core/settings_sources.zig");
     _ = @import("core/status_line.zig");
     _ = @import("core/config_migrations.zig");
@@ -335,6 +342,52 @@ comptime {
     _ = @import("core/import_agent_config.zig");
 }
 
+/// cli-repl-sessions-02: the exit status the command asked for, applied by
+/// `main`'s first-registered defer -- which, defers being LIFO, runs last, so
+/// every teardown defer below it has already run by the time the process
+/// actually exits.
+///
+/// `std.process.exit` from inside `dispatch` skipped all of them, including
+/// `defer mcp.deinit()` (the only non-error path that `child.kill`s a spawned
+/// stdio MCP server) and the OTLP exporter's final flush -- which this PR
+/// added precisely "so even a one-shot run delivers its metrics". And those
+/// exits fire on the most ordinary outcomes there are: `terminal_reason ==
+/// .max_turns` from the default `max_tool_rounds` ceiling, `.aborted` from any
+/// Esc or host interrupt.
+///
+/// Set it, then let the command return normally. `std.process.exit` is called
+/// exactly once, from the defer `main` registers for it.
+var requested_exit_code: u8 = 0;
+
+/// Record a non-zero exit status without unwinding the process. Never lowers
+/// an already-requested status: the first failure to be reported wins.
+fn requestExitCode(code: u8) void {
+    if (code != 0 and requested_exit_code == 0) requested_exit_code = code;
+}
+
+const RETENTION_SUMMARY_FMT = "session retention: deleted={d} spared_live={d} errors={d} dirs_scanned={d} retention_days={d}";
+
+const RetentionLogLevel = enum { info, warn };
+
+/// What to log, if anything, after a session-retention sweep.
+///
+/// sessions-memory-04: the summary used to be gated on
+/// `deleted > 0 or errors > 0`, which hid the one state the
+/// `dirs_scanned` counter was added to expose -- a sweep that deleted
+/// nothing, errored on nothing, and looked in no directory at all.
+///
+///   * `dirs_scanned == 0` is reported unconditionally, at warn level: the
+///     user asked for retention, nothing was swept, and no directory was
+///     even readable. `Store.init` creates `sessions_dir`, so this cannot
+///     happen on a healthy install.
+///   * under verbose, every sweep reports, including the all-zeroes one.
+///   * otherwise nothing: a successful prune is not news.
+fn retentionSweepLogLevel(verbose: bool, result: session_store.Store.CleanupResult) ?RetentionLogLevel {
+    if (result.dirs_scanned == 0) return .warn;
+    if (verbose) return .info;
+    return null;
+}
+
 fn verboseLogsEnabled(opts: *const cli.CliOptions) bool {
     if (opts.verbose) return true;
     // Centralised in core/env.zig so this stays consistent with every
@@ -373,22 +426,154 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     if (@import("builtin").os.tag == .windows) {
         std.process.exit(128);
     }
-    // Only emit ANSI restore when stderr is a real terminal. Emitting
-    // escape codes to a CI log or file would pollute the record with
-    // garbage that looks like output corruption on re-read.
-    // 0.16 dropped std.posix.isatty; call libc directly (we link libc).
-    if (std.c.isatty(std.posix.STDERR_FILENO) != 0) {
-        const restore = "\x1b[?25h" ++ // show cursor
-            "\x1b[0m" ++ // reset attributes
-            "\x1b[?1049l"; // leave alt screen
-        _ = std.c.write(std.posix.STDERR_FILENO, restore.ptr, restore.len);
-    }
+    // reliability-03: the full restore -- `tcsetattr` back to the saved
+    // termios plus the reset string for mouse reporting, bracketed paste,
+    // the alt screen, the cursor, SGR attributes and the Kitty keyboard
+    // protocol. It used to emit only cursor/attributes/alt-screen, which
+    // left the inheriting shell with ECHO and ICANON off. Everything
+    // `term_restore.restore` does is async-signal-safe (tcsetattr + write)
+    // and it is a no-op when stderr/stdout is not a tty, so a CI log never
+    // gets escape garbage.
+    term_restore.restore();
+    // A Ctrl+C that lands during a tool call leaves the tracked child (the
+    // shell/curl this process spawned) running once we exit; SIGTERM it on
+    // the way out. `kill` is async-signal-safe. The MCP/LSP registries are
+    // NOT reachable from here (draining them allocates), so long-lived
+    // stdio servers are still re-parented to init on a hard signal.
+    http_common.killActiveChild();
+    // Same for a shell tool / `!cmd` child: it runs in its own process group
+    // (so a cancel can take its whole tree down), which also means the tty's
+    // Ctrl+C never reaches it. Take the group with us.
+    streaming_child.killActiveGroup();
     // Exit via the default signal action would be cleaner (preserves
     // WIFSIGNALED for parent shells), but that requires un-installing
     // the handler and re-raising - enough complexity that a direct
     // exit with the conventional code is preferable here.
-    std.process.exit(@intCast(128 + @as(u8, @intCast(@intFromEnum(signo) & 0xff))));
+    std.process.exit(@intCast(128 + @as(u8, @intCast(@backingInt(signo) & 0xff))));
 }
+
+/// The fault signals this process installs a terminal-restoring handler for.
+/// SEGV/ILL/BUS/FPE are the ones `std.debug` also owns whenever
+/// `runtime_safety` is on -- which includes the shipped `-Doptimize=ReleaseSafe`
+/// build -- so the previous action for each is captured and chained back to.
+const fault_signals = [_]std.posix.SIG{
+    std.posix.SIG.SEGV,
+    std.posix.SIG.BUS,
+    std.posix.SIG.ILL,
+    std.posix.SIG.ABRT,
+    std.posix.SIG.FPE,
+};
+
+/// The disposition each entry of `fault_signals` had before
+/// `installInterruptHandlers` replaced it. Written once, before the handlers
+/// go in, and read only from inside a handler.
+var prev_fault_actions: [fault_signals.len]std.posix.Sigaction = undefined;
+var prev_fault_actions_captured: bool = false;
+
+fn faultSignalIndex(signo: std.posix.SIG) ?usize {
+    for (fault_signals, 0..) |candidate, idx| {
+        if (@backingInt(candidate) == @backingInt(signo)) return idx;
+    }
+    return null;
+}
+
+/// The default (`SIG_DFL`) disposition, as an action to install.
+fn defaultFaultAction() std.posix.Sigaction {
+    return .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+}
+
+/// The action the one-shot fault handler installs before returning, so the
+/// re-triggered fault is handled by whoever should have had it.
+///
+/// A real handler owned the signal before us -- in a `runtime_safety` build
+/// that is `std.debug`'s segfault reporter, whose "Segmentation fault at
+/// address ..." message plus stack trace is the whole diagnostic -- so put it
+/// back and the fault lands there. `SIG_DFL` and `SIG_IGN` both hand over to
+/// `SIG_DFL`: that is the core dump and `WIFSIGNALED` status the process would
+/// have had without us, and re-installing `SIG_IGN` on a synchronous fault
+/// would spin on the faulting instruction forever.
+///
+/// Installing explicitly rather than relying on `SA_RESETHAND` having already
+/// done it: Darwin does not even report the flag back through `sigaction`, and
+/// correctness here should not rest on a flag whose effect cannot be observed.
+fn faultHandoffAction(prev: std.posix.Sigaction) std.posix.Sigaction {
+    const handler = prev.handler.handler;
+    if (handler == std.posix.SIG.DFL or handler == std.posix.SIG.IGN) return defaultFaultAction();
+    return prev;
+}
+
+/// The action `installFaultHandlers` installs. `SA_RESETHAND` keeps it
+/// one-shot so a fault *inside* the handler cannot loop; `SA_ONSTACK` lets it
+/// run on the alternate signal stack when one is configured, which is the only
+/// way a stack-overflow SIGSEGV can reach it at all.
+fn faultSigaction() std.posix.Sigaction {
+    return .{
+        .handler = .{ .handler = restoreTermAndReraise },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESETHAND | std.posix.SA.ONSTACK,
+    };
+}
+
+/// reliability-03: a crash is the worst case for terminal state -- `defer`s do
+/// not run, so nothing un-does raw mode. Restore first, then let the fault
+/// happen again so the crash reporting, the core dump and the `WIFSIGNALED`
+/// exit status are all exactly what they would have been.
+///
+/// What used to be here was a `raise` followed by `std.process.exit`, which
+/// destroyed both crash paths it claimed to preserve: `raise` inside the
+/// handler only marks the signal pending (it is blocked for the duration of
+/// the handler without `SA_NODEFER`) and the `exit` then terminated the process
+/// before delivery, so the shell saw a normal exit with status 128+n and no
+/// core file -- and because this handler had replaced `std.debug`'s, the
+/// "Segmentation fault at address ..." message and stack trace were gone too.
+///
+/// What it does instead: restore the terminal, hand the signal back to
+/// whoever owned it, and RETURN. Returning re-executes the faulting
+/// instruction with the handed-back action in place, so the fault is reported
+/// with its real siginfo. Measured on macOS against a null dereference in a
+/// ReleaseSafe build, this reproduces the un-instrumented
+/// crash byte for byte -- same "Segmentation fault at address 0x8", same
+/// faulting frame in the trace, same exit status -- and with no previous owner
+/// the process dies by the signal itself (status 139, core dump per `ulimit`).
+///
+/// An explicit unblock-and-`raise` from inside the handler was tried and is
+/// worse: the report then carries the re-raise's siginfo (address 0x0, a trace
+/// rooted in `pthread_kill`/`__sigtramp`) and the stack walk through the nested
+/// signal frame spins instead of finishing.
+///
+/// The one behaviour difference: a fault signal delivered by hand
+/// (`kill -SEGV`) interrupts nothing, so returning resumes normally and the
+/// process survives that first one. The handed-back action takes the next.
+/// `abort()` is unaffected -- libc re-raises SIGABRT itself once a handler
+/// returns.
+fn restoreTermAndReraise(signo: std.posix.SIG) callconv(.c) void {
+    term_restore.restore();
+    if (@import("builtin").os.tag == .windows) return;
+    handOffFaultSignal(signo);
+}
+
+/// Install the action that should handle `signo` from here on. Split out of
+/// the handler so a test can exercise the hand-back without going through
+/// `term_restore`.
+fn handOffFaultSignal(signo: std.posix.SIG) void {
+    const idx = if (prev_fault_actions_captured) faultSignalIndex(signo) else null;
+    const handoff = if (idx) |i| faultHandoffAction(prev_fault_actions[i]) else defaultFaultAction();
+    std.posix.sigaction(signo, &handoff, null);
+}
+
+/// reliability-03: a Zig panic also skips every `defer`. Put the terminal back
+/// before the default panic handler prints the trace, so the trace is readable
+/// and the shell that gets the tty afterwards is usable.
+fn restoreTermAndPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    term_restore.restore();
+    std.debug.defaultPanic(msg, first_trace_addr);
+}
+
+pub const panic = std.debug.FullPanic(restoreTermAndPanic);
 
 fn installInterruptHandlers() void {
     if (@import("builtin").os.tag == .windows) return;
@@ -415,6 +600,29 @@ fn installInterruptHandlers() void {
     // Route to restoreTermAndExit so a Ctrl+\ on a stuck REPL
     // leaves the terminal in a usable state.
     std.posix.sigaction(std.posix.SIG.QUIT, &act, null);
+
+    // reliability-03: the fault signals. Nothing used to cover an abnormal
+    // exit at all -- a SIGSEGV/SIGBUS/SIGILL/SIGABRT/SIGFPE inside a
+    // fullscreen session wrecked the terminal with no restore whatsoever.
+    // SA_RESETHAND makes each one-shot, so a fault *inside* the handler takes
+    // the default action instead of looping; SA_ONSTACK lets the handler run
+    // on the alternate signal stack when one is configured, which is the only
+    // way a stack-overflow SIGSEGV can reach it at all.
+    //
+    // The third argument captures what owned each signal before us -- in a
+    // `runtime_safety` build (Debug AND the shipped ReleaseSafe) that is
+    // `std.debug`'s segfault reporter -- so `restoreTermAndReraise` can hand
+    // the fault back to it instead of silently swallowing the trace.
+    installFaultHandlers();
+}
+
+fn installFaultHandlers() void {
+    if (@import("builtin").os.tag == .windows) return;
+    const fault_act = faultSigaction();
+    for (fault_signals, 0..) |signo, idx| {
+        std.posix.sigaction(signo, &fault_act, &prev_fault_actions[idx]);
+    }
+    prev_fault_actions_captured = true;
 }
 
 /// cli-flags-06: read every `--mcp-config <configs...>` entry (each already
@@ -466,6 +674,20 @@ fn loadCliMcpConfig(allocator: std.mem.Allocator, entries: []const []const u8) !
 /// parity package (permissions/sessions/sdk) reads it next. Deliberately
 /// does no validation beyond what `args.zig` already did at parse time --
 /// this is a pure carry, not a policy decision.
+/// permissions-settings-006: does this invocation ask for permission bypass?
+/// Every spelling counts -- `-y`/`--yolo` (which `approval.evaluate`
+/// short-circuits on), the reference's `--dangerously-skip-permissions`, and
+/// `--permission-mode bypassPermissions` (which lands in `approval_mode`).
+fn requestsPermissionBypass(opts: *const cli.CliOptions, cfg: *const config_mod.Config) bool {
+    if (opts.yolo or opts.dangerously_skip_permissions) return true;
+    // Case-insensitive, and both spellings: `/permissions mode` lowercases
+    // what it persists, so a config carrying `approval_mode =
+    // "bypasspermissions"` has to be recognized here too.
+    if (permission_rules_mod.isBypassModeName(cfg.approval_mode)) return true;
+    if (permission_rules_mod.isBypassModeName(cfg.permission_mode)) return true;
+    return false;
+}
+
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
     if (opts.used_permission_mode_flag) {
         // approval_mode already carries the (possibly auto->tiered-auto
@@ -610,6 +832,13 @@ pub fn main(init: std.process.Init) !void {
     // with stricter pre-existing rlimits will simply keep theirs.
     @import("core/resource_limits.zig").applyParentLimits();
 
+    // cli-repl-sessions-02: FIRST defer registered, therefore LAST to run.
+    // Everything below -- the OTLP final flush, `mcp.deinit()` (which kills
+    // spawned stdio MCP servers), the audit logger, the browser bridge -- has
+    // finished before the process carries the status out. See
+    // `requested_exit_code`.
+    defer if (requested_exit_code != 0) std.process.exit(requested_exit_code);
+
     defer tool_dispatch.deinitCronStore();
     // regression fix: core/env.zig's in-process override map (populated by
     // --agents/--betas/--effort and friends via env.setOverride) is a
@@ -629,6 +858,9 @@ pub fn main(init: std.process.Init) !void {
     // the run's LAST error has no following request to free it, so it lingers
     // until exit and the leak check flags it. Free it here.
     defer @import("providers/common.zig").deinitRequestGlobals();
+    // Same pattern for the credential-helper TTL cache: it holds the last
+    // credential the helper minted for the life of the process.
+    defer @import("core/credential_helper.zig").deinitGlobals();
     const allocator = init.gpa;
 
     // Convert init.minimal.args.vector ([*:0]const u8 sentinel ptrs)
@@ -1074,6 +1306,28 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
+    // permissions-settings-006: `permissions.disableBypassPermissionsMode` in
+    // MANAGED settings is how a fleet forbids permission bypass. Enforce it
+    // here, before a single tool can run, and fail the invocation outright
+    // rather than silently downgrading the mode -- an operator who asked for
+    // bypass must learn that it was refused, not wonder later which mode ran.
+    if (requestsPermissionBypass(&opts, &loaded_cfg.config)) {
+        if (permission_rules_mod.bypassPermissionsDisabled(allocator, cwd)) {
+            std.log.warn(
+                "permission bypass refused: managed settings set permissions.disableBypassPermissionsMode",
+                .{},
+            );
+            try std_io.stderrWriter().writeAll(
+                "error: permission bypass is disabled on this machine by managed settings\n" ++
+                    "  (permissions.disableBypassPermissionsMode in the policy settings.json).\n" ++
+                    "  - -y / --yolo / --dangerously-skip-permissions and\n" ++
+                    "    --permission-mode bypassPermissions are refused here.\n" ++
+                    "  - Re-run without them, or ask whoever manages this machine's policy.\n",
+            );
+            std.process.exit(2);
+        }
+    }
+
     // settings-03: before applying managed-file keys for real, gate any
     // dangerous ones (command-helper keys, non-safe env vars, a [hooks]
     // section) behind an accept/reject prompt -- but only when interactive and
@@ -1081,6 +1335,16 @@ pub fn main(init: std.process.Init) !void {
     // reject we exit(1). Non-interactive runs skip the prompt (so automation is
     // never blocked), matching the reference trust-dialog behavior.
     maybeGateManagedDangerousSettings(allocator, &loaded_cfg, &opts);
+
+    // A deployed managed-settings.json that is unusable (invalid JSON,
+    // oversize, unreadable) used to be discarded silently, dropping the whole
+    // managed deny list and the allowManaged*Only switches and starting the
+    // session fully permissive. Fail closed, the same way the managed TOML
+    // path already does. `ensurePolicySourceReadable` prints the file and the
+    // reason before returning.
+    @import("core/settings_sources.zig").ensurePolicySourceReadable(allocator) catch {
+        std.process.exit(2);
+    };
 
     @import("core/egress.zig").configureRuntimePolicy(
         loaded_cfg.config.egress_allowlist,
@@ -1129,6 +1393,36 @@ pub fn main(init: std.process.Init) !void {
     defer audit.deinit();
     audit.setRedactPromptBodies(loaded_cfg.config.privacy_redact_prompt_bodies);
 
+    // enterprise-ops-002: start the OTLP push exporter.
+    //
+    // core/otel_export.zig had a complete push exporter that nothing ever
+    // called, so setting the standard OTEL_EXPORTER_OTLP_ENDPOINT did
+    // nothing for a normal `zcode run` / REPL invocation: the only live
+    // consumers were the daemon's pull endpoints, and no collector can
+    // scrape a short-lived CLI process. The loop is started here and
+    // flushed on the way out (stopAndFlush pushes a final batch), so even
+    // a one-shot run delivers its metrics.
+    //
+    // Inert unless an endpoint is configured AND consent is given, by
+    // cloud_telemetry_opt_in or ZCODE_ENABLE_TELEMETRY /
+    // CLAUDE_CODE_ENABLE_TELEMETRY.
+    var otel_exporter_cfg = otel_export.parseFromEnv(allocator) catch null;
+    defer if (otel_exporter_cfg) |*exporter_cfg| exporter_cfg.deinit();
+    var otel_push_loop: otel_export.PushLoop = undefined;
+    var otel_push_started = false;
+    defer if (otel_push_started) otel_push_loop.stopAndFlush();
+    if (otel_exporter_cfg) |*exporter_cfg| {
+        if (otel_export.shouldPush(
+            exporter_cfg,
+            loaded_cfg.config.cloud_telemetry_opt_in,
+            otel_export.telemetryEnabledByEnv(),
+        )) {
+            otel_push_loop = .{ .config = exporter_cfg, .transport = otel_export.defaultTransport };
+            otel_push_loop.start();
+            otel_push_started = true;
+        }
+    }
+
     var store = session_store.Store.init(allocator, loaded_cfg.paths.sessions_dir, loaded_cfg.config.session_encryption_enabled) catch |err| switch (err) {
         error.SessionKeyPersistFailed => {
             const stderr = std_io.stderrWriter();
@@ -1152,15 +1446,54 @@ pub fn main(init: std.process.Init) !void {
     // Failures are logged and swallowed so a broken sweep can't block
     // session storage from working.
     if (loaded_cfg.config.session_retention_days > 0) {
+        // cli-repl-sessions-01: the sweep spares any session a live process
+        // holds (it reads the cross-session registry itself), but it cannot
+        // know about the session THIS process is about to open -- we have not
+        // registered yet, and the sweep runs before the command switch, so
+        // without this it is free to delete the very transcript the
+        // invocation was launched to resume. Collected here rather than in
+        // the store because argv is what names it.
+        var protected: std.ArrayList([]const u8) = .empty;
+        defer protected.deinit(allocator);
+        // `--session-id <uuid>` pins the id this run will create or reopen.
+        if (loaded_cfg.config.session_id.len > 0) try protected.append(allocator, loaded_cfg.config.session_id);
+        // Every `session <sub> <id>` command and `--resume <id>` carry the
+        // target in `subject`; it may be an id PREFIX, which the store
+        // matches as one.
+        if (opts.subject) |subject| try protected.append(allocator, subject);
+        // `--continue` (and a bare `--resume`) name no id at all: the target
+        // is whatever the project's most recent session is.
+        const continue_target: ?[]u8 = switch (opts.command) {
+            .session_continue, .session_resume => blk: {
+                const saved_cwd = store.active_cwd;
+                store.active_cwd = cwd;
+                defer store.active_cwd = saved_cwd;
+                break :blk session_mgmt.session_cmds.resolveContinueTarget(allocator, &store, opts.all_projects) catch null;
+            },
+            else => null,
+        };
+        defer if (continue_target) |target| allocator.free(target);
+        if (continue_target) |target| try protected.append(allocator, target);
+        store.retention_protected_ids = protected.items;
+        defer store.retention_protected_ids = &.{};
+
         const cleanup_result = store.cleanupOldSessions(loaded_cfg.config.session_retention_days) catch |err| blk: {
             std.log.warn("session retention sweep failed: {s}", .{@errorName(err)});
             break :blk session_store.Store.CleanupResult{};
         };
-        if (verboseLogsEnabled(&opts) and (cleanup_result.deleted > 0 or cleanup_result.errors > 0)) {
-            std.log.info(
-                "session retention: deleted={d} errors={d} retention_days={d}",
-                .{ cleanup_result.deleted, cleanup_result.errors, loaded_cfg.config.session_retention_days },
-            );
+        // `dirs_scanned` exists so `deleted=0` can be told apart from "the
+        // sweep never looked where sessions actually live" -- the latter is
+        // what it silently did for every install with per-project session
+        // buckets. That state is `deleted=0 errors=0 dirs_scanned=0`, so the
+        // log line must NOT be gated on `deleted > 0 or errors > 0`, which is
+        // exactly the case it has to report. See `retentionSweepLogLevel`.
+        if (retentionSweepLogLevel(verboseLogsEnabled(&opts), cleanup_result)) |level| {
+            const args = .{ cleanup_result.deleted, cleanup_result.spared_live, cleanup_result.errors, cleanup_result.dirs_scanned, loaded_cfg.config.session_retention_days };
+            switch (level) {
+                .info => std.log.info(RETENTION_SUMMARY_FMT, args),
+                .warn => std.log.warn(RETENTION_SUMMARY_FMT ++
+                    " -- no session directory was readable, so nothing could have been pruned", args),
+            }
         }
     }
 
@@ -1196,6 +1529,27 @@ pub fn main(init: std.process.Init) !void {
     // legacy `zcode mcp add` registry is a narrower, disclosed exception:
     // its entries are consulted by a few call sites outside the scoped-config
     // path and are not suppressed here.)
+    // mcp-ide-04: tell the client whether this run can actually ask the
+    // operator anything, BEFORE scoped config is loaded. The project-approval
+    // filter's non-interactive carve-out auto-approves every `.mcp.json`
+    // server, which is defensible for a headless run (`-p`, CI, a piped
+    // stdin: nobody is there to prompt, and the operator chose to run zcode
+    // there) but NOT for the interactive REPL, where cloning an untrusted
+    // repository would otherwise be enough to get its committed
+    // `command`/`args` spawned with the full parent environment on the first
+    // MCP call. Same TTY predicate as the managed-settings prompt above.
+    //
+    // `entersInteractiveRepl()` (args.zig) enumerates EVERY command that
+    // reaches the REPL -- `-c`/`--continue`, `-r`/`--resume`/`session resume`
+    // and `attach` as well as the bare `.repl` -- because testing
+    // `command == .repl` here left those three on the headless carve-out.
+    const mcp_interactive = opts.entersInteractiveRepl() and
+        !opts.quiet and
+        !opts.json and
+        std.c.isatty(std.posix.STDERR_FILENO) != 0 and
+        std.c.isatty(std.Io.File.stdin().handle) != 0;
+    mcp.setRunMode(if (mcp_interactive) .interactive else .non_interactive);
+
     if (!loaded_cfg.config.safe_mode) mcp.enableScopedConfig();
 
     // Chrome browser bridge (WebSocket server for lchrome extension)
@@ -1230,26 +1584,38 @@ pub fn main(init: std.process.Init) !void {
         &mcp,
         browser_ptr,
     ) catch |err| {
+        // cli-repl-sessions-02: this catch-all had the same hole `dispatch`
+        // did -- it exited straight out of `main`, so none of `main`'s own
+        // teardown defers ran on a failed run either. Every arm records the
+        // status and RETURNS; `requested_exit_code`'s defer carries it out.
+        //
         // AgentNotFound: activateAgentByNameStrict already printed
         // a targeted stderr line naming the missing agent; exit 2
         // without dumping the (provider=..., model=...) envelope
         // since it's a CLI argument problem, not a provider crash.
-        if (err == error.AgentNotFound) std.process.exit(2);
+        if (err == error.AgentNotFound) {
+            requestExitCode(2);
+            return;
+        }
         // UnknownOutputStyle: AgentRuntime.init already printed a
         // targeted stderr line. Same reasoning as AgentNotFound --
         // it is a CLI argument problem.
-        if (err == error.UnknownOutputStyle) std.process.exit(2);
+        if (err == error.UnknownOutputStyle) {
+            requestExitCode(2);
+            return;
+        }
         // A closed stdout pipe (`zcode prompt inspect | head`) is not
         // a model/provider failure. Treat it like standard Unix tools:
         // stop writing and exit cleanly without the provider envelope.
-        if (err == error.BrokenPipe) std.process.exit(0);
+        if (err == error.BrokenPipe) return;
         const common = @import("providers/common.zig");
         const stderr = std_io.stderrWriter();
         const provider = loaded_cfg.config.default_provider;
         const model = loaded_cfg.config.default_model;
         const description = common.describeProviderError(err);
         try stderr.print("\nerror: {s} (provider={s}, model={s})\n\n{s}\n", .{ @errorName(err), provider, model, description });
-        std.process.exit(1);
+        requestExitCode(1);
+        return;
     };
 }
 
@@ -1293,7 +1659,7 @@ fn dispatch(
             // routed into the SDK serializers / control protocol instead of the
             // legacy text/encodeExecJson rendering. Plain `run`/`--print` with
             // no transport flags keeps the legacy path below.
-            if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode)) return;
+            if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode, null)) return;
             const run_prompt = opts.prompt orelse {
                 try std_io.stderrWriter().writeAll(
                     "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
@@ -1326,12 +1692,17 @@ fn dispatch(
                 );
                 std.process.exit(2);
             }
+            // cli-headless-01: the legacy (no --output-format) headless paths
+            // emit no SDK `result` message, so the turn's terminal reason is
+            // the only exit-code signal. A run that never reached the model
+            // must fail the step that invoked it.
+            if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
         },
         .exec => {
             // sdk-headless: same transport routing as `.run`. With a transport
             // flag, `exec` emits SDK-shaped messages; without one it keeps the
             // legacy encodeExecJson blob below.
-            if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode)) return;
+            if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode, null)) return;
             const exec_prompt = opts.prompt orelse {
                 try std_io.stderrWriter().writeAll(
                     "error: exec without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
@@ -1354,6 +1725,11 @@ fn dispatch(
                 );
                 std.process.exit(2);
             }
+            // cli-headless-01: the legacy (no --output-format) headless paths
+            // emit no SDK `result` message, so the turn's terminal reason is
+            // the only exit-code signal. A run that never reached the model
+            // must fail the step that invoked it.
+            if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
         },
         .models_list => try session_mgmt.cmdModelsList(allocator, cfg, stdout),
         .models_test => blk: {
@@ -1644,19 +2020,16 @@ fn dispatch(
                     try std_io.stderrWriter().writeAll("error: --resume requires a session id when used with --print.\n");
                     std.process.exit(2);
                 };
-                const prompt = opts.prompt orelse {
-                    try std_io.stderrWriter().writeAll(
-                        "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
-                    );
-                    std.process.exit(2);
-                };
                 store.active_cwd = cwd;
                 const session_id = session_mgmt.session_cmds.resolveResumeSubject(allocator, store, opts.all_projects, subject) catch |err| switch (err) {
                     error.SessionNotFound => std.process.exit(2),
                     else => return err,
                 };
                 defer allocator.free(session_id);
-                try runResumeOrContinuePrint(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, yolo_mode, stdout);
+                // cli-headless-05: the "--print needs a prompt" check moved
+                // into runResumeOrContinuePrint, which only applies it when
+                // the prompt is NOT arriving over stdin as stream-json.
+                try runResumeOrContinuePrint(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, session_id, auto_approve_high, yolo_mode, stdout);
                 break :blk;
             }
 
@@ -1675,13 +2048,7 @@ fn dispatch(
                 const maybe_id = try session_mgmt.session_cmds.resolveContinueTarget(allocator, store, opts.all_projects);
                 if (maybe_id) |session_id| {
                     defer allocator.free(session_id);
-                    const prompt = opts.prompt orelse {
-                        try std_io.stderrWriter().writeAll(
-                            "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
-                        );
-                        std.process.exit(2);
-                    };
-                    try runResumeOrContinuePrint(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, yolo_mode, stdout);
+                    try runResumeOrContinuePrint(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, session_id, auto_approve_high, yolo_mode, stdout);
                     break :blk;
                 }
                 // No previous session: matches the interactive
@@ -1689,8 +2056,20 @@ fn dispatch(
                 // new session" fallback, except this stays headless -- the
                 // interactive REPL would block forever reading stdin for a
                 // --print caller.
-                try stdout.writeAll("no previous sessions, starting new session\n");
-                if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode)) break :blk;
+                //
+                // cli-headless-02: this notice is prose. On a fresh HOME it
+                // is the commonest `--continue --print --output-format json`
+                // case of all, and writing it to stdout put a bare line of
+                // English in front of the JSON result object.
+                {
+                    const continue_transport = sdk_headless.resolve(opts.output_format, opts.input_format) catch sdk_headless.Transport{
+                        .output_format = .text,
+                        .input_format = .text,
+                    };
+                    const notices = NoticeWriter{ .to_stderr = noticesGoToStderr(continue_transport) };
+                    try notices.writeAll("no previous sessions, starting new session\n");
+                }
+                if (try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode, null)) break :blk;
                 const prompt = opts.prompt orelse {
                     try std_io.stderrWriter().writeAll(
                         "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
@@ -1702,6 +2081,9 @@ fn dispatch(
                 defer allocator.free(one_shot.session_id);
                 if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
                 try renderOneShotText(allocator, stdout, one_shot.body);
+                // cli-headless-01: same terminal-reason exit code as the
+                // plain `.run`/`.exec` legacy paths above.
+                if (sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError()) requestExitCode(1);
                 break :blk;
             }
             try session_mgmt.cmdSessionContinue(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent, opts.all_projects, opts.fork_session);
@@ -1924,6 +2306,9 @@ fn dispatch(
             error.McpServerNotFound, error.InvalidMcpRegistry => std.process.exit(1),
             else => return err,
         },
+        .mcp_approve => try session_mgmt.cmdMcpApprove(allocator, opts.subject, .approve, stdout),
+        .mcp_reject => try session_mgmt.cmdMcpApprove(allocator, opts.subject, .reject, stdout),
+        .mcp_reset_project_choices => try session_mgmt.cmdMcpResetProjectChoices(allocator, stdout),
         .mcp_auth_login => session_mgmt.cmdMcpAuthLogin(mcp, opts.subject, opts.prompt, stdout) catch |err| switch (err) {
             error.McpServerNotFound, error.InvalidMcpRegistry => std.process.exit(1),
             else => return err,
@@ -2080,17 +2465,61 @@ fn renderOneShotText(allocator: std.mem.Allocator, stdout: anytype, body: []cons
     if (!std.mem.endsWith(u8, rendered, "\n")) try stdout.writeByte('\n');
 }
 
-/// sessions-storage-12: answer `prompt` against an already-resolved
-/// `session_id` in one headless shot (applying `--fork-session` first via
-/// `session_cmds.runResumePrint`) and render the result -- `--output-format
+/// cli-headless-02: whether the headless resume/continue notices must leave
+/// stdout alone. Under any SDK transport stdout carries NDJSON only (the
+/// `result` object, or the init/assistant/result stream), so prose goes to
+/// stderr; a plain-text run keeps its notices on stdout exactly as before.
+fn noticesGoToStderr(transport: sdk_headless.Transport) bool {
+    return sdk_headless.isSdkShaped(transport);
+}
+
+/// cli-headless-02: a prose writer for the human-readable notices the
+/// headless resume/continue paths print ("resumed session <id>", the
+/// cross-project warning, the coordinator-mode note, `--fork-session`'s fork
+/// note, "no previous sessions, starting new session"). Duck-typed to match
+/// what `session_cmds` expects of a writer (`print`/`writeAll`/`writeByte`),
+/// and routed by `noticesGoToStderr` above.
+const NoticeWriter = struct {
+    to_stderr: bool,
+
+    pub fn writeAll(self: NoticeWriter, bytes: []const u8) !void {
+        if (self.to_stderr) {
+            try std_io.stderrWriter().writeAll(bytes);
+        } else {
+            try std_io.stdoutWriter().writeAll(bytes);
+        }
+    }
+
+    pub fn print(self: NoticeWriter, comptime fmt: []const u8, args: anytype) !void {
+        if (self.to_stderr) {
+            try std_io.stderrWriter().print(fmt, args);
+        } else {
+            try std_io.stdoutWriter().print(fmt, args);
+        }
+    }
+
+    pub fn writeByte(self: NoticeWriter, b: u8) !void {
+        try self.writeAll(&.{b});
+    }
+};
+
+/// sessions-storage-12: answer `opts.prompt` against an already-resolved
+/// `session_id` in one headless shot (applying `--fork-session` first) and
+/// render the result -- `--output-format
 /// json` as a single SDK `result` object (matching a brand-new `--print
 /// --output-format json` run), anything else as plain/markdown text
-/// (matching a brand-new plain `--print` run). `--output-format
-/// stream-json` and `--input-format stream-json` are not supported on the
-/// resume/continue path yet (building the full `system:init` line needs the
-/// same tool/MCP enumeration `sdk_headless.runTurn` does for a fresh
-/// session; left to a follow-on) and report a clear error instead of
-/// emitting the wrong shape.
+/// (matching a brand-new plain `--print` run).
+///
+/// cli-headless-05: every SDK transport -- `--output-format json`,
+/// `--output-format stream-json` and `--input-format stream-json` -- now
+/// resolves the session id + fork target here and hands the resolved session
+/// to the SAME live transport entry a fresh run uses
+/// (`runHeadlessDispatch`), instead of this path keeping its own non-SDK
+/// runner. stream-json used to be refused outright with exit 2, which locked
+/// the whole multi-turn Agent SDK pattern (resume, stream deltas, answer
+/// `can_use_tool` over the control protocol) out of resumed sessions; json
+/// got a thinner `result` object than a fresh run did. Only plain text still
+/// uses the single-turn `session_cmds.runResumePrint` runner.
 fn runResumeOrContinuePrint(
     allocator: std.mem.Allocator,
     opts: *cli.CliOptions,
@@ -2102,7 +2531,6 @@ fn runResumeOrContinuePrint(
     mcp: *mcp_client.Client,
     browser: ?*browser_bridge_mod.BrowserBridge,
     session_id: []const u8,
-    prompt: []const u8,
     auto_approve_high: bool,
     yolo_mode: bool,
     stdout: anytype,
@@ -2110,30 +2538,50 @@ fn runResumeOrContinuePrint(
     const transport = sdk_headless.resolve(opts.output_format, opts.input_format) catch {
         std.process.exit(2);
     };
-    if (transport.output_format == .stream_json or transport.input_format != .text) {
-        try std_io.stderrWriter().writeAll(
-            "error: --resume/--continue --print does not yet support --output-format stream-json or --input-format stream-json.\n",
-        );
-        std.process.exit(2);
+    // cli-headless-02: under any SDK transport stdout carries NDJSON only, so
+    // the resume notices ("resumed session <id>", the cross-project warning,
+    // the coordinator-mode note, `--fork-session`'s fork note) must go to
+    // stderr. Writing them into the same stdout as the result object is what
+    // made `--print --continue --output-format json` fail `jq`.
+    const notices = NoticeWriter{ .to_stderr = noticesGoToStderr(transport) };
+
+    if (sdk_headless.isSdkShaped(transport)) {
+        try session_mgmt.session_cmds.printResumeNotices(allocator, store, session_id, cwd, notices);
+        const effective_session_id = try session_mgmt.session_cmds.resolveForkTarget(allocator, store, session_id, opts.fork_session, notices);
+        defer allocator.free(effective_session_id);
+        if (transport.input_format == .text and opts.prompt == null) {
+            try std_io.stderrWriter().writeAll(
+                "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
+            );
+            std.process.exit(2);
+        }
+        _ = try runHeadlessDispatch(allocator, opts, cwd, cfg, policy, audit, store, mcp, browser, auto_approve_high, yolo_mode, effective_session_id);
+        return;
     }
 
-    var result = try session_mgmt.session_cmds.runResumePrint(allocator, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, opts.strict, yolo_mode, opts.fork_session, stdout);
+    // Plain-text resume: the legacy single-turn runner. It builds no SDK run
+    // context, so cli-headless-03's external authorizer cannot be installed
+    // here -- refuse the flag rather than ignore it.
+    sdk_output.validatePermissionPromptToolGate(transport.output_format, false, opts.permission_prompt_tool) catch {
+        std.process.exit(2);
+    };
+
+    const prompt = opts.prompt orelse {
+        try std_io.stderrWriter().writeAll(
+            "error: --print without a prompt requires --input-format stream-json (the prompt arrives over stdin).\n",
+        );
+        std.process.exit(2);
+    };
+
+    var result = try session_mgmt.session_cmds.runResumePrint(allocator, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, opts.strict, yolo_mode, opts.fork_session, notices);
     defer session_mgmt.freeHeadlessResult(allocator, &result);
 
     if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, result.session_id);
 
-    if (transport.output_format == .json) {
-        const uuid_mod = @import("core/uuid.zig");
-        result.uuid = try uuid_mod.allocV4(allocator);
-        defer allocator.free(result.uuid);
-        const line = try sdk_output.serializeResult(allocator, result, &.{});
-        defer allocator.free(line);
-        try stdout.writeAll(line);
-        if (!std.mem.endsWith(u8, line, "\n")) try stdout.writeByte('\n');
-        return;
-    }
-
     try renderOneShotText(allocator, stdout, result.result_text);
+    // cli-headless-01: the resumed turn's exit code follows its outcome,
+    // exactly as a fresh `--print` run's does.
+    if (result.subtype.isError()) requestExitCode(1);
 }
 
 /// sdk-headless LIVE wiring entry. Routes a `.run`/`.exec` invocation into the
@@ -2161,9 +2609,25 @@ fn runHeadlessDispatch(
     browser: ?*browser_bridge_mod.BrowserBridge,
     auto_approve_high: bool,
     yolo_mode: bool,
+    /// cli-headless-05: when non-null, the run continues this EXISTING
+    /// session (already resolved, and already forked if `--fork-session` was
+    /// given) instead of minting a fresh one -- which is what lets
+    /// `--resume`/`--continue` use the stream-json transports and the
+    /// `can_use_tool` control relay at all.
+    resume_session_id: ?[]const u8,
 ) !bool {
     const transport = sdk_headless.resolve(opts.output_format, opts.input_format) catch {
         // The format parser already printed a usage line; exit non-zero.
+        std.process.exit(2);
+    };
+    // cli-headless-03: checked BEFORE the non-SDK early return below, so a
+    // legacy plain-text `--print --permission-prompt-tool ...` run is refused
+    // instead of running with the named authorizer never consulted.
+    sdk_output.validatePermissionPromptToolGate(
+        transport.output_format,
+        transport.input_format == .stream_json,
+        opts.permission_prompt_tool,
+    ) catch {
         std.process.exit(2);
     };
     if (!sdk_headless.isSdkShaped(transport)) return false;
@@ -2204,6 +2668,7 @@ fn runHeadlessDispatch(
         .strict = opts.strict,
         .yolo_mode = yolo_mode,
         .initial_agent = opts.agent,
+        .resume_session_id = resume_session_id,
         .caps = .{
             .max_turns = opts.max_turns,
             .max_budget_usd = opts.max_budget_usd,
@@ -2214,6 +2679,13 @@ fn runHeadlessDispatch(
             .forward_subagent_text = opts.forward_subagent_text,
             .prompt_suggestions = opts.prompt_suggestions,
             .enable_auth_status = opts.enable_auth_status,
+            // cli-headless-03: the flag was parsed and then never read; this
+            // is the line that makes the named MCP tool actually authorize
+            // the run's tool calls.
+            .permission_prompt_tool = opts.permission_prompt_tool,
+            // cli-headless-07: both flags were parsed and read by nothing.
+            .include_partial_messages = opts.include_partial_messages,
+            .include_hook_events = opts.include_hook_events,
         },
     };
 
@@ -2242,6 +2714,7 @@ fn runHeadlessDispatch(
 
     // Paths 1+2: text input, single turn, SDK output. stream-json goes through
     // the stdout guard so any stray non-JSON write is diverted to stderr.
+    var subtype: sdk_output.ResultSubtype = .success;
     if (out_fmt == .stream_json) {
         var guard = sdk_stdout_guard.Guard(@TypeOf(stdout), @TypeOf(stderr)).init(allocator, stdout, stderr);
         defer guard.deinit();
@@ -2251,10 +2724,16 @@ fn runHeadlessDispatch(
                 try self.g.write(bytes);
             }
         };
-        try sdk_headless.runOutput(rc, .stream_json, opts.prompt orelse "", GuardWriter{ .g = &guard });
+        subtype = try sdk_headless.runOutput(rc, .stream_json, opts.prompt orelse "", GuardWriter{ .g = &guard });
     } else {
-        try sdk_headless.runOutput(rc, .json, opts.prompt orelse "", stdout);
+        subtype = try sdk_headless.runOutput(rc, .json, opts.prompt orelse "", stdout);
     }
+    // cli-headless-01: the exit code now follows the result message. A run
+    // that reported `is_error:true` (hard provider failure, max-turns,
+    // max-budget, abort) must fail the CI step that invoked it instead of
+    // exiting 0 with the failure text sitting in the `error` field. Done
+    // after the stdout guard's scope above so the emitted lines are flushed.
+    if (subtype.isError()) requestExitCode(1);
     return true;
 }
 
@@ -2332,6 +2811,7 @@ comptime {
     _ = @import("core/metrics.zig");
     _ = @import("core/otel.zig");
     _ = @import("core/fuzz_tests.zig");
+    _ = @import("core/fuzz_budget_test.zig");
     _ = @import("core/compaction.zig");
     _ = @import("core/context.zig");
     _ = @import("core/preprocessor.zig");
@@ -2460,7 +2940,7 @@ fn printPolicyErrorAndExit(err: anyerror, path: []const u8) !void {
             .{path},
         ),
         error.InvalidApprovalMode => try stderr.print(
-            "error: policy error in {s}: default_approval_mode must be tiered-auto, manual, or strict.\n",
+            "error: policy error in {s}: default_approval_mode must be tiered-auto, manual, strict, acceptEdits, plan, dontAsk, or auto (bypassPermissions is not settable from the policy file).\n",
             .{path},
         ),
         error.InvalidBlockedTool => try stderr.print(
@@ -2566,4 +3046,184 @@ const testing = std.testing;
 
 test "main module compiles and version is available" {
     try testing.expect(build_options.app_version.len > 0);
+}
+
+test "cli-headless-02: resume notices leave stdout to the NDJSON under every SDK transport" {
+    // The regression: `--print --continue --output-format json` wrote
+    // `resumed session <id>` (and, on a fresh HOME, `no previous sessions,
+    // starting new session`) into the SAME stdout as the result object, so
+    // the output was not parseable JSON.
+    try testing.expect(noticesGoToStderr(.{ .output_format = .json, .input_format = .text }));
+    try testing.expect(noticesGoToStderr(.{ .output_format = .stream_json, .input_format = .text }));
+    // An input-only transport still emits a `result` object on stdout.
+    try testing.expect(noticesGoToStderr(.{ .output_format = .text, .input_format = .stream_json }));
+    // Plain text keeps the notices on stdout, exactly as before.
+    try testing.expect(!noticesGoToStderr(.{ .output_format = .text, .input_format = .text }));
+
+    // And the writer the resume path is handed follows that decision.
+    const json_notices = NoticeWriter{ .to_stderr = noticesGoToStderr(.{ .output_format = .json, .input_format = .text }) };
+    try testing.expect(json_notices.to_stderr);
+    const text_notices = NoticeWriter{ .to_stderr = noticesGoToStderr(.{ .output_format = .text, .input_format = .text }) };
+    try testing.expect(!text_notices.to_stderr);
+}
+
+/// A stand-in for the crash reporter `std.debug` installs whenever
+/// `runtime_safety` is on. Never actually invoked: the test only checks that
+/// its disposition survives `installFaultHandlers` and is put back by the
+/// handler.
+fn faultChainTestHandler(_: std.posix.SIG) callconv(.c) void {}
+
+// reliability-03 (reviewer follow-up): the fault handler used to re-raise with
+// the signal still blocked and then call `std.process.exit`, so the process
+// died by exit(128+n) with no core dump -- and it overwrote `std.debug`'s
+// SEGV/ILL/BUS/FPE handler outright, losing the "Segmentation fault at
+// address ..." message and the stack trace in Debug AND in the shipped
+// ReleaseSafe build.
+test "reliability-03: a fault signal is handed back to its previous owner" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    // Leave this process's own dispositions exactly as they were found.
+    var saved: [fault_signals.len]std.posix.Sigaction = undefined;
+    for (fault_signals, 0..) |signo, idx| std.posix.sigaction(signo, null, &saved[idx]);
+    const saved_captured = prev_fault_actions_captured;
+    defer {
+        for (fault_signals, 0..) |signo, idx| std.posix.sigaction(signo, &saved[idx], null);
+        prev_fault_actions_captured = saved_captured;
+    }
+
+    // Stand in for std.debug's reporter so the assertion does not depend on
+    // which build mode the test runs in.
+    const owner = std.posix.Sigaction{
+        .handler = .{ .handler = faultChainTestHandler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.SEGV, &owner, null);
+
+    installFaultHandlers();
+    try testing.expect(prev_fault_actions_captured);
+
+    // The previous owner was captured, not discarded...
+    const segv_idx = faultSignalIndex(std.posix.SIG.SEGV).?;
+    try testing.expect(prev_fault_actions[segv_idx].handler.handler == @as(
+        ?std.posix.Sigaction.handler_fn,
+        faultChainTestHandler,
+    ));
+    try testing.expect(faultHandoffAction(prev_fault_actions[segv_idx]).handler.handler == @as(
+        ?std.posix.Sigaction.handler_fn,
+        faultChainTestHandler,
+    ));
+
+    // ...the handler goes in one-shot and on the alternate stack. Asserted on
+    // the action we pass to `sigaction`, because Darwin does not report
+    // SA_RESETHAND back through the `oact` argument.
+    try testing.expect(faultSigaction().flags & std.posix.SA.RESETHAND != 0);
+    try testing.expect(faultSigaction().flags & std.posix.SA.ONSTACK != 0);
+
+    // ...and the hand-back puts the real crash reporter in charge again, so
+    // the re-executed faulting instruction lands in it instead of in a
+    // `process.exit`.
+    handOffFaultSignal(std.posix.SIG.SEGV);
+    var after: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.SEGV, null, &after);
+    try testing.expect(after.handler.handler == @as(
+        ?std.posix.Sigaction.handler_fn,
+        faultChainTestHandler,
+    ));
+
+    // SIG_DFL / SIG_IGN both hand over to SIG_DFL -- the core dump and
+    // WIFSIGNALED status the process would have had without us. Re-installing
+    // SIG_IGN on a synchronous fault would spin on the faulting instruction
+    // forever.
+    var plain = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    try testing.expect(faultHandoffAction(plain).handler.handler == std.posix.SIG.DFL);
+    plain.handler = .{ .handler = std.posix.SIG.IGN };
+    try testing.expect(faultHandoffAction(plain).handler.handler == std.posix.SIG.DFL);
+
+    // A fault signal nobody owned before hands over to SIG_DFL too, even
+    // without a capture (the handler must never leave itself installed).
+    prev_fault_actions_captured = false;
+    const bus_act = faultSigaction();
+    std.posix.sigaction(std.posix.SIG.BUS, &bus_act, null);
+    handOffFaultSignal(std.posix.SIG.BUS);
+    var bus_after: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.BUS, null, &bus_after);
+    try testing.expect(bus_after.handler.handler == std.posix.SIG.DFL);
+
+    // Every signal the installer covers must be resolvable by the handler.
+    for (fault_signals) |signo| try testing.expect(faultSignalIndex(signo) != null);
+    try testing.expect(faultSignalIndex(std.posix.SIG.INT) == null);
+}
+
+test "the retention sweep summary is visible in the deleted=0 errors=0 case" {
+    // sessions-memory-04: `dirs_scanned` was added so a sweep that pruned
+    // nothing could be told apart from a sweep that never looked -- but the
+    // log line carrying it was still gated on `deleted > 0 or errors > 0`,
+    // so the all-zeroes state printed nothing at all.
+
+    // The silent-failure state: nothing deleted, nothing failed, nowhere
+    // looked. Reported even without --verbose, because the user asked for
+    // retention and did not get it.
+    try testing.expectEqual(
+        @as(?RetentionLogLevel, .warn),
+        retentionSweepLogLevel(false, .{ .deleted = 0, .errors = 0, .dirs_scanned = 0 }),
+    );
+    try testing.expectEqual(
+        @as(?RetentionLogLevel, .warn),
+        retentionSweepLogLevel(true, .{ .deleted = 0, .errors = 0, .dirs_scanned = 0 }),
+    );
+
+    // A sweep that looked and found nothing expired is still reported under
+    // verbose -- this is the case the old guard dropped.
+    try testing.expectEqual(
+        @as(?RetentionLogLevel, .info),
+        retentionSweepLogLevel(true, .{ .deleted = 0, .errors = 0, .dirs_scanned = 2 }),
+    );
+    try testing.expectEqual(
+        @as(?RetentionLogLevel, .info),
+        retentionSweepLogLevel(true, .{ .deleted = 3, .errors = 1, .dirs_scanned = 2 }),
+    );
+
+    // Quiet mode stays quiet once the sweep actually ran.
+    try testing.expectEqual(
+        @as(?RetentionLogLevel, null),
+        retentionSweepLogLevel(false, .{ .deleted = 3, .errors = 0, .dirs_scanned = 2 }),
+    );
+}
+
+test "cli-repl-sessions-02: a non-zero status is recorded, not exited on" {
+    // Five `std.process.exit(1)` calls inside `dispatch` -- reached on the
+    // most ordinary outcomes there are (`.max_turns` from the default
+    // `max_tool_rounds` ceiling, `.aborted` from any Esc) -- skipped every
+    // defer `main` had registered, including `mcp.deinit()` (the only
+    // non-error path that kills a spawned stdio MCP server) and the OTLP
+    // exporter's final flush. They now record the status instead, and
+    // `main`'s first-registered defer (therefore the last to run) is the one
+    // place the process exits from.
+    const saved = requested_exit_code;
+    defer requested_exit_code = saved;
+
+    requested_exit_code = 0;
+    requestExitCode(0);
+    try testing.expectEqual(@as(u8, 0), requested_exit_code);
+
+    requestExitCode(1);
+    try testing.expectEqual(@as(u8, 1), requested_exit_code);
+
+    // The first failure reported wins: a later teardown step cannot mask an
+    // earlier failure, nor can it downgrade one.
+    requestExitCode(2);
+    try testing.expectEqual(@as(u8, 1), requested_exit_code);
+    requestExitCode(0);
+    try testing.expectEqual(@as(u8, 1), requested_exit_code);
+
+    // The terminal reasons the five call sites test on. `.max_turns` is the
+    // one that made this a day-to-day problem rather than a crash-only one.
+    try testing.expect(sdk_headless.mapTerminalReason(.max_turns).subtype.isError());
+    try testing.expect(sdk_headless.mapTerminalReason(.aborted).subtype.isError());
+    try testing.expect(!sdk_headless.mapTerminalReason(.completed).subtype.isError());
 }

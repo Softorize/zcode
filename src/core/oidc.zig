@@ -258,7 +258,7 @@ fn verifySingleRs256Jwk(
             const sig = rsa.PKCS1v1_5Signature.fromBytes(modulus_len, signature);
             rsa.PKCS1v1_5Signature.verify(
                 modulus_len,
-                sig,
+                &sig,
                 signing_input,
                 public_key,
                 std.crypto.hash.sha2.Sha256,

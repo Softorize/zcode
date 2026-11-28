@@ -43,16 +43,103 @@ unset ZCODE_CONFIG || true
 unset ZCODE_MANAGED_CONFIG || true
 unset ZCODE_API_AUTH_REQUIRED || true
 
+# Keep every assertion away from /usr/bin/security. Any command that reaches
+# agent init goes through `Store.init` -> `loadSessionKey`
+# (src/session/store.zig), and with no key in the environment that falls
+# through to `keychain.get`, whose macOS backend shells out to
+# /usr/bin/security against the login keychain (src/core/keychain.zig). A
+# headless runner has no unlocked login keychain, so that call never returns:
+# it hung the macOS leg for 19m37s, with `security` still a live child of
+# `zcode` when the job timeout killed it.
+#
+#   ZCODE_SESSION_KEY      short-circuits loadSessionKey before keychain.get
+#   ZCODE_KEYCHAIN_BACKEND forces Backend.detect() to the file store, which
+#                          covers `zcode keychain ...` itself and every other
+#                          secret read
+#
+# Both are needed: the first covers the init path, the second covers the
+# keychain surface the assertions below exercise directly. The key is a
+# throwaway constant and only has to parse as non-zero -- parseSessionKey
+# rejects an all-zero key.
+export ZCODE_SESSION_KEY="hex:00000000000000000000000000000000000000000000000000000000000000ff"
+export ZCODE_KEYCHAIN_BACKEND=file
+
 pass=0
 fail=0
+timeouts=0
+
+# Per-invocation wall-clock cap. Nothing in this suite legitimately takes more
+# than a second or two; the ceiling is here so a hang fails its own assertion
+# with a name attached instead of sitting until the job's timeout-minutes.
+smoke_timeout="${ZCODE_SMOKE_TIMEOUT:-60}"
+
+# The suite's own stderr, kept on a dedicated fd. run_timeout's diagnostic has
+# to survive the caller's redirections -- several call sites send the command's
+# stdout AND stderr into a fixture file, which would otherwise swallow the one
+# line that says which invocation hung.
+exec 9>&2
+
+# A stock macOS runner has neither `timeout` nor `gtimeout`, so this is the
+# portable stand-in. `set -m` puts the command in its own process group so the
+# kill reaps grandchildren too -- a `zcode` blocked on a /usr/bin/security
+# child is the hang this exists for, and killing only the parent leaves
+# `security` orphaned. The watchdog polls rather than sleeping out its full
+# term, so it exits as soon as the command does, while `wait` on the command
+# itself keeps the fast path free of polling latency. The child inherits
+# run_timeout's own fds, so callers redirect `run_timeout ...` exactly as they
+# would the bare command.
+run_timeout() {
+  local secs="$1"; shift
+  local flag="$tmp/.timeout_flag"
+  rm -f "$flag"
+  set -m
+  "$@" &
+  local pid=$!
+  set +m
+  (
+    waited=0
+    while [ "$waited" -lt "$secs" ]; do
+      kill -0 "$pid" 2>/dev/null || exit 0
+      sleep 1
+      waited=$((waited + 1))
+    done
+    : >"$flag"
+    kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    sleep 2
+    kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  ) &
+  local watchdog=$!
+  local rc=0
+  # The redirection suppresses bash's own "Terminated" job notice only; the
+  # command's stderr is its own inherited fd and is untouched.
+  wait "$pid" 2>/dev/null || rc=$?
+  kill -TERM "$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || true
+  if [ -e "$flag" ]; then
+    rm -f "$flag"
+    timeouts=$((timeouts + 1))
+    printf '  TIMEOUT after %ss: %s\n' "$secs" "$*" >&9
+    return 124
+  fi
+  return "$rc"
+}
+
 check() {
   local name="$1"; shift
-  if "$@"; then
+  if run_timeout "$smoke_timeout" "$@"; then
     pass=$((pass + 1))
     printf '  ok  %s\n' "$name"
   else
     fail=$((fail + 1))
     printf '  FAIL %s\n' "$name"
+  fi
+  # A hang repeats across every assertion that reaches the same code path, and
+  # 236 assertions x the cap would still burn the whole job budget. Bail once
+  # the pattern is established -- the run has already failed either way.
+  if [ "$timeouts" -ge 5 ]; then
+    printf '\n==> aborting: %d assertions timed out after %ss each; the binary is hanging, not failing\n' \
+      "$timeouts" "$smoke_timeout" >&9
+    exit 1
   fi
 }
 
@@ -72,11 +159,11 @@ printf '==> zcode CLI smoke (%s)\n' "$BIN"
 
 # --- 1. version + top-level help --------------------------------------
 v_out="$tmp/version.txt"
-"$BIN" --version >"$v_out" 2>&1
+run_timeout "$smoke_timeout" "$BIN" --version >"$v_out" 2>&1
 check "--version emits 'zcode <semver>'" grep -Eq '^zcode [0-9]+\.[0-9]+\.[0-9]+' "$v_out"
 
 h_out="$tmp/help.txt"
-"$BIN" --help >"$h_out" 2>&1
+run_timeout "$smoke_timeout" "$BIN" --help >"$h_out" 2>&1
 check "--help contains 'Getting started'" has_text "$h_out" "Getting started"
 check "--help contains exit-code legend" has_text "$h_out" "Exit codes"
 
@@ -102,25 +189,27 @@ groups=(
 )
 for g in "${groups[@]}"; do
   out="$tmp/group_$g.txt"
-  "$BIN" "$g" >"$out" 2>&1 || true
+  run_timeout "$smoke_timeout" "$BIN" "$g" >"$out" 2>&1 || true
   check "group help: zcode $g" grep -qE "^zcode $g - " "$out"
 done
 
 # --- 3. color / tty behavior ----------------------------------------
 # --help is piped, so --no-color and NO_COLOR must produce byte-for-byte
 # identical output (no ANSI escape bytes anywhere).
-"$BIN" --help >"$tmp/plain.txt" 2>&1
+run_timeout "$smoke_timeout" "$BIN" --help >"$tmp/plain.txt" 2>&1
 check "no ANSI escapes on piped --help" \
   bash -c "! grep -q $'\x1b\[' '$tmp/plain.txt'"
-NO_COLOR=1 "$BIN" --help >"$tmp/nocolor.txt" 2>&1
+run_timeout "$smoke_timeout" env NO_COLOR=1 "$BIN" --help >"$tmp/nocolor.txt" 2>&1
 check "NO_COLOR stable help output" cmp -s "$tmp/plain.txt" "$tmp/nocolor.txt"
-"$BIN" --no-color --help >"$tmp/flag.txt" 2>&1
+run_timeout "$smoke_timeout" "$BIN" --no-color --help >"$tmp/flag.txt" 2>&1
 check "--no-color stable help output" cmp -s "$tmp/plain.txt" "$tmp/flag.txt"
 
 # Prompt diagnostics are used to debug context bloat and prompt-routing
 # failures. They must remain machine-readable and pipe-friendly.
 prompt_inspect_json="$tmp/prompt_inspect.json"
-"$BIN" prompt inspect --json --summary "fix tests" >"$prompt_inspect_json" 2>&1
+# First command in the suite that reaches agent/session init, so it is where a
+# keychain or provider stall shows up first. Capped like everything else.
+run_timeout "$smoke_timeout" "$BIN" prompt inspect --json --summary "fix tests" >"$prompt_inspect_json" 2>&1
 check "prompt inspect summary marks preprocessor skipped" has_text "$prompt_inspect_json" '"preprocessor_skipped":true'
 check "prompt inspect summary omits prompt packets" \
   bash -c "! grep -q '\"system_prompt\"' '$prompt_inspect_json' && ! grep -q '\"user_prompt_packet\"' '$prompt_inspect_json'"
@@ -141,6 +230,7 @@ printf '{"bomFormat":"CycloneDX"}\n' > "$release_out/sbom.cdx.json"
 printf 'fake sbom signature\n' > "$release_out/sbom.cdx.json.sig"
 printf 'fake sbom cert\n' > "$release_out/sbom.cdx.json.pem"
 printf 'fake sbom bundle\n' > "$release_out/sbom.cdx.json.bundle"
+printf '.TH ZCODE 1\n' > "$release_out/zcode.1"
 bash scripts/release/generate_release_metadata.sh 1.2.3 example/zcode "$release_dist" "$release_out" >/dev/null 2>/dev/null
 check "release update manifest excludes signature sidecars" \
   bash -c "! grep -qE '\\.(sig|pem|bundle)' '$release_out/update.json'"
@@ -148,6 +238,13 @@ check "release checksums include signature sidecars" \
   bash -c "grep -q 'zcode-linux-x86_64.sig' '$release_out/SHA256SUMS' && grep -q 'zcode-linux-x86_64.pem' '$release_out/SHA256SUMS' && grep -q 'zcode-linux-x86_64.bundle' '$release_out/SHA256SUMS'"
 check "release checksums include provenance and SBOM" \
   bash -c "grep -q 'zcode.intoto.jsonl' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json.sig' '$release_out/SHA256SUMS' && grep -q 'sbom.cdx.json.bundle' '$release_out/SHA256SUMS'"
+# install.sh refuses to install an unhashed man page, so the page must carry a
+# SHA256SUMS entry of its own. It is not an installable asset, so it must stay
+# out of update.json.
+check "release checksums include the man page" \
+  bash -c "grep -qE '[0-9a-f]{64}  zcode\\.1\$' '$release_out/SHA256SUMS'"
+check "release update manifest excludes the man page" \
+  bash -c "! grep -q 'zcode\\.1' '$release_out/update.json'"
 
 airgap_src="$tmp/airgap-src"
 airgap_out="$tmp/airgap-out"
@@ -166,6 +263,246 @@ printf 'fake slsa provenance\n' > "$airgap_src/zcode.intoto.jsonl"
 bash scripts/release/airgap_bundle.sh 1.2.3 linux-x86_64 "$airgap_src" "$airgap_out" >/dev/null 2>/dev/null
 check "airgap bundle creates strict installer archive" \
   bash -c "tar -xzf '$airgap_out/zcode-1.2.3-linux-x86_64-airgap.tar.gz' -C '$tmp' && grep -q 'refusing air-gap install' '$tmp/zcode-1.2.3-linux-x86_64-airgap/install.sh'"
+
+# --- 3b. install.sh verify-before-install ----------------------------
+# install.sh's contract is that nothing lands on disk unverified. The man
+# page used to be the hole in it: downloaded from the release and written
+# into a shared man directory with no checksum consulted, in groff input
+# that is not inert. Driven offline through a curl stand-in that serves a
+# local directory, so these run with no network.
+repo_root="$(pwd)"
+inst_root="$tmp/installsh"
+mkdir -p "$inst_root/fakebin"
+cat > "$inst_root/fakebin/curl" <<'CURLSH'
+#!/usr/bin/env bash
+# Offline stand-in for curl: serves $SMOKE_SERVE_DIR/<basename of url> and
+# exits 22 (curl's HTTP-error code) when that file does not exist.
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+src="$SMOKE_SERVE_DIR/$(basename "$url")"
+[ -f "$src" ] || exit 22
+cp "$src" "$out"
+CURLSH
+chmod +x "$inst_root/fakebin/curl"
+
+sha256_smoke() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+smoke_os="$(uname -s)"
+case "$smoke_os" in
+  Darwin) smoke_os=macos ;;
+  Linux) smoke_os=linux ;;
+esac
+smoke_arch="$(uname -m)"
+case "$smoke_arch" in
+  arm64|aarch64) smoke_arch=aarch64 ;;
+  x86_64|amd64) smoke_arch=x86_64 ;;
+esac
+smoke_asset="zcode-${smoke_os}-${smoke_arch}"
+
+# $1 = fixture name, $2 = zcode.1 SHA256SUMS line body ("" for no entry).
+make_install_fixture() {
+  local name="$1" man_line="$2"
+  local dir="$inst_root/$name"
+  mkdir -p "$dir/serve" "$dir/dest/bin" "$dir/man"
+  printf 'fake binary\n' > "$dir/serve/$smoke_asset"
+  printf '.TH ZCODE 1\n.so /etc/shadow\n' > "$dir/serve/zcode.1"
+  {
+    printf '%s  %s\n' "$(sha256_smoke "$dir/serve/$smoke_asset")" "$smoke_asset"
+    [ -z "$man_line" ] || printf '%s\n' "$man_line"
+  } > "$dir/serve/SHA256SUMS"
+  echo "$dir"
+}
+
+# Runs install.sh against the fixture and records its exit status in
+# $dir/rc, stdout in $dir/out, stderr in $dir/err.
+#
+# ZCODE_ALLOW_UNSIGNED_INSTALL=1 isolates the gate under test. Signature
+# verification is REQUIRED by default, so without the opt-out every fixture
+# below aborts at the signature gate ("no Sigstore bundle published ...
+# refusing to install") before the man-page block is ever reached -- the
+# fixtures serve no .bundle, because what they exercise is the man page's
+# SHA256SUMS gate, not the signature gate. The signature gate keeps its own
+# coverage in scripts/ci/check_install_sh.sh ("missing bundle refuses with the
+# documented message" / "ZCODE_ALLOW_UNSIGNED_INSTALL=1 installs with a
+# warning"). The man-page checksum gate is independent of this flag: a
+# mismatching page still aborts the install, which is what the tampered
+# fixture asserts.
+run_install_fixture() {
+  local dir="$1" rc=0
+  (
+    SMOKE_SERVE_DIR="$dir/serve" \
+    PATH="$inst_root/fakebin:$PATH" \
+    ZCODE_INSTALL_DIR="$dir/dest/bin" \
+    ZCODE_MAN_DIR="$dir/man" \
+    ZCODE_ALLOW_UNSIGNED_INSTALL=1 \
+      bash "$repo_root/install.sh" >"$dir/out" 2>"$dir/err"
+  ) || rc=$?
+  printf '%s\n' "$rc" > "$dir/rc"
+}
+
+inst_good="$(make_install_fixture good "")"
+printf '%s  zcode.1\n' "$(sha256_smoke "$inst_good/serve/zcode.1")" >> "$inst_good/serve/SHA256SUMS"
+run_install_fixture "$inst_good"
+check "install.sh exits 0 when the man page checksum matches" \
+  bash -c "[ \"\$(cat '$inst_good/rc')\" = 0 ]"
+check "install.sh installs a man page whose checksum matches" \
+  bash -c "[ -f '$inst_good/man/zcode.1' ]"
+
+# Substituted page: the release's SHA256SUMS disagrees with the bytes served.
+# Must abort, not warn -- a mismatch here is a tampering signal, exactly as it
+# is for the binary.
+inst_bad="$(make_install_fixture tampered "0000000000000000000000000000000000000000000000000000000000000000  zcode.1")"
+run_install_fixture "$inst_bad"
+check "install.sh refuses a man page whose checksum mismatches" \
+  bash -c "[ \"\$(cat '$inst_bad/rc')\" != 0 ]"
+check "install.sh does not write a mismatched man page" \
+  bash -c "[ ! -f '$inst_bad/man/zcode.1' ]"
+check "install.sh names the mismatched asset" \
+  bash -c "grep -q 'checksum mismatch for zcode.1' '$inst_bad/err'"
+
+# Release with no zcode.1 entry (every release cut before the page was hashed
+# into SHA256SUMS). Skip the page; never install unverified bytes.
+inst_unhashed="$(make_install_fixture unhashed "")"
+run_install_fixture "$inst_unhashed"
+check "install.sh still installs the binary when the man page is unhashed" \
+  bash -c "[ \"\$(cat '$inst_unhashed/rc')\" = 0 ] && [ -f '$inst_unhashed/dest/bin/zcode' ]"
+check "install.sh skips a man page with no SHA256SUMS entry" \
+  bash -c "[ ! -f '$inst_unhashed/man/zcode.1' ]"
+check "install.sh warns that the man page was skipped" \
+  bash -c "grep -q 'no entry for zcode.1' '$inst_unhashed/err'"
+
+# --- 3c. CI gate meta-check ------------------------------------------
+# check_ci_gates.sh guards the other gates, so its own bypasses matter. Each
+# fixture is a minimal, well-wired workflow tree; every variant re-introduces
+# one of the regressions the script exists to catch, spelled differently from
+# the verbatim form that first broke. A rule that only matches one spelling
+# lets the same root cause back in.
+gate_root="$tmp/ci-gates"
+gate_script="$repo_root/scripts/ci/check_ci_gates.sh"
+
+make_gate_fixture() {
+  local dir="$gate_root/$1"
+  mkdir -p "$dir/.github/workflows"
+  cat > "$dir/build.zig.zon" <<'ZON'
+.{
+    .name = .zcode,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.1",
+}
+ZON
+  cat > "$dir/.github/workflows/ci.yml" <<'YML'
+name: CI
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Run CLI smoke suite
+        run: bash scripts/ci/cli_smoke.sh
+      - name: Run tests
+        run: zig build test
+      - name: Run integration tests
+        run: zig build test-integration
+YML
+  echo "$dir"
+}
+
+gate_passes() { ( cd "$1" && bash "$gate_script" >/dev/null 2>&1 ); }
+gate_fails() { ( cd "$1" && ! bash "$gate_script" >/dev/null 2>&1 ); }
+
+gate_base="$(make_gate_fixture base)"
+check "ci gate meta-check passes a well-wired tree" gate_passes "$gate_base"
+
+# (3) OS-gated test step, guard written BELOW the run: key. Identical YAML
+# semantics to the guard-above form the rule was written against.
+gate_below="$(make_gate_fixture os-guard-below-run)"
+cat >> "$gate_below/.github/workflows/ci.yml" <<'YML'
+      - name: Run tests on macOS only
+        run: zig build test
+        if: runner.os != 'Linux'
+YML
+check "ci gate meta-check catches an OS guard below the run key" gate_fails "$gate_below"
+
+# Same regression via the matrix context instead of runner.os.
+gate_matrix="$(make_gate_fixture os-guard-matrix)"
+cat >> "$gate_matrix/.github/workflows/ci.yml" <<'YML'
+      - name: Run integration tests twice
+        if: matrix.os != 'ubuntu-latest'
+        run: zig build test-integration
+YML
+check "ci gate meta-check catches a matrix.os guard on a test step" gate_fails "$gate_matrix"
+
+# (1) Bare `zig test` with a leading ./ on the path.
+gate_dotslash="$(make_gate_fixture zig-test-dotslash)"
+cat >> "$gate_dotslash/.github/workflows/ci.yml" <<'YML'
+      - name: Fuzz core
+        run: zig test ./src/core/fuzz_tests.zig
+YML
+check "ci gate meta-check catches 'zig test ./src/...'" gate_fails "$gate_dotslash"
+
+# (1) Bare `zig test` with a flag before the path.
+gate_flag="$(make_gate_fixture zig-test-flag-first)"
+cat >> "$gate_flag/.github/workflows/ci.yml" <<'YML'
+      - name: Fuzz mcp
+        run: zig test -femit-bin=/tmp/fuzz src/mcp/fuzz_tests.zig
+YML
+check "ci gate meta-check catches a flag before the zig test path" gate_fails "$gate_flag"
+
+# (2) cli_smoke step commented out rather than deleted.
+gate_smoke="$(make_gate_fixture smoke-commented-out)"
+sed 's|^\( *\)run: bash scripts/ci/cli_smoke.sh|\1# run: bash scripts/ci/cli_smoke.sh|' \
+  "$gate_smoke/.github/workflows/ci.yml" > "$tmp/gate-smoke-ci.yml"
+mv "$tmp/gate-smoke-ci.yml" "$gate_smoke/.github/workflows/ci.yml"
+check "ci gate meta-check catches a commented-out cli_smoke step" gate_fails "$gate_smoke"
+
+# (2) ... and the script merely being named, without being run.
+gate_mention="$(make_gate_fixture smoke-mentioned-not-run)"
+sed 's|^\( *\)run: bash scripts/ci/cli_smoke.sh|\1run: echo we deleted scripts/ci/cli_smoke.sh|' \
+  "$gate_mention/.github/workflows/ci.yml" > "$tmp/gate-mention-ci.yml"
+mv "$tmp/gate-mention-ci.yml" "$gate_mention/.github/workflows/ci.yml"
+check "ci gate meta-check catches cli_smoke only being mentioned" gate_fails "$gate_mention"
+
+# A bare path on its own line inside a `run: |` block scalar is a real
+# invocation and must still satisfy rule 2.
+gate_block="$(make_gate_fixture smoke-block-scalar)"
+awk '{
+  if ($0 ~ /run: bash scripts\/ci\/cli_smoke\.sh/) {
+    print "        run: |"
+    print "          scripts/ci/cli_smoke.sh"
+  } else print
+}' "$gate_block/.github/workflows/ci.yml" > "$tmp/gate-block-ci.yml"
+mv "$tmp/gate-block-ci.yml" "$gate_block/.github/workflows/ci.yml"
+check "ci gate meta-check accepts cli_smoke run from a block scalar" gate_passes "$gate_block"
+
+# The fuzz.yml comment that explains why bare `zig test` is banned must not
+# trip rule 1, or the rule becomes unwritable-about.
+gate_comment="$(make_gate_fixture zig-test-in-a-comment)"
+cat >> "$gate_comment/.github/workflows/ci.yml" <<'YML'
+      - name: Fuzz core
+        run: |
+          # Never `zig test src/core/fuzz_tests.zig`: it roots the module wrong.
+          zig build fuzz-core
+YML
+check "ci gate meta-check ignores a zig test spelled inside a comment" gate_passes "$gate_comment"
 
 # --- 4. exit codes ---------------------------------------------------
 check "unknown flag exits 2" exit_code_is 2 "$BIN" --this-flag-does-not-exist
@@ -582,7 +919,25 @@ check "negative integer rejected with range hint" \
 # the generic "delete the file" hint (which was dangerous advice).
 bigdir="$tmp/bigcfg"
 mkdir -p "$bigdir/.zcode"
-head -c 1100000 /dev/urandom | base64 | head -1 > "$bigdir/.zcode/config.toml"
+# Doubled in the shell rather than built with
+# `head -c /dev/urandom | base64 | head -1`: `head` closes the pipe after its
+# first line, which SIGPIPEs base64 and makes the pipeline 141 under
+# `pipefail` -- an abort that took the remaining 200 assertions and every
+# later step in the job with it. And GNU base64 wraps at 76 columns where BSD
+# base64 does not, so on Linux that first line was a 77-byte file that would
+# not have exceeded the limit anyway. No pipeline here, so there is no writer
+# left to short-circuit.
+big_config="zcode"
+while [ "${#big_config}" -lt 1200000 ]; do
+  big_config="$big_config$big_config"
+done
+printf '%s\n' "$big_config" > "$bigdir/.zcode/config.toml"
+unset big_config
+# The three assertions below only mean anything if the fixture really is over
+# the limit. `wc -c` is the portable size probe: `stat` needs -c on GNU and
+# -f on BSD.
+check "oversized config fixture exceeds 1 MiB" \
+  bash -c "[ \"\$(wc -c < '$bigdir/.zcode/config.toml')\" -gt 1048576 ]"
 check "oversized config names file + 1 MiB limit" \
   usage_err_has "exceeds the 1 MiB config size limit" env HOME="$bigdir" "$BIN" config show
 check "oversized config does NOT suggest deleting the file" \
@@ -888,6 +1243,42 @@ cat > "$mptest/.zcode/marketplace/sources.json" <<'EOF'
 EOF
 check "marketplace sources escapes newline in source name" \
   bash -c "out=\$(env HOME='$mptest' '$BIN' marketplace sources 2>/dev/null); echo \"\$out\" | grep -q 'line1\\\\x0aline2'"
+
+# cli-headless-01: a headless `--print` run whose model call failed hard used
+# to exit 0 and report subtype:"success", is_error:false -- so a CI step that
+# ran `zcode --print` went green on an auth/provider failure. The exit code now
+# follows the result message. The mock provider's ZCODE_MOCK_ERROR knob fails
+# the call deterministically, with no network and no credentials involved.
+hltest="$tmp/headless"
+mkdir -p "$hltest"
+check "headless --print: a failed model call exits 1" \
+  exit_code_is 1 env HOME="$hltest" ZCODE_MOCK_ERROR=MissingApiKey \
+  "$BIN" --provider mock --model mock-agent --print --output-format json "hi"
+check "headless --print: a failed model call reports is_error" \
+  bash -c "out=\$(env HOME='$hltest' ZCODE_MOCK_ERROR=MissingApiKey '$BIN' --provider mock --model mock-agent --print --output-format json 'hi' 2>/dev/null); echo \"\$out\" | grep -q '\"is_error\":true'"
+check "headless --print: a successful run still exits 0" \
+  exit_code_is 0 env HOME="$hltest" ZCODE_MOCK_RESPONSE="ok" \
+  "$BIN" --provider mock --model mock-agent --print --output-format json "hi"
+
+# cli-headless-02: `--continue --print --output-format json` wrote a human
+# line ("no previous sessions, starting new session" on a fresh HOME, or
+# "resumed session <id>") to the SAME stdout as the result object, so the
+# output was not parseable JSON at all. stdout must now start with '{'.
+hlcont="$tmp/headless_continue"
+mkdir -p "$hlcont"
+check "headless --continue --print --output-format json emits only JSON" \
+  bash -c "out=\$(env HOME='$hlcont' ZCODE_MOCK_RESPONSE='ok' '$BIN' --provider mock --model mock-agent --print --continue --output-format json 'hi' 2>/dev/null); case \"\$out\" in '{'*) exit 0 ;; *) exit 1 ;; esac"
+# Second call: now a previous session EXISTS, so the resume notice path runs.
+check "headless --continue --print on an existing session emits only JSON" \
+  bash -c "out=\$(env HOME='$hlcont' ZCODE_MOCK_RESPONSE='ok' '$BIN' --provider mock --model mock-agent --print --continue --output-format json 'hi again' 2>/dev/null); case \"\$out\" in '{'*) exit 0 ;; *) exit 1 ;; esac"
+
+# cli-headless-03: --permission-prompt-tool was parsed, validated and then
+# never invoked. On the legacy plain-text --print path, where no SDK run
+# context exists to install the named authorizer, it is refused rather than
+# silently ignored.
+check "legacy --print refuses --permission-prompt-tool instead of ignoring it" \
+  usage_err_has "error: --permission-prompt-tool requires an SDK transport" \
+  env HOME="$hltest" ZCODE_MOCK_RESPONSE="ok" "$BIN" --provider mock --model mock-agent --print --permission-prompt-tool mcp__authz__check "hi"
 
 # --- summary ---------------------------------------------------------
 printf '\n==> %d passed, %d failed\n' "$pass" "$fail"

@@ -1,6 +1,8 @@
 const std = @import("std");
 const types = @import("types.zig");
 const permission_decision = @import("permission_decision.zig");
+const sandbox = @import("sandbox.zig");
+const path_safety = @import("path_safety.zig");
 
 pub const Decision = struct {
     approved: bool,
@@ -12,15 +14,102 @@ pub const Decision = struct {
 /// Derived from the tool name, not the risk tier: many MEDIUM-tier tools
 /// (Bash, GitCommit, Move, TeamDelete, ...) are NOT edits, so a tier-based
 /// heuristic would over-approve them under acceptEdits. PRD #534 review fix.
+///
+/// Do NOT widen this set to cover Delete/Move/Copy in order to reach the
+/// path-safety floor -- that would make acceptEdits silently auto-approve
+/// destructive filesystem calls. `isPathSafetyTool` is the predicate for
+/// that job.
 pub fn isEditTool(name: []const u8) bool {
     const edit_tools = [_][]const u8{
-        "Write",      "Edit",      "MultiEdit", "NotebookEdit",
-        "file_write", "file_edit", "write",     "edit",
+        "Write",           "Edit",          "MultiEdit",
+        "NotebookEdit",    "file_write",    "file_edit",
+        "write",           "edit",          "multi_edit",
+        "file_multi_edit", "notebook_edit",
     };
     for (edit_tools) |t| {
         if (std.mem.eql(u8, name, t)) return true;
     }
     return false;
+}
+
+/// True for the tools whose arguments the bypass-immune path-safety floor
+/// must inspect: everything `isEditTool` covers, PLUS the destructive
+/// filesystem tools.
+///
+/// Deliberately a separate predicate from `isEditTool`. That one answers
+/// "does acceptEdits auto-approve this?"; this one answers "can this call
+/// clobber a path?", which is a strictly larger set. `Delete`, `Move` and
+/// `Copy` rewrite the filesystem every bit as thoroughly as `Write` does,
+/// but because the floor was keyed off `isEditTool` they skipped it
+/// entirely -- `Delete(path=".git/config")` sailed past the guard that
+/// blocks the byte-identical `Write`.
+pub fn isPathSafetyTool(name: []const u8) bool {
+    if (isEditTool(name)) return true;
+    const fs_tools = [_][]const u8{
+        "Delete", "delete", "Move", "move", "Copy", "copy",
+    };
+    for (fs_tools) |t| {
+        if (std.mem.eql(u8, name, t)) return true;
+    }
+    return false;
+}
+
+/// The offending path plus the reason, when the path-safety floor trips.
+pub const PathSafetyHit = struct {
+    /// Borrowed from the caller's `args` string.
+    path: []const u8,
+    /// Which argument key carried it (for the operator-facing message).
+    key: []const u8,
+    verdict: path_safety.Verdict,
+};
+
+/// Run the bypass-immune path-safety floor over EVERY path-bearing
+/// argument of a call, returning the first unsafe one (or null when the
+/// tool is not path-bearing / all its paths are safe).
+///
+/// Iterating `sandbox.path_arg_keys` rather than probing a single `path`
+/// argument is the point: `Move(from=".git/config", to="x")` and
+/// `Copy(src="a", dst="~/.ssh/authorized_keys")` both hide the dangerous
+/// side of the operation in an argument a one-key lookup never reads.
+/// Sharing the key list with containment also means a future synonym is
+/// registered once, in sandbox.zig, for both gates.
+pub fn pathSafetyVerdict(name: []const u8, args: []const u8) ?PathSafetyHit {
+    var buf: [max_path_safety_hits]PathSafetyHit = undefined;
+    const hits = pathSafetyVerdicts(name, args, &buf);
+    if (hits.len == 0) return null;
+    return hits[0];
+}
+
+/// Upper bound on the hits `pathSafetyVerdicts` can report: one per
+/// path-bearing argument key.
+pub const max_path_safety_hits = sandbox.path_arg_keys.len;
+
+/// EVERY unsafe path-bearing argument of a call, in `path_arg_keys` order.
+///
+/// Returning only the first hit is what let a two-ended tool spoof consent.
+/// `Copy(src=".git/payload", dst="~/.ssh/authorized_keys")` reported the `src`
+/// hit, the user was prompted about a routine-looking `.git` touch, and the
+/// approval that followed was recorded call-wide -- so the destination was
+/// never named in any prompt and never re-checked, and the copy installed an
+/// SSH backdoor. The caller has to see every hit to ask about every hit.
+///
+/// Writes into `out` and returns a slice of it, so this stays allocation-free
+/// on the hot gate path.
+pub fn pathSafetyVerdicts(
+    name: []const u8,
+    args: []const u8,
+    out: *[max_path_safety_hits]PathSafetyHit,
+) []const PathSafetyHit {
+    if (!isPathSafetyTool(name)) return out[0..0];
+    var n: usize = 0;
+    for (sandbox.path_arg_keys) |key| {
+        const value = sandbox.pathArg(args, key) orelse continue;
+        const verdict = path_safety.check(value);
+        if (verdict.isSafe()) continue;
+        out[n] = .{ .path = value, .key = key, .verdict = verdict };
+        n += 1;
+    }
+    return out[0..n];
 }
 
 pub fn evaluate(
@@ -139,9 +228,75 @@ test "isEditTool recognizes edit tools only" {
     try testing.expect(isEditTool("Write"));
     try testing.expect(isEditTool("Edit"));
     try testing.expect(isEditTool("NotebookEdit"));
+    // snake_case dispatch aliases for the same tools (tool_dispatch.zig)
+    try testing.expect(isEditTool("multi_edit"));
+    try testing.expect(isEditTool("file_multi_edit"));
+    try testing.expect(isEditTool("notebook_edit"));
     try testing.expect(!isEditTool("Bash"));
     try testing.expect(!isEditTool("GitCommit"));
+    // Move stays OUT: acceptEdits must not auto-approve a destructive
+    // filesystem call. It reaches the path-safety floor via
+    // isPathSafetyTool instead.
     try testing.expect(!isEditTool("Move"));
+    try testing.expect(!isEditTool("Delete"));
+    try testing.expect(!isEditTool("Copy"));
+}
+
+test "isPathSafetyTool covers the destructive filesystem tools too" {
+    for ([_][]const u8{
+        "Write",  "Edit",   "MultiEdit", "NotebookEdit",
+        "Delete", "delete", "Move",      "move",
+        "Copy",   "copy",
+    }) |name| {
+        try testing.expect(isPathSafetyTool(name));
+    }
+    // Not path-bearing: must not be dragged into the floor.
+    try testing.expect(!isPathSafetyTool("Bash"));
+    try testing.expect(!isPathSafetyTool("GitCommit"));
+    try testing.expect(!isPathSafetyTool("SendMessage"));
+}
+
+test "path-safety floor inspects Delete's path argument" {
+    // Before Delete reached the floor, this was a silent, unprompted
+    // removal of the repo's git config under the default profile.
+    const hit = pathSafetyVerdict("Delete", "path=.git/config;recursive=false");
+    try testing.expect(hit != null);
+    try testing.expect(hit.?.verdict == .dangerous_dir);
+    try testing.expectEqualStrings(".git", hit.?.verdict.dangerous_dir);
+    try testing.expectEqualStrings("path", hit.?.key);
+}
+
+test "path-safety floor inspects Move's from/to and Copy's src/dst" {
+    // The dangerous side of a move/copy hides in an argument that a
+    // single-key `path` lookup never reads.
+    const from_hit = pathSafetyVerdict("Move", "from=.git/config;to=notes.txt");
+    try testing.expect(from_hit != null);
+    try testing.expectEqualStrings("from", from_hit.?.key);
+
+    const to_hit = pathSafetyVerdict("Move", "from=notes.txt;to=.claude/settings.json");
+    try testing.expect(to_hit != null);
+    try testing.expectEqualStrings("to", to_hit.?.key);
+
+    const dst_hit = pathSafetyVerdict("Copy", "src=payload.txt;dst=~/.ssh/authorized_keys");
+    try testing.expect(dst_hit != null);
+    try testing.expectEqualStrings("dst", dst_hit.?.key);
+    try testing.expect(dst_hit.?.verdict == .dangerous_dir);
+}
+
+test "path-safety floor sees the file_path synonym" {
+    const hit = pathSafetyVerdict("Write", "file_path=~/.aws/credentials;content=x");
+    try testing.expect(hit != null);
+    try testing.expectEqualStrings("file_path", hit.?.key);
+}
+
+test "path-safety floor leaves ordinary in-repo operations alone" {
+    // Do not over-block: legitimate calls must return null.
+    try testing.expect(pathSafetyVerdict("Write", "file_path=src/x.zig;content=y") == null);
+    try testing.expect(pathSafetyVerdict("Move", "from=src/a.zig;to=src/b.zig") == null);
+    try testing.expect(pathSafetyVerdict("Copy", "src=src/a.zig;dst=src/b.zig") == null);
+    try testing.expect(pathSafetyVerdict("Delete", "path=build/out.o") == null);
+    // A non-path tool is never inspected even when it carries a `to` arg.
+    try testing.expect(pathSafetyVerdict("SendMessage", "to=.git/config;message=hi") == null);
 }
 
 test "tiered auto low approved" {

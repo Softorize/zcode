@@ -3,25 +3,90 @@ const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
 const rng = @import("rng.zig");
 const clock = @import("clock.zig");
+const egress = @import("egress.zig");
+const ssrf_guard = @import("ssrf_guard.zig");
+const url_host = @import("url_host.zig");
+const logger_mod = @import("logger.zig");
 const http_common = @import("../providers/common.zig");
 
+/// True when a bearer token may be attached to a request for this URL.
+///
+/// The token is safe on TLS, or on a plaintext connection that genuinely
+/// terminates on this machine. The previous implementation prefix-matched
+/// "http://localhost" / "http://127.0.0.1", so `http://localhost.evil.com/`
+/// and `http://127.0.0.1.evil.com/` both passed and shipped
+/// `Authorization: Bearer <token>` in cleartext to a public host. Parse the
+/// authority and compare the host exactly instead -- the same rule
+/// `egress.zig` already applies to plaintext schemes (see its
+/// "loopback-looking hostnames are not treated as loopback" test).
 fn tokenTransportAllowed(control_plane_url: []const u8) bool {
-    return std.mem.startsWith(u8, control_plane_url, "https://") or
-        std.mem.startsWith(u8, control_plane_url, "http://localhost") or
-        std.mem.startsWith(u8, control_plane_url, "http://127.0.0.1");
+    const scheme = url_host.extractScheme(control_plane_url) orelse return false;
+    if (std.mem.eql(u8, scheme, "https")) return true;
+    if (!std.mem.eql(u8, scheme, "http")) return false;
+    const host = ssrf_guard.extractHost(control_plane_url) orelse return false;
+    return hostIsLoopback(host);
 }
 
-pub fn syncAuditEvent(
+/// Exact loopback-host test. Mirrors the identically-named private helper in
+/// `egress.zig`; the parse-then-compare shape is what makes
+/// `localhost.evil.com` (and a `127.0.0.1@evil.com` userinfo smuggle) fail
+/// where a prefix match let them through.
+fn hostIsLoopback(host: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (std.Io.net.IpAddress.parse(host, 0)) |addr| {
+        switch (addr) {
+            .ip4 => |ip4| return ip4.bytes[0] == 127,
+            .ip6 => |ip6| return std.mem.eql(u8, &ip6.bytes, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }),
+        }
+    } else |_| {}
+    return false;
+}
+
+/// Route a control-plane request through the central egress chokepoint before
+/// it is issued. The policy-bundle and managed-settings fetches write the
+/// highest-authority config in the product, yet they were the only outbound
+/// paths in zcode with no SSRF/allowlist check at all: a `control_plane_url`
+/// of `http://169.254.169.254/...`, or any host outside a fleet-configured
+/// egress allowlist, was fetched and applied verbatim.
+fn ensureEgressAllowed(allocator: std.mem.Allocator, endpoint: []const u8) !void {
+    switch (egress.checkUrl(allocator, endpoint, .{})) {
+        .allow => {},
+        .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.ControlPlaneEgressDenied,
+    }
+}
+
+/// Ship one audit entry to the control plane.
+///
+/// Takes the `logger.Entry` the local write produced rather than the
+/// event/payload the caller passed to the logger. That is deliberate and
+/// load-bearing:
+///
+///   - the payload is the redacted one (both redactSecrets and, under
+///     privacy mode, the prompt-body redactor run inside AuditLogger.log,
+///     so the caller's copy still holds secrets the local line removed);
+///   - `ts` is the timestamp of the local line, not a second clock read,
+///     so the documented `(ts, event, hmac)` dedupe tuple matches;
+///   - `hmac` is forwarded, so an auditor can re-verify the chain after
+///     ingest -- which docs/security/AUDIT_LOG.md promises and is the
+///     whole point of shipping to a SIEM: the local copy sits on the
+///     endpoint an attacker controls.
+pub fn syncAuditEntry(
     allocator: std.mem.Allocator,
     control_plane_url: []const u8,
     token: []const u8,
-    event: []const u8,
-    payload: []const u8,
+    entry: *const logger_mod.Entry,
 ) !void {
     if (control_plane_url.len == 0) return;
 
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/audit/events", .{control_plane_url});
     defer allocator.free(endpoint);
+
+    // Audit sync is best-effort: a policy denial is logged and dropped so a
+    // misconfigured control plane cannot break the tool call that emitted it.
+    ensureEgressAllowed(allocator, endpoint) catch {
+        std.log.warn("control_plane: audit sync blocked by egress policy", .{});
+        return;
+    };
 
     var headers = std.array_list.Managed([]const u8).init(allocator);
     defer headers.deinit();
@@ -38,26 +103,45 @@ pub fn syncAuditEvent(
         for (headers.items) |h| allocator.free(h);
     }
 
-    var body_buf = std_io.StringBuilder.init(allocator);
-    defer body_buf.deinit();
-
-    try body_buf.writer().print("{f}", .{std.json.fmt(.{
-        .event = event,
-        .payload = payload,
-        .ts = clock.nowSeconds(),
-    }, .{})});
+    const body = try buildAuditEventBody(allocator, entry);
+    defer allocator.free(body);
 
     const response = http_common.callHttpJson(
         allocator,
         endpoint,
         headers.items,
-        body_buf.items(),
+        body,
         2_000,
     ) catch |err| {
         std.log.warn("control_plane: audit sync failed: {s}", .{@errorName(err)});
         return;
     };
     allocator.free(response);
+}
+
+/// The JSON body POSTed to `<control_plane>/v1/audit/events`, built from
+/// the written entry. Separated out so the wire contract is testable
+/// without a live collector.
+fn buildAuditEventBody(allocator: std.mem.Allocator, entry: *const logger_mod.Entry) ![]u8 {
+    var body_buf = std_io.StringBuilder.init(allocator);
+    defer body_buf.deinit();
+    try body_buf.writer().print("{f}", .{std.json.fmt(.{
+        .event = entry.event,
+        .payload = entry.payload,
+        .ts = entry.ts,
+        .hmac = entry.hmac,
+        // The attribution envelope is part of the HMAC input, so the
+        // remote record has to carry it or the ingest cannot recompute
+        // the MAC.
+        .actor = .{
+            .host = entry.actor.host,
+            .user = entry.actor.user,
+            .pid = entry.actor.pid,
+            .version = entry.actor.version,
+            .session = entry.actor.session_id,
+        },
+    }, .{})});
+    return allocator.dupe(u8, body_buf.items());
 }
 
 pub fn syncPolicyBundle(
@@ -71,6 +155,7 @@ pub fn syncPolicyBundle(
 
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/policy/bundle", .{control_plane_url});
     defer allocator.free(endpoint);
+    try ensureEgressAllowed(allocator, endpoint);
 
     var headers = std.array_list.Managed([]const u8).init(allocator);
     defer headers.deinit();
@@ -145,6 +230,7 @@ pub fn syncManagedSettings(
 
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/settings/managed", .{control_plane_url});
     defer allocator.free(endpoint);
+    try ensureEgressAllowed(allocator, endpoint);
 
     var headers = std.array_list.Managed([]const u8).init(allocator);
     defer headers.deinit();
@@ -275,11 +361,95 @@ fn constantTimeHexEqlIgnoreCase(a: []const u8, b: []const u8) bool {
 
 const testing = std.testing;
 
+test "shipped audit record carries the hmac, the local ts and the redacted payload" {
+    // Regression: the POST body was exactly {event, payload, ts} with a
+    // second clock read for ts and the caller's *un-redacted* payload, so
+    // the SIEM copy was unauthenticated, un-chainable and could contain
+    // secrets the local line had removed.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(log_dir);
+
+    var audit = try logger_mod.AuditLogger.initWithRetention(testing.allocator, log_dir, 90);
+    defer audit.deinit();
+    audit.setSessionId("sess-body");
+
+    var entry = try audit.logEntry("tool_invocation",
+        \\{"tool_name":"shell","token":"ghp_0123456789012345678901234567890123456789"}
+    );
+    defer entry.deinit();
+
+    const body = try buildAuditEventBody(testing.allocator, &entry);
+    defer testing.allocator.free(body);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings(entry.hmac, obj.get("hmac").?.string);
+    try testing.expectEqual(entry.ts, obj.get("ts").?.integer);
+    try testing.expectEqualStrings(entry.payload, obj.get("payload").?.string);
+    try testing.expect(std.mem.indexOf(u8, body, "ghp_") == null);
+    try testing.expectEqualStrings("sess-body", obj.get("actor").?.object.get("session").?.string);
+}
+
 test "control plane token transport requires https or loopback" {
     try testing.expect(tokenTransportAllowed("https://control.example.com"));
     try testing.expect(tokenTransportAllowed("http://localhost:8080"));
     try testing.expect(tokenTransportAllowed("http://127.0.0.1:8080"));
+    try testing.expect(tokenTransportAllowed("http://127.9.9.9:8080"));
+    try testing.expect(tokenTransportAllowed("http://[::1]:8080"));
     try testing.expect(!tokenTransportAllowed("http://control.example.com"));
+}
+
+test "control plane token transport rejects loopback-looking hostnames" {
+    // The old prefix match sent `Authorization: Bearer <token>` in cleartext
+    // to these public hosts.
+    try testing.expect(!tokenTransportAllowed("http://localhost.evil.com/"));
+    try testing.expect(!tokenTransportAllowed("http://127.0.0.1.evil.com/"));
+    try testing.expect(!tokenTransportAllowed("http://localhost-evil.com/"));
+    // Userinfo smuggling: the real host is evil.com, not 127.0.0.1.
+    try testing.expect(!tokenTransportAllowed("http://127.0.0.1@evil.com/"));
+    // Non-http(s) schemes carry no transport guarantee at all.
+    try testing.expect(!tokenTransportAllowed("ftp://localhost/"));
+    try testing.expect(!tokenTransportAllowed("localhost:8080"));
+}
+
+test "control plane egress gate denies SSRF targets and allows https" {
+    // Cloud metadata over plaintext: denied by scheme before any request.
+    try testing.expectError(
+        error.ControlPlaneEgressDenied,
+        ensureEgressAllowed(testing.allocator, "http://169.254.169.254/v1/policy/bundle"),
+    );
+    // A loopback-looking public host is denied here too.
+    try testing.expectError(
+        error.ControlPlaneEgressDenied,
+        ensureEgressAllowed(testing.allocator, "http://localhost.evil.com/v1/policy/bundle"),
+    );
+    // Legitimate control planes still pass.
+    try ensureEgressAllowed(testing.allocator, "https://control.example.com/v1/policy/bundle");
+    try ensureEgressAllowed(testing.allocator, "http://127.0.0.1:8080/v1/policy/bundle");
+}
+
+test "syncPolicyBundle refuses an SSRF control-plane URL before fetching" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir_path);
+    const policy_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "policy.toml" });
+    defer testing.allocator.free(policy_path);
+
+    try testing.expectError(
+        error.ControlPlaneEgressDenied,
+        syncPolicyBundle(testing.allocator, "http://169.254.169.254", "", policy_path, true),
+    );
+    try testing.expectError(
+        error.ControlPlaneEgressDenied,
+        syncManagedSettings(testing.allocator, "http://localhost.evil.com", "", policy_path, true),
+    );
+    // Nothing was written: the bundle never reached the filesystem.
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, policy_path, .{}));
 }
 
 test "sha256 hex helper stable" {

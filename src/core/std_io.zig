@@ -315,7 +315,7 @@ pub fn openFlags(path_z: [*:0]const u8, flags: std.posix.O, mode: u16) !std.posi
 }
 
 pub fn openFlagsAlloc(allocator: std.mem.Allocator, path: []const u8, flags: std.posix.O, mode: u16) !std.posix.fd_t {
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     return openFlags(path_z.ptr, flags, mode);
 }

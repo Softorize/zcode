@@ -1,6 +1,6 @@
 # zcode
 
-The ubiquitous language for zcode, a Zig 0.16 reimplementation of a Claude Code-style AI coding agent CLI. This glossary defines terms specific to this project so they are used consistently in code, docs, and conversation.
+The ubiquitous language for zcode, a Zig 0.17 reimplementation of a Claude Code-style AI coding agent CLI. This glossary defines terms specific to this project so they are used consistently in code, docs, and conversation.
 
 ## Language
 

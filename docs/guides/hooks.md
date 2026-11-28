@@ -1,0 +1,148 @@
+# Hooks
+
+A hook is code zcode runs at a lifecycle point - before a tool call, when a
+session starts, when the model stops. Hooks can observe, add context, or
+**block** the operation.
+
+There are two ways to configure them.
+
+## 1. `settings.json` hooks (all events)
+
+This is the main form, and it is the same shape Claude Code uses, so an
+existing `.claude/settings.json` works unchanged.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "./scripts/audit-tool-call.sh" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The file is read from all five settings sources (user, project, local, flag,
+policy) - see [Configuration](../reference/configuration.md).
+
+- `matcher` matches the event's discriminating field: the tool name for
+  `PreToolUse` / `PostToolUse` / `PermissionRequest`, the `source` for
+  `SessionStart`.
+- `if` narrows further with a permission-rule string, e.g.
+  `"if": "Bash(git *)"`.
+- `timeout` (seconds) overrides the per-type default.
+
+### Hook types and default timeouts
+
+| `type` | Runs | Default timeout |
+| --- | --- | --- |
+| `command` | a shell command | 10 minutes |
+| `script` | a script file | 10 minutes |
+| `prompt` | a model prompt | 30 seconds |
+| `agent` | a sub-agent | 60 seconds |
+| `http` | an HTTP request | 10 minutes |
+| `mcp_tool` | a tool on a connected MCP server | 10 minutes |
+
+### Events
+
+Keys are PascalCase. **Blocking** means exit code 2 (or a
+`{"decision":"block"}` on stdout) stops the operation; for the others exit 2 is
+treated like any other non-zero exit - stderr is shown to the user and the
+operation continues.
+
+| Event | Blocking |
+| --- | --- |
+| `PreToolUse` | yes |
+| `PostToolUse` | yes |
+| `PostToolUseFailure` | no |
+| `PostToolBatch` | no |
+| `PermissionRequest` | yes |
+| `PermissionDenied` | no |
+| `SessionStart` | no |
+| `SessionEnd` | no |
+| `Setup` | no |
+| `UserPromptSubmit` | yes |
+| `UserPromptExpansion` | no |
+| `Stop` | yes |
+| `StopFailure` | no |
+| `PreCompact` | yes |
+| `PostCompact` | no |
+| `SubagentStart` | no |
+| `SubagentStop` | yes |
+| `TaskCreated` | yes |
+| `TaskCompleted` | yes |
+| `TeammateIdle` | yes |
+| `ConfigChange` | no |
+| `InstructionsLoaded` | no |
+| `CwdChanged` | no |
+| `FileChanged` | no |
+| `DirectoryAdded` | no |
+| `WorktreeCreate` | no |
+| `WorktreeRemove` | no |
+| `Notification` | no |
+| `MessageDisplay` | no |
+| `Elicitation` | yes |
+| `ElicitationResult` | yes |
+| `PreModelSwitch` | no |
+| `PostModelSwitch` | no |
+
+An unrecognised event key is ignored, not an error.
+
+`TeammateIdle` is parsed and dispatchable but nothing fires it yet: it needs a
+live in-process teammate run loop, which does not exist in production code
+today.
+
+## 2. File hooks (tool events only)
+
+Three events also have a plain-file form, which is often the quickest thing to
+drop into a repository:
+
+| Event | User scope | Workspace scope |
+| --- | --- | --- |
+| `PreToolUse` | `~/.zcode/hooks/pre-tool-use.sh` | `.zcode/hooks/pre-tool-use.sh` |
+| `PostToolUse` | `~/.zcode/hooks/post-tool-use.sh` | `.zcode/hooks/post-tool-use.sh` |
+| `PostToolUseFailure` | `~/.zcode/hooks/post-tool-use-failure.sh` | `.zcode/hooks/post-tool-use-failure.sh` |
+
+Every other event is `settings.json`-only.
+
+List what is actually configured on this machine and repository:
+
+```bash
+zcode hooks list
+```
+
+## Trust
+
+A workspace hook is code from the repository, so it runs only once the
+repository is trusted. zcode prompts interactively on first use and records the
+decision by fingerprint:
+
+```bash
+zcode trust status
+zcode trust allow
+zcode trust hooks                      # hook fingerprint trust state
+zcode trust hook-allow <path>
+zcode trust hook-revoke <path>
+```
+
+A hook file whose content changes needs re-trusting - the fingerprint changes
+with it.
+
+## Policy guards
+
+These `settings.json` keys are only honoured from the **policy** source, so a
+fleet can constrain what a user or a repository may do:
+
+| Key | Effect |
+| --- | --- |
+| `disableAllHooks` | No hooks run at all. |
+| `allowManagedHooksOnly` | Only policy-source hooks run; user, project and local hooks are dropped. |
+| `strictPluginOnlyCustomization` | Only plugin-contributed and policy hooks run. |
+
+Per-run, `--safe-mode` disables hooks (along with instruction files, skills,
+plugins, MCP, commands and output styles), and `/hooks` shows hook state from
+inside a session.

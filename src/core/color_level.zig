@@ -29,7 +29,7 @@ const env = @import("env.zig");
 const ui_theme = @import("ui_theme.zig");
 
 /// Resolved terminal color capability. Ordered from least to most capable so
-/// `@intFromEnum` comparisons (`level > .ansi256`) work for the clamp.
+/// `@backingInt` comparisons (`level > .ansi256`) work for the clamp.
 pub const ColorLevel = enum(u3) {
     none = 0,
     ansi16 = 1,
@@ -56,7 +56,7 @@ fn isSet(value: ?[]const u8) bool {
 }
 
 fn containsCi(haystack: []const u8, needle: []const u8) bool {
-    return std.ascii.indexOfIgnoreCase(haystack, needle) != null;
+    return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
 /// Compute the base color level from COLORTERM / TERM, before any boost/clamp.
@@ -107,7 +107,7 @@ pub fn resolve(e: Env) ColorLevel {
     // downgrade anything above 256-color to 256-color so truecolor SGR passes
     // through tmux's emitter.
     if (isSet(e.tmux) and !isSet(e.claude_code_tmux_truecolor)) {
-        if (@intFromEnum(level) > @intFromEnum(ColorLevel.ansi256)) {
+        if (@backingInt(level) > @backingInt(ColorLevel.ansi256)) {
             level = .ansi256;
         }
     }

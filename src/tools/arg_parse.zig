@@ -13,6 +13,25 @@ pub fn getArg(input_args: []const u8, key: []const u8) ?[]const u8 {
     return getArgDepth(input_args, key, 0);
 }
 
+/// permissions-settings-007: the argument names a file tool reads its target
+/// path from, in the ONE resolution order the whole product uses. `path` is
+/// zcode's own name; `file_path` and `notebook_path` are the reference
+/// schema's names, which models trained on it emit.
+///
+/// The dispatcher's handlers and `core/permission_rules`'s path matcher both
+/// resolve through this list. They used to carry their own copies in
+/// different orders, which meant a call could name two of these keys and have
+/// the gate approve one file while the dispatcher opened the other.
+pub const PATH_ARG_KEYS = [_][]const u8{ "path", "file_path", "notebook_path" };
+
+/// The path argument of `input_args`, resolved in `PATH_ARG_KEYS` order.
+pub fn primaryPathArg(input_args: []const u8) ?[]const u8 {
+    for (PATH_ARG_KEYS) |key| {
+        if (getArg(input_args, key)) |value| return value;
+    }
+    return null;
+}
+
 fn getArgDepth(input_args: []const u8, key: []const u8, depth: usize) ?[]const u8 {
     var i: usize = 0;
     while (i < input_args.len) {
@@ -20,6 +39,25 @@ fn getArgDepth(input_args: []const u8, key: []const u8, depth: usize) ?[]const u
         if (i >= input_args.len) break;
 
         const start = i;
+
+        // Length-prefixed pair (`key#<len>=<len raw bytes>`) -- the
+        // lossless form `core/parse_helpers.writeKvPair` emits for any
+        // value the scanner below would truncate. Checked before the
+        // scanner so the payload is never searched for separators: a
+        // `content` holding `;`, a newline or a quote comes back
+        // byte-identical instead of being cut at the first one.
+        if (scanLengthPrefixedPair(input_args, start)) |pair| {
+            if (std.mem.eql(u8, pair.key, key)) return pair.value;
+            if (depth < 4 and isArgumentContainerKey(pair.key)) {
+                if (unwrapObjectBody(pair.value)) |nested| {
+                    if (getArgDepth(nested, key, depth + 1)) |nested_match| return nested_match;
+                }
+            }
+            i = pair.end;
+            if (i < input_args.len and (input_args[i] == ';' or input_args[i] == ',' or input_args[i] == '\n')) i += 1;
+            continue;
+        }
+
         var nesting: usize = 0;
         var in_string = false;
         var quote: u8 = 0;
@@ -96,6 +134,71 @@ fn getArgDepth(input_args: []const u8, key: []const u8, depth: usize) ?[]const u
     return null;
 }
 
+/// One pair in the length-prefixed form `key#<len>=<len raw bytes>`.
+const LengthPrefixedPair = struct {
+    key: []const u8,
+    /// Borrowed sub-slice of the input: the payload verbatim, with no
+    /// un-escaping and therefore no allocation.
+    value: []const u8,
+    /// Index one past the last payload byte.
+    end: usize,
+};
+
+/// Recognise `key#<len>=` at `start` and hand back the exact `<len>`
+/// bytes that follow.
+///
+/// This is the half of the lossless tool-arg round-trip that lives on
+/// the read side; `core/parse_helpers.zig` documents the encoding and
+/// why escaping could not be used instead (getArg returns borrowed
+/// slices and has no allocator).
+///
+/// Returns null for anything that is not unambiguously this form, so a
+/// hand-written text-mode `k=v` blob -- or a JSON-ish `"k":"v"` one --
+/// still takes the scanner path. The payload is required to end either
+/// at the end of the input or on a top-level separator; that boundary
+/// check is what keeps a legacy value that merely happens to look like
+/// `foo#3=bar...` from being misread as length-prefixed.
+fn scanLengthPrefixedPair(input: []const u8, start: usize) ?LengthPrefixedPair {
+    var i = start;
+    while (i < input.len) : (i += 1) {
+        switch (input[i]) {
+            '=' => break,
+            // `:` is the other key/value separator getArg accepts (JSON-ish
+            // text mode) and a quote means a quoted key -- the encoder
+            // emits neither, so seeing one rules out this form.
+            ':', ';', ',', '\n', '"', '\'' => return null,
+            else => {},
+        }
+    }
+    if (i >= input.len) return null;
+
+    const head = input[start..i];
+    // Split on the *last* marker so a key that legitimately contains one
+    // (`item#1`) still resolves: the encoder force-prefixes those.
+    const marker = std.mem.lastIndexOfScalar(u8, head, '#') orelse return null;
+    const pair_key = head[0..marker];
+    const digits = head[marker + 1 ..];
+    // 12 digits caps the count at ~1e12, far past the 1 MiB per-value
+    // parse bound, and keeps parseInt away from usize overflow.
+    if (pair_key.len == 0 or digits.len == 0 or digits.len > 12) return null;
+    for (digits) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+    }
+    const declared_len = std.fmt.parseInt(usize, digits, 10) catch return null;
+
+    const value_start = i + 1;
+    if (declared_len > input.len - value_start) return null;
+    const value_end = value_start + declared_len;
+    if (value_end < input.len) {
+        switch (input[value_end]) {
+            ';', ',', '\n' => {},
+            else => return null,
+        }
+    }
+
+    return .{ .key = pair_key, .value = input[value_start..value_end], .end = value_end };
+}
+
 fn trimOuterQuotes(value: []const u8) []const u8 {
     if (value.len >= 2 and ((value[0] == '"' and value[value.len - 1] == '"') or (value[0] == '\'' and value[value.len - 1] == '\''))) {
         return value[1 .. value.len - 1];
@@ -126,7 +229,32 @@ fn isArgumentContainerKey(key: []const u8) bool {
         std.mem.eql(u8, key, "schema");
 }
 
+/// True when a bash tool-call args blob asks for its own sandbox to be turned
+/// off -- the model-facing `dangerouslyDisableSandbox` boolean on the
+/// `Bash`/`shell` schema, which the argument flattening has already reduced to
+/// `dangerouslyDisableSandbox=true` by the time any gate sees it.
+///
+/// This lives next to the parser because two modules have to agree about it:
+/// `policy.classifyTool` prices a call carrying the flag at HIGH so the user is
+/// always asked, and `agent_tools.resolveBashSandboxProfile` is what actually
+/// swaps in the `danger-full-access` profile. If those two ever disagreed about
+/// which spellings of "true" count, a call could take the profile without
+/// taking the prompt -- exactly the hole the HIGH classification exists to
+/// close. One predicate, one answer.
+pub fn sandboxDisableRequested(args: []const u8) bool {
+    const raw = getArg(args, "dangerouslyDisableSandbox") orelse return false;
+    return parseBool(raw);
+}
+
 const testing = std.testing;
+
+test "sandboxDisableRequested recognizes every spelling parseBool accepts" {
+    try testing.expect(sandboxDisableRequested("command=ls,dangerouslyDisableSandbox=true"));
+    try testing.expect(sandboxDisableRequested("command=ls,dangerouslyDisableSandbox=1"));
+    try testing.expect(sandboxDisableRequested("command=ls,dangerouslyDisableSandbox=yes"));
+    try testing.expect(!sandboxDisableRequested("command=ls,dangerouslyDisableSandbox=false"));
+    try testing.expect(!sandboxDisableRequested("command=ls"));
+}
 
 test "parse key value args" {
     try testing.expectEqualStrings("src/main.zig", getArg("path=src/main.zig;append=false", "path").?);
@@ -143,4 +271,164 @@ test "unclosed quote recovery lets later args parse" {
     const input = "name=\"unclosed, model=gpt-4, other=x";
     try testing.expectEqualStrings("gpt-4", getArg(input, "model").?);
     try testing.expectEqualStrings("x", getArg(input, "other").?);
+}
+
+test "length-prefixed pair returns a payload full of separators verbatim" {
+    // These are the exact bytes the flattener emits for
+    // Write(file_path="src/foo.zig", content="const std = @import(\"std\");\n...").
+    // Before the length prefix existed the value was written raw and the
+    // `;` inside `@import("std");` ended the pair, so the tool wrote 26
+    // of the 50 bytes and still reported "created src/foo.zig".
+    const input = "file_path=src/foo.zig;content#50=const std = @import(\"std\");\npub fn main() void {}\n;";
+    try testing.expectEqualStrings("src/foo.zig", getArg(input, "file_path").?);
+    try testing.expectEqualStrings(
+        "const std = @import(\"std\");\npub fn main() void {}\n",
+        getArg(input, "content").?,
+    );
+
+    // The same pair without the byte count -- the exact text the
+    // flattener used to emit. Pinned here so the reason the prefix
+    // exists stays visible: the scanner has no way to know the `;` after
+    // `@import("std")` belongs to the value, and stops there.
+    const unprefixed = "file_path=src/foo.zig;content=const std = @import(\"std\");\npub fn main() void {}\n";
+    try testing.expectEqualStrings("const std = @import(\"std\")", getArg(unprefixed, "content").?);
+}
+
+test "keys after a length-prefixed payload stay findable" {
+    // The Edit case: `old_string` carries `;` and a newline, and
+    // `new_string` sits behind it. The scanner used to stop at the first
+    // `;` inside old_string, which both truncated it and (because the
+    // remainder still looked like pairs) let a *different* edit through.
+    const input = "old_string#13=a = 1;\nb = 2;;new_string#13=a = 3;\nb = 4;;replace_all=false";
+    try testing.expectEqualStrings("a = 1;\nb = 2;", getArg(input, "old_string").?);
+    try testing.expectEqualStrings("a = 3;\nb = 4;", getArg(input, "new_string").?);
+    try testing.expectEqualStrings("false", getArg(input, "replace_all").?);
+}
+
+test "length-prefixed payload may contain quotes, backslashes and UTF-8" {
+    const payload = "\xce\xb1, \xce\xb2;\n\xce\xb3 \\ \xce\xb4 \"\xce\xb5\"";
+    try testing.expectEqual(@as(usize, 20), payload.len);
+    const input = "content#20=" ++ "\xce\xb1, \xce\xb2;\n\xce\xb3 \\ \xce\xb4 \"\xce\xb5\"" ++ ";after=tail";
+    try testing.expectEqualStrings(payload, getArg(input, "content").?);
+    try testing.expectEqualStrings("tail", getArg(input, "after").?);
+}
+
+test "text that only looks length-prefixed falls back to the scanner" {
+    // `foo#3=barbaz` declares 3 bytes but byte 3 of the payload is `b`,
+    // not a top-level separator, so the boundary check rejects the
+    // length-prefixed reading and the legacy scanner returns the whole
+    // value. This is what keeps hand-written text-mode args safe.
+    try testing.expectEqualStrings("barbaz", getArg("foo#3=barbaz", "foo#3").?);
+    // A non-numeric count is not the length-prefixed form at all.
+    try testing.expectEqualStrings("v", getArg("key#x=v", "key#x").?);
+    // A count that runs past the end of the input is rejected too.
+    try testing.expectEqualStrings("ab", getArg("k#99=ab", "k#99").?);
+}
+
+test "length-prefixed container keys still recurse into nested objects" {
+    // `schema` is an argument-container key: getArg unwraps the object
+    // body and searches inside it. That has to keep working when the
+    // container value took the length-prefixed path.
+    const nested = "{\"command\":\"echo hi;\"}";
+    const input = "schema#22={\"command\":\"echo hi;\"};tail=1";
+    try testing.expectEqual(@as(usize, 22), nested.len);
+    try testing.expectEqualStrings("echo hi;", getArg(input, "command").?);
+    try testing.expectEqualStrings("1", getArg(input, "tail").?);
+}
+
+test "Write content survives the JSON flatten -> getArg round-trip byte-identically" {
+    // Full path: the `input` object of an Anthropic tool_use block,
+    // serialized to a JSON string, through parseArgumentsField (what
+    // parse_json.parseNativeToolCallsJson calls) and back out of getArg.
+    const parse_helpers = @import("../core/parse_helpers.zig");
+
+    const args_json =
+        \\{"file_path":"src/foo.zig","content":"const std = @import(\"std\");\npub fn main() void {}\n"}
+    ;
+    const flat = try parse_helpers.parseArgumentsField(testing.allocator, .{ .string = args_json });
+    defer testing.allocator.free(flat);
+
+    // Pin the wire shape so a future refactor cannot quietly go back to
+    // the raw form.
+    try testing.expectEqualStrings(
+        "file_path=src/foo.zig;content#50=const std = @import(\"std\");\npub fn main() void {}\n;",
+        flat,
+    );
+
+    try testing.expectEqualStrings("src/foo.zig", getArg(flat, "file_path").?);
+    const content = getArg(flat, "content").?;
+    try testing.expectEqualStrings("const std = @import(\"std\");\npub fn main() void {}\n", content);
+    try testing.expectEqual(@as(usize, 50), content.len);
+}
+
+test "Edit old_string/new_string survive the round-trip independently" {
+    const parse_helpers = @import("../core/parse_helpers.zig");
+
+    const args_json =
+        \\{"file_path":"src/x.zig","old_string":"a = 1;\nb = 2;","new_string":"a = 3;\nb = 4;","replace_all":false}
+    ;
+    const flat = try parse_helpers.parseArgumentsField(testing.allocator, .{ .string = args_json });
+    defer testing.allocator.free(flat);
+
+    try testing.expectEqualStrings("src/x.zig", getArg(flat, "file_path").?);
+    try testing.expectEqualStrings("a = 1;\nb = 2;", getArg(flat, "old_string").?);
+    try testing.expectEqualStrings("a = 3;\nb = 4;", getArg(flat, "new_string").?);
+    try testing.expectEqualStrings("false", getArg(flat, "replace_all").?);
+}
+
+test "round-trip preserves embedded quotes, backslashes, commas and UTF-8" {
+    const parse_helpers = @import("../core/parse_helpers.zig");
+
+    const args_json =
+        \\{"content":"\u03b1, \u03b2;\n\u03b3 \\ \u03b4 \"\u03b5\"\ttab","path":"docs/\u00e9t\u00e9.md"}
+    ;
+    const flat = try parse_helpers.parseArgumentsField(testing.allocator, .{ .string = args_json });
+    defer testing.allocator.free(flat);
+
+    try testing.expectEqualStrings(
+        "\xce\xb1, \xce\xb2;\n\xce\xb3 \\ \xce\xb4 \"\xce\xb5\"\ttab",
+        getArg(flat, "content").?,
+    );
+    try testing.expectEqualStrings("docs/\xc3\xa9t\xc3\xa9.md", getArg(flat, "path").?);
+}
+
+test "plain values still flatten to the bare readable key=value form" {
+    // The length prefix is only spent where it is needed: simple scalar
+    // args and well-formed JSON containers (MultiEdit's `edits`, AskUser's
+    // `choices`) stay readable in traces and permission prompts.
+    const parse_helpers = @import("../core/parse_helpers.zig");
+
+    const args_json =
+        \\{"command":"ollama --version","timeout_seconds":10,"choices":["Approve","Discuss"]}
+    ;
+    const flat = try parse_helpers.parseArgumentsField(testing.allocator, .{ .string = args_json });
+    defer testing.allocator.free(flat);
+
+    try testing.expectEqualStrings(
+        "command=ollama --version;timeout_seconds=10;choices=[\"Approve\",\"Discuss\"]",
+        flat,
+    );
+    try testing.expectEqualStrings("ollama --version", getArg(flat, "command").?);
+    try testing.expectEqualStrings("[\"Approve\",\"Discuss\"]", getArg(flat, "choices").?);
+}
+
+test "MultiEdit edits array with separator-bearing strings round-trips" {
+    // MultiEdit's `edits` is a JSON array, which is self-delimiting for
+    // the scanner, so it stays bare -- but the payload it carries must
+    // still come back intact for file_tool.multiEdit to re-parse.
+    const parse_helpers = @import("../core/parse_helpers.zig");
+
+    const args_json =
+        \\{"file_path":"a.zig","edits":[{"old_string":"x = 1;\ny = 2;","new_string":"x = 9;"}]}
+    ;
+    const flat = try parse_helpers.parseArgumentsField(testing.allocator, .{ .string = args_json });
+    defer testing.allocator.free(flat);
+
+    const edits = getArg(flat, "edits").?;
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, edits, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(
+        "x = 1;\ny = 2;",
+        parsed.value.array.items[0].object.get("old_string").?.string,
+    );
 }

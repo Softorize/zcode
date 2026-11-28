@@ -19,6 +19,14 @@ const session_index = @import("core/server_session_index.zig");
 // in `run()`; the daemon process owns them for its full lifetime.
 var global_limiter: rate_limit.RateLimiter = undefined;
 var ip_limiter: rate_limit.RateLimiterMap = undefined;
+// core/rate_limit.zig documents both limiter types as NOT thread-safe: every
+// acquisition mutates a token float, and a first-seen key inserts into a
+// StringHashMap. That held while the daemon ran a single accept loop, but
+// Stage 5e spawns a thread per connection, so the workers have to serialize
+// on this lock themselves. Acquired uncancelably: dropping out of the
+// rate-limit check on cancellation would let a request through unmetered,
+// and the limiter is a security control.
+var limiter_lock: std.Io.Mutex = .init;
 
 // Phase 12 Task 19: direct-connect server.
 //
@@ -305,13 +313,29 @@ fn clientWorker(ctx: *ClientContext) void {
     defer ctx.stream.close(rt.io);
     defer ctx.allocator.destroy(ctx);
 
-    // Rate limit check. The limiters are process-global; concurrent workers
-    // race on tryAcquire which is fine because tryAcquire is internally
-    // synchronized.
+    // Rate limit check. The per-IP bucket used to be keyed on a hardcoded
+    // 0.0.0.0, which put every client in one bucket and made the "per IP"
+    // half of the limiter indistinguishable from the global one -- a single
+    // caller could drain the bucket for everyone. Ask the kernel for the
+    // real peer instead. In the default deployment the daemon binds
+    // 127.0.0.1, so every peer still resolves to the loopback address; the
+    // distinction starts to matter behind a reverse proxy, or if the bind
+    // address ever becomes configurable, which is exactly when a silent
+    // constant is most expensive to discover.
     var peer_buf: [64]u8 = undefined;
-    const peer_key = formatPeerKey(std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } }, &peer_buf);
-    if (!global_limiter.tryAcquire() or !ip_limiter.tryAcquire(peer_key)) {
-        const retry = @max(global_limiter.retryAfterSeconds(), ip_limiter.retryAfterSeconds(peer_key));
+    const peer_key = if (peerAddress(ctx.stream.socket.handle)) |addr|
+        formatPeerKey(addr, &peer_buf)
+    else
+        "unknown";
+    // See `limiter_lock`: neither limiter is thread-safe, and a thread per
+    // connection means the workers have to serialize here themselves.
+    const retry_after: ?u32 = blk: {
+        limiter_lock.lockUncancelable(rt.io);
+        defer limiter_lock.unlock(rt.io);
+        if (global_limiter.tryAcquire() and ip_limiter.tryAcquire(peer_key)) break :blk null;
+        break :blk @max(global_limiter.retryAfterSeconds(), ip_limiter.retryAfterSeconds(peer_key));
+    };
+    if (retry_after) |retry| {
         writeRateLimitResponse(ctx.stream, retry) catch {};
         return;
     }
@@ -344,6 +368,37 @@ fn setSocketWriteTimeout(fd: std.posix.socket_t, seconds: u32) !void {
         std.posix.SO.SNDTIMEO,
         std.mem.asBytes(&tv),
     );
+}
+
+/// Resolve the remote address of an accepted connection.
+///
+/// `std.Io.net.Server.accept` hands back a bare `Stream` with no peer address
+/// attached, so ask the kernel directly -- the same `std.c` round trip the
+/// accept loop already makes with `getsockname` to learn its own
+/// kernel-assigned port. Returns null when the syscall fails or the address
+/// family is neither INET nor INET6, and the caller then falls back to one
+/// shared bucket, which is no worse than the constant key this replaced.
+fn peerAddress(handle: std.posix.socket_t) ?std.Io.net.IpAddress {
+    var storage: std.posix.sockaddr.storage = undefined;
+    var storage_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+    if (std.c.getpeername(handle, @ptrCast(&storage), &storage_len) != 0) return null;
+    return switch (storage.family) {
+        std.posix.AF.INET => blk: {
+            const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&storage));
+            break :blk .{ .ip4 = .{
+                .bytes = @bitCast(sin.addr),
+                .port = std.mem.bigToNative(u16, sin.port),
+            } };
+        },
+        std.posix.AF.INET6 => blk: {
+            const sin6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&storage));
+            break :blk .{ .ip6 = .{
+                .bytes = sin6.addr,
+                .port = std.mem.bigToNative(u16, sin6.port),
+            } };
+        },
+        else => null,
+    };
 }
 
 fn formatPeerKey(address: std.Io.net.IpAddress, buf: *[64]u8) []const u8 {
@@ -520,11 +575,30 @@ fn handleRequest(
     // still lives under shares_dir. A symlink planted inside shares_dir
     // that points at /etc/passwd would otherwise return the target
     // file's contents.
-    if (!resolvedPathWithin(allocator, share_path, shares_dir)) {
-        try writeResponse(stream, 403, "forbidden", "text/plain");
+    //
+    // The RESOLVED path is what we then read (via O_NOFOLLOW), so the check
+    // and the open name the same inode. Re-reading `share_path` here instead
+    // would re-walk the unresolved name and reopen the symlink race the
+    // check exists to close.
+    const resolved = resolveWithin(allocator, share_path, shares_dir) orelse {
+        // A name that does not resolve at all simply is not there, and the
+        // caller is already past the token check -- so keep answering a typo
+        // with 404 as before, and reserve 403 for a name that exists but
+        // escapes the shares dir.
+        const exists = blk: {
+            std.Io.Dir.cwd().access(rt.io, share_path, .{}) catch break :blk false;
+            break :blk true;
+        };
+        try writeResponse(
+            stream,
+            if (exists) 403 else 404,
+            if (exists) "forbidden" else "share not found",
+            "text/plain",
+        );
         return;
-    }
-    const body = std.Io.Dir.cwd().readFileAlloc(rt.io, share_path, allocator, .limited(8 * 1024 * 1024)) catch {
+    };
+    defer allocator.free(resolved);
+    const body = openShareNoFollow(allocator, resolved, 8 * 1024 * 1024) catch {
         try writeResponse(stream, 404, "share not found", "text/plain");
         return;
     };
@@ -1109,7 +1183,7 @@ fn randomHex(allocator: std.mem.Allocator, byte_len: usize) ![]u8 {
 }
 
 fn isPidRunning(pid: i32) bool {
-    if (std.c.kill(pid, @enumFromInt(0)) != 0) return false;
+    if (std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0) return false;
     return true;
 }
 
@@ -1202,22 +1276,260 @@ fn redactTokenForStatus(token: []const u8) []const u8 {
     return token[0..8];
 }
 
-/// Resolve symlinks on `candidate` and confirm the resolved absolute
-/// path is a child of `root` (also resolved). Returns false on any
-/// realpath error so a missing file fails closed rather than opening
-/// the symlink escape. Root's trailing separator is normalized so
-/// `/a/b` does not accidentally match `/a/bar/x`.
-fn resolvedPathWithin(allocator: std.mem.Allocator, candidate: []const u8, root: []const u8) bool {
-    const cand_real = allocator.dupe(u8, candidate) catch return false;
-    defer allocator.free(cand_real);
-    const root_real = allocator.dupe(u8, root) catch return false;
+fn realPathAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.cwd().realPathFile(rt.io, path, &buf);
+    return allocator.dupe(u8, buf[0..n]);
+}
+
+/// Resolve symlinks on `candidate` and, when the resolved absolute path is a
+/// child of `root` (also resolved), return that resolved path owned by the
+/// caller. Returns null on any realpath error so a missing file fails closed
+/// rather than opening the symlink escape. Root's trailing separator is
+/// normalized so `/a/b` does not accidentally match `/a/bar/x`.
+///
+/// This function used to `dupe` both paths and compare the copies, i.e.
+/// perform no resolution at all despite its own doc comment -- so the guard
+/// the share handler relied on was decorative and a planted symlink walked
+/// straight past on the FIRST request, no race required. Anything that could
+/// write into `~/.zcode/shares` (the agent itself under a prompt injection,
+/// an imported session bundle) could point `share.json` at `~/.ssh/id_rsa`
+/// and have the daemon serve it.
+///
+/// It RETURNS the resolved path (rather than just a bool) because the caller
+/// must read the very path this validated. Returning only "yes/no" leaves the
+/// caller re-resolving the unresolved `share_path` at open time, so validation
+/// and open refer to two different name lookups and an attacker who can swap
+/// the entry in between still wins. See `openShareNoFollow`.
+fn resolveWithin(allocator: std.mem.Allocator, candidate: []const u8, root: []const u8) ?[]u8 {
+    const cand_real = realPathAlloc(allocator, candidate) catch return null;
+    const root_real = realPathAlloc(allocator, root) catch {
+        allocator.free(cand_real);
+        return null;
+    };
     defer allocator.free(root_real);
-    if (!std.mem.startsWith(u8, cand_real, root_real)) return false;
-    if (cand_real.len == root_real.len) return false;
-    return cand_real[root_real.len] == std.fs.path.sep;
+    // Normalize a trailing separator on the root so "/a/b/" and "/a/b"
+    // behave alike and neither matches "/a/bar/x".
+    const root_trimmed = std.mem.trimEnd(u8, root_real, std.fs.path.sep_str);
+    const ok = root_trimmed.len > 0 and
+        std.mem.startsWith(u8, cand_real, root_trimmed) and
+        cand_real.len > root_trimmed.len and
+        cand_real[root_trimmed.len] == std.fs.path.sep;
+    if (!ok) {
+        allocator.free(cand_real);
+        return null;
+    }
+    return cand_real;
+}
+
+/// Boolean face of `resolveWithin`, kept as the single containment predicate
+/// so no second copy of the prefix arithmetic can drift from it.
+fn resolvedPathWithin(allocator: std.mem.Allocator, candidate: []const u8, root: []const u8) bool {
+    const p = resolveWithin(allocator, candidate, root) orelse return false;
+    allocator.free(p);
+    return true;
+}
+
+/// Read an already-resolved share path without ever following a symlink, and
+/// only when it is a regular file.
+///
+/// `resolveWithin` proves a path was inside the shares directory AT THAT
+/// INSTANT. Handing that verdict to `readFileAlloc(share_path)` re-walks the
+/// *unresolved* name, so between the two lookups anything that can write into
+/// `~/.zcode/shares` can replace `demo.json` with a symlink to `~/.ssh/id_rsa`
+/// and the daemon serves the secret -- the classic TOCTOU that makes a
+/// containment check decorative. Two things close it:
+///
+///   * we open `resolved` (the realpath output, which by construction contains
+///     no symlink components) rather than the caller's name, and
+///   * `O_NOFOLLOW` makes the open FAIL if the final component became a
+///     symlink after the resolve, instead of silently following it.
+///
+/// `O_NONBLOCK` + the `.file` kind check are for the other entry types an
+/// attacker can plant: opening a FIFO read-only blocks until a writer appears,
+/// which would wedge the connection worker forever, and a directory produced
+/// an opaque EISDIR from inside the reader.
+///
+/// Reads use pread (`FileReader`), which is unaffected by `O_NONBLOCK` on a
+/// regular file, so the flag costs nothing once the kind check has passed.
+fn openShareNoFollow(allocator: std.mem.Allocator, resolved: []const u8, limit: usize) ![]u8 {
+    const flags: std.posix.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true };
+    const fd = try std_io.openFlagsAlloc(allocator, resolved, flags, 0);
+    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer file.close(rt.io);
+
+    const st = try file.stat(rt.io);
+    // Directories, FIFOs, devices and sockets are not shares.
+    if (st.kind != .file) return error.NotAShareFile;
+    if (st.size > limit) return error.StreamTooLong;
+
+    const size: usize = @intCast(st.size);
+    const buf = try allocator.alloc(u8, size);
+    errdefer allocator.free(buf);
+    var reader = std_io.fileReader(file);
+    var got: usize = 0;
+    // The reader can short-read; loop until EOF or full. It tracks the
+    // offset across calls (a fresh pread at 0 would spin forever -- see
+    // CLAUDE.md's 0.16 gotchas).
+    while (got < buf.len) {
+        const n = try reader.read(buf[got..]);
+        if (n == 0) break;
+        got += n;
+    }
+    if (got == buf.len) return buf;
+    return allocator.realloc(buf, got);
 }
 
 const testing = std.testing;
+const test_helpers = @import("core/test_helpers.zig");
+
+test "peerAddress reports the real peer, not the hardcoded 0.0.0.0" {
+    // Regression: `clientWorker` built the per-IP bucket key from a literal
+    // 0.0.0.0, so every client shared one bucket and the "per IP" half of
+    // the limiter was indistinguishable from the global one. The key must
+    // come from the kernel.
+    rt.installForTest();
+
+    const listen_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var server = listen_addr.listen(rt.io, .{ .reuse_address = true }) catch return;
+    defer server.deinit(rt.io);
+
+    var addr_buf: std.posix.sockaddr.storage = undefined;
+    var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+    if (std.c.getsockname(server.socket.handle, @ptrCast(&addr_buf), &addr_len) != 0) return;
+    const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&addr_buf));
+    const bound_port: u16 = std.mem.bigToNative(u16, sin.port);
+
+    const connect_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = bound_port } };
+    var client = connect_addr.connect(rt.io, .{ .mode = .stream }) catch return;
+    defer client.close(rt.io);
+
+    const accepted = try server.accept(rt.io);
+    defer accepted.close(rt.io);
+
+    const peer = peerAddress(accepted.socket.handle) orelse return error.TestFailed;
+    var peer_buf: [64]u8 = undefined;
+    const key = formatPeerKey(peer, &peer_buf);
+    try testing.expectEqualStrings("127.0.0.1", key);
+    // The old constant produced this for every client on earth.
+    try testing.expect(!std.mem.eql(u8, "0.0.0.0", key));
+}
+
+test "the per-IP limiter keeps distinct peers in distinct buckets" {
+    // The companion to the test above: with a constant key this assertion
+    // held trivially for one bucket and the second peer inherited the
+    // first's drained tokens.
+    var limiter = rate_limit.RateLimiterMap.init(testing.allocator, 2.0, 0.0, 8);
+    defer limiter.deinit();
+
+    try testing.expect(limiter.tryAcquire("10.0.0.1"));
+    try testing.expect(limiter.tryAcquire("10.0.0.1"));
+    // First peer is drained...
+    try testing.expect(!limiter.tryAcquire("10.0.0.1"));
+    // ...and must not have spent the second peer's budget.
+    try testing.expect(limiter.tryAcquire("10.0.0.2"));
+}
+
+test "resolvedPathWithin rejects a symlink that escapes the shares dir" {
+    // Regression: the containment check duped both paths and compared the
+    // copies, resolving nothing. A symlink planted in the shares dir was
+    // therefore served on the FIRST request -- no race needed.
+    rt.installForTest();
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "good.json", .data = "{}" });
+    const good = try std.fs.path.join(allocator, &.{ root, "good.json" });
+    defer allocator.free(good);
+    try testing.expect(resolvedPathWithin(allocator, good, root));
+
+    // A missing file fails closed.
+    const missing = try std.fs.path.join(allocator, &.{ root, "nope.json" });
+    defer allocator.free(missing);
+    try testing.expect(!resolvedPathWithin(allocator, missing, root));
+
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    const outside_dir = try test_helpers.tmpDirCwd(allocator, &outside);
+    defer allocator.free(outside_dir);
+    try outside.dir.writeFile(rt.io, .{ .sub_path = "secret", .data = "id_rsa" });
+    const secret = try std.fs.path.join(allocator, &.{ outside_dir, "secret" });
+    defer allocator.free(secret);
+
+    tmp.dir.symLink(rt.io, secret, "escape.json", .{}) catch |err| switch (err) {
+        // A filesystem without symlinks cannot host the attack either.
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => return,
+        else => return err,
+    };
+    const escape = try std.fs.path.join(allocator, &.{ root, "escape.json" });
+    defer allocator.free(escape);
+    try testing.expect(!resolvedPathWithin(allocator, escape, root));
+}
+
+test "openShareNoFollow refuses symlinks and non-files, reads real shares" {
+    rt.installForTest();
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "good.json", .data = "{\"ok\":true}" });
+    const good = try std.fs.path.join(allocator, &.{ root, "good.json" });
+    defer allocator.free(good);
+
+    // The happy path still returns the exact bytes readFileAlloc used to.
+    const body = try openShareNoFollow(allocator, good, 8 * 1024 * 1024);
+    defer allocator.free(body);
+    try testing.expectEqualStrings("{\"ok\":true}", body);
+
+    // Oversized shares are rejected before the allocation, not after.
+    try testing.expectError(error.StreamTooLong, openShareNoFollow(allocator, good, 4));
+
+    // A zero-byte share is a real (if useless) file, not an error: the
+    // alloc(0) / no-read / realloc-to-0 path must not trip the allocator.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "empty.json", .data = "" });
+    const empty = try std.fs.path.join(allocator, &.{ root, "empty.json" });
+    defer allocator.free(empty);
+    const empty_body = try openShareNoFollow(allocator, empty, 8 * 1024 * 1024);
+    defer allocator.free(empty_body);
+    try testing.expectEqual(@as(usize, 0), empty_body.len);
+
+    // A directory inside the shares dir passes `resolveWithin` (it really is
+    // contained) but is not a share; without the kind check the read would
+    // surface an opaque EISDIR from deep inside the reader.
+    try tmp.dir.createDirPath(rt.io, "adir");
+    const dir_path = try std.fs.path.join(allocator, &.{ root, "adir" });
+    defer allocator.free(dir_path);
+    try testing.expectError(error.NotAShareFile, openShareNoFollow(allocator, dir_path, 8 * 1024 * 1024));
+
+    // The TOCTOU case: the name resolved fine a moment ago, and only then
+    // was it swapped for a symlink pointing outside. O_NOFOLLOW must fail
+    // the open rather than serve the target.
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    const outside_dir = try test_helpers.tmpDirCwd(allocator, &outside);
+    defer allocator.free(outside_dir);
+    try outside.dir.writeFile(rt.io, .{ .sub_path = "secret", .data = "id_rsa" });
+    const secret = try std.fs.path.join(allocator, &.{ outside_dir, "secret" });
+    defer allocator.free(secret);
+
+    tmp.dir.symLink(rt.io, secret, "swapped.json", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => return,
+        else => return err,
+    };
+    const swapped = try std.fs.path.join(allocator, &.{ root, "swapped.json" });
+    defer allocator.free(swapped);
+    // Note the argument: this is the *pre-resolution* name, i.e. exactly
+    // what the old code passed to readFileAlloc after the check had passed
+    // on a then-regular file. It must not resolve through the symlink.
+    try testing.expectError(error.OpenFailed, openShareNoFollow(allocator, swapped, 8 * 1024 * 1024));
+}
 
 test "requestTarget parses target" {
     const target = requestTarget("GET /share/demo.json?token=abc HTTP/1.1\r\nHost: localhost\r\n\r\n") orelse return error.TestFailed;

@@ -182,7 +182,7 @@ const ManagedPin = struct {
     fn set(allocator: std.mem.Allocator, path: []const u8) !ManagedPin {
         const env = @import("env.zig");
         const prev = env.getOwned(allocator, "ZCODE_MANAGED_CONFIG") catch null;
-        const path_z = try allocator.dupeZ(u8, path);
+        const path_z = try allocator.dupeSentinel(u8, path, 0);
         defer allocator.free(path_z);
         _ = setenv("ZCODE_MANAGED_CONFIG", path_z, 1);
         return .{ .prev = prev };
@@ -190,7 +190,7 @@ const ManagedPin = struct {
 
     fn deinit(self: *ManagedPin, allocator: std.mem.Allocator) void {
         if (self.prev) |p| {
-            const z = allocator.dupeZ(u8, p) catch null;
+            const z = allocator.dupeSentinel(u8, p, 0) catch null;
             if (z) |zz| {
                 _ = setenv("ZCODE_MANAGED_CONFIG", zz, 1);
                 allocator.free(zz);

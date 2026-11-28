@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("../core/comptime_str.zig");
 const std_io = @import("../core/std_io.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const removed_commands = @import("../core/removed_commands.zig");
@@ -86,6 +87,7 @@ const input_and_keys = [_]HelpEntry{
     .{ .usage = "Ctrl+X M / F / G / T / P / B", .desc = "Leader actions: model, files, search, tasks, theme, density" },
     .{ .usage = "Tab Tab", .desc = "Toggle clean/full density when no picker or completion is active" },
     .{ .usage = "Shift+Enter", .desc = "Insert newline (multiline compose)" },
+    .{ .usage = "Ctrl+J", .desc = "Insert newline -- works in every terminal with no setup" },
     .{ .usage = "Shift+Tab", .desc = "Cycle mode: execution / planning / brainstorm" },
     .{ .usage = "Tab", .desc = "Autocomplete slash commands and @file references (fullscreen)" },
     .{ .usage = "Ctrl+R", .desc = "Search previous prompts for the current workspace (fullscreen)" },
@@ -262,7 +264,6 @@ const updates_and_feedback = [_]HelpEntry{
     .{ .usage = "/changelog", .desc = "Show the project changelog" },
     .{ .usage = "/feedback", .desc = "Send feedback to the maintainers" },
     .{ .usage = "/issue [title]", .desc = "Open a GitHub issue for the project", .is_hidden = true },
-    .{ .usage = "/stickers", .desc = "Open the stickers redemption page" },
 };
 
 pub const GROUPS = [_]HelpGroup{
@@ -285,6 +286,62 @@ pub const HelpView = enum {
     overview,
     keys,
     commands,
+};
+
+/// repl-slash-03: every built-in slash command name (leading `/` included,
+/// alternate spellings expanded) that the `/help` catalog lists, derived at
+/// comptime from `GROUPS` -- the same table `/help` renders.
+///
+/// The "/" autocomplete menu used to read a separate hand-maintained literal
+/// (`repl_input.slash_autocomplete_commands`) that had drifted ~36 commands
+/// behind the dispatcher: `/clear`, `/doctor`, `/usage`, `/permissions`,
+/// `/rewind`, `/export` and friends all worked when typed but were invisible
+/// in the menu. Deriving the builtin half from the help table means a command
+/// can only be undiscoverable if it is also undocumented.
+///
+/// `is_hidden` entries ARE included: per `HelpEntry.is_hidden`'s own contract
+/// that flag gates only the printed `/help` catalog and the model-facing
+/// command list, while the commands stay fully dispatchable -- and a typing
+/// aid for something you can type is exactly where a dispatchable command
+/// belongs. Rows whose usage is not a slash command (keyboard shortcuts like
+/// "Ctrl+X H") are skipped by `parseUsage` returning an empty name.
+pub const builtin_slash_names: []const []const u8 = blk: {
+    @setEvalBranchQuota(200_000);
+    var buf: [GROUPS.len * 64][]const u8 = undefined;
+    var n: usize = 0;
+
+    for (GROUPS) |group| {
+        for (group.entries) |entry| {
+            const parsed = parseUsage(entry.usage);
+            if (parsed.name.len == 0) continue;
+
+            var spellings: [1 + parsed.aliases.len][]const u8 = undefined;
+            var spelling_count: usize = 1;
+            spellings[0] = parsed.name;
+            for (0..parsed.alias_count) |i| {
+                spellings[spelling_count] = parsed.aliases[i];
+                spelling_count += 1;
+            }
+
+            for (spellings[0..spelling_count]) |bare| {
+                if (bare.len == 0) continue;
+                const with_slash = "/" ++ bare;
+                var already = false;
+                for (buf[0..n]) |seen| {
+                    if (std.mem.eql(u8, seen, with_slash)) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (already) continue;
+                buf[n] = with_slash;
+                n += 1;
+            }
+        }
+    }
+
+    const final = buf[0..n].*;
+    break :blk &final;
 };
 
 const overview_start_work = [_]HelpEntry{
@@ -362,10 +419,10 @@ fn writeHelpHeader(writer: anytype, use_color: bool, title: []const u8, subtitle
             subtitle,
             ANSI_RESET,
         });
-        try writer.print("  {s}" ++ ("\xe2\x94\x80" ** 28) ++ "{s}\n", .{ ANSI_BRAND_ACCENT_DIM, ANSI_RESET });
+        try writer.print("  {s}" ++ (comptime_str.repeat("\xe2\x94\x80", 28)) ++ "{s}\n", .{ ANSI_BRAND_ACCENT_DIM, ANSI_RESET });
     } else {
         try writer.print("\n{s} -- {s}\n", .{ title, subtitle });
-        try writer.writeAll("  " ++ ("-" ** 28) ++ "\n");
+        try writer.writeAll("  " ++ (comptime_str.repeat("-", 28)) ++ "\n");
     }
 }
 
@@ -732,7 +789,10 @@ fn parseUsage(usage: []const u8) ParsedUsage {
     var result = ParsedUsage{ .name = "" };
     if (usage.len == 0 or usage[0] != '/') return result;
 
-    var rest = usage[1..];
+    // Explicitly a slice, not whatever pointer-to-array type a comptime-known
+    // `usage` would infer: `builtin_slash_names` calls this at comptime, and
+    // an inferred `*const [N]u8` cannot be reassigned to a different length.
+    var rest: []const u8 = usage[1..];
     const primary_end = commandTokenEnd(rest);
     result.name = rest[0..primary_end];
     rest = rest[primary_end..];
@@ -861,7 +921,7 @@ pub fn helpOverlayGeneralLines() []const HelpOverlayLine {
         .{ .text = "  ? on empty prompt    Open the shortcuts panel" },
         .{ .text = "  Ctrl+X H             Open the command palette" },
         .{ .text = "  Tab                  Autocomplete commands and paths" },
-        .{ .text = "  Shift+Enter          Insert a newline" },
+        .{ .text = "  Shift+Enter          Insert a newline (Ctrl+J in any terminal)" },
         .{ .text = "  Shift+Tab            Cycle mode (execution / planning / brainstorm)" },
         .{ .text = "  Ctrl+C twice         Exit" },
         .{ .text = "" },
@@ -1006,6 +1066,31 @@ test "help plaintext opens with the app description and closes with a docs link"
     try testing.expect(std.mem.indexOf(u8, plaintext, "https://github.com/Softorize/zcode") != null);
     // The description names zcode, never Claude Code / Anthropic.
     try testing.expect(std.mem.indexOf(u8, plaintext, "Claude") == null);
+}
+
+test "no advertised slash command carries another vendor's branding" {
+    // Regression guard for docs-oss-12. `/stickers` used to sit in the
+    // "Updates & feedback" group and open https://www.stickermule.com/claudecode
+    // -- a competing product's merch page -- from zcode's own help catalogue.
+    // The command is gone; this keeps a similarly-branded one from landing in
+    // the advertised surface by accident. Dispatchable-but-unadvertised
+    // commands are deliberately out of scope here: this asserts on what the
+    // help screen offers users.
+    const banned = [_][]const u8{ "sticker", "claude", "anthropic" };
+    for (GROUPS) |group| {
+        for (group.entries) |entry| {
+            for (banned) |needle| {
+                if (std.ascii.findIgnoreCase(entry.usage, needle) != null) {
+                    std.debug.print("help entry usage carries banned branding: {s}\n", .{entry.usage});
+                    return error.BrandedHelpEntry;
+                }
+                if (std.ascii.findIgnoreCase(entry.desc, needle) != null) {
+                    std.debug.print("help entry desc carries banned branding: {s}\n", .{entry.usage});
+                    return error.BrandedHelpEntry;
+                }
+            }
+        }
+    }
 }
 
 test "help groups cover core commands" {

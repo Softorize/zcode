@@ -139,6 +139,22 @@ pub const Config = struct {
     preferred_notif_channel: []u8,
     output_style: []u8,
     append_system_prompt: []u8,
+    /// Optional hard cap on how many conversation turns reach the model.
+    /// 0 (the default) means "no turn-count cap": the history window is
+    /// driven by the token budget in `prompt_helpers.historyWindowStart`
+    /// instead. A turn count is the wrong primitive on its own -- tool
+    /// results are history turns, so one agentic round of a dozen tool
+    /// calls used to exhaust the old flat default of 24 and silently drop
+    /// the earlier conversation while the context window sat nearly empty.
+    /// Set a non-zero value only to deliberately keep the prompt shorter
+    /// than the budget allows.
+    ///
+    /// sessions-memory-01: that token budget is what is LEFT of
+    /// `BudgetPlan.input_budget` once the non-history parts of the request
+    /// (system policy, tool schemas, instruction files, working context) have
+    /// been measured, capped at `prompt_engine.HISTORY_BUDGET_PERCENT`. So a
+    /// small `model_context_window` shrinks the conversation window instead of
+    /// over-committing the request and taking a provider 413.
     max_history_turns: usize,
     /// Time-based (cache-staleness) microcompaction (compaction-10). When
     /// enabled, an aggressive tool-result clear fires once the gap since the
@@ -162,9 +178,12 @@ pub const Config = struct {
     /// token-count auto-compaction target ("auto", or a raw/shorthand count
     /// like "500k" / 200000), overriding the percentage-based default
     /// threshold. 0 means "auto" (unset; the existing percent-based default
-    /// in `types.BudgetPlan.CompactionThresholds` applies). Round-trippable;
-    /// not yet threaded into the live compaction-trigger math (a separate,
-    /// larger wiring across agent_history.zig/compaction.zig).
+    /// in `types.BudgetPlan.CompactionThresholds` applies). Honoured by the
+    /// live trigger: `prompt_engine.build` feeds it to
+    /// `autocompact_threshold.effectiveContextWindow` and folds the resulting
+    /// buffer threshold into the percentage gate via
+    /// `prompt_engine.reconciledCompactPercent`. `--autocompact` (which sets
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`) overrides this value for the run.
     auto_compact_window: u32 = 0,
     /// repl-ux-missed-128/130: settings.json `autoCompactEnabled` (default
     /// true) -- whether auto-compaction is allowed to fire at all. Round-
@@ -172,10 +191,12 @@ pub const Config = struct {
     /// the proactive "Context low" footer warning (repl_render.zig) to
     /// pick the reference's "auto-compact is off · /config to turn it on"
     /// wording instead of suggesting `/compact` when it will not
-    /// self-trigger. Like `auto_compact_window` above, NOT YET threaded
-    /// into the live compaction-trigger math itself (reactive_compaction.zig/
-    /// compaction.zig, outside this package) -- setting it false today
-    /// changes the warning's wording, not whether compaction still fires.
+    /// self-trigger. Honoured by the live trigger: when false,
+    /// `prompt_engine.build` takes `compaction.withoutCompaction` instead of
+    /// `maybeCompact`, so the per-turn auto path really does not fire. It
+    /// does NOT disable the explicit `/compact` command, the model-initiated
+    /// compact control action, or the reactive 413 recovery -- none of those
+    /// are "auto-compaction" in the sense this setting names.
     auto_compact_enabled: bool = true,
     /// config-layout-17: settings.json `includeCoAuthoredBy` (default true).
     /// Gates the `Co-Authored-By: zcode <noreply@zcode.dev>` trailer
@@ -534,7 +555,7 @@ pub const Config = struct {
             .preferred_notif_channel = try allocator.dupe(u8, "auto"),
             .output_style = try allocator.dupe(u8, "default"),
             .append_system_prompt = try allocator.dupe(u8, ""),
-            .max_history_turns = 24,
+            .max_history_turns = 0,
             .max_tool_rounds = 30,
             .tool_output_artifact_threshold_bytes = @import("tool_artifacts.zig").DEFAULT_THRESHOLD_BYTES,
             .mcp_tool_bridge_enabled = true,
@@ -696,7 +717,10 @@ pub const Config = struct {
         if (self.reserved_output_tokens > self.model_context_window) return error.InvalidReservedOutput;
         if (self.reserved_reasoning_tokens > self.model_context_window) return error.InvalidReservedReasoning;
         if (self.reserved_output_tokens + self.reserved_reasoning_tokens > self.model_context_window) return error.InvalidReservedOutput;
-        if (self.max_history_turns == 0) return error.InvalidMaxHistoryTurns;
+        // max_history_turns = 0 is valid and is the default: it means "no
+        // turn-count cap, the token budget is the window" (see
+        // prompt_helpers.historyWindowStart). Rejecting 0 used to make the
+        // flat 24-turn cap impossible to opt out of.
         if (self.max_tool_rounds == 0) return error.InvalidMaxToolRounds;
         if (self.instruction_file_cap_bytes == 0) return error.InvalidInstructionFileCap;
         if (self.provider_timeout_ms == 0) return error.InvalidProviderTimeout;
@@ -913,29 +937,31 @@ pub const Config = struct {
 
         var last_group: []const u8 = "";
         for (groups) |group| {
-            inline for (@typeInfo(Config).@"struct".fields) |field| {
-                if (std.mem.startsWith(u8, field.name, group.prefix)) {
+            const info = @typeInfo(Config).@"struct";
+            inline for (info.field_names, info.field_types) |field_name, field_type| {
+                if (std.mem.startsWith(u8, field_name, group.prefix)) {
                     if (!std.mem.eql(u8, last_group, group.label)) {
                         if (last_group.len > 0) try w.writeByte('\n');
                         try w.print("# {s}\n", .{group.label});
                         last_group = group.label;
                     }
-                    try writeFieldLine(w, self, field.name, field.type);
+                    try writeFieldLine(w, self, field_name, field_type);
                 }
             }
         }
 
         // Catch fields not matched by any group prefix
-        inline for (@typeInfo(Config).@"struct".fields) |field| {
+        const all_info = @typeInfo(Config).@"struct";
+        inline for (all_info.field_names, all_info.field_types) |field_name, field_type| {
             var matched = false;
             for (groups) |group| {
-                if (std.mem.startsWith(u8, field.name, group.prefix)) {
+                if (std.mem.startsWith(u8, field_name, group.prefix)) {
                     matched = true;
                     break;
                 }
             }
             if (!matched) {
-                try writeFieldLine(w, self, field.name, field.type);
+                try writeFieldLine(w, self, field_name, field_type);
             }
         }
 
@@ -963,35 +989,36 @@ pub const Config = struct {
     /// Look up a single config field by name and return its value as a string.
     /// Returns null if the field name is not recognized.
     pub fn getFieldValue(self: *const Config, allocator: std.mem.Allocator, key: []const u8) !?[]u8 {
-        inline for (@typeInfo(Config).@"struct".fields) |field| {
-            if (std.mem.eql(u8, key, field.name)) {
-                const is_sensitive = std.mem.indexOf(u8, field.name, "api_key") != null or
-                    std.mem.indexOf(u8, field.name, "token") != null or
-                    std.mem.indexOf(u8, field.name, "secret") != null;
-                if (field.type == []u8) {
-                    const val = @field(self, field.name);
+        const info = @typeInfo(Config).@"struct";
+        inline for (info.field_names, info.field_types) |fname, ftype| {
+            if (std.mem.eql(u8, key, fname)) {
+                const is_sensitive = std.mem.indexOf(u8, fname, "api_key") != null or
+                    std.mem.indexOf(u8, fname, "token") != null or
+                    std.mem.indexOf(u8, fname, "secret") != null;
+                if (ftype == []u8) {
+                    const val = @field(self, fname);
                     if (is_sensitive and val.len > 0) return try allocator.dupe(u8, "***");
                     return try allocator.dupe(u8, if (val.len == 0) "(empty)" else val);
-                } else if (field.type == bool) {
-                    return try std.fmt.allocPrint(allocator, "{}", .{@field(self, field.name)});
-                } else if (field.type == ?bool) {
+                } else if (ftype == bool) {
+                    return try std.fmt.allocPrint(allocator, "{}", .{@field(self, fname)});
+                } else if (ftype == ?bool) {
                     // Tri-state config field (e.g. auto_memory_enabled): show
                     // the user's explicit choice, or "(unset)" when null so a
                     // "default applies" state reads differently from false.
-                    const v = @field(self, field.name);
+                    const v = @field(self, fname);
                     return try allocator.dupe(u8, if (v) |b| (if (b) "true" else "false") else "(unset)");
-                } else if (field.type == ?usize) {
+                } else if (ftype == ?usize) {
                     // Optional numeric config field (e.g.
                     // telemetry_cardinality_limit): "(unset)" when null so an
                     // unbounded default reads differently from an explicit 0.
-                    const v = @field(self, field.name);
+                    const v = @field(self, fname);
                     return if (v) |n| try std.fmt.allocPrint(allocator, "{d}", .{n}) else try allocator.dupe(u8, "(unset)");
-                } else if (field.type == ?[]const []const u8) {
+                } else if (ftype == ?[]const []const u8) {
                     // Optional string-list config field (e.g.
                     // telemetry_attribute_allowlist): render as a comma-joined
                     // list, or "(unset)" when null so "no allowlist" reads
                     // differently from "empty allowlist".
-                    const v = @field(self, field.name) orelse return try allocator.dupe(u8, "(unset)");
+                    const v = @field(self, fname) orelse return try allocator.dupe(u8, "(unset)");
                     var buf: std.ArrayListUnmanaged(u8) = .empty;
                     defer buf.deinit(allocator);
                     for (v, 0..) |item, i| {
@@ -999,10 +1026,10 @@ pub const Config = struct {
                         try buf.appendSlice(allocator, item);
                     }
                     return try buf.toOwnedSlice(allocator);
-                } else if (field.type == std.array_list.Managed(EnvPair)) {
+                } else if (ftype == std.array_list.Managed(EnvPair)) {
                     // Settings-sourced env (settings-02): render as a
                     // comma-joined NAME=value list, or "(empty)" when none.
-                    const list = @field(self, field.name);
+                    const list = @field(self, fname);
                     if (list.items.len == 0) return try allocator.dupe(u8, "(empty)");
                     var buf: std.ArrayListUnmanaged(u8) = .empty;
                     defer buf.deinit(allocator);
@@ -1014,7 +1041,7 @@ pub const Config = struct {
                     }
                     return try buf.toOwnedSlice(allocator);
                 } else {
-                    return try std.fmt.allocPrint(allocator, "{d}", .{@field(self, field.name)});
+                    return try std.fmt.allocPrint(allocator, "{d}", .{@field(self, fname)});
                 }
             }
         }

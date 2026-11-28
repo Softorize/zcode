@@ -488,6 +488,14 @@ pub const ModelResponse = struct {
     text: []const u8,
     usage_input_tokens: usize,
     usage_output_tokens: usize,
+    /// Anthropic prompt-cache accounting, straight off the response's `usage`
+    /// object (`cache_read_input_tokens` / `cache_creation_input_tokens`).
+    /// `usage_input_tokens` EXCLUDES both, and they bill at different rates
+    /// (0.1x for a read, 1.25x for a write), so cost tracking that ignores them
+    /// understates a long cached session by the entire cache-write premium.
+    /// Zero for providers that report no cache usage.
+    usage_cache_read_tokens: usize = 0,
+    usage_cache_creation_tokens: usize = 0,
     /// JSON string of native tool_calls from the API response (OpenAI format).
     /// Empty string if the model returned no native tool calls.
     tool_calls_json: []const u8 = "",
@@ -502,12 +510,26 @@ pub const ModelResponse = struct {
     reasoning_text: []const u8 = "",
 };
 
+/// How a credential is presented to the provider. Anthropic accepts either an
+/// API key in `x-api-key` or an OAuth/gateway bearer token in `Authorization`;
+/// which one is correct depends on where the credential came from, not on the
+/// provider, so it travels with the credential.
+pub const AuthScheme = enum {
+    /// `x-api-key: <key>` (Anthropic) or whatever the adapter's native key
+    /// header is. The default for every provider.
+    api_key,
+    /// `Authorization: Bearer <token>`. Set when the credential is a
+    /// short-lived token from ANTHROPIC_AUTH_TOKEN or a gateway.
+    bearer,
+};
+
 pub const ProviderConfig = struct {
     name: []const u8,
     api_key: ?[]const u8,
     base_url: ?[]const u8,
     timeout_ms: u32 = 60_000,
     retry_count: u8 = 2,
+    auth_scheme: AuthScheme = .api_key,
 };
 
 pub const ProviderAdapter = struct {

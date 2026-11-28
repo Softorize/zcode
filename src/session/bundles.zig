@@ -31,6 +31,14 @@ pub const CheckpointEntry = struct {
     label: []u8,
     path: []u8,
     created_ts: i64,
+    /// repl-slash-05: index, in the session's history, of the user prompt this
+    /// checkpoint was taken for -- i.e. the workspace as it was BEFORE that
+    /// prompt was answered. `null` for a checkpoint written before this field
+    /// existed, or by a path that has no history position (a `share` bundle,
+    /// the pre-restore backup). `/rewind`'s code-restore resolves the picked
+    /// prompt against this; without it, it could only restore the newest
+    /// checkpoint and claim success.
+    history_index: ?usize = null,
 
     pub fn deinit(self: *CheckpointEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -43,6 +51,11 @@ pub const UndoResult = struct {
     checkpoint_id: []u8,
     session_id: []u8,
     backup_checkpoint_id: ?[]u8 = null,
+    /// repl-slash-05: false when the chosen checkpoint carries no workspace
+    /// capture, so the conversation was restored but the working tree was
+    /// left exactly as it was. Callers must not describe that as a code
+    /// restore.
+    workspace_restored: bool = true,
 
     pub fn deinit(self: *UndoResult, allocator: std.mem.Allocator) void {
         allocator.free(self.checkpoint_id);
@@ -125,6 +138,7 @@ const BundleMetadata = struct {
     id: []u8,
     label: []u8,
     created_ts: i64,
+    history_index: ?usize = null,
 };
 
 pub fn saveCheckpoint(
@@ -134,7 +148,23 @@ pub fn saveCheckpoint(
     session_id: []const u8,
     label: ?[]const u8,
 ) !SavedBundle {
-    return writeBundle(allocator, store, session_id, label, .checkpoint, cwd);
+    return writeBundle(allocator, store, session_id, label, .checkpoint, cwd, null);
+}
+
+/// repl-slash-05: `saveCheckpoint` plus the history position the checkpoint
+/// belongs to. Callers that know which user prompt they are snapshotting for
+/// (the automatic pre-edit path, and `/session checkpoint`, which snapshots
+/// the conversation as it stands) use this so `/rewind` can resolve a picked
+/// prompt to the right restore point.
+pub fn saveCheckpointAt(
+    allocator: std.mem.Allocator,
+    store: *store_mod.Store,
+    cwd: []const u8,
+    session_id: []const u8,
+    label: ?[]const u8,
+    history_index: usize,
+) !SavedBundle {
+    return writeBundle(allocator, store, session_id, label, .checkpoint, cwd, history_index);
 }
 
 pub fn shareSession(
@@ -143,7 +173,7 @@ pub fn shareSession(
     session_id: []const u8,
     label: ?[]const u8,
 ) !SavedBundle {
-    return writeBundle(allocator, store, session_id, label, .share, null);
+    return writeBundle(allocator, store, session_id, label, .share, null, null);
 }
 
 pub fn listCheckpointsForStore(
@@ -193,7 +223,14 @@ pub fn undoToCheckpoint(
     var backup = try saveCheckpoint(allocator, store, cwd, session_id, "pre-restore");
     defer backup.deinit(allocator);
 
-    try restoreCheckpointWorkspace(allocator, cwd, chosen.path);
+    // repl-slash-05: a checkpoint with no workspace capture still restores the
+    // conversation, but the caller is told the tree was untouched rather than
+    // being left to assume otherwise.
+    var workspace_restored = true;
+    restoreCheckpointWorkspace(allocator, cwd, chosen.path) catch |err| switch (err) {
+        error.CheckpointWorkspaceMissing => workspace_restored = false,
+        else => return err,
+    };
 
     const restored_session = try importBundleFile(allocator, store, chosen.path);
     errdefer allocator.free(restored_session);
@@ -204,6 +241,7 @@ pub fn undoToCheckpoint(
         .checkpoint_id = checkpoint_id_copy,
         .session_id = restored_session,
         .backup_checkpoint_id = backup_id_copy,
+        .workspace_restored = workspace_restored,
     };
 }
 
@@ -262,6 +300,70 @@ pub fn freeCheckpointEntries(allocator: std.mem.Allocator, entries: []Checkpoint
     allocator.free(entries);
 }
 
+/// True when at least one of `entries` knows which prompt it belongs to.
+///
+/// This is the signal `/rewind` uses to tell "this session has no positioned
+/// checkpoints, so restoring the newest one is the best we can offer" apart
+/// from "this session does have them, and none covers the prompt you picked,
+/// so there is nothing honest to restore".
+pub fn hasIndexedCheckpoint(entries: []const CheckpointEntry) bool {
+    for (entries) |entry| {
+        if (entry.history_index != null) return true;
+    }
+    return false;
+}
+
+/// The newest checkpoint whose recorded history position is at or before
+/// `history_index` -- i.e. the latest snapshot of the workspace that predates
+/// the selected prompt. `entries` is in newest-first order (see
+/// `lessRecentFirst`), so the first match is also the newest match. Returns
+/// null when no positioned checkpoint covers the selection.
+pub fn findCheckpointAtOrBefore(entries: []const CheckpointEntry, history_index: usize) ?CheckpointEntry {
+    var best: ?CheckpointEntry = null;
+    for (entries) |entry| {
+        const idx = entry.history_index orelse continue;
+        if (idx > history_index) continue;
+        // Strictly greater, so on a tie the earliest entry seen wins -- and
+        // `entries` is newest-first, which makes that the newest checkpoint
+        // at that position.
+        if (best == null or idx > best.?.history_index.?) best = entry;
+    }
+    return best;
+}
+
+/// Delete one checkpoint bundle and the workspace capture beside it.
+pub fn deleteCheckpointBundle(allocator: std.mem.Allocator, bundle_path: []const u8) !void {
+    const workspace_dir = try checkpointWorkspaceDir(allocator, bundle_path);
+    defer allocator.free(workspace_dir);
+    std.Io.Dir.cwd().deleteTree(rt.io, workspace_dir) catch {};
+    std.Io.Dir.cwd().deleteFile(rt.io, bundle_path) catch {};
+}
+
+/// sessions-memory-06: keep automatic checkpointing bounded. Deletes the
+/// oldest checkpoints carrying `label` until at most `keep` remain. Only
+/// matching labels are considered, so a user's hand-made checkpoints are never
+/// pruned by the automatic path.
+pub fn pruneAutoCheckpoints(
+    allocator: std.mem.Allocator,
+    store: *store_mod.Store,
+    session_id: []const u8,
+    label: []const u8,
+    keep: usize,
+) !void {
+    const entries = try listCheckpointsForStore(allocator, store, session_id);
+    defer freeCheckpointEntries(allocator, entries);
+
+    // `entries` is newest-first, so everything past index `keep` among the
+    // matching labels is surplus.
+    var seen: usize = 0;
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.label, label)) continue;
+        seen += 1;
+        if (seen <= keep) continue;
+        deleteCheckpointBundle(allocator, entry.path) catch {};
+    }
+}
+
 fn listCheckpointsWithStoreRoot(
     allocator: std.mem.Allocator,
     store: ?*store_mod.Store,
@@ -303,6 +405,7 @@ fn listCheckpointsWithStoreRoot(
             .label = meta.label,
             .path = path,
             .created_ts = meta.created_ts,
+            .history_index = meta.history_index,
         });
     }
 
@@ -317,6 +420,7 @@ fn writeBundle(
     label: ?[]const u8,
     kind: BundleKind,
     cwd: ?[]const u8,
+    history_index: ?usize,
 ) !SavedBundle {
     var loaded = try store.load(session_id);
     defer loaded.deinit(allocator);
@@ -339,7 +443,7 @@ fn writeBundle(
     const path = try std.fs.path.join(allocator, &.{ dir_path, file_name });
     errdefer allocator.free(path);
 
-    const bytes = try encodeBundle(allocator, session_id, final_label, kind, &loaded);
+    const bytes = try encodeBundle(allocator, session_id, final_label, kind, &loaded, history_index);
     defer allocator.free(bytes);
 
     // Atomic write: stage the bundle in a sibling .tmp file, fsync it,
@@ -349,7 +453,20 @@ fn writeBundle(
     try writeFileAtomic(allocator, path, bytes, 0o600);
 
     if (kind == .checkpoint and cwd != null) {
-        try captureCheckpointWorkspace(allocator, cwd.?, path);
+        // repl-slash-05 / sessions-memory-06: publish-or-remove. The bundle
+        // JSON is already on disk at this point, and a workspace capture can
+        // fail for perfectly ordinary reasons -- a non-git tree over the 64 MB
+        // cap, a `git diff --binary` over the 8 MB capture limit. Leaving the
+        // .json behind made that failure invisible: the checkpoint showed up
+        // as a positioned checkpoint, `/rewind` resolved to it,
+        // `restoreCheckpointWorkspace` found no state file and returned
+        // silently, and the user was told the tree had been restored while it
+        // was byte-identical. A checkpoint that cannot snapshot the workspace
+        // must not exist.
+        captureCheckpointWorkspace(allocator, cwd.?, path) catch |err| {
+            deleteCheckpointBundle(allocator, path) catch {};
+            return err;
+        };
     }
 
     return .{
@@ -365,6 +482,7 @@ fn encodeBundle(
     label: []const u8,
     kind: BundleKind,
     loaded: *const store_mod.LoadedSession,
+    history_index: ?usize,
 ) ![]u8 {
     const JsonTurn = struct {
         role: []const u8,
@@ -392,6 +510,8 @@ fn encodeBundle(
         .created_ts = clock.nowSeconds(),
         .source_session_id = session_id,
         .label = label,
+        // repl-slash-05: null for bundles with no history position.
+        .history_index = history_index,
         .conversation_summary = loaded.conversation_summary,
         .history = turns,
         .snapshot = .{
@@ -419,18 +539,24 @@ fn captureCheckpointWorkspace(allocator: std.mem.Allocator, cwd: []const u8, bun
     }
 }
 
+/// Roll the working tree back to `bundle_path`'s workspace capture.
+///
+/// repl-slash-05: returns `error.CheckpointWorkspaceMissing` when the
+/// checkpoint carries no capture at all (a bundle written before workspace
+/// capture existed), instead of returning silently. A silent return let every
+/// caller report a code restore that never happened.
 fn restoreCheckpointWorkspace(allocator: std.mem.Allocator, cwd: []const u8, bundle_path: []const u8) !void {
     const workspace_dir = try checkpointWorkspaceDir(allocator, bundle_path);
     defer allocator.free(workspace_dir);
 
     var state = loadWorkspaceState(allocator, workspace_dir) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return error.CheckpointWorkspaceMissing,
         else => return err,
     };
     defer state.deinit(allocator);
 
     switch (state.mode) {
-        .none => return,
+        .none => return error.CheckpointWorkspaceMissing,
         .git => try restoreGitWorkspace(allocator, cwd, workspace_dir, &state),
         .files => try restoreFileWorkspace(allocator, cwd, workspace_dir, &state),
     }
@@ -740,10 +866,18 @@ fn readBundleMetadata(allocator: std.mem.Allocator, path: []const u8) !BundleMet
     const id_copy = try allocator.dupe(u8, filenameStem(path));
     errdefer allocator.free(id_copy);
     const label_copy = try allocator.dupe(u8, getString(obj, "label") orelse "");
+    // repl-slash-05: absent (older bundle) or JSON null both read back as
+    // null, which the resolver treats as "no known history position".
+    const history_index: ?usize = blk: {
+        const raw = getInteger(obj, "history_index") orelse break :blk null;
+        if (raw < 0) break :blk null;
+        break :blk @intCast(raw);
+    };
     return .{
         .id = id_copy,
         .label = label_copy,
         .created_ts = getInteger(obj, "created_ts") orelse 0,
+        .history_index = history_index,
     };
 }
 
@@ -959,7 +1093,15 @@ fn storeBaseDir(allocator: std.mem.Allocator, store: ?*store_mod.Store) ![]u8 {
 fn buildBundleId(allocator: std.mem.Allocator, label: []const u8) ![]u8 {
     const slug = try slugify(allocator, label);
     defer allocator.free(slug);
-    return std.fmt.allocPrint(allocator, "{d}-{s}", .{ clock.nowSeconds(), slug });
+    // sessions-memory-06: the id used to be `{seconds}-{slug}`, which two
+    // checkpoints sharing a label within the same second collide on -- and
+    // the id is the FILE NAME, so the second one silently overwrote the
+    // first. That was tolerable while the only writers were two hand-typed
+    // commands; automatic per-turn checkpointing makes same-second pairs
+    // routine. The sub-second component keeps the leading seconds (so ids
+    // still sort chronologically as text) and makes the name unique.
+    const nanos: u64 = @intCast(@mod(clock.nowNanos(), std.time.ns_per_s));
+    return std.fmt.allocPrint(allocator, "{d}-{d:0>9}-{s}", .{ clock.nowSeconds(), nanos, slug });
 }
 
 fn slugify(allocator: std.mem.Allocator, label: []const u8) ![]u8 {
@@ -1228,7 +1370,13 @@ fn fileExists(path: []const u8) bool {
 }
 
 fn lessRecentFirst(_: void, a: CheckpointEntry, b: CheckpointEntry) bool {
-    return a.created_ts > b.created_ts;
+    if (a.created_ts != b.created_ts) return a.created_ts > b.created_ts;
+    // sessions-memory-06: `created_ts` is whole seconds, so automatic
+    // per-turn checkpoints frequently tie. Break the tie on the id, which
+    // carries a sub-second component and therefore sorts chronologically as
+    // text -- without this the "newest first" order the prune and the rewind
+    // resolver both rely on is not even deterministic.
+    return std.mem.order(u8, a.id, b.id) == .gt;
 }
 
 const testing = std.testing;
@@ -1399,4 +1547,266 @@ test "checkpoint restore works for non-git workspace" {
     try testing.expectEqualStrings("before\n", demo_bytes);
 
     try testing.expect(!fileExists(extra_abs));
+}
+
+/// Shared scaffolding for the repl-slash-05 / sessions-memory-06 tests: a
+/// throwaway non-git workspace plus a store, in a uniquely named temp root.
+const IndexedCheckpointFixture = struct {
+    root: []u8,
+    workspace: []u8,
+    sessions: []u8,
+    store: store_mod.Store,
+    session_id: []u8,
+
+    fn init(allocator: std.mem.Allocator, tag: []const u8) !IndexedCheckpointFixture {
+        const tmp_root = @import("../core/env.zig").getOwned(allocator, "TMPDIR") catch try allocator.dupe(u8, "/tmp");
+        defer allocator.free(tmp_root);
+        const unique = try std.fmt.allocPrint(allocator, "zcode-{s}-{d}", .{ tag, clock.nowNanos() });
+        defer allocator.free(unique);
+        const root = try std.fs.path.join(allocator, &.{ tmp_root, unique });
+        errdefer allocator.free(root);
+        const workspace = try std.fs.path.join(allocator, &.{ root, "workspace" });
+        errdefer allocator.free(workspace);
+        const sessions = try std.fs.path.join(allocator, &.{ root, "state", "sessions" });
+        errdefer allocator.free(sessions);
+
+        try std.Io.Dir.cwd().createDirPath(rt.io, workspace);
+        try std.Io.Dir.cwd().createDirPath(rt.io, sessions);
+
+        var store = try store_mod.Store.init(allocator, sessions, false);
+        errdefer store.deinit();
+        const session_id = try store.createSessionId();
+        return .{
+            .root = root,
+            .workspace = workspace,
+            .sessions = sessions,
+            .store = store,
+            .session_id = session_id,
+        };
+    }
+
+    fn deinit(self: *IndexedCheckpointFixture, allocator: std.mem.Allocator) void {
+        allocator.free(self.session_id);
+        self.store.deinit();
+        std.Io.Dir.cwd().deleteTree(rt.io, self.root) catch {};
+        allocator.free(self.sessions);
+        allocator.free(self.workspace);
+        allocator.free(self.root);
+    }
+};
+
+test "repl-slash-05: a checkpoint records its history index and reads it back" {
+    const allocator = testing.allocator;
+    var fx = try IndexedCheckpointFixture.init(allocator, "cp-index");
+    defer fx.deinit(allocator);
+
+    try fx.store.appendTurn(fx.session_id, .user, "first", "");
+    var snapshot = store_mod.emptySnapshot();
+    try fx.store.appendSnapshot(fx.session_id, &snapshot, "summary", "");
+
+    var positioned = try saveCheckpointAt(allocator, &fx.store, fx.workspace, fx.session_id, "auto", 7);
+    defer positioned.deinit(allocator);
+    var unpositioned = try saveCheckpoint(allocator, &fx.store, fx.workspace, fx.session_id, "manual");
+    defer unpositioned.deinit(allocator);
+
+    const entries = try listCheckpointsForStore(allocator, &fx.store, fx.session_id);
+    defer freeCheckpointEntries(allocator, entries);
+    try testing.expectEqual(@as(usize, 2), entries.len);
+
+    var saw_positioned = false;
+    var saw_unpositioned = false;
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.id, positioned.id)) {
+            try testing.expectEqual(@as(?usize, 7), entry.history_index);
+            saw_positioned = true;
+        }
+        if (std.mem.eql(u8, entry.id, unpositioned.id)) {
+            try testing.expectEqual(@as(?usize, null), entry.history_index);
+            saw_unpositioned = true;
+        }
+    }
+    try testing.expect(saw_positioned);
+    try testing.expect(saw_unpositioned);
+    try testing.expect(hasIndexedCheckpoint(entries));
+}
+
+test "repl-slash-05: findCheckpointAtOrBefore resolves the selection, not the newest" {
+    // Newest-first, as listCheckpointsForStore returns them.
+    var entries = [_]CheckpointEntry{
+        .{ .id = @constCast("c"), .label = @constCast("auto"), .path = @constCast("/c"), .created_ts = 300, .history_index = 8 },
+        .{ .id = @constCast("b"), .label = @constCast("auto"), .path = @constCast("/b"), .created_ts = 200, .history_index = 4 },
+        .{ .id = @constCast("a"), .label = @constCast("auto"), .path = @constCast("/a"), .created_ts = 100, .history_index = 0 },
+    };
+
+    // Picking prompt 6 must land on the index-4 checkpoint, NOT the newest
+    // (index 8) one -- that substitution was the silent-wrong-success bug.
+    try testing.expectEqualStrings("b", findCheckpointAtOrBefore(entries[0..], 6).?.id);
+    try testing.expectEqualStrings("b", findCheckpointAtOrBefore(entries[0..], 4).?.id);
+    try testing.expectEqualStrings("a", findCheckpointAtOrBefore(entries[0..], 3).?.id);
+    try testing.expectEqualStrings("c", findCheckpointAtOrBefore(entries[0..], 99).?.id);
+
+    // Nothing at or before the selection -> no substitute.
+    var newer_only = [_]CheckpointEntry{
+        .{ .id = @constCast("z"), .label = @constCast("auto"), .path = @constCast("/z"), .created_ts = 400, .history_index = 12 },
+    };
+    try testing.expect(findCheckpointAtOrBefore(newer_only[0..], 5) == null);
+    try testing.expect(hasIndexedCheckpoint(newer_only[0..]));
+
+    // Legacy, unpositioned checkpoints are never substituted either.
+    var legacy = [_]CheckpointEntry{
+        .{ .id = @constCast("old"), .label = @constCast("manual"), .path = @constCast("/old"), .created_ts = 10 },
+    };
+    try testing.expect(findCheckpointAtOrBefore(legacy[0..], 5) == null);
+    try testing.expect(!hasIndexedCheckpoint(legacy[0..]));
+}
+
+test "sessions-memory-06: pruneAutoCheckpoints bounds auto checkpoints and spares manual ones" {
+    const allocator = testing.allocator;
+    var fx = try IndexedCheckpointFixture.init(allocator, "cp-prune");
+    defer fx.deinit(allocator);
+
+    try fx.store.appendTurn(fx.session_id, .user, "work", "");
+    var snapshot = store_mod.emptySnapshot();
+    try fx.store.appendSnapshot(fx.session_id, &snapshot, "summary", "");
+
+    var manual = try saveCheckpoint(allocator, &fx.store, fx.workspace, fx.session_id, "keep-me");
+    defer manual.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        var auto = try saveCheckpointAt(allocator, &fx.store, fx.workspace, fx.session_id, "auto", i);
+        auto.deinit(allocator);
+    }
+
+    {
+        const before = try listCheckpointsForStore(allocator, &fx.store, fx.session_id);
+        defer freeCheckpointEntries(allocator, before);
+        // Same-second ids must not have collided.
+        try testing.expectEqual(@as(usize, 6), before.len);
+    }
+
+    try pruneAutoCheckpoints(allocator, &fx.store, fx.session_id, "auto", 2);
+
+    const after = try listCheckpointsForStore(allocator, &fx.store, fx.session_id);
+    defer freeCheckpointEntries(allocator, after);
+
+    var autos: usize = 0;
+    var manuals: usize = 0;
+    for (after) |entry| {
+        if (std.mem.eql(u8, entry.label, "auto")) autos += 1;
+        if (std.mem.eql(u8, entry.label, "keep-me")) manuals += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), autos);
+    try testing.expectEqual(@as(usize, 1), manuals);
+
+    // The two survivors are the newest ones (history indices 3 and 4).
+    for (after) |entry| {
+        if (!std.mem.eql(u8, entry.label, "auto")) continue;
+        try testing.expect(entry.history_index.? >= 3);
+    }
+}
+
+// repl-slash-05 / sessions-memory-06 (reviewer follow-up): the bundle JSON was
+// written BEFORE the workspace capture ran, so a capture failure left a
+// checkpoint on disk that `/rewind` happily resolved to -- and restoring it was
+// a silent no-op reported as success. A checkpoint that cannot snapshot the
+// workspace must not exist.
+test "repl-slash-05: a checkpoint whose workspace capture fails is not published" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo");
+    try tmp.dir.createDirPath(rt.io, "state/sessions");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/tracked.txt", .data = "base\n" });
+
+    const repo_cwd = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(repo_cwd);
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "state/sessions");
+    defer allocator.free(sessions_dir);
+
+    initGitRepo(repo_cwd) catch return error.SkipZigTest;
+    try runCommandChecked(allocator, &.{ "git", "-C", repo_cwd, "add", "tracked.txt" }, 128 * 1024);
+    try runCommandChecked(allocator, &.{ "git", "-C", repo_cwd, "commit", "-m", "init" }, 256 * 1024);
+
+    var store = try store_mod.Store.init(allocator, sessions_dir, false);
+    defer store.deinit();
+    const session_id = try store.createSessionId();
+    defer allocator.free(session_id);
+    try store.appendTurn(session_id, .user, "make it big", "");
+    var snapshot = store_mod.emptySnapshot();
+    try store.appendSnapshot(session_id, &snapshot, "summary", "");
+
+    // Overflow `captureGitWorkspace`'s 8 MB `git diff --binary` capture limit:
+    // the documented, deterministic way an ordinary workspace defeats the
+    // capture. 9 MB of changed lines in one tracked file is enough.
+    const line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+    const repeats = (9 * 1024 * 1024) / line.len;
+    const big = try allocator.alloc(u8, repeats * line.len);
+    defer allocator.free(big);
+    var written: usize = 0;
+    while (written < big.len) : (written += line.len) @memcpy(big[written..][0..line.len], line);
+    const tracked_abs = try std.fs.path.join(allocator, &.{ repo_cwd, "tracked.txt" });
+    defer allocator.free(tracked_abs);
+    try writeFile(tracked_abs, big);
+
+    try testing.expectError(error.StreamTooLong, saveCheckpointAt(
+        allocator,
+        &store,
+        repo_cwd,
+        session_id,
+        "auto",
+        0,
+    ));
+
+    // Nothing is left behind for `/rewind` to resolve to and lie about.
+    const entries = try listCheckpointsForStore(allocator, &store, session_id);
+    defer freeCheckpointEntries(allocator, entries);
+    try testing.expectEqual(@as(usize, 0), entries.len);
+}
+
+// repl-slash-05: restoring a checkpoint that carries no workspace capture is a
+// conversation-only restore, and `undoToCheckpoint` now says so instead of
+// letting the caller claim the tree was rolled back.
+test "repl-slash-05: undoToCheckpoint reports a missing workspace capture" {
+    const allocator = testing.allocator;
+    var fx = try IndexedCheckpointFixture.init(allocator, "cp-nowork");
+    defer fx.deinit(allocator);
+
+    const demo_abs = try std.fs.path.join(allocator, &.{ fx.workspace, "demo.txt" });
+    defer allocator.free(demo_abs);
+    try writeFile(demo_abs, "before\n");
+
+    try fx.store.appendTurn(fx.session_id, .user, "first prompt", "");
+    var snapshot = store_mod.emptySnapshot();
+    try fx.store.appendSnapshot(fx.session_id, &snapshot, "summary", "");
+
+    var checkpoint = try saveCheckpointAt(allocator, &fx.store, fx.workspace, fx.session_id, "auto", 0);
+    defer checkpoint.deinit(allocator);
+
+    // A healthy capture restores the tree and reports it.
+    try writeFile(demo_abs, "after\n");
+    {
+        var restored = try undoToCheckpoint(allocator, &fx.store, fx.workspace, fx.session_id, checkpoint.id);
+        defer restored.deinit(allocator);
+        try testing.expect(restored.workspace_restored);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, demo_abs, allocator, .limited(64));
+        defer allocator.free(bytes);
+        try testing.expectEqualStrings("before\n", bytes);
+    }
+
+    // Now the shape a pre-capture (legacy) bundle has: the .json with no
+    // workspace beside it. The tree must be left alone AND reported as such.
+    const workspace_dir = try checkpointWorkspaceDir(allocator, checkpoint.path);
+    defer allocator.free(workspace_dir);
+    try std.Io.Dir.cwd().deleteTree(rt.io, workspace_dir);
+    try writeFile(demo_abs, "after\n");
+
+    var restored = try undoToCheckpoint(allocator, &fx.store, fx.workspace, fx.session_id, checkpoint.id);
+    defer restored.deinit(allocator);
+    try testing.expect(!restored.workspace_restored);
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(rt.io, demo_abs, allocator, .limited(64));
+    defer allocator.free(bytes);
+    try testing.expectEqualStrings("after\n", bytes);
 }

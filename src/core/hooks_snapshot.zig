@@ -43,6 +43,14 @@ const settings_sources = @import("settings_sources.zig");
 pub const Gate = struct {
     disable_all: bool = false,
     policy_scope_only: bool = false,
+    /// Whether plugin-manifest hooks survive the gate. `policy_scope_only`
+    /// alone cannot answer that, because the three flags that raise it disagree
+    /// about plugins: `strictPluginOnlyCustomization` blocks *user*
+    /// customization and deliberately keeps managed AND plugin hooks (see the
+    /// module header), while `allowManagedHooksOnly` and a non-policy
+    /// `disableAllHooks` mean managed only. `disable_all` clears it too --
+    /// "no hooks run" admits no exceptions.
+    plugin_hooks_allowed: bool = true,
 };
 
 var g_gate: ?Gate = null;
@@ -68,7 +76,7 @@ var g_mutex: std.Io.Mutex = .init;
 pub fn computeGate(allocator: std.mem.Allocator, cwd: []const u8) Gate {
     // policy disableAllHooks short-circuits everything else.
     if (settings_sources.sourceScalarBool(allocator, cwd, null, .policy, "disableAllHooks") orelse false) {
-        return .{ .disable_all = true, .policy_scope_only = false };
+        return .{ .disable_all = true, .policy_scope_only = false, .plugin_hooks_allowed = false };
     }
 
     const managed_only = settings_sources.sourceScalarBool(allocator, cwd, null, .policy, "allowManagedHooksOnly") orelse false;
@@ -88,6 +96,7 @@ pub fn computeGate(allocator: std.mem.Allocator, cwd: []const u8) Gate {
     return .{
         .disable_all = false,
         .policy_scope_only = managed_only or strict_plugin_only or nonpolicy_disable_all,
+        .plugin_hooks_allowed = !(managed_only or nonpolicy_disable_all),
     };
 }
 
@@ -179,6 +188,65 @@ test "computeGate: non-policy disableAllHooks downgrades to policy-scope only" {
     // run to the policy (managed) scope, mirroring the reference.
     try testing.expect(!gate.disable_all);
     try testing.expect(gate.policy_scope_only);
+}
+
+test "computeGate: which flags let plugin-manifest hooks survive" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirPath(testing.allocator, &tmp, ".");
+    defer testing.allocator.free(cwd);
+    const alloc = testing.allocator;
+
+    // An open gate runs every source, plugins included.
+    try testing.expect(computeGate(alloc, cwd).plugin_hooks_allowed);
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+
+    // A non-policy disableAllHooks means "managed only": plugins stop too.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"disableAllHooks\":true}",
+    });
+    const nonpolicy = computeGate(alloc, cwd);
+    try testing.expect(nonpolicy.policy_scope_only);
+    try testing.expect(!nonpolicy.plugin_hooks_allowed);
+
+    // strictPluginOnlyCustomization blocks USER customization and keeps
+    // managed + plugin hooks (see the module header), so the two flags that
+    // both raise `policy_scope_only` disagree about this source -- which is
+    // why the dispatcher cannot derive it from `policy_scope_only` alone.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{}" });
+    try tmp.dir.createDirPath(rt.io, ".zcode/policy");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/policy/settings.json",
+        .data = "{\"strictPluginOnlyCustomization\":true}",
+    });
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", cwd);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    const strict = computeGate(alloc, cwd);
+    try testing.expect(strict.policy_scope_only);
+    try testing.expect(strict.plugin_hooks_allowed);
+
+    // And managed allowManagedHooksOnly stops plugins.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/policy/settings.json",
+        .data = "{\"allowManagedHooksOnly\":true}",
+    });
+    const managed_only = computeGate(alloc, cwd);
+    try testing.expect(managed_only.policy_scope_only);
+    try testing.expect(!managed_only.plugin_hooks_allowed);
+
+    // "No hooks run" admits no exceptions.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/policy/settings.json",
+        .data = "{\"disableAllHooks\":true}",
+    });
+    const off = computeGate(alloc, cwd);
+    try testing.expect(off.disable_all);
+    try testing.expect(!off.plugin_hooks_allowed);
 }
 
 test "get caches and refresh recaptures the gate" {

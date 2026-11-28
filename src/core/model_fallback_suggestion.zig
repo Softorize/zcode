@@ -58,7 +58,7 @@ pub fn suggest(model: []const u8, provider: []const u8) ?[]const u8 {
 /// Case-insensitive substring search. std.ascii.indexOfIgnoreCase exists but
 /// returns ?usize; we only need a boolean over a small needle set.
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    return std.ascii.indexOfIgnoreCase(haystack, needle) != null;
+    return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
 fn containsAny(haystack: []const u8, needles: []const []const u8) bool {

@@ -1,8 +1,9 @@
 # Zig 0.16 migration notes
 
-zcode runs on Zig 0.16.0 ("Juicy Main"). This page captures the load-bearing
-design choices made during the 0.15 → 0.16 migration so future contributors
-do not relitigate them.
+zcode now runs on Zig 0.17.1 — see [`MIGRATION_0.17.md`](MIGRATION_0.17.md) for
+the 0.16 → 0.17 changes. This page captures the load-bearing design choices
+made during the 0.15 → 0.16 migration so future contributors do not relitigate
+them; everything here still holds under 0.17.
 
 ## Boot pattern
 

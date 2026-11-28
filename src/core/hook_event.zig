@@ -57,6 +57,13 @@ pub const Event = enum {
     // canonical `Coe` event list so a settings.json hook configured under any
     // of these keys is parsed rather than silently dropped by `fromName`.
     post_tool_batch,
+    /// Fires before a shell command injected into a slash-command or skill
+    /// body (the `` !`cmd` `` form) runs, and can block it -- the gate for the
+    /// one place where rendering a body executes something. See
+    /// `core/command_shell_refs.zig`. Carries a tool payload (`tool_name` is
+    /// "Bash", `tool_input` the command string) so a matcher like `Bash(git
+    /// *)` selects on the command itself.
+    pre_skill_shell_command,
     user_prompt_expansion,
     pre_model_switch,
     post_model_switch,
@@ -95,6 +102,7 @@ pub fn canonicalName(e: Event) []const u8 {
         .elicitation => "Elicitation",
         .elicitation_result => "ElicitationResult",
         .post_tool_batch => "PostToolBatch",
+        .pre_skill_shell_command => "PreSkillShellCommand",
         .user_prompt_expansion => "UserPromptExpansion",
         .pre_model_switch => "PreModelSwitch",
         .post_model_switch => "PostModelSwitch",
@@ -105,8 +113,8 @@ pub fn canonicalName(e: Event) []const u8 {
 
 /// Parse a settings.json event key (PascalCase) into an Event. Unknown -> null.
 pub fn fromName(name: []const u8) ?Event {
-    inline for (std.meta.fields(Event)) |f| {
-        const e: Event = @enumFromInt(f.value);
+    inline for (@typeInfo(Event).@"enum".field_values) |v| {
+        const e: Event = @fromBackingInt(@intCast(v));
         if (std.mem.eql(u8, name, canonicalName(e))) return e;
     }
     return null;
@@ -120,6 +128,7 @@ pub fn isBlockingCapable(e: Event) bool {
         .pre_tool_use,
         .post_tool_use,
         .permission_request,
+        .pre_skill_shell_command,
         .user_prompt_submit,
         .stop,
         .pre_compact,
@@ -148,8 +157,8 @@ pub fn interpretExit(e: Event, code: u8) Disposition {
 const testing = std.testing;
 
 test "every event round-trips name <-> enum" {
-    inline for (std.meta.fields(Event)) |f| {
-        const e: Event = @enumFromInt(f.value);
+    inline for (@typeInfo(Event).@"enum".field_values) |v| {
+        const e: Event = @fromBackingInt(@intCast(v));
         try testing.expectEqual(e, fromName(canonicalName(e)).?);
     }
 }

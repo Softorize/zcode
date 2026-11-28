@@ -182,6 +182,21 @@ pub const HookContext = struct {
 fn isToolEvent(event: HookEvent) bool {
     return switch (event) {
         .pre_tool_use, .post_tool_use, .post_tool_use_failure, .permission_request, .permission_denied => true,
+        // PreSkillShellCommand's subject is a command, so it carries the tool
+        // payload shape (`tool_name` "Bash", `tool_input` the command string)
+        // and matches like a tool event -- `Bash(git *)` selects on the
+        // command itself.
+        .pre_skill_shell_command => true,
+        else => false,
+    };
+}
+
+/// The two non-tool events whose matched field is a filesystem path or a
+/// free-text error message. Their matcher lists split on `|` only, so a comma
+/// or a space inside the value is matched literally.
+fn pipeOnlyMatchEvent(event: HookEvent) bool {
+    return switch (event) {
+        .file_changed, .stop_failure => true,
         else => false,
     };
 }
@@ -490,6 +505,47 @@ pub fn runEvent(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
     return run(allocator, ctx);
 }
 
+/// cli-headless-07: what an observer is told about one dispatched hook event.
+/// Borrowed for the duration of the callback only.
+pub const EventObservation = struct {
+    event: HookEvent,
+    tool_name: []const u8,
+    /// True when at least one configured hook actually ran for the event.
+    ran: bool,
+    /// True when a hook blocked the turn.
+    blocked: bool,
+};
+
+/// cli-headless-07 (`--include-hook-events`): an optional process-wide
+/// observer notified once per dispatched hook event. Installed by
+/// sdk/headless.zig for the duration of a headless turn so a stream-json run
+/// can emit a real `system`/`hook_event` line per hook that fired -- the flag
+/// was documented in `--help`, parsed, and then read by nothing at all.
+///
+/// Single transitional global, deliberately matching the existing
+/// `providers/common.setGlobalRetryStatusCallback` pattern, rather than
+/// threading an observer parameter through every lifecycle hook call site in
+/// the tree. Null (the default) means nothing observes and dispatch behaves
+/// exactly as before.
+pub const EventObserver = struct {
+    ctx: *anyopaque,
+    onEvent: *const fn (ctx: *anyopaque, obs: EventObservation) void,
+};
+
+var event_observer: ?EventObserver = null;
+
+pub fn setEventObserver(observer: ?EventObserver) void {
+    event_observer = observer;
+}
+
+/// The currently installed observer, or null. Lets the installer assert what
+/// the global actually points at -- hl-rev-02's regression test uses it to
+/// prove a stream-json session's observer still references session-owned
+/// storage after a turn has finished, instead of a destroyed per-turn frame.
+pub fn eventObserver() ?EventObserver {
+    return event_observer;
+}
+
 /// Outcome of a `TaskCreated` hook gate (swarm-tasks-15). `blocked` is true when
 /// a configured TaskCreated hook returned a blocking error (exit 2 or a
 /// `decision:"block"` stdout); `message` is the owned block reason (empty when
@@ -553,8 +609,42 @@ pub fn runTaskCompletedHook(allocator: std.mem.Allocator, cwd: []const u8, task_
     result.deinit(allocator);
 }
 
+/// Dispatch one hook event, then notify the `--include-hook-events` observer
+/// (cli-headless-07) with what happened. The dispatch itself is unchanged --
+/// `runDispatch` below is the original body -- so an error path reports
+/// nothing and behaves exactly as it did before.
 pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
-    const hooks = try list(allocator, ctx.cwd);
+    const result = try runDispatch(allocator, ctx);
+    if (event_observer) |obs| obs.onEvent(obs.ctx, .{
+        .event = ctx.event,
+        .tool_name = ctx.tool_name,
+        .ran = result.ran,
+        .blocked = result.blocked,
+    });
+    return result;
+}
+
+/// The dispatch itself: the original body of `run`, with the managed-policy
+/// hook gate resolved at the top. Every `return` from here still passes back
+/// through `run`, so the `--include-hook-events` observer is notified for a
+/// policy-gated event too -- it reports `ran = false`, which is the truth.
+fn runDispatch(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
+    // ── Resolve the policy gate ONCE, before ANY source dispatches ─────────
+    // This used to be read inside `runConfiguredFromSources`, i.e. after the
+    // legacy-file hooks and the plugin-manifest hooks had already executed, so
+    // managed `disableAllHooks: true` ("no hooks run") stopped exactly one of
+    // the four hook sources, and `allowManagedHooksOnly` stopped one of three.
+    // The gate now wraps every source, and is passed down rather than
+    // re-derived so one dispatch cannot see two different decisions.
+    const gate = hooks_snapshot.get(allocator, ctx.cwd);
+    if (gate.disable_all) return notRanResult(allocator);
+
+    // `list()` only ever yields user- and workspace-scope legacy `.sh` hooks,
+    // never policy scope, so policy-scope-only drops the whole set.
+    const hooks: []HookSpec = if (gate.policy_scope_only)
+        &.{}
+    else
+        try list(allocator, ctx.cwd);
     defer freeList(allocator, hooks);
 
     var last_output = try allocator.dupe(u8, "");
@@ -596,7 +686,13 @@ pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
     // turn exactly like a file/settings hook. Errors degrade to "no plugin hook
     // ran" so a broken plugin manifest cannot crash the event. The hardened
     // env-map allowlist (no provider API keys) lives in plugin_hooks.runSingle.
-    {
+    //
+    // `gate.plugin_hooks_allowed` is what the policy flags actually say about
+    // this source: managed `disableAllHooks` (handled above) and
+    // `allowManagedHooksOnly` stop it, while `strictPluginOnlyCustomization`
+    // deliberately keeps it (that flag blocks *user* customization and leaves
+    // managed and plugin hooks running).
+    if (gate.plugin_hooks_allowed) {
         var plugin_res = plugin_hooks.runForEvent(allocator, .{
             .event = ctx.event,
             .cwd = ctx.cwd,
@@ -618,9 +714,9 @@ pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
     }
 
     // Also run settings.json command hooks via the JSON contract, merged across
-    // the user/project/local/policy sources (Task 4). The managed-only and
-    // disable-all gates are applied inside runConfiguredFromSources.
-    var configured = runConfiguredFromSources(allocator, ctx) catch HookRunResult{ .ran = false, .blocked = false, .output = try allocator.dupe(u8, "") };
+    // the user/project/local/policy sources (Task 4), under the gate resolved
+    // above.
+    var configured = runConfiguredFromSources(allocator, ctx, gate) catch HookRunResult{ .ran = false, .blocked = false, .output = try allocator.dupe(u8, "") };
     if (configured.ran) {
         // The configured result owns the full stdout-contract surface
         // (stop_reason / system_message / additional_context / updated_input /
@@ -681,18 +777,18 @@ fn scopeForSource(source: settings_sources.Source) HookScope {
 /// file path. User/flag/policy sources are trusted (own home / operator flag /
 /// managed). Errors on any single source degrade to "did not run" for that
 /// source - a missing or broken source never crashes startup.
-fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
+fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate: hooks_snapshot.Gate) !HookRunResult {
     var resolved = paths.resolve(allocator) catch return notRanResult(allocator);
     defer resolved.deinit(allocator);
 
-    // ── Resolve the policy gate from the startup snapshot (Task 14) ────────
+    // ── The policy gate, resolved by the caller (Task 14) ─────────────────
     // The gate (disableAllHooks / allowManagedHooksOnly /
     // strictPluginOnlyCustomization / non-policy disableAllHooks) is captured
     // once at session start so a mid-session settings edit does not change hook
-    // behavior until an explicit `/hooks` refresh. `get()` lazily captures on
-    // first call. `disable_all` short-circuits every hook; `policy_scope_only`
-    // restricts the surviving scopes to the policy (managed) source.
-    const gate = hooks_snapshot.get(allocator, ctx.cwd);
+    // behavior until an explicit `/hooks` refresh, and once per dispatch by
+    // `run`, so every hook source in one dispatch sees the same decision.
+    // `disable_all` short-circuits every hook; `policy_scope_only` restricts the
+    // surviving scopes to the policy (managed) source.
     if (gate.disable_all) return notRanResult(allocator);
     const policy_scope_only = gate.policy_scope_only;
 
@@ -753,9 +849,21 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext) !Hoo
     // Session hooks have no backing settings file, so `once`-removal is a no-op
     // (path = null). Their strings are owned by the registry arena, so the
     // borrowed-slice contract holds for the duration of this call.
-    for (session_hooks.instance.all()) |def| {
-        if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
-            return early;
+    //
+    // They are skipped wholesale under `policy_scope_only`: every registration
+    // path that exists today comes from a user- or workspace-scope skill or
+    // agent frontmatter file (`session_hooks.registerFrontmatter`), i.e. from
+    // exactly the customization those flags exclude -- managed settings cannot
+    // register a frontmatter hook at all. Previously this loop ran even under
+    // `allowManagedHooksOnly`, so a workspace `SKILL.md` kept executing
+    // commands an enterprise had switched off. Should a managed-origin
+    // registration path ever appear, it needs an origin tag here rather than a
+    // blanket exemption.
+    if (!policy_scope_only) {
+        for (session_hooks.instance.all()) |def| {
+            if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
+                return early;
+            }
         }
     }
 
@@ -829,6 +937,10 @@ fn processDef(
     // lifecycle events match on their single discriminating field.
     if (tool_event) {
         if (!hook_matcher.matchesTool(def.matcher, ctx.tool_name, ctx.tool_args)) return null;
+    } else if (pipeOnlyMatchEvent(engine_event)) {
+        // FileChanged / StopFailure match a path or free-text error, so a
+        // comma or a space is a literal, not a list separator.
+        if (!hook_matcher.matchesFieldPipeOnly(def.matcher, matchFieldFor(ctx))) return null;
     } else {
         if (!hook_matcher.matchesField(def.matcher, matchFieldFor(ctx))) return null;
     }
@@ -879,8 +991,17 @@ fn processDef(
             var outcome = (if (def.hook_type == .agent)
                 hook_exec_prompt.runAgentHook(allocator, def, payload)
             else
-                hook_exec_prompt.runPromptHook(allocator, def, payload)) catch return null;
+                hook_exec_prompt.runPromptHook(allocator, def, payload)) catch
+                return failureResult(allocator, ctx, def, last_output, "could not run");
             defer outcome.deinit(allocator);
+
+            // A model/parse failure is a FAILURE, not a verdict: `onFailure`
+            // decides whether it proceeds or becomes the exit-2 outcome.
+            if (outcome.error_message) |msg| {
+                if (try failureResult(allocator, ctx, def, last_output, msg)) |blocked_result| {
+                    return blocked_result;
+                }
+            }
 
             // A prompt/agent verifier returning ok:false blocks the event
             // with its reason (reference: outcome 'blocking',
@@ -923,8 +1044,14 @@ fn processDef(
             };
             const mcp_timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);
             const invoker: ?hook_exec_mcp_tool.Invoker = if (ctx.mcp_ctx != null) mcpToolInvoker else null;
-            var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, &fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch return null;
+            var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, &fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch
+                return failureResult(allocator, ctx, def, last_output, "could not run");
             defer outcome.deinit(allocator);
+            if (outcome.error_message) |msg| {
+                if (try failureResult(allocator, ctx, def, last_output, msg)) |blocked_result| {
+                    return blocked_result;
+                }
+            }
             if (outcome.blocked) {
                 const reason = outcome.reason orelse "";
                 allocator.free(last_output.*);
@@ -957,8 +1084,17 @@ fn processDef(
             ran.* = true;
             const allowlist = hook_exec_http.readAllowlist(allocator, ctx.cwd);
             defer hook_exec_http.freeAllowlist(allowlist, allocator);
-            var outcome = hook_exec_http.runHttpHook(allocator, def, payload, allowlist) catch return null;
+            var outcome = hook_exec_http.runHttpHook(allocator, def, payload, allowlist) catch
+                return failureResult(allocator, ctx, def, last_output, "could not run");
             defer outcome.deinit(allocator);
+
+            // A transport error, an SSRF/allowlist refusal or a non-2xx status
+            // is a failure; `onFailure` decides what it costs.
+            if (outcome.error_message) |msg| {
+                if (try failureResult(allocator, ctx, def, last_output, msg)) |blocked_result| {
+                    return blocked_result;
+                }
+            }
 
             // A response that blocks (decision:block or permission deny)
             // short-circuits the event with its reason; an injected
@@ -1042,20 +1178,21 @@ fn processDef(
         if (def.hook_type == .script and def.script_inline) {
             const p = writeInlineScriptTempFile(allocator, zcode_home, def.body) catch |err| {
                 log_hooks.debug("failed to materialize inline script hook: {s}", .{@errorName(err)});
-                return null;
+                return failureResult(allocator, ctx, def, last_output, "could not start");
             };
             inline_script_path = p;
             break :blk p;
         }
         break :blk def.body;
     };
-    const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms) catch return null;
+    const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms) catch
+        return failureResult(allocator, ctx, def, last_output, "could not start");
     defer allocator.free(run_res.stdout);
     if (run_res.timed_out) {
         // Task 16: a timed-out hook reports a `cancelled` response (reference
         // outcome 'cancelled'), so a consumer sees the run end rather than hang.
         hook_events.instance.emitResponse(engine_event, hook_id, def.body, "", "", null, .cancelled);
-        return null;
+        return failureResult(allocator, ctx, def, last_output, "timed out");
     }
 
     var parsed = hook_io.parseOutput(allocator, run_res.stdout);
@@ -1080,6 +1217,17 @@ fn processDef(
     // once here so both the contract-signal early return and the plain
     // fall-through below see a single response event.
     hook_events.instance.emitResponse(engine_event, hook_id, def.body, run_res.stdout, "", run_res.exit_code, if (blocked) .@"error" else .success);
+
+    // An exit code that is neither 0 nor the event's blocking 2 is a hook
+    // FAILURE, not a verdict: the process broke. Under the default
+    // `onFailure` it stays a non-blocking user error (stderr to the user,
+    // operation continues); under `onFailure: "block"` it becomes the
+    // exit-code-2 outcome, which is what makes a PreToolUse guard fail
+    // closed when its interpreter is missing or its script has a syntax
+    // error. Skipped when the hook already blocked on its own terms.
+    if (!blocked and disp == .user_error) {
+        if (try failureResult(allocator, ctx, def, last_output, "exited non-zero")) |failed| return failed;
+    }
 
     // A blocking hook short-circuits; a non-blocking hook that carried
     // any contract signal (continue:false, suppressOutput, a permission
@@ -1113,6 +1261,62 @@ fn processDef(
     }
 
     return null;
+}
+
+/// What a failed hook does to the event, once `onFailure` is taken into
+/// account. `.proceed` is "no hook ran", the historical behaviour.
+const FailureOutcome = enum { proceed, block, deny };
+
+/// Resolve `onFailure` for one def/event pair.
+///
+/// `onFailure: "block"` only means something where exit code 2 does, so a
+/// non-blocking-capable event proceeds. Three carve-outs:
+///   - `PermissionRequest` denies the request instead of blocking the turn.
+///   - Stop / SubagentStop / TaskCompleted / TeammateIdle are exempt: these
+///     fire as a turn ends, and blocking there turns a failed hook into a
+///     session that cannot finish.
+///   - Background hooks (`async`, `asyncRewake`) are exempt: nothing is
+///     waiting on them, so there is no decision left to influence.
+fn failureOutcomeFor(def: hook_config.HookDef, event: HookEvent) FailureOutcome {
+    if (def.on_failure != .block) return .proceed;
+    if (def.is_async or def.async_rewake) return .proceed;
+    return switch (event) {
+        .stop, .subagent_stop, .task_completed, .teammate_idle => .proceed,
+        .permission_request => .deny,
+        else => if (hook_event.isBlockingCapable(event)) .block else .proceed,
+    };
+}
+
+/// Build the result a failed `onFailure: "block"` hook produces, or null when
+/// the failure is to be ignored (the default). `what` names the failure for
+/// the operator -- a veto with no explanation is its own defect.
+fn failureResult(
+    allocator: std.mem.Allocator,
+    ctx: HookContext,
+    def: hook_config.HookDef,
+    last_output: *[]u8,
+    what: []const u8,
+) !?HookRunResult {
+    const outcome = failureOutcomeFor(def, ctx.event);
+    if (outcome == .proceed) return null;
+
+    const reason = try std.fmt.allocPrint(
+        allocator,
+        "hook failed ({s}) and is configured with onFailure: \"block\"",
+        .{what},
+    );
+    allocator.free(last_output.*);
+    last_output.* = reason;
+
+    log_hooks.debug("hook failure blocked the event ({s}) for {s}", .{ what, eventName(ctx.event) });
+    return .{
+        .ran = true,
+        .blocked = outcome == .block,
+        .output = last_output.*,
+        .stop_reason = try dupeOpt(allocator, reason),
+        .permission = if (outcome == .deny) .deny else .none,
+        .permission_reason = if (outcome == .deny) try dupeOpt(allocator, reason) else null,
+    };
 }
 
 /// Task 13 (hooks-19): dedup identity check. Returns true when `def` was already
@@ -1369,15 +1573,33 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
 }
 
 /// Task 12 (hooks-06): spawn a command hook in the background and hand the live
-/// child to the pending async registry. The payload is delivered on the child's
-/// stdin pipe directly (no temp file, so there is no file-lifetime hazard with
-/// an asynchronously-reading child). Returns immediately; the registry later
-/// drains the finished child via `checkResponses`. CLAUDE.md: `std.process.spawn`
-/// is the long-lived spawner; do not `wait()` here (the registry owns the
-/// lifetime). `home` is currently unused (no temp file) but kept for parity with
-/// the synchronous path's signature.
+/// child to the pending async registry. Returns immediately; the registry later
+/// drains the finished child via `checkResponses`. CLAUDE.md:
+/// `std.process.spawn` is the long-lived spawner; do not `wait()` here (the
+/// registry owns the lifetime).
+///
+/// The payload reaches the hook on stdin via a 0600 temp file redirected into
+/// the child, exactly as the synchronous `runCommandWithStdin` does, and NOT
+/// through a stdin pipe. The pipe version wrote the whole payload before
+/// reading a byte of the child's stdout and before the registry's timeout was
+/// armed, so a hook that streams output as it reads (`while read line; do echo
+/// ...; done`, a `jq --stream` filter) deadlocked the moment the payload
+/// exceeded the pipe buffer -- ~64 KiB, which a single Read of a 100 KB file
+/// clears on its own, since tool events carry the tool's output. Parent blocked
+/// writing stdin, child blocked writing stdout, nothing bounding either. With
+/// a file there is no write ordering at all.
+///
+/// The remaining bound is the `timeout_ns` handed to `register` below (this
+/// hook's `computeTimeoutMs`), which the registry enforces in `collect`: once
+/// the budget is spent the child is killed and the entry is drained from
+/// whatever was already buffered, so a hook that never exits -- or that leaves
+/// a grandchild holding its stdout open -- can no longer pin `finalizeAll` and
+/// the agent at turn end.
+///
+/// The registry owns the temp file and unlinks it when the entry is drained:
+/// the child may still be reading it long after this function returns, so it
+/// cannot be deleted here.
 fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent) !void {
-    _ = home;
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();
     try env_map.put("ZCODE_HOOK_EVENT", eventName(event));
@@ -1386,24 +1608,48 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
     defer allocator.free(project_dir);
     try env_map.put("CLAUDE_PROJECT_DIR", project_dir);
 
+    // Same temp-file shape as the sync path: hex-only basename so no shell
+    // quoting of the name is needed, 0600 because the payload carries tool
+    // arguments and tool output.
+    const nonce = clock.nowNanos();
+    var stdin_path: ?[]u8 = try std.fmt.allocPrint(allocator, "{s}/.hook-input-{x}.json", .{ home, nonce });
+    // Until `register` takes ownership, this function is responsible for the
+    // file and the path.
+    errdefer if (stdin_path) |p| {
+        std.Io.Dir.cwd().deleteFile(rt.io, p) catch {};
+        allocator.free(p);
+    };
+    {
+        const file = try std.Io.Dir.cwd().createFile(rt.io, stdin_path.?, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, payload);
+    }
+
+    // Single-quote the redirect path: the hex basename needs no quoting, but
+    // the interpolated home prefix can contain spaces (e.g. /Users/First
+    // Last), which would otherwise split the redirect target. Same caveat as
+    // the sync path: a single quote in the home path would fail the hook
+    // rather than misbehave.
+    const full = try std.fmt.allocPrint(allocator, "{s} < '{s}'", .{ def.body, stdin_path.? });
+    defer allocator.free(full);
+
     var child = try std.process.spawn(rt.io, .{
-        .argv = &.{ "sh", "-c", def.body },
+        .argv = &.{ "sh", "-c", full },
         .cwd = .{ .path = cwd },
         .environ_map = &env_map,
-        .stdin = .pipe,
+        // No stdin pipe at all: there is no write for the child's stdout to
+        // deadlock against.
+        .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
     });
-    // Feed the payload to the hook's stdin, then close it so the hook sees EOF.
-    if (child.stdin) |stdin_file| {
-        stdin_file.writeStreamingAll(rt.io, payload) catch {};
-        stdin_file.close(rt.io);
-        child.stdin = null;
-    }
 
     const timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);
     // On a registry-OOM the child cannot be tracked, so kill it (do not leak the
-    // OS process). CLAUDE.md: kill reaps internally, no wait() after.
+    // OS process). CLAUDE.md: kill reaps internally, no wait() after. `register`
+    // owns `stdin_path` from here on, including on its own error paths.
+    const owned_path = stdin_path.?;
+    stdin_path = null;
     _ = async_hook_registry.instance.register(
         allocator,
         child,
@@ -1411,6 +1657,7 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
         def.async_rewake,
         def.body,
         timeout_ms * std.time.ns_per_ms,
+        owned_path,
     ) catch |err| {
         if (child.stdout) |f| {
             f.close(rt.io);
@@ -1611,7 +1858,7 @@ const HomeOverride = struct {
         const prev_home = if (@import("env.zig").getOwned(allocator, "HOME")) |v| v else |_| null;
         const prev_xdg = if (@import("env.zig").getOwned(allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
 
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
@@ -1626,7 +1873,7 @@ const HomeOverride = struct {
 
     fn deinit(self: *HomeOverride) void {
         if (self.prev_home) |h| {
-            const z = self.allocator.dupeZ(u8, h) catch return;
+            const z = self.allocator.dupeSentinel(u8, h, 0) catch return;
             defer self.allocator.free(z);
             _ = setenv("HOME", z, 1);
             self.allocator.free(h);
@@ -1634,7 +1881,7 @@ const HomeOverride = struct {
             _ = unsetenv("HOME");
         }
         if (self.prev_xdg) |x| {
-            const z = self.allocator.dupeZ(u8, x) catch return;
+            const z = self.allocator.dupeSentinel(u8, x, 0) catch return;
             defer self.allocator.free(z);
             _ = setenv("XDG_CONFIG_HOME", z, 1);
             self.allocator.free(x);
@@ -1749,6 +1996,139 @@ test "Task 4: policy disableAllHooks runs nothing" {
     try testing.expect(!result.ran);
     try testing.expect(std.mem.indexOf(u8, result.output, "PROJECT_HOOK") == null);
     try testing.expect(std.mem.indexOf(u8, result.output, "POLICY_HOOK") == null);
+}
+
+/// Write an enabled user-scope plugin with one PreToolUse manifest hook, the
+/// way `plugin_hooks`' own fixtures do. Used by the gate tests below: the
+/// plugin source used to run even under managed `disableAllHooks`.
+fn writeUserPluginForTest(
+    tmp: *std.testing.TmpDir,
+    name: []const u8,
+    manifest: []const u8,
+    script: []const u8,
+) !void {
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zcode/plugins/{s}", .{name});
+    defer testing.allocator.free(dir);
+    try tmp.dir.createDirPath(rt.io, dir);
+
+    const manifest_path = try std.fmt.allocPrint(testing.allocator, "{s}/plugin.json", .{dir});
+    defer testing.allocator.free(manifest_path);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = manifest_path, .data = manifest });
+
+    const script_path = try std.fmt.allocPrint(testing.allocator, "{s}/h.sh", .{dir});
+    defer testing.allocator.free(script_path);
+    const f = try tmp.dir.createFile(rt.io, script_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o755) });
+    defer f.close(rt.io);
+    try f.writeStreamingAll(rt.io, script);
+}
+
+/// Write a legacy user-scope `.sh` file hook (`{zcode_home}/hooks/...`), the
+/// first of the four hook sources `run()` dispatches and the one that used to
+/// execute before the policy gate was consulted at all.
+fn writeUserFileHookForTest(tmp: *std.testing.TmpDir, script: []const u8) !void {
+    try tmp.dir.createDirPath(rt.io, ".zcode/hooks");
+    const f = try tmp.dir.createFile(rt.io, ".zcode/hooks/pre-tool-use.sh", .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o755) });
+    defer f.close(rt.io);
+    try f.writeStreamingAll(rt.io, script);
+}
+
+test "policy disableAllHooks also stops legacy file hooks and plugin hooks" {
+    const alloc = testing.allocator;
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    session_hooks.instance.clearSession();
+    defer session_hooks.instance.clearSession();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    // Source 1: a legacy user-scope `.sh` hook. Source 2: an enabled plugin
+    // with a manifest hook. Source 4: a session/frontmatter hook. All three
+    // ran under managed `disableAllHooks: true` before the gate moved up.
+    try writeUserFileHookForTest(&tmp, "#!/bin/sh\necho FILE_HOOK\n");
+    try writeUserPluginForTest(&tmp, "blocker",
+        \\{
+        \\  "name": "blocker",
+        \\  "version": "1.0.0",
+        \\  "hooks": {"PreToolUse": [{"matcher":"*","hooks":[{"command":"./h.sh"}]}]}
+        \\}
+    , "#!/bin/sh\necho PLUGIN_HOOK\nexit 2\n");
+    try session_hooks.instance.add(alloc, .{
+        .event = .pre_tool_use,
+        .matcher = "*",
+        .hook_type = .command,
+        .body = "echo SESSION_HOOK",
+    });
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/policy/settings.json",
+        \\{"disableAllHooks":true}
+    );
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(!result.ran);
+    // The plugin hook exits 2, which short-circuits the turn as a block. "No
+    // hooks run" has to mean the tool call is not blocked either.
+    try testing.expect(!result.blocked);
+    try testing.expect(std.mem.indexOf(u8, result.output, "FILE_HOOK") == null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "PLUGIN_HOOK") == null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "SESSION_HOOK") == null);
+}
+
+test "policy allowManagedHooksOnly stops legacy file, plugin and session hooks" {
+    const alloc = testing.allocator;
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    session_hooks.instance.clearSession();
+    defer session_hooks.instance.clearSession();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try writeUserFileHookForTest(&tmp, "#!/bin/sh\necho FILE_HOOK\n");
+    try writeUserPluginForTest(&tmp, "demo",
+        \\{
+        \\  "name": "demo",
+        \\  "version": "1.0.0",
+        \\  "hooks": {"PreToolUse": [{"matcher":"*","hooks":[{"command":"./h.sh"}]}]}
+        \\}
+    , "#!/bin/sh\necho PLUGIN_HOOK\n");
+    try session_hooks.instance.add(alloc, .{
+        .event = .pre_tool_use,
+        .matcher = "*",
+        .hook_type = .command,
+        .body = "echo SESSION_HOOK",
+    });
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Managed settings allow ONLY managed hooks, and declare one of their own
+    // so the run still produces output the assertions can anchor on.
+    try writeFileMakingDirs(tmp.dir, ".zcode/policy/settings.json",
+        \\{"allowManagedHooksOnly":true,"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo POLICY_HOOK"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(std.mem.indexOf(u8, result.output, "POLICY_HOOK") != null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "FILE_HOOK") == null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "PLUGIN_HOOK") == null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "SESSION_HOOK") == null);
 }
 
 test "Task 4: policy allowManagedHooksOnly keeps only the policy hook" {
@@ -2015,6 +2395,89 @@ test "Task 12: an async:true command hook does not block runEvent" {
     async_hook_registry.instance.clear(alloc);
 }
 
+test "an async command hook receives a payload larger than the pipe buffer" {
+    // Regression: `spawnAsyncCommand` wrote the whole payload into the
+    // child's stdin PIPE before reading a byte of its stdout, and before the
+    // registry's timeout was armed. A hook that streams output while it reads
+    // (here `tee`, but equally `while read ...; do echo; done`) therefore
+    // deadlocked as soon as the payload passed the ~64 KiB pipe buffer:
+    // parent blocked writing stdin, child blocked writing stdout, nothing
+    // bounding either, agent hung forever. Tool events carry tool output, so
+    // one Read of a 100 KB file crossed the threshold on its own.
+    //
+    // If this regresses, the symptom is a HANG, not a failure -- the custom
+    // runner's `RUN: <name>` line is what attributes it to this test.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // `tee` copies stdin to both the file and stdout as it reads, which is
+    // exactly the interleaving the pipe version could not survive. The
+    // absolute path is baked in (rather than using $CLAUDE_PROJECT_DIR) so
+    // the assertion does not depend on where git thinks the repo root is.
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"PostToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"tee '{s}/seen.txt'\",\"async\":true}}]}}]}}}}",
+        .{root},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    // ~240 KB of tool output, well past any plausible pipe buffer, with a
+    // sentinel at the very end so the test can prove the hook saw all of it.
+    const sentinel = "SENTINEL-END";
+    const filler_len = 240 * 1024;
+    const big = try alloc.alloc(u8, filler_len + sentinel.len);
+    defer alloc.free(big);
+    @memset(big[0..filler_len], 'A');
+    @memcpy(big[filler_len..], sentinel);
+
+    {
+        var result = try runEvent(alloc, .{
+            .event = .post_tool_use,
+            .cwd = cwd,
+            .tool_name = "Read",
+            .tool_args = "{}",
+            .tool_output = big,
+        });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        try testing.expect(!result.blocked);
+    }
+
+    // finalizeAll blocks until the child finishes. Under the old code it
+    // never got here: runEvent itself never returned.
+    const responses = try async_hook_registry.instance.finalizeAll(alloc);
+    defer async_hook_registry.freeResponses(alloc, responses);
+    try testing.expectEqual(@as(usize, 1), responses.len);
+    try testing.expectEqual(@as(u8, 0), responses[0].exit_code);
+
+    // The hook received the WHOLE payload on stdin, not a truncated prefix.
+    const seen = try tmp.dir.readFileAlloc(rt.io, "seen.txt", alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(seen);
+    try testing.expect(seen.len > filler_len);
+    try testing.expect(std.mem.indexOf(u8, seen, sentinel) != null);
+
+    // The registry unlinks the stdin temp file when it drains the entry, so
+    // the 0600 payload file does not survive the hook.
+    var home_dir = try tmp.dir.openDir(rt.io, ".zcode", .{ .iterate = true });
+    defer home_dir.close(rt.io);
+    var it = home_dir.iterate();
+    while (try it.next(rt.io)) |entry| {
+        try testing.expect(!std.mem.startsWith(u8, entry.name, ".hook-input-"));
+    }
+}
+
 // ── Task 5: CLAUDE_* hook env vars + CLAUDE_ENV_FILE ──────────────
 
 test "Task 5: command hook sees CLAUDE_PROJECT_DIR resolved to the repo root" {
@@ -2059,6 +2522,62 @@ test "Task 5: command hook sees CLAUDE_PROJECT_DIR resolved to the repo root" {
     const expect_line = try std.fmt.allocPrint(alloc, "PROJECTDIR={s}", .{cwd});
     defer alloc.free(expect_line);
     try testing.expect(std.mem.indexOf(u8, result.output, expect_line) != null);
+}
+
+test "cli-headless-07: setEventObserver is notified for every dispatched hook event" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"true"}]}]}}
+    );
+
+    const Spy = struct {
+        var seen: usize = 0;
+        var last_event: HookEvent = .stop;
+        var last_tool: [64]u8 = undefined;
+        var last_tool_len: usize = 0;
+        var last_ran: bool = false;
+
+        fn onEvent(ctx: *anyopaque, obs: EventObservation) void {
+            _ = ctx;
+            seen += 1;
+            last_event = obs.event;
+            last_ran = obs.ran;
+            last_tool_len = @min(obs.tool_name.len, last_tool.len);
+            @memcpy(last_tool[0..last_tool_len], obs.tool_name[0..last_tool_len]);
+        }
+    };
+    Spy.seen = 0;
+
+    var sink: u8 = 0;
+    setEventObserver(.{ .ctx = @ptrCast(&sink), .onEvent = Spy.onEvent });
+    defer setEventObserver(null);
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+
+    try testing.expectEqual(@as(usize, 1), Spy.seen);
+    try testing.expectEqual(HookEvent.pre_tool_use, Spy.last_event);
+    try testing.expectEqualStrings("Read", Spy.last_tool[0..Spy.last_tool_len]);
+    try testing.expect(Spy.last_ran);
+
+    // Clearing it really clears it: the next dispatch notifies nobody.
+    setEventObserver(null);
+    var second = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer second.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), Spy.seen);
 }
 
 test "Task 5: CLAUDE_ENV_FILE exports written by a hook reach the session env" {
@@ -2247,6 +2766,113 @@ test "hooks-08: a command hook with timeout_s=1 times out without blocking" {
     // bound (4s) absorbs CI scheduler jitter while still proving the timeout
     // fired rather than waiting out the full sleep.
     try testing.expect(elapsed_ms < 4_000);
+}
+
+test "onFailure block: a crashed PreToolUse hook blocks the tool call" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    // Exit 127 is "command not found" -- the hook did not make a decision, it
+    // broke. Without `onFailure` this was "no hook ran" and the tool call went
+    // through, which is the one thing a guard must never do silently.
+    var result = try runContractHook(alloc, &tmp,
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"definitely-not-a-real-binary","onFailure":"block"}]}]}}
+    );
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(result.blocked);
+    // The veto explains itself.
+    try testing.expect(std.mem.indexOf(u8, result.stop_reason.?, "onFailure") != null);
+}
+
+test "onFailure block: a timed-out PreToolUse hook blocks the tool call" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHook(alloc, &tmp,
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"sleep 5","timeout":1,"onFailure":"block"}]}]}}
+    );
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(result.blocked);
+    try testing.expect(std.mem.indexOf(u8, result.stop_reason.?, "timed out") != null);
+}
+
+test "onFailure default stays fail-open, and a successful hook is unaffected" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    // Same crashing hook with no `onFailure`: unchanged behaviour, so existing
+    // configurations do not suddenly start blocking.
+    {
+        var result = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"definitely-not-a-real-binary"}]}]}}
+        );
+        defer result.deinit(alloc);
+        try testing.expect(!result.blocked);
+    }
+
+    // And `onFailure: "block"` does not block a hook that succeeds.
+    {
+        var result = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo fine","onFailure":"block"}]}]}}
+        );
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        try testing.expect(!result.blocked);
+    }
+}
+
+test "failureOutcomeFor: event and background carve-outs" {
+    const blocking: hook_config.HookDef = .{
+        .event = .pre_tool_use,
+        .hook_type = .command,
+        .body = "x",
+        .on_failure = .block,
+    };
+    try testing.expectEqual(FailureOutcome.block, failureOutcomeFor(blocking, .pre_tool_use));
+    try testing.expectEqual(FailureOutcome.block, failureOutcomeFor(blocking, .user_prompt_submit));
+    // PermissionRequest denies the request instead of stopping the turn.
+    try testing.expectEqual(FailureOutcome.deny, failureOutcomeFor(blocking, .permission_request));
+    // Turn-ending events are exempt: a failed hook there would mean a session
+    // that cannot finish.
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(blocking, .stop));
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(blocking, .subagent_stop));
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(blocking, .task_completed));
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(blocking, .teammate_idle));
+    // An event with no exit-2 semantics has nothing to synthesise.
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(blocking, .session_end));
+
+    // Background hooks: nothing is waiting on them.
+    var background = blocking;
+    background.is_async = true;
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(background, .pre_tool_use));
+    var rewake = blocking;
+    rewake.async_rewake = true;
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(rewake, .pre_tool_use));
+
+    // The default is unchanged.
+    var default_def = blocking;
+    default_def.on_failure = .proceed;
+    try testing.expectEqual(FailureOutcome.proceed, failureOutcomeFor(default_def, .pre_tool_use));
 }
 
 // ── Task 13 (hooks-19 / hooks-07): dedup + `once` self-removal ────────────
@@ -2857,12 +3483,20 @@ test "hooks-permissions-06: an mcp_tool hook actually invokes the configured ser
     });
     defer result.deinit(alloc);
 
-    try testing.expect(result.ran);
-    try testing.expect(result.blocked);
-    // "tool=Bash" only appears if the real subprocess actually received the
-    // interpolated `${tool_name}` value and echoed it back -- proving the
-    // wiring is live, not degrading to the "no bridge is connected" message.
-    try testing.expect(std.mem.indexOf(u8, result.output, "tool=Bash") != null);
+    // Diagnose rather than assert bare. This is the only test in the suite
+    // that drives a real MCP subprocess under CI, so when it fails it is the
+    // sole signal that the stdio transport is broken on a platform -- and a
+    // bare `TestUnexpectedResult` says nothing about whether the hook never
+    // ran, the server never spawned, or the round trip came back wrong.
+    if (!result.ran or !result.blocked or
+        std.mem.indexOf(u8, result.output, "tool=Bash") == null)
+    {
+        std.debug.print(
+            "mcp_tool hook round trip failed: ran={} blocked={} output='{s}'\n",
+            .{ result.ran, result.blocked, result.output },
+        );
+        return error.McpToolHookRoundTripFailed;
+    }
 }
 
 test "hooks-permissions-06: an mcp_tool hook degrades to a non-blocking error with no live client wired" {

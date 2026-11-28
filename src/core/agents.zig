@@ -351,10 +351,31 @@ pub fn renderDetail(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []c
     return out.toOwnedSlice();
 }
 
+/// Wrap an agent's `hooks:` frontmatter (a bare hooks map, as stored in
+/// `hooks_json`) in the settings.json envelope `hook_config.parse` expects, so
+/// the agent's hooks can be registered as session hooks. Returns null when the
+/// agent declares none. Caller owns the result. Mirrors
+/// `skill_types.hooksSettingsJson` for the skill side.
+pub fn hooksSettingsJson(allocator: std.mem.Allocator, spec: *const AgentSpec) !?[]u8 {
+    if (spec.hooks_json.len == 0) return null;
+    return try std.fmt.allocPrint(allocator, "{{\"hooks\":{s}}}", .{spec.hooks_json});
+}
+
 pub fn allowsAllTools(agent: *const AgentSpec) bool {
     if (agent.tools.len == 0) return false;
     for (agent.tools) |tool| {
         if (std.mem.eql(u8, tool, "*") or eqlIgnoreCase(tool, "all")) return true;
+    }
+    return false;
+}
+
+/// The deny half of `allowsTool`, on its own: is `tool_name` on this agent's
+/// `disallowedTools` list? mcp-ide-02 needs it to refuse an `mcp_invoke` call
+/// whose real target (`mcp__server__tool`) the agent disallows, WITHOUT also
+/// requiring that target to appear in the agent's allow-list.
+pub fn disallowsTool(agent: *const AgentSpec, tool_name: []const u8) bool {
+    for (agent.disallowed_tools) |tool| {
+        if (eqlIgnoreCase(tool, tool_name)) return true;
     }
     return false;
 }
@@ -1469,7 +1490,7 @@ const PluginAgentsHomeRestore = struct {
 
     fn deinit(self: PluginAgentsHomeRestore, allocator: std.mem.Allocator) void {
         if (self.prev_home) |h| {
-            const z = allocator.dupeZ(u8, h) catch null;
+            const z = allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 allocator.free(zz);
@@ -1477,7 +1498,7 @@ const PluginAgentsHomeRestore = struct {
             allocator.free(h);
         } else _ = unsetenv("HOME");
         if (self.prev_xdg) |x| {
-            const z = allocator.dupeZ(u8, x) catch null;
+            const z = allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 allocator.free(zz);
@@ -1491,7 +1512,7 @@ fn pinPluginAgentsHome(allocator: std.mem.Allocator, home: []const u8) !PluginAg
     const env = @import("env.zig");
     const prev_home = env.getOwned(allocator, "HOME") catch null;
     const prev_xdg = env.getOwned(allocator, "XDG_CONFIG_HOME") catch null;
-    const home_z = try allocator.dupeZ(u8, home);
+    const home_z = try allocator.dupeSentinel(u8, home, 0);
     defer allocator.free(home_z);
     _ = setenv("HOME", home_z, 1);
     _ = unsetenv("XDG_CONFIG_HOME");

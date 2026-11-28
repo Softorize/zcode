@@ -22,6 +22,7 @@ const prompt_sections = @import("core/prompt_sections.zig");
 const repl_commands = @import("repl_commands.zig");
 const team_tool = @import("tools/team.zig");
 const sdk_output = @import("sdk/output.zig");
+const sdk_headless = @import("sdk/headless.zig");
 const cost_mod = @import("core/cost.zig");
 const session_registry = @import("core/session_registry.zig");
 const tmux_socket = @import("core/tmux_socket.zig");
@@ -117,6 +118,8 @@ pub const cmdMcpNotifications = mcp_cmds.cmdMcpNotifications;
 pub const cmdMcpAdd = mcp_cmds.cmdMcpAdd;
 pub const cmdMcpRemove = mcp_cmds.cmdMcpRemove;
 pub const cmdMcpTest = mcp_cmds.cmdMcpTest;
+pub const cmdMcpApprove = mcp_cmds.cmdMcpApprove;
+pub const cmdMcpResetProjectChoices = mcp_cmds.cmdMcpResetProjectChoices;
 pub const cmdMcpAuthLogin = mcp_cmds.cmdMcpAuthLogin;
 pub const cmdMcpAuthStatus = mcp_cmds.cmdMcpAuthStatus;
 pub const cmdMcpAuthLogout = mcp_cmds.cmdMcpAuthLogout;
@@ -466,6 +469,7 @@ pub fn runOneShot(
             .body = try allocator.dupe(u8, result.final_text),
             .strict_violation = result.strict_violation,
             .session_id = try allocator.dupe(u8, runtime.session_id),
+            .terminal_reason = result.terminal_reason,
         };
     }
 
@@ -493,11 +497,17 @@ pub fn runOneShot(
             result.rounds,
             result.compaction_applied,
             result.strict_violation,
+            // cli-headless-01: the exec-json blob carried no error channel at
+            // all, so `exec --json` reported a hard provider failure as an
+            // ordinary `response` string with nothing to branch on.
+            sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError(),
+            @tagName(result.terminal_reason),
             result.final_text,
             json_traces,
         ),
         .strict_violation = result.strict_violation,
         .session_id = try allocator.dupe(u8, runtime.session_id),
+        .terminal_reason = result.terminal_reason,
     };
 }
 
@@ -578,8 +588,13 @@ pub fn runHeadlessResult(
     // count reached the cap (the loop stops at the cap rather than past it,
     // so >= is the correct comparison). error_max_budget_usd wins when the
     // estimated spend exceeded the cap. Otherwise success.
-    var subtype: sdk_output.ResultSubtype = .success;
-    var stop_reason: []const u8 = "end_turn";
+    // cli-headless-01: seed the subtype from the turn's own machine-readable
+    // terminal reason BEFORE the cap overrides below, so a hard provider
+    // failure (or a host interrupt, or the structured-output retry ceiling)
+    // no longer reports success. See sdk/headless.mapTerminalReason.
+    const seeded = sdk_headless.mapTerminalReason(result.terminal_reason);
+    var subtype: sdk_output.ResultSubtype = seeded.subtype;
+    var stop_reason: []const u8 = seeded.stop_reason;
     if (caps.max_turns) |mt| {
         if (result.rounds >= mt) {
             subtype = .error_max_turns;
@@ -593,14 +608,21 @@ pub fn runHeadlessResult(
         break :blk sdk_output.Usage{
             .input_tokens = runtime.token_status.total_input_tokens,
             .output_tokens = runtime.token_status.total_output_tokens,
+            // The result line reported these as 0 unconditionally: nothing
+            // populated them, so a cached headless run understated its own
+            // spend by the whole cache-write premium.
+            .cache_read_input_tokens = runtime.token_status.total_cache_read_tokens,
+            .cache_creation_input_tokens = runtime.token_status.total_cache_creation_tokens,
         };
     };
 
-    const est_cost = cost_mod.estimateCost(
+    const est_cost = cost_mod.estimateCostWithCache(
         runtime.active_provider,
         runtime.active_model,
         usage.input_tokens,
         usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
     );
     if (subtype == .success) {
         if (caps.max_budget_usd) |budget| {
@@ -620,7 +642,9 @@ pub fn runHeadlessResult(
         .usage = usage,
         .model = try allocator.dupe(u8, runtime.active_model),
         .stop_reason = stop_reason,
-        .structured_output_json = if (caps.json_schema) |s| try allocator.dupe(u8, s) else "",
+        // cli-headless-08: the model's own validated structured payload, not
+        // the caller's `--json-schema` echoed back under the output key.
+        .structured_output_json = try sdk_headless.structuredOutputFor(allocator, caps.json_schema, result.final_text),
     };
 }
 
@@ -681,24 +705,35 @@ pub fn runHeadlessResumeResult(
         break :blk sdk_output.Usage{
             .input_tokens = runtime.token_status.total_input_tokens,
             .output_tokens = runtime.token_status.total_output_tokens,
+            // The result line reported these as 0 unconditionally: nothing
+            // populated them, so a cached headless run understated its own
+            // spend by the whole cache-write premium.
+            .cache_read_input_tokens = runtime.token_status.total_cache_read_tokens,
+            .cache_creation_input_tokens = runtime.token_status.total_cache_creation_tokens,
         };
     };
-    const est_cost = cost_mod.estimateCost(
+    const est_cost = cost_mod.estimateCostWithCache(
         runtime.active_provider,
         runtime.active_model,
         usage.input_tokens,
         usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
     );
 
+    // cli-headless-01: the resumed-turn result used to hardcode
+    // `.success`/"end_turn", so `--resume --print --output-format json` told
+    // its caller the turn succeeded even when the provider call failed hard.
+    const seeded = sdk_headless.mapTerminalReason(result.terminal_reason);
     return .{
-        .subtype = .success,
+        .subtype = seeded.subtype,
         .session_id = try allocator.dupe(u8, runtime.session_id),
         .result_text = try allocator.dupe(u8, result.final_text),
         .num_turns = result.rounds,
         .total_cost_usd = est_cost,
         .usage = usage,
         .model = try allocator.dupe(u8, runtime.active_model),
-        .stop_reason = "end_turn",
+        .stop_reason = seeded.stop_reason,
         .structured_output_json = "",
     };
 }
@@ -1278,8 +1313,35 @@ test "sdk-headless-14: --json-schema sets pending_response_schema and surfaces s
     );
     defer freeHeadlessResult(alloc, &result);
 
-    // The schema is echoed back into the result's structured_output field.
-    try testing_alloc.expectEqualStrings(schema, result.structured_output_json);
-    // A run without a turns cap succeeds.
-    try testing_alloc.expectEqual(sdk_output.ResultSubtype.success, result.subtype);
+    // cli-headless-08: the schema is NOT echoed back as the model's
+    // structured output -- it used to be, which handed a host its own input
+    // under the output key.
+    try testing_alloc.expect(!std.mem.eql(u8, schema, result.structured_output_json));
+    // When the field is present it is the model's real final payload, parsed
+    // and byte-identical to the turn's own text; when the turn produced no
+    // JSON payload the field is omitted rather than filled with anything.
+    if (result.structured_output_json.len > 0) {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.structured_output_json, .{});
+        defer parsed.deinit();
+        try testing_alloc.expectEqualStrings(
+            std.mem.trim(u8, result.result_text, " \t\r\n"),
+            result.structured_output_json,
+        );
+    }
+    // cli-headless-01: this turn's mock replies never conform to the schema,
+    // so the runtime really does exhaust `max_structured_output_retries` --
+    // and the result now SAYS so. It used to report `success` with the
+    // retry-ceiling text in `result`, which is the same "a failed turn looks
+    // like a successful one" bug as the provider-error case: the
+    // `error_max_structured_output_retries` subtype was defined and never
+    // produced by anything.
+    try testing_alloc.expectEqual(
+        sdk_output.ResultSubtype.error_max_structured_output_retries,
+        result.subtype,
+    );
+    try testing_alloc.expect(result.subtype.isError());
+    // No turns cap was set, so the max-turns subtype must not be the one that
+    // claimed this turn.
+    try testing_alloc.expect(result.subtype != .error_max_turns);
+    try testing_alloc.expectEqualStrings("max_structured_output_retries", result.stop_reason);
 }

@@ -25,6 +25,7 @@
 //! parser is the in-scope core and is independently useful.
 
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const std_io = @import("std_io.zig");
 const unicode_sanitize = @import("unicode_sanitize.zig");
 
@@ -318,13 +319,13 @@ test "parseDeepLink rejects ASCII control char in q" {
 }
 
 test "parseDeepLink rejects q over MAX_QUERY_LENGTH" {
-    const long = "x" ** (MAX_QUERY_LENGTH + 1);
+    const long = comptime_str.repeat("x", MAX_QUERY_LENGTH + 1);
     const uri = "claude-cli://open?q=" ++ long;
     try testing.expectError(error.QueryTooLong, parseDeepLink(testing.allocator, uri));
 }
 
 test "parseDeepLink accepts q at exactly MAX_QUERY_LENGTH" {
-    const exact = "x" ** MAX_QUERY_LENGTH;
+    const exact = comptime_str.repeat("x", MAX_QUERY_LENGTH);
     const uri = "claude-cli://open?q=" ++ exact;
     var action = try parseDeepLink(testing.allocator, uri);
     defer action.deinit(testing.allocator);
@@ -345,7 +346,7 @@ test "parseDeepLink accepts windows drive cwd" {
 }
 
 test "parseDeepLink rejects cwd over MAX_CWD_LENGTH" {
-    const long = "/" ++ ("x" ** MAX_CWD_LENGTH);
+    const long = "/" ++ (comptime_str.repeat("x", MAX_CWD_LENGTH));
     const uri = "claude-cli://open?cwd=" ++ long;
     try testing.expectError(error.CwdTooLong, parseDeepLink(testing.allocator, uri));
 }

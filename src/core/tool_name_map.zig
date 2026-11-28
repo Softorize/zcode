@@ -66,6 +66,14 @@ const aliases = [_]Pair{
     .{ .alias = "exit_worktree", .canonical = "ExitWorktree" },
     .{ .alias = "task_get", .canonical = "TaskGet" },
     .{ .alias = "task_output", .canonical = "TaskOutput" },
+    .{ .alias = "task_stop", .canonical = "TaskStop" },
+    // The snake_case spellings tool_dispatch.zig routes to handleTaskStop /
+    // handleTaskOutput beside the PascalCase `KillShell`/`BashOutput` below.
+    // Without them, a name canonicalized for storage and a name canonicalized
+    // for lookup landed in different namespaces, so an admin deny list or a
+    // permission rule written one way did not cover a call spelled the other.
+    .{ .alias = "kill_shell", .canonical = "TaskStop" },
+    .{ .alias = "bash_output", .canonical = "TaskOutput" },
     .{ .alias = "ask_user_question", .canonical = "AskUserQuestion" },
     .{ .alias = "mcp_resources_list", .canonical = "ListMcpResourcesTool" },
     .{ .alias = "mcp_resource_read", .canonical = "ReadMcpResourceTool" },
@@ -88,10 +96,12 @@ const aliases = [_]Pair{
     // Reference LEGACY_TOOL_NAME_ALIASES (cc_strings.txt `var i={...}`), full
     // 12-pair table. Permission rule strings written against these old names
     // must still resolve to the canonical tool (see permission_rule_string.zig
-    // parse step; tools-01's verifier notes that today's live rule matcher --
-    // permission_rules.zig -- does not yet consult this table, so this is
-    // forward-looking correctness for whenever alias-aware rule matching is
-    // wired in, not a fix for an active collision).
+    // parse step). The live rule matcher now folds the CALL name through
+    // `canonicalCallName` as well (permission_rules.Store.decideForm) and the
+    // admin deny list stores and looks up through it too
+    // (policy.Policy.classifyTool), so both sides of every gate share one
+    // namespace -- a one-sided fold is a silent fail-open, because a rule
+    // stored canonically can never match a raw alias-spelled call.
     .{ .alias = "Task", .canonical = "Agent" },
     .{ .alias = "KillShell", .canonical = "TaskStop" },
     .{ .alias = "KillBash", .canonical = "TaskStop" },
@@ -113,6 +123,28 @@ pub fn canonical(name: []const u8) []const u8 {
         if (std.mem.eql(u8, name, p.alias)) return p.canonical;
     }
     return name;
+}
+
+/// Canonical name for a name that arrived on an actual tool CALL, as opposed
+/// to one written in a rule or a policy file.
+///
+/// Identical to `canonical` except that the reference's `Task` -> `Agent` pair
+/// is NOT applied. zcode ships its own unrelated `Task` CRUD tool, and whether
+/// a `Task` call means the subagent launcher or the CRUD handler is decided
+/// from its ARGUMENTS by `agent_tools.canonicalToolNameForArgs`, which runs
+/// upstream of every gate. Folding a CRUD `Task` call onto `Agent` here would
+/// let an `allow: ["Agent(...)"]` rule cover task bookkeeping the author never
+/// named -- a widening, in the one direction a permission gate may not drift.
+///
+/// Every other pair is a pure synonym, so applying it makes the name a call is
+/// gated under the same name a rule or policy is stored under. That symmetry
+/// is the point: `permission_rules.addRule` canonicalizes what it stores, so a
+/// lookup that compares the raw call name can never match an alias-spelled
+/// rule, and a `deny` written one way silently stops covering a call spelled
+/// the other.
+pub fn canonicalCallName(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "Task")) return name;
+    return canonical(name);
 }
 
 /// True when `name` is exactly one of the reference model-facing tool names.

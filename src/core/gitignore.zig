@@ -205,7 +205,7 @@ test "addFileGlobRuleToGitignore writes a rule and is idempotent" {
     _ = setenv("XDG_CONFIG_HOME", fake_config.ptr, 1);
     defer {
         if (prev_xdg) |x| {
-            const restore = allocator.dupeZ(u8, x) catch null;
+            const restore = allocator.dupeSentinel(u8, x, 0) catch null;
             if (restore) |r| {
                 _ = setenv("XDG_CONFIG_HOME", r.ptr, 1);
                 allocator.free(r);

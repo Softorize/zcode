@@ -63,10 +63,10 @@ pub const Axis = enum(u8) {
 };
 
 pub const Deps = struct {
-    axes: std.EnumSet(Axis) = std.EnumSet(Axis).initEmpty(),
+    axes: std.EnumSet(Axis) = std.EnumSet(Axis).empty,
 
     pub fn on(comptime axes: []const Axis) Deps {
-        var set = std.EnumSet(Axis).initEmpty();
+        var set = std.EnumSet(Axis).empty;
         inline for (axes) |a| set.insert(a);
         return .{ .axes = set };
     }
@@ -127,7 +127,7 @@ pub const Registry = struct {
     arena: std.heap.ArenaAllocator,
     sections: std.array_list.Managed(Section),
     cache: std.StringHashMap(CacheEntry),
-    epochs: [Axis.count]u64 = [_]u64{1} ** Axis.count,
+    epochs: [Axis.count]u64 = @splat(1),
 
     pub fn init(allocator: std.mem.Allocator) Registry {
         return .{
@@ -151,7 +151,7 @@ pub const Registry = struct {
     /// Bump the epoch for `axis`. Next `render()` call will
     /// recompute any section that depends on this axis.
     pub fn invalidate(self: *Registry, axis: Axis) void {
-        self.epochs[@intFromEnum(axis)] +%= 1;
+        self.epochs[@backingInt(axis)] +%= 1;
     }
 
     /// Full reset: bump every axis, drop the cache map, reset
@@ -165,7 +165,7 @@ pub const Registry = struct {
     fn isStale(self: *const Registry, entry: CacheEntry, deps: Deps) bool {
         var i: usize = 0;
         while (i < Axis.count) : (i += 1) {
-            const axis: Axis = @enumFromInt(i);
+            const axis: Axis = @fromBackingInt(@intCast(i));
             if (!deps.axes.contains(axis)) continue;
             if (entry.epochs[i] != self.epochs[i]) return true;
         }

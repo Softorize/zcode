@@ -302,6 +302,34 @@ fn resolveCommand(command: []const u8) ?Resolved {
     return null;
 }
 
+/// A command split into its real command word and its argument tail, with
+/// leading env assignments and wrapper commands skipped and the command word
+/// reduced to its basename. Returned as two borrowed slices so the caller
+/// needs no allocator: `A=1 sudo /usr/bin/curl -X POST x` yields
+/// `.{ .command = "curl", .rest = "-X POST x" }`.
+pub const StrippedCommand = struct {
+    command: []const u8,
+    rest: []const u8,
+};
+
+/// Public view of the wrapper/env-assignment stripper this module already used
+/// internally to pick a prefix to SUGGEST.
+///
+/// `core/permission_rules.zig` matches `deny`/`ask` Bash rules against this
+/// view as well as the raw command, because the raw command alone made any
+/// single extra leading word defeat a deny rule: `env curl ...`, `A=1 curl
+/// ...`, `sudo curl ...` and `/usr/bin/curl ...` all walked past
+/// `deny: ["Bash(curl:*)"]`. Returns null when the text holds no command word.
+pub fn stripLeadingWrappers(command: []const u8) ?StrippedCommand {
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const resolved = resolveCommand(trimmed) orelse return null;
+    const word = resolved.command;
+    const base = if (std.mem.lastIndexOfScalar(u8, word, '/')) |at| word[at + 1 ..] else word;
+    if (base.len == 0) return null;
+    return .{ .command = base, .rest = trimmed[resolved.rest_index..] };
+}
+
 // --- prefix extraction -----------------------------------------------------
 
 /// Extract a reusable prefix from a single (non-compound) command.

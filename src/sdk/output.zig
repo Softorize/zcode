@@ -110,6 +110,31 @@ pub fn validatePromptSuggestionsGate(print: bool, format: OutputFormat, prompt_s
     }
 }
 
+/// cli-headless-03: `--permission-prompt-tool <mcp__server__tool>` names an
+/// EXTERNAL authorizer that must gate every tool call. It is honored on the
+/// SDK-transport headless paths (`--output-format json|stream-json`, or
+/// `--input-format stream-json`), which is where the run context that installs
+/// it is built. On the legacy plain-text `--print` path there is no such
+/// context, and silently ignoring a permission hook is the worst possible
+/// outcome -- a CI run believes an authorizer is gating tool calls when
+/// nothing calls it -- so the flag is refused there instead of accepted.
+pub fn validatePermissionPromptToolGate(
+    format: OutputFormat,
+    input_is_stream_json: bool,
+    permission_prompt_tool: ?[]const u8,
+) error{PermissionPromptToolRequiresSdkTransport}!void {
+    if (permission_prompt_tool == null) return;
+    if (format != .text or input_is_stream_json) return;
+    std_io.stderrWriter().print(
+        "error: --permission-prompt-tool requires an SDK transport: add --output-format json, " ++
+            "--output-format stream-json, or --input-format stream-json.\n" ++
+            "  - The named tool is the only thing authorizing tool calls, so the flag is refused " ++
+            "rather than ignored.\n",
+        .{},
+    ) catch {};
+    return error.PermissionPromptToolRequiresSdkTransport;
+}
+
 /// The result subtypes the SDK `result` message can carry. `success` is the
 /// happy path; the `error_*` variants map to the headless limit flags
 /// (sdk-headless-14). `subtype` strings match coreSchemas.ts.

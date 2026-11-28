@@ -17,9 +17,11 @@ are red for reasons unrelated to your change; know which ones to trust.
 
 ## Key points
 
-- **Build with the pinned 0.16 binary**, not homebrew zig:
-  `/Users/example/.local/zig/zig-aarch64-macos-0.16.0/zig`. Homebrew is 0.15.x and
-  will not compile this repo.
+- **Build with the pinned 0.17.1 binary**, not homebrew zig:
+  e.g. `~/.local/zig/zig-aarch64-macos-0.17.1/zig`. Homebrew may still track an
+  older release, and anything before 0.17.1 will not compile this repo (the
+  build system was reworked and the `**` operator was removed). See
+  `docs/MIGRATION_0.17.md`.
 - **Run `zig fmt --check build.zig src tests` before every push.** CI's
   `build-and-test` runs it as the FIRST step and fails fast (~40s) on any drift.
   Hand-edited files frequently drift (e.g. `zig fmt` reflows a labelled-block

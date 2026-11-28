@@ -11,6 +11,7 @@
 //! changes when the visible set changes -- this keeps the prompt cache warm.
 
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const std_io = @import("std_io.zig");
 const skill_types = @import("skill_types.zig");
 
@@ -355,15 +356,15 @@ test "summary falls back to description when when_to_use is empty" {
 
 test "per-entry summary truncated at MAX_ENTRY_CHARS" {
     // 400-char summary; only the first MAX_ENTRY_CHARS bytes should appear.
-    const long = "A" ** 400;
+    const long = comptime_str.repeat("A", 400);
     const s = testSpec("big", "d", long);
     const in = [_]SkillSpec{s};
     const r = try render(testing.allocator, &in, 10_000);
     defer testing.allocator.free(r);
 
-    const run_of_a = "A" ** MAX_ENTRY_CHARS;
+    const run_of_a = comptime_str.repeat("A", MAX_ENTRY_CHARS);
     try testing.expect(std.mem.indexOf(u8, r, run_of_a) != null);
-    const too_many = "A" ** (MAX_ENTRY_CHARS + 1);
+    const too_many = comptime_str.repeat("A", MAX_ENTRY_CHARS + 1);
     try testing.expect(std.mem.indexOf(u8, r, too_many) == null);
 }
 
@@ -425,9 +426,9 @@ test "empty input returns empty owned string" {
 }
 
 test "skills-09 bundled skill keeps full description while user skill degrades" {
-    const long_desc = "B" ** 120;
+    const long_desc = comptime_str.repeat("B", 120);
     const bundled = testSpecScoped("bundled", long_desc, "", .builtin);
-    const user = testSpecScoped("userskill", "U" ** 120, "", .user);
+    const user = testSpecScoped("userskill", comptime_str.repeat("U", 120), "", .user);
     const in = [_]SkillSpec{ bundled, user };
 
     // Budget big enough for the full bundled entry + the user name, but far too
@@ -489,8 +490,8 @@ test "skills-09 bundled entries never dropped even under names-only truncation" 
 test "skills-09 all-bundled set is never degraded under tight budget" {
     // When every visible skill is bundled, the budget cannot force degradation:
     // bundled skills keep full descriptions even if the result overflows.
-    const b1 = testSpecScoped("alpha", "A" ** 100, "", .builtin);
-    const b2 = testSpecScoped("bravo", "B" ** 100, "", .builtin);
+    const b1 = testSpecScoped("alpha", comptime_str.repeat("A", 100), "", .builtin);
+    const b2 = testSpecScoped("bravo", comptime_str.repeat("B", 100), "", .builtin);
     const in = [_]SkillSpec{ b1, b2 };
 
     // Budget far smaller than the full listing.
@@ -498,6 +499,6 @@ test "skills-09 all-bundled set is never degraded under tight budget" {
     defer testing.allocator.free(r);
 
     // Both full descriptions preserved despite the tiny budget.
-    try testing.expect(std.mem.indexOf(u8, r, "A" ** 100) != null);
-    try testing.expect(std.mem.indexOf(u8, r, "B" ** 100) != null);
+    try testing.expect(std.mem.indexOf(u8, r, comptime_str.repeat("A", 100)) != null);
+    try testing.expect(std.mem.indexOf(u8, r, comptime_str.repeat("B", 100)) != null);
 }

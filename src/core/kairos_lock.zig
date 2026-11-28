@@ -261,8 +261,8 @@ fn getpid() i32 {
 fn pidAlive(pid: i32) bool {
     const pid_t: std.posix.pid_t = @intCast(pid);
     return switch (@import("builtin").os.tag) {
-        .linux => std.os.linux.kill(pid_t, @enumFromInt(0)) == 0,
-        else => std.c.kill(pid_t, @enumFromInt(0)) == 0,
+        .linux => std.os.linux.kill(pid_t, @fromBackingInt(@intCast(0))) == 0,
+        else => std.c.kill(pid_t, @fromBackingInt(@intCast(0))) == 0,
     };
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("../core/comptime_str.zig");
 const std_io = @import("../core/std_io.zig");
 const rt = @import("zcode_runtime");
 const rng = @import("../core/rng.zig");
@@ -16,6 +17,14 @@ const env_mod = @import("../core/env.zig");
 const env_validation = @import("../core/env_validation.zig");
 const config_mod = @import("../core/config.zig");
 const tmux_socket = @import("../core/tmux_socket.zig");
+const streaming_child = @import("../core/streaming_child.zig");
+
+/// reliability-06: the cancel probe handed to `streaming_child`. Reads the
+/// same `cancel_requested` flag the spinner thread sets on Esc-Esc / Ctrl+C,
+/// which is what already made cancellation work during a *model* call.
+fn shellCancelRequested(_: ?*anyopaque) bool {
+    return http_common.isCancelRequested();
+}
 
 /// Settings-sourced env pairs (settings-02) applied to spawned tools before
 /// the session env. Borrowed; the backing slices outlive the plan (they live
@@ -239,12 +248,16 @@ pub fn runWithSnapshotAndEnv(
     var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, settings_env);
     defer plan.deinit(allocator);
 
-    // The pre-0.16 impl wrapped a long-poll select() so the user could
-    // Ctrl-C a runaway shell tool from the REPL. std.process.run is now
-    // a single blocking call with a kernel-enforced timeout; mid-call
-    // user-cancel is gone but the timeout still bounds the wait. The
-    // `cancelled` branch below stays as the extension point for when
-    // we re-thread an interrupt path through std.Io.
+    // reliability-06: the interrupt path, restored. This used to be a single
+    // blocking `std.process.run` with only a kernel timeout, so a model that
+    // asked for `timeout_seconds: 3600` parked the REPL's one thread for an
+    // hour: no repaint, no Esc, nothing to do but kill zcode (which, before
+    // reliability-03, also left the terminal in raw mode). `streaming_child`
+    // spawns into its own process group and polls, checking
+    // `http_common.isCancelRequested` -- the same flag the spinner thread sets
+    // on Esc-Esc / Ctrl+C, which already worked during a model call -- so a
+    // runaway shell tool is now interruptible, its descendants die with it,
+    // and whatever it printed first is still returned.
     const timeout_ns: u64 = @as(u64, effective_timeout_seconds) * std.time.ns_per_s;
     // Non-interactive bash must not hang waiting on a TTY. `std.process.run`
     // always points the child's stdin at /dev/null (process.zig:506), which
@@ -261,12 +274,12 @@ pub fn runWithSnapshotAndEnv(
     // cap is at most BASH_MAX_OUTPUT_UPPER) so a runaway command cannot
     // exhaust memory.
     const capture_ceiling = max_output_bytes + 64 * 1024;
-    var run_opts: std.process.RunOptions = .{
+    var run_opts: streaming_child.Options = .{
         .argv = plan.argv,
-        .cwd = .{ .path = plan.child_cwd },
-        .stdout_limit = .limited(capture_ceiling),
-        .stderr_limit = .limited(capture_ceiling),
-        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = timeout_ns }, .clock = .awake } },
+        .cwd = plan.child_cwd,
+        .max_bytes = capture_ceiling,
+        .timeout_ns = timeout_ns,
+        .cancel = shellCancelRequested,
     };
     if (plan.env_map) |*env_map| run_opts.environ_map = env_map;
 
@@ -276,22 +289,19 @@ pub fn runWithSnapshotAndEnv(
     defer stderr.deinit(allocator);
 
     var timed_out = false;
-    const cancelled = false;
+    var cancelled = false;
     var term: std.process.Child.Term = .{ .signal = std.posix.SIG.TERM };
-    const result = std.process.run(allocator, rt.io, run_opts) catch |err| switch (err) {
-        error.Timeout => blk: {
-            timed_out = true;
-            break :blk null;
-        },
-        error.StreamTooLong => null,
-        else => return err,
-    };
-    if (result) |r| {
-        defer allocator.free(r.stdout);
-        defer allocator.free(r.stderr);
-        try stdout.appendSlice(allocator, r.stdout);
-        try stderr.appendSlice(allocator, r.stderr);
-        term = r.term;
+    {
+        var result = try streaming_child.run(allocator, run_opts);
+        defer result.deinit(allocator);
+        try stdout.appendSlice(allocator, result.stdout);
+        try stderr.appendSlice(allocator, result.stderr);
+        term = result.term;
+        switch (result.outcome) {
+            .exited => {},
+            .timed_out => timed_out = true,
+            .cancelled => cancelled = true,
+        }
     }
 
     var out = std_io.StringBuilder.init(allocator);
@@ -733,7 +743,7 @@ fn persistShellOutput(allocator: std.mem.Allocator, output: []const u8, command:
 /// (including EPERM for "not yours") means it's still around.
 fn backgroundPidIsAlive(pid: i32) bool {
     const pid_t: std.posix.pid_t = @intCast(pid);
-    if (std.c.kill(pid_t, @enumFromInt(0)) != 0) {
+    if (std.c.kill(pid_t, @fromBackingInt(@intCast(0))) != 0) {
         // ESRCH means the process is gone; anything else (EPERM etc.)
         // implies it exists. Treat any non-ESRCH errno as alive.
         const e = std.posix.errno(@as(c_int, -1));
@@ -798,10 +808,14 @@ fn wrapWithSnapshot(
 /// Apply settings-sourced env (settings-02) and then session-scoped env vars
 /// to a plan's env_map. Used by every execution plan path so config `[env]`
 /// values and `/env set` values reach the child process regardless of whether
-/// we're sandboxed or not. If the plan didn't already have an env_map we create
-/// one from the inherited process env first. No-op when both the settings env
-/// and the session store are empty, so unsandboxed commands keep inheriting the
-/// raw process env without paying a copy.
+/// we're sandboxed or not. If the plan didn't already have an env_map we seed
+/// one from the PARENT process env first -- `environ_map` REPLACES the child
+/// environment rather than extending it, so building from empty stripped
+/// PATH/HOME/LANG/SSH_AUTH_SOCK from the child the moment anything at all
+/// (one session var, one settings `[env]` entry, or merely having tmux on
+/// PATH) triggered the custom-env plan. No-op when nothing needs overriding,
+/// so unsandboxed commands keep inheriting the raw process env without paying
+/// a copy.
 ///
 /// Precedence: settings env is applied FIRST, then session env on top, so
 /// `/env set FOO=...` overrides a `[env] FOO = ...` config value (matching the
@@ -819,7 +833,9 @@ fn applySessionEnvToPlan(allocator: std.mem.Allocator, plan: *ExecutionPlan, set
         if (session_env.count() == 0 and settings_env.len == 0 and !tmux_socket.tmuxAvailable(allocator)) {
             return;
         }
-        plan.env_map = std.process.Environ.Map.init(allocator);
+        // Seed from the parent environment, then layer the overrides on top:
+        // an override must ADD to the child's environment, not replace it.
+        plan.env_map = try env_mod.parentEnvMap(allocator);
     }
     // Settings env first (lower precedence). The backing slices live on
     // Config, which outlives the plan, so put() borrowing them is safe.
@@ -880,10 +896,14 @@ fn buildMacosSeatbeltPlan(
     var env_map: ?std.process.Environ.Map = null;
     errdefer if (env_map) |*map| map.deinit();
 
+    // Only the WRITABLE scratch dir is profile-conditional. The env map is
+    // built for every enforced profile, read-only included: it is what strips
+    // the provider keys, cloud credentials and CI tokens from the child, and
+    // skipping it meant the child inherited the full parent environment.
     if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
         temp_dir = try createScopedTempDir(allocator);
-        env_map = try buildSandboxedEnvMap(allocator, temp_dir.?);
     }
+    env_map = try buildSandboxedEnvMap(allocator, temp_dir);
 
     const profile_text = try buildMacosProfile(allocator, cwd, resolved_cwd, sandbox_profile, temp_dir);
     defer allocator.free(profile_text);
@@ -918,10 +938,14 @@ fn buildLinuxBwrapPlan(
     var env_map: ?std.process.Environ.Map = null;
     errdefer if (env_map) |*map| map.deinit();
 
+    // Only the WRITABLE scratch dir is profile-conditional. The env map is
+    // built for every enforced profile, read-only included: it is what strips
+    // the provider keys, cloud credentials and CI tokens from the child, and
+    // skipping it meant the child inherited the full parent environment.
     if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
         temp_dir = try createScopedTempDir(allocator);
-        env_map = try buildSandboxedEnvMap(allocator, temp_dir.?);
     }
+    env_map = try buildSandboxedEnvMap(allocator, temp_dir);
 
     var argv = std.array_list.Managed([]const u8).init(allocator);
     defer {
@@ -1135,31 +1159,91 @@ fn sbplQuote(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn buildSandboxedEnvMap(allocator: std.mem.Allocator, temp_dir: []const u8) !std.process.Environ.Map {
+/// Build the environment handed to a sandbox-wrapped child shell.
+///
+/// `temp_dir` is null for the `read-only` profile, which has no writable
+/// scratch directory: that profile gets the same allowlisted environment,
+/// just without the TMPDIR/HOME redirection. It used to get NO map at all,
+/// which meant `std.process.spawn` inherited the FULL parent environment and
+/// `env | grep TOKEN` inside the most restrictive profile printed every
+/// provider key on the box.
+fn buildSandboxedEnvMap(allocator: std.mem.Allocator, temp_dir: ?[]const u8) !std.process.Environ.Map {
+    // ALLOWLIST, not parent-env-minus-denylist.
+    //
+    // `environ_map` REPLACES the child's environment, so a map built from
+    // empty gave the sandboxed shell no PATH/HOME/LANG at all and `git`, `rg`
+    // and `npm` became "command not found". Copying the whole parent env and
+    // deleting the names that look secret fixes that, but it fails open: the
+    // parent env of a developer shell is full of secret-bearing names that no
+    // prefix/substring heuristic knows (DATABASE_URL, REDIS_URL, MONGODB_URI,
+    // SENTRY_DSN, a bare OPENROUTER_KEY), and every one of them would reach a
+    // shell whose entire purpose is to be untrusted.
+    //
+    // So: name the handful of variables a build/test command genuinely needs,
+    // copy only those, and run the secret scrub over the result anyway as a
+    // second pass (cheap, and it keeps a future allowlist entry from
+    // reintroducing a leak). Anything else a command needs can be exported
+    // inside the command itself, which is explicit and visible in the
+    // transcript.
     var env_map = std.process.Environ.Map.init(allocator);
     errdefer env_map.deinit();
+    try copyAllowlistedParentEnv(&env_map);
 
-    // Strip secret-bearing env vars before forwarding to the child shell.
-    // Previously `buildSandboxedEnvMap` copied the full parent env which
-    // leaked provider API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, ...),
-    // cloud credentials (AWS_*, AZURE_*, GCP_*), CI tokens (GITHUB_TOKEN,
-    // GH_TOKEN), and zcode's own ZCODE_* configuration into any command
-    // the user or model ran under `shell`. A sandboxed shell that can
-    // run `env | grep TOKEN` is no sandbox at all.
+    // Second pass. No allowlisted name matches the heuristic today, so this
+    // is belt-and-braces: it only matters when the allowlist grows.
     scrubSecretEnvVars(&env_map);
 
-    const home_dir = try std.fs.path.join(allocator, &.{ temp_dir, "home" });
+    const dir = temp_dir orelse return env_map;
+
+    const home_dir = try std.fs.path.join(allocator, &.{ dir, "home" });
     defer allocator.free(home_dir);
     std.Io.Dir.createDirAbsolute(rt.io, home_dir, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
 
-    try env_map.put("TMPDIR", temp_dir);
-    try env_map.put("TMP", temp_dir);
-    try env_map.put("TEMP", temp_dir);
+    try env_map.put("TMPDIR", dir);
+    try env_map.put("TMP", dir);
+    try env_map.put("TEMP", dir);
     try env_map.put("HOME", home_dir);
     return env_map;
+}
+
+/// Parent-environment names a sandbox-wrapped child shell may inherit.
+///
+/// Everything a `cc`/`git`/`npm`/`pytest` invocation needs to find its tools
+/// and render output correctly, and nothing that carries credentials. `HOME`
+/// is here for the `read-only` profile, which has no scratch directory to
+/// redirect it into; the other profiles overwrite it below.
+const sandbox_env_allowlist = [_][]const u8{
+    "PATH",     "HOME",    "SHELL",     "USER",
+    "LOGNAME",  "TERM",    "TERMINFO",  "LANG",
+    "LANGUAGE", "TZ",      "COLORTERM", "NO_COLOR",
+    "CLICOLOR", "PWD",     "SHLVL",     "HOSTNAME",
+    "LINES",    "COLUMNS",
+    // Locale split-outs (LC_ALL, LC_CTYPE, ...) are matched by prefix below.
+};
+
+/// True when `name` is allowlisted for the sandboxed child: an exact match in
+/// `sandbox_env_allowlist`, or an `LC_` locale variable.
+fn sandboxEnvAllowed(name: []const u8) bool {
+    if (name.len > 3 and std.mem.startsWith(u8, name, "LC_")) return true;
+    for (sandbox_env_allowlist) |allowed| {
+        if (std.mem.eql(u8, name, allowed)) return true;
+    }
+    return false;
+}
+
+/// Copy the allowlisted subset of the parent environment into `env_map`.
+fn copyAllowlistedParentEnv(env_map: *std.process.Environ.Map) !void {
+    var parent = try env_mod.parentEnvMap(env_map.allocator);
+    defer parent.deinit();
+    var it = parent.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!sandboxEnvAllowed(key)) continue;
+        try env_map.put(key, entry.value_ptr.*);
+    }
 }
 
 fn scrubSecretEnvVars(env_map: *std.process.Environ.Map) void {
@@ -1397,7 +1481,7 @@ test "truncateForModel cuts long output and counts dropped lines" {
 }
 
 test "truncateForModel passes image data-URIs through untruncated" {
-    const img = "data:image/png;base64," ++ ("A" ** 100);
+    const img = "data:image/png;base64," ++ (comptime_str.repeat("A", 100));
     const r = truncateForModel(img, 10);
     try testing.expect(!r.truncated);
     try testing.expect(r.is_image);
@@ -1418,6 +1502,44 @@ test "shell run truncates long stdout with a lines-truncated note" {
     try testing.expect(std.mem.indexOf(u8, result, "lines truncated") != null);
     try testing.expect(std.mem.indexOf(u8, result, "\"output_truncated\":true") != null);
     try testing.expect(std.mem.indexOf(u8, result, "\"truncated_lines\":") != null);
+}
+
+test "reliability-06: a cancel terminates a long-running shell tool instead of blocking on it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const started = clock.nowNanos();
+    // Arm the same flag the spinner thread sets on Esc-Esc / Ctrl+C. Set
+    // directly rather than via requestCancel so the cancel *reason* global is
+    // left alone for other tests.
+    http_common.cancel_requested.store(true, .release);
+    defer http_common.beginNewRequest();
+
+    // A 600s sleep with a 600s timeout: before this, the call blocked for the
+    // full ten minutes with no way out.
+    const result = try run(testing.allocator, ".", "sleep 600", 600, "danger-full-access");
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "[cancelled by user]") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"cancelled\":true") != null);
+
+    const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 30_000);
+}
+
+test "reliability-06: a command that outruns its timeout is terminated and reported" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    http_common.beginNewRequest();
+    const started = clock.nowNanos();
+    // 1s is the floor `effective_timeout_seconds` clamps to.
+    const result = try run(testing.allocator, ".", "sleep 600", 1, "danger-full-access");
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "[timeout=1s]") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"timed_out\":true") != null);
+
+    const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 30_000);
 }
 
 test "envKeyLooksSensitive flags common secret patterns" {
@@ -1841,6 +1963,154 @@ test "settings-02: applySessionEnvToPlan applies settings env, session env wins"
     // Session FOO overrides settings FOO; BAZ from settings passes through.
     try testing.expectEqualStrings("session", plan.env_map.?.get("FOO").?);
     try testing.expectEqualStrings("settings", plan.env_map.?.get("BAZ").?);
+}
+
+test "applySessionEnvToPlan seeds the child env from the parent process env" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    // The regression: any override at all (one session var, one settings
+    // `[env]` entry, or merely tmux being installed) built the map from EMPTY,
+    // and `environ_map` replaces rather than extends the child environment --
+    // so the shell lost PATH, HOME, LANG and SSH_AUTH_SOCK and `git`, `rg`,
+    // `npm` all became "command not found".
+    _ = setenv("ZCODE_SHELL_ENV_PARENT_MARKER", "inherited", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_PARENT_MARKER");
+    try session_env.set(testing.allocator, "FOO", "session");
+
+    var plan: ExecutionPlan = .{
+        .argv = try duplicateArgv(testing.allocator, &.{ "/bin/sh", "-c", "true" }),
+        .child_cwd = try testing.allocator.dupe(u8, "."),
+    };
+    defer plan.deinit(testing.allocator);
+
+    try applySessionEnvToPlan(testing.allocator, &plan, &.{});
+
+    try testing.expectEqualStrings("session", plan.env_map.?.get("FOO").?);
+    try testing.expectEqualStrings("inherited", plan.env_map.?.get("ZCODE_SHELL_ENV_PARENT_MARKER").?);
+    try testing.expect(plan.env_map.?.get("PATH") != null);
+}
+
+test "buildSandboxedEnvMap inherits the parent env and strips secrets" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    var env_map = try buildSandboxedEnvMap(testing.allocator, dir);
+    defer env_map.deinit();
+
+    // Inherited: the sandboxed shell needs a real PATH to find any binary.
+    try testing.expect(env_map.get("PATH") != null);
+    // Scrubbed: the scrubber ran against an empty map before this change, so
+    // its whole comment about stripping API keys described a no-op.
+    try testing.expect(env_map.get("ZCODE_SHELL_ENV_FAKE_TOKEN") == null);
+    // Redirected into the sandbox scratch dir.
+    try testing.expect(std.mem.startsWith(u8, env_map.get("HOME").?, dir));
+    try testing.expectEqualStrings(dir, env_map.get("TMPDIR").?);
+}
+
+test "buildSandboxedEnvMap forwards only allowlisted names, not parent-env-minus-denylist" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The regression this pins: seeding the child env from the FULL parent
+    // environment and then deleting names that match a prefix/substring
+    // heuristic fails open. None of these four names matches the denylist
+    // (no AWS_/ZCODE_/GH_ prefix, no TOKEN/SECRET/API_KEY/AUTH substring),
+    // yet every one of them carries a credential in a real developer shell --
+    // and the sandboxed shell can run `env`.
+    _ = setenv("DATABASE_URL", "postgres://user:pa55w0rd@db/app", 1);
+    defer _ = unsetenv("DATABASE_URL");
+    _ = setenv("REDIS_URL", "redis://:pa55w0rd@cache:6379", 1);
+    defer _ = unsetenv("REDIS_URL");
+    _ = setenv("MONGODB_URI", "mongodb://user:pa55w0rd@mongo/db", 1);
+    defer _ = unsetenv("MONGODB_URI");
+    _ = setenv("OPENROUTER_KEY", "sk-or-v1-deadbeef", 1);
+    defer _ = unsetenv("OPENROUTER_KEY");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    // Both shapes: with a scratch dir (workspace-write / no-network) and
+    // without one (read-only). Neither may widen the child environment.
+    for ([_]?[]const u8{ dir, null }) |maybe_dir| {
+        var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir);
+        defer env_map.deinit();
+
+        try testing.expect(env_map.get("DATABASE_URL") == null);
+        try testing.expect(env_map.get("REDIS_URL") == null);
+        try testing.expect(env_map.get("MONGODB_URI") == null);
+        try testing.expect(env_map.get("OPENROUTER_KEY") == null);
+
+        // What the allowlist exists for: a usable toolchain environment.
+        try testing.expect(env_map.get("PATH") != null);
+    }
+}
+
+test "sandboxEnvAllowed admits the toolchain names and refuses the rest" {
+    try testing.expect(sandboxEnvAllowed("PATH"));
+    try testing.expect(sandboxEnvAllowed("HOME"));
+    try testing.expect(sandboxEnvAllowed("TERM"));
+    try testing.expect(sandboxEnvAllowed("LANG"));
+    try testing.expect(sandboxEnvAllowed("LC_ALL"));
+    try testing.expect(sandboxEnvAllowed("LC_CTYPE"));
+
+    try testing.expect(!sandboxEnvAllowed("LC_"));
+    try testing.expect(!sandboxEnvAllowed("DATABASE_URL"));
+    try testing.expect(!sandboxEnvAllowed("SENTRY_DSN"));
+    try testing.expect(!sandboxEnvAllowed("ANTHROPIC_API_KEY"));
+    try testing.expect(!sandboxEnvAllowed("SSH_AUTH_SOCK"));
+    // Prefix-adjacent names must not sneak in on a startsWith match.
+    try testing.expect(!sandboxEnvAllowed("PATHEXT"));
+    try testing.expect(!sandboxEnvAllowed("HOMEBREW_PREFIX"));
+}
+
+test "the read-only profile also gets a scrubbed env map, not the raw parent env" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // read-only was the ONE enforced profile that built no env map at all, so
+    // std.process.spawn inherited the full parent environment and
+    // `env | grep TOKEN` inside the strictest sandbox printed every provider
+    // key on the box. It has no writable scratch dir, hence the null.
+    _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
+
+    var env_map = try buildSandboxedEnvMap(testing.allocator, null);
+    defer env_map.deinit();
+
+    try testing.expect(env_map.get("ZCODE_SHELL_ENV_FAKE_TOKEN") == null);
+    try testing.expect(env_map.get("PATH") != null);
+}
+
+test "an enforced-sandbox plan always carries an env map, read-only included" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!sandbox_mod.hasShellSandboxBackend("read-only")) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
+        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, &.{});
+        defer plan.deinit(testing.allocator);
+        // A null env_map means "inherit the parent environment wholesale",
+        // which for an enforced profile hands the child every secret we hold.
+        try testing.expect(plan.env_map != null);
+        try testing.expect(plan.env_map.?.get("ZCODE_SHELL_ENV_FAKE_TOKEN") == null);
+    }
 }
 
 test "settings-02: applySessionEnvToPlan with empty settings and no session is a no-op" {

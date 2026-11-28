@@ -7,6 +7,7 @@ const mcp_client = @import("mcp/client.zig");
 const mcp_oauth = @import("mcp/oauth.zig");
 const mcp_config = @import("core/mcp_config.zig");
 const mcp_policy = @import("core/mcp_policy.zig");
+const mcp_approval = @import("core/mcp_approval.zig");
 
 // --- MCP commands ---
 
@@ -38,6 +39,21 @@ pub fn assertMcpServerKnown(
 pub fn cmdMcpList(allocator: std.mem.Allocator, mcp: *mcp_client.Client, writer: anytype) !void {
     const servers = try mcp.list();
     defer mcp_client.freeServers(allocator, servers);
+
+    // mcp-ide-03/04: a server that was configured but deliberately NOT
+    // connected (pending project approval, blocked by enterprise policy,
+    // disabled) is absent from `list()`. Reporting it on stderr keeps stdout's
+    // name/transport TSV machine-readable while making sure a pending
+    // `.mcp.json` server does not just look like it vanished.
+    const blocked = mcp.blockedServers();
+    if (blocked.len > 0) {
+        const stderr = std_io.stderrWriter();
+        for (blocked) |b| {
+            const safe = try display_safe.sanitize(allocator, b.name);
+            defer allocator.free(safe);
+            try stderr.print("not connected: {s} ({s})\n", .{ safe, b.reason.describe() });
+        }
+    }
 
     if (servers.len == 0) {
         try writer.writeAll("no mcp servers\n");
@@ -419,10 +435,63 @@ pub fn cmdMcpRemove(mcp: *mcp_client.Client, subject: ?[]const u8, writer: anyty
     return error.McpServerNotFound;
 }
 
+/// mcp-ide-04: record "yes, run this repository's MCP server" (or "no") for a
+/// project `.mcp.json` server. Deliberately NOT gated on `assertMcpServerKnown`:
+/// a pending server is by definition absent from `mcp list`, so requiring it to
+/// be listed first would make approval impossible.
+pub fn cmdMcpApprove(
+    allocator: std.mem.Allocator,
+    subject: ?[]const u8,
+    choice: mcp_approval.ProjectChoice,
+    writer: anytype,
+) !void {
+    const name = subject orelse return error.MissingMcpServer;
+    const cwd = try std.process.currentPathAlloc(rt.io, allocator);
+    defer allocator.free(cwd);
+
+    try mcp_approval.setProjectServerChoice(allocator, cwd, name, choice);
+
+    const safe = try display_safe.sanitize(allocator, name);
+    defer allocator.free(safe);
+    switch (choice) {
+        .approve => try writer.print("approved mcp server {s} for this project\n", .{safe}),
+        .reject => try writer.print("rejected mcp server {s} for this project\n", .{safe}),
+    }
+}
+
+/// mcp-ide-04: forget every stored approve/reject choice for this project, so
+/// each `.mcp.json` server goes back to pending.
+pub fn cmdMcpResetProjectChoices(allocator: std.mem.Allocator, writer: anytype) !void {
+    const cwd = try std.process.currentPathAlloc(rt.io, allocator);
+    defer allocator.free(cwd);
+
+    const cleared = try mcp_approval.resetProjectChoices(allocator, cwd);
+    if (cleared == 0) {
+        try writer.writeAll("no stored project mcp server choices\n");
+        return;
+    }
+    try writer.print("cleared {d} project mcp server choice(s)\n", .{cleared});
+}
+
 pub fn cmdMcpTest(allocator: std.mem.Allocator, mcp: *mcp_client.Client, subject: ?[]const u8, writer: anytype) !void {
     const name = subject orelse return error.MissingMcpServer;
     try assertMcpServerKnown(mcp, name, "mcp test");
-    const out = try mcp.testServer(name);
+    const out = mcp.testServer(name) catch |err| switch (err) {
+        // mcp-ide-03: `assertMcpServerKnown` normally catches these first;
+        // translate them anyway so a refusal exits 1 with a sentence instead of
+        // escaping main's error switch as an unhandled error tag.
+        error.McpServerBlockedByPolicy,
+        error.McpServerPendingApproval,
+        error.McpServerDisabled,
+        => {
+            try std_io.stderrWriter().print(
+                "error: mcp test: server '{s}' is configured but not connectable ({s}).\n",
+                .{ name, @errorName(err) },
+            );
+            return error.McpServerNotFound;
+        },
+        else => return err,
+    };
     defer allocator.free(out);
     try writer.print("{s}\n", .{out});
 }

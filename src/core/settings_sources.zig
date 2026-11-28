@@ -143,8 +143,11 @@ pub fn sourcePath(
 ///
 /// The caller owns the returned Parsed and must call `.deinit()` on it.
 /// Hostile payloads are bounded via parse_helpers.parseJsonBounded.
-/// Oversize files (StreamTooLong) and parse errors degrade to null rather
-/// than failing the whole load, mirroring the reference's lenient read.
+///
+/// A file that is present but unusable (oversize, unreadable, or invalid
+/// JSON) degrades to null with a warning for the user/project/local scopes,
+/// and is a `SettingsReadError` for the authoritative `policy` and
+/// operator-supplied `flag` scopes.
 pub fn readSource(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -156,14 +159,18 @@ pub fn readSource(
     // merged with zcode winning on a shared key. Every other scope is a
     // single-file read.
     if (source == .user) return readUserSource(allocator);
-    // config-layout-missed-149: the policy scope additionally reads the
-    // reference's OS-standard managed-settings.json, winning on a shared
-    // key over zcode's own user-writable policy file.
+    // config-layout-missed-149: the policy scope prefers the reference's
+    // OS-standard managed-settings.json over zcode's own user-writable
+    // policy file -- see `readPolicySource`.
     if (source == .policy) return readPolicySource(allocator);
 
     const path = (try sourcePath(allocator, cwd, source, flag_path)) orelse return null;
     defer allocator.free(path);
 
+    // `--settings` is a path the operator typed, so a malformed file there is
+    // an error rather than something to ignore; the three repo/user scopes
+    // stay lenient (warn and carry on).
+    if (source == .flag) return readSettingsFileStrict(allocator, path);
     return readSettingsFile(allocator, path);
 }
 
@@ -213,16 +220,34 @@ fn mergeSettingsSources(
     return parse_helpers.parseJsonBounded(std.json.Value, allocator, body.items()) catch null;
 }
 
-/// Shared bounded-JSON-file reader used by every disk-backed source. Missing
-/// file, oversize file (StreamTooLong), and parse errors all degrade to null
-/// (a lenient read, mirroring the reference) rather than failing the whole
-/// settings load.
-fn readSettingsFile(allocator: std.mem.Allocator, path: []const u8) !?std.json.Parsed(std.json.Value) {
+/// Why a settings file that EXISTS produced no value. A missing file is not
+/// one of these -- that is the normal case and reads as `null`.
+pub const SettingsReadError = error{
+    /// Present but could not be read (permissions, IO error, a directory).
+    SettingsFileUnreadable,
+    /// Past the `MAX_SETTINGS_BYTES` cap.
+    SettingsFileTooLarge,
+    /// Present and readable but not valid JSON.
+    SettingsJsonInvalid,
+};
+
+/// Shared bounded-JSON-file reader used by every disk-backed source, in its
+/// strict form: a missing file reads as `null`, but a file that is present
+/// and unusable is an error naming which way it is unusable.
+///
+/// Every failure mode used to degrade to `null` with no log, no stderr line
+/// and no exit code, so a single trailing comma in a deployed
+/// managed-settings.json dropped the whole managed deny list and the
+/// `allowManaged*Only` switches and started the session fully permissive and
+/// silent. The policy and flag sources now propagate this (see `readSource`
+/// and `ensurePolicySourceReadable`); user/project/local keep loading through
+/// the lenient wrapper below, which warns instead of failing the session.
+fn readSettingsFileStrict(allocator: std.mem.Allocator, path: []const u8) !?std.json.Parsed(std.json.Value) {
     const data = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(MAX_SETTINGS_BYTES)) catch |err| switch (err) {
         error.FileNotFound => return null,
-        // 256 KiB cap exceeded: treat as empty / ignore rather than fail.
-        error.StreamTooLong => return null,
-        else => return null,
+        error.StreamTooLong => return SettingsReadError.SettingsFileTooLarge,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return SettingsReadError.SettingsFileUnreadable,
     };
     defer allocator.free(data);
 
@@ -234,7 +259,51 @@ fn readSettingsFile(allocator: std.mem.Allocator, path: []const u8) !?std.json.P
         return try parse_helpers.parseJsonBounded(std.json.Value, allocator, "{}");
     }
 
-    return parse_helpers.parseJsonBounded(std.json.Value, allocator, clean) catch return null;
+    return parse_helpers.parseJsonBounded(std.json.Value, allocator, clean) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => SettingsReadError.SettingsJsonInvalid,
+    };
+}
+
+/// Lenient read for the non-authoritative sources: a present-but-unusable
+/// file degrades to `null`, as before, but says so once on stderr instead of
+/// vanishing silently.
+fn readSettingsFile(allocator: std.mem.Allocator, path: []const u8) !?std.json.Parsed(std.json.Value) {
+    return readSettingsFileStrict(allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            warnUnusableSettingsFile(path, err);
+            return null;
+        },
+    };
+}
+
+/// One-line reason for a `SettingsReadError`, for both the warning above and
+/// the fatal startup message.
+pub fn readErrorReason(err: anyerror) []const u8 {
+    return switch (err) {
+        SettingsReadError.SettingsFileTooLarge => "larger than the 256 KiB settings cap",
+        SettingsReadError.SettingsJsonInvalid => "not valid JSON",
+        SettingsReadError.SettingsFileUnreadable => "present but unreadable",
+        else => "unusable",
+    };
+}
+
+/// Paths already warned about, so a malformed project settings.json does not
+/// print once per hook dispatch. Bounded and lossy on purpose: the ring just
+/// suppresses repeats, it is not a correctness mechanism.
+var warned_paths: [16]u64 = @splat(0);
+var warned_next: usize = 0;
+
+fn warnUnusableSettingsFile(path: []const u8, err: anyerror) void {
+    const key = std.hash.Wyhash.hash(0, path);
+    for (warned_paths) |seen| if (seen == key) return;
+    warned_paths[warned_next % warned_paths.len] = key;
+    warned_next += 1;
+    std_io.stderrWriter().print(
+        "zcode: warning: ignoring {s}: {s}. Settings from this file are NOT in effect.\n",
+        .{ path, readErrorReason(err) },
+    ) catch {};
 }
 
 /// config-layout-01: user-scope settings resolution. Claude Code's user
@@ -264,27 +333,58 @@ fn readUserSource(allocator: std.mem.Allocator) !?std.json.Parsed(std.json.Value
 /// config-layout-missed-149: policy-scope settings resolution. zcode's own
 /// `.policy` file lives at `{zcode_home}/policy/settings.json` -- a path
 /// under the user's own home directory, which the very user the tier is
-/// meant to govern can freely edit. The reference's actual enterprise
-/// managed-settings.json instead lives at a fixed, admin-owned OS path
+/// meant to govern can freely edit. The enterprise managed-settings.json
+/// instead lives at a fixed, admin-owned OS path
 /// (`paths.managedSettingsJsonPath`) that an unprivileged user cannot write.
-/// Both are read and shallow-merged, with the OS-standard file's keys
-/// winning a shared key -- it is the tier that is supposed to be
-/// authoritative. When the platform has no defined reference path (only
-/// macOS/Linux/Windows do), this degrades to reading zcode's own file only.
+///
+/// The two are therefore NOT merged. They used to be, shallow-merged at the
+/// top level with the OS file winning only the keys it also defined -- so
+/// every key the administrator omitted was contributed by the user, at the
+/// top of the precedence chain, labelled "enterprise managed settings". An
+/// admin file that set `allowManagedPermissionRulesOnly: true` without a
+/// `permissions` block handed the user's own `permissions` the policy scope,
+/// i.e. made their rules the only ones honoured. A deployed managed file is
+/// now the whole tier; zcode's own policy file is read only when no managed
+/// file is deployed (including on a platform with no defined managed path),
+/// where it is self-governance and cannot escalate anything.
 fn readPolicySource(allocator: std.mem.Allocator) !?std.json.Parsed(std.json.Value) {
+    const os_path = try paths.managedSettingsJsonPath(allocator);
+    defer if (os_path) |p| allocator.free(p);
+    if (os_path) |p| {
+        // Strict, and NOT merged: see the doc comment above. An
+        // administrator-owned file that is present but unusable is an error,
+        // never a silent downgrade to the user's own file.
+        if (try readSettingsFileStrict(allocator, p)) |os_parsed| return os_parsed;
+    }
+
+    // No administrator-owned managed file on this machine, so there is no
+    // tier to subvert: zcode's own `{zcode_home}/policy/settings.json` is the
+    // user governing themselves, and is read as before.
     var resolved = try paths.resolve(allocator);
     defer resolved.deinit(allocator);
     const zcode_path = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "policy", "settings.json" });
     defer allocator.free(zcode_path);
+    return readSettingsFile(allocator, zcode_path);
+}
 
-    const zcode_parsed = try readSettingsFile(allocator, zcode_path);
-
+/// Fail-closed startup gate for the authoritative settings source: when an
+/// administrator-owned managed-settings.json is deployed and cannot be used,
+/// abort instead of running without it. Mirrors the managed TOML path, which
+/// already fails closed with "Managed files use strict schema validation and
+/// fail closed." Returns the offending path (caller owns it) alongside the
+/// error so the message can name the file.
+pub fn ensurePolicySourceReadable(allocator: std.mem.Allocator) !void {
     const os_path = try paths.managedSettingsJsonPath(allocator);
     defer if (os_path) |p| allocator.free(p);
-    const os_parsed = if (os_path) |p| try readSettingsFile(allocator, p) else null;
-
-    // The OS-standard file is the `override` side: its keys win a shared key.
-    return mergeSettingsSources(allocator, zcode_parsed, os_parsed);
+    const p = os_path orelse return;
+    var parsed = readSettingsFileStrict(allocator, p) catch |err| {
+        std_io.stderrWriter().print(
+            "error: managed settings error: {s} is {s}. Managed files fail closed; fix or remove the file.\n",
+            .{ p, readErrorReason(err) },
+        ) catch {};
+        return err;
+    } orelse return;
+    parsed.deinit();
 }
 
 // ── Lenient accessors ──────────────────────────────────────────────────
@@ -662,7 +762,7 @@ test "config-layout-missed-149: policy source falls back to the OS managed-setti
     try testing.expectEqualStrings("Read", allow[0].string);
 }
 
-test "config-layout-missed-149: when both the OS managed-settings.json and zcode's policy file define a key, the OS file wins" {
+test "a deployed OS managed-settings.json is the whole policy tier" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -698,8 +798,82 @@ test "config-layout-missed-149: when both the OS managed-settings.json and zcode
     try testing.expectEqual(@as(usize, 1), allow.len);
     try testing.expectEqualStrings("Read", allow[0].string);
 
-    // Key only zcode's own policy file defines survives the merge.
-    try testing.expectEqualStrings("zcode-theme", getString(policy.value, "theme").?);
+    // And a key the administrator did NOT define is no longer contributed by
+    // the user-writable file: the two used to be shallow-merged, so anything
+    // the managed file omitted arrived at the top of the precedence chain
+    // labelled "enterprise managed settings".
+    try testing.expect(getString(policy.value, "theme") == null);
+}
+
+test "an unusable deployed managed-settings.json fails closed instead of falling back to the user's policy file" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    const managed_path = try std.fs.path.join(alloc, &.{ root, "managed-settings.json" });
+    defer alloc.free(managed_path);
+    // One trailing comma -- the typo that used to drop the entire managed
+    // deny list and every allowManaged*Only switch, silently.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "managed-settings.json",
+        .data = "{\"permissions\":{\"deny\":[\"Bash\"]},}",
+    });
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", managed_path);
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/policy");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/policy/settings.json",
+        .data = "{\"permissions\":{\"allow\":[\"Bash\"]}}",
+    });
+
+    try testing.expectError(SettingsReadError.SettingsJsonInvalid, readSource(alloc, root, .policy, null));
+    try testing.expectError(SettingsReadError.SettingsJsonInvalid, ensurePolicySourceReadable(alloc));
+}
+
+test "an oversize managed-settings.json is an error, not an empty policy tier" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    const big = try alloc.alloc(u8, MAX_SETTINGS_BYTES + 1);
+    defer alloc.free(big);
+    @memset(big, ' ');
+    const managed_path = try std.fs.path.join(alloc, &.{ root, "managed-settings.json" });
+    defer alloc.free(managed_path);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "managed-settings.json", .data = big });
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", managed_path);
+
+    try testing.expectError(SettingsReadError.SettingsFileTooLarge, ensurePolicySourceReadable(alloc));
+}
+
+test "a malformed project settings.json still loads leniently" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{not json" });
+
+    // Repo-supplied settings must never be able to abort the session, so this
+    // stays lenient -- but it now warns on stderr instead of vanishing.
+    try testing.expect((try readSource(alloc, root, .project, null)) == null);
 }
 
 test "mergedScalarBool lets later sources win" {

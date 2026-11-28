@@ -31,11 +31,41 @@ const hook_event = @import("hook_event.zig");
 
 pub const HookDef = hook_config.HookDef;
 
+/// Which lifetime a registered def belongs to.
+///
+/// The registry is ONE flat list shared by every source, but their lifetimes
+/// are not nested. An inline skill's frontmatter hooks are documented to
+/// persist for the rest of the session; the active agent's hooks are dropped
+/// when the user switches or clears the agent. A positional
+/// `markCount`/`restoreCount` mark can only express a LIFO scope, so using one
+/// for the agent silently unregistered every hook appended after the agent was
+/// activated -- an inline skill's included, with no warning and no way to
+/// notice. Defs with a non-LIFO lifetime therefore carry an owner tag and are
+/// removed by identity (`removeOwner`) instead.
+pub const Owner = struct {
+    pub const Kind = enum { session, agent };
+
+    kind: Kind = .session,
+    /// Distinguishes one agent activation from the next, so a stale teardown
+    /// cannot remove the hooks of the activation that replaced it.
+    generation: u32 = 0,
+
+    pub fn eql(a: Owner, b: Owner) bool {
+        return a.kind == b.kind and a.generation == b.generation;
+    }
+};
+
 /// Process-global session hook registry. Guarded by a mutex because frontmatter
 /// loaders and the dispatch loop may touch it from different call sites.
 pub const Registry = struct {
     arena: ?std.heap.ArenaAllocator = null,
     defs: std.ArrayList(HookDef) = .empty,
+    /// Index-parallel to `defs`: `owners.items[i]` owns `defs.items[i]`. Kept
+    /// as a side list rather than a `HookDef` field so the hook model stays
+    /// the parsed-config shape that `hook_config` produces.
+    owners: std.ArrayList(Owner) = .empty,
+    /// Monotonic counter behind `nextAgentGeneration`.
+    agent_generation: u32 = 0,
     mutex: std.Io.Mutex = .init,
 
     /// Lazily initialize the backing arena from `gpa` on first use.
@@ -49,11 +79,55 @@ pub const Registry = struct {
     /// `gpa` is the long-lived allocator that backs the arena (use `rt.gpa` in
     /// production, `testing.allocator` in tests).
     pub fn add(self: *Registry, gpa: std.mem.Allocator, def: HookDef) !void {
+        return self.addOwned(gpa, def, .{});
+    }
+
+    /// `add`, tagging the def with the lifetime that owns it. Use this (and
+    /// `removeOwner`) for anything whose lifetime is not the rest of the
+    /// session and not a strictly nested scope.
+    pub fn addOwned(self: *Registry, gpa: std.mem.Allocator, def: HookDef, owner: Owner) !void {
         self.mutex.lock(rt.io) catch {};
         defer self.mutex.unlock(rt.io);
         const a = self.ensureArena(gpa).allocator();
         const owned = try dupeDef(a, def);
         try self.defs.append(a, owned);
+        // Append the owner only once the def is in, so a failed def append
+        // cannot leave the two lists out of step.
+        self.owners.append(a, owner) catch |err| {
+            self.defs.items.len -= 1;
+            return err;
+        };
+    }
+
+    /// Hand out the next agent-activation generation. Each activation gets a
+    /// fresh one so its teardown removes only its own defs.
+    pub fn nextAgentGeneration(self: *Registry) u32 {
+        self.mutex.lock(rt.io) catch {};
+        defer self.mutex.unlock(rt.io);
+        self.agent_generation += 1;
+        return self.agent_generation;
+    }
+
+    /// Drop every def tagged with `owner`, wherever it sits in the list,
+    /// leaving every other def registered and in order. Returns how many were
+    /// removed. The dropped defs' arena strings are not individually freed
+    /// (the arena is reclaimed wholesale on `clearSession`).
+    pub fn removeOwner(self: *Registry, owner: Owner) usize {
+        self.mutex.lock(rt.io) catch {};
+        defer self.mutex.unlock(rt.io);
+        var write: usize = 0;
+        for (self.defs.items, self.owners.items) |def, own| {
+            if (Owner.eql(own, owner)) continue;
+            // `write` never runs ahead of the read index, so compacting in
+            // place cannot clobber an entry that has not been read yet.
+            self.defs.items[write] = def;
+            self.owners.items[write] = own;
+            write += 1;
+        }
+        const removed = self.defs.items.len - write;
+        self.defs.items.len = write;
+        self.owners.items.len = write;
+        return removed;
     }
 
     /// Borrowed view of every registered session hook. The dispatch loop filters
@@ -81,10 +155,15 @@ pub const Registry = struct {
         return out.toOwnedSlice(out_allocator);
     }
 
-    /// Current registered-def count -- a restore mark for a bounded-scope batch
-    /// (skills-11: a forked skill registers its frontmatter hooks, runs, then
-    /// rolls back to this mark so the hooks do not outlive the skill). Taken
-    /// under the mutex so it is consistent with concurrent `add`s.
+    /// Current registered-def count -- a restore mark for a STRICTLY NESTED
+    /// scope (skills-11: a forked skill registers its frontmatter hooks, runs
+    /// synchronously, then rolls back to this mark so the hooks do not outlive
+    /// the skill). Taken under the mutex so it is consistent with concurrent
+    /// `add`s.
+    ///
+    /// Not for a lifetime that can outlive something registered after it --
+    /// `restoreCount` is a blunt truncation and would take the later
+    /// registrations with it. Use `addOwned` / `removeOwner` for those.
     pub fn markCount(self: *Registry) usize {
         self.mutex.lock(rt.io) catch {};
         defer self.mutex.unlock(rt.io);
@@ -99,7 +178,10 @@ pub const Registry = struct {
     pub fn restoreCount(self: *Registry, mark: usize) void {
         self.mutex.lock(rt.io) catch {};
         defer self.mutex.unlock(rt.io);
-        if (mark < self.defs.items.len) self.defs.items.len = mark;
+        if (mark < self.defs.items.len) {
+            self.defs.items.len = mark;
+            self.owners.items.len = mark;
+        }
     }
 
     /// Drop every registered session hook and free the arena. Called at session
@@ -108,6 +190,7 @@ pub const Registry = struct {
         self.mutex.lock(rt.io) catch {};
         defer self.mutex.unlock(rt.io);
         self.defs = .empty;
+        self.owners = .empty;
         if (self.arena) |*ar| {
             ar.deinit();
             self.arena = null;
@@ -127,6 +210,12 @@ fn dupeDef(a: std.mem.Allocator, def: HookDef) !HookDef {
         for (def.allowed_env_vars, 0..) |v, i| owned[i] = try a.dupe(u8, v);
         env_vars = owned;
     }
+    var args: []const []const u8 = &.{};
+    if (def.args.len > 0) {
+        const owned = try a.alloc([]const u8, def.args.len);
+        for (def.args, 0..) |v, i| owned[i] = try a.dupe(u8, v);
+        args = owned;
+    }
     return .{
         .event = def.event,
         .matcher = try a.dupe(u8, def.matcher),
@@ -142,6 +231,17 @@ fn dupeDef(a: std.mem.Allocator, def: HookDef) !HookDef {
         .async_rewake = def.async_rewake,
         .headers_json = try a.dupe(u8, def.headers_json),
         .allowed_env_vars = env_vars,
+        // Fields the first version of this copy forgot, which silently
+        // downgraded a frontmatter hook: exec-form `args` (so it was re-parsed
+        // by a shell), the `mcp_tool` identity (so the def could not run at
+        // all), `continueOnBlock`, `onFailure` and the inline-script marker.
+        .args = args,
+        .continue_on_block = def.continue_on_block,
+        .mcp_server = try a.dupe(u8, def.mcp_server),
+        .mcp_tool = try a.dupe(u8, def.mcp_tool),
+        .mcp_input_json = try a.dupe(u8, def.mcp_input_json),
+        .on_failure = def.on_failure,
+        .script_inline = def.script_inline,
     };
 }
 
@@ -164,10 +264,24 @@ pub fn remapFrontmatterEvent(kind: FrontmatterKind, event: hook_event.Event) hoo
 /// into the registry. The input `defs` slice and its strings may be freed by the
 /// caller after this returns.
 pub fn registerFrontmatter(gpa: std.mem.Allocator, kind: FrontmatterKind, defs: []const HookDef) !void {
+    return registerFrontmatterOwned(gpa, kind, defs, .{});
+}
+
+/// `registerFrontmatter`, tagging every registered def with `owner` so the
+/// batch can later be removed by identity rather than by position. The agent
+/// path uses this: its hooks must come back out when the user switches or
+/// clears the agent, which can happen long after an inline skill registered
+/// session-lifetime hooks of its own.
+pub fn registerFrontmatterOwned(
+    gpa: std.mem.Allocator,
+    kind: FrontmatterKind,
+    defs: []const HookDef,
+    owner: Owner,
+) !void {
     for (defs) |def| {
         var remapped = def;
         remapped.event = remapFrontmatterEvent(kind, def.event);
-        try instance.add(gpa, remapped);
+        try instance.addOwned(gpa, remapped, owner);
     }
 }
 
@@ -314,6 +428,67 @@ test "session_hooks: markCount + restoreCount bound a scoped batch (skills-11)" 
 
     // A mark past the current length is a no-op (does not grow the list).
     instance.restoreCount(99);
+    try testing.expectEqual(@as(usize, 1), instance.all().len);
+}
+
+test "session_hooks: agent teardown keeps a skill's session-lifetime hooks" {
+    instance.clearSession();
+    defer instance.clearSession();
+
+    // The reported sequence: `/agent guard` (count 0 -> 1), then an inline
+    // skill with `hooks:` frontmatter registers hooks that are documented to
+    // persist for the rest of the session (count 1 -> 2), then `/agent` clear.
+    // With an absolute mark of 0, clearing the agent truncated the list to 0
+    // and took the skill's hook with it -- no warning, no way to notice.
+    const gen = instance.nextAgentGeneration();
+    const agent_owner: Owner = .{ .kind = .agent, .generation = gen };
+    try registerFrontmatterOwned(testing.allocator, .agent, &[_]HookDef{
+        .{ .event = .pre_tool_use, .hook_type = .command, .body = "agent-hook" },
+    }, agent_owner);
+
+    try registerFrontmatter(testing.allocator, .skill, &[_]HookDef{
+        .{ .event = .pre_tool_use, .hook_type = .command, .body = "skill-hook" },
+    });
+    try testing.expectEqual(@as(usize, 2), instance.all().len);
+
+    try testing.expectEqual(@as(usize, 1), instance.removeOwner(agent_owner));
+
+    const after = instance.all();
+    try testing.expectEqual(@as(usize, 1), after.len);
+    try testing.expectEqualStrings("skill-hook", after[0].body);
+}
+
+test "session_hooks: removeOwner drops only the named generation, in order" {
+    instance.clearSession();
+    defer instance.clearSession();
+
+    const first = Owner{ .kind = .agent, .generation = instance.nextAgentGeneration() };
+    try registerFrontmatterOwned(testing.allocator, .agent, &[_]HookDef{
+        .{ .event = .pre_tool_use, .hook_type = .command, .body = "a1" },
+        .{ .event = .pre_tool_use, .hook_type = .command, .body = "a2" },
+    }, first);
+    try instance.add(testing.allocator, .{ .event = .pre_tool_use, .hook_type = .command, .body = "session" });
+
+    const second = Owner{ .kind = .agent, .generation = instance.nextAgentGeneration() };
+    try testing.expect(!Owner.eql(first, second));
+    try registerFrontmatterOwned(testing.allocator, .agent, &[_]HookDef{
+        .{ .event = .pre_tool_use, .hook_type = .command, .body = "b1" },
+    }, second);
+
+    // Tearing down the FIRST activation must not touch the second's hook, even
+    // though the second was registered later -- the whole point of removing by
+    // identity instead of by position.
+    try testing.expectEqual(@as(usize, 2), instance.removeOwner(first));
+    const after = instance.all();
+    try testing.expectEqual(@as(usize, 2), after.len);
+    try testing.expectEqualStrings("session", after[0].body);
+    try testing.expectEqualStrings("b1", after[1].body);
+
+    // A generation with nothing left removes nothing (an idempotent teardown).
+    try testing.expectEqual(@as(usize, 0), instance.removeOwner(first));
+    try testing.expectEqual(@as(usize, 2), instance.all().len);
+
+    try testing.expectEqual(@as(usize, 1), instance.removeOwner(second));
     try testing.expectEqual(@as(usize, 1), instance.all().len);
 }
 

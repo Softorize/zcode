@@ -1162,15 +1162,26 @@ fn renderPermissionModeChip(writer: anytype, used_cols: *usize, cols: usize, opt
 const CONTEXT_LOW_WARNING_USED_PCT: usize = 90;
 
 /// Tokens currently occupying the context window, for the status meter. Prefer
-/// the provider's REAL reported input-token count (e.g. Ollama's
+/// the provider's REAL reported prompt-token count (e.g. Ollama's
 /// prompt_eval_count, surfaced as last_input_tokens) once a response has come
 /// back; fall back to the pre-send estimate only before the first response.
 /// The estimate heavily overcounts -- it charges roughly one token per
 /// punctuation character across every tool's JSON schema -- so a fresh session
 /// used to read ~100% used and flash "Context low (0% remaining)" right after a
 /// one-word "hi". Using the real count keeps the meter honest.
+///
+/// The real count is the WHOLE prompt: billable input plus the cached prefix.
+/// Anthropic reports a cache hit outside `input_tokens`, and zcode's cache
+/// breakpoint puts the history and the tool schemas inside the cached prefix,
+/// so `last_input_tokens` alone is just the volatile tail -- a few hundred
+/// tokens however long the session runs. Reading only that made the meter sit
+/// near 0% and silenced the near-capacity warning entirely.
 fn contextUsedTokens(metrics: anytype) usize {
-    if (metrics.last_input_tokens > 0) return metrics.last_input_tokens;
+    const M = @TypeOf(metrics);
+    const cache_read = if (@hasField(M, "last_cache_read_tokens")) metrics.last_cache_read_tokens else @as(usize, 0);
+    const cache_creation = if (@hasField(M, "last_cache_creation_tokens")) metrics.last_cache_creation_tokens else @as(usize, 0);
+    const reported = metrics.last_input_tokens + cache_read + cache_creation;
+    if (reported > 0) return reported;
     return metrics.last_prompt_tokens;
 }
 
@@ -4105,6 +4116,51 @@ test "computeContextLowWarning prefers real provider usage over the estimate" {
     try testing.expectEqualStrings("", computeContextLowWarning(&buf, options));
 }
 
+test "provider-4: contextUsedTokens counts the cached prompt prefix, not just the billable tail" {
+    // A cache-warm Anthropic turn: the provider reports input_tokens=900, with
+    // 148k read back from the cache and 1.1k freshly written into it. All three
+    // occupy the context window, so the meter must read 150k -- not the 900
+    // tokens Anthropic happens to bill as input.
+    const metrics = .{
+        .last_budget_input = @as(usize, 200_000),
+        .last_prompt_tokens = @as(usize, 0),
+        .last_input_tokens = @as(usize, 900),
+        .last_cache_read_tokens = @as(usize, 148_000),
+        .last_cache_creation_tokens = @as(usize, 1_100),
+    };
+    try testing.expectEqual(@as(usize, 150_000), contextUsedTokens(metrics));
+}
+
+test "provider-4: the near-capacity warning fires when the cached prefix fills the window" {
+    // 185k of a 200k window sits in the cached prefix and only a 900-token tail
+    // is billed as input. Reading the tail alone put the meter at 0% and the
+    // warning never fired, however close to the wall the session got.
+    const CacheMetrics = struct {
+        last_budget_input: usize = 0,
+        last_prompt_tokens: usize = 0,
+        last_input_tokens: usize = 0,
+        last_cache_read_tokens: usize = 0,
+        last_cache_creation_tokens: usize = 0,
+    };
+    const CacheProvider = struct {
+        ctx: ?*anyopaque = null,
+        get: *const fn (ctx: ?*anyopaque) CacheMetrics,
+
+        fn fetch(ctx: ?*anyopaque) CacheMetrics {
+            const m: *const CacheMetrics = @ptrCast(@alignCast(ctx.?));
+            return m.*;
+        }
+    };
+    var metrics = CacheMetrics{ .last_input_tokens = 900, .last_cache_read_tokens = 185_000 };
+    const options = .{
+        .status_metrics_provider = @as(?CacheProvider, .{ .ctx = &metrics, .get = CacheProvider.fetch }),
+        .status_model_context_window = @as(usize, 200_000),
+    };
+    var buf: [96]u8 = undefined;
+    const warning = computeContextLowWarning(&buf, options);
+    try testing.expect(std.mem.startsWith(u8, warning, "Context low (8% remaining)"));
+}
+
 test "computeContextLowWarning: small hi prompt against a 32k window shows no warning" {
     // The reported "hi" scenario: 32768-token window, a tiny real prompt.
     var metrics = TestContextMetrics{
@@ -4818,4 +4874,40 @@ test "renderUserWrappedLineRows (r4-transcript-01) draws the pointer only on the
     const second = lines.next() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("> hello w", first);
     try testing.expectEqualStrings("  orld", second);
+}
+
+test "reliability-03: term_restore.reset_sequence turns off every mode enterAltScreen turns on" {
+    const term_restore = @import("../core/term_restore.zig");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    try enterAltScreen(buf.writer());
+    const entered = buf.items();
+
+    // Walk every `ESC [ ? <digits> h` in the enter sequence and require the
+    // matching `ESC [ ? <digits> l` in the signal/panic reset string. This is
+    // the drift guard: adding a new private mode to enterAltScreen without
+    // teaching term_restore to undo it fails here instead of in the user's
+    // shell after a `kill -TERM`.
+    var checked: usize = 0;
+    var idx: usize = 0;
+    while (std.mem.indexOfPos(u8, entered, idx, "\x1b[?")) |start| {
+        var end = start + 3;
+        while (end < entered.len and std.ascii.isDigit(entered[end])) end += 1;
+        if (end >= entered.len or entered[end] != 'h') {
+            idx = start + 3;
+            continue;
+        }
+        const digits = entered[start + 3 .. end];
+        var needle_buf: [16]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&needle_buf, "\x1b[?{s}l", .{digits});
+        if (std.mem.indexOf(u8, term_restore.reset_sequence, needle) == null) {
+            std.debug.print("mode ?{s}h is enabled but never reset\n", .{digits});
+            return error.TestUnexpectedResult;
+        }
+        checked += 1;
+        idx = end;
+    }
+    // Sanity: the scan actually found modes (2004, 1049, 1000, 1002, 1006).
+    try testing.expect(checked >= 5);
 }

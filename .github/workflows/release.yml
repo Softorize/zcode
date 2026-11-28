@@ -48,7 +48,7 @@ jobs:
       - name: Install Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.16.0
+          version: 0.17.1
 
       - name: Build release asset
         env:
@@ -183,6 +183,16 @@ jobs:
       - name: Sign SBOM with cosign
         run: bash scripts/release/sign_sbom.sh dist/release/sbom.cdx.json
 
+      # Must precede metadata generation: install.sh verifies the man page
+      # against SHA256SUMS before writing it into a shared man directory, so
+      # the page has to be in the directory generate_release_metadata.sh
+      # hashes. Shipping it straight from docs/man/ left it unhashed and
+      # therefore uninstallable.
+      - name: Stage man page for hashing
+        run: |
+          mkdir -p dist/release
+          cp docs/man/zcode.1 dist/release/zcode.1
+
       - name: Generate release metadata
         env:
           VERSION: ${{ github.ref_name }}
@@ -221,6 +231,7 @@ jobs:
             dist/zcode.intoto.jsonl
             dist/airgap/*.tar.gz
             install.sh
+            dist/release/zcode.1
 
       - name: Publish Homebrew tap
         if: env.HOMEBREW_TAP_TOKEN != ''

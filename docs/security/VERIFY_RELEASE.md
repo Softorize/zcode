@@ -1,5 +1,12 @@
 # Verifying a zcode release
 
+> **Status: no release published yet.** This repository has no tags, so every
+> `https://github.com/Softorize/zcode/releases/...` URL on this page returns
+> 404 today. The packaging, checksum, cosign, SLSA and air-gap paths described
+> here are implemented and will work from the first tag onwards. Until then,
+> build from source -- see
+> [getting started](../getting-started.md).
+
 Every tagged zcode release ships with two independent supply-chain
 proofs. Enterprise deployments should verify both before installing.
 
@@ -14,7 +21,8 @@ proofs. Enterprise deployments should verify both before installing.
 | `zcode.intoto.jsonl` | SLSA v1.0 level 3 provenance attestation covering all binaries |
 | `sbom.cdx.json` | CycloneDX SBOM |
 | `sbom.cdx.json.sig`, `sbom.cdx.json.pem`, `sbom.cdx.json.bundle` | cosign signature, cert, and Sigstore bundle for the SBOM |
-| `SHA256SUMS` | SHA-256 of binaries, signatures/certs/bundles, provenance, and SBOM artifacts |
+| `zcode.1` | roff man page, installed by `install.sh` into `<prefix>/share/man/man1` |
+| `SHA256SUMS` | SHA-256 of binaries, signatures/certs/bundles, provenance, SBOM artifacts, and the man page |
 
 ## 1. Verify the binary signature (cosign / Sigstore)
 
@@ -70,6 +78,12 @@ cosign verify-blob \
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
 ```
+
+`install.sh` performs this cross-check itself for everything it writes to
+disk, including the man page: a `zcode.1` whose hash does not match its
+`SHA256SUMS` entry aborts the install, and a release whose `SHA256SUMS`
+carries no `zcode.1` entry gets the man page skipped rather than installed
+unverified. Nothing the installer places on disk is unverified bytes.
 
 ## Air-gapped bundles
 

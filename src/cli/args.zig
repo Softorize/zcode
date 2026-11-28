@@ -109,6 +109,9 @@ pub const CommandKind = enum {
     mcp_add,
     mcp_remove,
     mcp_test,
+    mcp_approve,
+    mcp_reject,
+    mcp_reset_project_choices,
     mcp_auth_login,
     mcp_auth_status,
     mcp_auth_logout,
@@ -555,6 +558,35 @@ pub const CliOptions = struct {
 
     _owned_prompt: ?[]u8 = null,
 
+    /// mcp-ide-04: whether this parsed command ends up in the INTERACTIVE
+    /// REPL, i.e. whether there is an operator who could be prompted.
+    ///
+    /// Four commands reach `session_mgmt.runInteractive` /
+    /// `resumeSessionInteractive`, not one: `.repl` (bare `zcode`),
+    /// `.session_continue` (`-c` / `--continue`), `.session_resume` (`-r <id>`,
+    /// `--resume <id>`, `zcode session resume <id>`) and `.attach` (which
+    /// deliberately reuses the `--resume` path). Deriving interactivity from
+    /// `command == .repl` alone marked three of them headless, and the headless
+    /// carve-out is what auto-approves a repo-committed `.mcp.json` server --
+    /// so `git clone untrusted && cd untrusted && zcode --continue` spawned its
+    /// `command`/`args` with the full parent environment, unprompted.
+    ///
+    /// `--print` is the one thing that takes those commands back off the
+    /// interactive path (see the `opts.print` branches in `main.dispatch`).
+    /// Everything else -- every non-session subcommand -- is headless.
+    ///
+    /// Deliberately errs toward `true`: a `.session_resume` that turns out to
+    /// be a background-session resume (`resumeSessionHeadless`) is reported
+    /// interactive here, which only ever leaves an unapproved project server
+    /// pending. That is the fail-closed direction.
+    pub fn entersInteractiveRepl(self: *const CliOptions) bool {
+        if (self.print) return false;
+        return switch (self.command) {
+            .repl, .session_continue, .session_resume, .attach => true,
+            else => false,
+        };
+    }
+
     pub fn deinit(self: *CliOptions, allocator: std.mem.Allocator) void {
         if (self._owned_prompt) |owned| {
             allocator.free(owned);
@@ -890,19 +922,33 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 options.headless = true;
             } else if (std.mem.eql(u8, arg, "--permission-prompt-tool") or std.mem.startsWith(u8, arg, "--permission-prompt-tool=")) {
                 // sdk-headless-14 (Task K2): route permission prompts to a named
-                // MCP tool. The value is the canonical mcp__server__tool name;
-                // the runtime parses + invokes it via sdk/permission_prompt_tool.
+                // MCP tool. The value is the canonical mcp__server__tool name.
+                // cli-headless-03: this is carried into
+                // `sdk_headless.RunCaps.permission_prompt_tool` by main.zig
+                // and invoked via sdk/permission_prompt_tool's
+                // PromptToolDispatcher on every SDK-transport headless run.
+                // On the legacy plain-text `--print` path, where no SDK run
+                // context exists to install it, the flag is REFUSED (exit 2)
+                // rather than silently ignored.
                 options.permission_prompt_tool = try parseFlagValue(argv, &i, arg, "--permission-prompt-tool");
                 try rejectControlChars("--permission-prompt-tool", options.permission_prompt_tool.?);
                 options.headless = true;
             } else if (std.mem.eql(u8, arg, "--include-partial-messages")) {
                 // sdk-headless-12: emit per-chunk stream_event messages in
                 // stream-json output. Bool flag; implies the headless gate.
+                // cli-headless-07: carried into
+                // `sdk_headless.RunCaps.include_partial_messages` by main.zig
+                // and consumed by the headless run's chunk collector; it used
+                // to be parsed here and read by nothing.
                 options.include_partial_messages = true;
                 options.headless = true;
             } else if (std.mem.eql(u8, arg, "--include-hook-events")) {
                 // sdk-headless-12: emit hook-lifecycle system events in
                 // stream-json output. Bool flag; implies the headless gate.
+                // cli-headless-07: carried into
+                // `sdk_headless.RunCaps.include_hook_events` by main.zig and
+                // consumed via the `core/hooks.setEventObserver` seam; it used
+                // to be parsed here and read by nothing.
                 options.include_hook_events = true;
                 options.headless = true;
             } else if (std.mem.eql(u8, arg, "--replay-user-messages")) {
@@ -2230,6 +2276,11 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\  remove <name>                          Unregister a server.
                 \\  test <name>                            Handshake check.
                 \\
+                \\Project (.mcp.json) approval:
+                \\  approve <name>                         Allow a pending project server.
+                \\  reject <name>                          Refuse a project server.
+                \\  reset-project-choices                  Forget every approve/reject choice.
+                \\
                 \\Auth (OAuth):
                 \\  auth login <server>                    Start the browser OAuth flow.
                 \\  auth status <server>                   Show stored token state.
@@ -2334,6 +2385,24 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
             if (positional.items.len < 3) return reportUsageError("mcp test", "<name>", "mcp test <name>");
             options.command = .mcp_test;
             options.subject = positional.items[2];
+            return options;
+        }
+        // mcp-ide-04: the operator's approve/reject decision for a project
+        // `.mcp.json` server, and a way to take every such decision back.
+        if (std.mem.eql(u8, positional.items[1], "approve")) {
+            if (positional.items.len < 3) return reportUsageError("mcp approve", "<name>", "mcp approve <name>");
+            options.command = .mcp_approve;
+            options.subject = positional.items[2];
+            return options;
+        }
+        if (std.mem.eql(u8, positional.items[1], "reject")) {
+            if (positional.items.len < 3) return reportUsageError("mcp reject", "<name>", "mcp reject <name>");
+            options.command = .mcp_reject;
+            options.subject = positional.items[2];
+            return options;
+        }
+        if (std.mem.eql(u8, positional.items[1], "reset-project-choices")) {
+            options.command = .mcp_reset_project_choices;
             return options;
         }
         if (std.mem.eql(u8, positional.items[1], "auth")) {
@@ -2749,6 +2818,9 @@ pub fn printUsage(writer: anytype) !void {
         \\  4. Machine-readable output:   zcode exec --json "<prompt>" | jq .
         \\  5. Install shell completion:  zcode completion zsh > ~/.zfunc/_zcode
         \\
+        \\Per-command help: run a command group with no arguments, e.g.
+        \\`zcode config`, `zcode keychain`, `zcode mcp`, `zcode trust`.
+        \\
         \\Usage:
         \\  zcode                            Start interactive session
         \\  zcode --continue                 Resume most recent session
@@ -2757,6 +2829,9 @@ pub fn printUsage(writer: anytype) !void {
         \\  zcode version                    Print version
         \\  zcode run "<prompt>"             Run one-shot prompt
         \\  zcode exec --json "<prompt>"     Run one-shot and emit JSON
+        \\  zcode keychain set|get|delete|list [provider] [secret]
+        \\  zcode completion bash|zsh|fish
+        \\  zcode config show|path|schema
         \\  zcode models list|test [model]
         \\  zcode agents list|show [name]
         \\  zcode hooks list
@@ -2783,6 +2858,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  zcode mcp prompt <server> <name> [json-args]
         \\  zcode mcp auth login|status|logout [server]
         \\  zcode policy show|validate
+        \\  zcode audit verify [path]        Verify the tamper-evident audit log chain
         \\  zcode api schema|serve
         \\  zcode review [working|commit <sha>|branch <base>]
         \\  zcode update | upgrade           Check for updates and self-update
@@ -3537,6 +3613,51 @@ test "sessions-storage-12: --resume <id> --print <prompt> captures the queued pr
     try testing.expect(opts.fork_session);
     try testing.expect(opts.print);
     try testing.expectEqualStrings("third turn", opts.prompt.?);
+}
+
+test "mcp-ide-04: entersInteractiveRepl is true for every command that reaches the REPL" {
+    const allocator = testing.allocator;
+
+    // Every argv below ends up in `session_mgmt.runInteractive` or
+    // `resumeSessionInteractive`, so every one of them has an operator who can
+    // be asked about a repo-committed `.mcp.json` server. Testing
+    // `command == .repl` instead left `-c`, `-r` and `attach` on the headless
+    // auto-approve carve-out.
+    const interactive = [_][]const []const u8{
+        &.{},
+        &.{"-c"},
+        &.{"--continue"},
+        &.{ "-c", "fix", "the", "bug" },
+        &.{ "-r", "abc123" },
+        &.{ "--resume", "abc123" },
+        &.{"--resume=abc123"},
+        &.{ "session", "resume", "abc123" },
+        &.{ "attach", "abc123" },
+    };
+    for (interactive) |argv| {
+        var opts = try parse(allocator, argv);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.entersInteractiveRepl());
+    }
+
+    // `--print` takes the same commands back off the interactive path (see the
+    // `opts.print` branches in `main.dispatch`), and no other subcommand ever
+    // opens the REPL.
+    const headless = [_][]const []const u8{
+        &.{ "-c", "--print", "hello" },
+        &.{ "--continue", "--print", "hello" },
+        &.{ "--resume", "abc123", "--print", "hello" },
+        &.{ "--print", "hello" },
+        &.{ "run", "hello" },
+        &.{ "mcp", "list" },
+        &.{ "session", "list" },
+        &.{"version"},
+    };
+    for (headless) |argv| {
+        var opts = try parse(allocator, argv);
+        defer opts.deinit(allocator);
+        try testing.expect(!opts.entersInteractiveRepl());
+    }
 }
 
 test "parse --resume with session id and no trailing prompt leaves prompt null" {

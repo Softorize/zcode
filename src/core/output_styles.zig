@@ -688,7 +688,7 @@ const HomeGuard = struct {
 
     fn restore(self: *HomeGuard, alloc: std.mem.Allocator) void {
         if (self.prev_home) |h| {
-            const z = alloc.dupeZ(u8, h) catch null;
+            const z = alloc.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 alloc.free(zz);
@@ -696,7 +696,7 @@ const HomeGuard = struct {
             alloc.free(h);
         } else _ = unsetenv("HOME");
         if (self.prev_xdg) |x| {
-            const z = alloc.dupeZ(u8, x) catch null;
+            const z = alloc.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 alloc.free(zz);
@@ -710,7 +710,7 @@ fn pinHome(alloc: std.mem.Allocator, home: []const u8) !HomeGuard {
     const env_mod = @import("env.zig");
     const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
     const prev_xdg = env_mod.getOwned(alloc, "XDG_CONFIG_HOME") catch null;
-    const home_z = try alloc.dupeZ(u8, home);
+    const home_z = try alloc.dupeSentinel(u8, home, 0);
     defer alloc.free(home_z);
     _ = setenv("HOME", home_z, 1);
     _ = unsetenv("XDG_CONFIG_HOME");

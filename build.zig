@@ -45,9 +45,7 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_step.dependOn(&run_cmd.step);
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const main_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -64,6 +62,41 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&run_main_tests.step);
+
+    // Fuzz steps. `.github/workflows/fuzz.yml` used to run
+    // `zig test src/<target>/fuzz_tests.zig` directly, which roots the module
+    // at `src/<target>/` -- so `src/mcp/websocket.zig`'s
+    // `@import("../core/std_io.zig")` escaped the module root and the mcp leg
+    // of the nightly job failed to compile for ~40 consecutive nights
+    // ("import of file outside module path"). A bare `zig test` also never
+    // configures the `zcode_runtime` module, which every shim imports.
+    // Building through `build.zig` reuses the real module graph and the
+    // custom test runner, so the harnesses compile and `rt.io` is installed.
+    const fuzz_all_step = b.step("fuzz", "Run every fuzz harness (budget: ZCODE_FUZZ_DURATION_SECONDS)");
+    for ([_][]const u8{ "core", "mcp", "tools" }) |fuzz_target| {
+        const fuzz_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+            .test_runner = .{ .path = b.path("tools/test_runner.zig"), .mode = .simple },
+            // Test names are `<dir>.<file>.test.<name>`, so this selects
+            // exactly the harnesses in src/<target>/fuzz_tests.zig.
+            .filters = &.{b.fmt("{s}.fuzz_tests.test.", .{fuzz_target})},
+        });
+        fuzz_tests.root_module.addOptions("build_options", build_options);
+        fuzz_tests.root_module.addImport("zcode_runtime", runtime_module);
+        const run_fuzz = b.addRunArtifact(fuzz_tests);
+        // The budget is read from the environment by the test runner, so the
+        // run must not be cached away when only the budget changed.
+        run_fuzz.has_side_effects = true;
+        const step_name = b.fmt("fuzz-{s}", .{fuzz_target});
+        const fuzz_step = b.step(step_name, b.fmt("Run the {s} fuzz harnesses", .{fuzz_target}));
+        fuzz_step.dependOn(&run_fuzz.step);
+        fuzz_all_step.dependOn(&run_fuzz.step);
+    }
 
     const integration_tests = b.addTest(.{
         .root_module = b.createModule(.{

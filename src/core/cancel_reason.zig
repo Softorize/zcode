@@ -28,8 +28,8 @@ pub const CancelReason = enum(u8) {
     /// silently suppresses the interruption message.
     pub fn fromTag(tag: u8) CancelReason {
         return switch (tag) {
-            @intFromEnum(CancelReason.none) => .none,
-            @intFromEnum(CancelReason.submit_interrupt) => .submit_interrupt,
+            @backingInt(CancelReason.none) => .none,
+            @backingInt(CancelReason.submit_interrupt) => .submit_interrupt,
             else => .hard,
         };
     }
@@ -50,9 +50,9 @@ test "suppressInterruptionMessage only true for submit_interrupt" {
 }
 
 test "CancelReason.fromTag round-trips known tags and defaults unknown to hard" {
-    try std.testing.expectEqual(CancelReason.none, CancelReason.fromTag(@intFromEnum(CancelReason.none)));
-    try std.testing.expectEqual(CancelReason.hard, CancelReason.fromTag(@intFromEnum(CancelReason.hard)));
-    try std.testing.expectEqual(CancelReason.submit_interrupt, CancelReason.fromTag(@intFromEnum(CancelReason.submit_interrupt)));
+    try std.testing.expectEqual(CancelReason.none, CancelReason.fromTag(@backingInt(CancelReason.none)));
+    try std.testing.expectEqual(CancelReason.hard, CancelReason.fromTag(@backingInt(CancelReason.hard)));
+    try std.testing.expectEqual(CancelReason.submit_interrupt, CancelReason.fromTag(@backingInt(CancelReason.submit_interrupt)));
     // Unknown tag falls back to hard so we never accidentally suppress.
     try std.testing.expectEqual(CancelReason.hard, CancelReason.fromTag(99));
 }

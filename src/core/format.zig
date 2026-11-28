@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const std_io = @import("std_io.zig");
 
 /// Human-readable formatters ported from Claude Code's src/utils/format.ts.
@@ -177,7 +178,7 @@ pub fn formatBriefTimestamp(buf: []u8, event_ts: i64, now_ts: i64) []const u8 {
     const minute = e_day_secs.getMinutesIntoHour();
     // std.time.epoch.Month is 1-indexed (jan = 1), so subtract 1 to
     // index into the short-name array.
-    const month_idx: usize = @intFromEnum(e_month_day.month) - 1;
+    const month_idx: usize = @backingInt(e_month_day.month) - 1;
     const day_of_month: u5 = e_month_day.day_index + 1;
 
     // Zeller-like weekday computation via days-since-epoch: 1970-01-01
@@ -643,6 +644,18 @@ fn writeLineNumberPrefix(writer: anytype, line_no: usize) !void {
 /// unchanged when no prefix is present so callers can map this over
 /// every line without a separate "is this prefixed" check.
 pub fn stripLineNumberPrefix(line: []const u8) []const u8 {
+    return stripLineNumberPrefixOpts(line, true);
+}
+
+/// As `stripLineNumberPrefix`, but `allow_tab` controls whether the
+/// `N<TAB>` spelling counts as a gutter.
+///
+/// `addLineNumbers` -- the only thing that produces these prefixes -- emits
+/// the U+2192 form, so the TAB form exists purely to tolerate a model that
+/// reformats the gutter. It also matches ordinary tab-separated DATA, which
+/// is why the caller gets to turn it off: `1<TAB>Alice` in a .tsv is a row,
+/// not a gutter, and stripping it silently dropped the row's first field.
+pub fn stripLineNumberPrefixOpts(line: []const u8, allow_tab: bool) []const u8 {
     var i: usize = 0;
     // Optional leading whitespace.
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
@@ -653,7 +666,7 @@ pub fn stripLineNumberPrefix(line: []const u8) []const u8 {
     if (i + 3 <= line.len and line[i] == 0xe2 and line[i + 1] == 0x86 and line[i + 2] == 0x92) {
         return line[i + 3 ..];
     }
-    if (i < line.len and line[i] == '\t') {
+    if (allow_tab and i < line.len and line[i] == '\t') {
         return line[i + 1 ..];
     }
     return line;
@@ -1080,7 +1093,7 @@ test "addLineNumbers truncates lines longer than MAX_LINE_BYTES" {
     // Build a 5000-char line -- well over the 2000-byte cap. The
     // renderer must clip at the cap and emit a clear "line truncated"
     // marker so the model knows the line exists and how much is missing.
-    const long_line = "x" ** 5000;
+    const long_line = comptime_str.repeat("x", 5000);
     const out = try addLineNumbers(testing.allocator, long_line, 1);
     defer testing.allocator.free(out);
 
@@ -1094,7 +1107,7 @@ test "addLineNumbers truncates lines longer than MAX_LINE_BYTES" {
 
 test "addLineNumbers leaves short lines unchanged" {
     // A 1999-char line is just under the cap and must render verbatim.
-    const short_line = "y" ** 1999;
+    const short_line = comptime_str.repeat("y", 1999);
     const out = try addLineNumbers(testing.allocator, short_line, 1);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "line truncated") == null);
@@ -1110,7 +1123,7 @@ test "addLineNumbers truncates per-line, not per-file" {
     // Mix of a normal line, a long line, and another normal line.
     // Only the middle line should be clipped; the others come through
     // intact on their original line numbers.
-    const long_middle = "z" ** 3000;
+    const long_middle = comptime_str.repeat("z", 3000);
     const content = try std.fmt.allocPrint(
         testing.allocator,
         "short\n{s}\nshort again",

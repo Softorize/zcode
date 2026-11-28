@@ -143,7 +143,7 @@ pub const PrecomputedTable = struct {
     start_line: u32 = 0,
     end_line: u32 = 0,
     col_count: u8 = 0,
-    widths: [TABLE_MAX_COLUMNS]u16 = [_]u16{0} ** TABLE_MAX_COLUMNS,
+    widths: [TABLE_MAX_COLUMNS]u16 = @splat(0),
 };
 
 pub const MarkdownRenderState = struct {
@@ -151,7 +151,7 @@ pub const MarkdownRenderState = struct {
     code_lang: CodeLang = .plain,
     table_active: bool = false,
     table_col_count: usize = 0,
-    table_widths: [TABLE_MAX_COLUMNS]usize = [_]usize{0} ** TABLE_MAX_COLUMNS,
+    table_widths: [TABLE_MAX_COLUMNS]usize = @splat(0),
 
     // Precomputed table layouts for the two-pass writeStyledText path.
     // writeStyledText walks the text once up front to discover every
@@ -161,7 +161,7 @@ pub const MarkdownRenderState = struct {
     // same column layout. Streaming callers (writeStyledLine invoked
     // directly without precomputing) fall back to the original
     // per-row width accumulation because they cannot peek ahead.
-    precomputed_tables: [MAX_PRECOMPUTED_TABLES]PrecomputedTable = [_]PrecomputedTable{.{}} ** MAX_PRECOMPUTED_TABLES,
+    precomputed_tables: [MAX_PRECOMPUTED_TABLES]PrecomputedTable = @splat(.{}),
     precomputed_count: u8 = 0,
     current_line_idx: u32 = 0,
 };
@@ -278,7 +278,7 @@ fn precomputeTables(text: []const u8, state: *MarkdownRenderState) void {
     var block_active = false;
     var block_start_line: u32 = 0;
     var block_col_count: usize = 0;
-    var block_widths: [TABLE_MAX_COLUMNS]usize = [_]usize{0} ** TABLE_MAX_COLUMNS;
+    var block_widths: [TABLE_MAX_COLUMNS]usize = @splat(0);
 
     var line_idx: u32 = 0;
     var start: usize = 0;
@@ -331,7 +331,7 @@ fn precomputeTables(text: []const u8, state: *MarkdownRenderState) void {
                     block_active = true;
                     block_start_line = line_idx;
                     block_col_count = cell_count;
-                    block_widths = [_]usize{0} ** TABLE_MAX_COLUMNS;
+                    block_widths = @splat(0);
                 }
                 const is_separator = isMarkdownTableSeparator(cells[0..cell_count]);
                 var k: usize = 0;
@@ -590,7 +590,7 @@ pub const ListMarkerInfo = struct {
 pub fn resetTableState(state: *MarkdownRenderState) void {
     state.table_active = false;
     state.table_col_count = 0;
-    state.table_widths = [_]usize{0} ** TABLE_MAX_COLUMNS;
+    state.table_widths = @splat(0);
 }
 
 pub fn parseMarkdownTableRow(line: []const u8, cells_out: *[TABLE_MAX_COLUMNS][]const u8, count_out: *usize) bool {

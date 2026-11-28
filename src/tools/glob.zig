@@ -3,6 +3,7 @@ const std_io = @import("../core/std_io.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("../core/clock.zig");
 const helpers = @import("helpers.zig");
+const search_fallback = @import("search_fallback.zig");
 
 const testing = std.testing;
 
@@ -418,7 +419,16 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(256 * 1024),
     }) catch |err| switch (err) {
-        error.FileNotFound => return allocator.dupe(u8, "glob unavailable: ripgrep (rg) is not installed"),
+        // No ripgrep on this host. File discovery still has to work, so walk
+        // the tree in-process rather than telling the model the tool is
+        // gone -- see tools/search_fallback.zig.
+        error.FileNotFound => return globWithoutRipgrep(
+            allocator,
+            cwd,
+            effective_pattern,
+            effective_search_path,
+            max_results,
+        ),
         else => return err,
     };
     defer allocator.free(result.stderr);
@@ -454,6 +464,38 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
 /// effort: paths that fail to stat keep their mtime as 0 and sort
 /// to the end so a transient error on one file doesn't kill the
 /// entire result set.
+/// File discovery without ripgrep, via `tools/search_fallback`.
+///
+/// Produces the same newline-separated path list `rg --files -g` would, so
+/// the mtime sort and clipping below are shared, and appends a one-line note
+/// naming the engine that answered.
+fn globWithoutRipgrep(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    effective_pattern: []const u8,
+    effective_search_path: []const u8,
+    max_results: usize,
+) ![]u8 {
+    const root_abs = try helpers.resolvePathAlloc(allocator, cwd, effective_search_path);
+    defer allocator.free(root_abs);
+
+    const listing = try search_fallback.globFiles(allocator, .{
+        .root_abs = root_abs,
+        .display_root = effective_search_path,
+        .pattern = effective_pattern,
+        .max_results = @max(@as(usize, 1), max_results),
+    });
+    defer allocator.free(listing);
+
+    if (listing.len == 0) {
+        return std.fmt.allocPrint(allocator, "no matches found\n{s}", .{search_fallback.engine_note});
+    }
+
+    const sorted = try sortByMtimeAndClip(allocator, cwd, listing, @max(@as(usize, 1), max_results));
+    defer allocator.free(sorted);
+    return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ sorted, search_fallback.engine_note });
+}
+
 fn sortByMtimeAndClip(allocator: std.mem.Allocator, cwd: []const u8, raw_output: []const u8, max_lines: usize) ![]u8 {
     const Entry = struct {
         path: []const u8,

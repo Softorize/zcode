@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const rt = @import("zcode_runtime");
 
 pub const PRIMARY_HOME_DIR = ".zcode";
@@ -111,6 +112,18 @@ pub fn claudeHomePathAlloc(allocator: std.mem.Allocator, rel: []const u8) ![]u8 
     return std.fs.path.join(allocator, &.{ home, rel });
 }
 
+/// permissions-settings-006: is the `ZCODE_MANAGED_SETTINGS_JSON` fixture
+/// override honored? Only in a test build. The managed settings file answers
+/// `permissions.disableBypassPermissionsMode` -- the kill switch for
+/// permission bypass -- and the principal it governs owns the environment the
+/// binary runs in. `ZCODE_MANAGED_SETTINGS_JSON=/nonexistent zcode -y` would
+/// otherwise point the admin tier at a file that does not exist, leaving only
+/// the user's own writable `{zcode_home}/policy/settings.json` in the merge
+/// and switching the kill switch off without editing any settings.json at
+/// all. A kill switch must not be relocatable by the principal it governs.
+/// Tests flip this to false to exercise the shipped-binary path.
+pub var managed_settings_env_override_enabled: bool = @import("builtin").is_test;
+
 /// config-layout-missed-149: the reference's OS-standard enterprise
 /// managed-settings.json install path -- an admin-owned, unprivileged-user-
 /// unwritable location distinct from zcode's own user-writable
@@ -120,21 +133,75 @@ pub fn claudeHomePathAlloc(allocator: std.mem.Allocator, rel: []const u8) ![]u8 
 /// override). Returns null on a platform with no defined reference path
 /// (only macOS/Linux/Windows are, per the reference's own deployment docs).
 ///
-/// `ZCODE_MANAGED_SETTINGS_JSON` overrides the OS default for CI/testing,
-/// mirroring `config_parse.resolveManagedConfigPath`'s
-/// `ZCODE_MANAGED_CONFIG` override for the same reason: the real path is a
-/// fixed absolute system location that test fixtures must never touch.
+/// Two independent fail-closed rules guard `ZCODE_MANAGED_SETTINGS_JSON`, and
+/// BOTH apply. They were written by separate hardening lanes against separate
+/// bypasses, and neither subsumes the other's test:
+///
+///  1. OUTER (permissions-settings-006): the override is honored in TEST
+///     BUILDS ONLY -- see `managed_settings_env_override_enabled`. A shipped
+///     binary never consults the variable and always reads the fixed
+///     admin-owned OS path. This is what closes
+///     `ZCODE_MANAGED_SETTINGS_JSON=/nonexistent zcode -y` on a host with NO
+///     managed file deployed, where rule 2 alone would allow the override,
+///     leave the admin tier pointed at a missing file, and hand the merge to
+///     the user's own writable `{zcode_home}/policy/settings.json` -- turning
+///     `permissions.disableBypassPermissionsMode` off without editing any
+///     settings.json at all.
+///
+///  2. INNER (permissions-settings-003): even where the override IS permitted,
+///     a DEPLOYED administrator-owned file wins over it, so the variable can
+///     never redirect a live policy tier at a file the governed user wrote nor
+///     void it with `ZCODE_MANAGED_SETTINGS_JSON=/dev/null`. Same rule, and
+///     the same deployed-file predicate, as
+///     `config_parse.resolveManagedConfigPath`'s `ZCODE_MANAGED_CONFIG`.
+///
+/// Composed, a release binary gets the strictest of the two and the CI /
+/// fleet-rehearsal fixtures keep the hook they need.
 pub fn managedSettingsJsonPath(allocator: std.mem.Allocator) !?[]u8 {
+    if (!managed_settings_env_override_enabled) {
+        // Shipped build: the fixed administrator-owned path, full stop. The
+        // environment is not consulted, so there is nothing to relocate.
+        const d = defaultManagedSettingsJsonPath() orelse return null;
+        return try allocator.dupe(u8, d);
+    }
+    // Fixture hook on (test build): rule 2 still governs the override.
+    return managedSettingsJsonPathWithDefault(allocator, defaultManagedSettingsJsonPath());
+}
+
+/// `managedSettingsJsonPath`'s inner rule with the administrator-owned default
+/// injected so the override decision is testable without touching the fixed
+/// absolute system path. Fails closed exactly like
+/// `config_parse.resolveManagedConfigPathWithDefault`: a deployed managed file
+/// wins over the environment variable.
+pub fn managedSettingsJsonPathWithDefault(allocator: std.mem.Allocator, default_path: ?[]const u8) !?[]u8 {
     if (@import("env.zig").getenv("ZCODE_MANAGED_SETTINGS_JSON")) |p| {
         const trimmed = std.mem.trim(u8, p, " \t\r\n");
-        if (trimmed.len > 0) return try allocator.dupe(u8, trimmed);
+        if (trimmed.len > 0 and !managedFileDeployed(default_path)) {
+            return try allocator.dupe(u8, trimmed);
+        }
     }
+    return if (default_path) |d| try allocator.dupe(u8, d) else null;
+}
+
+/// The OS-standard, administrator-owned managed-settings.json path, or null
+/// on a platform the reference defines none for.
+pub fn defaultManagedSettingsJsonPath() ?[]const u8 {
     return switch (@import("builtin").os.tag) {
-        .macos => try allocator.dupe(u8, "/Library/Application Support/ClaudeCode/managed-settings.json"),
-        .linux => try allocator.dupe(u8, "/etc/claude-code/managed-settings.json"),
-        .windows => try allocator.dupe(u8, "C:\\Program Files\\ClaudeCode\\managed-settings.json"),
+        .macos => "/Library/Application Support/ClaudeCode/managed-settings.json",
+        .linux => "/etc/claude-code/managed-settings.json",
+        .windows => "C:\\Program Files\\ClaudeCode\\managed-settings.json",
         else => null,
     };
+}
+
+/// True when an administrator has actually deployed a managed-settings file.
+/// Duplicated from `config_parse.managedFileDeployed` rather than imported so
+/// this low-level module keeps no dependency on the config layer; the rule is
+/// identical and both sides carry their own regression test.
+fn managedFileDeployed(default_path: ?[]const u8) bool {
+    const deployed = default_path orelse return false;
+    std.Io.Dir.cwd().access(rt.io, deployed, .{}) catch return false;
+    return true;
 }
 
 pub fn workspaceConfigPath(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
@@ -255,6 +322,38 @@ test "claudeHomePathAlloc joins onto HOME/.claude" {
     try testing.expectEqualStrings(expected, settings);
 }
 
+test "a deployed managed-settings.json beats ZCODE_MANAGED_SETTINGS_JSON" {
+    const alloc = testing.allocator;
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "deployed.json", .data = "{}" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "forged.json", .data = "{}" });
+    const deployed = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "deployed.json");
+    defer alloc.free(deployed);
+    const forged = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "forged.json");
+    defer alloc.free(forged);
+    const absent = try std.fs.path.join(alloc, &.{ std.fs.path.dirname(deployed).?, "not-deployed.json" });
+    defer alloc.free(absent);
+
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", forged);
+
+    // An administrator-owned file is deployed, so the user's environment
+    // cannot redirect the policy tier at a file they wrote (nor void it with
+    // `ZCODE_MANAGED_SETTINGS_JSON=/dev/null`).
+    const resolved = try managedSettingsJsonPathWithDefault(alloc, deployed);
+    defer if (resolved) |p| alloc.free(p);
+    try testing.expectEqualStrings(deployed, resolved.?);
+
+    // Nothing deployed: the override still works, for CI and fleet-rehearsal
+    // fixtures, because there is no policy to subvert.
+    const unmanaged = try managedSettingsJsonPathWithDefault(alloc, absent);
+    defer if (unmanaged) |p| alloc.free(p);
+    try testing.expectEqualStrings(forged, unmanaged.?);
+}
+
 // config-layout-missed-149: OS-standard enterprise managed-settings.json path.
 test "managedSettingsJsonPath resolves a platform default on macOS/Linux/Windows" {
     const alloc = testing.allocator;
@@ -283,6 +382,33 @@ test "managedSettingsJsonPath honors the ZCODE_MANAGED_SETTINGS_JSON test overri
     try testing.expectEqualStrings("/tmp/fake-managed-settings.json", path);
 }
 
+test "permissions-settings-006: a shipped binary ignores ZCODE_MANAGED_SETTINGS_JSON" {
+    const alloc = testing.allocator;
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", "/nonexistent/relocated-managed-settings.json");
+
+    // This file answers `permissions.disableBypassPermissionsMode` -- the
+    // managed kill switch for permission bypass -- and the principal it
+    // governs owns the environment the binary runs in.
+    // `ZCODE_MANAGED_SETTINGS_JSON=/nonexistent zcode -y` would otherwise
+    // point the admin tier at a missing file and leave only the user's own
+    // writable `{zcode_home}/policy/settings.json` in the merge, turning the
+    // switch off without editing any settings.json at all. Reproduce the
+    // shipped build, where the fixture hook is off.
+    managed_settings_env_override_enabled = false;
+    defer managed_settings_env_override_enabled = true;
+
+    const path = try managedSettingsJsonPath(alloc);
+    defer if (path) |p| alloc.free(p);
+    switch (@import("builtin").os.tag) {
+        .macos => try testing.expectEqualStrings("/Library/Application Support/ClaudeCode/managed-settings.json", path.?),
+        .linux => try testing.expectEqualStrings("/etc/claude-code/managed-settings.json", path.?),
+        .windows => try testing.expectEqualStrings("C:\\Program Files\\ClaudeCode\\managed-settings.json", path.?),
+        else => try testing.expect(path == null),
+    }
+}
+
 test "projectSlug sanitizes non-alnum bytes and handles empty/long input" {
     const alloc = testing.allocator;
 
@@ -296,7 +422,7 @@ test "projectSlug sanitizes non-alnum bytes and handles empty/long input" {
 
     // Two different long paths sharing the same 200-char prefix must
     // produce different slugs (via the hash suffix), not collide.
-    const prefix = "/Users/dev/" ++ ("x" ** 200);
+    const prefix = "/Users/dev/" ++ (comptime_str.repeat("x", 200));
     const a = try projectSlug(alloc, prefix ++ "/project-a");
     defer alloc.free(a);
     const b = try projectSlug(alloc, prefix ++ "/project-b");

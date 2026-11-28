@@ -142,6 +142,19 @@ pub fn formatCost(buf: []u8, dollars: f64) []const u8 {
     return std.fmt.bufPrint(buf, "${d:.2}", .{dollars}) catch "$?.??";
 }
 
+/// The prompt-cache token counts the report prices alongside input/output.
+/// They travel in their own struct because the input counts EXCLUDE them (that
+/// is how providers report a cache hit) and because they bill at their own
+/// rates, so a report that saw only input/output priced every cached session as
+/// if the cache were free -- and disagreed with the status line and the
+/// --max-budget-usd cap, which both count it.
+pub const CacheTokens = struct {
+    last_read: usize = 0,
+    last_write: usize = 0,
+    total_read: usize = 0,
+    total_write: usize = 0,
+};
+
 /// Render a full cost report string for the /cost command.
 /// `per_model` is the optional per-model usage breakdown (cost-limits-01); when
 /// non-null and non-empty a "Usage by model:" block is appended.
@@ -153,14 +166,15 @@ pub fn renderCostReport(
     last_output: usize,
     total_input: usize,
     total_output: usize,
+    cache: CacheTokens,
     per_model: ?*const model_usage.ModelUsageMap,
 ) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
     const w = out.writer();
 
-    const last_cost = estimateCost(provider, model, last_input, last_output);
-    const session_cost = estimateCost(provider, model, total_input, total_output);
+    const last_cost = estimateCostWithCache(provider, model, last_input, last_output, cache.last_read, cache.last_write);
+    const session_cost = estimateCostWithCache(provider, model, total_input, total_output, cache.total_read, cache.total_write);
 
     var buf1: [32]u8 = undefined;
     var buf2: [32]u8 = undefined;
@@ -169,6 +183,10 @@ pub fn renderCostReport(
     var tok_buf2: [32]u8 = undefined;
     var tok_buf3: [32]u8 = undefined;
     var tok_buf4: [32]u8 = undefined;
+    var tok_buf5: [32]u8 = undefined;
+    var tok_buf6: [32]u8 = undefined;
+    var tok_buf7: [32]u8 = undefined;
+    var tok_buf8: [32]u8 = undefined;
 
     try w.print("provider={s}\n", .{provider});
     try w.print("model={s}\n", .{model});
@@ -180,6 +198,16 @@ pub fn renderCostReport(
         format.formatTokens(&tok_buf2, last_output),
         last_output,
     });
+    // The cache counters sit next to the input/output counts they are missing
+    // from, so the reader can see where the priced dollars came from.
+    try w.print("last_turn_cache_read_tokens={s} ({d})\n", .{
+        format.formatTokens(&tok_buf5, cache.last_read),
+        cache.last_read,
+    });
+    try w.print("last_turn_cache_write_tokens={s} ({d})\n", .{
+        format.formatTokens(&tok_buf6, cache.last_write),
+        cache.last_write,
+    });
     try w.print("last_turn_cost={s}\n", .{formatCost(&buf1, last_cost)});
     try w.print("session_input_tokens={s} ({d})\n", .{
         format.formatTokens(&tok_buf3, total_input),
@@ -188,6 +216,14 @@ pub fn renderCostReport(
     try w.print("session_output_tokens={s} ({d})\n", .{
         format.formatTokens(&tok_buf4, total_output),
         total_output,
+    });
+    try w.print("session_cache_read_tokens={s} ({d})\n", .{
+        format.formatTokens(&tok_buf7, cache.total_read),
+        cache.total_read,
+    });
+    try w.print("session_cache_write_tokens={s} ({d})\n", .{
+        format.formatTokens(&tok_buf8, cache.total_write),
+        cache.total_write,
     });
     try w.print("session_cost={s}\n", .{formatCost(&buf2, session_cost)});
 
@@ -219,9 +255,11 @@ pub fn renderCostReport(
 
     // Unknown-model cost warning (cost-limits-04). Only warn when tokens were
     // actually produced -- a fresh session with zero usage should not be
-    // flagged as inaccurate. estimateCost silently returns $0 for unknown
-    // models, so without this note the report would understate cost.
-    if ((total_input + total_output) > 0 and !isKnownModel(provider, model)) {
+    // flagged as inaccurate. The estimator silently returns $0 for unknown
+    // models, so without this note the report would understate cost. The cache
+    // counters count as usage too: a session served entirely from cache has no
+    // billable input at all and must still be flagged.
+    if ((total_input + total_output + cache.total_read + cache.total_write) > 0 and !isKnownModel(provider, model)) {
         try w.print("cost_inaccurate=true\n", .{});
         try w.print("cost_inaccurate_note=costs may be inaccurate due to usage of unknown models\n", .{});
     }
@@ -489,7 +527,7 @@ test "renderCostReport includes Usage by model when map non-empty" {
     defer pm.deinit();
     try pm.addTokens("openai", "gpt-4.1", 1000, 200);
 
-    const report = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, &pm);
+    const report = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, .{}, &pm);
     defer testing.allocator.free(report);
 
     try testing.expect(std.mem.indexOf(u8, report, "Usage by model:") != null);
@@ -500,13 +538,87 @@ test "renderCostReport omits Usage by model when map empty or null" {
     var pm = model_usage.ModelUsageMap.init(testing.allocator);
     defer pm.deinit();
 
-    const with_empty = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, &pm);
+    const with_empty = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, .{}, &pm);
     defer testing.allocator.free(with_empty);
     try testing.expect(std.mem.indexOf(u8, with_empty, "Usage by model:") == null);
 
-    const with_null = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, null);
+    const with_null = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, .{}, null);
     defer testing.allocator.free(with_null);
     try testing.expect(std.mem.indexOf(u8, with_null, "Usage by model:") == null);
+}
+
+test "provider-5: renderCostReport prices the cache tokens into both cost figures" {
+    // A cache-warm Anthropic session: 20k billable input, 8k output, 900k
+    // cache-read and 60k cache-creation tokens. claude-sonnet-4 is $3/M input
+    // and $15/M output, so a cache read is $0.30/M and a cache write $3.75/M:
+    // $0.06 + $0.12 + $0.27 + $0.225 = $0.675 -> "$0.68". Pricing from
+    // input/output alone reported $0.18 -- a quarter of the real spend, and
+    // less than the per-model block printed directly beneath it.
+    var pm = model_usage.ModelUsageMap.init(testing.allocator);
+    defer pm.deinit();
+    try pm.addTokensWithCache("anthropic", "claude-sonnet-4-20250514", 20_000, 8_000, 900_000, 60_000);
+
+    const report = try renderCostReport(
+        testing.allocator,
+        "anthropic",
+        "claude-sonnet-4-20250514",
+        20_000,
+        8_000,
+        20_000,
+        8_000,
+        .{ .last_read = 900_000, .last_write = 60_000, .total_read = 900_000, .total_write = 60_000 },
+        &pm,
+    );
+    defer testing.allocator.free(report);
+
+    try testing.expect(std.mem.indexOf(u8, report, "session_cost=$0.68") != null);
+    try testing.expect(std.mem.indexOf(u8, report, "last_turn_cost=$0.68") != null);
+    // The counters behind that number are printed too, so it is explicable.
+    try testing.expect(std.mem.indexOf(u8, report, "session_cache_read_tokens=900k (900000)") != null);
+    try testing.expect(std.mem.indexOf(u8, report, "session_cache_write_tokens=60k (60000)") != null);
+    try testing.expect(std.mem.indexOf(u8, report, "last_turn_cache_read_tokens=900k (900000)") != null);
+    try testing.expect(std.mem.indexOf(u8, report, "last_turn_cache_write_tokens=60k (60000)") != null);
+}
+
+test "provider-5: renderCostReport agrees with estimateCostWithCache, which prices the status line and the budget cap" {
+    const expected = estimateCostWithCache("anthropic", "claude-sonnet-4-20250514", 20_000, 8_000, 900_000, 60_000);
+    var buf: [32]u8 = undefined;
+    var line_buf: [64]u8 = undefined;
+    const line = try std.fmt.bufPrint(&line_buf, "session_cost={s}", .{formatCost(&buf, expected)});
+
+    const report = try renderCostReport(
+        testing.allocator,
+        "anthropic",
+        "claude-sonnet-4-20250514",
+        0,
+        0,
+        20_000,
+        8_000,
+        .{ .total_read = 900_000, .total_write = 60_000 },
+        null,
+    );
+    defer testing.allocator.free(report);
+
+    try testing.expect(std.mem.indexOf(u8, report, line) != null);
+}
+
+test "provider-5: a cache-only unknown model is still flagged as inaccurate" {
+    // A session whose whole prompt came from cache has zero input/output, so
+    // the "tokens were produced" guard has to count the cache counters too or
+    // an unpriced model goes unflagged.
+    const report = try renderCostReport(
+        testing.allocator,
+        "unknown",
+        "nonexistent-model",
+        0,
+        0,
+        0,
+        0,
+        .{ .total_read = 5_000 },
+        null,
+    );
+    defer testing.allocator.free(report);
+    try testing.expect(std.mem.indexOf(u8, report, "cost_inaccurate=true") != null);
 }
 
 test "isKnownModel" {
@@ -516,14 +628,14 @@ test "isKnownModel" {
 }
 
 test "renderCostReport warns for unknown model with tokens" {
-    const report = try renderCostReport(testing.allocator, "unknown", "nonexistent-model", 1000, 200, 1000, 200, null);
+    const report = try renderCostReport(testing.allocator, "unknown", "nonexistent-model", 1000, 200, 1000, 200, .{}, null);
     defer testing.allocator.free(report);
     try testing.expect(std.mem.indexOf(u8, report, "cost_inaccurate=true") != null);
     try testing.expect(std.mem.indexOf(u8, report, "costs may be inaccurate due to usage of unknown models") != null);
 }
 
 test "renderCostReport no warning for known model" {
-    const report = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, null);
+    const report = try renderCostReport(testing.allocator, "openai", "gpt-4.1", 1000, 200, 1000, 200, .{}, null);
     defer testing.allocator.free(report);
     try testing.expect(std.mem.indexOf(u8, report, "cost_inaccurate=true") == null);
 }
@@ -531,7 +643,7 @@ test "renderCostReport no warning for known model" {
 test "renderCostReport no warning for unknown model with zero tokens" {
     // Only warn when tokens were actually produced; a fresh session with zero
     // usage should not be flagged even for an unknown model.
-    const report = try renderCostReport(testing.allocator, "unknown", "nonexistent-model", 0, 0, 0, 0, null);
+    const report = try renderCostReport(testing.allocator, "unknown", "nonexistent-model", 0, 0, 0, 0, .{}, null);
     defer testing.allocator.free(report);
     try testing.expect(std.mem.indexOf(u8, report, "cost_inaccurate=true") == null);
 }

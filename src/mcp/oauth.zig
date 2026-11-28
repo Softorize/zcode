@@ -268,7 +268,7 @@ pub fn refreshAccessToken(
     const body = try buildRefreshBody(allocator, refresh_token, client_id);
     defer allocator.free(body);
 
-    const raw = try http_common.callHttp(
+    const raw = try http_common.callHttpWithoutClientCert(
         allocator,
         .POST,
         token_endpoint,
@@ -290,7 +290,7 @@ fn discoverServerAuth(allocator: std.mem.Allocator, transport_url: []const u8) !
     else
         return error.McpOAuthMissingResourceMetadata;
 
-    const protected_resource_raw = try http_common.callHttp(allocator, .GET, prm_url, &.{}, null, http_timeout_ms);
+    const protected_resource_raw = try http_common.callHttpWithoutClientCert(allocator, .GET, prm_url, &.{}, null, http_timeout_ms);
     defer allocator.free(protected_resource_raw);
 
     var prm = try parseProtectedResourceMetadata(allocator, protected_resource_raw);
@@ -304,7 +304,7 @@ fn discoverServerAuth(allocator: std.mem.Allocator, transport_url: []const u8) !
         return error.McpOAuthMissingAuthorizationServer;
     defer allocator.free(auth_metadata_url);
 
-    const auth_metadata_raw = try http_common.callHttp(allocator, .GET, auth_metadata_url, &.{}, null, http_timeout_ms);
+    const auth_metadata_raw = try http_common.callHttpWithoutClientCert(allocator, .GET, auth_metadata_url, &.{}, null, http_timeout_ms);
     defer allocator.free(auth_metadata_raw);
 
     var metadata = try parseAuthorizationServerMetadata(allocator, auth_metadata_raw);
@@ -510,7 +510,7 @@ fn exchangeAuthorizationCode(
     const body = try buildAuthorizationCodeBody(allocator, token_endpoint, client_id, callback_url, code, code_verifier);
     defer allocator.free(body);
 
-    const raw = try http_common.callHttp(
+    const raw = try http_common.callHttpWithoutClientCert(
         allocator,
         .POST,
         token_endpoint,
@@ -639,6 +639,13 @@ fn callHttpWithHeaders(
     // credential. Everything goes through a 0600 curl config file so
     // `ps`/`/proc` can't see them. Mirrors the argv-hygiene fix in
     // providers/common.zig::callHttp.
+    //
+    // `.withhold` on the client certificate: every URL this module talks to is
+    // named by the MCP server -- its transport, and the authorization-server
+    // and registration endpoints taken from its own `/.well-known` metadata --
+    // so none of them is a peer the operator vouched for. Presenting the mTLS
+    // identity here would tell an arbitrary server which identity this machine
+    // holds. See `http_common.ClientCert`.
     const method_name: []const u8 = if (method == .GET) "GET" else "POST";
     const curl_method: http_common.HttpMethod = if (method == .GET) .GET else .POST;
     const secrets = try http_common.writeCurlRequestFiles(
@@ -648,6 +655,7 @@ fn callHttpWithHeaders(
         headers,
         body,
         curl_method,
+        .withhold,
     );
     defer secrets.cleanup(allocator);
 

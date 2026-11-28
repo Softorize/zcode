@@ -42,6 +42,45 @@ const std_io = @import("std_io.zig");
 ///   U+100000..U+10FFFD Supplementary Private Use Area-B
 ///   U+E000..U+F8FF    Basic Multilingual Plane Private Use Area
 ///
+/// COVERAGE (`grep -rl 'unicode_sanitize' src/`): MCP tool results
+/// (`src/mcp/client.zig`), deep links (`src/core/deep_link.zig`), and
+/// every tool that pulls untrusted bytes into the context on the
+/// model's behalf:
+///
+///   * Read  -> `src/tools/file.zig::sanitizedFileText`, which appends a
+///     `<system-reminder>` naming the stripped byte count when anything
+///     was actually removed. Read has TWO content branches and both end
+///     there: the text branch via `::numberedReadOutput` (sanitizing
+///     AFTER `addLineNumbers`, so the U+2192 separator -- not in any
+///     stripped range -- survives and the Edit round-trip still works),
+///     and the `.pdf` branch via `::readPdfAsText`, whose `pdftotext`
+///     output carries whatever codepoints the PDF's /ToUnicode mapping
+///     names and which returns before the text branch runs at all. The
+///     image branch returns base64, which cannot carry a raw codepoint.
+///   * Grep  -> `src/tools/grep.zig::sanitizeOwned`, wrapping the whole
+///     search so rg's stdout, the paginated view of it and the
+///     stderr-bearing failure message are all covered.
+///   * WebFetch / WebSearch -> `src/tools/web.zig::webFetch`, which wraps
+///     the whole fetch so none of its five return paths can miss it, plus
+///     `::sanitizedInstantAnswer`, which runs a second pass after the
+///     search JSON is parsed: a tag character travels through JSON as the
+///     escape pair `󠁁`, plain ASCII that this filter cannot
+///     act on until `std.json` decodes it back into a codepoint. The
+///     weakest-gated of these -- a preapproved host
+///     (`core/web_preapproved.zig`) is auto-approved at LOW, so the page
+///     enters the context with no prompt at all.
+///   * HttpRequest -> `src/tools/http.zig::request`, same wrapper shape.
+///
+/// Each of these used to splice bytes into the model context verbatim,
+/// so a vendored source file, a dependency README, or a fetched docs
+/// page carrying U+E0020-range tag characters delivered its payload
+/// intact while the terminal showed nothing. The pure-ASCII fast path
+/// below keeps the cost on normal source at one linear scan plus a dupe.
+///
+/// Still NOT covered, deliberately: Bash stdout. Command output is not
+/// file content, it is frequently binary-ish, and the terminal renderer
+/// is the thing the user is reading there.
+///
 /// Returns an owned slice; caller must free. Invalid UTF-8 input
 /// passes through unchanged (the stripped codepoints are all valid
 /// codepoints -- if the input has broken bytes we're not the right

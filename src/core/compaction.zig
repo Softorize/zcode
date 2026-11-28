@@ -450,6 +450,72 @@ pub fn timeBasedMicrocompact(
     return try microcompact(allocator, history, keep);
 }
 
+/// Total estimated input tokens of `history`, using the same estimator the
+/// compaction threshold gate consumes.
+pub fn estimateHistoryTokens(history: []const types.HistoryTurn) usize {
+    var token_total: usize = 0;
+    for (history) |turn| {
+        token_total += types.estimateTokens(turn.content);
+    }
+    return token_total;
+}
+
+fn usagePercent(token_total: usize, budget: types.BudgetPlan) u8 {
+    if (budget.input_budget == 0) return 100;
+    return @intCast(@min(100, (token_total * 100) / budget.input_budget));
+}
+
+/// A `did_compact = false` result for `history`, with the usage figures filled
+/// in. Split out of `maybeCompact`'s below-threshold branch so a caller that
+/// must NOT compact at all -- `auto_compact_enabled = false` -- can still get
+/// the same shaped result, including `usage_percent`, which the `/context`
+/// report and the prompt-build telemetry both read.
+pub fn withoutCompaction(
+    allocator: std.mem.Allocator,
+    history: []const types.HistoryTurn,
+    budget: types.BudgetPlan,
+) !CompactionResult {
+    const token_total = estimateHistoryTokens(history);
+    // Stage each allocation with its own errdefer so a mid-
+    // sequence OOM unwinds cleanly. The previous struct-literal
+    // form leaked every earlier empty-slice / empty-string
+    // allocation on any later failure.
+    const conversation_summary = try allocator.dupe(u8, "");
+    errdefer allocator.free(conversation_summary);
+    const facts = try allocator.alloc([]const u8, 0);
+    errdefer allocator.free(facts);
+    const decisions = try allocator.alloc([]const u8, 0);
+    errdefer allocator.free(decisions);
+    const open_tasks_slice = try allocator.alloc([]const u8, 0);
+    errdefer allocator.free(open_tasks_slice);
+    const file_focus_slice = try allocator.alloc([]const u8, 0);
+    errdefer allocator.free(file_focus_slice);
+    const outcomes = try allocator.alloc([]const u8, 0);
+    errdefer allocator.free(outcomes);
+    const handoff_summary = try allocator.dupe(u8, "");
+    errdefer allocator.free(handoff_summary);
+    const pinned = try allocator.alloc([]const u8, 0);
+    errdefer allocator.free(pinned);
+    const completed = try allocator.alloc([]const u8, 0);
+    return .{
+        .did_compact = false,
+        .usage_percent = usagePercent(token_total, budget),
+        .conversation_summary = conversation_summary,
+        .snapshot = .{
+            .facts = facts,
+            .decisions = decisions,
+            .open_tasks = open_tasks_slice,
+            .file_focus = file_focus_slice,
+            .recent_tool_outcomes = outcomes,
+            .handoff_summary = handoff_summary,
+            .pinned_facts = pinned,
+            .completed_tasks = completed,
+        },
+        .summary_hash = 0,
+        .pre_compact_tokens = token_total,
+    };
+}
+
 pub fn maybeCompact(
     allocator: std.mem.Allocator,
     history: []const types.HistoryTurn,
@@ -457,55 +523,11 @@ pub fn maybeCompact(
     summarizer: ?Summarizer,
     custom_instructions: []const u8,
 ) !CompactionResult {
-    var token_total: usize = 0;
-    for (history) |turn| {
-        token_total += types.estimateTokens(turn.content);
-    }
-
-    const usage_percent: u8 = if (budget.input_budget == 0)
-        100
-    else
-        @intCast(@min(100, (token_total * 100) / budget.input_budget));
+    const token_total = estimateHistoryTokens(history);
+    const usage_percent = usagePercent(token_total, budget);
 
     if (usage_percent < budget.compaction_thresholds.compact_percent) {
-        // Stage each allocation with its own errdefer so a mid-
-        // sequence OOM unwinds cleanly. The previous struct-literal
-        // form leaked every earlier empty-slice / empty-string
-        // allocation on any later failure.
-        const conversation_summary = try allocator.dupe(u8, "");
-        errdefer allocator.free(conversation_summary);
-        const facts = try allocator.alloc([]const u8, 0);
-        errdefer allocator.free(facts);
-        const decisions = try allocator.alloc([]const u8, 0);
-        errdefer allocator.free(decisions);
-        const open_tasks_slice = try allocator.alloc([]const u8, 0);
-        errdefer allocator.free(open_tasks_slice);
-        const file_focus_slice = try allocator.alloc([]const u8, 0);
-        errdefer allocator.free(file_focus_slice);
-        const outcomes = try allocator.alloc([]const u8, 0);
-        errdefer allocator.free(outcomes);
-        const handoff_summary = try allocator.dupe(u8, "");
-        errdefer allocator.free(handoff_summary);
-        const pinned = try allocator.alloc([]const u8, 0);
-        errdefer allocator.free(pinned);
-        const completed = try allocator.alloc([]const u8, 0);
-        return .{
-            .did_compact = false,
-            .usage_percent = usage_percent,
-            .conversation_summary = conversation_summary,
-            .snapshot = .{
-                .facts = facts,
-                .decisions = decisions,
-                .open_tasks = open_tasks_slice,
-                .file_focus = file_focus_slice,
-                .recent_tool_outcomes = outcomes,
-                .handoff_summary = handoff_summary,
-                .pinned_facts = pinned,
-                .completed_tasks = completed,
-            },
-            .summary_hash = 0,
-            .pre_compact_tokens = token_total,
-        };
+        return withoutCompaction(allocator, history, budget);
     }
 
     var constraints = std.array_list.Managed([]u8).init(allocator);
@@ -886,8 +908,16 @@ pub fn extractDiscoveredToolNames(
     history: []const types.HistoryTurn,
 ) ![]const []const u8 {
     var names = std.array_list.Managed([]const u8).init(allocator);
-    errdefer freeDiscoveredTools(allocator, names.items);
     defer names.deinit();
+    // Free only the ELEMENTS; the `defer` above releases the list's own
+    // buffer. `freeDiscoveredTools(allocator, names.items)` would end in
+    // `allocator.free(names.items)` -- a `len`-sized free of a
+    // `capacity`-sized allocation, which the debug allocator aborts on and
+    // ReleaseSafe performs silently. Declared AFTER the `defer` on purpose:
+    // defers unwind in reverse declaration order, so this runs first and
+    // reads `.items` while it is still valid (`deinit()` leaves the list
+    // `undefined`). See `core/agents.zig:list`.
+    errdefer for (names.items) |name| allocator.free(name);
 
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
@@ -978,8 +1008,11 @@ pub fn parseCompactBoundary(
     var tail: ?usize = null;
 
     var tools = std.array_list.Managed([]const u8).init(allocator);
-    errdefer freeDiscoveredTools(allocator, tools.items);
     defer tools.deinit();
+    // See `extractDiscoveredToolNames` above: free the ELEMENTS only, and
+    // declare this after the `defer` so it unwinds before the list's buffer
+    // is released.
+    errdefer for (tools.items) |tool| allocator.free(tool);
 
     var fields = std.mem.tokenizeScalar(u8, trimmed[COMPACT_BOUNDARY_PREFIX.len..], ' ');
     while (fields.next()) |field| {
@@ -2076,4 +2109,66 @@ test "buildPartialCompactPrompt uses direction-specific framing and instructions
         // No instructions section when empty.
         try testing.expect(std.mem.indexOf(u8, out, "Compact Instructions") == null);
     }
+}
+
+// Regression: both tool-name collectors guarded their partially built list
+// with `errdefer freeDiscoveredTools(allocator, x.items)`. That helper ends
+// in `allocator.free(tools)`, so it freed a `len`-sized slice of a
+// `capacity`-sized allocation -- and because it was declared *before* the
+// `defer x.deinit()`, it also ran after the buffer had already been
+// released. These drive every allocation failure point in turn.
+test "parseCompactBoundary unwinds a partial tool list cleanly" {
+    const StrictFreeAllocator = @import("test_helpers.zig").StrictFreeAllocator;
+    const line = "compact_boundary trigger=manual pre_tokens=120 " ++
+        "tools=Read,Write,Edit,Bash,Grep,Glob,ToolSearch head=0 anchor=1 tail=3";
+
+    var saw_error = false;
+    var fail_index: usize = 0;
+    while (fail_index < 48) : (fail_index += 1) {
+        var strict = StrictFreeAllocator.init(testing.allocator);
+        defer strict.deinit();
+        strict.fail_index = fail_index;
+        const a = strict.allocator();
+
+        if (parseCompactBoundary(a, line)) |maybe| {
+            if (maybe) |boundary| freeDiscoveredTools(a, boundary.discovered_tools);
+        } else |_| {
+            saw_error = true;
+        }
+
+        try testing.expectEqual(@as(usize, 0), strict.mismatches);
+        try testing.expectEqual(@as(usize, 0), strict.liveAllocations());
+    }
+    try testing.expect(saw_error);
+}
+
+test "extractDiscoveredToolNames unwinds a partial tool list cleanly" {
+    const StrictFreeAllocator = @import("test_helpers.zig").StrictFreeAllocator;
+    const history = [_]types.HistoryTurn{
+        .{ .role = .tool, .content = "Tool: Read\nok", .timestamp = 0 },
+        .{ .role = .tool, .content = "Tool: Write\nok", .timestamp = 0 },
+        .{ .role = .tool, .content = "Tool: Edit\nok", .timestamp = 0 },
+        .{ .role = .tool, .content = "Tool: Bash\nok", .timestamp = 0 },
+        .{ .role = .tool, .content = "Tool: Grep\nok", .timestamp = 0 },
+        .{ .role = .tool, .content = "Tool: Glob\nok", .timestamp = 0 },
+    };
+
+    var saw_error = false;
+    var fail_index: usize = 0;
+    while (fail_index < 48) : (fail_index += 1) {
+        var strict = StrictFreeAllocator.init(testing.allocator);
+        defer strict.deinit();
+        strict.fail_index = fail_index;
+        const a = strict.allocator();
+
+        if (extractDiscoveredToolNames(a, &history)) |names| {
+            freeDiscoveredTools(a, names);
+        } else |_| {
+            saw_error = true;
+        }
+
+        try testing.expectEqual(@as(usize, 0), strict.mismatches);
+        try testing.expectEqual(@as(usize, 0), strict.liveAllocations());
+    }
+    try testing.expect(saw_error);
 }

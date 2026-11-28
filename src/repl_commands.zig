@@ -1,4 +1,5 @@
 const std = @import("std");
+const comptime_str = @import("core/comptime_str.zig");
 const std_io = @import("core/std_io.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("core/clock.zig");
@@ -41,6 +42,7 @@ const providers = @import("providers/mod.zig");
 const policy_mod = @import("policy/policy.zig");
 const mcp_client = @import("mcp/client.zig");
 const agent_runtime = @import("agent_runtime.zig");
+const agent_history = @import("agent_history.zig");
 const session_store_mod = @import("session/store.zig");
 const review_flow = @import("review_flow.zig");
 const session_bundles = @import("session/bundles.zig");
@@ -119,6 +121,14 @@ fn normalizeCommandSynonyms(buf: *[128]u8, command: []const u8) []const u8 {
     }
     return command;
 }
+
+/// permissions-settings-006: what every in-session route into a
+/// permission-bypass posture answers with when managed settings forbid it.
+/// Shared so the refusal reads the same whether it came from `/yolo`, the
+/// auto-mode dialog or `/permissions mode bypassPermissions`.
+pub const BYPASS_DISABLED_BY_MANAGED_SETTINGS =
+    "permission bypass is disabled on this machine by managed settings " ++
+    "(permissions.disableBypassPermissionsMode). Approvals stay on.";
 
 /// True when `arg` looks like a request for help: `help`, `-h`,
 /// `--help`. Ported from COMMON_HELP_ARGS in
@@ -238,6 +248,19 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         return null;
     }
     if (std.mem.eql(u8, command, "__yolo_on")) {
+        // permissions-settings-006: `__yolo_on` is the single chokepoint every
+        // yolo/auto-mode affordance funnels through -- `/yolo`, the
+        // fullscreen auto-mode dialog, and the command-palette/runtime-panel
+        // entries that dispatch `/yolo`. Yolo mode auto-approves every tool,
+        // which IS the posture `permissions.disableBypassPermissionsMode`
+        // exists to forbid, so the managed kill switch has to hold here too.
+        // Gating the chokepoint rather than each caller means a new UI
+        // affordance cannot reintroduce the hole.
+        if (permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd)) {
+            runtime.yolo_mode = false;
+            runtime.auto_approve_high = runtime.original_auto_approve_high;
+            return @as(?[]u8, try allocator.dupe(u8, BYPASS_DISABLED_BY_MANAGED_SETTINGS));
+        }
         runtime.yolo_mode = true;
         runtime.auto_approve_high = true;
         return null;
@@ -533,12 +556,17 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
 
     if (std.mem.startsWith(u8, command, "/session checkpoint")) {
         const raw_label = std.mem.trim(u8, command["/session checkpoint".len..], " \t");
-        var saved = try session_bundles.saveCheckpoint(
+        // repl-slash-05: record where in the conversation this snapshot sits,
+        // so `/rewind`'s code-restore can resolve a picked prompt to it.
+        // `history.len()` is the position AFTER the last turn: the workspace
+        // as captured here is the state any later prompt starts from.
+        var saved = try session_bundles.saveCheckpointAt(
             allocator,
             runtime.store,
             runtime.cwd,
             runtime.session_id,
             if (raw_label.len > 0) raw_label else null,
+            runtime.history.len(),
         );
         defer saved.deinit(allocator);
         return @as(?[]u8, try std.fmt.allocPrint(
@@ -1719,6 +1747,16 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
             metrics.last_output_tokens,
             metrics.total_input_tokens,
             metrics.total_output_tokens,
+            // The cache counters are not optional extra detail: the input
+            // totals exclude them, so without them the headline would price a
+            // cached session as if the cache were free and disagree with both
+            // the status line and the --max-budget-usd cap.
+            .{
+                .last_read = metrics.last_cache_read_tokens,
+                .last_write = metrics.last_cache_creation_tokens,
+                .total_read = metrics.total_cache_read_tokens,
+                .total_write = metrics.total_cache_creation_tokens,
+            },
             &runtime.model_usage,
         ));
     }
@@ -1806,10 +1844,6 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         const prompt = try prompt_buf.toOwnedSlice();
         defer allocator.free(prompt);
         return @as(?[]u8, try runtime.handlePrompt(prompt));
-    }
-
-    if (std.mem.eql(u8, command, "/stickers")) {
-        return @as(?[]u8, try openStickersPage(allocator));
     }
 
     // commands-10: /restart is the reference's alias for /update.
@@ -2169,12 +2203,6 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // commands-07: /checkup is the reference's alias for /doctor.
     if (std.mem.eql(u8, command, "/doctor") or std.mem.eql(u8, command, "/checkup")) {
         return @as(?[]u8, try runDoctorDiagnostics(allocator, runtime));
-    }
-
-    // #566: /stickers - open the sticker order page in the user's browser.
-    // Direct port of reference src/commands/stickers/stickers.ts.
-    if (std.mem.eql(u8, command, "/stickers")) {
-        return @as(?[]u8, try openStickerPage(allocator));
     }
 
     // #566: /good-claude - record positive feedback. The reference's
@@ -3422,6 +3450,21 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
         );
     }
 
+    // permissions-settings-006: the managed bypass kill switch has to hold
+    // here too. Startup refuses `-y` / `--permission-mode bypassPermissions`
+    // when managed settings disable bypass; without this, a session could
+    // simply switch into it afterwards -- and `/permissions mode` PERSISTS the
+    // mode, so the next startup would inherit it.
+    if (permission_rules_mod.isBypassModeName(requested) and
+        permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd))
+    {
+        return allocator.dupe(
+            u8,
+            "permission bypass is disabled on this machine by managed settings " ++
+                "(permissions.disableBypassPermissionsMode). The permission mode is unchanged.",
+        );
+    }
+
     // Canonicalize to lowercase to match the config_parse normalization for
     // approval_mode (it stores lowercase, e.g. `tiered-auto`).
     const lowered = try std.ascii.allocLowerString(allocator, requested);
@@ -4004,30 +4047,6 @@ fn shellSandboxReady(profile: []const u8) bool {
     return sandbox_mod.hasShellSandboxBackend(profile);
 }
 
-/// #566: Open the Claude Code sticker order page in the user's browser.
-/// Direct port of reference src/commands/stickers/stickers.ts call().
-fn openStickerPage(allocator: std.mem.Allocator) ![]u8 {
-    const url = "https://www.stickermule.com/claudecode";
-    const argv = switch (@import("builtin").os.tag) {
-        .macos => [_][]const u8{ "open", url },
-        .linux => [_][]const u8{ "xdg-open", url },
-        else => return allocator.dupe(u8, "Sticker page URL: " ++ url),
-    };
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    }) catch {
-        return allocator.dupe(u8, "Failed to open browser. Visit: " ++ url);
-    };
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    if (!(result.term == .exited and result.term.exited == 0)) {
-        return allocator.dupe(u8, "Failed to open browser. Visit: " ++ url);
-    }
-    return allocator.dupe(u8, "Opening sticker page in browser...");
-}
-
 fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     const metrics_mod = @import("core/metrics.zig");
     const format_mod_local = @import("core/format.zig");
@@ -4141,8 +4160,55 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     } else {
         try out.writer().writeAll("  NODE_EXTRA_CA_CERTS: (not set)\n");
     }
-    if (curl_ca == null and ssl_cert == null) {
+    // Say which variable is actually in effect. Listing all three under one
+    // heading made an operator who had set only NODE_EXTRA_CA_CERTS believe
+    // they were done, and curl does not read that one.
+    //
+    // zcode does NOT forward it either. Node's variable is ADDITIVE (extra
+    // roots on top of the system trust store) while curl's `cacert` REPLACES
+    // the trust store, so backfilling one onto the other turned a single
+    // internal CA into the only CA and made every outbound request fail with
+    // exit 60. There is no additive equivalent to reach for here: `--capath`
+    // ignores the default capath once set and needs a `c_rehash`'ed
+    // directory, `--ca-native` is a Windows/OpenSSL-build facility, and a
+    // SecureTransport build keeps its roots in the Keychain with no bundle
+    // file to concatenate. So the honest report is that the variable is
+    // inert, with the curl-native variable named.
+    if (curl_ca != null) {
+        try out.writer().writeAll("  in effect: CURL_CA_BUNDLE\n");
+    } else if (ssl_cert != null) {
+        try out.writer().writeAll("  in effect: SSL_CERT_FILE\n");
+    } else if (node_extra != null) {
+        try out.writer().writeAll("  in effect: none (system trust store)\n");
+        try out.writer().writeAll("  [hint] NODE_EXTRA_CA_CERTS is a Node variable and curl ignores it; it ADDS a root, where curl's equivalent REPLACES the trust store. To use that CA: export CURL_CA_BUNDLE=/path/to/bundle-including-it.pem\n");
+    } else {
+        try out.writer().writeAll("  in effect: none (system trust store)\n");
         try out.writer().writeAll("  [hint] behind a corporate TLS proxy? export CURL_CA_BUNDLE=/path/to/ca.pem\n");
+    }
+
+    // Mutual TLS. Reported next to the CA bundle because a gateway that wants
+    // a client certificate fails with the same opaque SslError when it is
+    // missing.
+    const client_cert = @import("core/env.zig").getenv("ZCODE_CLIENT_CERT") orelse
+        @import("core/env.zig").getenv("CLAUDE_CODE_CLIENT_CERT");
+    if (client_cert) |val| {
+        const client_key = @import("core/env.zig").getenv("ZCODE_CLIENT_KEY") orelse
+            @import("core/env.zig").getenv("CLAUDE_CODE_CLIENT_KEY");
+        try out.writer().print("  client cert (mTLS): {s}\n", .{val});
+        if (client_key) |kv| {
+            try out.writer().print("  client key: {s}\n", .{kv});
+        } else {
+            try out.writer().writeAll("  client key: (not set -- set ZCODE_CLIENT_KEY, or the cert file must contain the key)\n");
+        }
+        // The scope matters for debugging: an operator whose MCP server also
+        // wants this identity will see a handshake failure there and nothing
+        // in the provider leg. The identity is withheld from model-chosen
+        // URLs on purpose -- `http_request` fetches whatever host the model
+        // names, and presenting a corporate client certificate to it hands
+        // that host an authenticated connection.
+        try out.writer().writeAll("  client cert scope: provider + control-plane requests only (not http_request, not MCP; put cert/key in ~/.curlrc for those)\n");
+    } else {
+        try out.writer().writeAll("  client cert (mTLS): (not set)\n");
     }
 
     // HTTP proxy status. Same ergonomics rationale as the TLS block
@@ -4233,7 +4299,7 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     }
 
     try out.writer().writeAll("\nAPI / daemon access control:\n");
-    try out.writer().print("  api_profile: {s}\n", .{if (runtime.cfg.api_profile.len == 0) "full (default)" else runtime.cfg.api_profile});
+    try out.writer().print("  api_profile: {s}\n", .{if (runtime.cfg.api_profile.len == 0) "read-only (default)" else runtime.cfg.api_profile});
     try out.writer().print("  api_role: {s}\n", .{if (runtime.cfg.api_role.len == 0) "(not fixed; token/OIDC may provide role)" else runtime.cfg.api_role});
     try out.writer().print("  api_auth_required: {}\n", .{runtime.cfg.api_auth_required});
     if (runtime.cfg.api_auth_required) {
@@ -4799,7 +4865,10 @@ fn renderTasksOverlayData(allocator: std.mem.Allocator, runtime: *AgentRuntime) 
     }
 
     for (snapshots, 0..) |snapshot, idx| {
-        const detail = try task_mod.taskOutput(allocator, runtime.cwd, snapshot.id, null);
+        // `full=true`: this is the REPL's task viewer, not an agent poll, so
+        // it shows the log rather than only the bytes new since the agent's
+        // last poll.
+        const detail = try task_mod.taskOutput(allocator, runtime.cwd, snapshot.id, null, null, true);
         items[idx] = .{
             .id = snapshot.id,
             .title = snapshot.title,
@@ -5745,12 +5814,20 @@ fn handleRewindToHistoryIndex(allocator: std.mem.Allocator, runtime: *AgentRunti
 /// explicitly opts in via the rewind selector (default stays
 /// conversation-only), so this path is never the silent default.
 ///
-/// Mapping a history index to a checkpoint: zcode checkpoints do not
-/// carry a per-turn history index, so we resolve the target to the
-/// most recent checkpoint (the same default `/session restore` uses).
-/// When no checkpoint exists we cannot roll the working tree back, so
-/// we degrade gracefully to a conversation-only truncation and say so
-/// rather than failing the whole rewind.
+/// Mapping a history index to a checkpoint (repl-slash-05): checkpoints now
+/// record the history position they were taken at (`CheckpointEntry
+/// .history_index`, written by the automatic pre-edit path and by
+/// `/session checkpoint`), so the selected prompt resolves to the newest
+/// checkpoint at or before it. Three cases, all reported honestly:
+///
+///   * a positioned checkpoint covers the selection -> restore THAT one;
+///   * positioned checkpoints exist but none predates the selection -> refuse
+///     the code restore and rewind the conversation only. Restoring some
+///     other point here is what made this a silent-wrong-success bug: it
+///     looked like it worked;
+///   * no checkpoint carries a position at all (a session whose only
+///     checkpoints predate the field, or were written by a path that has no
+///     history position) -> restore the most recent one, saying so plainly.
 fn handleRewindToHistoryIndexWithCode(allocator: std.mem.Allocator, runtime: *AgentRuntime, history_index: usize) ![]u8 {
     if (history_index >= runtime.history.len()) {
         return allocator.dupe(u8, "rewind failed: selected prompt no longer exists");
@@ -5759,15 +5836,34 @@ fn handleRewindToHistoryIndexWithCode(allocator: std.mem.Allocator, runtime: *Ag
         return allocator.dupe(u8, "rewind failed: selection is not a user prompt");
     }
 
-    // restoreCheckpoint replaces the in-memory history with the
-    // checkpoint's transcript AND rolls back the workspace, so we do
-    // NOT separately truncate here -- the checkpoint defines both the
-    // code state and the conversation state at that point.
-    const restore_msg = runtime.restoreCheckpoint(null) catch |err| switch (err) {
-        // No checkpoint to restore code from: fall back to a
-        // conversation-only truncation so the user is not left with a
-        // half-applied rewind, and tell them the working tree was left
-        // alone because there was nothing to restore it to.
+    const checkpoints = try session_bundles.listCheckpointsForStore(allocator, runtime.store, runtime.session_id);
+    defer session_bundles.freeCheckpointEntries(allocator, checkpoints);
+
+    if (checkpoints.len == 0) {
+        // Nothing to roll the working tree back to: degrade to a
+        // conversation-only truncation rather than failing the whole rewind.
+        runtime.history.truncateFrom(history_index);
+        return allocator.dupe(
+            u8,
+            "no checkpoint found to restore code from; rewound the conversation only. Working tree is unchanged.",
+        );
+    }
+
+    const positioned = session_bundles.findCheckpointAtOrBefore(checkpoints, history_index);
+    if (positioned == null and session_bundles.hasIndexedCheckpoint(checkpoints)) {
+        runtime.history.truncateFrom(history_index);
+        return allocator.dupe(
+            u8,
+            "no checkpoint covers the selected prompt (every checkpoint in this session is newer than it); " ++
+                "rewound the conversation only. Working tree is unchanged.",
+        );
+    }
+
+    // restoreCheckpoint replaces the in-memory history with the checkpoint's
+    // transcript AND rolls back the workspace.
+    const target_id: ?[]const u8 = if (positioned) |entry| entry.id else null;
+    var workspace_restored = true;
+    const restore_msg = runtime.restoreCheckpointReportingWorkspace(target_id, &workspace_restored) catch |err| switch (err) {
         error.CheckpointNotFound => {
             runtime.history.truncateFrom(history_index);
             return allocator.dupe(
@@ -5779,9 +5875,69 @@ fn handleRewindToHistoryIndexWithCode(allocator: std.mem.Allocator, runtime: *Ag
     };
     defer allocator.free(restore_msg);
 
+    if (positioned) |entry| {
+        // The checkpoint's transcript ends at (or inside) the turn it was
+        // taken in, so drop that turn's prompt and anything after it -- the
+        // same "rewound to before the selected prompt" contract the
+        // conversation-only path has. The rewind picker puts the prompt text
+        // back in the composer, so leaving it in history would duplicate it.
+        //
+        // repl-slash-05 (reviewer follow-up): truncate at the checkpoint's OWN
+        // position, not the selection's. When the covering checkpoint is older
+        // than the picked prompt, restoreCheckpoint has already replaced the
+        // history with that checkpoint's shorter transcript, so
+        // `truncateFrom(history_index)` was a no-op (`truncateFrom` returns
+        // early when the index is past the end) -- the conversation silently
+        // kept the older prompt while the message claimed the rewind had
+        // landed before the selected one.
+        const restore_point = entry.history_index.?;
+        runtime.history.truncateFrom(@min(history_index, restore_point));
+
+        const code_clause: []const u8 = if (workspace_restored)
+            "restored code and conversation"
+        else
+            "rewound the conversation";
+        const no_capture_note: []const u8 = if (workspace_restored)
+            ""
+        else
+            " That checkpoint carries no workspace capture, so the working tree is unchanged.";
+
+        if (restore_point == history_index) {
+            return std.fmt.allocPrint(
+                allocator,
+                "{s} to before the selected prompt.{s} {s}",
+                .{ code_clause, no_capture_note, restore_msg },
+            );
+        }
+        // Honest about the gap: the nearest checkpoint predates the selection,
+        // so this landed EARLIER than asked and the turns in between are gone.
+        return std.fmt.allocPrint(
+            allocator,
+            "{s} to before an earlier prompt (history position {d}), the nearest checkpoint " ++
+                "before your selection (position {d}); {d} later history entries were discarded.{s} {s}",
+            .{
+                code_clause,
+                restore_point,
+                history_index,
+                history_index - restore_point,
+                no_capture_note,
+                restore_msg,
+            },
+        );
+    }
+
+    if (!workspace_restored) {
+        return std.fmt.allocPrint(
+            allocator,
+            "rewound the conversation to the most recent checkpoint; it carries no workspace " ++
+                "capture, so the working tree is unchanged. {s}",
+            .{restore_msg},
+        );
+    }
     return std.fmt.allocPrint(
         allocator,
-        "restored code and conversation to the most recent checkpoint. {s}",
+        "restored code and conversation to the most recent checkpoint " ++
+            "(no checkpoint in this session records which prompt it belongs to). {s}",
         .{restore_msg},
     );
 }
@@ -7202,6 +7358,19 @@ fn handleUpgrade(allocator: std.mem.Allocator, cfg: *const config_mod.Config) ![
     return buf.toOwnedSlice();
 }
 
+/// Tokens the last prompt actually occupied in the context window: the
+/// provider's billable `input_tokens` plus the prompt-cache prefix it reports
+/// alongside it. Every context-window figure must use this and not
+/// `last_input_tokens` -- Anthropic reports a cache hit outside `input_tokens`,
+/// and zcode's cache breakpoint keeps the history and the tool schemas inside
+/// the cached prefix, so the billable tail stays at a few hundred tokens
+/// however large the conversation grows. Pricing is the other way round: it
+/// wants the billable part alone, with the cache counters billed at their own
+/// rates.
+fn contextOccupiedTokens(metrics: repl.StatusMetrics) usize {
+    return metrics.last_input_tokens + metrics.last_cache_read_tokens + metrics.last_cache_creation_tokens;
+}
+
 /// Claude Code's /usage: a richer view of the session's token usage
 /// than /cost. Where /cost focuses on dollar amounts, /usage surfaces
 /// the raw token accounting, the active model's context window, and
@@ -7215,8 +7384,9 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     const ctx_window = runtime.cfg.model_context_window;
     const last_total = metrics.last_input_tokens + metrics.last_output_tokens;
     const session_total = metrics.total_input_tokens + metrics.total_output_tokens;
+    const last_prompt_total = contextOccupiedTokens(metrics);
     const pct: f64 = if (ctx_window > 0)
-        (@as(f64, @floatFromInt(metrics.last_input_tokens)) * 100.0) / @as(f64, @floatFromInt(ctx_window))
+        (@as(f64, @floatFromInt(last_prompt_total)) * 100.0) / @as(f64, @floatFromInt(ctx_window))
     else
         0.0;
 
@@ -7235,8 +7405,10 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
             "  model            {s}/{s}\n" ++
             "  context window   {d} tokens\n" ++
             "  last turn        in {d}, out {d}, total {d}\n" ++
+            "  last turn cache  read {d}, write {d}\n" ++
             "  session total    in {d}, out {d}, total {d}\n" ++
-            "  context used     {d:.1}% of window (last prompt)\n" ++
+            "  session cache    read {d}, write {d}\n" ++
+            "  context used     {d:.1}% of window ({d} tokens in the last prompt)\n" ++
             "  {s}\n\n" ++
             "Tip: /compact to shrink history in place, /clear to start a fresh conversation.",
         .{
@@ -7246,10 +7418,15 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
             metrics.last_input_tokens,
             metrics.last_output_tokens,
             last_total,
+            metrics.last_cache_read_tokens,
+            metrics.last_cache_creation_tokens,
             metrics.total_input_tokens,
             metrics.total_output_tokens,
             session_total,
+            metrics.total_cache_read_tokens,
+            metrics.total_cache_creation_tokens,
             pct,
+            last_prompt_total,
             bar,
         },
     );
@@ -7269,7 +7446,7 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     const data = context_suggestions.ContextData{
         .percentage = pct_u8,
         .raw_max_tokens = ctx_window,
-        .used_tokens = metrics.last_input_tokens,
+        .used_tokens = last_prompt_total,
         .compact_threshold_percent = 60,
         .force_threshold_percent = 80,
         .auto_compact_enabled = runtime.cfg.auto_compact_enabled,
@@ -7285,44 +7462,6 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     }
 
     return out.toOwnedSlice();
-}
-
-/// Claude Code's /stickers: opens the Claude Code sticker order page
-/// in the default browser. Small easter-egg command but users like
-/// feature parity, and it's a zero-cost port.
-fn openStickersPage(allocator: std.mem.Allocator) ![]u8 {
-    const url = "https://www.stickermule.com/claudecode";
-    const argv = switch (@import("builtin").os.tag) {
-        .macos => [_][]const u8{ "open", url },
-        .linux => [_][]const u8{ "xdg-open", url },
-        .windows => [_][]const u8{ "rundll32", "url.dll,FileProtocolHandler", url },
-        else => return allocator.dupe(u8, "Visit https://www.stickermule.com/claudecode to order stickers"),
-    };
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
-        .stdout_limit = .limited(4 * 1024),
-        .stderr_limit = .limited(4 * 1024),
-    }) catch {
-        return std.fmt.allocPrint(
-            allocator,
-            "failed to open browser. Visit: {s}",
-            .{url},
-        );
-    };
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    if (result.term == .exited and result.term.exited == 0) {
-        return std.fmt.allocPrint(
-            allocator,
-            "opening sticker page in browser: {s}",
-            .{url},
-        );
-    }
-    return std.fmt.allocPrint(
-        allocator,
-        "failed to open browser. Visit: {s}",
-        .{url},
-    );
 }
 
 /// Claude Code's /rewind (alias /checkpoint): drops the last N
@@ -8530,14 +8669,14 @@ test "renderRecentErrors caps long messages with ellipsis" {
 
     // 400-char message; the renderer caps at 320 chars and appends
     // an ellipsis marker.
-    const long_msg = "x" ** 400;
+    const long_msg = comptime_str.repeat("x", 400);
     try error_log.record(testing.allocator, long_msg);
 
     const out = try renderRecentErrors(testing.allocator, 25);
     defer testing.allocator.free(out);
     // The visible body should be capped to 320 chars of x.
-    try testing.expect(std.mem.indexOf(u8, out, "x" ** 320) != null);
-    try testing.expect(std.mem.indexOf(u8, out, "x" ** 321) == null);
+    try testing.expect(std.mem.indexOf(u8, out, comptime_str.repeat("x", 320)) != null);
+    try testing.expect(std.mem.indexOf(u8, out, comptime_str.repeat("x", 321)) == null);
     // And the ellipsis marker should appear.
     try testing.expect(std.mem.indexOf(u8, out, "\xe2\x80\xa6") != null);
 }
@@ -9166,6 +9305,361 @@ test "/rewind code-restore reverts the working tree to the checkpoint" {
     try testing.expect(!rewindTestFileExists(untracked));
 }
 
+test "repl-slash-05: code-restore reverts to the checkpoint covering the picked prompt" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const tracked = try std.fs.path.join(allocator, &.{ runtime.cwd, "tracked.txt" });
+    defer allocator.free(tracked);
+    try rewindTestWriteFile(tracked, "v0\n");
+    rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "init" }) catch return error.SkipZigTest;
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.email", "test@example.com" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.name", "zcode test" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "add", "tracked.txt" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "commit", "-m", "init" });
+
+    var snapshot = session_store_mod.emptySnapshot();
+
+    // Turn 1: prompt at history index 0. Snapshot the tree as it was before
+    // the turn's edit, then let the "model" change the file.
+    try runtime.history.append(runtime.session_id, .user, "first prompt");
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+    var cp_first = try session_bundles.saveCheckpointAt(allocator, runtime.store, runtime.cwd, runtime.session_id, "auto", 0);
+    defer cp_first.deinit(allocator);
+    try rewindTestWriteFile(tracked, "v1\n");
+    try runtime.history.append(runtime.session_id, .assistant, "wrote v1");
+
+    // Turn 2: prompt at history index 2, same shape.
+    try runtime.history.append(runtime.session_id, .user, "second prompt");
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+    var cp_second = try session_bundles.saveCheckpointAt(allocator, runtime.store, runtime.cwd, runtime.session_id, "auto", 2);
+    defer cp_second.deinit(allocator);
+    try rewindTestWriteFile(tracked, "v2\n");
+    try runtime.history.append(runtime.session_id, .assistant, "wrote v2");
+
+    // Rewinding to the SECOND prompt must land on v1 (the tree as it was
+    // before that prompt was answered) -- not on v2, which is what restoring
+    // "the most recent checkpoint" used to produce.
+    const msg = try handleRewindToHistoryIndexWithCode(allocator, runtime, 2);
+    defer allocator.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "to before the selected prompt") != null);
+
+    const after = try std.Io.Dir.cwd().readFileAlloc(@import("zcode_runtime").io, tracked, allocator, .limited(1024));
+    defer allocator.free(after);
+    try testing.expectEqualStrings("v1\n", after);
+
+    // And the conversation is rewound to before that prompt, not to whatever
+    // transcript the newest checkpoint happened to carry.
+    try testing.expectEqual(@as(usize, 2), runtime.history.len());
+}
+
+test "repl-slash-05: code-restore refuses rather than restoring an unrelated point" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const sentinel = try std.fs.path.join(allocator, &.{ runtime.cwd, "keep.txt" });
+    defer allocator.free(sentinel);
+    try rewindTestWriteFile(sentinel, "current\n");
+
+    // The tmp workspace lives under the repo's own .zig-cache, so without its
+    // own repo the checkpoint capture below would diff the whole zcode tree.
+    rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "init" }) catch return error.SkipZigTest;
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.email", "test@example.com" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.name", "zcode test" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "add", "keep.txt" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "commit", "-m", "init" });
+
+    try runtime.history.append(runtime.session_id, .user, "first prompt");
+    try runtime.history.append(runtime.session_id, .assistant, "first answer");
+    try runtime.history.append(runtime.session_id, .user, "second prompt");
+    try runtime.history.append(runtime.session_id, .assistant, "second answer");
+    var snapshot = session_store_mod.emptySnapshot();
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+
+    // The only checkpoint in the session sits AFTER the prompt being picked.
+    var late = try session_bundles.saveCheckpointAt(allocator, runtime.store, runtime.cwd, runtime.session_id, "auto", 3);
+    defer late.deinit(allocator);
+
+    const msg = try handleRewindToHistoryIndexWithCode(allocator, runtime, 0);
+    defer allocator.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "no checkpoint covers the selected prompt") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "Working tree is unchanged") != null);
+
+    // Working tree untouched, conversation rewound only.
+    const after = try std.Io.Dir.cwd().readFileAlloc(@import("zcode_runtime").io, sentinel, allocator, .limited(1024));
+    defer allocator.free(after);
+    try testing.expectEqualStrings("current\n", after);
+    try testing.expectEqual(@as(usize, 0), runtime.history.len());
+}
+
+// repl-slash-05 (reviewer follow-up): when the covering checkpoint predates
+// the picked prompt, `restoreCheckpoint` has already replaced the history with
+// that checkpoint's SHORTER transcript, so `truncateFrom(history_index)` was a
+// no-op -- the conversation silently landed at the older checkpoint, still
+// containing that older prompt, while the message claimed the rewind had
+// landed "before the selected prompt".
+test "repl-slash-05: an older covering checkpoint is reported as such, not as the selection" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const tracked = try std.fs.path.join(allocator, &.{ runtime.cwd, "tracked.txt" });
+    defer allocator.free(tracked);
+    try rewindTestWriteFile(tracked, "v0\n");
+    rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "init" }) catch return error.SkipZigTest;
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.email", "test@example.com" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.name", "zcode test" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "add", "tracked.txt" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "commit", "-m", "init" });
+
+    var snapshot = session_store_mod.emptySnapshot();
+
+    // Turn 1 (prompt at 0) edits files, so it has a checkpoint.
+    try runtime.history.append(runtime.session_id, .user, "first prompt");
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+    var cp = try session_bundles.saveCheckpointAt(allocator, runtime.store, runtime.cwd, runtime.session_id, "auto", 0);
+    defer cp.deinit(allocator);
+    try rewindTestWriteFile(tracked, "v1\n");
+    try runtime.history.append(runtime.session_id, .assistant, "wrote v1");
+
+    // Turns 2 and 3 are read-only: no checkpoints at all.
+    try runtime.history.append(runtime.session_id, .user, "second prompt");
+    try runtime.history.append(runtime.session_id, .assistant, "read something");
+    try runtime.history.append(runtime.session_id, .user, "third prompt");
+    try runtime.history.append(runtime.session_id, .assistant, "read more");
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+
+    const msg = try handleRewindToHistoryIndexWithCode(allocator, runtime, 4);
+    defer allocator.free(msg);
+
+    // It must NOT claim this landed before the selected prompt...
+    try testing.expect(std.mem.indexOf(u8, msg, "to before the selected prompt") == null);
+    // ...it must name the point it actually landed on and the cost.
+    try testing.expect(std.mem.indexOf(u8, msg, "nearest checkpoint") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "history position 0") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "discarded") != null);
+
+    // The tree is at the restored point...
+    const after = try std.Io.Dir.cwd().readFileAlloc(@import("zcode_runtime").io, tracked, allocator, .limited(1024));
+    defer allocator.free(after);
+    try testing.expectEqualStrings("v0\n", after);
+
+    // ...and so is the conversation: the older prompt is gone too, instead of
+    // being silently left in place by a no-op truncate.
+    try testing.expectEqual(@as(usize, 0), runtime.history.len());
+}
+
+// repl-slash-05: a checkpoint with no workspace capture (one written before
+// capture existed, or whose capture was removed) restores the conversation
+// only. Saying "restored code" there is the silent-wrong-success this whole
+// fix set out to remove.
+test "repl-slash-05: a checkpoint with no workspace capture is not reported as a code restore" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const tracked = try std.fs.path.join(allocator, &.{ runtime.cwd, "tracked.txt" });
+    defer allocator.free(tracked);
+    try rewindTestWriteFile(tracked, "v0\n");
+    rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "init" }) catch return error.SkipZigTest;
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.email", "test@example.com" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.name", "zcode test" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "add", "tracked.txt" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "commit", "-m", "init" });
+
+    try runtime.history.append(runtime.session_id, .user, "first prompt");
+    var snapshot = session_store_mod.emptySnapshot();
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+    var cp = try session_bundles.saveCheckpointAt(allocator, runtime.store, runtime.cwd, runtime.session_id, "auto", 0);
+    defer cp.deinit(allocator);
+
+    // Take the capture away, leaving the positioned bundle behind: exactly the
+    // state a failed capture used to leave on disk.
+    const workspace_dir = try std.fmt.allocPrint(allocator, "{s}.workspace", .{cp.path[0 .. cp.path.len - ".json".len]});
+    defer allocator.free(workspace_dir);
+    try std.Io.Dir.cwd().deleteTree(@import("zcode_runtime").io, workspace_dir);
+
+    try rewindTestWriteFile(tracked, "v1\n");
+    try runtime.history.append(runtime.session_id, .assistant, "wrote v1");
+
+    const msg = try handleRewindToHistoryIndexWithCode(allocator, runtime, 0);
+    defer allocator.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "restored code") == null);
+    try testing.expect(std.mem.indexOf(u8, msg, "working tree is unchanged") != null);
+
+    // And the claim is true: the tree really is untouched.
+    const after = try std.Io.Dir.cwd().readFileAlloc(@import("zcode_runtime").io, tracked, allocator, .limited(1024));
+    defer allocator.free(after);
+    try testing.expectEqualStrings("v1\n", after);
+}
+
+test "repl-slash-01: a mutating tool arms and takes exactly one checkpoint per turn" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const auto_checkpoint = @import("session/auto_checkpoint.zig");
+    defer auto_checkpoint.disarm();
+
+    // Own git repo, so the capture does not diff the enclosing zcode tree.
+    const seed = try std.fs.path.join(allocator, &.{ runtime.cwd, "seed.txt" });
+    defer allocator.free(seed);
+    try rewindTestWriteFile(seed, "seed\n");
+    rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "init" }) catch return error.SkipZigTest;
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.email", "test@example.com" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.name", "zcode test" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "add", "seed.txt" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "commit", "-m", "init" });
+
+    try runtime.history.append(runtime.session_id, .user, "edit something");
+    var snapshot = session_store_mod.emptySnapshot();
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+
+    // Before arming, nothing is written no matter what runs.
+    auto_checkpoint.disarm();
+    auto_checkpoint.beforeTool(allocator, "Write", "file_path=a");
+    {
+        const entries = try session_bundles.listCheckpointsForStore(allocator, runtime.store, runtime.session_id);
+        defer session_bundles.freeCheckpointEntries(allocator, entries);
+        try testing.expectEqual(@as(usize, 0), entries.len);
+    }
+
+    auto_checkpoint.arm(runtime.store, runtime.cwd, runtime.session_id, 0);
+
+    // A read-only tool still writes nothing.
+    auto_checkpoint.beforeTool(allocator, "Read", "file_path=a");
+    auto_checkpoint.beforeTool(allocator, "Bash", "command=git status");
+    {
+        const entries = try session_bundles.listCheckpointsForStore(allocator, runtime.store, runtime.session_id);
+        defer session_bundles.freeCheckpointEntries(allocator, entries);
+        try testing.expectEqual(@as(usize, 0), entries.len);
+    }
+
+    // The first file-mutating tool takes the turn's checkpoint...
+    auto_checkpoint.beforeTool(allocator, "Write", "file_path=a");
+    // ...and later edits in the same turn do not add more.
+    auto_checkpoint.beforeTool(allocator, "Edit", "file_path=b");
+    auto_checkpoint.beforeTool(allocator, "Bash", "command=rm -rf out");
+
+    const entries = try session_bundles.listCheckpointsForStore(allocator, runtime.store, runtime.session_id);
+    defer session_bundles.freeCheckpointEntries(allocator, entries);
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expectEqualStrings(auto_checkpoint.auto_label, entries[0].label);
+    try testing.expectEqual(@as(?usize, 0), entries[0].history_index);
+}
+
+// repl-slash-01 / repl-slash-05 (reviewer follow-up): the `@path` expansion
+// branch appends the rewritten user prompt itself, and the armed history index
+// was read AFTER that block -- so for every prompt containing an `@file`
+// reference the checkpoint was recorded one PAST the prompt it snapshotted,
+// and `/rewind` on exactly that prompt then refused ("no checkpoint covers the
+// selected prompt") or resolved to an unrelated older point. This drives a
+// real turn, through the real expansion path, and pins the recorded position
+// to the prompt's own index.
+test "repl-slash-01: an @path prompt arms the checkpoint at the prompt's own index" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    try h.useMockProvider();
+    const runtime = &h.runtime;
+    defer env_mod.clearOverrides();
+    const auto_checkpoint = @import("session/auto_checkpoint.zig");
+    defer auto_checkpoint.disarm();
+
+    // Automatic checkpointing is interactive-only; the harness builds a
+    // non-interactive runtime. `acceptEdits` keeps the Write below from
+    // depending on whether anything can answer an approval prompt, since the
+    // checkpoint is only taken once the call is cleared to run.
+    runtime.interactive = true;
+    runtime.permission_mode_override = .acceptEdits;
+
+    // Own git repo so the capture does not diff the enclosing zcode tree.
+    const notes = try std.fs.path.join(allocator, &.{ runtime.cwd, "notes.txt" });
+    defer allocator.free(notes);
+    try rewindTestWriteFile(notes, "the notes\n");
+    rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "init" }) catch return error.SkipZigTest;
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.email", "test@example.com" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "config", "user.name", "zcode test" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "add", "notes.txt" });
+    try rewindTestRunGit(allocator, &.{ "git", "-C", runtime.cwd, "commit", "-m", "init" });
+
+    var snapshot = session_store_mod.emptySnapshot();
+    try runtime.store.appendSnapshot(runtime.session_id, &snapshot, "summary", runtime.cwd);
+
+    // The model writes a file, which is what makes the turn take its
+    // automatic pre-edit checkpoint.
+    try env_mod.setOverride("ZCODE_MOCK_RESPONSES",
+        \\["{\"assistant\":\"Writing it now.\",\"tool_calls\":[{\"name\":\"Write\",\"args\":{\"file_path\":\"out.txt\",\"content\":\"patched\\n\"}}]}","{\"assistant\":\"Done.\",\"tool_calls\":[]}"]
+    );
+
+    const answer = try runtime.handlePrompt("summarize @notes.txt");
+    allocator.free(answer);
+
+    // Find the user prompt this turn opened with.
+    var prompt_index: ?usize = null;
+    for (runtime.history.view(), 0..) |turn, idx| {
+        if (turn.role != .user) continue;
+        if (std.mem.indexOf(u8, turn.content, "summarize ") == null) continue;
+        prompt_index = idx;
+        break;
+    }
+    try testing.expect(prompt_index != null);
+    // The expansion really happened (otherwise this test would pass for the
+    // wrong reason -- the raw-prompt path was never broken).
+    try testing.expect(h.historyContains("the notes"));
+
+    const entries = try session_bundles.listCheckpointsForStore(allocator, runtime.store, runtime.session_id);
+    defer session_bundles.freeCheckpointEntries(allocator, entries);
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expectEqual(@as(?usize, prompt_index.?), entries[0].history_index);
+
+    // ...and that position is resolvable, which is the whole point.
+    try testing.expect(session_bundles.findCheckpointAtOrBefore(entries, prompt_index.?) != null);
+}
+
 test "/rewind conversation-only leaves the working tree untouched" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -9376,6 +9870,53 @@ test "/status renders a sectioned Title-Case panel, not a snake_case dump" {
     // No leftover snake_case dump keys on the human-readable path.
     try testing.expect(std.mem.indexOf(u8, out.?, "provider=") == null);
     try testing.expect(std.mem.indexOf(u8, out.?, "ui_status_show_workspace=") == null);
+}
+
+test "permissions-settings-006: __yolo_on is refused when managed settings disable bypass" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    defer env_mod.clearOverrides();
+    // Deterministic baseline: no managed settings file on this machine.
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", "/nonexistent/no-managed-settings.json");
+
+    // Baseline: with nothing managed, `/yolo` still turns auto-approval on.
+    // (Skipped on a machine whose own policy file really does set the key --
+    // the point of the key is that a test cannot talk it out of applying.)
+    if (!permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd)) {
+        try testing.expect((try replCommandCallback(runtime, allocator, "__yolo_on")) == null);
+        try testing.expect(runtime.yolo_mode);
+        try testing.expect(runtime.auto_approve_high);
+        try testing.expect((try replCommandCallback(runtime, allocator, "__yolo_off")) == null);
+        try testing.expect(!runtime.yolo_mode);
+    }
+
+    // Now a fleet forbids permission bypass. `/yolo`, the fullscreen auto-mode
+    // dialog and the command-palette entry all dispatch `__yolo_on`, and yolo
+    // mode auto-approves every tool -- exactly the posture the key exists to
+    // forbid -- so the chokepoint has to refuse instead of flipping the flags.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "managed-settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}",
+    });
+    const managed = try std.fs.path.join(allocator, &.{ root, "managed-settings.json" });
+    defer allocator.free(managed);
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", managed);
+
+    const refusal = try replCommandCallback(runtime, allocator, "__yolo_on");
+    try testing.expect(refusal != null);
+    defer allocator.free(refusal.?);
+    try testing.expect(std.mem.indexOf(u8, refusal.?, "disableBypassPermissionsMode") != null);
+    try testing.expect(!runtime.yolo_mode);
+    try testing.expect(!runtime.auto_approve_high);
 }
 
 test "/status raw preserves the original snake_case key=value dump for scripting" {
@@ -9759,7 +10300,7 @@ const ConfigChangeHomeOverride = struct {
     fn install(allocator: std.mem.Allocator, home: []const u8) !ConfigChangeHomeOverride {
         const prev_home = if (env_mod.getOwned(allocator, "HOME")) |v| v else |_| null;
         const prev_xdg = if (env_mod.getOwned(allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
@@ -9771,13 +10312,13 @@ const ConfigChangeHomeOverride = struct {
 
     fn deinit(self: *ConfigChangeHomeOverride) void {
         if (self.prev_home) |h| {
-            const z = self.allocator.dupeZ(u8, h) catch return;
+            const z = self.allocator.dupeSentinel(u8, h, 0) catch return;
             defer self.allocator.free(z);
             _ = setenv("HOME", z, 1);
             self.allocator.free(h);
         } else _ = unsetenv("HOME");
         if (self.prev_xdg) |x| {
-            const z = self.allocator.dupeZ(u8, x) catch return;
+            const z = self.allocator.dupeSentinel(u8, x, 0) catch return;
             defer self.allocator.free(z);
             _ = setenv("XDG_CONFIG_HOME", z, 1);
             self.allocator.free(x);
@@ -10817,4 +11358,97 @@ test "commands-21: /pause-memory (and its aliases) toggle the session flag" {
     try testing.expect(paused_again != null);
     defer allocator.free(paused_again.?);
     try testing.expect(std.mem.indexOf(u8, paused_again.?, "automemory paused") != null);
+}
+
+test "provider-5: /cost prices the session's prompt-cache tokens into session_cost" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    // The default model is anthropic/claude-opus-4-6 -- $15/M input, $75/M
+    // output -- so a cache read costs $1.50/M (0.1x) and a cache write
+    // $18.75/M (1.25x). 20k in + 8k out is $0.90 on its own; the 1m cache
+    // reads and 40k cache writes add $1.50 + $0.75, for $3.15 in all. Pricing
+    // the headline from the input totals alone reported $0.90 and contradicted
+    // both the status line and the --max-budget-usd cap, which count the cache.
+    runtime.token_status.total_input_tokens = 20_000;
+    runtime.token_status.total_output_tokens = 8_000;
+    runtime.token_status.total_cache_read_tokens = 1_000_000;
+    runtime.token_status.total_cache_creation_tokens = 40_000;
+
+    const out = (try replCommandCallback(runtime, allocator, "/cost")).?;
+    defer allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "session_cost=$3.15") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "session_cache_read_tokens=1m (1000000)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "session_cache_write_tokens=40k (40000)") != null);
+}
+
+test "provider-4: /usage measures the context window against the whole prompt, cache included" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    h.cfg.model_context_window = 200_000;
+
+    // A cache-warm turn: the provider bills 900 input tokens and reports the
+    // other 149.1k of the prompt as cache read + cache creation. The window
+    // holds 150k of 200k, so /usage must say 75%, not the 0.5% the billable
+    // tail alone would have shown -- and the compact advisory must fire.
+    runtime.token_status.last_input_tokens = 900;
+    runtime.token_status.last_output_tokens = 500;
+    runtime.token_status.last_cache_read_tokens = 148_000;
+    runtime.token_status.last_cache_creation_tokens = 1_100;
+
+    const out = (try replCommandCallback(runtime, allocator, "/usage")).?;
+    defer allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "75.0% of window (150000 tokens in the last prompt)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "last turn cache  read 148000, write 1100") != null);
+}
+
+test "provider-4/5: a recorded response hands every surface the counter it needs" {
+    // The root of both defects: Anthropic reports a cache hit OUTSIDE
+    // input_tokens, so one response has to feed two different questions --
+    // "what do I owe" (billable input, cache priced separately) and "how full
+    // is the window" (the whole prompt). statusMetrics must carry both.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    agent_history.recordResponseUsage(&runtime.token_status, &runtime.token_status_lock, 900, 500, 148_000, 1_100);
+
+    const metrics = runtime.statusMetrics();
+    // Billable input stays billable: the cache tokens are not folded in.
+    try testing.expectEqual(@as(usize, 900), metrics.last_input_tokens);
+    try testing.expectEqual(@as(usize, 900), metrics.total_input_tokens);
+    // The per-turn split rides along for the context-window surfaces...
+    try testing.expectEqual(@as(usize, 148_000), metrics.last_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 1_100), metrics.last_cache_creation_tokens);
+    try testing.expectEqual(@as(usize, 150_000), contextOccupiedTokens(metrics));
+    // ...and the session totals for the cost surfaces.
+    try testing.expectEqual(@as(usize, 148_000), metrics.total_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 1_100), metrics.total_cache_creation_tokens);
+
+    // A second response replaces the per-turn split and adds to the totals.
+    agent_history.recordResponseUsage(&runtime.token_status, &runtime.token_status_lock, 400, 200, 150_000, 0);
+    const next = runtime.statusMetrics();
+    try testing.expectEqual(@as(usize, 150_000), next.last_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 0), next.last_cache_creation_tokens);
+    try testing.expectEqual(@as(usize, 298_000), next.total_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 150_400), contextOccupiedTokens(next));
 }

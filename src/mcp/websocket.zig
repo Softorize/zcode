@@ -46,12 +46,12 @@ fn validateFrameHeader(
     payload_len: u64,
     mode: FrameMode,
 ) !void {
-    switch (@intFromEnum(opcode)) {
+    switch (@backingInt(opcode)) {
         0x0, 0x1, 0x2, 0x8, 0x9, 0xA => {},
         else => return error.InvalidOpcode,
     }
 
-    const is_control = @intFromEnum(opcode) >= 0x8;
+    const is_control = @backingInt(opcode) >= 0x8;
     if (is_control) {
         if (!fin) return error.FragmentedControlFrame;
         if (payload_len > MAX_CONTROL_PAYLOAD) return error.OversizedControlFrame;
@@ -85,7 +85,7 @@ pub fn readFrame(
     try readExact(stream, &header, timeout_ms);
 
     const fin = (header[0] & 0x80) != 0;
-    const opcode: Opcode = @enumFromInt(@as(u4, @truncate(header[0] & 0x0F)));
+    const opcode: Opcode = @fromBackingInt(@intCast(@as(u4, @truncate(header[0] & 0x0F))));
     const masked = (header[1] & 0x80) != 0;
     const len7: u7 = @truncate(header[1] & 0x7F);
 
@@ -152,7 +152,7 @@ pub fn readFrameReader(allocator: std.mem.Allocator, reader: *Io.Reader, mode: F
     try reader.readSliceAll(&header);
 
     const fin = (header[0] & 0x80) != 0;
-    const opcode: Opcode = @enumFromInt(@as(u4, @truncate(header[0] & 0x0F)));
+    const opcode: Opcode = @fromBackingInt(@intCast(@as(u4, @truncate(header[0] & 0x0F))));
     const masked = (header[1] & 0x80) != 0;
     const len7: u7 = @truncate(header[1] & 0x7F);
 
@@ -216,7 +216,7 @@ fn writeFrame(stream: std.Io.net.Stream, opcode: Opcode, payload: []const u8) !v
     var header_buf: [10]u8 = undefined;
     var header_len: usize = 2;
 
-    header_buf[0] = 0x80 | @as(u8, @intFromEnum(opcode)); // FIN + opcode
+    header_buf[0] = 0x80 | @as(u8, @backingInt(opcode)); // FIN + opcode
     // Server frames are NOT masked (mask bit = 0)
 
     if (payload.len < 126) {
@@ -241,7 +241,7 @@ fn writeFrameWriter(writer: *Io.Writer, opcode: Opcode, payload: []const u8, mas
     var header_buf: [14]u8 = undefined;
     var header_len: usize = 2;
 
-    header_buf[0] = 0x80 | @as(u8, @intFromEnum(opcode));
+    header_buf[0] = 0x80 | @as(u8, @backingInt(opcode));
 
     if (payload.len < 126) {
         header_buf[1] = @intCast(payload.len);

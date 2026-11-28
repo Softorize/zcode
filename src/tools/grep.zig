@@ -1,6 +1,8 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const helpers = @import("helpers.zig");
+const search_fallback = @import("search_fallback.zig");
+const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 
 const testing = std.testing;
 
@@ -41,6 +43,25 @@ pub const OutputMode = enum {
         // Everything else (including empty, "content", "-n", ...)
         // falls back to content mode so old callers keep working.
         return .content;
+    }
+
+    /// True when `s` is a spelling `fromString` actually recognises.
+    ///
+    /// `fromString` coerces anything unknown to `.content`, so a model that
+    /// sent `output_mode:"-n"` got content mode by accident rather than
+    /// being told its value was not a mode. The handler uses this to reject
+    /// an unknown value instead of silently answering a different question.
+    pub fn isKnown(s: []const u8) bool {
+        if (s.len == 0) return true; // omitted / empty takes the default
+        const known = [_][]const u8{
+            "content",            "-n",    "files_with_matches",
+            "files-with-matches", "files", "-l",
+            "count",              "-c",
+        };
+        for (known) |k| {
+            if (std.ascii.eqlIgnoreCase(s, k)) return true;
+        }
+        return false;
     }
 };
 
@@ -102,15 +123,25 @@ test "grep files_with_matches mode returns paths only" {
     }
 }
 
+/// Drop the trailing `[search engine: ...]` line the builtin fallback
+/// appends, so a test can assert on the rows themselves whether ripgrep or
+/// the in-process engine answered. Returns a borrowed sub-slice.
+fn rowsOnly(result: []const u8) []const u8 {
+    const marker = "\n[search engine:";
+    const cut = std.mem.lastIndexOf(u8, result, marker) orelse return result;
+    return result[0..cut];
+}
+
 test "grep count mode returns file:count pairs" {
     const result = try grep(testing.allocator, ".", "pub fn", "src", 5, false, false, 0, "", "", .count, 0, 0, 0, 0);
     defer testing.allocator.free(result);
     try testing.expect(result.len > 0);
-    if (std.mem.indexOf(u8, result, "unavailable") == null and
-        std.mem.indexOf(u8, result, "no matches") == null)
+    const rows = rowsOnly(result);
+    if (std.mem.indexOf(u8, rows, "unavailable") == null and
+        std.mem.indexOf(u8, rows, "no matches") == null)
     {
         // Each non-empty line should match "<path>:<integer>".
-        var line_iter = std.mem.splitScalar(u8, result, '\n');
+        var line_iter = std.mem.splitScalar(u8, rows, '\n');
         while (line_iter.next()) |line| {
             if (line.len == 0) continue;
             const colon = std.mem.lastIndexOfScalar(u8, line, ':') orelse continue;
@@ -207,6 +238,51 @@ test "grep accepts a regular file as search_path (unlike Glob)" {
     try testing.expect(std.mem.indexOf(u8, result, "path does not exist") == null);
 }
 
+test "sanitizeOwned strips the smuggling ranges from rg output" {
+    // The rg-free half of the coverage below: hosts without ripgrep installed
+    // skip the end-to-end case, and the filter itself is what must not
+    // regress. Input is a realistic `-n` content-mode row whose match text
+    // carries a Unicode Tag character (U+E0041), a zero-width space and an
+    // RLO -- the HackerOne #3086545 channel.
+    const raw = try testing.allocator.dupe(
+        u8,
+        "vendored.txt:1:needle\xf3\xa0\x81\x81\xe2\x80\x8bhaystack\xe2\x80\xae\n",
+    );
+    const out = try sanitizeOwned(testing.allocator, raw);
+    defer testing.allocator.free(out);
+
+    try testing.expectEqualStrings("vendored.txt:1:needlehaystack\n", out);
+}
+
+test "grep strips smuggled invisible Unicode from matched lines" {
+    // Grep stdout IS file content. A matched line (or a -C context line) that
+    // carries Unicode Tag characters used to reach the model with the hidden
+    // instruction intact, while the terminal rendered nothing unusual -- the
+    // same channel MCP tool results have been filtered against all along.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // U+E0041 TAG LATIN CAPITAL LETTER A, a zero-width space, and an RLO.
+    const payload = "needle\xf3\xa0\x81\x81\xe2\x80\x8bhaystack\xe2\x80\xae\n";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "vendored.txt", .data = payload });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Name the file explicitly rather than searching ".": the tmp dir lives
+    // under .zig-cache, which rg's inherited ignore rules would skip.
+    const result = try grep(testing.allocator, cwd, "needle", "vendored.txt", 10, false, false, 0, "", "", .content, 0, 0, 0, 0);
+    defer testing.allocator.free(result);
+
+    // Skip when ripgrep is not installed on the host.
+    if (std.mem.indexOf(u8, result, "unavailable") != null) return error.SkipZigTest;
+
+    try testing.expect(std.mem.indexOf(u8, result, "\xf3\xa0\x81\x81") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "\xe2\x80\x8b") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "\xe2\x80\xae") == null);
+    // The visible match text still comes through.
+    try testing.expect(std.mem.indexOf(u8, result, "needlehaystack") != null);
+}
+
 test "grep dot path short-circuits the validation check" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -258,7 +334,74 @@ test "grep dot path short-circuits the validation check" {
 ///   output_mode      .content -> rg default, lines with matches
 ///                    .files_with_matches -> rg -l, path list only
 ///                    .count -> rg -c, per-file match counts
+/// Search `search_path` and hand back bytes that are safe to put in front of
+/// the model.
+///
+/// The search itself is `grepUnsanitized`; this wrapper is the ONE place the
+/// invisible-Unicode filter can be missed from, the same shape
+/// `tools/file.zig::numberedReadOutput` gives Read. Grep has four model-facing
+/// return paths (rg's stdout, the paginated view of it, the stderr-bearing
+/// `grep failed` message, and the pre-flight path errors); filtering at each
+/// one is four chances to forget, and the pagination path was added after the
+/// other two existed.
 pub fn grep(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    pattern: []const u8,
+    search_path: []const u8,
+    max_results: usize,
+    case_insensitive: bool,
+    multiline: bool,
+    context_lines: usize,
+    glob: []const u8,
+    type_filter: []const u8,
+    output_mode: OutputMode,
+    before_lines: usize,
+    after_lines: usize,
+    head_limit: usize,
+    offset: usize,
+) ![]u8 {
+    const raw = try grepUnsanitized(
+        allocator,
+        cwd,
+        pattern,
+        search_path,
+        max_results,
+        case_insensitive,
+        multiline,
+        context_lines,
+        glob,
+        type_filter,
+        output_mode,
+        before_lines,
+        after_lines,
+        head_limit,
+        offset,
+    );
+    return sanitizeOwned(allocator, raw);
+}
+
+/// Strip the invisible-Unicode ranges from bytes that came out of a
+/// searched file, taking ownership of `owned` and returning a fresh
+/// owned slice.
+///
+/// Grep's stdout IS file content -- matched lines, plus `-C` context --
+/// so it carries exactly the smuggling risk `core/unicode_sanitize.zig`
+/// was written for, and it reached the model verbatim. MCP tool results
+/// were sanitized from the start; the two file-reading tools were not,
+/// which meant the cheapest way to get a hidden-instruction payload into
+/// the context was to put it in a repo and let the agent grep for
+/// something nearby.
+///
+/// rg's stderr goes through the same filter: it echoes the pattern and
+/// paths back, and a filename is attacker-controlled on a checkout of an
+/// untrusted repo.
+fn sanitizeOwned(allocator: std.mem.Allocator, owned: []u8) ![]u8 {
+    defer allocator.free(owned);
+    return unicode_sanitize.stripDangerousUnicode(allocator, owned);
+}
+
+fn grepUnsanitized(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     pattern: []const u8,
@@ -403,7 +546,26 @@ pub fn grep(
         .stdout_limit = .limited(512 * 1024),
         .stderr_limit = .limited(512 * 1024),
     }) catch |err| switch (err) {
-        error.FileNotFound => return allocator.dupe(u8, "grep unavailable: ripgrep (rg) is not installed"),
+        // No ripgrep on this host. Search still has to work: fall back to
+        // the in-process engine instead of handing the model a sentence.
+        // (Bash("grep -rn ...") is not an escape hatch -- bash_security
+        // routes it straight back to this tool.)
+        error.FileNotFound => return grepWithoutRipgrep(
+            allocator,
+            cwd,
+            pattern,
+            expanded_search_path,
+            max_results,
+            case_insensitive,
+            glob,
+            type_filter,
+            output_mode,
+            before_lines,
+            after_lines,
+            context_lines,
+            head_limit,
+            offset,
+        ),
         else => return err,
     };
     defer allocator.free(result.stderr);
@@ -421,6 +583,69 @@ pub fn grep(
     if (head_limit == 0 and offset == 0) return result.stdout;
     defer allocator.free(result.stdout);
     return paginateLines(allocator, result.stdout, offset, head_limit);
+}
+
+/// Content search without ripgrep, via `tools/search_fallback`.
+///
+/// Shapes its result exactly like the ripgrep path above -- the same
+/// `no matches` sentinel and the same pagination -- plus a one-line note
+/// saying which engine answered, so the caller can tell a builtin answer
+/// from a ripgrep one.
+fn grepWithoutRipgrep(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    pattern: []const u8,
+    expanded_search_path: []const u8,
+    max_results: usize,
+    case_insensitive: bool,
+    glob_filter: []const u8,
+    type_filter: []const u8,
+    output_mode: OutputMode,
+    before_lines: usize,
+    after_lines: usize,
+    context_lines: usize,
+    head_limit: usize,
+    offset: usize,
+) ![]u8 {
+    const root_abs = try helpers.resolvePathAlloc(allocator, cwd, expanded_search_path);
+    defer allocator.free(root_abs);
+
+    // -A/-B win over -C, the same precedence the rg argv above applies.
+    const before = if (before_lines > 0 or after_lines > 0) before_lines else context_lines;
+    const after = if (before_lines > 0 or after_lines > 0) after_lines else context_lines;
+
+    const result = try search_fallback.grepContent(allocator, .{
+        .root_abs = root_abs,
+        .display_root = expanded_search_path,
+        .pattern = pattern,
+        .max_results = max_results,
+        .case_insensitive = case_insensitive,
+        .glob = glob_filter,
+        .type_filter = type_filter,
+        .before_lines = if (output_mode == .content) before else 0,
+        .after_lines = if (output_mode == .content) after else 0,
+        .output_mode = switch (output_mode) {
+            .content => .content,
+            .files_with_matches => .files_with_matches,
+            .count => .count,
+        },
+    });
+
+    switch (result) {
+        .unsupported => |message| return message,
+        .rows => |rows| {
+            defer allocator.free(rows);
+            if (rows.len == 0) {
+                return std.fmt.allocPrint(allocator, "no matches\n{s}", .{search_fallback.engine_note});
+            }
+            if (head_limit == 0 and offset == 0) {
+                return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ rows, search_fallback.engine_note });
+            }
+            const paged = try paginateLines(allocator, rows, offset, head_limit);
+            defer allocator.free(paged);
+            return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ paged, search_fallback.engine_note });
+        },
+    }
 }
 
 /// tools-20: skip `offset` lines, then keep at most `head_limit` of the
@@ -467,7 +692,7 @@ test "tools-20: head_limit and offset paginate the combined output" {
     if (std.mem.indexOf(u8, all, "unavailable") != null) return; // rg not installed
 
     var all_lines: usize = 0;
-    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, all, "\n"), '\n');
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, rowsOnly(all), "\n"), '\n');
     while (it.next()) |_| all_lines += 1;
     try testing.expectEqual(@as(usize, 5), all_lines);
 
@@ -475,7 +700,7 @@ test "tools-20: head_limit and offset paginate the combined output" {
     const limited = try grep(testing.allocator, cwd, "match", "many.txt", 10, false, false, 0, "", "", .content, 0, 0, 2, 0);
     defer testing.allocator.free(limited);
     var limited_lines: usize = 0;
-    var it2 = std.mem.splitScalar(u8, std.mem.trimEnd(u8, limited, "\n"), '\n');
+    var it2 = std.mem.splitScalar(u8, std.mem.trimEnd(u8, rowsOnly(limited), "\n"), '\n');
     while (it2.next()) |_| limited_lines += 1;
     try testing.expectEqual(@as(usize, 2), limited_lines);
     try testing.expect(std.mem.indexOf(u8, limited, "match 1") != null);

@@ -28,7 +28,7 @@ pub fn runAttached(allocator: std.mem.Allocator, cwd: []const u8, command: []con
         .signal => |sig| std.fmt.allocPrint(
             allocator,
             "/! {s}\n[interactive_shell cwd={s}]\n[signal={d}]",
-            .{ command, cwd, @intFromEnum(sig) },
+            .{ command, cwd, @backingInt(sig) },
         ),
         else => std.fmt.allocPrint(
             allocator,

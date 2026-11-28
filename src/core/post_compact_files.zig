@@ -19,6 +19,7 @@
 //! its inputs and the filesystem (no global tracker state).
 
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const rt = @import("zcode_runtime");
 const types = @import("types.zig");
 const std_io = @import("std_io.zig");
@@ -256,7 +257,7 @@ test "restore drops a file that would exceed the total budget" {
 
     // Two files of ~40 bytes each (~10 tokens). With a tiny total
     // budget of 12 tokens the first fits, the second is dropped.
-    const blob = "0123456789" ** 4 ++ "\n"; // 41 bytes -> ~10 tokens
+    const blob = comptime_str.repeat("0123456789", 4) ++ "\n"; // 41 bytes -> ~10 tokens
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "first.txt", .data = blob });
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "second.txt", .data = blob });
 
@@ -285,7 +286,7 @@ test "restore caps a large file to the per-file budget" {
     defer tmp.cleanup();
 
     // Per-file cap of 5 tokens -> 20 byte ceiling. Write 100 bytes.
-    const big = "x" ** 100;
+    const big = comptime_str.repeat("x", 100);
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = big });
 
     const pbig = try test_helpers.tmpDirPath(testing.allocator, &tmp, "big.txt");

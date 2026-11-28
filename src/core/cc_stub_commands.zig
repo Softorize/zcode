@@ -16,8 +16,10 @@ const entries = [_]Entry{
     // in repl_commands.zig (not here) so it must NOT be listed in this table.
     // NOTE: /good-claude is NOT a stub. #566 gave it a real handler in
     // repl_commands.zig that acknowledges positive feedback.
-    // NOTE: /stickers is NOT a stub. #566 gave it a real handler in
-    // repl_commands.zig that opens the sticker order page in a browser.
+    // NOTE: /stickers is not a stub and is no longer a command at all: it
+    // opened a third-party merch page for another vendor's product, which has
+    // no place in zcode's shipped surface. Removed outright rather than
+    // stubbed, so it stays absent from this table.
     // Cloud / external-dependency stubs (best-effort: command recognized, feature unavailable locally)
     .{ .name = "/voice", .message = "Voice input is unavailable in zcode: it needs microphone capture + a speech-to-text service this build does not bundle. Type your prompt instead." },
     .{ .name = "/teleport", .message = "Session teleport requires Anthropic cloud session sync, which zcode does not run. Use /export and /resume to move sessions locally." },
@@ -57,7 +59,8 @@ pub fn lookup(command: []const u8) ?[]const u8 {
 const testing = std.testing;
 
 test "recognizes easter eggs and stubs" {
-    // #566: /good-claude and /stickers moved from stubs to real handlers.
+    // #566: /good-claude moved from a stub to a real handler. /stickers was
+    // removed from the surface entirely (third-party merch page).
     try testing.expect(lookup("/good-claude") == null);
     try testing.expect(lookup("/stickers") == null);
     try testing.expect(lookup("/voice") != null);

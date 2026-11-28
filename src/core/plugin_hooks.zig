@@ -275,7 +275,7 @@ const HomeOverride = struct {
     fn install(allocator: std.mem.Allocator, home: []const u8) !HomeOverride {
         const prev_home = if (env.getOwned(allocator, "HOME")) |v| v else |_| null;
         const prev_xdg = if (env.getOwned(allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
-        const home_z = try allocator.dupeZ(u8, home);
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
         defer allocator.free(home_z);
         _ = setenv("HOME", home_z, 1);
         _ = unsetenv("XDG_CONFIG_HOME");
@@ -284,7 +284,7 @@ const HomeOverride = struct {
 
     fn deinit(self: *HomeOverride) void {
         if (self.prev_home) |h| {
-            const z = self.allocator.dupeZ(u8, h) catch null;
+            const z = self.allocator.dupeSentinel(u8, h, 0) catch null;
             if (z) |zz| {
                 _ = setenv("HOME", zz, 1);
                 self.allocator.free(zz);
@@ -292,7 +292,7 @@ const HomeOverride = struct {
             self.allocator.free(h);
         } else _ = unsetenv("HOME");
         if (self.prev_xdg) |x| {
-            const z = self.allocator.dupeZ(u8, x) catch null;
+            const z = self.allocator.dupeSentinel(u8, x, 0) catch null;
             if (z) |zz| {
                 _ = setenv("XDG_CONFIG_HOME", zz, 1);
                 self.allocator.free(zz);

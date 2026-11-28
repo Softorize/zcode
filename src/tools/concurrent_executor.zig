@@ -1,6 +1,7 @@
 const std = @import("std");
 const clock = @import("../core/clock.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
+const tool_registry = @import("registry.zig");
 const mcp_client = @import("../mcp/client.zig");
 
 /// Maximum number of concurrent threads for parallel tool execution.
@@ -18,6 +19,10 @@ const ThreadContext = struct {
     output: ?[]u8 = null,
     err_msg: ?[]u8 = null,
     duration_ms: i64 = 0,
+    /// False when an execution gate refused the call, so the synthetic block
+    /// text is the output rather than a real tool result. The caller needs the
+    /// distinction for the trace's `executed` flag and the audit exit status.
+    executed: bool = false,
 };
 
 /// Result of a concurrent tool batch execution.
@@ -30,6 +35,9 @@ pub const BatchResult = struct {
         output: []u8,
         duration_ms: i64,
         success: bool,
+        /// True only when dispatch actually ran. An execution-gate block or a
+        /// dispatch error leaves this false.
+        executed: bool,
     };
 
     pub fn deinit(self: *BatchResult, allocator: std.mem.Allocator) void {
@@ -45,6 +53,11 @@ pub const BatchResult = struct {
 /// and the pool keeps up to MAX_CONCURRENT_THREADS tasks in flight at any
 /// time. A slow task does NOT block the next wave: as soon as any pool
 /// worker becomes free it picks up the next queued job.
+///
+/// AUTHORIZATION CONTRACT: this function authorizes nothing. Every call in
+/// `calls` must already have been approved by `agent_tools.executeToolCall` in
+/// `decide_only` mode on the main thread -- approval prompts talk to the
+/// terminal and hooks fork processes, so they cannot run here.
 pub fn executeParallel(
     allocator: std.mem.Allocator,
     calls: []const ToolCall,
@@ -120,6 +133,7 @@ pub fn executeParallel(
             .output = output_text,
             .duration_ms = ctx.duration_ms,
             .success = ctx.output != null,
+            .executed = ctx.executed,
         };
         filled = i + 1;
     }
@@ -143,6 +157,23 @@ fn executeToolThread(ctx: *ThreadContext) void {
         .sandbox_profile = ctx.sandbox_profile,
     };
 
+    // The dispatch-adjacent execution gates (empty-workspace guard, shell
+    // command validation) run here too, so a batched call goes through exactly
+    // the gates a sequential one does. Everything upstream of these -- policy,
+    // sandbox, permission rules, approval, hooks -- was already evaluated on
+    // the main thread in `decide_only` mode; this thread only runs a call that
+    // was explicitly approved.
+    const gated = tool_registry.applyExecutionGates(thread_allocator, req) catch |err| {
+        ctx.err_msg = std.fmt.allocPrint(thread_allocator, "tool error: {s}", .{@errorName(err)}) catch null;
+        ctx.duration_ms = @intCast(@max(@as(i64, 0), clock.nowMillis() - start));
+        return;
+    };
+    if (gated) |blocked| {
+        ctx.output = blocked;
+        ctx.duration_ms = @intCast(@max(@as(i64, 0), clock.nowMillis() - start));
+        return;
+    }
+
     const result = tool_dispatch.dispatch(thread_allocator, ctx.mcp, req) catch |err| {
         ctx.err_msg = std.fmt.allocPrint(thread_allocator, "tool error: {s}", .{@errorName(err)}) catch null;
         ctx.duration_ms = @intCast(@max(@as(i64, 0), clock.nowMillis() - start));
@@ -150,6 +181,7 @@ fn executeToolThread(ctx: *ThreadContext) void {
     };
 
     ctx.output = result;
+    ctx.executed = true;
     ctx.duration_ms = @intCast(@max(@as(i64, 0), clock.nowMillis() - start));
 }
 
@@ -166,4 +198,33 @@ test "executeParallel handles empty call list" {
     var result = try executeParallel(testing.allocator, &.{}, ".", "danger-full-access", null);
     defer result.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), result.outputs.len);
+}
+
+test "executeParallel applies the dispatch-adjacent execution gates" {
+    // The batched path used to call tool_dispatch directly, so the gates the
+    // sequential path runs just before dispatch (empty-workspace guard, shell
+    // command validation) were skipped for every batched call. An empty
+    // workspace is the cheapest observable one: Read is refused there, and the
+    // refusal must be reported as NOT executed so the caller's trace and audit
+    // record say so.
+    const test_helpers = @import("../core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const calls = [_]ToolCall{
+        .{ .name = "Read", .args = "path=nothing.txt" },
+        .{ .name = "Grep", .args = "pattern=x" },
+    };
+    var result = try executeParallel(alloc, &calls, cwd, "danger-full-access", null);
+    defer result.deinit(alloc);
+
+    try testing.expectEqual(@as(usize, 2), result.outputs.len);
+    for (result.outputs) |o| {
+        try testing.expect(!o.executed);
+        try testing.expect(std.mem.indexOf(u8, o.output, "[BLOCKED]") != null);
+    }
 }

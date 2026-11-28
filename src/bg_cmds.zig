@@ -86,9 +86,12 @@ pub fn cmdPs(allocator: std.mem.Allocator, writer: anytype) !void {
 /// WITHOUT deleting it -- so the conversation stays discoverable by
 /// `zcode attach`/`zcode ps`. This is `kill`/`stop`'s reference-matching
 /// behavior ("its conversation is kept: `claude attach <id>` opens it
-/// again"). Prints `stopped pid=<n>` on success or `no such session:
-/// <subject>` when nothing matches. `zcode rm` (see `cmdRm`) is the
-/// destructive alternative zcode's `kill` used to perform unconditionally.
+/// again"). Prints `stopped pid=<n>` when the signal was delivered, and says
+/// so distinctly when it was not: `no such session: <subject>` when nothing
+/// matches, a "no longer running" line when nothing holds the pid, and a
+/// "stale session record" line when the pid now belongs to a different
+/// process. `zcode rm` (see `cmdRm`) is the destructive alternative zcode's
+/// `kill` used to perform unconditionally.
 pub fn cmdKill(allocator: std.mem.Allocator, subject: []const u8, writer: anytype) !void {
     const pid = (try resolvePid(allocator, subject)) orelse {
         try writer.print("no such session: {s}\n", .{subject});
@@ -97,8 +100,29 @@ pub fn cmdKill(allocator: std.mem.Allocator, subject: []const u8, writer: anytyp
 
     // Raw signal to a foreign pid: there is no Child to wait()/reap, so just
     // SIGTERM and probe with isPidRunning. (Child.kill reaps internally and
-    // would assert here - we deliberately do not use it.)
-    std.posix.kill(pid, std.posix.SIG.TERM) catch {};
+    // would assert here - we deliberately do not use it.) Routed through
+    // `signalRegisteredPid` so a recycled pid is never the target.
+    switch (signalRegisteredPid(allocator, pid, null)) {
+        .stale_record => {
+            try writer.print(
+                "stale session record for pid={d} (the recorded process is gone and the pid was reused); cleaned it up without signalling\n",
+                .{pid},
+            );
+            return;
+        },
+        // Nothing holds the pid any more, so do not claim to have stopped it.
+        // The record is still marked `.stopped` (that is now true) and kept,
+        // so `attach`/`ps` keep finding the conversation.
+        .gone => {
+            _ = registry.setStatusForPid(allocator, pid, .stopped);
+            try writer.print(
+                "pid={d} is no longer running; marked the session stopped without signalling\n  zcode attach {d}   # resume this session's conversation\n  zcode rm {d}      # delete it instead\n",
+                .{ pid, pid, pid },
+            );
+            return;
+        },
+        .signalled => {},
+    }
 
     _ = registry.setStatusForPid(allocator, pid, .stopped);
     try writer.print(
@@ -123,7 +147,10 @@ pub fn cmdRm(allocator: std.mem.Allocator, subject: []const u8, writer: anytype)
         return;
     };
 
-    std.posix.kill(pid, std.posix.SIG.TERM) catch {};
+    // `rm` is documented to work on sessions that have already exited, so a
+    // `.stopped` or recycled pid is a legitimate target for the DELETE -- just
+    // never for the signal.
+    _ = signalRegisteredPid(allocator, pid, null);
     deleteEntryFile(allocator, pid);
     try writer.print("removed pid={d}\n", .{pid});
 }
@@ -161,7 +188,8 @@ pub fn cmdRespawn(allocator: std.mem.Allocator, subject: ?[]const u8, all: bool,
         for (entries) |entry| {
             if (entry.kind != .bg) continue;
             if (entry.status == .stopped) continue;
-            std.posix.kill(entry.pid, std.posix.SIG.TERM) catch {};
+            // The entry is already in hand, so skip the re-read.
+            if (signalRegisteredPid(allocator, entry.pid, entry.started_ts) == .stale_record) continue;
             if (registry.setStatusForPid(allocator, entry.pid, .stopped)) stopped += 1;
         }
         try writer.print(
@@ -176,7 +204,13 @@ pub fn cmdRespawn(allocator: std.mem.Allocator, subject: ?[]const u8, all: bool,
         try writer.print("no such session: {s}\n", .{id});
         return;
     };
-    std.posix.kill(pid, std.posix.SIG.TERM) catch {};
+    if (signalRegisteredPid(allocator, pid, null) == .stale_record) {
+        try writer.print(
+            "stale session record for pid={d} (the recorded process is gone and the pid was reused); cleaned it up without signalling\n",
+            .{pid},
+        );
+        return;
+    }
     _ = registry.setStatusForPid(allocator, pid, .stopped);
     try writer.print(
         "stopped pid={d}. zcode does not persist the original launch command -- run `zcode attach {d}` to resume its conversation, or start a fresh `--bg` run.\n",
@@ -363,6 +397,86 @@ pub fn spawnBackground(allocator: std.mem.Allocator, orig_argv: []const []const 
 // Helpers
 // ===========================================================================
 
+/// What `signalRegisteredPid` did (or refused to do).
+const SignalOutcome = enum {
+    /// SIGTERM was delivered.
+    signalled,
+    /// A live process holds the pid but it is not the recorded session -- the
+    /// pid was recycled. Nothing was signalled and the stale file was removed.
+    stale_record,
+    /// Nothing holds the pid. Nothing to signal.
+    gone,
+};
+
+/// SIGTERM a registered session's pid, but only once we are satisfied the pid
+/// still belongs to that session.
+///
+/// `kill`/`stop`/`rm`/`respawn` used to signal straight from a pid resolved by
+/// `resolvePid`, whose only gate is "a registry file exists for this number".
+/// Two shapes of stale record walk past that gate:
+///
+///   * a `.stopped` entry, which `cmdKill` keeps on purpose (so `attach`/`ps`
+///     can still find the conversation) and `list()` refuses to sweep because
+///     its pid is EXPECTED to be dead; and
+///   * a crashed session's file, which survives until the next `list()`.
+///
+/// In both cases the recorded process is gone, the OS is free to reuse the
+/// pid -- quickly, on macOS -- and the next `zcode kill <id>` SIGTERMed
+/// whatever now owned it.
+///
+/// The entry's STATUS is deliberately not part of the decision. `cmdKill`
+/// marks an entry `.stopped` the instant `std.posix.kill` returns, whether or
+/// not the process actually died, so a session that is slow to shut down or
+/// ignores SIGTERM sits at `.stopped` while still very much alive. Refusing to
+/// signal a `.stopped` entry would therefore remove the only way to re-signal
+/// such a session (`rm` and `respawn --all` do not cover it either). The
+/// identity probe below is what makes that second signal safe: same process ->
+/// signal it, recycled pid -> refuse and clean up.
+///
+/// `known_started_ts` lets a caller that already holds the entry (the
+/// `respawn --all` loop) skip the re-read.
+fn signalRegisteredPid(
+    allocator: std.mem.Allocator,
+    pid: i32,
+    known_started_ts: ?i64,
+) SignalOutcome {
+    var started_ts = known_started_ts;
+    if (started_ts == null) {
+        if (registry.read(allocator, pid) catch null) |entry| {
+            defer entry.deinit(allocator);
+            started_ts = entry.started_ts;
+        }
+    }
+
+    // Without a usable `started_ts` there is nothing to compare against, so
+    // fall back to the liveness probe alone. A value of 0 counts as "absent":
+    // that is exactly what `registry.readFile` produces for a record with no
+    // `startedAt`/`started_ts` field, and an absent field must never be read
+    // as evidence of pid recycling (which would delete the record).
+    const ts = blk: {
+        const t = started_ts orelse break :blk @as(?i64, null);
+        break :blk if (t > 0) t else null;
+    } orelse {
+        if (!registry.isPidRunning(pid)) return .gone;
+        std.posix.kill(pid, std.posix.SIG.TERM) catch {};
+        return .signalled;
+    };
+
+    switch (registry.checkPidIdentity(allocator, pid, ts)) {
+        .not_running => return .gone,
+        .mismatch => {
+            deleteEntryFile(allocator, pid);
+            return .stale_record;
+        },
+        // The probe could not run; preserve the prior behaviour rather than
+        // breaking `kill` wherever `ps` is unavailable.
+        .matches, .probe_failed => {
+            std.posix.kill(pid, std.posix.SIG.TERM) catch {};
+            return .signalled;
+        },
+    }
+}
+
 /// Resolve a `kill`/`logs` subject to a pid. A bare-numeric subject is taken
 /// as a pid directly (and must be a live registry entry); otherwise it is
 /// matched against registered session_ids. Returns null when nothing matches.
@@ -445,6 +559,21 @@ fn writeRawEntry(
     name: ?[]const u8,
     log_path: ?[]const u8,
 ) !void {
+    return writeRawEntryAt(allocator, root, pid, kind, name, log_path, clock.nowSeconds(), null);
+}
+
+/// `writeRawEntry` with an explicit `started_ts` (and optional status), for
+/// the tests that need a record whose pid identity does not line up.
+fn writeRawEntryAt(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    pid: i32,
+    kind: []const u8,
+    name: ?[]const u8,
+    log_path: ?[]const u8,
+    started_ts: i64,
+    status: ?[]const u8,
+) !void {
     const dir = try std.fs.path.join(allocator, &.{ root, "registry" });
     defer allocator.free(dir);
     try paths.ensureDir(dir);
@@ -457,8 +586,9 @@ fn writeRawEntry(
     const now = clock.nowSeconds();
     try out.writer().print(
         "{{\"pid\":{d},\"cwd\":\"/work\",\"started_ts\":{d},\"updated_ts\":{d},\"kind\":\"{s}\"",
-        .{ pid, now, now, kind },
+        .{ pid, started_ts, now, kind },
     );
+    if (status) |s| try out.writer().print(",\"status\":{f}", .{std.json.fmt(s, .{})});
     // Use std.json.fmt for string values so a hostile name carrying control
     // bytes (e.g. a raw ESC) is properly escaped and stays valid JSON.
     if (name) |n| try out.writer().print(",\"name\":{f}", .{std.json.fmt(n, .{})});
@@ -476,7 +606,7 @@ test "cmdPs lists registered pids, the kind column, and sanitizes a hostile name
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -508,7 +638,7 @@ test "cmdPs prints 'no live sessions' on an empty registry" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -525,7 +655,7 @@ test "cmdKill SIGTERMs a spawned child, marks it stopped, and KEEPS its registry
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -586,7 +716,7 @@ test "cmdRm SIGTERMs a spawned child and deletes its registry file" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -623,13 +753,226 @@ test "cmdRm SIGTERMs a spawned child and deletes its registry file" {
     }
 }
 
+test "cmdKill re-signals a .stopped entry whose pid is still the same process" {
+    // `cmdKill` flips the entry to `.stopped` the instant `std.posix.kill`
+    // returns, regardless of whether the process actually died -- so a session
+    // that is slow to shut down (or ignores SIGTERM) is recorded `.stopped`
+    // while still alive. A blanket "never signal a `.stopped` entry" rule
+    // removed the only way to signal it again: `rm` deletes the record,
+    // `respawn --all` skips `.stopped`. The identity probe is what makes the
+    // second signal safe, so it must run for `.stopped` entries too.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+    setRegistryRoot(root_z);
+    defer clearRegistryRoot();
+
+    var child = std.process.spawn(rt.io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    const pid: i32 = @intCast(child.id orelse return error.SkipZigTest);
+
+    // Same process as the record describes (started just now), already marked
+    // `.stopped` by a first `kill` that it survived.
+    try writeRawEntryAt(alloc, root, pid, "bg", "victim", null, clock.nowSeconds(), "stopped");
+
+    var pid_str_buf: [16]u8 = undefined;
+    const pid_str = try std.fmt.bufPrint(&pid_str_buf, "{d}", .{pid});
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try cmdKill(alloc, pid_str, out.writer());
+
+    // The second SIGTERM was actually delivered.
+    try testing.expect(std.mem.indexOf(u8, out.items(), "stopped pid=") != null);
+    const term = child.wait(rt.io) catch return error.SkipZigTest;
+    switch (term) {
+        .signal => |sig| try testing.expectEqual(std.posix.SIG.TERM, sig),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "cmdKill refuses a .stopped entry whose pid was recycled" {
+    // The counterpart: a `.stopped` record whose file survives indefinitely
+    // (`list()` never sweeps it, since a `.stopped` pid is EXPECTED to be
+    // dead) while the OS hands the number to somebody else. The identity
+    // probe must refuse, so no innocent process is signalled.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+    setRegistryRoot(root_z);
+    defer clearRegistryRoot();
+
+    // This child stands in for the innocent process that inherited the pid.
+    var child = std.process.spawn(rt.io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    const pid: i32 = @intCast(child.id orelse return error.SkipZigTest);
+    defer {
+        child.kill(rt.io);
+    }
+
+    try writeRawEntryAt(alloc, root, pid, "bg", "victim", null, clock.nowSeconds() - 3 * 86_400, "stopped");
+
+    var pid_str_buf: [16]u8 = undefined;
+    const pid_str = try std.fmt.bufPrint(&pid_str_buf, "{d}", .{pid});
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try cmdKill(alloc, pid_str, out.writer());
+
+    if (std.mem.indexOf(u8, out.items(), "stale session record") == null) {
+        // No `ps` on this host: the probe degrades to the pre-existing
+        // behaviour by design, so there is nothing to assert.
+        return error.SkipZigTest;
+    }
+    try testing.expect(registry.isPidRunning(pid));
+}
+
+test "cmdKill signals a live session whose record omits startedAt instead of deleting it" {
+    // A record with no `startedAt`/`started_ts` field parses with
+    // `started_ts = 0` (`readFile` defaults it). 0 is not null, so it used to
+    // walk into the identity comparison, where `live_start > 0 + skew` is
+    // always true -- reporting `.mismatch` for a perfectly live session, which
+    // the caller acted on by DELETING its registry file. An absent field means
+    // the age could not be established; it is not evidence of pid recycling.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+    setRegistryRoot(root_z);
+    defer clearRegistryRoot();
+
+    var child = std.process.spawn(rt.io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    const pid: i32 = @intCast(child.id orelse return error.SkipZigTest);
+
+    // Hand-written record with no timestamp fields at all.
+    {
+        const dir = try std.fs.path.join(alloc, &.{ root, "registry" });
+        defer alloc.free(dir);
+        try paths.ensureDir(dir);
+        const path = try std.fmt.allocPrint(alloc, "{s}/{d}.json", .{ dir, pid });
+        defer alloc.free(path);
+        const body = try std.fmt.allocPrint(alloc, "{{\"pid\":{d},\"cwd\":\"/work\",\"kind\":\"bg\"}}\n", .{pid});
+        defer alloc.free(body);
+        const file = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = true });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, body);
+    }
+
+    // Sanity: this is the `started_ts == 0` shape, and the probe must call it
+    // "age unknown", not "recycled".
+    {
+        const entry = (try registry.read(alloc, pid)) orelse return error.TestUnexpectedResult;
+        defer entry.deinit(alloc);
+        try testing.expectEqual(@as(i64, 0), entry.started_ts);
+    }
+    try testing.expectEqual(registry.PidIdentity.probe_failed, registry.checkPidIdentity(alloc, pid, 0));
+
+    const dir = try registry.registryDir(alloc);
+    defer alloc.free(dir);
+    const file_path = try std.fmt.allocPrint(alloc, "{s}/{d}.json", .{ dir, pid });
+    defer alloc.free(file_path);
+
+    var pid_str_buf: [16]u8 = undefined;
+    const pid_str = try std.fmt.bufPrint(&pid_str_buf, "{d}", .{pid});
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try cmdKill(alloc, pid_str, out.writer());
+
+    // The session was signalled and its record survives (kill keeps it).
+    try testing.expect(std.mem.indexOf(u8, out.items(), "stale session record") == null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "stopped pid=") != null);
+    try testing.expect(fileExists(file_path));
+
+    const term = child.wait(rt.io) catch return error.SkipZigTest;
+    switch (term) {
+        .signal => |sig| try testing.expectEqual(std.posix.SIG.TERM, sig),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "cmdKill refuses a record whose pid was recycled by a newer process" {
+    // The crashed-session shape: the file survives until the next `list()`,
+    // the pid gets reused, and the live process is much newer than the
+    // record's started_ts. Identity must be checked before the signal.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+    setRegistryRoot(root_z);
+    defer clearRegistryRoot();
+
+    var child = std.process.spawn(rt.io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    const pid: i32 = @intCast(child.id orelse return error.SkipZigTest);
+    defer {
+        child.kill(rt.io);
+    }
+
+    // The record claims this session started three days ago; the process
+    // actually holding the pid started a moment ago.
+    try writeRawEntryAt(alloc, root, pid, "bg", "victim", null, clock.nowSeconds() - 3 * 86_400, null);
+
+    const dir = try registry.registryDir(alloc);
+    defer alloc.free(dir);
+    const file_path = try std.fmt.allocPrint(alloc, "{s}/{d}.json", .{ dir, pid });
+    defer alloc.free(file_path);
+
+    var pid_str_buf: [16]u8 = undefined;
+    const pid_str = try std.fmt.bufPrint(&pid_str_buf, "{d}", .{pid});
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try cmdKill(alloc, pid_str, out.writer());
+
+    if (std.mem.indexOf(u8, out.items(), "stale session record") == null) {
+        // The `ps` probe is unavailable on this host, so the identity check
+        // degrades to the pre-existing behaviour by design. Nothing to assert.
+        return error.SkipZigTest;
+    }
+    // Nothing was signalled, and the stale record was cleaned up.
+    try testing.expect(registry.isPidRunning(pid));
+    try testing.expect(!fileExists(file_path));
+}
+
 test "resolveAttachSessionId returns the registered session_id, null for unknown, and errors without one" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -656,7 +999,7 @@ test "cmdKill on an unknown subject prints 'no such session'" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -673,7 +1016,7 @@ test "cmdLogs reads back a session's captured log" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -708,7 +1051,7 @@ test "cmdLogs reports no log when the entry has no log_path" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -731,7 +1074,7 @@ test "register picks up ZCODE_SESSION_LOG from env (the --bg self-register path)
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -755,7 +1098,7 @@ test "cmdPs shows the session name from a registered entry" {
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();
@@ -776,7 +1119,7 @@ test "register picks up ZCODE_SESSION_NAME from env (the --bg self-register path
     defer tmp.cleanup();
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
-    const root_z = try alloc.dupeZ(u8, root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
     defer alloc.free(root_z);
     setRegistryRoot(root_z);
     defer clearRegistryRoot();

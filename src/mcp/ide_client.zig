@@ -122,7 +122,7 @@ pub const IdeClient = struct {
         errdefer http_client.deinit();
 
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = try uri.getHost(&host_buf);
+        const host = try std.Io.net.HostName.fromUri(uri, &host_buf);
         const port = uri.port orelse return error.MissingPort;
         const connection = try http_client.connectTcp(host, port, protocol);
         errdefer {

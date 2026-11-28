@@ -60,7 +60,10 @@ fn buildEndpoint(allocator: std.mem.Allocator, self: *const AzureAdapter, model:
     return std.fmt.allocPrint(
         allocator,
         "https://{s}.openai.azure.com/openai/deployments/{s}/chat/completions?api-version={s}",
-        .{ self.resource, model, self.api_version },
+        // `[1m]` is a zcode-side session modifier, not part of a deployment
+        // name -- and here it lands in the URL path, where it is a 404 rather
+        // than an "unknown model" JSON error.
+        .{ self.resource, common.wireModelId(model), self.api_version },
     );
 }
 

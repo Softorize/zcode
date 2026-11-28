@@ -15,6 +15,7 @@
 //!     `session-export.md`.
 
 const std = @import("std");
+const comptime_str = @import("comptime_str.zig");
 const types = @import("types.zig");
 const sb = @import("std_io.zig");
 
@@ -236,7 +237,7 @@ test "defaultFilename falls back to timestamp when prompt is empty" {
 }
 
 test "defaultFilename truncates long slugs" {
-    const long = "a" ** 200;
+    const long = comptime_str.repeat("a", 200);
     const name = try defaultFilename(testing.allocator, long, 0);
     defer testing.allocator.free(name);
     // MAX_SLUG_LEN slug chars + ".md".
