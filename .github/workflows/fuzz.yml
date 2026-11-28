@@ -76,19 +76,42 @@ jobs:
           # up as a GitHub Actions failure and opens an auto-issue via the
           # triage workflow. The runner prints the PRNG seed for every
           # harness, so a failure can be replayed with ZCODE_FUZZ_SEED.
+          # `std.debug.print` writes to stderr, so the runner's own FUZZ:
+          # accounting lines are on fd 2; fold them into the tee.
+          log="${RUNNER_TEMP:-/tmp}/fuzz-${{ matrix.target }}.log"
           start=$(date +%s)
-          zig build fuzz-${{ matrix.target }} || {
+          zig build fuzz-${{ matrix.target }} 2>&1 | tee "$log" || {
             echo "::error title=fuzz crash::${{ matrix.target }} fuzz harness failed"
             exit 1
           }
           elapsed=$(( $(date +%s) - start ))
           budget="${ZCODE_FUZZ_DURATION_SECONDS}"
-          echo "fuzz (${{ matrix.target }}) ran for ${elapsed}s against a ${budget}s budget"
+
           # Guard against the budget silently going inert again (the old job
-          # finished in 15-30s against a 900s budget for weeks). Build time is
-          # included in `elapsed`, so only a floor is asserted.
-          if [ "$elapsed" -lt "$budget" ]; then
-            echo "::error title=fuzz budget inert::ran ${elapsed}s against a ${budget}s budget -- ZCODE_FUZZ_DURATION_SECONDS is not reaching the harnesses" >&2
+          # finished in 15-30s against a 900s budget for weeks).
+          #
+          # This compared wall-clock `elapsed` against `budget`, which cannot
+          # work: `elapsed` includes ~80s of `zig build`. On the 60s
+          # pull_request leg the build alone cleared the floor, so the guard
+          # was inert on the trigger reviewers actually watch; on the 900s
+          # nightly leg a healthy run spends 818s fuzzing (the budget is
+          # sliced across 11 tests, of which 10 fuzz) and 818+80 straddles
+          # 900, so it could also fail falsely. Assert on what the runner
+          # itself reports, which is independent of build time.
+          if ! grep -q "^FUZZ: budget ${budget}s across " "$log"; then
+            echo "::error title=fuzz budget inert::tools/test_runner.zig never reported a ${budget}s budget -- ZCODE_FUZZ_DURATION_SECONDS is not reaching it" >&2
+            exit 1
+          fi
+          counts=$(awk '/^FUZZ: [0-9]+ generated inputs/ { total += $2; n += 1 } END { print total+0, n+0 }' "$log")
+          inputs=${counts%% *}
+          harnesses=${counts##* }
+          echo "fuzz (${{ matrix.target }}): $harnesses harness(es), $inputs generated inputs, ${budget}s budget, ${elapsed}s wall clock"
+          # The regression this exists to catch is the harnesses replaying the
+          # seed corpus and returning, which prints no `generated inputs` line
+          # at all. A healthy leg reports thousands per harness, so the floor
+          # only has to sit above zero.
+          if [ "$harnesses" -lt 1 ] || [ "$inputs" -lt 100 ]; then
+            echo "::error title=fuzz budget inert::only $inputs generated inputs across $harnesses harness(es) against a ${budget}s budget -- the harnesses are replaying the seed corpus instead of fuzzing" >&2
             exit 1
           fi
 
