@@ -4162,15 +4162,25 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     }
     // Say which variable is actually in effect. Listing all three under one
     // heading made an operator who had set only NODE_EXTRA_CA_CERTS believe
-    // they were done; curl does not read that one, so zcode now applies it
-    // itself -- but only when neither curl-native variable is set, and the
-    // user needs to be able to see which of the three won.
+    // they were done, and curl does not read that one.
+    //
+    // zcode does NOT forward it either. Node's variable is ADDITIVE (extra
+    // roots on top of the system trust store) while curl's `cacert` REPLACES
+    // the trust store, so backfilling one onto the other turned a single
+    // internal CA into the only CA and made every outbound request fail with
+    // exit 60. There is no additive equivalent to reach for here: `--capath`
+    // ignores the default capath once set and needs a `c_rehash`'ed
+    // directory, `--ca-native` is a Windows/OpenSSL-build facility, and a
+    // SecureTransport build keeps its roots in the Keychain with no bundle
+    // file to concatenate. So the honest report is that the variable is
+    // inert, with the curl-native variable named.
     if (curl_ca != null) {
         try out.writer().writeAll("  in effect: CURL_CA_BUNDLE\n");
     } else if (ssl_cert != null) {
         try out.writer().writeAll("  in effect: SSL_CERT_FILE\n");
     } else if (node_extra != null) {
-        try out.writer().writeAll("  in effect: NODE_EXTRA_CA_CERTS (applied as curl's cacert by zcode)\n");
+        try out.writer().writeAll("  in effect: none (system trust store)\n");
+        try out.writer().writeAll("  [hint] NODE_EXTRA_CA_CERTS is a Node variable and curl ignores it; it ADDS a root, where curl's equivalent REPLACES the trust store. To use that CA: export CURL_CA_BUNDLE=/path/to/bundle-including-it.pem\n");
     } else {
         try out.writer().writeAll("  in effect: none (system trust store)\n");
         try out.writer().writeAll("  [hint] behind a corporate TLS proxy? export CURL_CA_BUNDLE=/path/to/ca.pem\n");
@@ -4190,6 +4200,13 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
         } else {
             try out.writer().writeAll("  client key: (not set -- set ZCODE_CLIENT_KEY, or the cert file must contain the key)\n");
         }
+        // The scope matters for debugging: an operator whose MCP server also
+        // wants this identity will see a handshake failure there and nothing
+        // in the provider leg. The identity is withheld from model-chosen
+        // URLs on purpose -- `http_request` fetches whatever host the model
+        // names, and presenting a corporate client certificate to it hands
+        // that host an authenticated connection.
+        try out.writer().writeAll("  client cert scope: provider + control-plane requests only (not http_request, not MCP; put cert/key in ~/.curlrc for those)\n");
     } else {
         try out.writer().writeAll("  client cert (mTLS): (not set)\n");
     }

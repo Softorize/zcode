@@ -4,6 +4,142 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Review follow-up on the hardening pass (0.12.71)
+
+Twenty-three verified defects from the pre-merge review of the twelve lanes
+below, most of them drift between two lanes that merged cleanly but did not
+compose.
+
+#### Security
+
+- The bypass-immune path-safety prompt now names **every** unsafe path a call
+  will touch. It stopped at the first one and then recorded a call-wide
+  approval that disarmed the handler-level floor for the rest, so
+  `Copy(src=".git/payload", dst="~/.ssh/authorized_keys")` asked about a
+  routine-looking `.git` touch and then installed an SSH backdoor to a path no
+  prompt had named. Same shape for `Move(from=…, to=…)`.
+- A permission rule and a tool call spelled differently now meet. Rules were
+  stored under the canonical tool name while the lookup compared the raw call
+  name, so `deny: ["Bash(curl)"]` was skipped entirely for a call the model
+  spelled `shell` (a live dispatch name) — and writing the rule as
+  `shell(curl)` did not help, because the store rewrote it. zcode's own `Task`
+  CRUD tool is deliberately *not* folded onto `Agent`, so an `Agent` rule
+  still cannot cover task bookkeeping.
+- A `deny`/`ask` Bash rule is no longer defeated by one extra leading word.
+  `deny: ["Bash(curl:*)"]` — the documented spelling — did not fire on
+  `env curl …`, `A=1 curl …`, `sudo curl …` or `/usr/bin/curl …`. Leading env
+  assignments and wrapper commands are now stripped before matching, and the
+  command word is matched by basename. `allow` rules keep matching the raw
+  command only, so `allow: ["Bash(ls)"]` still does not cover `sudo ls`.
+- A `read-only` sandbox no longer lets a synonym through: dispatch routes
+  `KillShell`/`KillBash`/`kill_shell` to the TaskStop handler and
+  `BashOutput`/`BashOutputTool`/`bash_output` to TaskOutput, and the mutation
+  list knew only the `Task*` spellings — so `TaskStop` was refused while the
+  byte-equivalent `KillShell` killed the background process tree and rewrote
+  the task record.
+- `policy.toml`'s `blocked_tool` — the deny list that survives
+  `bypassPermissions` — now covers a tool under every spelling, and accepts
+  every spelling. `blocked_tool = "TaskStop"` did not stop `KillShell`, and
+  the obvious fix `blocked_tool = "KillShell"` made zcode exit 2 on the whole
+  policy file, so no working configuration existed.
+- An administrator-owned `managed-settings.json` that cannot be read now keeps
+  permission bypass **disabled** instead of re-enabling it. A fleet with
+  `permissions.disableBypassPermissionsMode` saw `/yolo` and
+  `/permissions mode bypassPermissions` start working again the moment an MDM
+  push landed with a syntax error.
+- The mutual-TLS client certificate (`ZCODE_CLIENT_CERT`) is sent to provider
+  and control-plane endpoints only. It was attached to every curl request
+  built through the shared helper, including `http_request`, whose URL the
+  model chooses — so prompt-injected content could make zcode perform TLS
+  client authentication with the corporate identity against an attacker's
+  server. MCP HTTP and MCP OAuth fail closed too; put `cert`/`key` in
+  `~/.curlrc` if an MCP server genuinely shares that identity.
+- `NODE_EXTRA_CA_CERTS` is no longer mapped onto curl's `cacert`. Node's
+  variable **adds** a root; curl's **replaces** the trust store, so an
+  operator with one internal CA and no `CURL_CA_BUNDLE` had every model call,
+  MCP call and `http_request` fail with `error.SslError`. `/doctor` now says
+  the variable is inert and names `CURL_CA_BUNDLE`.
+- A stalled stream no longer half-executes a turn. The salvage path returned a
+  truncated stream's bytes as a success, and the truncation signal was only
+  consulted when the salvaged frames carried no tool calls — so the first tool
+  call ran for real, the next was dispatched with unfinished arguments, and
+  history recorded an ordinary completed round. A stalled turn is now
+  continued, and a tool call whose arguments are not complete JSON is never
+  emitted.
+
+#### Data safety
+
+- The session retention sweep can no longer delete a **live** session. It
+  decided purely from the transcript's mtime, so with
+  `session_retention_days = 2` a session open in another terminal whose last
+  prompt was three days old lost its transcript, all ten sidecars and its
+  entire `checkpoints/<id>/` tree — irreversibly, and `/rewind` there then
+  answered "no checkpoint found". A session another running process holds is
+  now spared whatever its age, as is the session the current invocation is
+  about to open or resume, and a sweep that cannot establish liveness deletes
+  nothing. The retention log line gained `spared_live=<n>`.
+- Auto-checkpoint treats `yq` and `find` as mutating, and matches in-place and
+  output flags per token, so `yq -i`, `--inplace`, `-o<file>` and `-i<suffix>`
+  are caught. A turn that wrote through `yq -i` and then edited a file took
+  its one snapshot *after* the write, so `/rewind` restored a tree that still
+  contained the change while reporting that it had not.
+- A failing one-shot run now runs its teardown before exiting. Five
+  `std.process.exit(1)` calls reached on ordinary outcomes (`max_turns`, an
+  Esc/interrupt abort) skipped every `defer` in `main`, so spawned stdio MCP
+  servers were never killed and the final telemetry batch was dropped on
+  exactly the runs that failed. Exit codes are unchanged.
+
+#### Correctness
+
+- `/cost`'s `session_cost` and `last_turn_cost` include prompt-cache spend
+  (cache read at 0.1x, cache write at 1.25x). They were priced from the
+  non-cache token totals alone, so a cached session's headline could be ~2.7x
+  too low and disagreed with the status line, the `--max-budget-usd` cap and
+  the per-model block printed directly beneath it. Four cache-token counters
+  are now reported, and `cost_inaccurate` also fires for an unpriced model
+  whose tokens were all cache.
+- `/usage`, the footer context meter and the near-capacity warning measure the
+  whole prompt, not just the billable tail. The provider's `input_tokens`
+  excludes the cache counters, so on a cache-warm Anthropic session — the
+  default — the meter read ~0% however long the session ran and the
+  "Context low" nudge never fired. The same turn now reads 75% instead of
+  0.5%. Auto-compaction was never affected; it measures separately.
+- `OTEL_METRIC_EXPORT_INTERVAL=0` (or any value under a second) means "use the
+  60s default" instead of spinning the exporter thread with no sleep at all,
+  rendering a batch and spawning a curl per iteration for the life of the
+  process.
+- `session.id` on exported OTLP metrics can no longer be a splice of two
+  session ids read from a half-finished write.
+- Process exit no longer stalls ~5.25s on an unreachable OTLP collector: the
+  shutdown flush is bounded at 500ms and skipped when no counter moved.
+
+#### CI and packaging
+
+- The CLI smoke suite runs on Linux and on a headless macOS runner. Its
+  oversized-config fixture used `head -c /dev/urandom | base64 | head -1`,
+  which is a SIGPIPE trap under `pipefail` and which GNU `base64` wraps at 76
+  columns, so on Linux it aborted the suite 37 assertions in and took every
+  later step of the job with it; and key resolution shelled out to
+  `/usr/bin/security`, which never returns on a runner with no unlocked login
+  keychain, hanging macOS for the job's full 25-minute budget. The suite is
+  now keychain-free, every invocation is capped by a portable pure-bash
+  timeout (macOS ships no `timeout`), and a new assertion proves the fixture
+  really exceeds 1 MiB.
+- `check_ci_gates.sh` no longer reports a failure it did not detect: its
+  `grep -q` sat downstream of a multi-file producer, so SIGPIPE under
+  `pipefail` made the rule fire on Linux and pass on macOS.
+- `scripts/release/audit_release_artifacts.sh`'s debug-symbol and secret scans
+  no longer **invert** under `pipefail` — a `grep -q` hit SIGPIPE'd `strings`
+  mid-binary and the 141 from the writer made the `if` false, so a binary that
+  did carry debug symbols or a leaked token was reported clean.
+- The fuzz "budget inert" guard asserts the harnesses' own reported generated
+  input counts instead of wall-clock elapsed, which included ~80s of
+  `zig build` and so could never fire on the 60s pull-request leg (and could
+  fail falsely on the nightly leg).
+- `install.sh`'s man-page download goes through the `curl_https` helper, so a
+  redirect cannot downgrade that one asset to cleartext; a new gate asserts
+  every `curl` in the script uses the helper. Its executable bit is restored.
+
 ### Hardening pass: twelve review lanes (0.12.70)
 
 Twelve independent hardening lanes, each a confirm-then-fix pass over one
@@ -64,7 +200,7 @@ security fail-closed changes come first.
 - Token usage on interactive turns uses the provider's own counts instead of a tokenizer estimate (which was also using the wrong model profile), so `/cost` and the context meter are accurate. `/cost`, the status-line session cost, `--max-budget-usd` and the headless result now include prompt-cache read and write costs, which were omitted entirely — a long cached session's reported spend was missing the whole cache-write premium.
 - Prompt caching now caches the stable part of the prompt, so a long session gets cache reads; previously the breakpoint sat after content that changed every round, so each request paid a cache-write premium and never got a read.
 - `/model sonnet[1m]` works: the `[1m]` suffix is no longer sent as part of the model id, and the 1M-context beta is actually requested. The suffix was also reaching OpenRouter, OpenAI-compatible gateways, Groq, DeepSeek, local servers, Gemini and Azure, all of which rejected it as an unknown model; it is stripped before the request is built, for every provider.
-- Added `ZCODE_API_KEY_HELPER` to obtain a short-lived provider credential, cached on a TTL (`ZCODE_API_KEY_HELPER_TTL_MS`, default 5 minutes) and refreshed on a 401/403; `ANTHROPIC_AUTH_TOKEN`, sent as `Authorization: Bearer`, for gateways that mint OAuth tokens; mutual-TLS client certificates via `ZCODE_CLIENT_CERT` / `ZCODE_CLIENT_KEY` / `ZCODE_CLIENT_KEY_PASSPHRASE`, with `NODE_EXTRA_CA_CERTS` now actually applied instead of only displayed in `/doctor`; and `ANTHROPIC_CUSTOM_HEADERS` as an alias for `ZCODE_CUSTOM_HEADERS`, so a gateway runbook written for the Anthropic env names works verbatim.
+- Added `ZCODE_API_KEY_HELPER` to obtain a short-lived provider credential, cached on a TTL (`ZCODE_API_KEY_HELPER_TTL_MS`, default 5 minutes) and refreshed on a 401/403; `ANTHROPIC_AUTH_TOKEN`, sent as `Authorization: Bearer`, for gateways that mint OAuth tokens; mutual-TLS client certificates via `ZCODE_CLIENT_CERT` / `ZCODE_CLIENT_KEY` / `ZCODE_CLIENT_KEY_PASSPHRASE`, sent to provider and control-plane endpoints only; and `ANTHROPIC_CUSTOM_HEADERS` as an alias for `ZCODE_CUSTOM_HEADERS`, so a gateway runbook written for the Anthropic env names works verbatim.
 
 #### Headless / SDK
 

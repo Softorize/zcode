@@ -668,10 +668,13 @@ test "agent-loop-deep-11: a schema-valid answer completes with terminal_reason c
 }
 
 test "agent-loop-deep-11: the loop's USD-cap decision matches estimateCost X decideUsd" {
-    // The loop computes cumulative spend with cost.estimateCost over the session
-    // token totals and gates on budget_control.decideUsd against cfg.max_budget_usd.
-    // Drive that exact expression here so the wiring (not just the pure helper)
-    // is covered without depending on a priced mock provider.
+    // The loop computes cumulative spend with cost.estimateCostWithCache over
+    // the session token totals and gates on budget_control.decideUsd against
+    // cfg.max_budget_usd. Drive that expression here so the wiring (not just
+    // the pure helper) is covered without depending on a priced mock provider.
+    // `estimateCost` is the zero-cache wrapper over the same function, so a
+    // cache-free round like this one prices identically either way; the point
+    // of the assertion is the decideUsd wiring, not the cache terms.
     const provider = "anthropic";
     const model = "claude-opus-4-6";
 
