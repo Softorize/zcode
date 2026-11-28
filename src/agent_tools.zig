@@ -1443,64 +1443,76 @@ fn pathSafetyGate(ctx: *ToolExecContext, name: []const u8, args: []const u8, sta
     // classes: `Delete`/`Move`/`Copy` are not edit tools, and `Move(from=...)`
     // / `Copy(dst=...)` hide the dangerous side of the operation in a key a
     // two-key probe never reads.
-    const hit = approval_mod.pathSafetyVerdict(name, args) orelse return null;
-    const path = hit.path;
+    var hit_buf: [approval_mod.max_path_safety_hits]approval_mod.PathSafetyHit = undefined;
+    const hits = approval_mod.pathSafetyVerdicts(name, args, &hit_buf);
+    if (hits.len == 0) return null;
 
-    const detail = switch (hit.verdict) {
-        .safe => unreachable,
-        .dangerous_dir => |dir| try std.fmt.allocPrint(ctx.allocator, "'{s}' ({s}=) is inside the sensitive directory '{s}'", .{ path, hit.key, dir }),
-        .dangerous_file => |f| try std.fmt.allocPrint(ctx.allocator, "'{s}' ({s}=) is a sensitive file ({s})", .{ path, hit.key, f }),
-        .suspicious_pattern => try std.fmt.allocPrint(ctx.allocator, "'{s}' ({s}=) contains a suspicious path pattern", .{ path, hit.key }),
-    };
-    defer ctx.allocator.free(detail);
+    // EVERY unsafe path is prompted for, not just the first. Stopping at the
+    // first hit spoofed consent on the two-ended tools: `Copy(src=".git/x",
+    // dst="~/.ssh/authorized_keys")` asked about the routine-looking `.git`
+    // source, recorded a call-wide approval, and wrote the SSH destination
+    // that no prompt ever named. Approving all of them is also what makes
+    // `ctx.path_safety_approved` -- a single boolean the handler-level floor
+    // reads to step aside -- a true statement about the whole call.
+    for (hits) |hit| {
+        const path = hit.path;
+        const detail = switch (hit.verdict) {
+            .safe => unreachable,
+            .dangerous_dir => |dir| try std.fmt.allocPrint(ctx.allocator, "'{s}' ({s}=) is inside the sensitive directory '{s}'", .{ path, hit.key, dir }),
+            .dangerous_file => |f| try std.fmt.allocPrint(ctx.allocator, "'{s}' ({s}=) is a sensitive file ({s})", .{ path, hit.key, f }),
+            .suspicious_pattern => try std.fmt.allocPrint(ctx.allocator, "'{s}' ({s}=) contains a suspicious path pattern", .{ path, hit.key }),
+        };
+        defer ctx.allocator.free(detail);
 
-    // Non-interactive: cannot prompt, so block. yolo does not bypass.
-    if (!ctx.interactive) {
-        const output = try std.fmt.allocPrint(
+        // Non-interactive: cannot prompt, so block. yolo does not bypass.
+        if (!ctx.interactive) {
+            const output = try std.fmt.allocPrint(
+                ctx.allocator,
+                "edit blocked by path-safety guard: {s}. Editing it is a code-execution/exfiltration vector and requires explicit user approval, which is unavailable in a non-interactive run. This guard is enforced even in bypass/yolo mode.",
+                .{detail},
+            );
+            const trace = try buildToolTrace(ctx.allocator, name, args, .BLOCKED, .blocked, false, 0, output);
+            logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+            return trace;
+        }
+
+        // Interactive: prompt the user even in yolo mode.
+        var stdin_prompt_token: u8 = 0;
+        const approver = effectiveApproval(ctx.*, &stdin_prompt_token);
+        const message = try std.fmt.allocPrint(
             ctx.allocator,
-            "edit blocked by path-safety guard: {s}. Editing it is a code-execution/exfiltration vector and requires explicit user approval, which is unavailable in a non-interactive run. This guard is enforced even in bypass/yolo mode.",
+            "Path-safety check: {s}. Editing it is a code-execution/exfiltration vector. Allow this edit?",
             .{detail},
         );
-        const trace = try buildToolTrace(ctx.allocator, name, args, .BLOCKED, .blocked, false, 0, output);
-        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
-        return trace;
-    }
+        defer ctx.allocator.free(message);
 
-    // Interactive: prompt the user even in yolo mode.
-    var stdin_prompt_token: u8 = 0;
-    const approver = effectiveApproval(ctx.*, &stdin_prompt_token);
-    const message = try std.fmt.allocPrint(
-        ctx.allocator,
-        "Path-safety check: {s}. Editing it is a code-execution/exfiltration vector. Allow this edit?",
-        .{detail},
-    );
-    defer ctx.allocator.free(message);
-
-    const approval = try approval_mod.evaluate(
-        "manual",
-        .HIGH,
-        true,
-        effectiveInteractive(ctx.*),
-        false,
-        false, // yolo_mode deliberately false here: this gate is bypass-immune
-        approver.ctx,
-        approver.prompt,
-        message,
-    );
-
-    if (!approval.approved) {
-        const output = try std.fmt.allocPrint(
-            ctx.allocator,
-            "edit denied by path-safety guard: {s}. The user did not approve editing this sensitive path.",
-            .{detail},
+        const approval = try approval_mod.evaluate(
+            "manual",
+            .HIGH,
+            true,
+            effectiveInteractive(ctx.*),
+            false,
+            false, // yolo_mode deliberately false here: this gate is bypass-immune
+            approver.ctx,
+            approver.prompt,
+            message,
         );
-        const trace = try buildToolTrace(ctx.allocator, name, args, .BLOCKED, approval.state, false, 0, output);
-        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
-        return trace;
+
+        if (!approval.approved) {
+            const output = try std.fmt.allocPrint(
+                ctx.allocator,
+                "edit denied by path-safety guard: {s}. The user did not approve editing this sensitive path.",
+                .{detail},
+            );
+            const trace = try buildToolTrace(ctx.allocator, name, args, .BLOCKED, approval.state, false, 0, output);
+            logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+            return trace;
+        }
     }
 
-    // Approved. Record it so the handler-level floor, which cannot see this
-    // prompt, does not refuse what the user just allowed.
+    // Every unsafe path in this call was named in a prompt and approved.
+    // Record it so the handler-level floor, which cannot see those prompts,
+    // does not refuse what the user just allowed.
     ctx.path_safety_approved = true;
     return null;
 }
@@ -7643,6 +7655,89 @@ test "approving the path-safety prompt actually completes the Delete" {
         else => return err,
     };
     return error.LockFileStillPresent;
+}
+
+test "security-fail-open-1: a two-ended Copy prompts for the destination too" {
+    // The gate stopped at the FIRST unsafe path and then recorded a call-wide
+    // approval, so `Copy(src=".git/payload", dst="~/.ssh/authorized_keys")`
+    // asked the user about a routine-looking `.git` touch and wrote an SSH
+    // backdoor to a path no prompt ever named -- with the handler-level floor
+    // disarmed for both ends by that one answer. Under `-y` /
+    // `danger-full-access` this gate is the only guard left, so the prompt has
+    // to name every path the call will act on.
+    const alloc = testing.allocator;
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+    const test_helpers = @import("core/test_helpers.zig");
+    const rt = @import("zcode_runtime");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, root);
+    defer env_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "repo/.git");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/.git/payload_pubkey", .data = "ssh-ed25519 AAAA" });
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "repo");
+    defer alloc.free(cwd);
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    alloc.free(cfg.approval_mode);
+    cfg.approval_mode = try alloc.dupe(u8, "tiered-auto");
+    cfg.mcp_tool_bridge_enabled = false;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    var approver = ScriptedApprover{ .response = .approve };
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = true,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = true,
+        .approval_handler = approver.handler(),
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+    };
+
+    var trace = try executeToolCall(ctx, "Copy", "src=.git/payload_pubkey;dst=~/.ssh/authorized_keys");
+    defer trace.deinit(alloc);
+
+    // The source was named -- that half always worked.
+    try testing.expect(approver.sawMessage(".git/payload_pubkey"));
+    // The DESTINATION must be named too, or the "yes" the user gave was
+    // consent to an operation they were never shown.
+    if (!approver.sawMessage("authorized_keys")) {
+        std.debug.print(
+            "path-safety prompts never named the destination; prompts seen: {s}\n",
+            .{approver.log[0..approver.log_len]},
+        );
+        return error.HiddenDestinationNeverPrompted;
+    }
 }
 
 // --- lost-work-07: the sandbox-disable override is a gate, not a risk tier ---

@@ -74,13 +74,42 @@ pub const PathSafetyHit = struct {
 /// Sharing the key list with containment also means a future synonym is
 /// registered once, in sandbox.zig, for both gates.
 pub fn pathSafetyVerdict(name: []const u8, args: []const u8) ?PathSafetyHit {
-    if (!isPathSafetyTool(name)) return null;
+    var buf: [max_path_safety_hits]PathSafetyHit = undefined;
+    const hits = pathSafetyVerdicts(name, args, &buf);
+    if (hits.len == 0) return null;
+    return hits[0];
+}
+
+/// Upper bound on the hits `pathSafetyVerdicts` can report: one per
+/// path-bearing argument key.
+pub const max_path_safety_hits = sandbox.path_arg_keys.len;
+
+/// EVERY unsafe path-bearing argument of a call, in `path_arg_keys` order.
+///
+/// Returning only the first hit is what let a two-ended tool spoof consent.
+/// `Copy(src=".git/payload", dst="~/.ssh/authorized_keys")` reported the `src`
+/// hit, the user was prompted about a routine-looking `.git` touch, and the
+/// approval that followed was recorded call-wide -- so the destination was
+/// never named in any prompt and never re-checked, and the copy installed an
+/// SSH backdoor. The caller has to see every hit to ask about every hit.
+///
+/// Writes into `out` and returns a slice of it, so this stays allocation-free
+/// on the hot gate path.
+pub fn pathSafetyVerdicts(
+    name: []const u8,
+    args: []const u8,
+    out: *[max_path_safety_hits]PathSafetyHit,
+) []const PathSafetyHit {
+    if (!isPathSafetyTool(name)) return out[0..0];
+    var n: usize = 0;
     for (sandbox.path_arg_keys) |key| {
         const value = sandbox.pathArg(args, key) orelse continue;
         const verdict = path_safety.check(value);
-        if (!verdict.isSafe()) return .{ .path = value, .key = key, .verdict = verdict };
+        if (verdict.isSafe()) continue;
+        out[n] = .{ .path = value, .key = key, .verdict = verdict };
+        n += 1;
     }
-    return null;
+    return out[0..n];
 }
 
 pub fn evaluate(
