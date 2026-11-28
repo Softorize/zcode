@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("zcode_runtime");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const std_io = @import("std_io.zig");
@@ -9,17 +10,40 @@ const metrics_mod = @import("metrics.zig");
 /// A fixed buffer rather than an allocation: the renderer is called from
 /// the daemon's request path and from the push exporter's thread, and
 /// neither should have to own this.
+///
+/// ops-mcp-5: the buffer and its length are genuinely shared, so they are
+/// guarded. `setSessionId` runs on the agent thread (AgentRuntime.init) and
+/// on every background-agent thread; the readers are the push exporter's
+/// thread and the daemon's `/otel` worker. Unguarded, a reader landing
+/// mid-`memcpy` emitted a `session.id` spliced from two UUIDs and
+/// mis-attributed a whole metrics batch. Same discipline as
+/// `renderMetricsOtlpJson`'s locked metrics snapshot below: copy under the
+/// lock, render outside it.
+var session_id_mutex: std.Io.Mutex = .init;
 var session_id_storage: [128]u8 = undefined;
 var session_id_len: usize = 0;
 
 pub fn setSessionId(id: []const u8) void {
     const n = @min(id.len, session_id_storage.len);
+    session_id_mutex.lock(rt.io) catch {};
+    defer session_id_mutex.unlock(rt.io);
     @memcpy(session_id_storage[0..n], id[0..n]);
     session_id_len = n;
 }
 
-fn sessionId() []const u8 {
-    return session_id_storage[0..session_id_len];
+/// Copy the session id into caller-owned storage, so the render walks a
+/// private snapshot that no `setSessionId` can move under it.
+///
+/// ONE read per render, deliberately: `writeResourceAttributes` used to call
+/// the old `sessionId()` twice -- once for the length test, once for the
+/// value -- which is two independent chances to observe two different
+/// sessions.
+fn sessionIdSnapshot(buf: *[session_id_storage.len]u8) []const u8 {
+    session_id_mutex.lock(rt.io) catch {};
+    defer session_id_mutex.unlock(rt.io);
+    const n = session_id_len;
+    @memcpy(buf[0..n], session_id_storage[0..n]);
+    return buf[0..n];
 }
 
 /// Render all global metrics in simplified OTLP JSON format.
@@ -141,8 +165,10 @@ fn writeResourceAttributes(w: anytype) !void {
     try writeResourceAttr(w, &first, operator_attrs, "app.version", build_options.app_version);
     try writeResourceAttr(w, &first, operator_attrs, "os.type", @tagName(builtin.os.tag));
     try writeResourceAttr(w, &first, operator_attrs, "host.arch", @tagName(builtin.cpu.arch));
-    if (sessionId().len > 0) {
-        try writeResourceAttr(w, &first, operator_attrs, "session.id", sessionId());
+    var session_buf: [session_id_storage.len]u8 = undefined;
+    const session_id = sessionIdSnapshot(&session_buf);
+    if (session_id.len > 0) {
+        try writeResourceAttr(w, &first, operator_attrs, "session.id", session_id);
     }
     // Hostname is identifying, so it follows the documented opt-in
     // rather than being exported by default.
@@ -514,4 +540,54 @@ test "writeLabelsAsAttributes handles quoted value containing commas" {
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"one,two\"") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"model\"") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"gpt\"") != null);
+}
+
+// ops-mcp-5: a writer that flips the session id between two fixed-length,
+// byte-disjoint ids as fast as it can, so a reader that observes a splice of
+// the two is observing a torn `setSessionId`.
+const SessionIdFlipper = struct {
+    const a: [96]u8 = @splat('a');
+    const b: [96]u8 = @splat('b');
+    var stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+    fn run() void {
+        while (!stop.load(.acquire)) {
+            setSessionId(&a);
+            setSessionId(&b);
+        }
+    }
+};
+
+test "ops-mcp-5: the session id is never read half-written" {
+    // The pair was a plain unlocked global written from the agent thread (and
+    // every background-agent thread) while the push exporter's thread and the
+    // daemon's `/otel` worker read it. A reader landing mid-memcpy emitted a
+    // `session.id` resource attribute spliced from two UUIDs, silently
+    // mis-attributing an entire metrics batch in the collector.
+    SessionIdFlipper.stop.store(false, .release);
+    const writer_thread = try std.Thread.spawn(.{}, SessionIdFlipper.run, .{});
+    defer {
+        SessionIdFlipper.stop.store(true, .release);
+        writer_thread.join();
+        setSessionId("");
+    }
+
+    var buf: [session_id_storage.len]u8 = undefined;
+    var i: usize = 0;
+    while (i < 200_000) : (i += 1) {
+        const snapshot = sessionIdSnapshot(&buf);
+        // Either id, never a mix. The empty string is fine too: the writer
+        // may not have run yet.
+        if (snapshot.len == 0) continue;
+        const head = snapshot[0];
+        for (snapshot) |c| {
+            if (c != head) {
+                std.debug.print(
+                    "torn session id after {d} reads: {s}\n",
+                    .{ i, snapshot },
+                );
+                return error.TornSessionId;
+            }
+        }
+    }
 }
