@@ -315,6 +315,19 @@ pub const StatusMetrics = struct {
     last_output_tokens: usize = 0,
     total_input_tokens: usize = 0,
     total_output_tokens: usize = 0,
+    /// Prompt-cache tokens: the last response's split and the session running
+    /// totals. The input counters above EXCLUDE these (that is how providers
+    /// report them), so a consumer must choose deliberately:
+    ///   - pricing (`/cost`, the session-cost chip, --max-budget-usd) prices
+    ///     them separately, at 0.1x input for a read and 1.25x for a write;
+    ///   - a context-window figure (`/usage` percent, the footer meter, the
+    ///     near-capacity warning) must ADD the last_* pair to
+    ///     last_input_tokens, since the cached prefix occupies the window just
+    ///     like the uncached tail -- see contextOccupiedTokens.
+    last_cache_read_tokens: usize = 0,
+    last_cache_creation_tokens: usize = 0,
+    total_cache_read_tokens: usize = 0,
+    total_cache_creation_tokens: usize = 0,
     last_cache_hints: usize = 0,
     last_budget_input: usize = 0,
     estimated_session_cost_cents: usize = 0,

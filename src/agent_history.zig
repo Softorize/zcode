@@ -525,6 +525,12 @@ pub fn recordResponseUsage(
     // them into the input total would both double-count and mis-price.
     token_status.total_cache_read_tokens += cache_read_tokens;
     token_status.total_cache_creation_tokens += cache_creation_tokens;
+    // Keep the last response's split too. `last_input_tokens` stays the
+    // billable tail (pricing reads it), while the context-window surfaces add
+    // these back on to see the real prompt size -- with a warm cache the tail
+    // is a few hundred tokens no matter how large the conversation is.
+    token_status.last_cache_read_tokens = cache_read_tokens;
+    token_status.last_cache_creation_tokens = cache_creation_tokens;
 }
 
 pub fn statusMetrics(
@@ -551,6 +557,15 @@ pub fn statusMetrics(
         .total_output_tokens = token_status.total_output_tokens,
         .last_cache_hints = token_status.last_cache_hints,
         .last_budget_input = token_status.last_budget_input,
+        // The cache counters travel with the token counts so every consumer can
+        // pick the right one: `/cost` prices them (at 0.1x / 1.25x), and the
+        // context-window surfaces add them to `last_input_tokens`. Without them
+        // on the snapshot, `/cost` priced the cache at zero while this very
+        // function priced the status line with it.
+        .last_cache_read_tokens = token_status.last_cache_read_tokens,
+        .last_cache_creation_tokens = token_status.last_cache_creation_tokens,
+        .total_cache_read_tokens = token_status.total_cache_read_tokens,
+        .total_cache_creation_tokens = token_status.total_cache_creation_tokens,
         .estimated_session_cost_cents = @intFromFloat(@round(session_cost_dollars * 100.0)),
     };
 }

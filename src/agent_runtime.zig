@@ -364,6 +364,14 @@ pub const TokenStatus = struct {
     /// these, so a cached session is no longer priced as if the cache were free.
     total_cache_read_tokens: usize = 0,
     total_cache_creation_tokens: usize = 0,
+    /// The same split for the LAST response only. The context-window surfaces
+    /// (`/usage`, the footer meter, the near-capacity warning) need the whole
+    /// prompt -- `last_input_tokens` + these two -- because with prompt caching
+    /// on the provider reports only the uncached tail as `input_tokens`, so the
+    /// meter would otherwise read near-empty however long the session grows.
+    /// Pricing needs the billable part alone, so both are kept rather than summed.
+    last_cache_read_tokens: usize = 0,
+    last_cache_creation_tokens: usize = 0,
     last_cache_hints: usize = 0,
     last_budget_input: usize = 0,
 };
