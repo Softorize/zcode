@@ -485,6 +485,16 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
             std.log.warn("tool-call argument reassembly ran out of memory; dropping this turn's tool calls rather than dispatching truncated arguments", .{});
             return allocator.dupe(u8, "") catch "";
         }
+        // Same rule, for the far likelier cause: the stream stopped partway
+        // through an `input_json_delta` / `function.arguments` run, so the
+        // accumulator holds a PREFIX of the argument object. `args_failed`
+        // covered only OOM, so such a slot was emitted and the dispatcher's
+        // raw-blob fallback took it from there -- a call whose arguments the
+        // model never finished must never get that far.
+        if (!argsAreComplete(allocator, c.args.items())) {
+            std.log.warn("tool call '{s}' has an unfinished argument object ({d} bytes); dropping this turn's tool calls rather than dispatching it", .{ c.name, c.args.items().len });
+            return allocator.dupe(u8, "") catch "";
+        }
     }
 
     // Build the tool_calls JSON array
@@ -504,6 +514,18 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
     }
     out.writer().writeByte(']') catch {};
     return out.toOwnedSlice() catch allocator.dupe(u8, "") catch "";
+}
+
+/// Did the stream finish this slot's argument text? An empty accumulation is
+/// the legitimate no-argument case (providers really do open a `tool_use` block
+/// and send no `input_json_delta` at all), so only a non-empty one has to parse
+/// as a whole JSON value. Bounded parse, because the bytes are model-supplied.
+fn argsAreComplete(allocator: std.mem.Allocator, args: []const u8) bool {
+    const trimmed = std.mem.trim(u8, args, " \t\r\n");
+    if (trimmed.len == 0) return true;
+    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, trimmed) catch return false;
+    parsed.deinit();
+    return true;
 }
 
 /// Start (or complete) the slot for `index`. A slot already opened at that
@@ -1275,6 +1297,49 @@ test "parseSseToolCalls keeps a single call whose name frame carried no index" {
     try testing.expectEqual(@as(usize, 1), arr.len);
     try testing.expectEqualStrings("Bash", arr[0].object.get("name").?.string);
     try testing.expectEqualStrings("{\"command\":\"ls\"}", arr[0].object.get("args").?.string);
+}
+
+test "provider-3: a tool call whose arguments never finished is not emitted" {
+    // A stream cut mid-`input_json_delta` (the transport salvages curl exit 28
+    // instead of failing the turn) leaves the accumulator holding a PREFIX of
+    // the argument object. The slot was emitted anyway, because `args_failed`
+    // only ever covered OOM -- so a call whose arguments the model never
+    // finished reached the dispatcher, where parseArgumentsField falls back to
+    // treating an unparseable args string as a raw blob. Same fail-closed rule
+    // as args_failed: one unfinished slot discards the whole batch, which the
+    // agent loop already handles as "no tool calls" (visibly, and with the
+    // truncation signal still set).
+    const allocator = testing.allocator;
+    const raw =
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"Read\",\"input\":{}}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/tmp/x.zig\\\"}\"}}\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_02\",\"name\":\"Write\",\"input\":{}}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/src/main.zig\\\",\\\"content\\\":\\\"half a f\"}}\n";
+
+    const out = parseSseToolCalls(allocator, raw);
+    defer allocator.free(out);
+    try testing.expectEqualStrings("", out);
+
+    // The control: the same two calls, both finished, still come through -- a
+    // blanket refusal would be the opposite bug.
+    const complete =
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"Read\",\"input\":{}}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/tmp/x.zig\\\"}\"}}\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_02\",\"name\":\"Write\",\"input\":{}}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/src/main.zig\\\"}\"}}\n";
+    const out_complete = parseSseToolCalls(allocator, complete);
+    defer allocator.free(out_complete);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out_complete, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
+
+    // A tool that takes no arguments at all sends an empty accumulation, which
+    // is legitimate and must not be mistaken for a cut-off one.
+    const no_args =
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_03\",\"name\":\"GitStatus\",\"input\":{}}}\n";
+    const out_no_args = parseSseToolCalls(allocator, no_args);
+    defer allocator.free(out_no_args);
+    try testing.expect(std.mem.indexOf(u8, out_no_args, "\"name\":\"GitStatus\"") != null);
 }
 
 test "parseSseToolCalls returns nothing for a stream with no tool calls" {

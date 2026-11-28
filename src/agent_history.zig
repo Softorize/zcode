@@ -1169,15 +1169,32 @@ fn callWithAdapterOnce(
     // emits no finish_reason at all, and it can easily end on a sentence
     // boundary the prose heuristic accepts -- so without this a half-finished
     // answer was returned as complete and written to history/session JSONL.
+    // It is read into a local because the tool-call refusal below keys off the
+    // same answer and the two must agree about the same turn.
+    const stream_stalled = common.lastStreamStalled();
     const stream_truncated = common.isStreamingResponseTruncated(frames) or
         common.looksLikeMidSentenceTruncation(stream_text) or
-        common.lastStreamStalled();
+        stream_stalled;
 
     // Extract tool calls from the SSE stream. Both Anthropic's
     // content_block_start/input_json_delta and OpenAI's delta.tool_calls
     // patterns are handled. Previously tool calls in SSE were dropped
     // entirely, making streaming incompatible with native tool use.
-    const sse_tool_calls = common.parseSseToolCalls(allocator, frames);
+    //
+    // Unless the stream stalled. A salvaged partial is a turn the model never
+    // got to finish, and its frames can carry a tool call that parses
+    // perfectly and still belongs to half a thought: the block after it was
+    // cut off, so dispatching what arrived executes real side effects for a
+    // plan that was never completed. Worse, agent_runtime only consults
+    // `truncated` inside its `parsed.tool_calls.len == 0` branch, so a
+    // salvaged stall carrying tool calls skipped the truncation-continuation
+    // path entirely and the round was recorded as an ordinary completed one.
+    // Fail closed: refuse the batch so the turn lands on that branch, where
+    // the continuation asks the model to finish and re-issue the calls.
+    const sse_tool_calls = if (stream_stalled)
+        try allocator.dupe(u8, "")
+    else
+        common.parseSseToolCalls(allocator, frames);
     const reasoning_text = @import("providers/extractors.zig").extractReasoningText(allocator, frames) catch try allocator.dupe(u8, "");
 
     // Real usage, when the provider sent it. The stream's `message_start` /
@@ -2861,6 +2878,68 @@ test "callWithAdapterOnce: a salvaged stalled stream is flagged truncated" {
     // ... but the turn is marked truncated, which is what agent_runtime's
     // truncation_continuations branch keys off to continue the answer.
     try testing.expect(response.truncated);
+}
+
+test "provider-3: a stalled stream does not dispatch the tool calls it carried" {
+    // The stall flag was ORed into `truncated`, but agent_runtime only consults
+    // that inside `if (parsed.tool_calls.len == 0)`. So a salvaged stall that
+    // happened to carry a FINISHED tool call skipped the truncation-continuation
+    // path entirely: the call executed for real, with real side effects, from a
+    // turn the model never got to finish -- and the round was written to history
+    // as an ordinary completed tool-use round with no record of the cut.
+    //
+    // The frames below are the dangerous shape: `Read` is complete and parses,
+    // so the parser's own fail-closed check cannot catch it. The stall itself
+    // has to be the thing that refuses the batch, which routes the turn to the
+    // `tool_calls.len == 0` gate the continuation already lives behind.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = true;
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+
+    const sse =
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Reading the file.\"}}\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"Read\",\"input\":{}}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/tmp/x.zig\\\"}\"}}\n";
+
+    // Control: without the stall these very frames must keep their tool call,
+    // or this would just be deleting the streaming tool-call feature.
+    {
+        var complete = StreamingTestAdapter{ .sse = sse };
+        var adapter = complete.make();
+        const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+        defer {
+            alloc.free(response.raw);
+            alloc.free(response.text);
+            alloc.free(response.tool_calls_json);
+            alloc.free(response.reasoning_text);
+        }
+        try testing.expect(std.mem.indexOf(u8, response.tool_calls_json, "\"name\":\"Read\"") != null);
+        try testing.expect(!response.truncated);
+    }
+
+    common.beginNewRequest();
+
+    var fake = StreamingTestAdapter{ .sse = sse, .stalled = true };
+    var adapter = fake.make();
+    const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+        alloc.free(response.tool_calls_json);
+        alloc.free(response.reasoning_text);
+    }
+
+    // The text the user watched arrive is still handed back and the turn is
+    // still flagged truncated ...
+    try testing.expectEqualStrings("Reading the file.", response.text);
+    try testing.expect(response.truncated);
+    // ... but nothing is dispatched. agent_runtime's `tool_calls.len == 0` gate
+    // then reaches the truncation-continuation branch and asks the model to
+    // finish the turn, which is where the tool call comes back from.
+    try testing.expectEqualStrings("", response.tool_calls_json);
 }
 
 test "callWithAdapterOnce: a non-interactive turn ignores a stale stream stash" {
