@@ -119,15 +119,23 @@ Three bugs that only ever ran on macOS before this PR enabled the test suite
 on Linux. All three are in shipped code, not in the tests.
 
 - **`TaskStop` now actually kills a background task's process tree on Linux.**
-  The kill script signalled the process group as `kill -TERM -- -<pid>`, and
-  dash — which *is* `/bin/sh` on Debian and Ubuntu — has a `kill` builtin that
-  rejects `--` outright ("Illegal number: -", exit 2). So every group signal
-  was a parse error, the liveness probe fell through to the bare wrapper pid,
-  and the function degraded to precisely the bug it was written to fix: one
-  SIGTERM to the wrapper shell, the real command and its children left
-  running, and `status=stopped` written over a live process tree. A dev server
-  or test watcher started with `run_in_background` could not be stopped at
-  all.
+  Two independent faults, both silent and both total. The kill script
+  signalled the process group as `kill -TERM -- -<pid>`, and dash — which *is*
+  `/bin/sh` on Debian and Ubuntu — has a `kill` builtin that rejects `--`
+  outright ("Illegal number: -", exit 2), so every group signal was a parse
+  error. And addressing the group at all assumed the launching shell had put
+  the wrapper in a group of its own via `set -m`, which does not hold on
+  Linux. Either way only the bare wrapper pid was signalled: the wrapper
+  exited, the real command was reparented to pid 1 and kept running, and the
+  wait loop — which only ever asked about the group and the wrapper — saw the
+  wrapper gone and reported a successful stop. `status=stopped` was written
+  over a live process tree, which is the exact bug the function exists to
+  prevent, and a dev server or test watcher started with `run_in_background`
+  could not be stopped at all. The stop now enumerates the wrapper's whole
+  descendant set *before* it signals anything (once the wrapper dies its
+  children are reparented and the ppid chain that identifies them is gone),
+  signals each one as well as the group, treats an unreaped zombie as gone,
+  and escalates TERM to KILL only while something is genuinely still alive.
 - **An MCP server configured with a shell-style transport string now starts on
   Linux.** Such entries were run under a hardcoded `zsh -lc`; zsh is not
   installed on a stock Debian/Ubuntu (nor on GitHub's ubuntu runner image), so

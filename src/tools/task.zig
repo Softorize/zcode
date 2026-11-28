@@ -1351,84 +1351,105 @@ fn isProcessRunning(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) boo
     return result.term == .exited and result.term.exited == 0;
 }
 
+/// The kill script, minus its `pid=` first line (prepended by
+/// `killProcessTree`). Kept as a plain literal rather than a format string so
+/// the embedded awk needs no brace escaping.
+///
+/// Signals the explicit DESCENDANT SET, enumerated before anything is
+/// signalled. The previous version addressed only the process GROUP
+/// (`kill -TERM -<pid>`), which assumed `spawnDetachedScript`'s launcher shell
+/// had put the wrapper in a group of its own via `set -m`. On Linux it does
+/// not reliably do so, and the failure is silent and total: the group signal
+/// is a no-op ESRCH, only the bare wrapper pid is TERMed, the wrapper exits,
+/// the real command is reparented to pid 1 and keeps running, and the wait
+/// loop -- which only ever asked about the group and the wrapper -- sees the
+/// wrapper gone and reports a successful stop. `taskStop` then wrote
+/// `status=stopped` over a live tree, which is the exact bug this function
+/// exists to prevent. Observed on ubuntu-latest: wrapper gone, `sleep 120`
+/// alive with ppid 1.
+///
+/// Enumerating first is load-bearing: the moment the wrapper dies its children
+/// are reparented to init, so the ppid chain that identifies them is gone and
+/// a list gathered afterwards is empty. `ps ax -o pid=,ppid=` is the spelling
+/// both procps (Linux) and BSD ps (macOS) accept.
+///
+/// The group is still signalled too, which costs nothing and catches a process
+/// forked after the enumeration. Zombies are treated as gone: `kill -0`
+/// cannot tell an unreaped zombie from a live process, so a KILLed tree whose
+/// parent has not reaped it yet would otherwise be reported as a failed stop.
+const KILL_TREE_SCRIPT =
+    \\targets="$pid $(ps ax -o pid=,ppid= 2>/dev/null | awk -v root=$pid '
+    \\  { kid[NR]=$1+0; par[NR]=$2+0; n=NR }
+    \\  END {
+    \\    want[root]=1
+    \\    more=1
+    \\    while (more) {
+    \\      more=0
+    \\      for (i=1;i<=n;i++) if (!(kid[i] in want) && (par[i] in want)) { want[kid[i]]=1; more=1 }
+    \\    }
+    \\    for (p in want) if (p+0 != root) print p
+    \\  }')"
+    \\live() {
+    \\  for t in $targets; do
+    \\    kill -0 "$t" 2>/dev/null || continue
+    \\    st=$(ps -o stat= -p "$t" 2>/dev/null | tr -d ' ')
+    \\    case "$st" in Z*) continue ;; "") continue ;; esac
+    \\    return 0
+    \\  done
+    \\  return 1
+    \\}
+    \\sig() {
+    \\  kill -"$1" -"$pid" 2>/dev/null
+    \\  for t in $targets; do kill -"$1" "$t" 2>/dev/null; done
+    \\  return 0
+    \\}
+    \\sig TERM
+    \\i=0
+    \\while [ "$i" -lt 20 ]; do
+    \\  live || break
+    \\  sleep 0.1 2>/dev/null || sleep 1
+    \\  i=$((i+1))
+    \\done
+    \\if live; then
+    \\  sig KILL
+    \\  i=0
+    \\  while [ "$i" -lt 20 ]; do
+    \\    live || break
+    \\    sleep 0.1 2>/dev/null || sleep 1
+    \\    i=$((i+1))
+    \\  done
+    \\fi
+    \\live && exit 1
+    \\exit 0
+;
+
 /// Stop a background task's WHOLE process tree and report whether it is
 /// actually gone.
 ///
-/// The old implementation was a bare `kill <pid>`: one SIGTERM to the
-/// wrapper shell, no group, no escalation and no verification, with the
-/// caller discarding the result. The command the wrapper had started -- and
-/// anything it had started in turn -- survived, reparented to pid 1, while
-/// the task record claimed `stopped`.
+/// The original implementation was a bare `kill <pid>`: one SIGTERM to the
+/// wrapper shell, no tree, no escalation and no verification, with the caller
+/// discarding the result. The command the wrapper had started -- and anything
+/// it had started in turn -- survived, reparented to pid 1, while the task
+/// record claimed `stopped`.
 ///
-/// `spawnDetachedScript` runs the wrapper under `set -m`, so its pid is
-/// also its process group id and `-<pid>` addresses the whole tree. The
-/// plain pid is signalled as well, which covers a task recorded before that
-/// change (a non-leader pid simply has no group of that id, so the group
-/// signal is a no-op ESRCH and cannot stray onto another group).
-///
-/// Returns true only when the whole GROUP is gone -- not merely the wrapper.
-///
-/// Verifying the bare pid was the remaining half of the original bug. A
-/// wrapper shell exits on its first SIGTERM essentially always, so as soon
-/// as it was gone the wait loop broke, the SIGKILL escalation was skipped
-/// and the function reported success -- even with a grandchild still in the
-/// group, still serving, and still ignoring SIGTERM (a dev server doing a
-/// "graceful" shutdown that never finishes, or anything with
-/// `trap '' TERM`). `taskStop` then wrote `status=stopped` over a live
-/// process tree. Every probe below asks about the group AND the pid, so the
-/// TERM -> KILL escalation and the honest "stop failed" report both trigger
-/// while any group member survives.
+/// Returns true only when the whole TREE is gone -- not merely the wrapper.
+/// That distinction was the remaining half of the original bug: a wrapper
+/// shell exits on its first SIGTERM essentially always, so as soon as it was
+/// gone the wait loop broke, the SIGKILL escalation was skipped, and the
+/// function reported success with a grandchild still serving and still
+/// ignoring SIGTERM (a dev server whose "graceful" shutdown never finishes, or
+/// anything with `trap '' TERM`). See `KILL_TREE_SCRIPT` for how the tree is
+/// identified and why it is identified before the first signal.
 fn killProcessTree(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) !bool {
     if (pid <= 0) return false;
-    // TERM the group, then the process; wait up to ~2s for a clean exit;
-    // then KILL both and wait again for the group to drain (a KILLed
-    // process is visible to `kill -0` until its parent or init reaps it).
-    // `exit 0` means "nothing in the tree is left".
-    // No `--` before the negative pid. It reads as belt-and-braces, but
-    // dash -- which IS `/bin/sh` on Debian/Ubuntu -- has a `kill` builtin
-    // that does not accept `--` at all: `kill -0 -- -123` fails with
-    // "Illegal number: -" and exit 2. So on Linux every GROUP signal here
-    // was a parse error, `alive()` fell through to the bare-pid probe, and
-    // `killProcessTree` degraded to exactly the bug it was written to fix:
-    // one TERM to the wrapper shell, the real command and its children left
-    // running, `status=stopped` written over a live tree. A negative pid is
-    // unambiguous without `--`, and `kill -0 -<pid>` / `kill -TERM -<pid>`
-    // behave identically in dash and bash.
-    const cmd = try std.fmt.allocPrint(allocator,
-        \\pid={d}
-        \\alive() {{
-        \\  kill -0 -"$pid" 2>/dev/null && return 0
-        \\  kill -0 "$pid" 2>/dev/null && return 0
-        \\  return 1
-        \\}}
-        \\kill -TERM -"$pid" 2>/dev/null
-        \\kill -TERM "$pid" 2>/dev/null
-        \\i=0
-        \\while [ "$i" -lt 20 ]; do
-        \\  alive || break
-        \\  sleep 0.1 2>/dev/null || sleep 1
-        \\  i=$((i+1))
-        \\done
-        \\if alive; then
-        \\  kill -KILL -"$pid" 2>/dev/null
-        \\  kill -KILL "$pid" 2>/dev/null
-        \\  i=0
-        \\  while [ "$i" -lt 20 ]; do
-        \\    alive || break
-        \\    sleep 0.1 2>/dev/null || sleep 1
-        \\    i=$((i+1))
-        \\  done
-        \\fi
-        \\alive && exit 1
-        \\exit 0
-    , .{pid});
+    const cmd = try std.fmt.allocPrint(allocator, "pid={d}\n{s}", .{ pid, KILL_TREE_SCRIPT });
     defer allocator.free(cmd);
     const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
     const result = try std.process.run(allocator, rt.io, .{
         .argv = &argv,
         .cwd = .{ .path = cwd },
         .stdout_limit = .limited(1024),
-        .stderr_limit = .limited(1024),
+        .stderr_limit = .limited(4096),
     });
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
