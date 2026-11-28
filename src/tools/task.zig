@@ -1301,6 +1301,40 @@ fn taskPathAlloc(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) 
     return helpers.workspacePathAlloc(allocator, cwd, rel);
 }
 
+/// `ps` state letters for `pid`, or "" when `ps` reports nothing. Used only to
+/// explain a failing stop assertion: `kill -0` cannot tell a live process from
+/// a zombie that nobody has reaped yet, and the two are indistinguishable in a
+/// bare `TestUnexpectedResult`.
+/// Caller owns the returned slice (empty when `ps` reports nothing).
+fn processStateSnapshot(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) ![]u8 {
+    const cmd = try std.fmt.allocPrint(allocator, "ps -o pid=,ppid=,stat=,command= -p {d} 2>/dev/null", .{pid});
+    defer allocator.free(cmd);
+    const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &argv,
+        .cwd = .{ .path = cwd },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(1024),
+    }) catch return allocator.dupe(u8, "");
+    defer allocator.free(result.stderr);
+    defer allocator.free(result.stdout);
+    return allocator.dupe(u8, std.mem.trim(u8, result.stdout, " \t\r\n"));
+}
+
+/// The `output=` path from a `taskRun` result, read back. Caller owns it.
+/// Only used to explain a failing assertion.
+fn taskRunLogSnapshot(allocator: std.mem.Allocator, cwd: []const u8, run_result: []const u8) ![]u8 {
+    const rel = extractFieldValue(run_result, "output") orelse return allocator.dupe(u8, "<no output= field>");
+    const path = if (std.fs.path.isAbsolute(rel))
+        try allocator.dupe(u8, rel)
+    else
+        try std.fs.path.join(allocator, &.{ cwd, rel });
+    defer allocator.free(path);
+    const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(4096)) catch
+        return allocator.dupe(u8, "<unreadable>");
+    return raw;
+}
+
 fn isProcessRunning(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) bool {
     if (pid <= 0) return false;
     const cmd = std.fmt.allocPrint(allocator, "kill -0 {d} >/dev/null 2>&1", .{pid}) catch return false;
@@ -2773,17 +2807,52 @@ test "taskStop kills the whole process tree, not just the wrapper shell" {
         };
         break;
     }
-    try testing.expect(grandchild_pid > 0);
-    try testing.expect(isProcessRunning(allocator, cwd, grandchild_pid));
+    // Diagnose rather than assert bare: if the wrapper script never got far
+    // enough to publish a pid, the reason is in the task's own captured
+    // output (a shell that parsed the command differently, a missing
+    // interpreter), and a `TestUnexpectedResult` hides it.
+    if (grandchild_pid <= 0 or !isProcessRunning(allocator, cwd, grandchild_pid)) {
+        const wr_state = try processStateSnapshot(allocator, cwd, wrapper_pid);
+        defer allocator.free(wr_state);
+        const log = taskRunLogSnapshot(allocator, cwd, run_result) catch try allocator.dupe(u8, "<unavailable>");
+        defer allocator.free(log);
+        std.debug.print(
+            "background task never published a live grandchild\n  run_result: {s}\n  grandchild_pid={d}\n  wrapper {d} ps='{s}'\n  task log: '{s}'\n",
+            .{ run_result, grandchild_pid, wrapper_pid, wr_state, log },
+        );
+        return error.GrandchildNeverStarted;
+    }
 
     const stop_result = try taskStop(allocator, cwd, id_owned);
     defer allocator.free(stop_result);
-    try testing.expect(std.mem.indexOf(u8, stop_result, "stop failed") == null);
-    try testing.expect(std.mem.indexOf(u8, stop_result, "stopped") != null);
-
-    // The grandchild -- the process the user actually cared about -- is gone.
-    try testing.expect(!isProcessRunning(allocator, cwd, grandchild_pid));
-    try testing.expect(!isProcessRunning(allocator, cwd, wrapper_pid));
+    // Diagnose rather than assert bare. These two tests are the only check in
+    // the suite that a background task's whole process tree really dies, and a
+    // `TestUnexpectedResult` cannot say whether the stop reported failure or
+    // whether a pid merely lingered -- `kill -0` sees a zombie exactly as it
+    // sees a live process.
+    if (std.mem.indexOf(u8, stop_result, "stop failed") != null or
+        std.mem.indexOf(u8, stop_result, "stopped") == null or
+        isProcessRunning(allocator, cwd, grandchild_pid) or
+        isProcessRunning(allocator, cwd, wrapper_pid))
+    {
+        const gc_state = try processStateSnapshot(allocator, cwd, grandchild_pid);
+        defer allocator.free(gc_state);
+        const wr_state = try processStateSnapshot(allocator, cwd, wrapper_pid);
+        defer allocator.free(wr_state);
+        std.debug.print(
+            "taskStop did not clear the tree\n  stop_result: {s}\n  grandchild {d} running={} ps='{s}'\n  wrapper    {d} running={} ps='{s}'\n",
+            .{
+                stop_result,
+                grandchild_pid,
+                isProcessRunning(allocator, cwd, grandchild_pid),
+                gc_state,
+                wrapper_pid,
+                isProcessRunning(allocator, cwd, wrapper_pid),
+                wr_state,
+            },
+        );
+        return error.ProcessTreeSurvivedStop;
+    }
 }
 
 test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {
@@ -2856,17 +2925,52 @@ test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {
         };
         break;
     }
-    try testing.expect(grandchild_pid > 0);
-    try testing.expect(isProcessRunning(allocator, cwd, grandchild_pid));
+    // Diagnose rather than assert bare: if the wrapper script never got far
+    // enough to publish a pid, the reason is in the task's own captured
+    // output (a shell that parsed the command differently, a missing
+    // interpreter), and a `TestUnexpectedResult` hides it.
+    if (grandchild_pid <= 0 or !isProcessRunning(allocator, cwd, grandchild_pid)) {
+        const wr_state = try processStateSnapshot(allocator, cwd, wrapper_pid);
+        defer allocator.free(wr_state);
+        const log = taskRunLogSnapshot(allocator, cwd, run_result) catch try allocator.dupe(u8, "<unavailable>");
+        defer allocator.free(log);
+        std.debug.print(
+            "background task never published a live grandchild\n  run_result: {s}\n  grandchild_pid={d}\n  wrapper {d} ps='{s}'\n  task log: '{s}'\n",
+            .{ run_result, grandchild_pid, wrapper_pid, wr_state, log },
+        );
+        return error.GrandchildNeverStarted;
+    }
 
     const stop_result = try taskStop(allocator, cwd, id_owned);
     defer allocator.free(stop_result);
-    try testing.expect(std.mem.indexOf(u8, stop_result, "stop failed") == null);
-    try testing.expect(std.mem.indexOf(u8, stop_result, "stopped") != null);
-
-    // The TERM-ignoring grandchild is what the escalation exists for.
-    try testing.expect(!isProcessRunning(allocator, cwd, grandchild_pid));
-    try testing.expect(!isProcessRunning(allocator, cwd, wrapper_pid));
+    // Diagnose rather than assert bare. These two tests are the only check in
+    // the suite that a background task's whole process tree really dies, and a
+    // `TestUnexpectedResult` cannot say whether the stop reported failure or
+    // whether a pid merely lingered -- `kill -0` sees a zombie exactly as it
+    // sees a live process.
+    if (std.mem.indexOf(u8, stop_result, "stop failed") != null or
+        std.mem.indexOf(u8, stop_result, "stopped") == null or
+        isProcessRunning(allocator, cwd, grandchild_pid) or
+        isProcessRunning(allocator, cwd, wrapper_pid))
+    {
+        const gc_state = try processStateSnapshot(allocator, cwd, grandchild_pid);
+        defer allocator.free(gc_state);
+        const wr_state = try processStateSnapshot(allocator, cwd, wrapper_pid);
+        defer allocator.free(wr_state);
+        std.debug.print(
+            "taskStop did not clear the tree\n  stop_result: {s}\n  grandchild {d} running={} ps='{s}'\n  wrapper    {d} running={} ps='{s}'\n",
+            .{
+                stop_result,
+                grandchild_pid,
+                isProcessRunning(allocator, cwd, grandchild_pid),
+                gc_state,
+                wrapper_pid,
+                isProcessRunning(allocator, cwd, wrapper_pid),
+                wr_state,
+            },
+        );
+        return error.ProcessTreeSurvivedStop;
+    }
 }
 
 test "killProcessTree reports false when the pid is gone or invalid" {
