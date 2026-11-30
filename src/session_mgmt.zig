@@ -584,23 +584,17 @@ pub fn runHeadlessResult(
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
 
-    // Determine the result subtype. error_max_turns wins when the round
-    // count reached the cap (the loop stops at the cap rather than past it,
-    // so >= is the correct comparison). error_max_budget_usd wins when the
-    // estimated spend exceeded the cap. Otherwise success.
-    // cli-headless-01: seed the subtype from the turn's own machine-readable
-    // terminal reason BEFORE the cap overrides below, so a hard provider
-    // failure (or a host interrupt, or the structured-output retry ceiling)
-    // no longer reports success. See sdk/headless.mapTerminalReason.
+    // Determine the result subtype. cli-headless-01: it comes from the turn's
+    // own machine-readable terminal reason, so a hard provider failure (or a
+    // host interrupt, or the structured-output retry ceiling, or the round
+    // cap) is never reported as success. There is deliberately no
+    // `--max-turns` override of that mapping -- see
+    // `max_turns_is_not_re_derived` on sdk/headless.mapTerminalReason.
+    // error_max_budget_usd still wins below when the estimated spend exceeded
+    // its cap, which IS a quantity only this builder can compare.
     const seeded = sdk_headless.mapTerminalReason(result.terminal_reason);
     var subtype: sdk_output.ResultSubtype = seeded.subtype;
     var stop_reason: []const u8 = seeded.stop_reason;
-    if (caps.max_turns) |mt| {
-        if (result.rounds >= mt) {
-            subtype = .error_max_turns;
-            stop_reason = "max_turns";
-        }
-    }
 
     const usage = blk: {
         runtime.token_status_lock.lock(rt.io) catch {};

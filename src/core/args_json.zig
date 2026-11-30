@@ -30,6 +30,7 @@
 
 const std = @import("std");
 const std_io = @import("std_io.zig");
+const arg_parse = @import("../tools/arg_parse.zig");
 
 /// True when `bytes` parses as a JSON object -- the rare case where `args` is
 /// already JSON (e.g. an empty/placeholder value some path already stores as
@@ -60,6 +61,26 @@ pub fn toJsonObject(allocator: std.mem.Allocator, args: []const u8) ![]u8 {
     while (i < trimmed.len) {
         while (i < trimmed.len and (trimmed[i] == ';' or trimmed[i] == ',' or trimmed[i] == '\n' or std.ascii.isWhitespace(trimmed[i]))) : (i += 1) {}
         if (i >= trimmed.len) break;
+        // The lossless length-prefixed pair `key#<len>=<len raw bytes>` that
+        // `core/parse_helpers.writeKvPair` emits for any value the separator
+        // scanner below would truncate. Checked first, exactly as
+        // `tools/arg_parse.getArgDepth` checks it first, and through the same
+        // scanner so the two cannot drift: splitting such a segment on its
+        // own `=` produced the key `summary#8` and the value `one` for a
+        // payload of `one, two`, which for `StructuredOutput` meant the
+        // caller's required property was missing and a correct model answer
+        // was rejected.
+        if (arg_parse.scanLengthPrefixedPair(trimmed, i)) |pair| {
+            if (wrote) try w.writeByte(',');
+            wrote = true;
+            try w.print("{f}:", .{std.json.fmt(pair.key, .{})});
+            // Exact, not trimmed: the encoder reaches for this form precisely
+            // when the bytes matter (a leading space is one of its triggers).
+            try writeArgValueExact(w, allocator, pair.value);
+            i = pair.end;
+            if (i < trimmed.len and (trimmed[i] == ';' or trimmed[i] == ',' or trimmed[i] == '\n')) i += 1;
+            continue;
+        }
         const seg_start = i;
         var nesting: usize = 0;
         var in_string = false;
@@ -114,19 +135,29 @@ pub fn toJsonObject(allocator: std.mem.Allocator, args: []const u8) ![]u8 {
 /// object/array, a number, true/false/null -- exactly what argsToKvText's
 /// non-string branches produce), else as an escaped JSON string.
 fn writeArgValue(w: *std.Io.Writer, allocator: std.mem.Allocator, value: []const u8) !void {
-    const trimmed = std.mem.trim(u8, value, " \t\r\n");
-    if (trimmed.len == 0) {
+    // The bare form cannot carry significant leading/trailing whitespace
+    // anyway (the scanner trims it on the way in, which is one of the reasons
+    // `writeKvPair` escapes to the length-prefixed form), so trimming here
+    // loses nothing and keeps `limit= 42` a number.
+    try writeArgValueExact(w, allocator, std.mem.trim(u8, value, " \t\r\n"));
+}
+
+/// `writeArgValue` without the trim: the value's bytes are written as they
+/// are. Used for the length-prefixed form, whose entire purpose is that the
+/// payload survives byte-for-byte.
+fn writeArgValueExact(w: *std.Io.Writer, allocator: std.mem.Allocator, value: []const u8) !void {
+    if (value.len == 0) {
         try w.writeAll("\"\"");
         return;
     }
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
-        try w.print("{f}", .{std.json.fmt(trimmed, .{})});
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, value, .{}) catch {
+        try w.print("{f}", .{std.json.fmt(value, .{})});
         return;
     };
     defer parsed.deinit();
     switch (parsed.value) {
-        .object, .array, .integer, .float, .bool, .null => try w.writeAll(trimmed),
-        else => try w.print("{f}", .{std.json.fmt(trimmed, .{})}),
+        .object, .array, .integer, .float, .bool, .null => try w.writeAll(value),
+        else => try w.print("{f}", .{std.json.fmt(value, .{})}),
     }
 }
 
@@ -205,6 +236,62 @@ test "toJsonObject: a quoted value strips one layer of quotes" {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("echo hi", parsed.value.object.get("command").?.string);
+}
+
+test "toJsonObject: a length-prefixed pair round-trips key and payload verbatim" {
+    const allocator = testing.allocator;
+    // `core/parse_helpers.writeKvPair` emits `key#<len>=value;` for any value
+    // the bare scanner would truncate -- a comma, a newline or a quote is
+    // enough. Re-splitting such a segment on the first '=' produced the key
+    // `summary#8` and the value `one` (cut at the comma), which for
+    // `StructuredOutput` meant the required property was missing and the
+    // caller's schema rejected a payload the model had got right.
+    const encoded = try encodeKv(allocator, &.{
+        .{ "summary", "one, two" },
+        .{ "detail", "first line\nsecond \"line\"" },
+    });
+    defer allocator.free(encoded);
+    // Guard the premise: both values really did take the length-prefixed form.
+    try testing.expect(std.mem.indexOf(u8, encoded, "summary#8=") != null);
+
+    const out = try toJsonObject(allocator, encoded);
+    defer allocator.free(out);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("one, two", parsed.value.object.get("summary").?.string);
+    try testing.expectEqualStrings("first line\nsecond \"line\"", parsed.value.object.get("detail").?.string);
+}
+
+test "toJsonObject: length-prefixed and bare pairs mix in one blob" {
+    const allocator = testing.allocator;
+    const encoded = try encodeKv(allocator, &.{
+        .{ "path", "/tmp/x.txt" },
+        .{ "content", "a;b,c" },
+        .{ "limit", "42" },
+    });
+    defer allocator.free(encoded);
+
+    const out = try toJsonObject(allocator, encoded);
+    defer allocator.free(out);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("/tmp/x.txt", parsed.value.object.get("path").?.string);
+    try testing.expectEqualStrings("a;b,c", parsed.value.object.get("content").?.string);
+    try testing.expectEqual(@as(i64, 42), parsed.value.object.get("limit").?.integer);
+}
+
+/// Encode kv pairs exactly the way the producer does, so the tests above
+/// cannot drift from the real encoding by hand-writing it.
+fn encodeKv(allocator: std.mem.Allocator, pairs: []const struct { []const u8, []const u8 }) ![]u8 {
+    const parse_helpers = @import("parse_helpers.zig");
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    var needs_sep = false;
+    for (pairs) |pair| {
+        if (needs_sep) try out.writer().writeByte(';');
+        needs_sep = !try parse_helpers.writeKvPair(allocator, out.writer(), pair[0], pair[1]);
+    }
+    return out.toOwnedSlice();
 }
 
 test "toJsonObject: an unparseable segment (no '=') is skipped, not fatal" {

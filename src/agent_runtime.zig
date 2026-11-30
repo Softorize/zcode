@@ -2389,6 +2389,10 @@ pub const AgentRuntime = struct {
         // also meant `--max-turns 2` never compared equal and reported
         // `success` where the limit had in fact been reached.
         var model_round_trips: usize = 0;
+        // True when the most recent model response asked for tool calls, i.e.
+        // the model wanted another round. Starts false so a turn that never
+        // got a response cannot be blamed on the round budget.
+        var last_response_requested_tools = false;
         // Phase 5 (hooks-01): the Stop hook can force the turn to continue (exit
         // 2 / decision:block). `round_budget` starts at max_rounds and is bumped
         // by a small allowance each time a Stop hook forces a continuation, so a
@@ -2983,6 +2987,13 @@ pub const AgentRuntime = struct {
 
                 var parsed = try model_output.parseWithNativeToolCalls(self.allocator, response.text, response.tool_calls_json);
                 defer parsed.deinit(self.allocator);
+
+                // Did the model's LAST word ask to keep going? Recorded here,
+                // beside the parse, because it is what separates "the round
+                // budget is what stopped this turn" from "the model finished
+                // and the budget merely happened to be spent" -- see the
+                // post-loop reason check.
+                last_response_requested_tools = parsed.tool_calls.len > 0;
 
                 // Check for cancellation after the model call returns. Done AFTER the
                 // parse (Phase 22, agent-loop-deep-01) so that if the model emitted
@@ -4146,7 +4157,29 @@ pub const AgentRuntime = struct {
         // Compare against round_budget (not max_rounds) so a Stop-hook
         // continuation that finishes naturally within its extra allowance is not
         // mislabeled as a max-rounds stop.
-        if (rounds >= round_budget) {
+        //
+        // Two readings of "the budget ran out", because `rounds` and the
+        // number of rounds that actually RAN are not the same number:
+        //   * `rounds >= round_budget` -- the `while` condition itself failed,
+        //     which is the plain exhaustion case.
+        //   * the loop `break`s out of its final iteration before the
+        //     `rounds += 1` continue expression runs, so after an early break
+        //     `rounds` is one short. `model_round_trips` counts the rounds
+        //     that ran, and when THAT reaches the budget while the model's
+        //     last response was still asking for tool calls, the turn stopped
+        //     because it had no round left -- not because the model was done.
+        //     (A `--max-turns 2` run whose second response repeats a tool call
+        //     is ended by the no-progress guard one statement before the
+        //     `while` condition would have ended it, and reported `success`
+        //     with an empty answer.)
+        // `last_response_requested_tools` is what keeps the second reading
+        // from firing on a turn that ENDED on a final answer, which is the
+        // whole reason the cap is not re-derived from the reported round
+        // count in the result builders (sdk/headless.mapTerminalReason,
+        // `max_turns_is_not_re_derived`).
+        if (rounds >= round_budget or
+            (last_response_requested_tools and model_round_trips >= round_budget))
+        {
             // Phase 22 (agent-loop-deep-11): promote the max-rounds stop from an
             // untyped text sentinel to the typed terminal reason. Only mark it
             // when an earlier terminal break (USD cap / structured-output cap)

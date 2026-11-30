@@ -537,6 +537,33 @@ pub const TerminalMapping = struct {
 ///
 /// `.aborted` is mapped to an error deliberately: an interrupted turn never
 /// produced an answer, so a `--print` caller must not be told it succeeded.
+///
+/// ── max_turns_is_not_re_derived ──────────────────────────────────────────
+/// This mapping is the WHOLE answer for `--max-turns`, and the three result
+/// builders deliberately do NOT second-guess it with a
+/// `result.rounds >= max_turns` override of their own.
+///
+/// Those two numbers are not the same quantity. `--max-turns` feeds
+/// `AgentRuntime.max_tool_rounds_override`, which the loop compares against
+/// its TOOL-round counter (`if (rounds >= round_budget)`), while
+/// `TurnResult.rounds` reports MODEL ROUND TRIPS -- one more than the tool
+/// rounds whenever the turn ended on a final answer. Re-deriving the cap from
+/// the reported count therefore fired on turns the cap never stopped:
+/// `--max-turns 2` on a turn that made one tool round and then answered
+/// reported `error_max_turns` / `stop_reason: "max_turns"` / `is_error: true`
+/// / exit 1 over a perfectly complete answer, and `--max-turns 1` did the
+/// same to a prompt with no tool calls at all.
+///
+/// The loop is the only thing that knows whether its budget is what stopped
+/// it, and it already says so: `agent_runtime` sets `terminal_reason =
+/// .max_turns` at exactly that point -- including the case where an early
+/// `break` left its `rounds` counter one short of the budget, which that
+/// check handles by also looking at the rounds that actually ran and at
+/// whether the model's last response was still asking for tool calls.
+/// That holds whether the budget came from `--max-turns` or from
+/// `max_tool_rounds`. The override also silently outranked an honest
+/// `.api_error`/`.aborted` reason on the same turn, which the seeding was
+/// added to stop.
 pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
     return switch (reason) {
         .completed => .{ .subtype = .success, .stop_reason = "end_turn" },
@@ -901,17 +928,12 @@ fn runTurn(
     const tool_events = try buildToolEvents(allocator, runtime.session_id, result.tool_traces);
     errdefer freeToolEvents(allocator, tool_events);
 
-    // cli-headless-01: seed the subtype from the turn's own terminal reason
-    // first; the caps below only ever tighten it.
+    // cli-headless-01: the subtype comes from the turn's own terminal reason,
+    // which already covers the round cap. No `--max-turns` override here --
+    // see `max_turns_is_not_re_derived` on mapTerminalReason.
     const seeded = mapTerminalReason(result.terminal_reason);
     var subtype: output.ResultSubtype = seeded.subtype;
     var stop_reason: []const u8 = seeded.stop_reason;
-    if (rc.caps.max_turns) |mt| {
-        if (result.rounds >= mt) {
-            subtype = .error_max_turns;
-            stop_reason = "max_turns";
-        }
-    }
 
     const usage = blk: {
         runtime.token_status_lock.lock(rt.io) catch {};
@@ -2039,18 +2061,13 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             if (self.last_tool_events.len > 0) freeToolEvents(allocator, self.last_tool_events);
             self.last_tool_events = tool_events;
 
-            // cli-headless-01: same terminal-reason seeding as runTurn, so a
-            // turn that failed hard mid-session is reported as an error on
-            // the stream-json wire too.
+            // cli-headless-01: same terminal-reason mapping as runTurn (and
+            // the same deliberate absence of a `--max-turns` override -- see
+            // `max_turns_is_not_re_derived`), so a turn that failed hard
+            // mid-session is reported as an error on the stream-json wire too.
             const seeded = mapTerminalReason(tr.terminal_reason);
-            var subtype: output.ResultSubtype = seeded.subtype;
-            var stop_reason: []const u8 = seeded.stop_reason;
-            if (self.rc.caps.max_turns) |mt| {
-                if (tr.rounds >= mt) {
-                    subtype = .error_max_turns;
-                    stop_reason = "max_turns";
-                }
-            }
+            const subtype: output.ResultSubtype = seeded.subtype;
+            const stop_reason: []const u8 = seeded.stop_reason;
             const usage = blk: {
                 runtime.token_status_lock.lock(rt.io) catch {};
                 defer runtime.token_status_lock.unlock(rt.io);

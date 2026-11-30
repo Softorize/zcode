@@ -78,6 +78,27 @@ pub fn isReferenceModeName(s: []const u8) bool {
         std.ascii.eqlIgnoreCase(s, "auto");
 }
 
+/// True for every mode name `decide` can actually resolve: the five reference
+/// names above PLUS the baseline `default` ("Manual mode ... appears as
+/// `default` in SDK options and settings").
+///
+/// `isReferenceModeName` answers a different question -- "did the caller name
+/// a *reference* mode explicitly?", which `resolveInitialPermissionMode` and
+/// `config_parse.applyHeadlessManualDefault` both depend on excluding
+/// `default` from -- so it cannot double as the dispatch predicate.
+/// `approval.evaluate` used `isReferenceModeName` for the dispatch and
+/// therefore had no branch at all for `default`: it fell through every legacy
+/// string compare to the terminal "unknown approval mode" denial, which
+/// refused every call no rule matched in a flagless `--print` run.
+///
+/// Note the asymmetry with `modeFromString`, whose catch-all maps ANY
+/// unrecognized string to `.default`: this predicate must stay a real name
+/// check so a typo'd mode keeps failing closed as an unknown mode rather than
+/// silently becoming the baseline.
+pub fn isDecidableModeName(s: []const u8) bool {
+    return isReferenceModeName(s) or std.ascii.eqlIgnoreCase(s, "default");
+}
+
 fn tierDefault(tier: types.RiskTier) Outcome {
     return switch (tier) {
         .LOW => .allow,

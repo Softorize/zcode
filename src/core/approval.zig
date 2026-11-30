@@ -135,7 +135,12 @@ pub fn evaluate(
     // memory are applied upstream in the tool gate, so here we pass null/false
     // and let the mode + tier + is_edit drive the outcome. is_edit is supplied
     // by the caller from the tool name (see isEditTool), not guessed from tier.
-    if (permission_decision.isReferenceModeName(approval_mode)) {
+    // `isDecidableModeName`, not `isReferenceModeName`: the baseline
+    // `default` is a mode `decide` resolves (ask-on-tier) but deliberately
+    // NOT a "reference mode name", and dispatching on the narrower predicate
+    // left it with no branch here at all -- it fell past every legacy string
+    // compare to the terminal unknown-mode denial below.
+    if (permission_decision.isDecidableModeName(approval_mode)) {
         const mode = permission_decision.modeFromString(approval_mode);
         const outcome = permission_decision.decide(mode, null, tier, is_edit, false);
         switch (outcome) {
@@ -347,4 +352,39 @@ test "reference mode dontAsk denies high without rules" {
     try testing.expect(!high.approved);
     const low = try evaluate("dontAsk", .LOW, false, true, false, false, null, null, null);
     try testing.expect(low.approved);
+}
+
+test "the `default` baseline mode is evaluated, never treated as an unknown mode" {
+    // Regression: `config_parse.applyHeadlessManualDefault` installs the
+    // string "default" for a flagless `--print` run, and
+    // `permission_decision.isReferenceModeName` deliberately excludes it, so
+    // the branch above fell through every legacy string compare to the
+    // terminal "unknown approval mode" denial. That denied EVERY call no rule
+    // matched -- including a LOW-tier Read inside the workspace, which the
+    // mode's own contract allows ("Calls needing approval are denied", not
+    // "every call is denied"), so `zcode -p "summarise README.md"` could not
+    // read anything.
+    const low = try evaluate("default", .LOW, false, false, false, false, null, null, null);
+    try testing.expect(low.approved);
+    try testing.expectEqual(types.ApprovalState.auto_approved, low.state);
+    try testing.expect(!std.mem.eql(u8, low.reason, "unknown approval mode"));
+
+    // The fail-closed half still holds: a tier that needs approval is denied
+    // when there is nobody to ask.
+    const med = try evaluate("default", .MEDIUM, false, false, false, false, null, null, null);
+    try testing.expect(!med.approved);
+    try testing.expect(!std.mem.eql(u8, med.reason, "unknown approval mode"));
+    const high = try evaluate("default", .HIGH, false, false, false, false, null, null, null);
+    try testing.expect(!high.approved);
+
+    // "manual" is the reference's documented alias for "default" and keeps its
+    // own stricter legacy branch (every tier asks), so it must NOT start
+    // auto-approving LOW.
+    const manual_low = try evaluate("manual", .LOW, false, false, false, false, null, null, null);
+    try testing.expect(!manual_low.approved);
+
+    // A genuinely unknown mode string still fails closed with that reason.
+    const bogus = try evaluate("no-such-mode", .LOW, false, false, false, false, null, null, null);
+    try testing.expect(!bogus.approved);
+    try testing.expectEqualStrings("unknown approval mode", bogus.reason);
 }
