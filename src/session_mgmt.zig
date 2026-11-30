@@ -32,14 +32,22 @@ const AgentRuntime = agent_runtime.AgentRuntime;
 
 /// How long a headless run stays open waiting for commands the Bash tool
 /// moved to the background at their timeout. Documented behaviour: the run
-/// "stays open after its result until that command exits" -- otherwise the
+/// stays open after its result until that command exits -- otherwise the
 /// process would exit while the work it promised to keep going is still in
 /// flight, and the whole point of moving it rather than stopping it is lost.
 ///
-/// Bounded, and tunable with `ZCODE_BACKGROUND_WAIT_TIMEOUT_MS`, because a
-/// moved command can be a server that never exits on its own; a headless run
-/// must terminate either way.
-const BACKGROUND_WAIT_DEFAULT_NS: u64 = 120 * std.time.ns_per_s;
+/// Ten seconds, not minutes. The wait happens AFTER the result is computed,
+/// with nothing left to print, so every second of it looks to the caller like
+/// a hang; and the command that most often reaches a timeout without
+/// finishing is a server, which would hold the run open until the bound ran
+/// out whatever it was. Ten seconds covers the ordinary case -- a build or
+/// test run that was nearly done -- and a caller who needs longer raises
+/// `ZCODE_BACKGROUND_WAIT_TIMEOUT_MS` (0 waits as long as it takes).
+///
+/// Whatever is still running when the bound expires is stopped rather than
+/// orphaned: this process is about to exit and nothing else holds a handle
+/// on it.
+const BACKGROUND_WAIT_DEFAULT_NS: u64 = 10 * std.time.ns_per_s;
 
 fn backgroundWaitTimeoutNs() u64 {
     const raw = @import("core/env.zig").getenv("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS") orelse
@@ -52,9 +60,27 @@ fn backgroundWaitTimeoutNs() u64 {
 /// Block until every command the Bash tool moved to the background has
 /// exited, or the bound above runs out. A no-op when nothing was moved,
 /// which is the overwhelmingly common case.
+///
+/// Says on stderr that it is waiting, and why: silence here is
+/// indistinguishable from a hang, and the caller cannot otherwise know that
+/// the result it is waiting on has in fact already been produced.
 fn awaitMovedBackgroundCommands() void {
-    if (streaming_child.detachedCount() == 0) return;
-    _ = streaming_child.awaitDetached(backgroundWaitTimeoutNs());
+    const pending = streaming_child.detachedCount();
+    if (pending == 0) return;
+
+    const bound_ns = backgroundWaitTimeoutNs();
+    std_io.stderrWriter().print(
+        "[zcode] waiting up to {d}s for {d} command(s) moved to the background at their timeout; raise ZCODE_BACKGROUND_WAIT_TIMEOUT_MS to wait longer\n",
+        .{ bound_ns / std.time.ns_per_s, pending },
+    ) catch {};
+
+    if (streaming_child.awaitDetached(bound_ns)) return;
+
+    std_io.stderrWriter().print(
+        "[zcode] background command(s) still running after {d}s; stopping them before exit\n",
+        .{bound_ns / std.time.ns_per_s},
+    ) catch {};
+    streaming_child.terminateDetached();
 }
 
 // Re-export sub-modules so callers can continue using session_mgmt.cmdXxx.
@@ -359,6 +385,12 @@ pub fn runInteractive(
     // (mirrors `cleanupSessionTeams` registered with the reference's graceful
     // shutdown). `defer` runs it even if `repl.run` returns an error.
     defer team_tool.cleanupRegisteredTeams(allocator, cwd);
+
+    // An interactive session owns whatever the Bash tool moved to the
+    // background at a timeout: there is no task id for it and nobody else to
+    // wait on it, so the session takes it down on the way out instead of
+    // leaving a process the user has no handle on.
+    defer streaming_child.terminateDetached();
 
     try repl.run(allocator, stdin, stdout, handler, options);
 }
@@ -890,6 +922,8 @@ pub fn resumeSessionInteractive(
         .ctx = &runtime,
         .get = replStatusIdentityProvider,
     };
+
+    defer streaming_child.terminateDetached();
 
     try repl.run(allocator, stdin, writer, handler, options);
 }

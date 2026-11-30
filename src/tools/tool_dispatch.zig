@@ -697,7 +697,20 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
     // source is optional only for delete-mode; all other modes
     // need content to either append/insert/replace. `new_source`
     // is the reference schema's field name -- we accept both.
-    const edit_mode = notebook_tool.EditMode.parse(getArg(req.args, "edit_mode"));
+    // An unrecognised `edit_mode` is refused rather than resolved to the
+    // default: the default is `replace`, which overwrites the named cell and
+    // drops its outputs, so treating `edit_mode="apend"` as "whatever we do
+    // by default" would destroy a cell over a typo. Nothing is written.
+    const edit_mode = notebook_tool.EditMode.parse(getArg(req.args, "edit_mode")) orelse
+        return std.fmt.allocPrint(
+            allocator,
+            "notebook edit failed: unknown edit_mode '{s}'. Accepted: {s}. Nothing was written to '{s}'.",
+            .{
+                getArg(req.args, "edit_mode") orelse "",
+                notebook_tool.EditMode.accepted_spellings,
+                path,
+            },
+        );
     const source: []const u8 = blk: {
         if (getArg(req.args, "source") orelse
             getArg(req.args, "new_source") orelse

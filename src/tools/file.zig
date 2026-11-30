@@ -696,6 +696,25 @@ fn readBeforeEditSkipEnvSet() bool {
     return env.isEnvTruthy("ZCODE_SKIP_READ_BEFORE_EDIT");
 }
 
+/// Opt in to vetoing an Edit/MultiEdit outright when the file changed on disk
+/// after the Read, instead of applying it against the file's current bytes.
+///
+/// The default is to apply it: an edit anchored on an `old_string` that still
+/// matches the current contents exactly and unambiguously has no stale
+/// snapshot to go wrong against, and refusing it turned every `git pull`,
+/// formatter run or `cp` into a mandatory re-Read. Bench scenario
+/// `edit-after-file-changed-on-disk` pins that.
+///
+/// A caller that would rather be interrupted than have an edit interleaved
+/// with somebody else's change at all -- a shared checkout with a watcher
+/// rewriting files, say -- sets `ZCODE_STRICT_EDIT_FRESHNESS=1` and gets the
+/// old veto back. `ZCODE_SKIP_READ_BEFORE_EDIT` wins over it, because that
+/// one says "do not consult the tracker at all".
+fn strictEditFreshnessEnvSet() bool {
+    const env = @import("../core/env.zig");
+    return env.isEnvTruthy("ZCODE_STRICT_EDIT_FRESHNESS");
+}
+
 /// Return true if `abs_path` points to an existing directory. Used
 /// by Read/Write/Edit/MultiEdit to refuse directory targets with
 /// a friendlier error than Zig's raw `error.IsDir`. Falls through
@@ -1853,22 +1872,36 @@ pub fn editApproved(
 
     // Did the file change on disk since the Read?
     //
-    // Documented rule: "A file that changed on disk after Claude last read
-    // it can still be edited when old_string matches the current content
-    // exactly and unambiguously." zcode used to refuse the edit outright
-    // here, before even looking at the file -- which turned every
-    // `git pull`, formatter run or `cp` into a mandatory re-Read, and, worse,
+    // Documented rule, pinned by bench scenario
+    // `edit-after-file-changed-on-disk`: a file that changed on disk after it
+    // was last Read can still be edited, so long as the find string matches
+    // the current contents exactly and unambiguously. zcode used to refuse
+    // the edit outright here, before even opening the file -- which turned
+    // every `git pull`, formatter run or `cp` into a mandatory re-Read, and
     // refused edits that were provably safe: the find string still matched
     // the CURRENT bytes uniquely, so there was no stale snapshot to apply
     // anything against.
     //
-    // The protection the old check was reaching for is already here and is
-    // stronger: the find/replace below runs against the file as it is on
-    // disk right now, and the uniqueness gate refuses an ambiguous match.
-    // What staleness adds is not a veto but context -- so the outcome says
-    // the file carries other changes (and an unmatched or ambiguous find
-    // string blames the external change, which is nearly always the cause).
+    // What makes that safe is that the find/replace below runs against the
+    // file as it is on disk right now, and the uniqueness gate refuses an
+    // ambiguous match. Note the asymmetry with Write, which still refuses
+    // outright (`error.WriteStaleMtime`): a Write's payload was composed
+    // against the stale version and replaces the whole file, so applying it
+    // would silently drop the external change. An Edit's anchor is checked
+    // against the current bytes, so it cannot.
+    //
+    // Staleness therefore adds context rather than a veto -- the outcome says
+    // the file carries other changes, and an unmatched or ambiguous find
+    // string blames the external change, which is nearly always the cause.
+    // `ZCODE_STRICT_EDIT_FRESHNESS=1` opts back in to the veto.
     const changed_on_disk = !readBeforeEditSkipEnvSet() and trackerIsFresh(abs) == .stale;
+    if (changed_on_disk and strictEditFreshnessEnvSet()) {
+        return std.fmt.allocPrint(
+            allocator,
+            "edit failed: file '{s}' was modified externally after you Read it, and ZCODE_STRICT_EDIT_FRESHNESS is set. Call Read('{s}') again to observe the current contents before editing.",
+            .{ path, path },
+        );
+    }
 
     const original = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(original);
@@ -2088,8 +2121,16 @@ pub fn multiEdit(
     // still be edited when each old_string matches the current content
     // exactly and unambiguously. The per-edit uniqueness gate below enforces
     // that against the file as it is right now, so staleness is reported,
-    // not vetoed. See the long comment in `edit`.
+    // not vetoed, unless `ZCODE_STRICT_EDIT_FRESHNESS` opts back in. See the
+    // long comment in `edit`.
     const changed_on_disk = !readBeforeEditSkipEnvSet() and trackerIsFresh(abs) == .stale;
+    if (changed_on_disk and strictEditFreshnessEnvSet()) {
+        return std.fmt.allocPrint(
+            allocator,
+            "multi_edit failed: file '{s}' was modified externally after you Read it, and ZCODE_STRICT_EDIT_FRESHNESS is set. Call Read('{s}') again to observe the current contents before editing.",
+            .{ path, path },
+        );
+    }
 
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, edits_json, .{}) catch {
         return std.fmt.allocPrint(
@@ -2895,12 +2936,13 @@ test "multiEdit rejects directory target with a Glob-style hint" {
 }
 
 test "edit still applies after the file changed on disk, and keeps the other change" {
-    // Documented: "A file that changed on disk after Claude last read it can
-    // still be edited when old_string matches the current content exactly
-    // and unambiguously." The previous behaviour -- refuse outright, before
-    // even opening the file -- turned every `git pull` or formatter run into
-    // a mandatory re-Read, including when the find string provably still
-    // matched the current bytes uniquely.
+    // Documented rule, pinned by bench scenario
+    // `edit-after-file-changed-on-disk`: a file that changed on disk after it
+    // was last Read can still be edited when the find string matches the
+    // current contents exactly and unambiguously. The previous behaviour --
+    // refuse outright, before even opening the file -- turned every
+    // `git pull` or formatter run into a mandatory re-Read, including when
+    // the find string provably still matched the current bytes uniquely.
     if (builtin.os.tag == .windows) return;
 
     resetReadTrackerForTesting();
@@ -2936,6 +2978,55 @@ test "edit still applies after the file changed on disk, and keeps the other cha
     const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(1024));
     defer testing.allocator.free(on_disk);
     try testing.expectEqualStrings("LINE ONE\nline two\nline three\n", on_disk);
+}
+
+test "ZCODE_STRICT_EDIT_FRESHNESS vetoes an edit after the file changed on disk" {
+    // The relaxed default is the documented behaviour, but a caller who
+    // would rather be interrupted than have an edit land alongside somebody
+    // else's change can still get the old veto back -- for Edit and for
+    // MultiEdit, and without writing anything.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    const env = @import("../core/env.zig");
+    try env.setOverride("ZCODE_STRICT_EDIT_FRESHNESS", "1");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "doc.txt", .data = "line one\nline two\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const read_result = try readRange(testing.allocator, cwd, "doc.txt", 4096, 0, 0);
+    testing.allocator.free(read_result);
+
+    clock.sleepNanos(20 * std.time.ns_per_ms);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "doc.txt", .data = "line one\nline two\nline three\n" });
+
+    const result = try edit(testing.allocator, cwd, "doc.txt", "line one", "LINE ONE", false);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "modified externally") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "ZCODE_STRICT_EDIT_FRESHNESS") != null);
+
+    const multi = try multiEdit(
+        testing.allocator,
+        cwd,
+        "doc.txt",
+        "[{\"old_string\":\"line one\",\"new_string\":\"LINE ONE\"}]",
+    );
+    defer testing.allocator.free(multi);
+    try testing.expect(std.mem.indexOf(u8, multi, "modified externally") != null);
+
+    // Nothing was written by either call.
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "doc.txt");
+    defer testing.allocator.free(abs);
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(1024));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("line one\nline two\nline three\n", on_disk);
 }
 
 test "edit refuses when the on-disk change removed the find string" {

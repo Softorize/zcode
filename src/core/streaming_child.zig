@@ -145,12 +145,20 @@ fn signalGroup(pid: std.posix.pid_t, sig: std.posix.SIG) void {
 /// load plus `kill` is async-signal-safe.
 pub var active_pgid: std.atomic.Value(i32) = std.atomic.Value(i32).init(0);
 
-/// Terminate the group recorded in `active_pgid`, if any. Safe from a signal
-/// handler and a no-op when nothing is running.
+/// Terminate the group recorded in `active_pgid` AND every group that was
+/// moved to the background at its timeout. Safe from a signal handler and a
+/// no-op when nothing is running.
+///
+/// The detached groups belong here because this runs on the way out of the
+/// process: a child we moved along instead of stopping is still ours, and
+/// leaving it behind when zcode exits is exactly the orphaned `npm run dev`
+/// this module exists to avoid. `active_pgid` is already cleared by the time
+/// `run` returns a detached child, so without the second half a Ctrl+C after
+/// a timeout reached nothing at all.
 pub fn killActiveGroup() void {
     const pid = active_pgid.load(.acquire);
-    if (pid <= 0) return;
-    signalGroup(@intCast(pid), std.posix.SIG.TERM);
+    if (pid > 0) signalGroup(@intCast(pid), std.posix.SIG.TERM);
+    killDetachedGroups();
 }
 
 // --- Detached children -----------------------------------------------------
@@ -164,22 +172,78 @@ pub fn killActiveGroup() void {
 // `live` is the count of reapers that have not finished. `awaitDetached`
 // polls it, which is how a one-shot run stays open until the command it
 // moved along has actually exited.
+//
+// Each detached child also records its process group in `detached_pgids`, so
+// `killActiveGroup` (the signal-handler exit path) and `terminateDetached`
+// (session end) can still reach it -- a backgrounded child has no other
+// handle. The slot table doubles as the cap: a reaper costs an OS thread for
+// as long as the child lives, so once `max_detached` are in flight the next
+// timeout falls back to stopping the command instead.
+
+/// How many commands may sit in the background at once. Past this a timeout
+/// terminates as it always did, rather than spending an unbounded number of
+/// threads on children nobody is waiting for.
+pub const max_detached = 8;
 
 var detached_live: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var detached_pgids: [max_detached]std.atomic.Value(i32) = @splat(std.atomic.Value(i32).init(0));
 
 /// Number of detached children still running. 0 means nothing is pending.
 pub fn detachedCount() u32 {
     return detached_live.load(.acquire);
 }
 
+/// Claim a slot for `pid`, or null when every slot is taken.
+fn reserveDetachedSlot(pid: std.posix.pid_t) ?usize {
+    for (&detached_pgids, 0..) |*slot, idx| {
+        if (slot.cmpxchgStrong(0, @intCast(pid), .acq_rel, .acquire) == null) return idx;
+    }
+    return null;
+}
+
+fn releaseDetachedSlot(pid: std.posix.pid_t) void {
+    for (&detached_pgids) |*slot| {
+        if (slot.load(.acquire) == @as(i32, @intCast(pid))) {
+            slot.store(0, .release);
+            return;
+        }
+    }
+}
+
+/// SIGTERM every group still in the background. Async-signal-safe (atomic
+/// loads plus `kill`), and a no-op when nothing was moved.
+pub fn killDetachedGroups() void {
+    for (&detached_pgids) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid > 0) signalGroup(@intCast(pid), std.posix.SIG.TERM);
+    }
+}
+
+/// End-of-session cleanup: stop every command still in the background and
+/// give the reapers a moment to collect them.
+///
+/// An interactive session is the case `awaitDetached` cannot serve -- there
+/// is nobody left to wait for a server that never exits -- so the honest
+/// thing when the session ends is to take the children with it rather than
+/// leave processes behind that the user has no handle on.
+pub fn terminateDetached() void {
+    if (detachedCount() == 0) return;
+    killDetachedGroups();
+    _ = awaitDetached(2 * std.time.ns_per_s);
+}
+
 const ReapCtx = struct {
     allocator: std.mem.Allocator,
     child: std.process.Child,
+    /// The child's pid, kept separately because `wait` clears `child.id` --
+    /// so reading it back afterwards would never free the registry slot.
+    pgid: std.posix.pid_t,
 };
 
 fn reapDetached(ctx: *ReapCtx) void {
     defer {
         const allocator = ctx.allocator;
+        releaseDetachedSlot(ctx.pgid);
         allocator.destroy(ctx);
         _ = detached_live.fetchSub(1, .release);
     }
@@ -308,9 +372,15 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
     // thread instead of killing it. The partial output captured so far is
     // still returned -- it is what the model is told about the command it
     // started -- but the command itself carries on.
-    if (outcome == .timed_out and opts.timeout_action == .detach and child.id != null) {
+    //
+    // A full slot table means `max_detached` commands are already in the
+    // background: fall through and stop this one, so the thread and process
+    // cost of "moved to the background" stays bounded.
+    if (outcome == .timed_out and opts.timeout_action == .detach and child.id != null and
+        reserveDetachedSlot(child.id.?) != null)
+    {
         const ctx = try allocator.create(ReapCtx);
-        ctx.* = .{ .allocator = allocator, .child = child };
+        ctx.* = .{ .allocator = allocator, .child = child, .pgid = child.id.? };
         _ = detached_live.fetchAdd(1, .release);
         if (std.Thread.spawn(.{}, reapDetached, .{ctx})) |thread| {
             thread.detach();
@@ -327,6 +397,7 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
             // No thread to hand it to: undo the bookkeeping and fall through
             // to the terminate path rather than leaking an undrained child.
             _ = detached_live.fetchSub(1, .release);
+            releaseDetachedSlot(child.id.?);
             allocator.destroy(ctx);
         }
     }
@@ -478,6 +549,72 @@ test "a timeout under .detach keeps the child running instead of stopping it" {
     try testing.expectEqual(@as(u32, 0), detachedCount());
     const moved_exists = if (tmp.dir.access(rt.io, "moved.txt", .{})) |_| true else |_| false;
     try testing.expect(moved_exists);
+}
+
+test "a detached child stays reachable from the exit path, and is stopped there" {
+    // A child moved to the background has no task id and no handle of its
+    // own, so `active_pgid` -- already cleared by the time `run` returns --
+    // was the only way to reach it, and a Ctrl+C or a session end after a
+    // timeout reached nothing at all. The slot registry is what fixes that:
+    // the group is still addressable, and `terminateDetached` takes it down
+    // instead of leaving an orphan behind when zcode exits.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const marker = try std.fs.path.join(testing.allocator, &.{ dir, "orphan.txt" });
+    defer testing.allocator.free(marker);
+    const script = try std.fmt.allocPrint(
+        testing.allocator,
+        "echo started; sleep 10; echo orphan > {s}",
+        .{marker},
+    );
+    defer testing.allocator.free(script);
+
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", script },
+        .timeout_ns = 150 * std.time.ns_per_ms,
+        .timeout_action = .detach,
+    });
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.detached);
+    try testing.expectEqual(@as(u32, 1), detachedCount());
+
+    // `active_pgid` is cleared on the way out of `run`, so the group is only
+    // reachable through the detached registry.
+    try testing.expectEqual(@as(i32, 0), active_pgid.load(.acquire));
+
+    // The session ends: the child goes with it rather than outliving zcode.
+    terminateDetached();
+    try testing.expectEqual(@as(u32, 0), detachedCount());
+    const wrote_marker = if (tmp.dir.access(rt.io, "orphan.txt", .{})) |_| true else |_| false;
+    try testing.expect(!wrote_marker);
+}
+
+test "detached children are capped, and the cap falls back to stopping the command" {
+    // A reaper costs an OS thread for as long as its child lives, so "moved
+    // to the background" cannot be unbounded. With every slot taken, the
+    // next timeout terminates as it always did.
+    var taken: usize = 0;
+    while (taken < max_detached) : (taken += 1) {
+        try testing.expect(reserveDetachedSlot(@intCast(9_000_000 + taken)) != null);
+    }
+    try testing.expect(reserveDetachedSlot(9_999_999) == null);
+
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", "echo started; sleep 10" },
+        .timeout_ns = 150 * std.time.ns_per_ms,
+        .timeout_action = .detach,
+    });
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(Outcome.timed_out, result.outcome);
+    try testing.expect(!result.detached);
+
+    taken = 0;
+    while (taken < max_detached) : (taken += 1) releaseDetachedSlot(@intCast(9_000_000 + taken));
+    try testing.expect(reserveDetachedSlot(1) != null);
+    releaseDetachedSlot(1);
 }
 
 test "a timeout under .terminate still stops the child" {

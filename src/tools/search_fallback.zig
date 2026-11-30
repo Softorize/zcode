@@ -553,11 +553,10 @@ pub const GrepRequest = struct {
     before_lines: usize = 0,
     after_lines: usize = 0,
     output_mode: OutputMode = .content,
-    /// Skip files git ignores, which is what ripgrep does by default and
-    /// what the docs promise of Grep ("Grep respects .gitignore, so
-    /// gitignored files are skipped"). Glob is documented NOT to, which is
-    /// the one place the two tools are meant to differ, so the flag lives
-    /// here and `globFiles` has no equivalent.
+    /// Skip files git ignores, which is what ripgrep does by default and what
+    /// Grep is documented to do. Glob is documented NOT to, which is the one
+    /// place the two tools are meant to differ, so the flag lives here and
+    /// `globFiles` has no equivalent.
     respect_gitignore: bool = true,
     /// Where to ask git about ignore rules. Empty means `root_abs`; the
     /// caller passes its cwd when the search root is a file or a
@@ -1061,9 +1060,9 @@ test "grepContent refuses an unsupported pattern rather than answering wrongly" 
 }
 
 test "globMatchBraces expands alternation the way ripgrep's -g does" {
-    // Documented Glob behaviour: "*.{json,yaml} matches .json and .yaml
-    // files". ripgrep understands braces natively; the builtin engine
-    // matched the literal name and answered "no matches found".
+    // Documented Glob behaviour: `*.{json,yaml}` matches both extensions.
+    // ripgrep understands braces natively; the builtin engine matched the
+    // literal name and answered "no matches found".
     try testing.expect(globMatchBraces("*.{json,yaml}", "./config.json"));
     try testing.expect(globMatchBraces("*.{json,yaml}", "./config.yaml"));
     try testing.expect(!globMatchBraces("*.{json,yaml}", "./config.toml"));
@@ -1105,8 +1104,8 @@ test "globFiles matches both alternatives of a brace pattern" {
 }
 
 test "grepContent matches across a line break when multiline is set" {
-    // Documented: "By default, patterns match within a single line. Claude
-    // can set multiline: true to match across line boundaries." The
+    // Documented behaviour: patterns match within a single line by default,
+    // and `multiline: true` lets them match across line boundaries. The
     // line-by-line loop could not do this by construction -- it never hands
     // the engine a subject containing a newline -- so `multiline: true`
     // silently found nothing.
@@ -1157,10 +1156,9 @@ test "grepContent matches across a line break when multiline is set" {
 }
 
 test "grepContent skips a gitignored file but Glob does not" {
-    // Documented: "Grep respects .gitignore, so gitignored files are
-    // skipped" -- while Glob is documented NOT to. This is the one place
-    // the two tools are meant to differ, and the builtin engine had them
-    // behaving identically.
+    // Documented behaviour: Grep skips gitignored files, while Glob is
+    // documented NOT to. This is the one place the two tools are meant to
+    // differ, and the builtin engine had them behaving identically.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     var tmp = testing.tmpDir(.{});

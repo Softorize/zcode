@@ -8,13 +8,13 @@ const file_tool = @import("file.zig");
 /// Jupyter notebook edit modes. Ports the `edit_mode` field from
 /// claude-code-main/src/tools/NotebookEditTool/NotebookEditTool.ts.
 ///
-///   append   -- zcode-native default: add a new cell at the end
-///               of the notebook. cell_number is ignored. Back
-///               compat with the old single-mode signature.
-///   replace  -- reference default: replace the cell at
-///               cell_number with the new source.
-///   insert   -- insert a new cell at index cell_number, pushing
-///               later cells down.
+///   append   -- add a new cell at the end of the notebook.
+///               cell_number is ignored. Back compat with the
+///               old single-mode signature.
+///   replace  -- the default: replace the cell at cell_number
+///               with the new source, clearing its outputs.
+///   insert   -- insert a new cell AFTER the cell cell_number
+///               names, pushing the cells after it down.
 ///   delete   -- delete the cell at cell_number.
 pub const EditMode = enum {
     append,
@@ -22,18 +22,24 @@ pub const EditMode = enum {
     insert,
     delete,
 
-    /// The documented default is `replace` ("replace: overwrite the cell's
-    /// source. This is the default."), not `append`.
+    /// The documented default is `replace` -- overwrite the named cell's
+    /// source -- not `append`.
     ///
     /// zcode defaulted to `append`, which is the one mode that ignores the
-    /// cell target entirely -- so `NotebookEdit(cell_id, new_source)` with
-    /// no `edit_mode`, exactly the call a model trained on the reference
-    /// schema makes, quietly added a cell at the end and left the cell the
-    /// model meant to rewrite untouched, outputs and execution count and
+    /// cell target entirely, so `NotebookEdit(cell_id, new_source)` with no
+    /// `edit_mode` quietly added a cell at the end and left the cell the
+    /// caller meant to rewrite untouched, outputs and execution count and
     /// all. The call reported success, so nothing pointed at the mistake.
     pub const default: EditMode = .replace;
 
-    pub fn parse(raw: ?[]const u8) EditMode {
+    /// Resolve an `edit_mode` argument.
+    ///
+    /// A missing or blank value takes `default`. An unrecognised value is
+    /// `null`, NOT the default: with a destructive default, silently
+    /// accepting `edit_mode="apend"` would overwrite the named cell --
+    /// dropping its outputs and execution count -- for what is plainly a
+    /// typo. The caller turns `null` into a diagnostic and writes nothing.
+    pub fn parse(raw: ?[]const u8) ?EditMode {
         const name = raw orelse return default;
         const trimmed = std.mem.trim(u8, name, " \t\r\n");
         if (trimmed.len == 0) return default;
@@ -43,8 +49,11 @@ pub const EditMode = enum {
         if (std.ascii.eqlIgnoreCase(trimmed, "remove")) return .delete;
         if (std.ascii.eqlIgnoreCase(trimmed, "append")) return .append;
         if (std.ascii.eqlIgnoreCase(trimmed, "add")) return .append;
-        return default;
+        return null;
     }
+
+    /// The accepted spellings, for the refusal message.
+    pub const accepted_spellings = "replace, insert, delete (or remove), append (or add)";
 };
 
 /// Which cell an edit targets.
@@ -478,11 +487,12 @@ fn applyIndexedEdit(
             }
         },
         .insert => {
-            // Documented: "insert: add a new cell AFTER the target". The old
-            // loop put it before, so `insert(cell_id="cell-two")` landed the
-            // new cell between cell-one and cell-two -- the wrong side of
-            // the cell the model named, and silently so, because the result
-            // line only said "inserted cell at N".
+            // Documented behaviour: insert adds a new cell AFTER the
+            // target. The old loop put it before, so
+            // `insert(cell_id="cell-two")` landed the new cell between
+            // cell-one and cell-two -- the wrong side of the cell the model
+            // named, and silently so, because the result line only said
+            // "inserted cell at N".
             //
             // `cell_number == existing_cells.len` still means "append",
             // which is what the bounds check above admits one past the end
@@ -828,12 +838,12 @@ test "appendNotebookCell survives metadata containing cells string" {
     try testing.expect(std.mem.indexOf(u8, result, "this contains cells text") != null);
 }
 
-test "EditMode.parse accepts reference keywords and synonyms" {
-    // Documented: "replace: overwrite the cell's source. This is the
-    // default." An omitted, empty or unrecognised edit_mode must NOT fall
-    // through to `append`, the one mode that ignores the cell target --
-    // which turned the reference's own `NotebookEdit(cell_id, new_source)`
-    // call into "add a cell at the end and leave the target alone".
+test "EditMode.parse takes the documented default but refuses a typo" {
+    // Documented behaviour: `replace` -- overwrite the named cell's source --
+    // is the default. An omitted or empty edit_mode must NOT fall through to
+    // `append`, the one mode that ignores the cell target, which turned
+    // `NotebookEdit(cell_id, new_source)` into "add a cell at the end and
+    // leave the target alone".
     try testing.expectEqual(EditMode.replace, EditMode.parse(null));
     try testing.expectEqual(EditMode.replace, EditMode.parse(""));
     try testing.expectEqual(EditMode.replace, EditMode.default);
@@ -844,7 +854,11 @@ test "EditMode.parse accepts reference keywords and synonyms" {
     try testing.expectEqual(EditMode.insert, EditMode.parse("insert"));
     try testing.expectEqual(EditMode.delete, EditMode.parse("delete"));
     try testing.expectEqual(EditMode.delete, EditMode.parse("remove"));
-    try testing.expectEqual(EditMode.replace, EditMode.parse("bogus-mode"));
+    // A typo must NOT resolve to the destructive default: `apend` with a
+    // cell_id would otherwise overwrite that cell and drop its outputs.
+    try testing.expectEqual(@as(?EditMode, null), EditMode.parse("bogus-mode"));
+    try testing.expectEqual(@as(?EditMode, null), EditMode.parse("apend"));
+    try testing.expectEqual(@as(?EditMode, null), EditMode.parse("overwrite"));
 }
 
 test "applyIndexedEdit replace overwrites the target cell" {
@@ -868,9 +882,9 @@ test "applyIndexedEdit replace overwrites the target cell" {
 }
 
 test "applyIndexedEdit insert puts the new cell AFTER the target" {
-    // Documented: "insert: add a new cell after the target". Inserting at
-    // index 0 of [A, B] must give [A, NEW, B] -- not [NEW, A, B], which is
-    // the wrong side of the cell the caller named.
+    // Documented behaviour: insert adds a new cell after the target.
+    // Inserting at index 0 of [A, B] must give [A, NEW, B] -- not
+    // [NEW, A, B], which is the wrong side of the cell the caller named.
     const alloc = testing.allocator;
     const notebook =
         \\{
