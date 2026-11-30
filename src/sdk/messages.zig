@@ -49,6 +49,7 @@ pub const InitInfo = output.InitInfo;
 pub const McpServerInfo = output.McpServerInfo;
 pub const McpServerErrorInfo = output.McpServerErrorInfo;
 pub const PluginInfo = output.PluginInfo;
+pub const PluginErrorInfo = output.PluginErrorInfo;
 pub const ContentBlock = output.ContentBlock;
 pub const ToolUseBlock = output.ToolUseBlock;
 pub const AssistantMessage = output.AssistantMessage;
@@ -62,6 +63,8 @@ pub const streamInitAndResult = output.streamInitAndResult;
 // sdk-headless-12: partial-message / hook-event / user-replay serializers.
 pub const serializeStreamEvent = output.serializeStreamEvent;
 pub const serializeHookEventSystem = output.serializeHookEventSystem;
+pub const ApiRetryInfo = output.ApiRetryInfo;
+pub const serializeApiRetry = output.serializeApiRetry;
 pub const serializeUserReplay = output.serializeUserReplay;
 
 /// sdk-headless-12 (`--include-hook-events`): serialize a hook-lifecycle
@@ -184,6 +187,7 @@ pub const InitInputs = struct {
     slash_commands: []const []const u8 = &.{},
     skills: []const []const u8 = &.{},
     plugins: []const PluginInfo = &.{},
+    plugin_errors: []const PluginErrorInfo = &.{},
     api_key_source: []const u8 = "none",
     output_style: []const u8 = "default",
     agents: []const []const u8 = &.{},
@@ -206,6 +210,7 @@ pub fn buildInit(inputs: InitInputs) InitInfo {
         .slash_commands = inputs.slash_commands,
         .skills = inputs.skills,
         .plugins = inputs.plugins,
+        .plugin_errors = inputs.plugin_errors,
         .api_key_source = inputs.api_key_source,
         .output_style = inputs.output_style,
         .agents = inputs.agents,

@@ -168,6 +168,31 @@ pub fn lastErrorStatus() u16 {
     return last_error_status;
 }
 
+/// HTTP status of the attempt that just finished -- reset to 0 at the top of
+/// every transport call and set again only when that call really saw a >= 400
+/// response. Deliberately NOT `last_error_status`, which is a whole-request
+/// stash kept for the SDK result envelope: a request whose first attempt got
+/// 529 and whose second died in curl would report the stale 529 as this
+/// attempt's status. The `api_retry` event's `error_status` is per attempt
+/// ("HTTP status code of the failed attempt, or `null` when the attempt got no
+/// HTTP response"), so it needs the narrower value. 0 = no HTTP response.
+var last_attempt_error_status: u16 = 0;
+
+fn beginAttempt() void {
+    last_attempt_error_status = 0;
+}
+
+pub fn lastAttemptErrorStatus() u16 {
+    return last_attempt_error_status;
+}
+
+/// Test-only seam, paired with `setLastErrorStatusForTest`: stash a per-attempt
+/// status as if a real >= 400 response had just set it, so a retry-event
+/// subscriber can be exercised without standing up curl and a live provider.
+pub fn setLastAttemptErrorStatusForTest(status: u16) void {
+    last_attempt_error_status = status;
+}
+
 /// Test-only seam, paired with `setLastErrorBodyForTest`.
 pub fn setLastErrorStatusForTest(status: u16) void {
     setLastErrorStatus(status);
@@ -189,6 +214,7 @@ fn clearLastErrorBody() void {
     last_error_body = "";
     last_error_body_alloc = null;
     last_error_status = 0;
+    last_attempt_error_status = 0;
 }
 
 /// Free the process-lifetime error-response stashes at shutdown. beginNewRequest
@@ -730,6 +756,10 @@ pub fn callHttpWithHeadersAndPolicy(
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.UrlPolicyDenied,
     }
 
+    // This attempt has not seen a response yet; the >= 400 branch below is the
+    // only thing that gives it a status.
+    beginAttempt();
+
     const method_name = switch (method) {
         .GET => "GET",
         .POST => "POST",
@@ -867,6 +897,7 @@ pub fn callHttpWithHeadersAndPolicy(
         // and the retry falls back to a default reduction window.
         setLastErrorBody(allocator, sanitized);
         setLastErrorStatus(parsed.status_code);
+        last_attempt_error_status = parsed.status_code;
         noteAuthFailure(parsed.status_code);
         const mapped = mapHttpStatusError(parsed.status_code, sanitized);
         allocator.free(payload);
@@ -933,6 +964,9 @@ pub fn callHttpStreamingWithPolicy(
     // request's frames: `agent_history.callWithAdapterOnce` reads the stash
     // right after streamLive returns and cannot tell the two apart.
     clearLastStreamRaw();
+
+    // Same per-attempt reset as the non-streaming path.
+    beginAttempt();
 
     // Write the request body, the URL and every header (Authorization / api-key
     // among them) to private 0600 tempfiles and hand curl a `-K` config, exactly
@@ -1165,6 +1199,7 @@ pub fn callHttpStreamingWithPolicy(
             setLastResponseHeaders(allocator, readAndParseHeaderDump(allocator, header_dump_path));
             setLastErrorBody(allocator, sanitized);
             setLastErrorStatus(e.status_code);
+            last_attempt_error_status = e.status_code;
             noteAuthFailure(e.status_code);
             return mapHttpStatusError(e.status_code, sanitized);
         },
@@ -1542,13 +1577,90 @@ pub fn globalRetryStatusCallback() ?RetryStatusCallback {
     return global_retry_status;
 }
 
+/// The structured facts behind one retry, for a consumer that needs the
+/// numbers rather than the interactive status line: the headless stream-json
+/// writer turns this into the documented `system`/`api_retry` event
+/// ("When an API request fails with a retryable error, Claude Code emits a
+/// `system/api_retry` event before retrying").
+///
+/// `max_retries` is NOT here: the retry budget is the caller's own
+/// `provider_retry_count`, which the subscriber already knows from config and
+/// which this seam would otherwise have to thread through all eight adapters'
+/// retry loops.
+pub const RetryEvent = struct {
+    /// 1-based attempt about to be retried, same numbering as the status line.
+    attempt: u32,
+    /// Backoff about to be slept, in milliseconds.
+    retry_delay_ms: u64,
+    /// HTTP status of the attempt that just failed, or 0 when that attempt got
+    /// no HTTP response at all (a curl/transport failure). 0 is reported as
+    /// `null` on the wire, never as a fabricated status.
+    error_status: u16,
+    /// The documented `api_retry` error category for `error_status`.
+    error_category: []const u8,
+};
+
+/// Sink for `RetryEvent`, a sibling of `RetryStatusCallback` rather than an
+/// extension of it: `agent_history.callWithAdapterOnce` overwrites the status
+/// slot with the live turn's spinner bridge and clears it afterwards, so a
+/// headless subscriber parked there would be evicted by the first turn. The
+/// two slots are independent and both are notified.
+pub const RetryEventCallback = struct {
+    ctx: ?*anyopaque = null,
+    on_retry: *const fn (ctx: ?*anyopaque, event: RetryEvent) void,
+};
+
+var global_retry_event: ?RetryEventCallback = null;
+
+pub fn setGlobalRetryEventCallback(cb: ?RetryEventCallback) void {
+    global_retry_event = cb;
+}
+
+pub fn globalRetryEventCallback() ?RetryEventCallback {
+    return global_retry_event;
+}
+
+/// Map the HTTP status of a failed attempt onto the documented `api_retry`
+/// `error` category. The categories are the published enum
+/// (`authentication_failed`, `billing_error`, `model_not_found`,
+/// `rate_limit`, `overloaded`, `invalid_request`, `server_error`,
+/// `unknown`, ...); the statuses they come from are this repo's own
+/// `mapHttpStatusError` table read back out. 0 means "no HTTP response", for
+/// which `unknown` is the honest answer rather than a guessed 5xx.
+pub fn retryErrorCategory(status: u16) []const u8 {
+    return switch (status) {
+        401, 403 => "authentication_failed",
+        402 => "billing_error",
+        404 => "model_not_found",
+        429 => "rate_limit",
+        503, 529 => "overloaded",
+        else => if (status >= 500)
+            "server_error"
+        else if (status >= 400)
+            "invalid_request"
+        else
+            "unknown",
+    };
+}
+
 /// Format and forward a retry-status line to the globally-registered sink,
-/// if any. A no-op (not even the `formatRetryStatus` call) when nothing is
+/// if any, and the same retry's structured facts to the retry-event sink, if
+/// any. A no-op (not even the `formatRetryStatus` call) when nothing is
 /// registered, so a headless/background retry costs nothing extra.
 pub fn notifyRetryStatus(delay_ms: u64, attempt: u32) void {
-    const cb = global_retry_status orelse return;
-    var buf: [96]u8 = undefined;
-    cb.notify(formatRetryStatus(&buf, delay_ms, attempt));
+    if (global_retry_status) |cb| {
+        var buf: [96]u8 = undefined;
+        cb.notify(formatRetryStatus(&buf, delay_ms, attempt));
+    }
+    if (global_retry_event) |cb| {
+        const status = lastAttemptErrorStatus();
+        cb.on_retry(cb.ctx, .{
+            .attempt = attempt,
+            .retry_delay_ms = delay_ms,
+            .error_status = status,
+            .error_category = retryErrorCategory(status),
+        });
+    }
 }
 
 pub fn callHttpWithResilience(
@@ -3031,6 +3143,83 @@ test "notifyRetryStatus is a no-op with no sink and forwards the formatted line 
     notifyRetryStatus(4_000, 3);
     try testing.expect(std.mem.indexOf(u8, Sink.got, "attempt 3") != null);
     try testing.expect(std.mem.indexOf(u8, Sink.got, "esc to interrupt") != null);
+}
+
+// The retry-event sink is what turns a retry into the documented
+// `system`/`api_retry` line. It has to be INDEPENDENT of the status sink,
+// because `agent_history` owns the status slot and clears it after every
+// interactive turn -- a headless subscriber parked there would be evicted.
+test "notifyRetryStatus drives the retry-event sink independently of the status sink" {
+    defer setGlobalRetryEventCallback(null);
+    defer setGlobalRetryStatusCallback(null);
+    const Sink = struct {
+        var calls: usize = 0;
+        var last: RetryEvent = undefined;
+
+        fn onRetry(ctx: ?*anyopaque, event: RetryEvent) void {
+            _ = ctx;
+            calls += 1;
+            last = event;
+        }
+    };
+    Sink.calls = 0;
+
+    // Nothing registered in either slot: still a no-op.
+    notifyRetryStatus(1_000, 1);
+    try testing.expectEqual(@as(usize, 0), Sink.calls);
+
+    // Only the EVENT sink registered -- no status sink, which is exactly the
+    // headless case, and the case that used to drop the notification.
+    setGlobalRetryEventCallback(.{ .ctx = null, .on_retry = Sink.onRetry });
+    try testing.expect(globalRetryEventCallback() != null);
+    try testing.expect(globalRetryStatusCallback() == null);
+
+    last_attempt_error_status = 529;
+    defer beginAttempt();
+    notifyRetryStatus(2_500, 2);
+    try testing.expectEqual(@as(usize, 1), Sink.calls);
+    try testing.expectEqual(@as(u32, 2), Sink.last.attempt);
+    try testing.expectEqual(@as(u64, 2_500), Sink.last.retry_delay_ms);
+    try testing.expectEqual(@as(u16, 529), Sink.last.error_status);
+    try testing.expectEqualStrings("overloaded", Sink.last.error_category);
+
+    // An attempt that got no HTTP response reports 0 ("null" on the wire) and
+    // the honest `unknown` category rather than a guessed 5xx.
+    last_attempt_error_status = 0;
+    notifyRetryStatus(100, 3);
+    try testing.expectEqual(@as(usize, 2), Sink.calls);
+    try testing.expectEqual(@as(u16, 0), Sink.last.error_status);
+    try testing.expectEqualStrings("unknown", Sink.last.error_category);
+}
+
+test "retryErrorCategory maps each retryable status onto a documented category" {
+    try testing.expectEqualStrings("unknown", retryErrorCategory(0));
+    try testing.expectEqualStrings("authentication_failed", retryErrorCategory(401));
+    try testing.expectEqualStrings("authentication_failed", retryErrorCategory(403));
+    try testing.expectEqualStrings("billing_error", retryErrorCategory(402));
+    try testing.expectEqualStrings("model_not_found", retryErrorCategory(404));
+    try testing.expectEqualStrings("invalid_request", retryErrorCategory(400));
+    try testing.expectEqualStrings("invalid_request", retryErrorCategory(422));
+    try testing.expectEqualStrings("rate_limit", retryErrorCategory(429));
+    try testing.expectEqualStrings("overloaded", retryErrorCategory(503));
+    try testing.expectEqualStrings("overloaded", retryErrorCategory(529));
+    try testing.expectEqualStrings("server_error", retryErrorCategory(500));
+    try testing.expectEqualStrings("server_error", retryErrorCategory(502));
+}
+
+// The per-attempt stash must not inherit the whole-request one: a request
+// whose first attempt was a 529 and whose second died in curl would otherwise
+// report the stale 529 as the second attempt's `error_status`.
+test "lastAttemptErrorStatus is per attempt, not per request" {
+    defer clearLastErrorBody();
+    setLastErrorStatusForTest(529);
+    last_attempt_error_status = 529;
+    try testing.expectEqual(@as(u16, 529), lastAttemptErrorStatus());
+
+    beginAttempt();
+    try testing.expectEqual(@as(u16, 0), lastAttemptErrorStatus());
+    // The request-scoped stash the SDK result envelope reads is untouched.
+    try testing.expectEqual(@as(u16, 529), lastErrorStatus());
 }
 
 test "describeProviderError surfaces actionable text for RequestTooLarge" {

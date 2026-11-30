@@ -401,6 +401,24 @@ pub const PluginInfo = struct {
     version: []const u8 = "",
 };
 
+/// One entry in `system:init.plugin_errors`: a plugin that failed to load.
+/// Documented as "plugin load-time errors, each with `plugin`, `type`, and
+/// `message`. Includes unsatisfied dependency versions and `--plugin-dir`
+/// load failures such as a missing path or invalid archive. The key is
+/// omitted when there are no errors" -- the same "omitted when empty" rule
+/// `mcp_server_errors` already follows, and for the same reason: it is what
+/// lets a CI gate fail on a non-empty array.
+///
+/// `path` carries the resolved absolute path of the `--plugin-dir` entry that
+/// failed ("Use it to tell which of several `--plugin-dir` values failed");
+/// optional in the reference, so it is omitted when empty.
+pub const PluginErrorInfo = struct {
+    plugin: []const u8,
+    type: []const u8,
+    message: []const u8 = "",
+    path: []const u8 = "",
+};
+
 /// The data behind a `system:init` message emitted at session start.
 pub const InitInfo = struct {
     session_id: []const u8 = "",
@@ -422,6 +440,9 @@ pub const InitInfo = struct {
     /// Installed plugins as {name, path, source?, version?} objects
     /// (headless-sdk-10). An object array, not a bare string array.
     plugins: []const PluginInfo = &.{},
+    /// Plugins that failed to load. Emitted ONLY when non-empty: "the key is
+    /// omitted when there are no errors".
+    plugin_errors: []const PluginErrorInfo = &.{},
     /// Credential source for the active session (headless-sdk-03). One of the
     /// reference's 9 enum values: ANTHROPIC_API_KEY, apiKeyHelper,
     /// "/login managed key", none, user, project, org, temporary, oauth.
@@ -471,6 +492,7 @@ pub fn serializeInit(allocator: std.mem.Allocator, info: InitInfo) ![]u8 {
     try writeStringArray(w, "slash_commands", info.slash_commands);
     try writeStringArray(w, "skills", info.skills);
     try writePluginArray(w, info.plugins);
+    try writePluginErrorArray(w, info.plugin_errors);
     try writeStringArray(w, "agents", info.agents);
     try writeStringArray(w, "betas", info.betas);
 
@@ -537,6 +559,29 @@ fn writePluginArray(w: *std.Io.Writer, plugins: []const PluginInfo) !void {
         if (p.version.len > 0) {
             try w.writeAll(",\"version\":");
             try writeJsonString(w, p.version);
+        }
+        try w.writeAll("}");
+    }
+    try w.writeAll("]");
+}
+
+/// Write `,"plugin_errors":[{"plugin":...,"type":...,"message":...[,"path":
+/// ...]},...]`, or nothing at all when the list is empty -- the documented
+/// "omitted when there are no errors" rule, same as `mcp_server_errors`.
+fn writePluginErrorArray(w: *std.Io.Writer, errors: []const PluginErrorInfo) !void {
+    if (errors.len == 0) return;
+    try w.writeAll(",\"plugin_errors\":[");
+    for (errors, 0..) |e, idx| {
+        if (idx != 0) try w.writeAll(",");
+        try w.writeAll("{\"plugin\":");
+        try writeJsonString(w, e.plugin);
+        try w.writeAll(",\"type\":");
+        try writeJsonString(w, e.type);
+        try w.writeAll(",\"message\":");
+        try writeJsonString(w, e.message);
+        if (e.path.len > 0) {
+            try w.writeAll(",\"path\":");
+            try writeJsonString(w, e.path);
         }
         try w.writeAll("}");
     }
@@ -838,6 +883,69 @@ pub fn serializeHookEventSystem(
         try w.writeAll(",\"session_id\":");
         try writeJsonString(w, session_id);
     }
+    try w.writeAll("}");
+
+    try out.append('\n');
+    return finalizeNdjson(allocator, out.items());
+}
+
+/// The data behind one `system`/`api_retry` event: "When an API request fails
+/// with a retryable error, Claude Code emits a `system/api_retry` event before
+/// retrying ... You can use the event to show retry progress in your own
+/// interface."
+pub const ApiRetryInfo = struct {
+    /// Current attempt number, starting at 1.
+    attempt: u32 = 1,
+    /// Total retries permitted for this failure's cause, i.e. the provider's
+    /// configured retry budget (`provider_retry_count`).
+    max_retries: u32 = 0,
+    /// Milliseconds until the next attempt.
+    retry_delay_ms: u64 = 0,
+    /// HTTP status of the failed attempt. 0 means the attempt got no HTTP
+    /// response from the API, which is written as `null` -- the documented
+    /// value for that case, never a made-up status.
+    error_status: u16 = 0,
+    /// The documented error category (`rate_limit`, `overloaded`,
+    /// `server_error`, ...). `providers/common.retryErrorCategory` derives it
+    /// from `error_status`.
+    error_category: []const u8 = "unknown",
+    session_id: []const u8 = "",
+    uuid: []const u8 = "",
+};
+
+/// Serialize a `system`/`api_retry` message to a single newline-terminated
+/// NDJSON line. Caller owns the returned slice.
+///
+/// `no_response` is deliberately absent: it is optional in the reference and
+/// reports the no-response-headers-in-time case with timings zcode's
+/// curl-backed transport does not separate from any other transport failure,
+/// so an attempt that got no HTTP response is reported honestly as
+/// `error_status: null` rather than with fabricated `waited_ms` numbers.
+pub fn serializeApiRetry(allocator: std.mem.Allocator, info: ApiRetryInfo) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"type\":\"system\",\"subtype\":\"api_retry\",\"attempt\":");
+    try w.print("{d}", .{info.attempt});
+    try w.writeAll(",\"max_retries\":");
+    try w.print("{d}", .{info.max_retries});
+    try w.writeAll(",\"retry_delay_ms\":");
+    try w.print("{d}", .{info.retry_delay_ms});
+    try w.writeAll(",\"error_status\":");
+    if (info.error_status == 0) {
+        try w.writeAll("null");
+    } else {
+        try w.print("{d}", .{info.error_status});
+    }
+    try w.writeAll(",\"error\":");
+    try writeJsonString(w, info.error_category);
+    if (info.session_id.len > 0) {
+        try w.writeAll(",\"session_id\":");
+        try writeJsonString(w, info.session_id);
+    }
+    try w.writeAll(",\"uuid\":");
+    try writeJsonString(w, info.uuid);
     try w.writeAll("}");
 
     try out.append('\n');
@@ -1763,4 +1871,98 @@ test "serializeAuthStatus: carries an error message when set" {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("token exchange failed", parsed.value.object.get("error").?.string);
+}
+
+test "serializeApiRetry: the documented system/api_retry shape" {
+    const allocator = testing.allocator;
+    const line = try serializeApiRetry(allocator, .{
+        .attempt = 2,
+        .max_retries = 3,
+        .retry_delay_ms = 1_500,
+        .error_status = 529,
+        .error_category = "overloaded",
+        .session_id = "sess-r",
+        .uuid = "u-r",
+    });
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("system", obj.get("type").?.string);
+    try testing.expectEqualStrings("api_retry", obj.get("subtype").?.string);
+    try testing.expectEqual(@as(i64, 2), obj.get("attempt").?.integer);
+    try testing.expectEqual(@as(i64, 3), obj.get("max_retries").?.integer);
+    try testing.expectEqual(@as(i64, 1_500), obj.get("retry_delay_ms").?.integer);
+    try testing.expectEqual(@as(i64, 529), obj.get("error_status").?.integer);
+    try testing.expectEqualStrings("overloaded", obj.get("error").?.string);
+    try testing.expectEqualStrings("sess-r", obj.get("session_id").?.string);
+    try testing.expectEqualStrings("u-r", obj.get("uuid").?.string);
+}
+
+test "serializeApiRetry: an attempt with no HTTP response reports error_status null" {
+    const allocator = testing.allocator;
+    const line = try serializeApiRetry(allocator, .{
+        .attempt = 1,
+        .max_retries = 2,
+        .retry_delay_ms = 100,
+        .error_status = 0,
+        .error_category = "unknown",
+        .uuid = "u-r2",
+    });
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expect(obj.get("error_status").? == .null);
+    try testing.expectEqualStrings("unknown", obj.get("error").?.string);
+    // session_id is the only optional key; absent rather than empty.
+    try testing.expect(obj.get("session_id") == null);
+}
+
+test "serializeInit: plugin_errors carries plugin/type/message/path when a plugin fails to load" {
+    const allocator = testing.allocator;
+    const errors = [_]PluginErrorInfo{.{
+        .plugin = "no-such-plugin-dir",
+        .type = "missing_path",
+        .message = "plugin directory does not exist",
+        .path = "/tmp/no-such-plugin-dir",
+    }};
+    const line = try serializeInit(allocator, .{
+        .session_id = "sess-p",
+        .model = "m",
+        .plugin_errors = &errors,
+        .uuid = "u-p",
+    });
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.object.get("plugin_errors").?.array;
+    try testing.expectEqual(@as(usize, 1), arr.items.len);
+    const first = arr.items[0].object;
+    try testing.expectEqualStrings("no-such-plugin-dir", first.get("plugin").?.string);
+    try testing.expectEqualStrings("missing_path", first.get("type").?.string);
+    try testing.expectEqualStrings("plugin directory does not exist", first.get("message").?.string);
+    try testing.expectEqualStrings("/tmp/no-such-plugin-dir", first.get("path").?.string);
+}
+
+// "The key is omitted when there are no errors" -- a CI gate tests for the
+// key's presence, so an always-emitted empty array would make it fire on
+// every clean run.
+test "serializeInit: plugin_errors is omitted entirely when nothing failed, and path is omitted when unknown" {
+    const allocator = testing.allocator;
+    const clean = try serializeInit(allocator, .{ .model = "m", .uuid = "u" });
+    defer allocator.free(clean);
+    try testing.expect(std.mem.indexOf(u8, clean, "plugin_errors") == null);
+
+    const errors = [_]PluginErrorInfo{.{ .plugin = "dep", .type = "unsatisfied_dependency" }};
+    const line = try serializeInit(allocator, .{ .model = "m", .uuid = "u", .plugin_errors = &errors });
+    defer allocator.free(line);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const first = parsed.value.object.get("plugin_errors").?.array.items[0].object;
+    try testing.expectEqualStrings("", first.get("message").?.string);
+    try testing.expect(first.get("path") == null);
 }
