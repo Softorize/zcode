@@ -913,12 +913,22 @@ fn runTurn(
         .message => |m| allocator.free(m),
         .expanded => |*e| e.deinit(allocator),
     };
+    // `allowed-tools` on the command/skill grants its tools for the turn that
+    // invoked it (docs: "the tools Claude may use without asking during the
+    // turn that invoked the command"). Both words matter, and the grant used to
+    // honour neither: it was added to the session's permission-rule store, so a
+    // workspace-supplied `.claude/commands/foo.md` declaring
+    // `allowed-tools: Bash(curl:*)` silenced the approval prompt for the rest of
+    // the run, and -- because that store gets flushed to disk by an unrelated
+    // `/permissions add` -- potentially for every future session. The grant is
+    // now ephemeral and handed back the moment this turn is done, and the REPL
+    // dispatch path applies the identical policy, so one resolver means one
+    // behaviour across both front ends.
+    var tools_grant = AgentRuntime.AllowedToolsGrant{};
+    defer runtime.revokeTurnAllowedTools(&tools_grant);
     const effective_prompt: []const u8 = switch (expansion) {
         .expanded => |e| blk: {
-            // `allowed-tools` on the command/skill grants its tools for the
-            // turn that invoked it (docs: "the tools Claude may use without
-            // asking"). Nothing else about the session's permissions changes.
-            runtime.grantSessionAllowedTools(e.allowed_tools);
+            tools_grant = runtime.grantTurnAllowedTools(e.allowed_tools);
             break :blk e.prompt;
         },
         else => prompt,

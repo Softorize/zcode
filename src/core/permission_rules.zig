@@ -76,6 +76,21 @@ pub const Rule = struct {
     source_path: []u8,
     source_line: usize,
     source_label: []u8,
+    /// True for a rule that exists only for the life of this process and must
+    /// NEVER reach `{zcode_home}/permissions/rules.tsv`.
+    ///
+    /// `saveToFile` serialises every rule in the store, and two live call sites
+    /// flush the whole store on an unrelated user action (`/permissions
+    /// add|remove`, `/auto-mode-setup confirm`). So a transient grant that was
+    /// merely *added* to this store would be written to disk by the next
+    /// `/permissions add` and reloaded by every future session -- a per-turn
+    /// `allowed-tools: Bash(curl:*)` from a slash command would become a
+    /// permanent user-global `allow`. Marking the rule instead of keeping a
+    /// second store means the matcher (`decide`/`match`/`decideSkill`) needs no
+    /// change: an ephemeral rule is a rule, it just does not survive the
+    /// process. `stripDangerous`'s comment makes the same point about why its
+    /// own in-memory edits are not saved.
+    ephemeral: bool = false,
 
     pub fn deinit(self: *Rule, allocator: std.mem.Allocator) void {
         self.scope.deinit(allocator);
@@ -239,7 +254,7 @@ pub const Store = struct {
                     // Tolerate malformed (non-string) entries: skip, do not fail.
                     else => continue,
                 };
-                self.addSettingsRule(entry.action, scope, rule_str, path, label) catch continue;
+                self.addSettingsRule(entry.action, scope, rule_str, path, label, false) catch continue;
             }
         }
     }
@@ -255,6 +270,7 @@ pub const Store = struct {
         rule_str: []const u8,
         source_path: []const u8,
         source_label: []const u8,
+        ephemeral: bool,
     ) !void {
         const trimmed = std.mem.trim(u8, rule_str, " \t\r\n");
         if (trimmed.len == 0) return error.InvalidPermissionRule;
@@ -262,7 +278,7 @@ pub const Store = struct {
         // MCP rule: keep the whole name as the tool, no args split. An MCP
         // tool id has no `Tool(content)` shape, so it bypasses the grammar.
         if (std.mem.startsWith(u8, trimmed, "mcp__")) {
-            try self.addRule(action, scope, trimmed, "", source_path, 0, source_label);
+            try self.addRuleFlagged(action, scope, trimmed, "", source_path, 0, source_label, ephemeral);
             return;
         }
 
@@ -275,7 +291,7 @@ pub const Store = struct {
         // silently did nothing. It also skipped tool-alias canonicalization.
         var value = try permission_rule_string.parse(self.allocator, trimmed);
         defer value.deinit(self.allocator);
-        try self.addRule(
+        try self.addRuleFlagged(
             action,
             scope,
             value.tool_name,
@@ -283,6 +299,7 @@ pub const Store = struct {
             source_path,
             0,
             source_label,
+            ephemeral,
         );
     }
 
@@ -303,9 +320,59 @@ pub const Store = struct {
         source_path: []const u8,
         source_label: []const u8,
     ) !void {
-        return self.addSettingsRule(action, scope, rule_str, source_path, source_label);
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, false);
     }
 
+    /// `addRuleString` for a grant that must not outlive this process: the rule
+    /// matches exactly like any other, but `saveToFile` skips it. See
+    /// `Rule.ephemeral` for why the alternative (adding it as a normal rule and
+    /// remembering to remove it) is not safe -- an unrelated `/permissions add`
+    /// flushes the whole store in between.
+    pub fn addEphemeralRuleString(
+        self: *Store,
+        action: Action,
+        scope: ScopeSpec,
+        rule_str: []const u8,
+        source_path: []const u8,
+        source_label: []const u8,
+    ) !void {
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, true);
+    }
+
+    /// How many ephemeral rules the store currently holds. Taken as a mark
+    /// before a scoped grant and handed back to `truncateEphemeral` to undo
+    /// exactly the rules added since -- counting rather than indexing, so a
+    /// durable rule added in between (an interactive "always allow") does not
+    /// shift what gets revoked.
+    pub fn ephemeralCount(self: *const Store) usize {
+        var n: usize = 0;
+        for (self.rules.items) |*rule| {
+            if (rule.ephemeral) n += 1;
+        }
+        return n;
+    }
+
+    /// Drop every ephemeral rule past the first `keep`, in store order.
+    /// `truncateEphemeral(0)` drops them all. Durable rules are untouched.
+    pub fn truncateEphemeral(self: *Store, keep: usize) void {
+        var seen: usize = 0;
+        var index: usize = 0;
+        while (index < self.rules.items.len) {
+            if (!self.rules.items[index].ephemeral) {
+                index += 1;
+                continue;
+            }
+            seen += 1;
+            if (seen <= keep) {
+                index += 1;
+                continue;
+            }
+            var removed = self.rules.orderedRemove(index);
+            removed.deinit(self.allocator);
+        }
+    }
+
+    /// Serialise the store. Ephemeral rules are skipped: see `Rule.ephemeral`.
     pub fn saveToFile(self: *const Store, path: []const u8) !void {
         if (std.fs.path.dirname(path)) |dir| {
             try std.Io.Dir.cwd().createDirPath(rt.io, dir);
@@ -317,6 +384,7 @@ pub const Store = struct {
         try writer.writeAll("# zcode permission rules v1\n");
         try writer.writeAll("# action\tscope\ttool\targs_contains\tsource\n");
         for (self.rules.items) |rule| {
+            if (rule.ephemeral) continue;
             try writer.print("{s}\t", .{rule.action.toString()});
             switch (rule.scope) {
                 .global => try writer.writeAll("global"),
@@ -339,6 +407,20 @@ pub const Store = struct {
         source_path: []const u8,
         source_line: usize,
         source_label: []const u8,
+    ) !void {
+        return self.addRuleFlagged(action, scope, tool, args_contains, source_path, source_line, source_label, false);
+    }
+
+    fn addRuleFlagged(
+        self: *Store,
+        action: Action,
+        scope: ScopeSpec,
+        tool: []const u8,
+        args_contains: []const u8,
+        source_path: []const u8,
+        source_line: usize,
+        source_label: []const u8,
+        ephemeral: bool,
     ) !void {
         try validateField("tool", tool, false);
         try validateField("args_contains", args_contains, true);
@@ -381,6 +463,7 @@ pub const Store = struct {
             .source_path = try self.allocator.dupe(u8, source_path),
             .source_line = source_line,
             .source_label = try self.allocator.dupe(u8, source_label),
+            .ephemeral = ephemeral,
         };
         errdefer rule.deinit(self.allocator);
         try self.rules.append(rule);
@@ -2970,4 +3053,68 @@ test "config-layout-13: readAdditionalDirectoriesFromSettings is empty with no c
     const dirs = try readAdditionalDirectoriesFromSettings(testing.allocator, home, null);
     defer testing.allocator.free(dirs);
     try testing.expectEqual(@as(usize, 0), dirs.len);
+}
+
+test "an ephemeral rule matches like any other but is never serialized" {
+    // Regression: a slash command's / skill's `allowed-tools` grant used to be
+    // written into THIS store as a normal rule. `saveToFile` serialises every
+    // rule unconditionally, and `/permissions add` and `/auto-mode-setup
+    // confirm` both flush the whole store -- so a transient per-invocation
+    // grant became a permanent user-global `allow` line in rules.tsv.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const rules_path = try std.fs.path.join(allocator, &.{ root, "permissions", "rules.tsv" });
+    defer allocator.free(rules_path);
+
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    try store.addRuleString(.deny, .global, "Bash(rm:*)", "", "user");
+    try store.addEphemeralRuleString(.allow, .{ .workspace = root }, "Bash(curl:*)", "", "command allowed-tools");
+
+    // It is a rule: the matcher honours it.
+    const decided = store.decideRawCommand(root, "Bash", "curl https://example.com").?;
+    try testing.expectEqual(Action.allow, decided.action);
+
+    // It is not persistable: the durable deny survives the round-trip, the
+    // ephemeral allow does not.
+    try store.saveToFile(rules_path);
+    var reloaded = Store.init(allocator);
+    defer reloaded.deinit();
+    try testing.expect(try reloaded.loadFromFile(rules_path));
+    try testing.expectEqual(@as(usize, 1), reloaded.rules.items.len);
+    try testing.expectEqual(Action.deny, reloaded.rules.items[0].action);
+    try testing.expect(reloaded.decideRawCommand(root, "Bash", "curl https://example.com") == null);
+}
+
+test "truncateEphemeral revokes only the ephemeral rules added since the mark" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    try store.addEphemeralRuleString(.allow, .global, "Read", "", "earlier grant");
+    const mark = store.ephemeralCount();
+    try testing.expectEqual(@as(usize, 1), mark);
+
+    try store.addEphemeralRuleString(.allow, .global, "Bash(curl:*)", "", "command allowed-tools");
+    // A durable rule added mid-turn (an interactive "always allow") must be
+    // untouched by the revoke, and must not shift which grants it drops.
+    try store.addRuleString(.allow, .global, "Write", "", "user");
+    try store.addEphemeralRuleString(.allow, .global, "WebSearch", "", "command allowed-tools");
+    try testing.expectEqual(@as(usize, 3), store.ephemeralCount());
+
+    store.truncateEphemeral(mark);
+    try testing.expectEqual(@as(usize, 1), store.ephemeralCount());
+    try testing.expectEqual(@as(usize, 2), store.rules.items.len);
+    try testing.expect(store.decide("/repo", "Read", "") != null);
+    try testing.expect(store.decide("/repo", "Write", "") != null);
+    try testing.expect(store.decideRawCommand("/repo", "Bash", "curl https://x") == null);
+    try testing.expect(store.decide("/repo", "WebSearch", "") == null);
+
+    store.truncateEphemeral(0);
+    try testing.expectEqual(@as(usize, 0), store.ephemeralCount());
+    try testing.expectEqual(@as(usize, 1), store.rules.items.len);
 }

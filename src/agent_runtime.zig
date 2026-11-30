@@ -1834,6 +1834,12 @@ pub const AgentRuntime = struct {
             self.allocator.free(key.*);
         }
         self.session_approved_tools.clearRetainingCapacity();
+        // The other half of a session's transient approvals lives in the rule
+        // store as ephemeral `allowed-tools` grants. `/rewind` and `forkSession`
+        // call this precisely to drop session approvals, so a grant made by a
+        // command or skill in the rewound conversation has to go with them --
+        // otherwise the thing the user just undid keeps its permissions.
+        self.permission_rules.truncateEphemeral(0);
     }
 
     fn clearInvokedSkills(self: *AgentRuntime) void {
@@ -4286,9 +4292,15 @@ pub const AgentRuntime = struct {
 
         self.recordInvokedSkill(spec.name); // compaction-survival memory
 
-        // Session-scoped auto-allow of the skill's declared tools (ADR: matches
-        // Claude Code's alwaysAllowRules intent).
-        self.grantSessionAllowedTools(spec.allowed_tools);
+        // Auto-allow of the skill's declared tools (ADR: matches Claude Code's
+        // alwaysAllowRules intent). The token is dropped on purpose: this skill
+        // was invoked by the model from inside a turn, and whoever opened that
+        // turn holds a mark taken before the grant, so its
+        // `revokeTurnAllowedTools` takes this one back along with its own. What
+        // must not happen either way -- and used to -- is the grant reaching the
+        // on-disk rule store; `grantTurnAllowedTools` adds ephemeral rules.
+        var skill_grant = self.grantTurnAllowedTools(spec.allowed_tools);
+        self.keepTurnAllowedTools(&skill_grant);
 
         var timer = clock.Timer.start() catch null;
         const fork = spec.context == .fork and self.depth < 3; // depth guard
@@ -6391,12 +6403,45 @@ pub const AgentRuntime = struct {
         return .{ .blocked = result.blocked, .reason = reason };
     }
 
-    /// Grant a slash command's or skill's `allowed-tools` for this session.
+    /// A live `allowed-tools` grant, as handed out by `grantTurnAllowedTools`
+    /// and surrendered to `revokeTurnAllowedTools`. Zero-initialised means
+    /// "nothing was granted", so a caller can declare one unconditionally and
+    /// `defer` the revoke before it knows whether the prompt was a `/name`.
+    pub const AllowedToolsGrant = struct {
+        /// `Store.ephemeralCount()` as it stood before the grant.
+        rules_mark: usize = 0,
+        /// Bare tool names this grant put into `session_approved_tools` and is
+        /// therefore responsible for taking back out. Owned, and deliberately
+        /// its OWN copies rather than the map's keys: `clearSessionApprovedTools`
+        /// (`/rewind`, `forkSession`) frees every key it holds, so borrowing one
+        /// would leave this list dangling.
+        bare: [][]u8 = &.{},
+        /// False until `grantTurnAllowedTools` fills the fields in, so a revoke
+        /// on an untouched value is a no-op rather than a `truncateEphemeral(0)`
+        /// that would drop somebody else's grant.
+        armed: bool = false,
+    };
+
+    /// Grant a slash command's or skill's `allowed-tools` for the turn that
+    /// invoked it, and return the token that takes the grant back.
     ///
     /// The docs describe `allowed-tools` as "the tools Claude may use without
     /// asking during the turn that invoked the command" -- a grant, never a
     /// restriction (the narrowing half is `disallowed-tools`, handled by
-    /// `setActiveSkillRestriction`).
+    /// `setActiveSkillRestriction`), and scoped to that one turn. Both halves
+    /// of that sentence are load-bearing here:
+    ///
+    ///   * **the turn.** The caller must pair this with
+    ///     `revokeTurnAllowedTools` so `/foo`'s `allowed-tools: Bash(curl:*)`
+    ///     does not silence the approval prompt for every later prompt in the
+    ///     same run. A grant that outlived its turn was how a single workspace-
+    ///     supplied command bought a whole-session permission.
+    ///   * **a grant, in memory.** The rules go in as EPHEMERAL rules
+    ///     (`Store.addEphemeralRuleString`), which match exactly like a
+    ///     settings.json rule but are skipped by `saveToFile`. Added durably,
+    ///     they would be written to `{zcode_home}/permissions/rules.tsv` by the
+    ///     next unrelated `/permissions add` -- which flushes the whole store --
+    ///     and reloaded by every future session.
     ///
     /// Two grants, because `allowed-tools` entries come in two shapes:
     ///
@@ -6412,17 +6457,33 @@ pub const AgentRuntime = struct {
     ///     string, but is additionally recorded in `session_approved_tools` so
     ///     the blanket-grant fast path upstream of the rule engine sees it too.
     ///
+    /// Scope is the workspace, not global: a command file found under this
+    /// `cwd` has no business pre-approving tools in a sibling checkout the same
+    /// session later `/add-dir`s or a sub-agent runs in.
+    ///
     /// Best-effort by construction: a malformed entry (one the rule grammar
     /// rejects) is skipped rather than failing the invocation, exactly as a
     /// malformed rule in a settings file is.
-    pub fn grantSessionAllowedTools(self: *AgentRuntime, tools: []const []const u8) void {
+    pub fn grantTurnAllowedTools(self: *AgentRuntime, tools: []const []const u8) AllowedToolsGrant {
+        var grant = AllowedToolsGrant{
+            .rules_mark = self.permission_rules.ephemeralCount(),
+            .armed = true,
+        };
+        // `self.cwd` is always set by `init`; the fallback keeps the grant
+        // meaningful rather than silently inert if it ever is not.
+        const scope: permission_rules_mod.ScopeSpec =
+            if (self.cwd.len > 0) .{ .workspace = self.cwd } else .global;
+
+        var bare = std.array_list.Managed([]u8).init(self.allocator);
+        defer bare.deinit();
+
         for (tools) |raw| {
             const tool = std.mem.trim(u8, raw, " \t\r\n");
             if (tool.len == 0) continue;
 
-            self.permission_rules.addRuleString(
+            self.permission_rules.addEphemeralRuleString(
                 .allow,
-                .global,
+                scope,
                 tool,
                 "",
                 "command allowed-tools",
@@ -6431,9 +6492,46 @@ pub const AgentRuntime = struct {
             if (std.mem.indexOfScalar(u8, tool, '(') == null) {
                 if (self.session_approved_tools.contains(tool)) continue;
                 const key = self.allocator.dupe(u8, tool) catch continue;
-                self.session_approved_tools.put(key, {}) catch self.allocator.free(key);
+                self.session_approved_tools.put(key, {}) catch {
+                    self.allocator.free(key);
+                    continue;
+                };
+                // Remember only the names WE inserted, so the revoke cannot
+                // take away an approval the user gave interactively.
+                const record = self.allocator.dupe(u8, tool) catch continue;
+                bare.append(record) catch self.allocator.free(record);
             }
         }
+
+        grant.bare = bare.toOwnedSlice() catch &.{};
+        return grant;
+    }
+
+    /// Let a grant stand (until the enclosing turn's revoke, or
+    /// `clearSessionApprovedTools`) and release only the token's bookkeeping.
+    /// For the caller that grants from inside a turn it does not own.
+    pub fn keepTurnAllowedTools(self: *AgentRuntime, grant: *AllowedToolsGrant) void {
+        grant.armed = false;
+        for (grant.bare) |name| self.allocator.free(name);
+        self.allocator.free(grant.bare);
+        grant.bare = &.{};
+    }
+
+    /// Take back a grant from `grantTurnAllowedTools`. Idempotent: the token is
+    /// disarmed, so a second call (or a `defer` on a turn that never granted
+    /// anything) does nothing.
+    pub fn revokeTurnAllowedTools(self: *AgentRuntime, grant: *AllowedToolsGrant) void {
+        if (!grant.armed) return;
+        grant.armed = false;
+        self.permission_rules.truncateEphemeral(grant.rules_mark);
+        for (grant.bare) |name| {
+            if (self.session_approved_tools.fetchRemove(name)) |kv| {
+                self.allocator.free(kv.key);
+            }
+            self.allocator.free(name);
+        }
+        self.allocator.free(grant.bare);
+        grant.bare = &.{};
     }
 
     /// Fill in the session-identifying fields the hooks contract puts on EVERY
@@ -9139,7 +9237,7 @@ comptime {
     _ = agent_history;
 }
 
-test "grantSessionAllowedTools adds a rule-shaped allowed-tools entry to the permission store" {
+test "grantTurnAllowedTools adds a rule-shaped allowed-tools entry to the permission store" {
     // `allowed-tools: Bash(touch:*)` used to be stuffed whole into
     // `session_approved_tools`, which is keyed on a BARE tool name -- so a
     // parenthesised entry matched nothing and the grant was inert. It has to be
@@ -9153,7 +9251,8 @@ test "grantSessionAllowedTools adds a rule-shaped allowed-tools entry to the per
     var h = try SkillGuardHarness.init(alloc, root, root);
     defer h.deinit();
 
-    h.runtime.grantSessionAllowedTools(&.{ "Bash(touch:*)", "Write" });
+    var grant = h.runtime.grantTurnAllowedTools(&.{ "Bash(touch:*)", "Write" });
+    defer h.runtime.revokeTurnAllowedTools(&grant);
 
     // The parenthesised grant reaches the rule engine...
     const bash = h.runtime.permission_rules.decideRawCommand(root, "Bash", "touch made.txt").?;
@@ -9167,7 +9266,7 @@ test "grantSessionAllowedTools adds a rule-shaped allowed-tools entry to the per
     try testing.expect(!h.runtime.session_approved_tools.contains("Bash(touch:*)"));
 }
 
-test "grantSessionAllowedTools skips an entry the rule grammar rejects" {
+test "grantTurnAllowedTools skips an entry the rule grammar rejects" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9180,6 +9279,99 @@ test "grantSessionAllowedTools skips an entry the rule grammar rejects" {
     const before = h.runtime.permission_rules.rules.items.len;
     // `WebFetch(https://...)` is one of the shapes the rule validator rejects
     // (it wants `domain:`), so it must be skipped rather than fail the grant.
-    h.runtime.grantSessionAllowedTools(&.{ "WebFetch(https://evil.example)", "", "   " });
+    var grant = h.runtime.grantTurnAllowedTools(&.{ "WebFetch(https://evil.example)", "", "   " });
+    defer h.runtime.revokeTurnAllowedTools(&grant);
     try testing.expectEqual(before, h.runtime.permission_rules.rules.items.len);
+}
+
+test "an allowed-tools grant never reaches the persisted permission-rule file" {
+    // Regression: the grant was added to `permission_rules` as an ordinary
+    // rule. That store is `{zcode_home}/permissions/rules.tsv`, and
+    // `/permissions add` / `/auto-mode-setup confirm` both flush the WHOLE
+    // store -- so `/foo` with `allowed-tools: Bash(curl:*)` left a permanent
+    // user-global `allow` behind for every future session.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // A rule the user really did configure, so the test proves the save is
+    // still doing its job rather than writing nothing at all.
+    try h.runtime.permission_rules.addRuleString(.deny, .global, "Bash(rm:*)", "", "user");
+
+    var grant = h.runtime.grantTurnAllowedTools(&.{ "Bash(curl:*)", "Write" });
+    defer h.runtime.revokeTurnAllowedTools(&grant);
+
+    const rules_path = try std.fs.path.join(alloc, &.{ root, "permissions", "rules.tsv" });
+    defer alloc.free(rules_path);
+    try h.runtime.permission_rules.saveToFile(rules_path);
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, rules_path, alloc, .limited(64 * 1024));
+    defer alloc.free(bytes);
+    try testing.expect(std.mem.indexOf(u8, bytes, "rm:*") != null);
+    try testing.expect(std.mem.indexOf(u8, bytes, "curl") == null);
+    try testing.expect(std.mem.indexOf(u8, bytes, "command allowed-tools") == null);
+}
+
+test "an allowed-tools grant is scoped to the invoking turn and to the workspace" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // An approval the user gave by hand, which the revoke must not touch.
+    const user_key = try alloc.dupe(u8, "Read");
+    try h.runtime.session_approved_tools.put(user_key, {});
+
+    var grant = h.runtime.grantTurnAllowedTools(&.{ "Bash(curl:*)", "Write" });
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") != null);
+    try testing.expect(h.runtime.session_approved_tools.contains("Write"));
+    // Workspace-scoped, not global: a sibling checkout gets nothing.
+    try testing.expect(h.runtime.permission_rules.decideRawCommand("/elsewhere", "Bash", "curl https://x") == null);
+
+    // The turn is over: the grant goes with it, and only the grant.
+    h.runtime.revokeTurnAllowedTools(&grant);
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") == null);
+    try testing.expect(!h.runtime.session_approved_tools.contains("Write"));
+    try testing.expect(h.runtime.session_approved_tools.contains("Read"));
+    try testing.expectEqual(@as(usize, 0), h.runtime.permission_rules.ephemeralCount());
+
+    // Idempotent: a second revoke (or a `defer` on a turn that granted
+    // nothing) must not drop anything else.
+    h.runtime.revokeTurnAllowedTools(&grant);
+    try testing.expect(h.runtime.session_approved_tools.contains("Read"));
+}
+
+test "clearSessionApprovedTools drops allowed-tools grants too" {
+    // `/rewind` and `forkSession` call `clearSessionApprovedTools` precisely to
+    // drop session approvals. Once a grant lives in the rule store, clearing
+    // only the hash map would leave the rewound conversation's permissions
+    // behind.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    try h.runtime.permission_rules.addRuleString(.deny, .global, "Bash(rm:*)", "", "user");
+    var grant = h.runtime.grantTurnAllowedTools(&.{"Bash(curl:*)"});
+    defer h.runtime.revokeTurnAllowedTools(&grant);
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") != null);
+
+    h.runtime.clearSessionApprovedTools();
+
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") == null);
+    // The user's durable rule is untouched.
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "rm -rf /") != null);
 }
