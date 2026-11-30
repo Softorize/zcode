@@ -61,6 +61,7 @@ const approval_mod = @import("../core/approval.zig");
 const env_mod = @import("../core/env.zig");
 const args_json = @import("args_json.zig");
 const skills_mod = @import("../core/skills.zig");
+const slash_expansion = @import("../core/slash_expansion.zig");
 
 const agent_runtime = @import("../agent_runtime.zig");
 const AgentRuntime = agent_runtime.AgentRuntime;
@@ -893,7 +894,47 @@ fn runTurn(
         defer allocator.free(activation);
     }
 
-    var result = try runtime.handlePromptDetailedWithReporter(prompt, reporter);
+    // A headless prompt may itself be a slash invocation -- `--print
+    // "/bench-brief"`, `--print "/frontend:component Button"`,
+    // `--print "/benchplug:review"`. The REPL has always expanded those
+    // against the custom-command and skill registries; this path did not, so
+    // the literal slash text was sent to the model and every custom command,
+    // every `$ARGUMENTS` template, every `commands/<dir>/` namespace and every
+    // plugin skill was inert in exactly the mode CI and scripts use. Both
+    // front ends now go through `core/slash_expansion`.
+    //
+    // A `/name` that matches nothing is left ALONE rather than rejected: a
+    // prompt can legitimately start with a slash (`/usr/bin/env is missing --
+    // why?`), and this path has no interactive unknown-command UX to fall
+    // through to.
+    var expansion = try slash_expansion.resolve(allocator, runtime.cwd, prompt, runtime.session_id);
+    defer switch (expansion) {
+        .none => {},
+        .message => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    // `allowed-tools` on the command/skill grants its tools for the turn that
+    // invoked it (docs: "the tools Claude may use without asking during the
+    // turn that invoked the command"). Both words matter, and the grant used to
+    // honour neither: it was added to the session's permission-rule store, so a
+    // workspace-supplied `.claude/commands/foo.md` declaring
+    // `allowed-tools: Bash(curl:*)` silenced the approval prompt for the rest of
+    // the run, and -- because that store gets flushed to disk by an unrelated
+    // `/permissions add` -- potentially for every future session. The grant is
+    // now ephemeral and handed back the moment this turn is done, and the REPL
+    // dispatch path applies the identical policy, so one resolver means one
+    // behaviour across both front ends.
+    var tools_grant = AgentRuntime.AllowedToolsGrant{};
+    defer runtime.revokeTurnAllowedTools(&tools_grant);
+    const effective_prompt: []const u8 = switch (expansion) {
+        .expanded => |e| blk: {
+            tools_grant = runtime.grantTurnAllowedTools(e.allowed_tools);
+            break :blk e.prompt;
+        },
+        else => prompt,
+    };
+
+    var result = try runtime.handlePromptDetailedWithReporter(effective_prompt, reporter);
     defer result.deinit(allocator);
 
     // headless-sdk-07/missed-182: map the completed tool traces BEFORE

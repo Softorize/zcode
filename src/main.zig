@@ -1273,6 +1273,19 @@ pub fn main(init: std.process.Init) !void {
         // site. Already validated as well-formed JSON at parse time.
         try @import("core/env.zig").setOverride(@import("core/agents.zig").ENV_CLI_AGENTS_JSON, raw);
     }
+    if (opts.plugin_dirs.len > 0) {
+        // cli-flags: `--plugin-dir <path>` (repeatable) was parsed and then
+        // dropped on the floor -- nothing in the tree read `plugin_dirs`, so a
+        // plugin loaded straight from a folder contributed no skills, commands,
+        // agents or hooks. Same "spawner sets env, reader reads it" pattern as
+        // `--agents` above: `core/plugins.list()` picks the paths up via
+        // ENV_CLI_PLUGIN_DIRS with no signature change at any call site.
+        // Newline-joined because a path may contain a colon but, having passed
+        // `rejectControlChars` at parse time, never a newline.
+        const joined = try std.mem.join(allocator, "\n", opts.plugin_dirs);
+        defer allocator.free(joined);
+        try @import("core/env.zig").setOverride(@import("core/plugins.zig").ENV_CLI_PLUGIN_DIRS, joined);
+    }
     if (opts.betas) |raw| {
         // cli-flags-19: reuse the existing ZCODE_ANTHROPIC_BETA passthrough
         // (providers/anthropic.zig's buildAnthropicBetaValue already reads
@@ -2775,6 +2788,7 @@ comptime {
     _ = @import("core/agents.zig");
     _ = @import("core/agent_registry.zig");
     _ = @import("core/commands.zig");
+    _ = @import("core/slash_expansion.zig");
     _ = @import("core/skill_usage.zig");
     _ = @import("core/hooks.zig");
     _ = @import("core/marketplace.zig");

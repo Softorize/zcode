@@ -33,6 +33,8 @@ const git_ref = @import("core/git_ref.zig");
 const git_fs = @import("core/git_fs.zig");
 const git_extra = @import("tools/git_extra.zig");
 const skill_usage_mod = @import("core/skill_usage.zig");
+const slash_expansion = @import("core/slash_expansion.zig");
+const skill_types = @import("core/skill_types.zig");
 const arg_sub = @import("core/argument_substitution.zig");
 const trust_mod = @import("core/trust.zig");
 const compaction_mod = @import("core/compaction.zig");
@@ -3035,9 +3037,16 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         switch (outcome) {
             .none => {}, // fall through to the unknown-command path below
             .message => |msg| return @as(?[]u8, msg),
-            .prompt => |prompt| {
-                defer allocator.free(prompt);
-                return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(prompt, null, .execution));
+            .prompt => |resolved| {
+                var owned = resolved;
+                defer owned.deinit(allocator);
+                // Same policy as `sdk/headless.runTurn`: the command's or
+                // skill's `allowed-tools` is granted for the turn that invoked
+                // it and handed straight back, so a `/name` never buys a
+                // session-wide (let alone persisted) permission.
+                var tools_grant = runtime.grantTurnAllowedTools(owned.allowed_tools);
+                defer runtime.revokeTurnAllowedTools(&tools_grant);
+                return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(owned.text, null, .execution));
             },
         }
     }
@@ -3052,12 +3061,31 @@ pub const ResolveOutcome = union(enum) {
     /// Neither a custom command nor a skill matched -- let the caller fall
     /// through to the existing unknown-command UX.
     none,
-    /// A rendered prompt to dispatch through the agent runtime. Owned slice;
-    /// the caller frees it after dispatch.
-    prompt: []u8,
+    /// A rendered prompt to dispatch through the agent runtime, plus the
+    /// `allowed-tools` the resolved command/skill declared. The caller frees
+    /// both with `Resolved.deinit` after dispatch.
+    prompt: Resolved,
     /// A direct one-line message to show the user (e.g. a skill that exists but
     /// is not user-invocable). Owned slice; the caller returns it as-is.
     message: []u8,
+};
+
+/// The dispatchable half of a resolved `/name`: the prompt to send and the
+/// per-turn permission grant the file asked for. Both are owned.
+///
+/// `allowed_tools` used to be dropped here, which left the REPL and the
+/// headless front end disagreeing about how much permission a `/name` buys --
+/// identical input, different behaviour. One resolver has to mean one policy,
+/// so the field is carried through and the caller applies it for the turn it
+/// dispatches, exactly as `sdk/headless.runTurn` does.
+pub const Resolved = struct {
+    text: []u8,
+    allowed_tools: [][]u8,
+
+    pub fn deinit(self: *Resolved, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        skill_types.freeStrList(allocator, self.allowed_tools);
+    }
 };
 
 /// Resolve `command` (a leading-slash token, e.g. `/deploy staging`) against the
@@ -3069,54 +3097,25 @@ pub const ResolveOutcome = union(enum) {
 /// skill that exists but is not user-invocable, and `.none` when nothing matches
 /// (so the caller's unknown-command path still fires).
 pub fn resolveCustomOrSkill(allocator: std.mem.Allocator, cwd: []const u8, command: []const u8, session_id: []const u8) !ResolveOutcome {
-    if (command.len < 2 or command[0] != '/') return .none;
-
-    // Split `/deploy staging` into name `deploy` and args `staging`. Split on
-    // the first space only; a namespaced name like `frontend:build` keeps its
-    // colon (Task 3 produces those) because we never split on colon.
-    const rest = command[1..];
-    const name = if (std.mem.indexOfScalar(u8, rest, ' ')) |sp|
-        std.mem.trim(u8, rest[0..sp], " \t")
-    else
-        std.mem.trim(u8, rest, " \t");
-    const args = if (std.mem.indexOfScalar(u8, rest, ' ')) |sp|
-        std.mem.trim(u8, rest[sp + 1 ..], " \t")
-    else
-        "";
-
-    if (name.len == 0) return .none;
-
-    // 1. Custom commands. `findByName` errors with CommandNotFound when absent;
-    //    treat that (and only that) as a miss so genuine errors still surface.
-    if (commands_mod.renderRun(allocator, cwd, name, args)) |prompt| {
-        // Record the invocation for usage-frequency ranking (misc-utils-15).
-        skill_usage_mod.recordSkill(allocator, name);
-        return .{ .prompt = prompt };
-    } else |err| switch (err) {
-        error.CommandNotFound => {},
-        else => return err,
+    // The resolution itself lives in `core/slash_expansion.zig` so the headless
+    // (`--print`) path expands a `/name` invocation through the very same code
+    // the REPL does. This wrapper keeps the REPL's narrower return shape, but it
+    // does NOT drop the expansion's `allowed_tools` any more: dropping it made
+    // the same `/name` buy different permissions depending on which front end
+    // the user typed it into.
+    var outcome = try slash_expansion.resolve(allocator, cwd, command, session_id);
+    switch (outcome) {
+        .none => return .none,
+        .message => |m| return .{ .message = m },
+        .expanded => |*exp| {
+            const prompt = exp.prompt;
+            const allowed = exp.allowed_tools;
+            exp.prompt = &.{};
+            exp.allowed_tools = &.{};
+            exp.deinit(allocator);
+            return .{ .prompt = .{ .text = prompt, .allowed_tools = allowed } };
+        },
     }
-
-    // 2. Skills. `findByName` returns null when absent. A skill that exists but
-    //    is not user-invocable returns a message rather than falling through to
-    //    "unknown command" -- it tells the user why their `/name` did nothing.
-    if (try skills_mod.findByName(allocator, cwd, name)) |found| {
-        var skill = found;
-        defer skill.deinit(allocator);
-        if (!skill.user_invocable) {
-            return .{ .message = try std.fmt.allocPrint(
-                allocator,
-                "skill '{s}' is not user-invocable",
-                .{name},
-            ) };
-        }
-        const prompt = try skills_mod.renderRun(allocator, cwd, name, args, session_id);
-        // Record the invocation for usage-frequency ranking (misc-utils-15).
-        skill_usage_mod.recordSkill(allocator, name);
-        return .{ .prompt = prompt };
-    }
-
-    return .none;
 }
 
 /// Build the `/statusline` instruction prompt (commands-07). `hint` is the
@@ -8878,9 +8877,44 @@ test "resolveCustomOrSkill resolves a custom command file as /<name>" {
 
     const outcome = try resolveCustomOrSkill(allocator, cwd, "/deploy staging", "");
     switch (outcome) {
-        .prompt => |prompt| {
-            defer allocator.free(prompt);
-            try testing.expect(std.mem.indexOf(u8, prompt, "staging") != null);
+        .prompt => |resolved| {
+            var owned = resolved;
+            defer owned.deinit(allocator);
+            try testing.expect(std.mem.indexOf(u8, owned.text, "staging") != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolveCustomOrSkill carries the command's allowed-tools through to the caller" {
+    // Regression: the wrapper dropped `allowed_tools`, so the REPL had nothing
+    // to grant and the same `/name` bought different permissions interactively
+    // than it did under `--print`.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/commands/stamp.md",
+        .data =
+        \\---
+        \\allowed-tools: Bash(touch:*)
+        \\---
+        \\Stamp the file.
+        ,
+    });
+
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    const outcome = try resolveCustomOrSkill(allocator, cwd, "/stamp", "");
+    switch (outcome) {
+        .prompt => |resolved| {
+            var owned = resolved;
+            defer owned.deinit(allocator);
+            try testing.expectEqual(@as(usize, 1), owned.allowed_tools.len);
+            try testing.expectEqualStrings("Bash(touch:*)", owned.allowed_tools[0]);
         },
         else => return error.TestUnexpectedResult,
     }

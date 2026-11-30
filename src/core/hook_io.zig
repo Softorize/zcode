@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const sb = @import("std_io.zig");
+const arg_parse = @import("../tools/arg_parse.zig");
 
 pub const PermissionDecision = enum { allow, deny, ask, none };
 
@@ -39,6 +40,18 @@ pub const Result = struct {
     // outlive `parsed`. Owned here and freed in deinit.
     allocator: ?std.mem.Allocator = null,
     owned: std.ArrayList([]u8) = .empty,
+
+    /// Did the hook's stdout parse as "a single JSON object"?
+    ///
+    /// That is the exact condition the docs branch on: "Stdout is parsed as
+    /// JSON if it is a single JSON object. Otherwise it is plain text, which
+    /// UserPromptSubmit, UserPromptExpansion, SessionStart, and PostModelSwitch
+    /// add as context." A caller deciding whether it is holding structured
+    /// output or a line of prose has to ask this, not re-parse the bytes.
+    pub fn isJsonObject(self: *const Result) bool {
+        const p = self.parsed orelse return false;
+        return p.value == .object;
+    }
 
     pub fn deinit(self: *Result) void {
         if (self.allocator) |a| {
@@ -139,11 +152,7 @@ pub fn buildToolEventPayloadFull(
         std.json.fmt(tool_name, .{}),
         std.json.fmt(cwd, .{}),
     });
-    if (isValidJson(allocator, tool_input_raw)) {
-        try w.writeAll(tool_input_raw);
-    } else {
-        try w.print("{f}", .{std.json.fmt(tool_input_raw, .{})});
-    }
+    try writeToolInput(allocator, w, tool_input_raw);
 
     const is_post = std.mem.eql(u8, event_name, "PostToolUse");
     const is_failure = std.mem.eql(u8, event_name, "PostToolUseFailure");
@@ -324,6 +333,97 @@ pub fn buildPostToolBatchPayload(
     try writeBaseFields(w, base);
     try w.writeAll("}");
     return allocator.dupe(u8, builder.items());
+}
+
+/// Write the `tool_input` value of a tool event's stdin payload.
+///
+/// The hooks contract documents `tool_input` as the tool's input **object**, so
+/// a hook script can read `.tool_input.command` / `.tool_input.file_path`.
+/// zcode, though, carries tool arguments internally as the flattened
+/// `key=value;key=value` blob described in `core/parse_helpers`'s "Flattened
+/// tool-arg encoding" note, and this function used to emit that blob verbatim
+/// as a JSON *string* -- so every documented `.tool_input.<field>` expression
+/// in every hook script evaluated to `null`, which is the quiet kind of
+/// incompatibility that makes a hook look like it ran and did nothing.
+///
+/// The blob is therefore rebuilt into an object here, walking it with
+/// `tools/arg_parse.PairIterator` -- the one decoder for the encoding, never a
+/// second copy of its scanner. Three cases:
+///
+///   * already valid JSON (an object from a caller that kept it, or `{}`)
+///     -> embedded verbatim, as before;
+///   * at least one `key=value` pair decoded -> that object;
+///   * nothing pair-shaped (a bare `"ls -la"`, or an empty blob)
+///     -> a JSON string, as before, because there is no object to be had and
+///     inventing `{}` would hide the argument text from the hook entirely.
+fn writeToolInput(allocator: std.mem.Allocator, w: *std.Io.Writer, tool_input_raw: []const u8) !void {
+    if (isValidJson(allocator, tool_input_raw)) {
+        try w.writeAll(tool_input_raw);
+        return;
+    }
+    if (try flatArgsToJsonObject(allocator, tool_input_raw)) |obj| {
+        defer allocator.free(obj);
+        try w.writeAll(obj);
+        return;
+    }
+    try w.print("{f}", .{std.json.fmt(tool_input_raw, .{})});
+}
+
+/// Rebuild a flattened tool-arg blob as a JSON object, or null when the blob
+/// holds no `key=value` pair at all. Caller owns the result.
+///
+/// The flattening is lossy about *types* -- every value reaches here as text --
+/// so a value that spells a JSON object, array, number, `true`, `false` or
+/// `null` is emitted as that JSON value and everything else as a string. That
+/// restores the shape a schema-typed field had when the model sent it (a
+/// `timeout` of `120` reads back as the number `120`, not `"120"`), at the cost
+/// of a value whose text happened to spell a literal: a hook that needs the
+/// exact bytes of a free-form field should read the string form with
+/// `tostring`. A length-prefixed pair -- the lossless form, used for any value
+/// the scanner could not carry -- is always a string, since the encoder only
+/// reaches for it on free-form text.
+fn flatArgsToJsonObject(allocator: std.mem.Allocator, args: []const u8) !?[]u8 {
+    var builder = sb.StringBuilder.init(allocator);
+    defer builder.deinit();
+    const w = builder.writer();
+
+    try w.writeByte('{');
+    var count: usize = 0;
+    var it = arg_parse.PairIterator.init(args);
+    while (it.next()) |pair| {
+        if (pair.key.len == 0) continue;
+        if (count > 0) try w.writeByte(',');
+        count += 1;
+        try w.print("{f}:", .{std.json.fmt(pair.key, .{})});
+        if (!pair.length_prefixed and isJsonValueLiteral(allocator, pair.value)) {
+            try w.writeAll(std.mem.trim(u8, pair.value, " \t\r\n"));
+        } else {
+            try w.print("{f}", .{std.json.fmt(pair.value, .{})});
+        }
+    }
+    try w.writeByte('}');
+
+    if (count == 0) return null;
+    return try allocator.dupe(u8, builder.items());
+}
+
+/// True when `bytes` spells a JSON value whose type the flattening would
+/// otherwise have thrown away. A bare word (`touch made.txt`) is not one.
+fn isJsonValueLiteral(allocator: std.mem.Allocator, bytes: []const u8) bool {
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    switch (trimmed[0]) {
+        '{', '[', '-', '0'...'9' => {},
+        't', 'f', 'n' => {
+            if (!std.mem.eql(u8, trimmed, "true") and
+                !std.mem.eql(u8, trimmed, "false") and
+                !std.mem.eql(u8, trimmed, "null")) return false;
+        },
+        // A `"quoted"` value already lost its quotes to `trimOuterQuotes`, and
+        // re-encoding it as a string is exactly right, so do not re-parse it.
+        else => return false,
+    }
+    return isValidJson(allocator, trimmed);
 }
 
 /// hooks-permissions-04: made `pub` so `agent_runtime.zig`'s PostToolBatch
@@ -915,4 +1015,85 @@ test "detectAsyncFirstLine returns null for a non-async line" {
     try testing.expectEqual(@as(?u64, null), detectAsyncFirstLine("{\"async\":false}"));
     // A regular contract object that does not declare async is not a sentinel.
     try testing.expectEqual(@as(?u64, null), detectAsyncFirstLine("{\"decision\":\"block\"}"));
+}
+
+test "tool_input is rebuilt as a JSON object from the flattened arg blob" {
+    // The hooks contract documents `tool_input` as the tool's input OBJECT, so
+    // a hook script reads `.tool_input.command`. zcode carries arguments as a
+    // flat `key=value;key=value` blob internally; emitting that verbatim as a
+    // JSON string made every documented `.tool_input.<field>` expression null.
+    const payload = try buildToolEventPayload(
+        testing.allocator,
+        "PreToolUse",
+        "Bash",
+        "command=touch made.txt;description=Create made.txt",
+        "/repo",
+    );
+    defer testing.allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("tool_input").?;
+    try testing.expect(input == .object);
+    try testing.expectEqualStrings("touch made.txt", input.object.get("command").?.string);
+    try testing.expectEqualStrings("Create made.txt", input.object.get("description").?.string);
+}
+
+test "a length-prefixed flat value survives into tool_input byte-for-byte" {
+    const payload = try buildToolEventPayload(
+        testing.allocator,
+        "PreToolUse",
+        "Write",
+        "file_path=/a.txt;content#15=one;\ntwo, three;",
+        "/repo",
+    );
+    defer testing.allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("tool_input").?;
+    try testing.expectEqualStrings("/a.txt", input.object.get("file_path").?.string);
+    try testing.expectEqualStrings("one;\ntwo, three", input.object.get("content").?.string);
+}
+
+test "a flat value that spells a JSON literal keeps its type in tool_input" {
+    const payload = try buildToolEventPayload(
+        testing.allocator,
+        "PreToolUse",
+        "Read",
+        "file_path=/a.txt;limit=100;replace_all=true",
+        "/repo",
+    );
+    defer testing.allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("tool_input").?;
+    try testing.expectEqual(@as(i64, 100), input.object.get("limit").?.integer);
+    try testing.expectEqual(true, input.object.get("replace_all").?.bool);
+}
+
+test "a non-pair-shaped tool_input still comes through as a string" {
+    // There is no object to be had from `ls -la`, and inventing `{}` would hide
+    // the argument text from the hook entirely.
+    const payload = try buildToolEventPayload(testing.allocator, "PreToolUse", "Bash", "ls -la", "/repo");
+    defer testing.allocator.free(payload);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("ls -la", parsed.value.object.get("tool_input").?.string);
+}
+
+test "isJsonObject distinguishes a JSON object from plain text" {
+    var obj = parseOutput(testing.allocator, "{\"additionalContext\":\"x\"}");
+    defer obj.deinit();
+    try testing.expect(obj.isJsonObject());
+
+    var prose = parseOutput(testing.allocator, "the deploy window closes at 16:00");
+    defer prose.deinit();
+    try testing.expect(!prose.isJsonObject());
+
+    // A bare JSON scalar is not "a single JSON object" either.
+    var scalar = parseOutput(testing.allocator, "42");
+    defer scalar.deinit();
+    try testing.expect(!scalar.isJsonObject());
 }
