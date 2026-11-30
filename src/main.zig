@@ -260,6 +260,7 @@ comptime {
     _ = @import("core/parity_tool_coverage.zig");
     _ = @import("core/command_list_format.zig");
     _ = @import("core/wire_protocol.zig");
+    _ = @import("core/wire_turn.zig");
     _ = @import("core/retry_policy.zig");
     _ = @import("core/token_count.zig");
     _ = @import("core/streaming_chunks.zig");

@@ -828,7 +828,15 @@ fn callWithAdapter(
                 continue;
             }
 
-            if (!isRetriableProviderError(err) or attempt >= cfg.provider_retry_count) {
+            // "If the response has an `x-should-retry` header (true or false),
+            // the SDK follows it." The server's word outranks this layer's own
+            // status table, in both directions, and it is the only thing that
+            // can stop a 500: `isRetriableProviderError` calls HttpTransport
+            // retriable, so without this a response that explicitly said "do
+            // not retry this one" still spent the whole retry budget.
+            const retry_header = common.retryHeaderVerdict(common.lastResponseHeaders());
+            const retriable = retry_header orelse isRetriableProviderError(err);
+            if (!retriable or attempt >= cfg.provider_retry_count) {
                 return err;
             }
 
@@ -1210,7 +1218,22 @@ fn callWithAdapterOnce(
         try allocator.dupe(u8, "")
     else
         common.parseSseToolCalls(allocator, frames);
-    const reasoning_text = @import("providers/extractors.zig").extractReasoningText(allocator, frames) catch try allocator.dupe(u8, "");
+    const extractors_mod = @import("providers/extractors.zig");
+    // Anthropic streams its extended thinking as thinking_delta /
+    // signature_delta frames, which `extractReasoningText` (an OpenAI
+    // `reasoning_content` reader) cannot see. The streaming path needs it for
+    // the same reason the non-streaming one does: a thinking block has to be
+    // echoed back, signature and all, with the tool_result for the same
+    // assistant turn.
+    var thinking_block = extractors_mod.extractAnthropicThinking(allocator, frames) catch
+        extractors_mod.ThinkingBlock{ .thinking = &.{}, .signature = &.{} };
+    const reasoning_text = if (thinking_block.thinking.len > 0) blk: {
+        break :blk thinking_block.thinking;
+    } else blk: {
+        allocator.free(thinking_block.thinking);
+        thinking_block.thinking = &.{};
+        break :blk extractors_mod.extractReasoningText(allocator, frames) catch try allocator.dupe(u8, "");
+    };
 
     // Real usage, when the provider sent it. The stream's `message_start` /
     // `message_delta` frames carry the authoritative counts (input, output and
@@ -1236,6 +1259,7 @@ fn callWithAdapterOnce(
         .tool_calls_json = sse_tool_calls,
         .truncated = stream_truncated,
         .reasoning_text = reasoning_text,
+        .reasoning_signature = thinking_block.signature,
     };
     debugLlmLog(allocator, adapter.name, request, &response);
     return response;
@@ -2813,7 +2837,7 @@ test "callWithAdapterOnce: an interactive streaming turn keeps its native tool c
         alloc.free(response.raw);
         alloc.free(response.text);
         alloc.free(response.tool_calls_json);
-        alloc.free(response.reasoning_text);
+        response.freeReasoning(alloc);
     }
 
     // The preamble is still the visible text ...
@@ -2867,7 +2891,7 @@ test "callWithAdapterOnce: a salvaged stalled stream is flagged truncated" {
             alloc.free(response.raw);
             alloc.free(response.text);
             alloc.free(response.tool_calls_json);
-            alloc.free(response.reasoning_text);
+            response.freeReasoning(alloc);
         }
         try testing.expect(!common.isStreamingResponseTruncated(stalled_sse));
         try testing.expect(!common.looksLikeMidSentenceTruncation(response.text));
@@ -2884,7 +2908,7 @@ test "callWithAdapterOnce: a salvaged stalled stream is flagged truncated" {
         alloc.free(response.raw);
         alloc.free(response.text);
         alloc.free(response.tool_calls_json);
-        alloc.free(response.reasoning_text);
+        response.freeReasoning(alloc);
     }
 
     // The salvaged bytes are still handed back -- the user keeps what they
@@ -2929,7 +2953,7 @@ test "provider-3: a stalled stream does not dispatch the tool calls it carried" 
             alloc.free(response.raw);
             alloc.free(response.text);
             alloc.free(response.tool_calls_json);
-            alloc.free(response.reasoning_text);
+            response.freeReasoning(alloc);
         }
         try testing.expect(std.mem.indexOf(u8, response.tool_calls_json, "\"name\":\"Read\"") != null);
         try testing.expect(!response.truncated);
@@ -2944,7 +2968,7 @@ test "provider-3: a stalled stream does not dispatch the tool calls it carried" 
         alloc.free(response.raw);
         alloc.free(response.text);
         alloc.free(response.tool_calls_json);
-        alloc.free(response.reasoning_text);
+        response.freeReasoning(alloc);
     }
 
     // The text the user watched arrive is still handed back and the turn is

@@ -160,6 +160,94 @@ fn getIntField(obj: std.json.ObjectMap, key: []const u8) ?usize {
     };
 }
 
+/// An Anthropic extended-thinking block, as it must be echoed back with the
+/// `tool_result` that answers the same assistant turn. `signature` is the
+/// provider's opaque attestation: the API wants the block returned "complete
+/// and unmodified", so it is carried through verbatim and never synthesized.
+/// Both fields are owned by the caller (free with `deinit`).
+pub const ThinkingBlock = struct {
+    thinking: []u8,
+    signature: []u8,
+
+    pub fn deinit(self: *ThinkingBlock, allocator: std.mem.Allocator) void {
+        allocator.free(self.thinking);
+        allocator.free(self.signature);
+        self.* = undefined;
+    }
+
+    pub fn isEmpty(self: ThinkingBlock) bool {
+        return self.thinking.len == 0;
+    }
+};
+
+/// Pull the thinking block out of an Anthropic Messages response, in either
+/// shape: the non-streaming `content[]` entry of type `thinking`, or the SSE
+/// `thinking_delta` / `signature_delta` fragments that have to be concatenated
+/// back together. Returns empty strings when the response carried no thinking,
+/// which is the normal case for a model with extended thinking off.
+pub fn extractAnthropicThinking(allocator: std.mem.Allocator, raw: []const u8) !ThinkingBlock {
+    var text = std_io.StringBuilder.init(allocator);
+    defer text.deinit();
+    var signature = std_io.StringBuilder.init(allocator);
+    defer signature.deinit();
+
+    if (std.mem.indexOf(u8, raw, "data:") != null) {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (!std.mem.startsWith(u8, trimmed, "data:")) continue;
+            const data = std.mem.trim(u8, trimmed["data:".len..], " \t");
+            if (data.len == 0 or data[0] != '{') continue;
+            _ = arena.reset(.retain_capacity);
+            var parsed = parse_helpers.parseJsonBounded(std.json.Value, arena.allocator(), data) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const delta = parsed.value.object.get("delta") orelse continue;
+            if (delta != .object) continue;
+            const dt = delta.object.get("type") orelse continue;
+            if (dt != .string) continue;
+            if (std.mem.eql(u8, dt.string, "thinking_delta")) {
+                if (delta.object.get("thinking")) |t| {
+                    if (t == .string) try text.writer().writeAll(t.string);
+                }
+            } else if (std.mem.eql(u8, dt.string, "signature_delta")) {
+                if (delta.object.get("signature")) |s| {
+                    if (s == .string) try signature.writer().writeAll(s.string);
+                }
+            }
+        }
+    } else {
+        var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, raw) catch {
+            return .{ .thinking = try allocator.dupe(u8, ""), .signature = try allocator.dupe(u8, "") };
+        };
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("content")) |content| {
+                if (content == .array) {
+                    for (content.array.items) |entry| {
+                        if (entry != .object) continue;
+                        const typ = entry.object.get("type") orelse continue;
+                        if (typ != .string or !std.mem.eql(u8, typ.string, "thinking")) continue;
+                        if (entry.object.get("thinking")) |t| {
+                            if (t == .string) try text.writer().writeAll(t.string);
+                        }
+                        if (entry.object.get("signature")) |s| {
+                            if (s == .string) try signature.writer().writeAll(s.string);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const owned_text = try text.toOwnedSlice();
+    errdefer allocator.free(owned_text);
+    const owned_sig = try signature.toOwnedSlice();
+    return .{ .thinking = owned_text, .signature = owned_sig };
+}
+
 /// Concatenate `delta.reasoning_content` (SSE) or
 /// `choices[0].message.reasoning_content` / `message.reasoning_content`
 /// (non-streaming) into a single string. Returns an empty owned slice
@@ -886,6 +974,17 @@ fn extractAnthropicToolUse(allocator: std.mem.Allocator, items: []const std.json
         if (count > 0) out.writer().writeAll(",") catch continue;
         out.writer().writeAll("{\"name\":\"") catch continue;
         writeJsonEscapedString(&out, name_val.string);
+        // The model's own tool_use id. Dropping it (which this did) is what
+        // left the follow-up request unable to pair a `tool_result` to the
+        // call it answers -- the Messages API matches them by this string, so
+        // a locally minted substitute answers nothing. Mirrors the shape
+        // `parseSseToolCalls` already documents for the streaming path.
+        if (entry.object.get("id")) |id_val| {
+            if (id_val == .string and id_val.string.len > 0) {
+                out.writer().writeAll("\",\"id\":\"") catch continue;
+                writeJsonEscapedString(&out, id_val.string);
+            }
+        }
         out.writer().writeAll("\",\"args\":\"") catch continue;
 
         if (entry.object.get("input")) |input| {
@@ -1648,6 +1747,59 @@ test "extractNativeToolCalls parses Anthropic tool_use content blocks" {
     try testing.expect(std.mem.indexOf(u8, result, "Read") != null);
     try testing.expect(std.mem.indexOf(u8, result, "path") != null);
     try testing.expect(std.mem.indexOf(u8, result, "/etc/hosts") != null);
+}
+
+test "extractNativeToolCalls carries the Anthropic tool_use id through" {
+    const allocator = testing.allocator;
+    const raw = "{\"content\":[" ++
+        "{\"type\":\"tool_use\",\"id\":\"toolu_stream_1\",\"name\":\"Bash\",\"input\":{\"command\":\"echo hi\"}}" ++
+        "]}";
+    const result = extractNativeToolCalls(allocator, raw);
+    defer if (result.len > 0) allocator.free(result);
+
+    // The id is what pairs the follow-up tool_result to this call; dropping it
+    // left the request unanswerable.
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, result, .{});
+    defer parsed.deinit();
+    const entry = parsed.value.array.items[0].object;
+    try testing.expectEqualStrings("toolu_stream_1", entry.get("id").?.string);
+    try testing.expectEqualStrings("Bash", entry.get("name").?.string);
+}
+
+test "extractAnthropicThinking reads a non-streaming thinking block with its signature" {
+    const allocator = testing.allocator;
+    const raw = "{\"content\":[" ++
+        "{\"type\":\"thinking\",\"thinking\":\"weighing it up\",\"signature\":\"sig-xyz\"}," ++
+        "{\"type\":\"text\",\"text\":\"done\"}" ++
+        "]}";
+    var block = try extractAnthropicThinking(allocator, raw);
+    defer block.deinit(allocator);
+    try testing.expectEqualStrings("weighing it up", block.thinking);
+    try testing.expectEqualStrings("sig-xyz", block.signature);
+}
+
+test "extractAnthropicThinking reassembles SSE thinking and signature deltas" {
+    const allocator = testing.allocator;
+    const raw =
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first \"}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-1\"}}\n";
+    var block = try extractAnthropicThinking(allocator, raw);
+    defer block.deinit(allocator);
+    try testing.expectEqualStrings("first second", block.thinking);
+    try testing.expectEqualStrings("sig-1", block.signature);
+}
+
+test "extractAnthropicThinking is empty for a response with no thinking" {
+    const allocator = testing.allocator;
+    var block = try extractAnthropicThinking(allocator, "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}");
+    defer block.deinit(allocator);
+    try testing.expect(block.isEmpty());
+    try testing.expectEqualStrings("", block.signature);
+
+    var junk = try extractAnthropicThinking(allocator, "not json");
+    defer junk.deinit(allocator);
+    try testing.expect(junk.isEmpty());
 }
 
 test "extractNativeToolCalls skips Anthropic text-only content" {

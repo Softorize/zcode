@@ -15,6 +15,7 @@ const prompt_keywords = @import("core/prompt_keywords.zig");
 const instructions_mod = @import("core/instructions.zig");
 const model_output = @import("core/model_output.zig");
 const parse_helpers = @import("core/parse_helpers.zig");
+const wire_turn = @import("core/wire_turn.zig");
 const types = @import("core/types.zig");
 const skills_types = @import("core/skill_types.zig");
 const provider_caps = @import("core/provider_caps.zig");
@@ -2340,6 +2341,15 @@ pub const AgentRuntime = struct {
         var stop_failure_error: []const u8 = "";
         var stop_failure_details: []const u8 = "";
         var stop_failure_last_assistant: ?[]const u8 = null;
+        // The real Messages-API conversation for this turn: the rendered user
+        // packet once, then an assistant message per model response (carrying
+        // its own `tool_use` ids and any thinking block) and a user message per
+        // round of tool results. Providers that understand it get this instead
+        // of a regenerated flat prompt, which is the only way a `tool_use` /
+        // `tool_result` pair can reach the wire at all. Turn-scoped arena, so
+        // one `deinit` frees every block.
+        var wire_conv = wire_turn.Conversation.init(self.allocator);
+        defer wire_conv.deinit();
         stop_retry: while (true) {
             while (!skip_model_loop and rounds < round_budget) : (rounds += 1) {
                 // sdk-headless-06: an SDK `interrupt` control_request sets a
@@ -2676,10 +2686,32 @@ pub const AgentRuntime = struct {
                 const effective_output_cap: usize = max_output_escalation.effectiveCap(output_cap_override, configured_cap_u32);
                 output_cap_override = null;
 
+                // Grow this turn's Messages-API conversation to cover the round
+                // about to be sent. The opening message is the rendered user
+                // packet; from the second round on, only the per-round delta
+                // rides along (the user turn and the stable head are already in
+                // message 0, and the tool calls are now structural messages
+                // rather than replayed [HISTORY] text). A trailing assistant
+                // message with nothing after it would be read as a prefill to
+                // continue, so the delta also guarantees the array ends on a
+                // user message.
+                if (wire_conv.isEmpty()) {
+                    try wire_conv.addText(.user, rendered_prompt.user);
+                } else {
+                    const delta = prompt_engine.roundDelta(rendered_prompt.user);
+                    if (delta.len > 0) {
+                        try wire_conv.addText(.user, delta);
+                    } else if (wire_conv.lastRole()) |role| {
+                        if (role == .assistant) try wire_conv.addText(.user, "Continue.");
+                    }
+                }
+                const wire_messages = try wire_conv.messages();
+
                 const request = types.ModelRequest{
                     .model = self.active_model,
                     .system_prompt = rendered_prompt.system,
                     .prompt = rendered_prompt.user,
+                    .wire_messages = wire_messages,
                     .max_output_tokens = effective_output_cap,
                     .context_window = self.cfg.model_context_window,
                     .cache_hints = effective_cache_hints,
@@ -2770,7 +2802,7 @@ pub const AgentRuntime = struct {
                 defer self.allocator.free(response.raw);
                 defer self.allocator.free(response.text);
                 defer if (response.tool_calls_json.len > 0) self.allocator.free(response.tool_calls_json);
-                defer if (response.reasoning_text.len > 0) self.allocator.free(response.reasoning_text);
+                defer response.freeReasoning(self.allocator);
                 self.recordResponseUsage(
                     response.usage_input_tokens,
                     response.usage_output_tokens,
@@ -2889,6 +2921,24 @@ pub const AgentRuntime = struct {
                             break;
                         }
                     }
+                }
+
+                // Echo this assistant turn into the wire conversation, in the
+                // order the API expects the blocks back: the thinking block
+                // first (complete and unmodified, signature included -- the
+                // docs require it to accompany the tool_result for the same
+                // turn), then the text, then one `tool_use` per call carrying
+                // the id the MODEL minted. Recorded before the local synthesis
+                // fallbacks below, so a call zcode invented from intent text --
+                // which has no wire id and therefore nothing to answer -- is
+                // never passed off as something the model asked for.
+                if (response.reasoning_text.len > 0) {
+                    try wire_conv.addThinking(response.reasoning_text, response.reasoning_signature);
+                }
+                try wire_conv.addText(.assistant, parsed.assistant_text);
+                for (parsed.tool_calls) |call| {
+                    if (call.id.len == 0) continue;
+                    try wire_conv.addToolUse(call.id, call.name, call.raw_input);
                 }
 
                 // Synthesis: when the model emits ONLY a first-person
@@ -3480,6 +3530,24 @@ pub const AgentRuntime = struct {
                 defer self.allocator.free(parallel_executed);
                 @memset(parallel_executed, false);
 
+                // api-protocol: the `tool_result` for each `tool_use` this
+                // round, collected as the round runs and emitted together once
+                // every pass has finished. Keyed by call index so the answers
+                // go back in the order the model asked for them, and so a call
+                // that reached no branch at all stays visibly unanswered --
+                // the API rejects an assistant turn whose `tool_use` blocks
+                // have no matching results, so the emitter below has to be
+                // able to tell "not answered" from "answered with nothing".
+                // The arena holds only this round's result text; it is freed
+                // on the way out of the round, after `wire_conv` has taken its
+                // own copies.
+                const RoundResult = struct { content: []const u8, is_error: bool };
+                var round_result_arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer round_result_arena.deinit();
+                const round_alloc = round_result_arena.allocator();
+                const round_results = try round_alloc.alloc(?RoundResult, parsed.tool_calls.len);
+                @memset(round_results, null);
+
                 if (parsed.tool_calls.len > 1 and allow_tools and !action_tools_only_this_round) {
                     const concurrent = @import("tools/concurrent_executor.zig");
                     var ro_calls = std.array_list.Managed(concurrent.ToolCall).init(self.allocator);
@@ -3559,6 +3627,10 @@ pub const AgentRuntime = struct {
                             defer self.allocator.free(refusal_msg);
                             try self.appendHistoryTurn(.tool, refusal_msg);
                             try self.pushRecentOutcome(refusal_msg);
+                            round_results[ro_indices.items[ro_i]] = .{
+                                .content = try round_alloc.dupe(u8, refusal_history),
+                                .is_error = agent_tools.traceIsError(decision),
+                            };
                             try traces.append(decision);
                         }
 
@@ -3643,6 +3715,10 @@ pub const AgentRuntime = struct {
                                     audit_end,
                                     if (output.executed and output.success) 0 else 1,
                                 );
+                                round_results[approved_indices.items[i]] = .{
+                                    .content = try round_alloc.dupe(u8, history_output),
+                                    .is_error = agent_tools.traceIsError(batch_trace),
+                                };
                                 try traces.append(batch_trace);
                                 if (reporter != null and output.executed) {
                                     agent_tools.emitToolTraceToReporter(reporter.?, output.name, output.args, output.output);
@@ -3691,6 +3767,10 @@ pub const AgentRuntime = struct {
                         );
                         defer self.allocator.free(blocked_msg);
                         try self.appendHistoryTurn(.tool, blocked_msg);
+                        round_results[call_idx] = .{
+                            .content = try round_alloc.dupe(u8, blocked_msg),
+                            .is_error = true,
+                        };
                         continue;
                     }
                     if (read_only_tools and !agent_tools.isReadOnlyTool(effective_call_name)) {
@@ -3702,6 +3782,10 @@ pub const AgentRuntime = struct {
                         );
                         defer self.allocator.free(blocked_msg);
                         try self.appendHistoryTurn(.tool, blocked_msg);
+                        round_results[call_idx] = .{
+                            .content = try round_alloc.dupe(u8, blocked_msg),
+                            .is_error = true,
+                        };
                         continue;
                     }
                     var tool_summary_buf: [160]u8 = undefined;
@@ -3766,6 +3850,10 @@ pub const AgentRuntime = struct {
 
                     try self.appendHistoryTurn(.tool, tool_msg);
                     try self.pushRecentOutcome(tool_msg);
+                    round_results[call_idx] = .{
+                        .content = try round_alloc.dupe(u8, history_output),
+                        .is_error = agent_tools.traceIsError(trace),
+                    };
                     try traces.append(trace);
                     const action_succeeded = trace.executed and agent_tools.toolActionSucceeded(trace.name, trace.args, trace.output);
                     if (is_action_tool and !agent_tools.isVerificationTool(trace.name, call.args)) {
@@ -3790,6 +3878,29 @@ pub const AgentRuntime = struct {
 
                     if (self.strict and agent_tools.isStrictViolationTrace(trace)) {
                         strict_violation_any = true;
+                    }
+                }
+
+                // api-protocol: answer every `tool_use` this round carried, in
+                // the order the model asked. "Add a user message with one
+                // tool_result block for each tool_use block in that content,
+                // even if the tool failed" -- so a call that fell out of the
+                // passes above without an outcome (interrupted mid-batch, or
+                // stopped by a guard that only logged) still gets an explicit
+                // error result. Calls with no id came from the text-protocol
+                // fallback or from local synthesis: there is no wire call to
+                // answer, and inventing an id would answer nothing.
+                for (parsed.tool_calls, 0..) |call, result_idx| {
+                    if (call.id.len == 0) continue;
+                    if (wire_conv.hasToolResult(call.id)) continue;
+                    if (round_results[result_idx]) |r| {
+                        try wire_conv.addToolResult(call.id, r.content, r.is_error);
+                    } else {
+                        try wire_conv.addToolResult(
+                            call.id,
+                            "This tool call was not executed.",
+                            true,
+                        );
                     }
                 }
 
@@ -5938,7 +6049,7 @@ pub const AgentRuntime = struct {
         defer self.allocator.free(response.raw);
         defer self.allocator.free(response.text);
         defer if (response.tool_calls_json.len > 0) self.allocator.free(response.tool_calls_json);
-        defer if (response.reasoning_text.len > 0) self.allocator.free(response.reasoning_text);
+        defer response.freeReasoning(self.allocator);
 
         const parsed = (session_title.parseTitle(self.allocator, response.text) catch return) orelse return;
         defer self.allocator.free(parsed);
@@ -5982,7 +6093,7 @@ pub const AgentRuntime = struct {
         defer self.allocator.free(response.raw);
         defer self.allocator.free(response.text);
         defer if (response.tool_calls_json.len > 0) self.allocator.free(response.tool_calls_json);
-        defer if (response.reasoning_text.len > 0) self.allocator.free(response.reasoning_text);
+        defer response.freeReasoning(self.allocator);
 
         return side_question_mod.parseAnswer(self.allocator, response.text);
     }
