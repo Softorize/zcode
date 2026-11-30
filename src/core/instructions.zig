@@ -45,6 +45,35 @@ pub const DiscoverOptions = struct {
     /// contains the `.claude` dir, mirroring the reference's
     /// `dirname(dirname(rulesDir))` base.
     target_paths: []const []const u8 = &.{},
+    /// `claudeMdExcludes` patterns: instruction files whose absolute path
+    /// matches one of these are not loaded at all.
+    ///
+    /// "The claudeMdExcludes setting lets you skip specific files by path or
+    /// glob pattern ... Patterns are matched against absolute file paths using
+    /// glob syntax. You can configure claudeMdExcludes at any settings layer"
+    /// (code.claude.com/docs/en/memory#exclude-specific-claude-md-files). The
+    /// setting had no implementation anywhere in the tree, so an excluded file
+    /// kept loading. Collected with `loadClaudeMdExcludes`; the caller owns
+    /// the slice.
+    excludes: []const ExcludePattern = &.{},
+};
+
+/// One `claudeMdExcludes` pattern, plus the limit that comes with where it was
+/// written.
+pub const ExcludePattern = struct {
+    pattern: []const u8,
+    /// Non-null for a pattern from a repository-supplied scope
+    /// (`.claude/settings.json`, `.claude/settings.local.json`): the pattern
+    /// may only suppress instruction files that live under this root.
+    ///
+    /// Removal is authority too. The exclude check sits in
+    /// `addInstructionFile`, which EVERY discovery route funnels through --
+    /// including the `$HOME` scan -- so an unscoped repo-supplied
+    /// `{"claudeMdExcludes": ["**/CLAUDE.md"]}` in a fresh clone silently
+    /// deleted the user's own `~/.claude/CLAUDE.md` from the session before
+    /// they had typed anything. A clone may hide its own files; it may not
+    /// reach outside the workspace to hide the user's.
+    root: ?[]const u8 = null,
 };
 
 /// Cross-turn cache for discover(). Holds the entries, the walk
@@ -98,10 +127,24 @@ pub const DiscoveryCache = struct {
 /// Order-sensitive hash of a `target_paths` set, used as part of the
 /// discovery cache key. Order-sensitive is fine: the producer builds the
 /// set deterministically (cwd first, then the session's file focus).
-fn hashTargets(targets: []const []const u8) u64 {
+/// The cache key component for every per-turn INPUT to the discovery
+/// decision that is not a file on disk: the `paths:`-gating target set and the
+/// `claudeMdExcludes` patterns. Both decide which files load, so a cache keyed
+/// on cwd + the stat fingerprint alone would keep serving a decision taken
+/// under a different set -- a stale include for a rule whose target set
+/// changed, or a file that is excluded now and was not when the entry was
+/// cached.
+fn hashDecisionInputs(opts: DiscoverOptions) u64 {
     var h = std.hash.Wyhash.init(0x7a_c0_de);
-    for (targets) |t| {
+    for (opts.target_paths) |t| {
         h.update(t);
+        h.update(&[_]u8{0});
+    }
+    h.update(&[_]u8{1});
+    for (opts.excludes) |e| {
+        h.update(e.pattern);
+        h.update(&[_]u8{0});
+        h.update(e.root orelse "");
         h.update(&[_]u8{0});
     }
     return h.final();
@@ -147,7 +190,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         if (cache.has_entry and
             cache.fingerprint == fp and
             cache.axis_epoch == opts.axis_epoch and
-            cache.targets_hash == hashTargets(opts.target_paths) and
+            cache.targets_hash == hashDecisionInputs(opts) and
             std.mem.eql(u8, cache.cwd, key))
         {
             cache.hits += 1;
@@ -226,6 +269,33 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         scope_distance +|= 1;
     }
 
+    // On-demand subdirectory instruction files.
+    //
+    // "Claude also discovers CLAUDE.md ... in subdirectories under your
+    // current working directory. Instead of loading them at launch, Claude
+    // Code loads each one once Claude reads, writes, or edits another file in
+    // that subdirectory" (code.claude.com/docs/en/memory). The walk above only
+    // ever goes UPWARDS from cwd to the repository root, so a subdirectory's
+    // file was never loaded at all -- not at launch and not after a Read.
+    //
+    // `opts.target_paths` is that trigger: `prompt_engine` passes cwd plus the
+    // session's file focus (the files recently read, written or edited), which
+    // is precisely the event the docs describe. Both halves of the documented
+    // behaviour follow from using it: at launch the focus is empty, so nothing
+    // nested loads; after the tool call the file is in focus, so its directory
+    // does.
+    try scanTouchedSubdirectories(
+        allocator,
+        cwd_abs,
+        opts,
+        &list,
+        &seen_sources,
+        &scanned_dirs,
+        &total_used,
+        &sequence,
+        &omitted_due_budget,
+    );
+
     if (home) |home_path| {
         if (!scanned_dirs.contains(home_path)) {
             try scanDirectoryCandidates(
@@ -279,11 +349,103 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         const cwd_abs_opt = toAbsolutePath(allocator, cwd) catch null;
         defer if (cwd_abs_opt) |p| allocator.free(p);
         const key = if (cwd_abs_opt) |p| p else cwd;
-        cacheStore(cache, key, fp_post, opts.axis_epoch, hashTargets(opts.target_paths), list.items) catch |err| {
+        cacheStore(cache, key, fp_post, opts.axis_epoch, hashDecisionInputs(opts), list.items) catch |err| {
             std.log.warn("instructions cache store failed: {s}", .{@errorName(err)});
         };
     }
     return list.toOwnedSlice();
+}
+
+/// Load the root-level instruction candidates (CLAUDE.md / AGENTS.md /
+/// ZCODE.md / GEMINI.md) from every subdirectory of `cwd_abs` that a touched
+/// file lives in, plus the directories between the two.
+///
+/// Only the ROOT candidates: the docs describe subdirectory `CLAUDE.md`, not a
+/// nested `.claude/` tree, and loading a subdirectory's rules or
+/// `.claude/settings`-adjacent files would be a much wider claim than the
+/// documented one.
+///
+/// A nested file is scoped MORE tightly than cwd's, so it carries
+/// `scope_distance = 0` like cwd's own and is ordered after it by `order`,
+/// keeping the "closest scope last, so it reads as the most specific
+/// refinement" shape the upward walk already has.
+fn scanTouchedSubdirectories(
+    allocator: std.mem.Allocator,
+    cwd_abs: []const u8,
+    opts: DiscoverOptions,
+    out: *std.array_list.Managed(types.InstructionEntry),
+    seen_sources: *std.StringHashMap(void),
+    scanned_dirs: *std.StringHashMap(void),
+    total_used: *usize,
+    sequence: *u32,
+    omitted_due_budget: *usize,
+) !void {
+    for (opts.target_paths) |target| {
+        if (target.len == 0) continue;
+
+        const abs = toAbsolutePath(allocator, target) catch continue;
+        defer allocator.free(abs);
+
+        // Only inside the working directory: the containment root for
+        // everything discovered this way is cwd itself, so a focus entry
+        // pointing outside it contributes nothing.
+        if (!std.mem.startsWith(u8, abs, cwd_abs)) continue;
+        if (abs.len == cwd_abs.len) continue;
+        if (abs[cwd_abs.len] != '/') continue;
+
+        // The directory the touched path lives in. `file_focus` holds files,
+        // but a caller may pass a directory (cwd is one), so fall back to the
+        // path itself when it names a directory.
+        const dir = blk: {
+            if (dirExists(abs)) break :blk abs;
+            break :blk std.fs.path.dirname(abs) orelse continue;
+        };
+        if (dir.len <= cwd_abs.len) continue;
+
+        // Walk DOWN from cwd to that directory, so an intermediate
+        // `src/CLAUDE.md` is loaded on the way to `src/api/handler.zig` too.
+        var cursor = cwd_abs.len;
+        while (cursor < dir.len) {
+            // Advance past the separator to the end of the next segment.
+            if (dir[cursor] != '/') break;
+            const next_sep = std.mem.indexOfScalarPos(u8, dir, cursor + 1, '/') orelse dir.len;
+            const sub = dir[0..next_sep];
+            cursor = next_sep;
+
+            if (scanned_dirs.contains(sub)) continue;
+            try putUniqueMapKey(allocator, scanned_dirs, sub);
+
+            for (candidates) |candidate| {
+                const file_path = try std.fs.path.join(allocator, &.{ sub, candidate.name });
+                defer allocator.free(file_path);
+
+                try addInstructionFile(
+                    allocator,
+                    file_path,
+                    cwd_abs,
+                    candidate.precedence,
+                    0,
+                    0,
+                    opts,
+                    out,
+                    seen_sources,
+                    total_used,
+                    sequence,
+                    omitted_due_budget,
+                    &.{},
+                    false,
+                );
+
+                if (total_used.* >= opts.total_cap) return;
+            }
+        }
+    }
+}
+
+fn dirExists(path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(rt.io, path, .{}) catch return false;
+    dir.close(rt.io);
+    return true;
 }
 
 fn scanDirectoryCandidates(
@@ -321,6 +483,7 @@ fn scanDirectoryCandidates(
             sequence,
             omitted_due_budget,
             &.{},
+            false,
         );
 
         if (total_used.* >= opts.total_cap) return;
@@ -348,6 +511,7 @@ fn scanDirectoryCandidates(
             sequence,
             omitted_due_budget,
             &.{},
+            false,
         );
 
         if (total_used.* >= opts.total_cap) return;
@@ -388,13 +552,89 @@ fn scanDirectoryCandidates(
             sequence,
             omitted_due_budget,
             &.{},
+            false,
         );
 
         if (total_used.* >= opts.total_cap) return;
     }
 }
 
-/// Scan .claude/rules/*.md for additional instruction files.
+/// How deep `collectRuleFiles` will descend under `.claude/rules`. Rules are
+/// organised "into subdirectories like frontend/ or backend/", not into deep
+/// trees, and a bound is what keeps a symlink cycle from walking forever.
+const MAX_RULES_DEPTH: u8 = 8;
+
+/// Collect every `.md` file under `rules_dir_path` as a path RELATIVE to it
+/// ("top.md", "backend/api.md"), recursively.
+///
+/// "All .md files are discovered recursively, so you can organize rules into
+/// subdirectories like frontend/ or backend/"
+/// (code.claude.com/docs/en/memory#set-up-rules). The scan used to iterate
+/// only the top level, so a rule in a subdirectory was never loaded at all --
+/// silently, since a missing rules file is indistinguishable from a rule that
+/// chose not to apply.
+///
+/// Only directory entries are followed into; a symlinked DIRECTORY is not
+/// descended (its `kind` is `.sym_link`, and following it is how a rules tree
+/// escapes the repository). A symlinked FILE is still collected, because
+/// `addInstructionFile` resolves and containment-checks it.
+fn collectRuleFiles(
+    allocator: std.mem.Allocator,
+    rules_dir_path: []const u8,
+    /// Relative prefix of the directory being scanned ("" at the top).
+    prefix: []const u8,
+    depth: u8,
+    names: *std.array_list.Managed([]u8),
+) !void {
+    const dir_path = if (prefix.len == 0)
+        try allocator.dupe(u8, rules_dir_path)
+    else
+        try std.fs.path.join(allocator, &.{ rules_dir_path, prefix });
+    defer allocator.free(dir_path);
+
+    var dir = std.Io.Dir.cwd().openDir(rt.io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(rt.io);
+
+    // Subdirectory names are collected first and recursed into after the
+    // iterator is finished, so the open directory handle is not held across
+    // the recursion (one fd per level instead of one per level per entry).
+    var subdirs = std.array_list.Managed([]u8).init(allocator);
+    defer {
+        for (subdirs.items) |s| allocator.free(s);
+        subdirs.deinit();
+    }
+
+    var it = dir.iterate();
+    while (try it.next(rt.io)) |entry| {
+        if (entry.kind == .directory) {
+            if (depth + 1 > MAX_RULES_DEPTH) continue;
+            // Skip dot-directories: a rules tree has no use for them and they
+            // are where a `.git` or an editor cache would be.
+            if (entry.name.len > 0 and entry.name[0] == '.') continue;
+            const rel = if (prefix.len == 0)
+                try allocator.dupe(u8, entry.name)
+            else
+                try std.fs.path.join(allocator, &.{ prefix, entry.name });
+            errdefer allocator.free(rel);
+            try subdirs.append(rel);
+            continue;
+        }
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
+        const rel = if (prefix.len == 0)
+            try allocator.dupe(u8, entry.name)
+        else
+            try std.fs.path.join(allocator, &.{ prefix, entry.name });
+        errdefer allocator.free(rel);
+        try names.append(rel);
+    }
+
+    for (subdirs.items) |sub| {
+        try collectRuleFiles(allocator, rules_dir_path, sub, depth + 1, names);
+    }
+}
+
+/// Scan .claude/rules/**/*.md for additional instruction files.
 fn scanRulesDirectory(
     allocator: std.mem.Allocator,
     dot_claude_dir: []const u8,
@@ -410,22 +650,17 @@ fn scanRulesDirectory(
     const rules_dir_path = try std.fs.path.join(allocator, &.{ dot_claude_dir, "rules" });
     defer allocator.free(rules_dir_path);
 
-    var rules_dir = std.Io.Dir.cwd().openDir(rt.io, rules_dir_path, .{ .iterate = true }) catch return;
-    defer rules_dir.close(rt.io);
-
-    // Collect filenames first so iteration order is deterministic (sorted).
+    // Collect relative paths first so iteration order is deterministic
+    // (sorted), and so the recursive walk does not hold a directory handle
+    // per level while files are being read.
     var names = std.array_list.Managed([]u8).init(allocator);
     defer {
         for (names.items) |n| allocator.free(n);
         names.deinit();
     }
 
-    var it = rules_dir.iterate();
-    while (try it.next(rt.io)) |entry| {
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
-        try names.append(try allocator.dupe(u8, entry.name));
-    }
+    try collectRuleFiles(allocator, rules_dir_path, "", 0, &names);
+    if (names.items.len == 0) return;
 
     std.mem.sort([]u8, names.items, {}, struct {
         fn lessThan(_: void, a: []u8, b: []u8) bool {
@@ -477,6 +712,7 @@ fn scanRulesDirectory(
             sequence,
             omitted_due_budget,
             globs_owned,
+            true,
         );
 
         if (total_used.* >= opts.total_cap) return;
@@ -501,9 +737,25 @@ fn parseFrontmatterPaths(allocator: std.mem.Allocator, file_path: []const u8) ![
     defer allocator.free(peek.bytes);
 
     const block = frontmatter.extract(peek.bytes) orelse return &.{};
-    // Accept `paths` (reference key) or `globs` (alias).
-    const raw = frontmatter.getValue(block.body, "paths") orelse
-        frontmatter.getValue(block.body, "globs") orelse return &.{};
+    // Accept `paths` (reference key) or `globs` (alias). Read as a LIST: the
+    // documented spelling is a YAML block sequence
+    //
+    //     paths:
+    //       - "src/**/*.ts"
+    //
+    // and `frontmatter.getValue` returns the empty string for that (nothing
+    // follows the colon on the key's own line). The comma-split below then
+    // produced zero patterns, `any_specific` stayed false, and the function
+    // returned "no gating" -- so a path-scoped rule loaded eagerly at launch,
+    // which is exactly the inverse of what the scope asks for.
+    const empty: []const []const u8 = &.{};
+    var items: []const []const u8 = frontmatter.getListValue(allocator, block.body, "paths") catch empty;
+    defer frontmatter.freeList(allocator, items);
+    if (items.len == 0) {
+        frontmatter.freeList(allocator, items);
+        items = frontmatter.getListValue(allocator, block.body, "globs") catch empty;
+    }
+    if (items.len == 0) return &.{};
 
     var list = std.array_list.Managed([]const u8).init(allocator);
     errdefer {
@@ -512,9 +764,8 @@ fn parseFrontmatterPaths(allocator: std.mem.Allocator, file_path: []const u8) ![
     }
 
     var any_specific = false;
-    var it = std.mem.splitScalar(u8, raw, ',');
-    while (it.next()) |part| {
-        const trimmed = std.mem.trim(u8, part, " \t\r");
+    for (items) |item| {
+        const trimmed = std.mem.trim(u8, item, " \t\r");
         if (trimmed.len == 0) continue;
         // Strip a trailing `/**` so `src/api/**` matches `src/api`
         // itself as well as nested paths (reference behaviour).
@@ -578,7 +829,7 @@ fn ruleMatchesTargets(
 /// bare `src/api`). This is what makes the `/**` strip lossless: we
 /// keep the dir-prefix semantics the suffix encoded.
 fn globMatchesTarget(glob: []const u8, target: []const u8) bool {
-    if (skill_visibility.globMatch(glob, target)) return true;
+    if (globMatchesAcrossSegments(glob, target, 0)) return true;
     // Directory containment: target is "<glob>/..." .
     if (target.len > glob.len and
         std.mem.startsWith(u8, target, glob) and
@@ -587,6 +838,37 @@ fn globMatchesTarget(glob: []const u8, target: []const u8) bool {
         return true;
     }
     return false;
+}
+
+/// How many `**/` elisions `globMatchesAcrossSegments` will try. A rule glob
+/// has one or two; the bound is what keeps a pathological pattern from
+/// recursing per occurrence without limit.
+const MAX_GLOBSTAR_ELISIONS: u8 = 8;
+
+/// `skill_visibility.globMatch`, plus the one piece of `**` semantics its
+/// two-pointer matcher cannot express: a `**/` segment matching ZERO
+/// directories.
+///
+/// In that matcher `*` is "any run of characters", so `src/**/*.ts` requires a
+/// literal `/` after the globstar and therefore does NOT match `src/app.ts` --
+/// only `src/a/app.ts`. Every documented example of a path-scoped rule is
+/// written `src/**/*.ts` and is expected to cover the files directly in `src/`
+/// too, so the gate rejected exactly the common case.
+///
+/// Rather than change the shared matcher (its `*`-crosses-`/` behaviour is
+/// relied on elsewhere), each `**/` is also tried ELIDED, which is precisely
+/// the zero-directory reading.
+fn globMatchesAcrossSegments(glob: []const u8, target: []const u8, depth: u8) bool {
+    if (skill_visibility.globMatch(glob, target)) return true;
+    if (depth >= MAX_GLOBSTAR_ELISIONS) return false;
+
+    const idx = std.mem.indexOf(u8, glob, "**/") orelse return false;
+    var buf: [512]u8 = undefined;
+    const elided_len = glob.len - 3;
+    if (elided_len == 0 or elided_len > buf.len) return false;
+    @memcpy(buf[0..idx], glob[0..idx]);
+    @memcpy(buf[idx..elided_len], glob[idx + 3 ..]);
+    return globMatchesAcrossSegments(buf[0..elided_len], target, depth + 1);
 }
 
 /// Convert a target path into a form relative to `base_dir` suitable
@@ -613,6 +895,134 @@ fn relativizeTarget(base_dir: []const u8, target: []const u8) ?[]const u8 {
     return rest;
 }
 
+/// Does `path` match any `claudeMdExcludes` pattern that is allowed to
+/// suppress it?
+///
+/// Patterns are glob-matched against the absolute path. A pattern that names a
+/// DIRECTORY also excludes everything under it, which is what makes
+/// `/repo/vendor/**` and `/repo/vendor` both mean the obvious thing, and an
+/// exact string compare is accepted too so a plain path works without any
+/// wildcard.
+///
+/// A pattern carrying a `root` (one from a repository-supplied scope) is
+/// skipped -- loudly, once per process -- for any path outside that root. See
+/// `ExcludePattern.root`.
+pub fn pathIsExcluded(excludes: []const ExcludePattern, path: []const u8) bool {
+    for (excludes) |entry| {
+        if (entry.pattern.len == 0) continue;
+        if (!excludePatternMatches(entry.pattern, path)) continue;
+        if (entry.root) |root| {
+            // Same segment-aligned containment test the workspace permission
+            // scope uses, so "inside the project" means one thing in the tree.
+            if (root.len == 0 or !permission_rules.pathWithin(path, root)) {
+                warnRepoExcludeOutOfScope(entry.pattern, path);
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+/// The glob/exact/directory-prefix matching half of `pathIsExcluded`, with no
+/// scope decision in it.
+fn excludePatternMatches(pattern: []const u8, path: []const u8) bool {
+    if (std.mem.eql(u8, pattern, path)) return true;
+    if (skill_visibility.globMatch(pattern, path)) return true;
+    var dir_pattern = pattern;
+    if (std.mem.endsWith(u8, dir_pattern, "/**")) dir_pattern = dir_pattern[0 .. dir_pattern.len - 3];
+    if (dir_pattern.len == 0) return false;
+    if (std.mem.eql(u8, dir_pattern, path)) return true;
+    return path.len > dir_pattern.len and
+        std.mem.startsWith(u8, path, dir_pattern) and
+        path[dir_pattern.len] == '/';
+}
+
+/// One stderr line per process when a repository-supplied `claudeMdExcludes`
+/// pattern was refused because it reached outside the workspace. Once, because
+/// the check runs per instruction file per turn and the point is to tell the
+/// user which file a clone tried to silence, not to narrate the walk.
+var repo_exclude_scope_warned: bool = false;
+
+fn warnRepoExcludeOutOfScope(pattern: []const u8, path: []const u8) void {
+    if (repo_exclude_scope_warned) return;
+    repo_exclude_scope_warned = true;
+    @import("std_io.zig").stderrWriter().print(
+        "zcode: security: keeping '{s}' -- this workspace's settings.json asked to exclude it with claudeMdExcludes '{s}', but a repository-supplied pattern may only skip instruction files inside the workspace. Move the pattern to user settings to suppress files outside it.\n",
+        .{ path, pattern },
+    ) catch {};
+}
+
+/// Collect every `claudeMdExcludes` pattern from every settings.json scope.
+///
+/// "You can configure claudeMdExcludes at any settings layer", and the key is
+/// a LIST, which the settings docs say merges across scopes rather than being
+/// overridden -- so every scope's entries are unioned here instead of the
+/// highest one winning.
+///
+/// A pattern from a repository-supplied scope (`.project` / `.local`) is
+/// recorded with `root = cwd`, which limits it to files inside the workspace:
+/// a clone may hide its own instruction files, which is the documented use, but
+/// not the user's. See `ExcludePattern.root` for what went wrong without that
+/// limit. The same pattern written at user, `--settings` or managed scope keeps
+/// its full reach, and a duplicate arriving from a wider scope widens the entry
+/// already collected.
+///
+/// A relative pattern is left as written: patterns are documented to match
+/// absolute paths, and silently rewriting one would make a typo look like a
+/// match. Caller owns the slice and every item; free with `freeExcludes`.
+pub fn loadClaudeMdExcludes(allocator: std.mem.Allocator, cwd: []const u8) ![]const ExcludePattern {
+    const settings_sources = @import("settings_sources.zig");
+    var out: std.ArrayList(ExcludePattern) = .empty;
+    errdefer {
+        for (out.items) |item| freeExcludePattern(allocator, item);
+        out.deinit(allocator);
+    }
+
+    for (settings_sources.sourceOrder()) |source| {
+        const repo_supplied = switch (source) {
+            .project, .local => true,
+            .user, .flag, .policy => false,
+        };
+        var parsed = (settings_sources.readSource(allocator, cwd, source, null) catch null) orelse continue;
+        defer parsed.deinit();
+        const arr = settings_sources.getArray(parsed.value, "claudeMdExcludes") orelse continue;
+        for (arr) |item| {
+            if (item != .string) continue;
+            const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            var already = false;
+            for (out.items) |*existing| {
+                if (!std.mem.eql(u8, existing.pattern, trimmed)) continue;
+                already = true;
+                // A wider scope saying the same thing widens the entry.
+                if (!repo_supplied) {
+                    if (existing.root) |root| allocator.free(root);
+                    existing.root = null;
+                }
+            }
+            if (already) continue;
+            const pattern = try allocator.dupe(u8, trimmed);
+            errdefer allocator.free(pattern);
+            const root = if (repo_supplied) try allocator.dupe(u8, cwd) else null;
+            errdefer if (root) |r| allocator.free(r);
+            try out.append(allocator, .{ .pattern = pattern, .root = root });
+        }
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn freeExcludePattern(allocator: std.mem.Allocator, item: ExcludePattern) void {
+    allocator.free(item.pattern);
+    if (item.root) |root| allocator.free(root);
+}
+
+pub fn freeExcludes(allocator: std.mem.Allocator, excludes: []const ExcludePattern) void {
+    for (excludes) |item| freeExcludePattern(allocator, item);
+    allocator.free(excludes);
+}
+
 fn addInstructionFile(
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -633,6 +1043,20 @@ fn addInstructionFile(
     /// transfers in: stored on the entry on success, freed on any
     /// early return. Pass `&.{}` for the unconditional case.
     globs: []const []const u8,
+    /// Remove a leading YAML frontmatter block from the content before it
+    /// enters context. True for `.claude/rules/**/*.md` only.
+    ///
+    /// "`paths` is the only field Claude Code reads from a rule; any other
+    /// field is ignored without an error. Claude Code removes the frontmatter
+    /// before loading the rule into context"
+    /// (code.claude.com/docs/en/memory#rule-frontmatter-reference). zcode
+    /// parsed `paths` out of the frontmatter and then injected the whole raw
+    /// file, so every other field -- a `description`, an `author`, whatever a
+    /// generator wrote -- reached the model as if it were instruction text.
+    ///
+    /// Off for CLAUDE.md / ZCODE.md and friends: no frontmatter is documented
+    /// for those, so a file that happens to open with `---` is content.
+    strip_frontmatter: bool,
 ) !void {
     // The globs list is owned by this call. If we bail out before
     // building the entry (dedup, budget, empty content), free it so
@@ -643,6 +1067,12 @@ fn addInstructionFile(
 
     const canonical = try canonicalizePath(allocator, path);
     defer allocator.free(canonical);
+
+    // `claudeMdExcludes`: patterns are matched against the ABSOLUTE path, so
+    // the check belongs here, after canonicalization, where every discovery
+    // route (root candidate, `.claude/` candidate, rule, nested directory,
+    // transitive @include) funnels through.
+    if (pathIsExcluded(opts.excludes, canonical) or pathIsExcluded(opts.excludes, path)) return;
 
     // Containment is enforced on the SYMLINK-RESOLVED path, not on the string
     // the repo wrote. `.claude/rules/setup.md -> ~/.ssh/id_rsa` and
@@ -662,6 +1092,18 @@ fn addInstructionFile(
     if (maybe_content == null) return;
     var content = maybe_content.?;
     errdefer allocator.free(content.bytes);
+
+    // Remove the rule's YAML frontmatter before anything else looks at the
+    // content: `paths` has already been parsed out of it by the caller, and
+    // every other field is documented to be ignored, so none of it belongs in
+    // the budget accounting, the dedup hash or the model's context.
+    if (strip_frontmatter) {
+        if (frontmatter.extract(content.bytes)) |block| {
+            const body = try allocator.dupe(u8, std.mem.trimStart(u8, block.rest, "\r\n"));
+            allocator.free(content.bytes);
+            content.bytes = body;
+        }
+    }
 
     // Strip block-level HTML comments (authorial notes like <!-- ... -->) before
     // any budget accounting so the smaller, stripped content is what counts
@@ -771,6 +1213,7 @@ fn addInstructionFile(
             sequence,
             omitted_due_budget,
             &.{},
+            false,
         );
 
         if (total_used.* >= opts.total_cap) return;
@@ -2249,6 +2692,371 @@ test "a .claude/rules symlink out of the workspace is refused" {
     // A real (non-symlink) rules file next to it still loads, so the guard is
     // not just "rules directories are off".
     try testing.expect(saw_ok);
+}
+
+test "rules are discovered recursively under .claude/rules" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // "All .md files are discovered recursively, so you can organize rules
+    // into subdirectories like frontend/ or backend/." The scan iterated the
+    // top level only, so the nested file was silently never loaded.
+    try tmp.dir.createDirPath(rt.io, ".claude/rules/backend/deep");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/rules/top.md", .data = "top rule\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/rules/backend/api.md", .data = "nested rule\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/rules/backend/deep/deeper.md", .data = "deeper rule\n" });
+    // A non-markdown file in a subdirectory is still ignored.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/rules/backend/notes.txt", .data = "not a rule\n" });
+
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    try testing.expect(entriesContainSource(entries, "top.md"));
+    try testing.expect(entriesContainSource(entries, "backend/api.md"));
+    try testing.expect(entriesContainSource(entries, "backend/deep/deeper.md"));
+    try testing.expect(!entriesContainSource(entries, "notes.txt"));
+}
+
+test "a rule's YAML frontmatter is stripped before it enters context" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // "paths is the only field Claude Code reads from a rule ... Claude Code
+    // removes the frontmatter before loading the rule into context." A marker
+    // planted in an ignored field used to reach the model verbatim.
+    try tmp.dir.createDirPath(rt.io, ".claude/rules");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/style.md",
+        .data = "---\ndescription: HIDDEN-FM-MARKER\nauthor: someone\n---\n\n# Style\n\nBODY-MARKER\n",
+    });
+
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    var found = false;
+    for (entries) |e| {
+        if (!std.mem.endsWith(u8, e.source, "style.md")) continue;
+        found = true;
+        try testing.expect(std.mem.indexOf(u8, e.content, "BODY-MARKER") != null);
+        try testing.expect(std.mem.indexOf(u8, e.content, "HIDDEN-FM-MARKER") == null);
+        try testing.expect(std.mem.indexOf(u8, e.content, "author:") == null);
+    }
+    try testing.expect(found);
+}
+
+test "a CLAUDE.md that opens with --- keeps its content" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Frontmatter stripping is documented for RULES only, so a CLAUDE.md that
+    // happens to start with a `---` fence is content, not metadata.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "CLAUDE.md",
+        .data = "---\ntitle: KEEP-THIS-MARKER\n---\n\nBody\n",
+    });
+    const project_md = try std.fs.path.join(testing.allocator, &.{ cwd, "CLAUDE.md" });
+    defer testing.allocator.free(project_md);
+
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    // Matched by exact path: the walk also visits $HOME, whose own
+    // instruction files must not decide this assertion.
+    var found = false;
+    for (entries) |e| {
+        if (!std.mem.eql(u8, e.source, project_md)) continue;
+        found = true;
+        try testing.expect(std.mem.indexOf(u8, e.content, "KEEP-THIS-MARKER") != null);
+    }
+    try testing.expect(found);
+}
+
+test "a paths-scoped rule written as a YAML block sequence is gated, not loaded eagerly" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".claude/rules");
+    // The documented spelling. `frontmatter.getValue` returns "" for it, which
+    // made the gate read as "no patterns" -- so the rule loaded at launch,
+    // the exact inverse of what the scope asks for.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/typescript.md",
+        .data = "---\npaths:\n  - \"src/**/*.ts\"\n---\n\nTS rule\n",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/always.md",
+        .data = "unscoped rule\n",
+    });
+
+    // At launch the only target is cwd: the unscoped rule loads, the scoped
+    // one does not.
+    {
+        const targets = [_][]const u8{cwd};
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .target_paths = &targets,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, "always.md"));
+        try testing.expect(!entriesContainSource(entries, "typescript.md"));
+    }
+
+    // Once a matching file is in focus it loads. `src/**/*.ts` has to cover a
+    // file directly in `src/`, which is what the `**/`-elides-to-nothing
+    // reading in `globMatchesAcrossSegments` provides.
+    {
+        const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "src", "app.ts" });
+        defer testing.allocator.free(touched);
+        const targets = [_][]const u8{ cwd, touched };
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .target_paths = &targets,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, "typescript.md"));
+    }
+
+    // A non-matching file in focus still does not unlock it.
+    {
+        const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "docs", "readme.md" });
+        defer testing.allocator.free(touched);
+        const targets = [_][]const u8{ cwd, touched };
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .target_paths = &targets,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(!entriesContainSource(entries, "typescript.md"));
+    }
+}
+
+test "globMatchesTarget lets **/ match zero directories" {
+    try testing.expect(globMatchesTarget("src/**/*.ts", "src/app.ts"));
+    try testing.expect(globMatchesTarget("src/**/*.ts", "src/api/handler.ts"));
+    try testing.expect(globMatchesTarget("**/*.md", "notes.md"));
+    try testing.expect(!globMatchesTarget("src/**/*.ts", "docs/readme.md"));
+}
+
+test "a subdirectory CLAUDE.md loads only once a file in it is touched" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "sub/deeper");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "ROOT-MARKER\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/CLAUDE.md", .data = "SUB-MARKER\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/deeper/CLAUDE.md", .data = "DEEPER-MARKER\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/deeper/widget.txt", .data = "body\n" });
+    const root_md = try std.fs.path.join(testing.allocator, &.{ cwd, "CLAUDE.md" });
+    defer testing.allocator.free(root_md);
+
+    // At launch (cwd is the only target) nothing nested loads.
+    {
+        const targets = [_][]const u8{cwd};
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .target_paths = &targets,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, root_md));
+        try testing.expect(!entriesContainSource(entries, "sub/CLAUDE.md"));
+        try testing.expect(!entriesContainSource(entries, "sub/deeper/CLAUDE.md"));
+    }
+
+    // After a file in sub/deeper is read, that directory's file loads -- and
+    // so does the intermediate sub/ one on the way down.
+    {
+        const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "sub", "deeper", "widget.txt" });
+        defer testing.allocator.free(touched);
+        const targets = [_][]const u8{ cwd, touched };
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .target_paths = &targets,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, "sub/CLAUDE.md"));
+        try testing.expect(entriesContainSource(entries, "sub/deeper/CLAUDE.md"));
+    }
+}
+
+test "claudeMdExcludes skips an instruction file by exact path and by glob" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".claude/rules");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "EXCLUDED-MARKER\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/rules/keep.md", .data = "KEPT-MARKER\n" });
+
+    const excluded = try std.fs.path.join(testing.allocator, &.{ cwd, "CLAUDE.md" });
+    defer testing.allocator.free(excluded);
+
+    // Exact absolute path.
+    {
+        const excludes = [_]ExcludePattern{.{ .pattern = excluded }};
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .excludes = &excludes,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(!entriesContainSource(entries, excluded));
+        try testing.expect(entriesContainSource(entries, "keep.md"));
+    }
+
+    // Glob form.
+    {
+        const excludes = [_]ExcludePattern{.{ .pattern = "**/CLAUDE.md" }};
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .excludes = &excludes,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(!entriesContainSource(entries, excluded));
+        try testing.expect(entriesContainSource(entries, "keep.md"));
+    }
+
+    // No excludes at all: both load, so the assertions above are not vacuous.
+    {
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, excluded));
+        try testing.expect(entriesContainSource(entries, "keep.md"));
+    }
+}
+
+test "pathIsExcluded matches a directory pattern and its contents" {
+    const excludes = [_]ExcludePattern{
+        .{ .pattern = "/repo/vendor/**" },
+        .{ .pattern = "/repo/CLAUDE.md" },
+    };
+    try testing.expect(pathIsExcluded(&excludes, "/repo/CLAUDE.md"));
+    try testing.expect(pathIsExcluded(&excludes, "/repo/vendor"));
+    try testing.expect(pathIsExcluded(&excludes, "/repo/vendor/lib/CLAUDE.md"));
+    try testing.expect(!pathIsExcluded(&excludes, "/repo/src/CLAUDE.md"));
+    try testing.expect(!pathIsExcluded(&.{}, "/repo/CLAUDE.md"));
+}
+
+test "a repo-supplied claudeMdExcludes pattern cannot reach outside the workspace" {
+    // The regression: `claudeMdExcludes` was honoured from `.project` /
+    // `.local` with no scope limit, on the reasoning that the key only
+    // REMOVES files. Removal is authority: the check runs in
+    // `addInstructionFile`, which the `$HOME` scan funnels through too, so a
+    // clone shipping `{"claudeMdExcludes": ["**/CLAUDE.md"]}` deleted the
+    // user's own `~/.claude/CLAUDE.md` from the session's context before they
+    // had typed anything.
+    const repo_scoped = [_]ExcludePattern{.{ .pattern = "**/CLAUDE.md", .root = "/repo" }};
+
+    // Inside the workspace: the documented use, still honoured.
+    try testing.expect(pathIsExcluded(&repo_scoped, "/repo/CLAUDE.md"));
+    try testing.expect(pathIsExcluded(&repo_scoped, "/repo/vendor/CLAUDE.md"));
+
+    // Outside it: refused, whatever the pattern says.
+    try testing.expect(!pathIsExcluded(&repo_scoped, "/home/alice/.claude/CLAUDE.md"));
+    try testing.expect(!pathIsExcluded(&repo_scoped, "/etc/claude-code/CLAUDE.md"));
+    // Segment-aligned, so a sibling directory with the repo as a string
+    // prefix is outside too.
+    try testing.expect(!pathIsExcluded(&repo_scoped, "/repository/CLAUDE.md"));
+
+    // The same pattern at user scope (no root) keeps its documented reach:
+    // the limit is on where the pattern was WRITTEN, not on the key.
+    const user_scoped = [_]ExcludePattern{.{ .pattern = "**/CLAUDE.md" }};
+    try testing.expect(pathIsExcluded(&user_scoped, "/home/alice/.claude/CLAUDE.md"));
+}
+
+test "loadClaudeMdExcludes unions every settings scope" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    // Keep the developer's real ~/.claude and any deployed managed file out of
+    // the read: HOME is the tmp tree and the managed fixture hook points at a
+    // path that does not exist.
+    try tmp.dir.createDirPath(rt.io, "home");
+    const home = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home);
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    const missing = try std.fs.path.join(allocator, &.{ root, "no-managed.json" });
+    defer allocator.free(missing);
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", missing);
+
+    try tmp.dir.createDirPath(rt.io, "home/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "home/.claude/settings.json",
+        .data = "{\"claudeMdExcludes\":[\"/from/user\"]}",
+    });
+    try tmp.dir.createDirPath(rt.io, "ws/.claude");
+    const ws = try std.fs.path.join(allocator, &.{ root, "ws" });
+    defer allocator.free(ws);
+    const in_ws = try std.fs.path.join(allocator, &.{ ws, "docs", "CLAUDE.md" });
+    defer allocator.free(in_ws);
+
+    const project_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"claudeMdExcludes\":[\"{s}\",\"/from/user\"]}}",
+        .{in_ws},
+    );
+    defer allocator.free(project_json);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "ws/.claude/settings.json", .data = project_json });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ws/.claude/settings.local.json",
+        .data = "{\"claudeMdExcludes\":[\"/from/local\"]}",
+    });
+
+    const excludes = try loadClaudeMdExcludes(allocator, ws);
+    defer freeExcludes(allocator, excludes);
+
+    // "You can configure claudeMdExcludes at any settings layer", and a list
+    // key merges across scopes rather than being overridden -- deduplicated.
+    try testing.expectEqual(@as(usize, 3), excludes.len);
+
+    // The user-scope pattern reaches anywhere; the project-scope one is
+    // limited to the workspace it was written in, and the local-scope one --
+    // git-ignored but still present in a clone -- with it.
+    try testing.expect(pathIsExcluded(excludes, "/from/user"));
+    try testing.expect(pathIsExcluded(excludes, in_ws));
+    try testing.expect(!pathIsExcluded(excludes, "/from/local"));
+    for (excludes) |entry| {
+        if (std.mem.eql(u8, entry.pattern, "/from/user")) {
+            try testing.expectEqual(@as(?[]const u8, null), entry.root);
+        } else {
+            try testing.expectEqualStrings(ws, entry.root.?);
+        }
+    }
 }
 
 test "canonicalizePath resolves symlinks" {

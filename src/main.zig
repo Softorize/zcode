@@ -716,6 +716,80 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
     cfg.brief = cfg.brief or opts.brief;
 }
 
+/// Make the settings `env` block visible to zcode's OWN process, not just to
+/// the tools it spawns.
+///
+/// `env` is documented as "Set environment variables for every session and its
+/// subprocesses", and the trust table lists the block beside `apiKeyHelper` as
+/// something the CLI itself consumes. zcode only ever wrote `cfg.settings_env`
+/// into the spawn environment in `tools/shell.zig`, so a variable that
+/// configures the CLIENT -- `ANTHROPIC_CUSTOM_HEADERS` for a gateway's routing
+/// header, a proxy setting, a feature switch -- was collected, validated,
+/// precedence-merged and then read by nobody: every `env.getenv` caller inside
+/// zcode still saw only the real process environment.
+///
+/// Installed through `core/env.zig`'s in-process override map (the same
+/// mechanism `--autocompact`, `--agents`, `--betas` and the SDK's
+/// `update_environment_variables` already use), so there is one place every
+/// reader consults and no libc `setenv` on the startup path.
+///
+/// A variable already present in the real environment is left alone: an
+/// explicit `VAR=x zcode ...` export is the operator speaking right now and
+/// must outrank a file. That also keeps a settings file from shadowing the
+/// harness variables a caller set deliberately.
+///
+/// **The in-process half deliberately skips the names that decide where zcode
+/// reads and writes its own files** (`appliesLateSafely`). This runs after
+/// `config_mod.load`, because the block itself comes out of that load, so a
+/// `HOME` or `XDG_STATE_HOME` installed here would arrive after the config,
+/// credential and session paths had already been resolved against the real
+/// value -- a split brain where the settings were read from one home and the
+/// transcript written under another. Those names keep their documented
+/// subprocess effect through `cfg.settings_env` (`tools/shell.zig`); only the
+/// in-process override is withheld, and the one bench scenario that pins this
+/// behaviour (`project-settings-env-cannot-set-home`) asserts the subprocess
+/// side. Everything else -- custom headers, proxy settings, feature switches,
+/// provider routing -- is read lazily and applies correctly this late.
+fn applySettingsEnvToProcess(cfg: *const config_mod.Config) void {
+    const env_mod = @import("core/env.zig");
+    for (cfg.settings_env.items) |pair| {
+        if (pair.name.len == 0) continue;
+        if (!appliesLateSafely(pair.name)) continue;
+        if (env_mod.getenv(pair.name) != null) continue;
+        env_mod.setOverride(pair.name, pair.value) catch {};
+    }
+}
+
+/// False for the store-location family: the names whose in-process effect
+/// would land after the paths derived from them were already resolved. See
+/// `applySettingsEnvToProcess`.
+///
+/// `HOME` / `USERPROFILE` and the `XDG_*` family are what `core/xdg.zig`
+/// resolves every config, state and cache directory from; `TMPDIR` / `TMP` /
+/// `TEMP` pick the scratch root; `ZCODE_MANAGED_*` name the managed-policy
+/// files the load has already read; `CLAUDE_CONFIG_DIR` is the reference's
+/// spelling of the same thing. The settings reference lists this same set as
+/// the variables a checked-out repository may not control, which is a second
+/// reason not to let a file install them into this process.
+fn appliesLateSafely(name: []const u8) bool {
+    const too_late = [_][]const u8{
+        "HOME",
+        "USERPROFILE",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "CLAUDE_CONFIG_DIR",
+    };
+    for (too_late) |candidate| {
+        if (std.ascii.eqlIgnoreCase(name, candidate)) return false;
+    }
+    const too_late_prefixes = [_][]const u8{ "XDG_", "ZCODE_MANAGED" };
+    for (too_late_prefixes) |prefix| {
+        if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return false;
+    }
+    return true;
+}
+
 /// cli-flags-23: apply `--autocompact <auto|N[k]>` as a process-wide
 /// override via `core/env.zig`'s in-process override map, so
 /// `autocompact_threshold.zig`'s existing `*FromEnv` readers pick it up
@@ -1106,6 +1180,25 @@ pub fn main(init: std.process.Init) !void {
     // Never fails startup: each migration logs-and-skips on error.
     @import("core/config_migrations.zig").runAll(allocator, cwd);
 
+    // `--settings <file-or-json>` is level 2 of the documented settings
+    // precedence stack -- above local, project and user, below managed. Every
+    // consumer of `settings_sources.sourceOrder()` reads that level with no
+    // flag path of its own, so installing the value here, before the first
+    // settings read, is what makes the flag reach any of them. Must precede
+    // `config_mod.load`, which is the first such read.
+    @import("core/settings_sources.zig").installFlagSource(opts.settings_path);
+
+    // `--setting-sources user,project,local` gated zcode's own TOML layers
+    // only, so a scope the operator left out still contributed its
+    // settings.json -- its env block, its permission rules, its hooks.
+    // Installing the selection here applies it to every settings.json read
+    // for the rest of the process.
+    @import("core/settings_sources.zig").installEnabledSources(if (opts.setting_sources) |s| .{
+        .user = s.user,
+        .project = s.project,
+        .local = s.local,
+    } else null);
+
     var loaded_cfg = config_mod.load(allocator, cwd, &opts) catch |err| {
         // FileTooBig / StreamTooLong (0.16's readFileAlloc(.limited(N))
         // error for an over-limit read): config_parse already emitted a
@@ -1158,6 +1251,11 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
     defer loaded_cfg.deinit(allocator);
+    // The settings `env` block configures this process too, not only the tools
+    // it spawns -- see `applySettingsEnvToProcess`. Applied straight after the
+    // load so every later reader (provider routing, custom headers, the
+    // credential helper, feature switches) sees the merged value.
+    applySettingsEnvToProcess(&loaded_cfg.config);
     loaded_cfg.config.validate() catch |err| {
         const stderr = std_io.stderrWriter();
         // Surface per-error hints that name the valid set. Before this,
@@ -3086,6 +3184,71 @@ const testing = std.testing;
 
 test "main module compiles and version is available" {
     try testing.expect(build_options.app_version.len > 0);
+}
+
+test "the settings env block reaches zcode's own process, without shadowing a real export" {
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    defer env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    try cfg.upsertSettingsEnv(allocator, "ZCODE_TEST_SETTINGS_ONLY", "from-settings");
+    try cfg.upsertSettingsEnv(allocator, "ZCODE_TEST_ALREADY_EXPORTED", "from-settings");
+
+    // Stand in for a real export: an override is what every `env.getenv`
+    // caller sees, so it is indistinguishable from one here.
+    try env_mod.setOverride("ZCODE_TEST_ALREADY_EXPORTED", "from-the-shell");
+
+    applySettingsEnvToProcess(&cfg);
+
+    // The block is documented to apply to "every session and its
+    // subprocesses"; zcode only ever wrote it into the spawn environment, so
+    // nothing inside the CLI -- the custom-headers reader, the credential
+    // helper, the provider routing -- could see it.
+    try testing.expectEqualStrings("from-settings", env_mod.getenv("ZCODE_TEST_SETTINGS_ONLY").?);
+    // An explicit export is the operator speaking now, and still wins.
+    try testing.expectEqualStrings("from-the-shell", env_mod.getenv("ZCODE_TEST_ALREADY_EXPORTED").?);
+}
+
+test "the in-process half of the settings env block leaves the store-location family alone" {
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    defer env_mod.clearOverrides();
+
+    // The regression: this install runs AFTER config_mod.load (it is the load
+    // that produces the block), so a path-resolution variable installed here
+    // half-applies -- the config was read against the real HOME, every later
+    // reader (keychain file fallback, session/transcript paths,
+    // xdg.getZcodeStateDir, the cache dirs) sees the override. A user who had
+    // HOME or XDG_STATE_HOME in a settings env block as a subprocess-only
+    // setting got two different state locations in one session.
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    try cfg.upsertSettingsEnv(allocator, "HOME", "/tmp/zcode-test-bogus-home");
+    try cfg.upsertSettingsEnv(allocator, "XDG_STATE_HOME", "/tmp/zcode-test-bogus-state");
+    try cfg.upsertSettingsEnv(allocator, "TMPDIR", "/tmp/zcode-test-bogus-tmp");
+    try cfg.upsertSettingsEnv(allocator, "ZCODE_TEST_LATE_SAFE", "applies");
+
+    applySettingsEnvToProcess(&cfg);
+
+    for ([_][]const u8{ "HOME", "XDG_STATE_HOME", "TMPDIR" }) |name| {
+        if (env_mod.getenv(name)) |v| {
+            if (std.mem.indexOf(u8, v, "zcode-test-bogus") != null) {
+                std.debug.print("'{s}' was installed in-process too late: {s}\n", .{ name, v });
+                return error.StoreLocationAppliedLate;
+            }
+        }
+    }
+    // The block still reaches this process for everything that is read lazily.
+    try testing.expectEqualStrings("applies", env_mod.getenv("ZCODE_TEST_LATE_SAFE").?);
+
+    // ...and the withheld names keep their documented subprocess effect: the
+    // in-process gate does not touch `cfg.settings_env`, which is what
+    // `tools/shell.zig` writes into a spawn environment.
+    try testing.expectEqualStrings("/tmp/zcode-test-bogus-home", cfg.getSettingsEnv("HOME").?);
 }
 
 test "cli-headless-02: resume notices leave stdout to the NDJSON under every SDK transport" {

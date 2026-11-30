@@ -4553,7 +4553,100 @@ pub const AgentRuntime = struct {
         if (std.ascii.eqlIgnoreCase(name, "Skill")) {
             if (try self.tryExecuteSkillRun(name, args)) |trace| return trace;
         }
-        return agent_tools.executeToolCall(self.buildToolExecContext(), name, args);
+        const trace = try agent_tools.executeToolCall(self.buildToolExecContext(), name, args);
+        // This is also the one place that sees every file tool the MAIN loop
+        // ran, which is what the session's file focus is supposed to record.
+        self.recordFileFocusFromToolCall(name, args, trace.executed);
+        return trace;
+    }
+
+    /// File tools whose target is "a file Claude read, wrote or edited".
+    const FILE_FOCUS_TOOLS = [_][]const u8{
+        "Read",      "Write",        "Edit",
+        "MultiEdit", "NotebookEdit", "NotebookRead",
+    };
+
+    /// Record the file a just-executed file tool touched in
+    /// `snapshot.file_focus`.
+    ///
+    /// `file_focus` drives two documented on-demand behaviours, both of which
+    /// were dead because nothing in the main loop ever wrote to it -- the only
+    /// writer was the subagent result handler, parsing `path=` out of a
+    /// subagent's tool traces:
+    ///
+    ///   - "A path-scoped rule loads when Claude uses the Read, Write, or Edit
+    ///     tool on a matching file" (memory#path-specific-rules).
+    ///   - "Claude Code loads each [subdirectory CLAUDE.md] once Claude reads,
+    ///     writes, or edits another file in that subdirectory"
+    ///     (memory#how-claude-md-files-load).
+    ///
+    /// So a rule scoped to `src/**/*.ts` never loaded after reading
+    /// `src/app.ts`, and `sub/CLAUDE.md` never loaded after reading
+    /// `sub/widget.txt`. It also feeds the sticky conditional-skill activation
+    /// set, which had the same gap.
+    ///
+    /// Best-effort throughout: a malformed args blob or an allocation failure
+    /// must never fail a tool call that already succeeded.
+    fn recordFileFocusFromToolCall(
+        self: *AgentRuntime,
+        name: []const u8,
+        args: []const u8,
+        executed: bool,
+    ) void {
+        if (!executed) return;
+        var is_file_tool = false;
+        for (FILE_FOCUS_TOOLS) |candidate| {
+            if (std.ascii.eqlIgnoreCase(name, candidate)) is_file_tool = true;
+        }
+        if (!is_file_tool) return;
+
+        // `args` is the dispatcher's `key=value` form, not JSON -- resolve the
+        // target through the one path-argument order the whole product uses,
+        // so this agrees with what the tool actually opened and with what the
+        // permission gate matched.
+        const raw_arg = @import("tools/arg_parse.zig").primaryPathArg(args) orelse return;
+        const raw = std.mem.trim(u8, raw_arg, " \t\r\n\"'");
+        if (raw.len == 0) return;
+
+        // Absolute, so the instruction loader can compare it against cwd
+        // without re-deriving the session's working directory.
+        const abs = if (std.fs.path.isAbsolute(raw))
+            self.allocator.dupe(u8, raw) catch return
+        else
+            std.fs.path.join(self.allocator, &.{ self.cwd, raw }) catch return;
+        defer self.allocator.free(abs);
+
+        self.touchFileFocus(abs) catch {};
+    }
+
+    /// Put `path` at the FRONT of `snapshot.file_focus`, deduplicated and
+    /// capped. Most-recent-first matters twice over: the context block prints
+    /// only the first 16 entries, and `mergeFileFocus`'s append-and-stop-at-20
+    /// rule means a long session would otherwise never record the file it just
+    /// touched.
+    fn touchFileFocus(self: *AgentRuntime, path: []const u8) !void {
+        const max_focus = 20;
+        var merged = std.array_list.Managed([]const u8).init(self.allocator);
+        var committed = false;
+        errdefer if (!committed) {
+            for (merged.items) |item| self.allocator.free(item);
+            merged.deinit();
+        };
+
+        try merged.append(try self.allocator.dupe(u8, path));
+        for (self.snapshot.file_focus) |f| {
+            if (merged.items.len >= max_focus) break;
+            if (std.mem.eql(u8, f, path)) continue;
+            try merged.append(try self.allocator.dupe(u8, f));
+        }
+
+        const new_slice = try merged.toOwnedSlice();
+        merged.deinit();
+        committed = true;
+
+        for (self.snapshot.file_focus) |f| self.allocator.free(f);
+        self.allocator.free(self.snapshot.file_focus);
+        self.snapshot.file_focus = new_slice;
     }
 
     /// bundled-skills-03/17: true (and a finished, executed=false denial

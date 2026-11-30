@@ -90,6 +90,111 @@ pub fn getValue(body: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Look up a frontmatter key whose value is a LIST, in any of the three
+/// spellings YAML allows and that the documented rule/skill frontmatter uses:
+///
+///     paths: src/**/*.ts, docs/**            # inline, comma-separated
+///     paths: ["src/**/*.ts", "docs/**"]      # inline flow sequence
+///     paths:                                 # block sequence
+///       - "src/**/*.ts"
+///       - docs/**
+///
+/// `getValue` handles only the first, and returns the EMPTY STRING for the
+/// block form (there is nothing after the colon on that line). That is why a
+/// `paths:`-scoped rule written the way the docs write it -- as a block
+/// sequence -- parsed to no patterns at all and so loaded unconditionally: the
+/// gate was computed from an empty list, which means "load always".
+///
+/// Each returned item is trimmed and unquoted. Blank items and `#` comment
+/// lines are skipped. Returns an empty slice when the key is absent or its
+/// value has no items. Caller owns the slice and every item; free with
+/// `freeList`.
+pub fn getListValue(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    key: []const u8,
+) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |item| allocator.free(item);
+        out.deinit(allocator);
+    }
+
+    var found_key = false;
+    var in_block = false;
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, " \t\r");
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (trimmed.len == 0) {
+            // A blank line does not end a block sequence in YAML, so keep
+            // collecting.
+            continue;
+        }
+        if (trimmed[0] == '#') continue;
+
+        if (in_block) {
+            if (trimmed[0] == '-') {
+                try appendListItem(allocator, &out, trimmed[1..]);
+                continue;
+            }
+            // Any non-item line at this point is the next key: the block ends.
+            in_block = false;
+            if (found_key) break;
+        }
+
+        const sep = std.mem.indexOfScalar(u8, trimmed, ':') orelse continue;
+        const line_key = std.mem.trim(u8, trimmed[0..sep], " \t");
+        if (!std.mem.eql(u8, line_key, key)) continue;
+
+        found_key = true;
+        const rest = std.mem.trim(u8, trimmed[sep + 1 ..], " \t");
+        if (rest.len == 0) {
+            // Block sequence: the items are on the following lines.
+            in_block = true;
+            continue;
+        }
+        try appendInlineItems(allocator, &out, rest);
+        break;
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+/// Free a list returned by `getListValue`.
+pub fn freeList(allocator: std.mem.Allocator, items: []const []const u8) void {
+    for (items) |item| allocator.free(item);
+    allocator.free(items);
+}
+
+fn appendListItem(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList([]const u8),
+    raw: []const u8,
+) !void {
+    const value = stripWrappingQuotes(std.mem.trim(u8, raw, " \t"));
+    if (value.len == 0) return;
+    try out.append(allocator, try allocator.dupe(u8, value));
+}
+
+/// Split an inline value into items. A flow sequence's `[` / `]` brackets are
+/// stripped first, then the remainder is split on commas -- which also covers
+/// the bare comma-separated spelling.
+fn appendInlineItems(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList([]const u8),
+    rest: []const u8,
+) !void {
+    var inner = rest;
+    if (inner.len >= 2 and inner[0] == '[' and inner[inner.len - 1] == ']') {
+        inner = std.mem.trim(u8, inner[1 .. inner.len - 1], " \t");
+    }
+    var it = std.mem.splitScalar(u8, inner, ',');
+    while (it.next()) |part| {
+        try appendListItem(allocator, out, part);
+    }
+}
+
 fn stripWrappingQuotes(value: []const u8) []const u8 {
     if (value.len < 2) return value;
     const first = value[0];
@@ -176,4 +281,62 @@ test "getValue returns empty string for bare key: (no value)" {
     const body = "name: \ndescription: Foo\n";
     try testing.expectEqualStrings("", getValue(body, "name").?);
     try testing.expectEqualStrings("Foo", getValue(body, "description").?);
+}
+
+test "getListValue parses a YAML block sequence" {
+    const allocator = testing.allocator;
+    // The spelling the docs use for a path-scoped rule. `getValue` sees only
+    // the empty string after `paths:` here, which is what made the scoping
+    // gate read as "no patterns" and load the rule unconditionally.
+    const body = "paths:\n  - \"src/**/*.ts\"\n  - docs/**\ndescription: ignored\n";
+    const items = try getListValue(allocator, body, "paths");
+    defer freeList(allocator, items);
+
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("src/**/*.ts", items[0]);
+    try testing.expectEqualStrings("docs/**", items[1]);
+}
+
+test "getListValue parses an inline flow sequence and a bare comma list" {
+    const allocator = testing.allocator;
+
+    const flow = try getListValue(allocator, "paths: [\"a/**\", 'b/**']\n", "paths");
+    defer freeList(allocator, flow);
+    try testing.expectEqual(@as(usize, 2), flow.len);
+    try testing.expectEqualStrings("a/**", flow[0]);
+    try testing.expectEqualStrings("b/**", flow[1]);
+
+    const bare = try getListValue(allocator, "paths: a/**, b/**\n", "paths");
+    defer freeList(allocator, bare);
+    try testing.expectEqual(@as(usize, 2), bare.len);
+    try testing.expectEqualStrings("a/**", bare[0]);
+    try testing.expectEqualStrings("b/**", bare[1]);
+}
+
+test "getListValue stops at the next key and ignores comments" {
+    const allocator = testing.allocator;
+    const body =
+        "name: style\n" ++
+        "paths:\n" ++
+        "  # a comment inside the list\n" ++
+        "  - one\n" ++
+        "description: not a path\n" ++
+        "  - two\n";
+    const items = try getListValue(allocator, body, "paths");
+    defer freeList(allocator, items);
+
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqualStrings("one", items[0]);
+}
+
+test "getListValue returns an empty list for a missing or empty key" {
+    const allocator = testing.allocator;
+
+    const missing = try getListValue(allocator, "name: x\n", "paths");
+    defer freeList(allocator, missing);
+    try testing.expectEqual(@as(usize, 0), missing.len);
+
+    const empty_block = try getListValue(allocator, "paths:\nname: x\n", "paths");
+    defer freeList(allocator, empty_block);
+    try testing.expectEqual(@as(usize, 0), empty_block.len);
 }
