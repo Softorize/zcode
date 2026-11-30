@@ -234,6 +234,8 @@ comptime {
     _ = @import("core/deprecation.zig");
     _ = @import("core/model_fallback_suggestion.zig");
     _ = @import("core/mcp_output_limits.zig");
+    _ = @import("core/mcp_args.zig");
+    _ = @import("core/mcp_prompt_command.zig");
     _ = @import("core/mcp_config.zig");
     _ = @import("core/mcp_env_expand.zig");
     _ = @import("core/mcp_policy.zig");
@@ -633,7 +635,11 @@ fn installFaultHandlers() void {
 /// collision, matching `mergeScopes`'s general later-wins rule). Parsed at
 /// `ConfigScope.local` with `${VAR}` expansion enabled, same as the rest of
 /// the local/project scope. The caller owns the returned slice.
-fn loadCliMcpConfig(allocator: std.mem.Allocator, entries: []const []const u8) ![]mcp_config.ServerConfig {
+fn loadCliMcpConfig(
+    allocator: std.mem.Allocator,
+    entries: []const []const u8,
+    mcp: *mcp_client.Client,
+) ![]mcp_config.ServerConfig {
     var servers: []mcp_config.ServerConfig = &.{};
     errdefer mcp_config.freeServerConfigs(allocator, servers);
 
@@ -656,6 +662,11 @@ fn loadCliMcpConfig(allocator: std.mem.Allocator, entries: []const []const u8) !
         if (result.errors.len > 0) {
             mcp_config.renderValidationErrors(std_io.stderrWriter(), result.errors) catch {};
         }
+        // Remember the entries validation SKIPPED so a headless run can
+        // report them in `system:init`'s `mcp_server_errors` ("entries
+        // skipped by config validation, each with name, type, and message").
+        // Recorded before the errors are freed below.
+        mcp.noteConfigSkips(result.errors);
         // Free just the errors -- `result.servers` is about to be moved into
         // `servers` via `concatServerConfigs`, which takes ownership of both
         // the accumulator-so-far and this entry's slice (freeing only their
@@ -1510,7 +1521,7 @@ pub fn main(init: std.process.Init) !void {
     if (opts.mcp_config.len > 0 or opts.strict_mcp_config) {
         var cli_servers: []mcp_config.ServerConfig = &.{};
         if (opts.mcp_config.len > 0) {
-            cli_servers = loadCliMcpConfig(allocator, opts.mcp_config) catch |err| blk: {
+            cli_servers = loadCliMcpConfig(allocator, opts.mcp_config, &mcp) catch |err| blk: {
                 std.log.warn("--mcp-config: failed to load one or more entries ({s})", .{@errorName(err)});
                 break :blk &.{};
             };
@@ -1549,6 +1560,13 @@ pub fn main(init: std.process.Init) !void {
         std.c.isatty(std.posix.STDERR_FILENO) != 0 and
         std.c.isatty(std.Io.File.stdin().handle) != 0;
     mcp.setRunMode(if (mcp_interactive) .interactive else .non_interactive);
+    // A non-interactive run waits for its servers before the first turn
+    // ("When you pass `--mcp-config` with `-p`, Claude Code waits for
+    // still-pending servers before running the first turn"), so their tools
+    // are in the first request's tool set. An interactive REPL waits only for
+    // a server that asked to be waited for with `alwaysLoad: true`, keeping
+    // the input loop off MCP I/O.
+    mcp.setConnectUpfront(!mcp_interactive);
 
     if (!loaded_cfg.config.safe_mode) mcp.enableScopedConfig();
 

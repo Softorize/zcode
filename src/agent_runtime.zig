@@ -39,6 +39,7 @@ const cancel_reason_mod = @import("core/cancel_reason.zig");
 const synthetic_tool_result_mod = @import("core/synthetic_tool_result.zig");
 const max_output_escalation = @import("core/max_output_escalation.zig");
 const at_file_refs = @import("core/at_file_refs.zig");
+const mcp_prompt_command = @import("core/mcp_prompt_command.zig");
 const lsp_registry = @import("core/lsp/registry.zig");
 const lsp_manager = @import("core/lsp/manager.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
@@ -159,6 +160,15 @@ pub const ToolTrace = struct {
     executed: bool,
     duration_ms: i64,
     output: []u8,
+    /// True when the tool RAN and reported its own failure, as distinct from
+    /// a permission gate refusing it (`approval_state`) or the runtime never
+    /// executing it (`executed`). An MCP server marking a result
+    /// `isError: true` is the documented case: "when a tool returns a result
+    /// marked `isError: true`, Claude receives the result's text as the
+    /// tool's error message" -- so the `tool_result` for that call has to
+    /// carry `is_error: true`, which the executed/approved flags alone cannot
+    /// express. Defaults false, so every existing producer is unchanged.
+    tool_error: bool = false,
 
     pub fn deinit(self: *ToolTrace, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -2087,6 +2097,23 @@ pub const AgentRuntime = struct {
         // checkpoint records, so "restore the code to before this prompt" can
         // resolve to a real snapshot.
         const user_turn_index = self.history.len();
+
+        // An MCP prompt invoked as a slash command: "Typing
+        // `/mcp__servername__promptname` also runs it", arguments are
+        // "space-separated after the command", and "prompt results are
+        // injected directly into the conversation". So the server's prompt
+        // text replaces the command line before anything else looks at it --
+        // the model must never receive the literal `/mcp__...` string, which
+        // is what happened before (the command was sent on as prose and the
+        // prompt was never fetched). Root agent only: a sub-agent receives an
+        // already-expanded prompt.
+        var mcp_prompt_expansion: ?[]u8 = null;
+        defer if (mcp_prompt_expansion) |text| self.allocator.free(text);
+        if (self.depth == 0) {
+            mcp_prompt_expansion = self.expandMcpPromptCommand(prompt) catch null;
+        }
+        const effective_prompt = mcp_prompt_expansion orelse prompt;
+
         // Preprocess `@path/to/file` references. When the user types
         // "explain @src/main.zig" the reference inlines the file
         // contents in a `<file path="...">` block prepended to the
@@ -2095,8 +2122,8 @@ pub const AgentRuntime = struct {
         // agents (depth > 0) skip this -- they receive already-
         // processed prompts from the parent and shouldn't re-expand.
         const prompt_for_history: []const u8 = blk: {
-            if (self.depth > 0) break :blk prompt;
-            const expansion = at_file_refs.expand(self.allocator, self.cwd, prompt) catch |err| switch (err) {
+            if (self.depth > 0) break :blk effective_prompt;
+            const expansion = at_file_refs.expand(self.allocator, self.cwd, effective_prompt) catch |err| switch (err) {
                 // Any failure (OOM, filesystem error) should not
                 // block the turn -- fall through to the raw prompt.
                 else => break :blk prompt,
@@ -2108,7 +2135,7 @@ pub const AgentRuntime = struct {
                 try self.appendHistoryTurn(.user, r);
                 break :blk "__ALREADY_APPENDED__";
             }
-            break :blk prompt;
+            break :blk effective_prompt;
         };
         if (!std.mem.eql(u8, prompt_for_history, "__ALREADY_APPENDED__")) {
             try self.appendHistoryTurn(.user, prompt_for_history);
@@ -4612,6 +4639,58 @@ pub const AgentRuntime = struct {
             (std.fmt.allocPrint(a, "{s}\n{s}", .{ owned.envelope.skills_listing, inv }) catch return)
         else
             inv;
+    }
+
+    /// Expand a `/mcp__<server>__<prompt> [args...]` prompt into the text the
+    /// server returns for it, or null when the prompt line is not one (or the
+    /// named server/prompt does not exist, in which case the line is left
+    /// alone rather than silently emptied).
+    ///
+    /// The documented contract: "Typing `/mcp__servername__promptname` also
+    /// runs it", arguments are "space-separated after the command" and are
+    /// split "on whitespace, so each argument is a single token", and "prompt
+    /// results are injected directly into the conversation". Tokens bind
+    /// positionally to the argument names the prompt declares in
+    /// `prompts/list`, which is also what tells us the prompt exists at all.
+    /// Caller owns the result.
+    fn expandMcpPromptCommand(self: *AgentRuntime, prompt: []const u8) !?[]u8 {
+        if (!self.cfg.mcp_tool_bridge_enabled) return null;
+        const inv = mcp_prompt_command.parse(prompt) orelse return null;
+
+        const prompts = self.mcp.listPrompts(inv.server) catch return null;
+        defer mcp_client.freePromptInfos(self.allocator, prompts);
+
+        var arg_names: ?[][]const u8 = null;
+        defer if (arg_names) |names| self.allocator.free(names);
+        for (prompts) |info| {
+            if (!std.mem.eql(u8, info.name, inv.prompt)) continue;
+            const names = try self.allocator.alloc([]const u8, info.arguments.len);
+            for (info.arguments, 0..) |a, i| names[i] = a.name;
+            arg_names = names;
+            break;
+        }
+        const names = arg_names orelse return null;
+
+        const arguments_json = try mcp_prompt_command.buildArgumentsJson(self.allocator, names, inv.args);
+        defer self.allocator.free(arguments_json);
+
+        var result = self.mcp.getPrompt(inv.server, inv.prompt, arguments_json) catch return null;
+        defer result.deinit(self.allocator);
+        if (result.messages.len == 0) return null;
+
+        var out = std_io.StringBuilder.init(self.allocator);
+        errdefer out.deinit();
+        for (result.messages, 0..) |m, idx| {
+            if (idx > 0) try out.appendSlice("\n\n");
+            try out.appendSlice(m.content);
+        }
+        const text = try out.toOwnedSlice();
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
+            self.allocator.free(text);
+            return null;
+        }
+        self.recordInvokedSkill(inv.prompt);
+        return text;
     }
 
     /// Route a skill invocation that matched no local skill to an MCP-server

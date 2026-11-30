@@ -337,6 +337,18 @@ pub const McpServerInfo = struct {
     status: []const u8 = "pending",
 };
 
+/// One entry in `system:init.mcp_server_errors`: a `--mcp-config` (or scoped
+/// config) entry that validation SKIPPED. Documented as "each with `name`,
+/// `type`, and `message`. `type` is a skip category such as `unknown_type`,
+/// `url_missing_type`, `invalid_config`, or `reserved_name` ... Affected
+/// servers are absent from `mcp_servers`. The key is omitted when there are
+/// no errors, so a CI gate can fail on a non-empty array".
+pub const McpServerErrorInfo = struct {
+    name: []const u8,
+    type: []const u8,
+    message: []const u8 = "",
+};
+
 /// One entry in `system:init.plugins` (headless-sdk-10). `path`/`source`/
 /// `version` are omitted when empty (all optional in the reference schema
 /// except `name`/`path`, which we always emit even when path is unknown).
@@ -359,6 +371,9 @@ pub const InitInfo = struct {
     /// Connected MCP servers, each carrying its connection status
     /// (headless-sdk-10/18). An object array, not a bare string array.
     mcp_servers: []const McpServerInfo = &.{},
+    /// Entries config validation skipped. Emitted ONLY when non-empty: "the
+    /// key is omitted when there are no errors".
+    mcp_server_errors: []const McpServerErrorInfo = &.{},
     /// Available slash-command names.
     slash_commands: []const []const u8 = &.{},
     skills: []const []const u8 = &.{},
@@ -410,6 +425,7 @@ pub fn serializeInit(allocator: std.mem.Allocator, info: InitInfo) ![]u8 {
 
     try writeStringArray(w, "tools", info.tools);
     try writeMcpServerArray(w, info.mcp_servers);
+    try writeMcpServerErrorArray(w, info.mcp_server_errors);
     try writeStringArray(w, "slash_commands", info.slash_commands);
     try writeStringArray(w, "skills", info.skills);
     try writePluginArray(w, info.plugins);
@@ -439,6 +455,25 @@ fn writeMcpServerArray(w: *std.Io.Writer, servers: []const McpServerInfo) !void 
         try writeJsonString(w, s.name);
         try w.writeAll(",\"status\":");
         try writeJsonString(w, s.status);
+        try w.writeAll("}");
+    }
+    try w.writeAll("]");
+}
+
+/// Write `,"mcp_server_errors":[{"name":...,"type":...,"message":...},...]`,
+/// or nothing at all when the list is empty (the key is documented as absent
+/// in that case, which is what lets a CI gate test for its presence).
+fn writeMcpServerErrorArray(w: *std.Io.Writer, errors: []const McpServerErrorInfo) !void {
+    if (errors.len == 0) return;
+    try w.writeAll(",\"mcp_server_errors\":[");
+    for (errors, 0..) |e, idx| {
+        if (idx != 0) try w.writeAll(",");
+        try w.writeAll("{\"name\":");
+        try writeJsonString(w, e.name);
+        try w.writeAll(",\"type\":");
+        try writeJsonString(w, e.type);
+        try w.writeAll(",\"message\":");
+        try writeJsonString(w, e.message);
         try w.writeAll("}");
     }
     try w.writeAll("]");

@@ -10,6 +10,8 @@ pub const ToolExecutionRequest = tool_dispatch.ToolExecutionRequest;
 /// Pure dispatch entry point. The single tool gate
 /// (`agent_tools.executeToolCall`) calls this after every gate passes.
 pub const dispatch = tool_dispatch.dispatch;
+pub const dispatchDetailed = tool_dispatch.dispatchDetailed;
+pub const DispatchOutcome = tool_dispatch.DispatchOutcome;
 
 pub const builtinSchemas = tool_schemas.builtinSchemas;
 pub const collectSchemas = tool_schemas.collectSchemas;

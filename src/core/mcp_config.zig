@@ -96,11 +96,37 @@ pub const OAuthConfig = struct {
 /// these to the operator; this task collects them.
 pub const Severity = enum { fatal, warning };
 
+/// Why config validation skipped a server entry. These are the documented
+/// `mcp_server_errors[].type` skip categories for the headless `system:init`
+/// event: "`type` is a skip category such as `unknown_type`,
+/// `url_missing_type`, `invalid_config`, or `reserved_name`". A host is told
+/// to treat an unrecognized value as a generic skip, so this enum may grow
+/// without breaking a consumer.
+pub const SkipKind = enum {
+    unknown_type,
+    url_missing_type,
+    invalid_config,
+    reserved_name,
+
+    pub fn label(self: SkipKind) []const u8 {
+        return switch (self) {
+            .unknown_type => "unknown_type",
+            .url_missing_type => "url_missing_type",
+            .invalid_config => "invalid_config",
+            .reserved_name => "reserved_name",
+        };
+    }
+};
+
 pub const ValidationError = struct {
     scope: ConfigScope,
     server_name: ?[]u8 = null,
     message: []u8,
     severity: Severity,
+    /// Set when this error made the entry be SKIPPED (so the server is absent
+    /// from the session's server list). Null for a warning that still let the
+    /// server load, and for a whole-file parse failure that names no server.
+    skip: ?SkipKind = null,
 
     pub fn deinit(self: *ValidationError, allocator: std.mem.Allocator) void {
         if (self.server_name) |s| allocator.free(s);
@@ -177,6 +203,19 @@ pub const ServerConfig = struct {
 
     disabled: bool = false,
     plugin_source: ?[]u8 = null,
+
+    /// `alwaysLoad`: whether this server's tools load into the model's tool
+    /// set upfront rather than behind tool search. Documented effect:
+    /// "Setting `alwaysLoad: true` also makes startup wait for the server's
+    /// tools ... since they must be present when the first prompt is built."
+    /// Null means the field was absent (the caller decides the default).
+    always_load: ?bool = null,
+
+    /// `timeout`: a per-server hard wall-clock limit for ONE tool call, in
+    /// milliseconds. "Values below 1000 are ignored and fall through to
+    /// `MCP_TOOL_TIMEOUT`" -- so a sub-1000 value is dropped at parse time
+    /// and this field stays null.
+    tool_timeout_ms: ?u32 = null,
 
     pub fn deinit(self: *ServerConfig, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -258,6 +297,8 @@ pub fn cloneServerConfig(allocator: std.mem.Allocator, src: *const ServerConfig)
         .scope = src.scope,
         .type = src.type,
         .disabled = src.disabled,
+        .always_load = src.always_load,
+        .tool_timeout_ms = src.tool_timeout_ms,
     };
     errdefer out.deinit(allocator);
 
@@ -392,6 +433,22 @@ const Accum = struct {
         comptime fmt: []const u8,
         fmt_args: anytype,
     ) !void {
+        return self.addSkipError(allocator, scope, server_name, severity, null, fmt, fmt_args);
+    }
+
+    /// `addError` plus the documented skip category for an entry that config
+    /// validation DROPPED, so the headless `mcp_server_errors` array can
+    /// report `{name, type, message}` for it.
+    fn addSkipError(
+        self: *Accum,
+        allocator: std.mem.Allocator,
+        scope: ConfigScope,
+        server_name: ?[]const u8,
+        severity: Severity,
+        skip: ?SkipKind,
+        comptime fmt: []const u8,
+        fmt_args: anytype,
+    ) !void {
         const msg = try std.fmt.allocPrint(allocator, fmt, fmt_args);
         errdefer allocator.free(msg);
         const owned_name = if (server_name) |n| try allocator.dupe(u8, n) else null;
@@ -401,6 +458,7 @@ const Accum = struct {
             .server_name = owned_name,
             .message = msg,
             .severity = severity,
+            .skip = skip,
         });
     }
 
@@ -534,11 +592,12 @@ fn parseServerObject(
                 .{ type_str, name },
             );
             ttype = inferTransportType(obj) orelse {
-                try acc.addError(
+                try acc.addSkipError(
                     allocator,
                     scope,
                     name,
                     .fatal,
+                    .unknown_type,
                     "server '{s}' has unknown type and neither command nor url",
                     .{name},
                 );
@@ -546,17 +605,39 @@ fn parseServerObject(
             };
         }
     } else {
-        ttype = inferTransportType(obj) orelse {
-            try acc.addError(
+        // No explicit `type`. `command` still infers stdio (the documented
+        // backwards-compatible shape), but a `url` entry does NOT infer a
+        // remote transport: "Claude Code validates each --mcp-config entry at
+        // startup and skips entries that fail validation, for example a `url`
+        // entry with no `type`", and the skip category for it is spelled
+        // `url_missing_type`. Inferring `.http` here instead silently
+        // connected an entry the reference refuses, so a config typo became a
+        // live outbound connection rather than a reported skip.
+        if (getString(obj, "command") != null) {
+            ttype = .stdio;
+        } else if (getString(obj, "url") != null) {
+            try acc.addSkipError(
                 allocator,
                 scope,
                 name,
                 .fatal,
+                .url_missing_type,
+                "server '{s}' has a url but no type; add \"type\": \"http\", \"sse\" or \"ws\"",
+                .{name},
+            );
+            return;
+        } else {
+            try acc.addSkipError(
+                allocator,
+                scope,
+                name,
+                .fatal,
+                .invalid_config,
                 "server '{s}' is missing both command and url",
                 .{name},
             );
             return;
-        };
+        }
     }
     return finalizeServer(allocator, acc, scope, name, obj, ttype);
 }
@@ -590,6 +671,22 @@ fn npxNeedsCmdWrapper(command: []const u8, args: []const []const u8) bool {
     return true;
 }
 
+/// Parse a server entry's `timeout` field (the per-server tool-call limit) in
+/// milliseconds. "Values below 1000 are ignored and fall through to
+/// `MCP_TOOL_TIMEOUT`", so anything under 1000 -- and anything that is not a
+/// number -- yields null. Pure, so the threshold is directly testable.
+pub fn parseServerToolTimeout(value: ?std.json.Value) ?u32 {
+    const v = value orelse return null;
+    const ms: i128 = switch (v) {
+        .integer => |n| n,
+        .float => |f| if (std.math.isFinite(f)) @as(i128, @intFromFloat(f)) else return null,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return null,
+        else => return null,
+    };
+    if (ms < 1000) return null;
+    return std.math.cast(u32, ms) orelse std.math.maxInt(u32);
+}
+
 fn finalizeServer(
     allocator: std.mem.Allocator,
     acc: *Accum,
@@ -602,11 +699,12 @@ fn finalizeServer(
     if (ttype == .stdio or ttype == .sdk) {
         const cmd = getString(obj, "command");
         if (cmd == null or cmd.?.len == 0) {
-            try acc.addError(
+            try acc.addSkipError(
                 allocator,
                 scope,
                 name,
                 .fatal,
+                .invalid_config,
                 "stdio server '{s}' is missing a non-empty command",
                 .{name},
             );
@@ -615,11 +713,12 @@ fn finalizeServer(
     } else {
         const url = getString(obj, "url");
         if (url == null or url.?.len == 0) {
-            try acc.addError(
+            try acc.addSkipError(
                 allocator,
                 scope,
                 name,
                 .fatal,
+                .invalid_config,
                 "remote server '{s}' is missing a url",
                 .{name},
             );
@@ -655,6 +754,10 @@ fn finalizeServer(
     if (obj.get("oauth")) |oauth_v| {
         if (oauth_v == .object) cfg.oauth = try parseOAuth(allocator, oauth_v.object);
     }
+    if (obj.get("alwaysLoad")) |v| {
+        if (v == .bool) cfg.always_load = v.bool;
+    }
+    cfg.tool_timeout_ms = parseServerToolTimeout(obj.get("timeout"));
 
     // Windows npx footgun (mcp-12): only emit when this build targets Windows,
     // mirroring the reference's platform-conditional warning. `cfg` is already
@@ -2151,6 +2254,96 @@ test "mergeScopes: accumulates warnings across scopes" {
         if (e.scope == .project) saw_project = true;
     }
     try testing.expect(saw_user and saw_project);
+}
+
+test "mcp config: alwaysLoad and timeout are read off a server entry" {
+    const body =
+        \\{"mcpServers":{
+        \\  "eager":{"type":"stdio","command":"srv","alwaysLoad":true,"timeout":2000},
+        \\  "lazy":{"type":"stdio","command":"srv","alwaysLoad":false},
+        \\  "plain":{"type":"stdio","command":"srv"}
+        \\}}
+    ;
+    var result = try parseMcpJson(testing.allocator, body, .project, false);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), result.servers.len);
+
+    const eager = findServerConst(result.servers, "eager").?;
+    try testing.expectEqual(@as(?bool, true), eager.always_load);
+    try testing.expectEqual(@as(?u32, 2000), eager.tool_timeout_ms);
+
+    try testing.expectEqual(@as(?bool, false), findServerConst(result.servers, "lazy").?.always_load);
+    // Absent means "the caller decides", not false.
+    try testing.expectEqual(@as(?bool, null), findServerConst(result.servers, "plain").?.always_load);
+    try testing.expectEqual(@as(?u32, null), findServerConst(result.servers, "plain").?.tool_timeout_ms);
+}
+
+test "mcp config: a timeout below 1000 is ignored" {
+    // "Values below 1000 are ignored and fall through to MCP_TOOL_TIMEOUT".
+    try testing.expectEqual(@as(?u32, null), parseServerToolTimeout(.{ .integer = 999 }));
+    try testing.expectEqual(@as(?u32, null), parseServerToolTimeout(.{ .integer = 0 }));
+    try testing.expectEqual(@as(?u32, null), parseServerToolTimeout(.{ .integer = -5 }));
+    try testing.expectEqual(@as(?u32, 1000), parseServerToolTimeout(.{ .integer = 1000 }));
+    try testing.expectEqual(@as(?u32, 600_000), parseServerToolTimeout(.{ .integer = 600_000 }));
+    try testing.expectEqual(@as(?u32, null), parseServerToolTimeout(.{ .string = "600000" }));
+    try testing.expectEqual(@as(?u32, null), parseServerToolTimeout(null));
+}
+
+test "mcp config: a url entry with no type is skipped as url_missing_type" {
+    // Documented: validation "skips entries that fail validation, for example
+    // a `url` entry with no `type`", under the `url_missing_type` category.
+    const body =
+        \\{"mcpServers":{
+        \\  "good":{"type":"stdio","command":"srv"},
+        \\  "typeless":{"url":"http://127.0.0.1:1/mcp"}
+        \\}}
+    ;
+    var result = try parseMcpJson(testing.allocator, body, .local, false);
+    defer result.deinit(testing.allocator);
+
+    // The valid entry survives; the invalid one is absent from the server set.
+    try testing.expectEqual(@as(usize, 1), result.servers.len);
+    try testing.expectEqualStrings("good", result.servers[0].name);
+
+    var found = false;
+    for (result.errors) |e| {
+        if (e.server_name == null) continue;
+        if (!std.mem.eql(u8, e.server_name.?, "typeless")) continue;
+        found = true;
+        try testing.expectEqual(Severity.fatal, e.severity);
+        try testing.expectEqual(SkipKind.url_missing_type, e.skip.?);
+        try testing.expectEqualStrings("url_missing_type", e.skip.?.label());
+    }
+    try testing.expect(found);
+}
+
+test "mcp config: a command entry still infers stdio without an explicit type" {
+    const body =
+        \\{"mcpServers":{"inferred":{"command":"srv","args":["-x"]}}}
+    ;
+    var result = try parseMcpJson(testing.allocator, body, .project, false);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), result.servers.len);
+    try testing.expectEqual(TransportType.stdio, result.servers[0].type);
+    try testing.expectEqual(@as(usize, 0), result.errors.len);
+}
+
+test "mcp config: an entry with neither command nor url is skipped as invalid_config" {
+    const body =
+        \\{"mcpServers":{"empty":{}}}
+    ;
+    var result = try parseMcpJson(testing.allocator, body, .local, false);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), result.servers.len);
+    try testing.expectEqual(@as(usize, 1), result.errors.len);
+    try testing.expectEqual(SkipKind.invalid_config, result.errors[0].skip.?);
+}
+
+fn findServerConst(servers: []const ServerConfig, name: []const u8) ?*const ServerConfig {
+    for (servers) |*s| {
+        if (std.mem.eql(u8, s.name, name)) return s;
+    }
+    return null;
 }
 
 test "renderValidationErrors: severity + scope prefixed, server name when present" {
