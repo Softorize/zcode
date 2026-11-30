@@ -230,8 +230,10 @@ const ToolEvent = struct {
     /// True when the call was never executed because a permission gate denied
     /// or blocked it (ApprovalState.denied / .blocked).
     denied: bool,
-    /// True when the tool_result should carry `is_error: true` -- a denial, or
-    /// a call the runtime marked as not executed for any other reason.
+    /// True when the tool_result should carry `is_error: true` -- a denial, a
+    /// call the runtime marked as not executed for any other reason, or a
+    /// tool that ran and reported its own failure (an MCP server's
+    /// `isError: true`, carried on `ToolTrace.tool_error`).
     is_error: bool,
 
     fn deinit(self: *ToolEvent, allocator: std.mem.Allocator) void {
@@ -294,7 +296,7 @@ fn buildToolEvents(
             .input_json = input_json,
             .output_text = output_text,
             .denied = denied,
-            .is_error = denied or !t.executed,
+            .is_error = denied or !t.executed or t.tool_error,
         };
         built += 1;
     }
@@ -1137,6 +1139,7 @@ fn maybeEmitAuthStatus(allocator: std.mem.Allocator, enabled: bool, session_id: 
 const InitBuf = struct {
     tools: std.ArrayList([]const u8) = .empty,
     mcp_servers: std.ArrayList(output.McpServerInfo) = .empty,
+    mcp_server_errors: std.ArrayList(output.McpServerErrorInfo) = .empty,
     plugins: std.ArrayList(output.PluginInfo) = .empty,
     server_list: []mcp_client.Server = &.{},
     plugin_specs: []plugins_mod.PluginSpec = &.{},
@@ -1145,6 +1148,7 @@ const InitBuf = struct {
     fn deinit(self: *InitBuf, allocator: std.mem.Allocator) void {
         self.tools.deinit(allocator);
         self.mcp_servers.deinit(allocator);
+        self.mcp_server_errors.deinit(allocator);
         self.plugins.deinit(allocator);
         if (self.server_list.len > 0) mcp_client.freeServers(allocator, self.server_list);
         for (self.plugin_specs) |*p| p.deinit(allocator);
@@ -1202,6 +1206,17 @@ pub fn buildInitInfo(
         try buf.mcp_servers.append(allocator, .{ .name = s.name, .status = status });
     }
 
+    // Entries config validation skipped. These are deliberately NOT in
+    // `mcp_servers` ("affected servers are absent from mcp_servers"); the
+    // array itself is omitted from the line when empty.
+    for (rc.mcp.configSkips()) |skipped| {
+        try buf.mcp_server_errors.append(allocator, .{
+            .name = skipped.name,
+            .type = skipped.kind.label(),
+            .message = skipped.message,
+        });
+    }
+
     buf.plugin_specs = plugins_mod.list(allocator, rc.cwd) catch &.{};
     for (buf.plugin_specs) |p| {
         try buf.plugins.append(allocator, .{
@@ -1225,6 +1240,7 @@ pub fn buildInitInfo(
         .claude_code_version = build_options.app_version,
         .tools = buf.tools.items,
         .mcp_servers = buf.mcp_servers.items,
+        .mcp_server_errors = buf.mcp_server_errors.items,
         .plugins = buf.plugins.items,
         .api_key_source = apiKeySource(),
         .output_style = rc.cfg.output_style,

@@ -102,7 +102,22 @@ fn toolTimeoutMs() u32 {
 /// `tools/call`, the connection budget for every connect-phase RPC. Shared by
 /// the stdio and HTTP transports.
 fn rpcTimeoutMsForMethod(method: []const u8) u32 {
-    if (std.mem.eql(u8, method, "tools/call")) return toolTimeoutMs();
+    return rpcTimeoutMsForMethodWithServerLimit(method, null);
+}
+
+/// Like `rpcTimeoutMsForMethod` but honours a server entry's own `timeout`
+/// field, which is documented as "a hard wall-clock limit per tool call" that
+/// "overrides `MCP_TOOL_TIMEOUT` for that server". Only `tools/call` is
+/// bounded by it -- the connect-phase RPCs keep the `MCP_TIMEOUT` budget.
+/// `server_limit_ms` is already null for a value below 1000 (those "are
+/// ignored and fall through to `MCP_TOOL_TIMEOUT`"), filtered at parse time by
+/// `mcp_config.parseServerToolTimeout`. Pure, so the precedence is directly
+/// testable.
+fn rpcTimeoutMsForMethodWithServerLimit(method: []const u8, server_limit_ms: ?u32) u32 {
+    if (std.mem.eql(u8, method, "tools/call")) {
+        if (server_limit_ms) |ms| return ms;
+        return toolTimeoutMs();
+    }
     return connectionTimeoutMs();
 }
 
@@ -424,6 +439,52 @@ const RpcFrameMode = enum {
     content_length,
     jsonl,
 };
+
+/// How long one framing PROBE may wait before the next framing is tried, in
+/// ms. A server that does not understand the framing we just used never
+/// answers at all, so the only way to find that out is to wait -- and the
+/// whole `MCP_TIMEOUT` is far too long to spend learning it. Five seconds is
+/// the connect budget the docs already name for startup tool loading
+/// ("capped at the standard 5-second connect timeout").
+const STDIO_FRAMING_PROBE_TIMEOUT_MS: u32 = 5_000;
+
+/// One handshake attempt: a framing to send the request in, and how long to
+/// wait for the reply.
+const StdioHandshakeAttempt = struct {
+    mode: RpcFrameMode,
+    timeout_ms: u32,
+};
+
+/// The handshake attempt schedule, written into `buf`.
+///
+/// `jsonl` goes FIRST because that is the MCP stdio transport: "Messages are
+/// delimited by newlines, and MUST NOT contain embedded newlines."
+/// `Content-Length` framing is an LSP convention that some early servers also
+/// accepted, so it stays as a fallback. The order used to be the other way
+/// round, which cost every spec-compliant server a full `MCP_TIMEOUT` (30 s
+/// by default) on connect: a `Content-Length: N\r\n\r\n{json}` frame carries
+/// no trailing newline, so a line-oriented server's read never completes, it
+/// never answers `initialize`, and the handshake only reached the working
+/// framing after the first attempt timed out. Startup paid that 30 s before
+/// the first prompt could be built -- which is also why MCP tools never made
+/// it into the first request's tool set.
+///
+/// Each framing is first PROBED with a short budget, so a server that speaks
+/// the other one is discovered in seconds rather than after the full
+/// `MCP_TIMEOUT`. The spec framing (`jsonl`) is then retried with the FULL
+/// budget, so a slow-but-correct server still gets the time it is entitled to
+/// and is never misdiagnosed as "wrong framing" just for being slow.
+///
+/// When `MCP_TIMEOUT` is already at or below the probe budget the retry would
+/// add nothing, so it is left out.
+fn stdioHandshakeAttempts(buf: *[3]StdioHandshakeAttempt, full_timeout_ms: u32) []StdioHandshakeAttempt {
+    const probe = @min(full_timeout_ms, STDIO_FRAMING_PROBE_TIMEOUT_MS);
+    buf[0] = .{ .mode = .jsonl, .timeout_ms = probe };
+    buf[1] = .{ .mode = .content_length, .timeout_ms = probe };
+    if (full_timeout_ms <= probe) return buf[0..2];
+    buf[2] = .{ .mode = .jsonl, .timeout_ms = full_timeout_ms };
+    return buf[0..3];
+}
 
 const RpcFrame = struct {
     payload: []u8,
@@ -748,6 +809,22 @@ fn namesExcluding(
     return out.toOwnedSlice();
 }
 
+/// One `--mcp-config`/scoped-config entry that validation skipped, in the
+/// shape the headless `system:init` event's `mcp_server_errors` array wants:
+/// `{name, type, message}`. Owned by the Client.
+pub const SkippedServer = struct {
+    name: []u8,
+    kind: mcp_config.SkipKind,
+    message: []u8,
+};
+
+/// Which MCP capabilities a server declared in its `initialize` response.
+pub const ServerCapabilities = struct {
+    tools: bool = false,
+    resources: bool = false,
+    prompts: bool = false,
+};
+
 pub const Client = struct {
     allocator: std.mem.Allocator,
     registry_path: []u8,
@@ -836,6 +913,61 @@ pub const Client = struct {
     /// plugin-contributed servers entirely.
     cli_mcp_strict: bool = false,
 
+    /// Entries that config validation SKIPPED, with the documented skip
+    /// category, so a headless run can report them in the `system:init`
+    /// event's `mcp_server_errors` array ("`--mcp-config` entries skipped by
+    /// config validation, each with `name`, `type`, and `message` ...
+    /// Affected servers are absent from `mcp_servers`"). Owned; freed in
+    /// `deinit`.
+    config_skips: std.array_list.Managed(SkippedServer),
+
+    /// Capabilities each server declared in its `initialize` response, keyed
+    /// by server name and recorded at handshake time. The documented reason
+    /// this has to be remembered: "Claude Code automatically provides tools
+    /// to list and read MCP resources when servers support them" -- which is
+    /// a decision about the ADVERTISED tool set, made before any resource
+    /// call, so it cannot be answered by trying a `resources/list` RPC.
+    /// Owned keys; values are plain bitfields.
+    server_caps: std.StringHashMapUnmanaged(ServerCapabilities) = .{},
+
+    /// When true, a `--mcp-config` server whose config does not say otherwise
+    /// is connected synchronously at session start, so its tools are present
+    /// in the first request. Set for a non-interactive run, which is exactly
+    /// what the documented sentence covers: "When you pass `--mcp-config`
+    /// with `-p`, Claude Code waits for still-pending servers before running
+    /// the first turn, up to the `MCP_TIMEOUT` startup timeout". An
+    /// interactive REPL leaves it false so typing never blocks on a slow
+    /// server; an `alwaysLoad: true` server is waited for either way, from
+    /// any scope.
+    ///
+    /// Deliberately NOT applied to a server this invocation did not supply
+    /// (a `.mcp.json`, `~/.claude.json` or legacy `zcode mcp add` entry with
+    /// no `alwaysLoad`): a user with several configured-but-unused servers
+    /// would otherwise pay every one of their handshakes before the first API
+    /// call of every `zcode -p` run. Those stay lazy, and `alwaysLoad: true`
+    /// is how such a server opts into the wait.
+    connect_upfront_by_default: bool = false,
+
+    /// True once `connectUpfrontServers` has run. The startup connect is a
+    /// session-start event, not a per-round one: without this, every tool
+    /// round re-listed the configured servers and re-scanned them.
+    upfront_connect_done: bool = false,
+
+    /// Servers whose startup connect FAILED, so an unreachable server costs
+    /// its connect timeout once per session rather than once per round.
+    ///
+    /// Only failures are recorded. A server that connected and later had its
+    /// session dropped -- which is what a tool-call timeout does -- must be
+    /// reconnected on the next round, or its tools silently vanish from the
+    /// tool set for the rest of the turn. Owned keys; freed in `deinit`.
+    upfront_failed: std.StringHashMapUnmanaged(void) = .{},
+
+    /// The last `tools/list` result per server, kept so a tool call can read
+    /// the called tool's `inputSchema` (to marshal its arguments) without
+    /// paying another round trip to the server for a list it already has.
+    /// Owned keys and values; freed in `deinit` and replaced on each list.
+    tool_list_cache: std.StringHashMapUnmanaged([]ToolInfo) = .{},
+
     pub fn init(allocator: std.mem.Allocator, registry_path: []const u8) !Client {
         const dir = std.fs.path.dirname(registry_path) orelse return error.InvalidPath;
         try paths.ensureDir(dir);
@@ -845,7 +977,54 @@ pub const Client = struct {
             .registry_path = try allocator.dupe(u8, registry_path),
             .notifications = std.array_list.Managed(NotificationEvent).init(allocator),
             .bridge_stack = std.array_list.Managed(ClientBridge).init(allocator),
+            .config_skips = std.array_list.Managed(SkippedServer).init(allocator),
         };
+    }
+
+    /// Install the run's startup-connect policy. True makes the startup
+    /// connect wait for every `--mcp-config` server (the documented `-p`
+    /// behaviour); false waits only for `alwaysLoad: true` servers. Call
+    /// before the first turn.
+    pub fn setConnectUpfront(self: *Client, upfront: bool) void {
+        self.connect_upfront_by_default = upfront;
+    }
+
+    /// Record every entry `errors` says config validation SKIPPED. Called
+    /// with the `--mcp-config` parse errors (which `main` collects before the
+    /// Client loads scoped config) and with the scoped merge's own errors.
+    /// Best-effort: it reports, so an OOM here must not fail the run.
+    pub fn noteConfigSkips(self: *Client, errors: []const mcp_config.ValidationError) void {
+        for (errors) |e| {
+            const kind = e.skip orelse continue;
+            const name = e.server_name orelse continue;
+            if (self.hasConfigSkip(name)) continue;
+            const owned_name = self.allocator.dupe(u8, name) catch continue;
+            const owned_msg = self.allocator.dupe(u8, e.message) catch {
+                self.allocator.free(owned_name);
+                continue;
+            };
+            self.config_skips.append(.{
+                .name = owned_name,
+                .kind = kind,
+                .message = owned_msg,
+            }) catch {
+                self.allocator.free(owned_name);
+                self.allocator.free(owned_msg);
+            };
+        }
+    }
+
+    fn hasConfigSkip(self: *const Client, name: []const u8) bool {
+        for (self.config_skips.items) |s| {
+            if (std.mem.eql(u8, s.name, name)) return true;
+        }
+        return false;
+    }
+
+    /// The skipped `--mcp-config`/scoped-config entries, for the headless
+    /// `mcp_server_errors` field. Borrowed; valid while the Client lives.
+    pub fn configSkips(self: *const Client) []const SkippedServer {
+        return self.config_skips.items;
     }
 
     /// Enable live scoped-config loading for a real (non-test) run. Called once
@@ -1275,6 +1454,9 @@ pub const Client = struct {
         if (merged.errors.len > 0) {
             mcp_config.renderValidationErrors(std_io.stderrWriter(), merged.errors) catch {};
         }
+        // Keep the skipped entries (not the warnings) so `system:init` can
+        // report them; `merged.errors` is freed by the defer above.
+        self.noteConfigSkips(merged.errors);
 
         // Withholding a server the repo declared is not an error, but it IS
         // surprising ("why can't the agent see my MCP server?"), so name the
@@ -1371,6 +1553,23 @@ pub const Client = struct {
             self.allocator.free(entry.value_ptr.*);
         }
         self.server_instructions.deinit(self.allocator);
+        var caps_it = self.server_caps.keyIterator();
+        while (caps_it.next()) |key| self.allocator.free(key.*);
+        self.server_caps.deinit(self.allocator);
+        var upfront_it = self.upfront_failed.keyIterator();
+        while (upfront_it.next()) |key| self.allocator.free(key.*);
+        self.upfront_failed.deinit(self.allocator);
+        var list_it = self.tool_list_cache.iterator();
+        while (list_it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            freeToolInfos(self.allocator, entry.value_ptr.*);
+        }
+        self.tool_list_cache.deinit(self.allocator);
+        for (self.config_skips.items) |s| {
+            self.allocator.free(s.name);
+            self.allocator.free(s.message);
+        }
+        self.config_skips.deinit();
         for (self.notifications.items) |event| {
             self.allocator.free(event.server);
             self.allocator.free(event.method);
@@ -1434,6 +1633,136 @@ pub const Client = struct {
     pub fn getServerInstructions(self: *Client, server_name: []const u8) ?[]const u8 {
         if (self.server_instructions.get(server_name)) |text| return text;
         return null;
+    }
+
+    /// Remember what `initialize` said this server supports. Called from
+    /// every transport's handshake with the raw response, so the advertised
+    /// tool set can honour "Claude Code automatically provides tools to list
+    /// and read MCP resources when servers support them" without probing.
+    /// Best-effort: it only records, so an OOM must not fail the handshake.
+    fn cacheServerCapabilities(self: *Client, server_name: []const u8, response_json: []const u8) void {
+        const declared = parsers.parseDeclaredCapabilities(self.allocator, response_json);
+        const caps = ServerCapabilities{
+            .tools = declared.tools,
+            .resources = declared.resources,
+            .prompts = declared.prompts,
+        };
+        const owned_key = self.allocator.dupe(u8, server_name) catch return;
+        const gop = self.server_caps.getOrPut(self.allocator, owned_key) catch {
+            self.allocator.free(owned_key);
+            return;
+        };
+        if (gop.found_existing) self.allocator.free(owned_key);
+        gop.value_ptr.* = caps;
+    }
+
+    /// What `server_name` declared at handshake, or null when it has not
+    /// been handshaked in this process yet.
+    pub fn serverCapabilities(self: *Client, server_name: []const u8) ?ServerCapabilities {
+        return self.server_caps.get(server_name);
+    }
+
+    /// True when any server with a live session in this process declared the
+    /// `resources` capability. Non-blocking: it reads only what handshakes
+    /// already recorded.
+    pub fn anyConnectedServerSupportsResources(self: *Client) bool {
+        var it = self.server_caps.iterator();
+        while (it.next()) |entry| {
+            if (!entry.value_ptr.resources) continue;
+            if (self.isConnected(entry.key_ptr.*)) return true;
+        }
+        return false;
+    }
+
+    /// Whether this server's tools should be in the model's tool set from the
+    /// first request, which means connecting it synchronously at session
+    /// start.
+    ///
+    /// `alwaysLoad: true` says yes outright ("Setting `alwaysLoad: true` also
+    /// makes startup wait for the server's tools ... since they must be
+    /// present when the first prompt is built"), from any scope.
+    /// `alwaysLoad: false` says no. With the field absent, only a server THIS
+    /// invocation supplied with `--mcp-config` follows the run's policy --
+    /// that flag is what the documented sentence is about ("When you pass
+    /// `--mcp-config` with `-p`, Claude Code waits for still-pending servers
+    /// before running the first turn"). A server merely configured somewhere
+    /// on disk stays lazy, so `zcode -p` does not pay the handshake of every
+    /// server the user has ever registered; see
+    /// `connect_upfront_by_default`.
+    pub fn loadsToolsUpfront(self: *Client, server_name: []const u8) bool {
+        const cfg = self.serverConfigFor(server_name) orelse return false;
+        if (cfg.always_load) |always| return always;
+        return self.connect_upfront_by_default and cfg.from_cli_flag;
+    }
+
+    /// Connect every configured server whose tools must be in the model's
+    /// tool set from the first request (see `loadsToolsUpfront`), so the
+    /// tool-set builder finds a live session instead of skipping the server.
+    ///
+    /// This is the startup wait the docs describe: "Setting `alwaysLoad:
+    /// true` also makes startup wait for the server's tools ... since they
+    /// must be present when the first prompt is built", and for a `-p` run
+    /// "Claude Code waits for still-pending servers before running the first
+    /// turn, up to the `MCP_TIMEOUT` startup timeout". That timeout bounds
+    /// the WHOLE phase, not each server: ten unreachable servers must not
+    /// cost ten times the startup budget before the first API call. A server
+    /// left unconnected (by failure or by the budget running out) does not
+    /// fail the run -- the documented "run continues and exits cleanly"
+    /// behaviour for a server that never came up -- it is simply absent from
+    /// the tool set, and a later tool call connects it on demand.
+    ///
+    /// Called ONCE per session, from the session constructor. The schema
+    /// builder must never call it: `collectSchemas` runs once per tool round
+    /// and only ever reads sessions that already exist.
+    pub fn connectUpfrontServers(self: *Client) void {
+        if (self.upfront_connect_done) return;
+        self.upfront_connect_done = true;
+        const servers = self.list() catch return;
+        defer freeServers(self.allocator, servers);
+        const started_ms = clock.nowMillis();
+        const budget_ms: i64 = connectionTimeoutMs();
+        for (servers) |server| {
+            if (self.isConnected(server.name)) continue;
+            if (!self.loadsToolsUpfront(server.name)) continue;
+            // A server that already failed to come up is not tried again.
+            // Without this, a server that spawns but never completes its
+            // handshake would be retried on every round of every turn,
+            // paying its whole connect timeout each time -- turning one
+            // unreachable server into a permanently slow session.
+            if (self.upfront_failed.contains(server.name)) continue;
+            // Whole-phase budget. Checked here (rather than subtracting from
+            // each server's own read timeout) so one slow server cannot push
+            // the startup wait past what the operator asked for. The
+            // remaining servers are left for on-demand connection.
+            if (clock.nowMillis() - started_ms >= budget_ms) break;
+
+            // `listTools` performs the real `initialize` handshake, which is
+            // what installs the session (and caches the server's declared
+            // capabilities) for everything downstream.
+            const tools = self.listTools(server.name) catch {
+                // `tools/list` also fails for a server that connected but
+                // declares no tools capability, so only a server with no
+                // session counts as a failed connect.
+                if (!self.isConnected(server.name)) self.noteUpfrontFailure(server.name);
+                continue;
+            };
+            freeToolInfos(self.allocator, tools);
+        }
+    }
+
+    fn noteUpfrontFailure(self: *Client, server_name: []const u8) void {
+        const owned_key = self.allocator.dupe(u8, server_name) catch return;
+        if (self.upfront_failed.fetchPut(self.allocator, owned_key, {}) catch {
+            self.allocator.free(owned_key);
+            return;
+        }) |old| self.allocator.free(old.key);
+    }
+
+    /// The read budget for one RPC to `server_name`, honouring that server's
+    /// own `timeout` field for `tools/call`.
+    fn rpcTimeoutMsFor(self: *Client, server_name: []const u8, method: []const u8) u32 {
+        const limit: ?u32 = if (self.serverConfigFor(server_name)) |cfg| cfg.tool_timeout_ms else null;
+        return rpcTimeoutMsForMethodWithServerLimit(method, limit);
     }
 
     pub fn list(self: *Client) ![]Server {
@@ -1857,7 +2186,23 @@ pub const Client = struct {
         self.allocator.free(response);
     }
 
+    /// Call a tool and return only its text, dropping the error flag. Kept
+    /// for callers that render a transcript line and have nowhere to put the
+    /// flag; anything that builds a `tool_result` must use `invokeDetailed`
+    /// so `isError: true` is not silently reported as a successful call.
     pub fn invoke(self: *Client, server_name: []const u8, tool_name: []const u8, payload: []const u8) ![]u8 {
+        const outcome = try self.invokeDetailed(server_name, tool_name, payload);
+        return outcome.text;
+    }
+
+    /// Call a tool and return its text together with whether the server
+    /// marked the result `isError: true`.
+    pub fn invokeDetailed(
+        self: *Client,
+        server_name: []const u8,
+        tool_name: []const u8,
+        payload: []const u8,
+    ) !parsers.ToolCallResult {
         const params = try buildToolCallParams(self.allocator, tool_name, payload);
         defer self.allocator.free(params);
         const raw = self.rpcRequestForServer(server_name, "tools/call", params) catch |err| {
@@ -1872,24 +2217,37 @@ pub const Client = struct {
             // configuration decision, not a transport hiccup. Report it
             // plainly and do NOT fall through to the legacy-HTTP retry below,
             // which would reconnect the very server that was just refused.
+            // Every bail-out below is a FAILED call, so each reports
+            // `is_error = true`: the model is told the tool errored instead
+            // of being handed the failure text as if it were a result.
             if (refusalReason(err)) |reason| {
-                return std.fmt.allocPrint(
-                    self.allocator,
-                    "MCP server '{s}' is not available: {s}.",
-                    .{ server_name, reason },
-                );
+                return .{
+                    .text = try std.fmt.allocPrint(
+                        self.allocator,
+                        "MCP server '{s}' is not available: {s}.",
+                        .{ server_name, reason },
+                    ),
+                    .is_error = true,
+                };
             }
             const transport = try self.transportForServer(server_name);
             defer self.allocator.free(transport);
             if (isHttpTransport(transport) and (err == error.UnsupportedMcpTransport or err == error.InvalidResponse)) {
                 const auth_token = try self.authTokenForServer(server_name);
                 defer if (auth_token) |token| self.allocator.free(token);
-                return self.invokeLegacyHttp(transport, tool_name, payload, auth_token) catch |legacy_err| {
+                const legacy = self.invokeLegacyHttp(transport, tool_name, payload, auth_token) catch |legacy_err| {
                     if (legacy_err == error.UserCancelled) return legacy_err;
-                    return std.fmt.allocPrint(self.allocator, "MCP HTTP invoke failed: {s}", .{@errorName(legacy_err)});
+                    return .{
+                        .text = try std.fmt.allocPrint(self.allocator, "MCP HTTP invoke failed: {s}", .{@errorName(legacy_err)}),
+                        .is_error = true,
+                    };
                 };
+                return .{ .text = legacy, .is_error = false };
             }
-            return std.fmt.allocPrint(self.allocator, "MCP invoke failed for server {s}: {s}", .{ server_name, @errorName(err) });
+            return .{
+                .text = try std.fmt.allocPrint(self.allocator, "MCP invoke failed for server {s}: {s}", .{ server_name, @errorName(err) }),
+                .is_error = true,
+            };
         };
         defer self.allocator.free(raw);
         // Resolve the blob spill dir best-effort. A failure to resolve it just
@@ -1898,10 +2256,15 @@ pub const Client = struct {
         // result.
         const spill_dir = @import("../core/mcp_blob_spill.zig").defaultSpillDir(self.allocator) catch null;
         defer if (spill_dir) |d| self.allocator.free(d);
-        const extracted = try parsers.extractToolCallResultTextCtx(self.allocator, raw, .{
+        const outcome = try parsers.extractToolCallResult(self.allocator, raw, .{
             .server_name = server_name,
             .spill_dir = spill_dir,
+            // `_meta["anthropic/maxResultSizeChars"]` (the per-tool raise of
+            // the persist threshold) is not read yet, so every tool uses the
+            // documented 50,000-character default.
+            .max_result_size_chars = null,
         });
+        const extracted = outcome.text;
         // Strip hidden/dangerous Unicode codepoints (Tag characters,
         // BiDi overrides, zero-width spaces, PUA chars) from MCP tool
         // output before it reaches the model. Matches the mitigation
@@ -1911,7 +2274,10 @@ pub const Client = struct {
         // processes. Ported from claude-code-main/src/utils/
         // sanitization.ts partiallySanitizeUnicode.
         defer self.allocator.free(extracted);
-        return unicode_sanitize.stripDangerousUnicode(self.allocator, extracted);
+        return .{
+            .text = try unicode_sanitize.stripDangerousUnicode(self.allocator, extracted),
+            .is_error = outcome.is_error,
+        };
     }
 
     pub fn listTools(self: *Client, server_name: []const u8) ![]ToolInfo {
@@ -1956,7 +2322,71 @@ pub const Client = struct {
             if (cursor == null) break;
         }
 
-        return all.toOwnedSlice();
+        const tools = try all.toOwnedSlice();
+        self.cacheToolList(server_name, tools);
+        return tools;
+    }
+
+    /// Remember `tools` as this server's current tool list, so a later tool
+    /// call can read a tool's `inputSchema` without re-listing. Stores an
+    /// independent copy (the caller frees its own slice). Best-effort: it is
+    /// only a cache, so an OOM here leaves the previous entry in place.
+    fn cacheToolList(self: *Client, server_name: []const u8, tools: []const ToolInfo) void {
+        var copy = std.array_list.Managed(ToolInfo).init(self.allocator);
+        defer {
+            // Anything still in `copy` on the way out failed to be installed
+            // and must not leak.
+            for (copy.items) |t| {
+                self.allocator.free(t.name);
+                self.allocator.free(t.description);
+                self.allocator.free(t.input_schema);
+            }
+            copy.deinit();
+        }
+        for (tools) |t| {
+            const name = self.allocator.dupe(u8, t.name) catch return;
+            const description = self.allocator.dupe(u8, t.description) catch {
+                self.allocator.free(name);
+                return;
+            };
+            const schema = self.allocator.dupe(u8, t.input_schema) catch {
+                self.allocator.free(name);
+                self.allocator.free(description);
+                return;
+            };
+            copy.append(.{ .name = name, .description = description, .input_schema = schema }) catch {
+                self.allocator.free(name);
+                self.allocator.free(description);
+                self.allocator.free(schema);
+                return;
+            };
+        }
+        const owned = copy.toOwnedSlice() catch return;
+        const owned_key = self.allocator.dupe(u8, server_name) catch {
+            freeToolInfos(self.allocator, owned);
+            return;
+        };
+        const gop = self.tool_list_cache.getOrPut(self.allocator, owned_key) catch {
+            self.allocator.free(owned_key);
+            freeToolInfos(self.allocator, owned);
+            return;
+        };
+        if (gop.found_existing) {
+            self.allocator.free(owned_key);
+            freeToolInfos(self.allocator, gop.value_ptr.*);
+        }
+        gop.value_ptr.* = owned;
+    }
+
+    /// The declared `inputSchema` of `tool_name` on `server_name`, from the
+    /// last `tools/list` this process saw, or null when that server has not
+    /// been listed yet. Borrowed; valid until the next list of that server.
+    pub fn cachedToolInputSchema(self: *Client, server_name: []const u8, tool_name: []const u8) ?[]const u8 {
+        const tools = self.tool_list_cache.get(server_name) orelse return null;
+        for (tools) |t| {
+            if (std.mem.eql(u8, t.name, tool_name)) return t.input_schema;
+        }
+        return null;
     }
 
     /// Sanitize every string field of a ToolInfo before it enters
@@ -2454,20 +2884,21 @@ pub const Client = struct {
         defer self.allocator.free(request);
         try writeRpcFrame(std_io.fileWriter(session.stdin), request, session.framing);
 
-        const response = try readRpcResponseById(self, server_name, session.stdout, session.stdin, request_id, rpcTimeoutMsForMethod(method));
+        const response = try readRpcResponseById(self, server_name, session.stdout, session.stdin, request_id, self.rpcTimeoutMsFor(server_name, method));
         session.framing = response.mode;
         return response.payload;
     }
 
     fn initializeStdioInfo(self: *Client, server_name: []const u8, transport: []const u8, auth_token: ?[]const u8) !InitializeInfo {
-        const request_modes = [_]RpcFrameMode{ .content_length, .jsonl };
+        var attempt_buf: [3]StdioHandshakeAttempt = undefined;
+        const attempts = stdioHandshakeAttempts(&attempt_buf, connectionTimeoutMs());
         var last_err: anyerror = error.McpResponseTimeout;
 
-        for (request_modes) |request_mode| {
+        for (attempts) |attempt| {
             var session = try spawnStdioSessionFromTransport(self.allocator, transport, auth_token);
             defer session.deinit();
 
-            const handshake = sendInitialize(self, server_name, session.stdin, session.stdout, connectionTimeoutMs(), request_mode) catch |err| {
+            const handshake = sendInitialize(self, server_name, session.stdin, session.stdout, attempt.timeout_ms, attempt.mode) catch |err| {
                 last_err = err;
                 continue;
             };
@@ -2557,6 +2988,7 @@ pub const Client = struct {
         // Cache the instructions block so downstream callers (prompt
         // engine, /mcp test) can read it without re-handshaking.
         self.cacheServerInstructions(server_name, info.instructions) catch {};
+        self.cacheServerCapabilities(server_name, init_resp);
 
         const initialized = try encodeRpcNotificationRawParamsAlloc(self.allocator, "notifications/initialized", "{}");
         defer self.allocator.free(initialized);
@@ -2577,7 +3009,7 @@ pub const Client = struct {
             const request = try encodeRpcRequestRawParamsAlloc(self.allocator, request_id, method, params_json);
             defer self.allocator.free(request);
 
-            var response = self.postHttpRpc(transport, request, auth_token, self.getHttpSessionId(server_name), self.getHttpProtocolVersion(server_name), rpcTimeoutMsForMethod(method)) catch |err| {
+            var response = self.postHttpRpc(transport, request, auth_token, self.getHttpSessionId(server_name), self.getHttpProtocolVersion(server_name), self.rpcTimeoutMsFor(server_name, method)) catch |err| {
                 // A transport-level terminal error (connection reset, timeout,
                 // broken pipe) bumps the consecutive-error counter; at the
                 // threshold the session is force-closed (mcp-13).
@@ -2675,6 +3107,7 @@ pub const Client = struct {
         defer self.allocator.free(envelope);
 
         const info = try parseInitializeInfo(self.allocator, envelope);
+        self.cacheServerCapabilities(server_name, envelope);
         try self.putHttpSession(server_name, response.session_id, info.protocol_version);
 
         const initialized = try encodeRpcNotificationRawParamsAlloc(self.allocator, "notifications/initialized", "{}");
@@ -2987,7 +3420,7 @@ pub const Client = struct {
             defer self.allocator.free(request);
             try writeRpcFrame(std_io.fileWriter(session.stdin), request, session.framing);
 
-            const response = readRpcResponseById(self, server_name, session.stdout, session.stdin, request_id, rpcTimeoutMsForMethod(method)) catch |err| {
+            const response = readRpcResponseById(self, server_name, session.stdout, session.stdin, request_id, self.rpcTimeoutMsFor(server_name, method)) catch |err| {
                 if (!isTerminalError(err)) return err;
                 // Bump the consecutive-error counter; at the threshold the
                 // session is force-closed (mcp-13). Either way the broken
@@ -3009,10 +3442,11 @@ pub const Client = struct {
     }
 
     fn initializeFreshStdioSessionInner(self: *Client, cfg: ?*const mcp_config.ServerConfig, server_name: []const u8, transport: []const u8, auth_token: ?[]const u8) !StdioSession {
-        const request_modes = [_]RpcFrameMode{ .content_length, .jsonl };
+        var attempt_buf: [3]StdioHandshakeAttempt = undefined;
+        const attempts = stdioHandshakeAttempts(&attempt_buf, connectionTimeoutMs());
         var last_err: anyerror = error.McpResponseTimeout;
 
-        for (request_modes) |request_mode| {
+        for (attempts) |attempt| {
             var session = if (cfg) |c|
                 try spawnStdioSession(self.allocator, c.command orelse return error.MissingStdioCommand, c.args, c.env, auth_token)
             else
@@ -3020,7 +3454,7 @@ pub const Client = struct {
             var keep_session = false;
             defer if (!keep_session) session.deinit();
 
-            const handshake = sendInitialize(self, server_name, session.stdin, session.stdout, connectionTimeoutMs(), request_mode) catch |err| {
+            const handshake = sendInitialize(self, server_name, session.stdin, session.stdout, attempt.timeout_ms, attempt.mode) catch |err| {
                 last_err = err;
                 continue;
             };
@@ -3036,6 +3470,7 @@ pub const Client = struct {
                 defer parsed.deinit(self.allocator);
                 self.cacheServerInstructions(server_name, parsed.instructions) catch {};
             }
+            self.cacheServerCapabilities(server_name, handshake.response_json);
 
             session.initialized = true;
             session.framing = handshake.mode;
@@ -4286,6 +4721,10 @@ fn remainingTimeoutMs(deadline_ns: i128) ?i32 {
 }
 
 pub const extractToolCallResultText = parsers.extractToolCallResultText;
+/// One tool call's text plus the server's `isError` flag (see
+/// `Client.invokeDetailed`). Re-exported so callers do not have to reach into
+/// the parser module for the type.
+pub const ToolCallResult = parsers.ToolCallResult;
 
 pub const parseToolsResponse = parsers.parseToolsResponse;
 
@@ -5123,6 +5562,44 @@ test "rpcTimeoutMsForMethod: tools/call uses the tool budget, others the connect
     try testing.expectEqual(@as(u32, 7000), rpcTimeoutMsForMethod("tools/list"));
 }
 
+test "mcp: a server's own timeout field bounds tools/call and nothing else" {
+    _ = setenv("MCP_TIMEOUT", "7000", 1);
+    defer _ = unsetenv("MCP_TIMEOUT");
+    _ = setenv("MCP_TOOL_TIMEOUT", "123456", 1);
+    defer _ = unsetenv("MCP_TOOL_TIMEOUT");
+
+    // "Overrides MCP_TOOL_TIMEOUT for that server" -- for a tool call.
+    try testing.expectEqual(@as(u32, 2000), rpcTimeoutMsForMethodWithServerLimit("tools/call", 2000));
+    // The connect-phase RPCs keep the MCP_TIMEOUT budget.
+    try testing.expectEqual(@as(u32, 7000), rpcTimeoutMsForMethodWithServerLimit("initialize", 2000));
+    try testing.expectEqual(@as(u32, 7000), rpcTimeoutMsForMethodWithServerLimit("tools/list", 2000));
+    // No per-server value -> MCP_TOOL_TIMEOUT, exactly as before.
+    try testing.expectEqual(@as(u32, 123_456), rpcTimeoutMsForMethodWithServerLimit("tools/call", null));
+}
+
+test "mcp: the stdio handshake probes jsonl first, then content-length, then jsonl in full" {
+    var buf: [3]StdioHandshakeAttempt = undefined;
+
+    const sched = stdioHandshakeAttempts(&buf, 30_000);
+    try testing.expectEqual(@as(usize, 3), sched.len);
+    // The MCP stdio framing is tried FIRST, so a spec-compliant server never
+    // pays a timeout to be recognised.
+    try testing.expectEqual(RpcFrameMode.jsonl, sched[0].mode);
+    try testing.expectEqual(STDIO_FRAMING_PROBE_TIMEOUT_MS, sched[0].timeout_ms);
+    try testing.expectEqual(RpcFrameMode.content_length, sched[1].mode);
+    try testing.expectEqual(STDIO_FRAMING_PROBE_TIMEOUT_MS, sched[1].timeout_ms);
+    // A slow-but-correct server still gets the full budget on the spec framing.
+    try testing.expectEqual(RpcFrameMode.jsonl, sched[2].mode);
+    try testing.expectEqual(@as(u32, 30_000), sched[2].timeout_ms);
+
+    // A budget at or below the probe makes the retry redundant: the probe
+    // already waited the whole allowance.
+    const short = stdioHandshakeAttempts(&buf, 2_000);
+    try testing.expectEqual(@as(usize, 2), short.len);
+    try testing.expectEqual(@as(u32, 2_000), short[0].timeout_ms);
+    try testing.expectEqual(@as(u32, 2_000), short[1].timeout_ms);
+}
+
 test "connectionTimeoutMs and toolTimeoutMs read their env vars with sane defaults" {
     // Defaults when unset.
     _ = unsetenv("MCP_TIMEOUT");
@@ -5362,6 +5839,87 @@ test "cli-flags-06: --strict-mcp-config uses ONLY the --mcp-config servers, igno
     try testing.expect(client.serverConfigFor("legacy") == null);
     const foo_cfg = client.serverConfigFor("foo").?;
     try testing.expectEqualStrings("echo", foo_cfg.command.?);
+}
+
+test "mcp: the startup connect waits for --mcp-config and alwaysLoad servers only" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Three servers configured on DISK: one silent about alwaysLoad, one
+    // opting in, one opting out.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data =
+        \\{ "mcpServers": {
+        \\  "disk": { "command": "node" },
+        \\  "eager": { "command": "node", "alwaysLoad": true },
+        \\  "never": { "command": "node", "alwaysLoad": false }
+        \\} }
+        ,
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // A legacy `zcode mcp add` entry: no structured config at all, so
+    // `alwaysLoad` was never even expressible for it.
+    try client.add("legacy", "python -m server");
+
+    // ...and one supplied by THIS invocation with `--mcp-config`, also
+    // silent about alwaysLoad. `main`'s `--mcp-config` loader stamps the
+    // provenance; do the same here.
+    const parsed = try mcp_config.parseMcpJson(allocator, "{\"mcpServers\":{\"cli\":{\"command\":\"echo\"}}}", .local, false);
+    if (parsed.errors.len > 0) allocator.free(parsed.errors);
+    for (parsed.servers) |*s| s.from_cli_flag = true;
+    client.setCliMcpConfig(parsed.servers, false);
+
+    client.setConsentContext(.{ .workspace_trusted = true });
+    try client.loadScopedConfigForTest(project_dir);
+
+    // Non-interactive run: the documented wait is for the servers the flag
+    // supplied, plus any `alwaysLoad: true` server from any scope. A server
+    // merely registered on disk is NOT waited for -- otherwise every
+    // `zcode -p` paid the handshake of every server the user ever configured
+    // before its first API call.
+    client.setConnectUpfront(true);
+    try testing.expect(client.loadsToolsUpfront("cli"));
+    try testing.expect(client.loadsToolsUpfront("eager"));
+    try testing.expect(!client.loadsToolsUpfront("disk"));
+    try testing.expect(!client.loadsToolsUpfront("never"));
+    try testing.expect(!client.loadsToolsUpfront("legacy"));
+
+    // Interactive REPL: only the explicit opt-in, so the input loop never
+    // blocks on MCP I/O.
+    client.setConnectUpfront(false);
+    try testing.expect(client.loadsToolsUpfront("eager"));
+    try testing.expect(!client.loadsToolsUpfront("cli"));
+    try testing.expect(!client.loadsToolsUpfront("disk"));
+}
+
+test "mcp: the startup connect runs once per session, not once per round" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    try testing.expect(!client.upfront_connect_done);
+    client.connectUpfrontServers();
+    try testing.expect(client.upfront_connect_done);
+    // A second call is a no-op: it does not even re-list the servers, which
+    // is what made this a per-round cost when the schema builder owned it.
+    client.connectUpfrontServers();
+    try testing.expect(client.upfront_connect_done);
 }
 
 test "scoped config: resolved http headers reach the HTTP request builder" {

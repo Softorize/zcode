@@ -2455,13 +2455,22 @@ fn runApprovedToolTrace(
     // dispatch -- reads top-to-bottom in one place and classifyTool runs
     // exactly once (upstream in executeToolCall, passed in as `risk`).
     var executed = true;
+    // `tool_error` is the tool's OWN failure signal (an MCP server's
+    // `isError: true`), distinct from `executed`, which says whether the
+    // gates let it run at all. Both end up on the trace so a `tool_result`
+    // can be marked correctly either way.
+    var tool_error = false;
     const gate_output: []u8 = if (tool_registry.applyExecutionGates(ctx.allocator, req) catch |err|
         return toolExecErrorTrace(ctx, name, effective_args, risk, approval_state, start, err, tool_use_id)) |blocked|
     blk: {
         executed = false;
         break :blk blocked;
-    } else tool_registry.dispatch(ctx.allocator, if (ctx.cfg.mcp_tool_bridge_enabled) ctx.mcp else null, req) catch |err|
-        return toolExecErrorTrace(ctx, name, effective_args, risk, approval_state, start, err, tool_use_id);
+    } else blk: {
+        const outcome = tool_registry.dispatchDetailed(ctx.allocator, if (ctx.cfg.mcp_tool_bridge_enabled) ctx.mcp else null, req) catch |err|
+            return toolExecErrorTrace(ctx, name, effective_args, risk, approval_state, start, err, tool_use_id);
+        tool_error = outcome.is_error;
+        break :blk outcome.text;
+    };
     defer ctx.allocator.free(gate_output);
     // hooks-permissions-09: the tool's own execution time, in milliseconds
     // (reference: "Tool execution time in milliseconds"), captured right
@@ -2560,7 +2569,8 @@ fn runApprovedToolTrace(
 
     const end = clock.nowSeconds();
     handed_off = true;
-    const trace = try buildToolTrace(ctx.allocator, name, effective_args, risk, approval_state, executed, (end - start) * 1000, output);
+    var trace = try buildToolTrace(ctx.allocator, name, effective_args, risk, approval_state, executed, (end - start) * 1000, output);
+    trace.tool_error = tool_error;
     logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, end, if (trace.executed) 0 else 1);
     return trace;
 }

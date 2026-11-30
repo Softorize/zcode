@@ -638,6 +638,17 @@ pub fn isAlwaysLoadedToolName(name: []const u8) bool {
     return false;
 }
 
+/// The two tools Claude Code adds for a server that supports resources:
+/// ListMcpResourcesTool "Lists resources exposed by connected MCP servers"
+/// and ReadMcpResourceTool "Reads a specific MCP resource by URI". They are
+/// deferred by default (no resources-capable server, nothing to list) and
+/// promoted into the advertised set the moment one connects.
+pub fn isMcpResourceToolName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "ListMcpResourcesTool") or
+        std.mem.eql(u8, name, "ReadMcpResourceTool") or
+        std.mem.eql(u8, name, "ReadMcpResourceDirTool");
+}
+
 /// True when a tool's full schema should NOT be emitted on every
 /// turn. Builtins are gated by `isAlwaysLoadedToolName`; dynamic
 /// tools (MCP, chrome bridge) can opt in by setting the
@@ -672,13 +683,37 @@ fn isSendUserMessageToolName(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(name, "SendUserMessage") or std.ascii.eqlIgnoreCase(name, "send_user_message");
 }
 
-pub fn renderDeferredToolNamesListFor(allocator: std.mem.Allocator, non_interactive: bool, hide_brief_gated_tools: bool) ![]u8 {
+/// Is `name` one of the tools whose full schema this turn already carries?
+fn isAdvertisedToolName(advertised: []const types.ToolSchema, name: []const u8) bool {
+    for (advertised) |schema| {
+        if (std.mem.eql(u8, schema.name, name)) return true;
+    }
+    return false;
+}
+
+/// `advertised` is the tool set whose full schemas this turn's request
+/// already carries. A tool present there must NOT also be named here: the
+/// advisory tells the model a schema is "NOT loaded this turn" and has to be
+/// fetched via ToolSearch first, which is a flat contradiction for a tool
+/// whose schema is right there in the same request. Deriving the exclusion
+/// from the advertised set rather than re-deciding it keeps the two sets
+/// disjoint by construction -- `collectSchemas` promotes the MCP resource
+/// tools out of the deferred set when a resources-capable server is
+/// connected, and this list drops them in the same breath without knowing
+/// why. Pass `&.{}` when no tool set has been built yet.
+pub fn renderDeferredToolNamesListFor(
+    allocator: std.mem.Allocator,
+    non_interactive: bool,
+    hide_brief_gated_tools: bool,
+    advertised: []const types.ToolSchema,
+) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
     var first = true;
     for (builtin_schemas) |schema| {
         if (!isDeferredTool(schema)) continue;
         if (!shouldAdvertiseDeferredTool(schema, non_interactive)) continue;
+        if (isAdvertisedToolName(advertised, schema.name)) continue;
         // cli-flags-missed-113/117: SendUserMessage is `--brief`-gated (off
         // by default) -- a model should not even be told it EXISTS (let
         // alone be able to ToolSearch its schema) unless the flag was
@@ -698,7 +733,7 @@ pub fn renderDeferredToolNamesListFor(allocator: std.mem.Allocator, non_interact
 /// that know the session is one-shot should use
 /// `renderDeferredToolNamesListFor(allocator, true, ...)`.
 pub fn renderDeferredToolNamesList(allocator: std.mem.Allocator) ![]u8 {
-    return renderDeferredToolNamesListFor(allocator, false, false);
+    return renderDeferredToolNamesListFor(allocator, false, false, &.{});
 }
 
 /// Sanitize MCP tool descriptions to mitigate prompt injection.
@@ -741,11 +776,21 @@ pub fn collectSchemas(
         out.deinit();
     }
 
+    // "Claude Code automatically provides tools to list and read MCP
+    // resources when servers support them." Resolved BEFORE the builtin loop
+    // so the two resource tools can be promoted out of the deferred set in
+    // the same pass. A server that declares `resources` is the only thing
+    // that can turn them on: with no such server they stay deferred, exactly
+    // as before. Reads only what a handshake already recorded -- the startup
+    // connect (`Client.connectUpfrontServers`, called once per session) is
+    // what puts a session there, never this function.
+    const resource_tools_live = if (mcp) |client| client.anyConnectedServerSupportsResources() else false;
+
     for (builtin_schemas) |schema| {
         // Skip deferred tools: their name is surfaced separately via
         // the deferred-tool-names system reminder. The model fetches
         // the full schema via ToolSearch on demand.
-        if (isDeferredTool(schema)) continue;
+        if (isDeferredTool(schema) and !(resource_tools_live and isMcpResourceToolName(schema.name))) continue;
         try out.ensureUnusedCapacity(1);
         const dup_name = try allocator.dupe(u8, schema.name);
         errdefer allocator.free(dup_name);
@@ -1140,11 +1185,11 @@ test "StructuredOutput is present in the non-interactive tool set and absent in 
     // tools-09: the StructuredOutput tool is advertised only in a
     // non-interactive (one-shot) session. The deferred-names advisory must
     // list it when non_interactive=true and omit it when false.
-    const non_interactive_list = try renderDeferredToolNamesListFor(testing.allocator, true, false);
+    const non_interactive_list = try renderDeferredToolNamesListFor(testing.allocator, true, false, &.{});
     defer testing.allocator.free(non_interactive_list);
     try testing.expect(std.mem.indexOf(u8, non_interactive_list, "StructuredOutput") != null);
 
-    const interactive_list = try renderDeferredToolNamesListFor(testing.allocator, false, false);
+    const interactive_list = try renderDeferredToolNamesListFor(testing.allocator, false, false, &.{});
     defer testing.allocator.free(interactive_list);
     try testing.expect(std.mem.indexOf(u8, interactive_list, "StructuredOutput") == null);
 
@@ -1155,11 +1200,11 @@ test "StructuredOutput is present in the non-interactive tool set and absent in 
 }
 
 test "cli-flags-missed-113/117: renderDeferredToolNamesListFor hides SendUserMessage when hide_brief_gated_tools is set" {
-    const shown = try renderDeferredToolNamesListFor(testing.allocator, false, false);
+    const shown = try renderDeferredToolNamesListFor(testing.allocator, false, false, &.{});
     defer testing.allocator.free(shown);
     try testing.expect(std.mem.indexOf(u8, shown, "SendUserMessage") != null);
 
-    const hidden = try renderDeferredToolNamesListFor(testing.allocator, false, true);
+    const hidden = try renderDeferredToolNamesListFor(testing.allocator, false, true, &.{});
     defer testing.allocator.free(hidden);
     try testing.expect(std.mem.indexOf(u8, hidden, "SendUserMessage") == null);
     // Nothing else was dropped -- just the one gated name.
@@ -1345,6 +1390,126 @@ test "tools-missed-71: EnterWorktree takes name; ExitWorktree takes action keep|
     try testing.expect(std.mem.indexOf(u8, exit_schema, "\"remove\"") != null);
 }
 
+test "mcp: the resource tools are deferred until a server declares resources" {
+    // With no MCP client at all, ListMcpResourcesTool / ReadMcpResourceTool
+    // stay out of the advertised set -- they are deferred, and nothing can
+    // list or read resources that no server offers.
+    const schemas = try collectSchemas(testing.allocator, null, null);
+    defer freeSchemas(testing.allocator, schemas);
+    for (schemas) |s| {
+        try testing.expect(!isMcpResourceToolName(s.name));
+    }
+    // They still EXIST as builtins, so promoting them is a matter of the
+    // deferral gate and not of adding a schema.
+    try testing.expect(findSchema("ListMcpResourcesTool") != null);
+    try testing.expect(findSchema("ReadMcpResourceTool") != null);
+    try testing.expect(isMcpResourceToolName("ListMcpResourcesTool"));
+    try testing.expect(isMcpResourceToolName("ReadMcpResourceTool"));
+    try testing.expect(!isMcpResourceToolName("Read"));
+
+    // Still deferred means still NAMED in the advisory, so the model can
+    // ToolSearch them if it ever needs to.
+    const deferred = try renderDeferredToolNamesListFor(testing.allocator, false, false, schemas);
+    defer testing.allocator.free(deferred);
+    try testing.expect(std.mem.indexOf(u8, deferred, "ListMcpResourcesTool") != null);
+    try testing.expect(std.mem.indexOf(u8, deferred, "ReadMcpResourceTool") != null);
+}
+
+test "mcp: an advertised tool is never also named as deferred" {
+    // The advisory says a deferred tool's schema is NOT loaded this turn and
+    // must be fetched via ToolSearch first. Saying that about a tool whose
+    // full schema is in the same request contradicts itself, which is exactly
+    // what happened when the resource tools were promoted into the advertised
+    // set: they were handed over in full AND listed as deferred.
+    var advertised = [_]types.ToolSchema{
+        .{ .name = "ListMcpResourcesTool", .description = "", .json_schema = "{}" },
+        .{ .name = "ReadMcpResourceTool", .description = "", .json_schema = "{}" },
+        .{ .name = "ReadMcpResourceDirTool", .description = "", .json_schema = "{}" },
+    };
+    const list = try renderDeferredToolNamesListFor(testing.allocator, false, false, &advertised);
+    defer testing.allocator.free(list);
+    try testing.expect(std.mem.indexOf(u8, list, "ListMcpResourcesTool") == null);
+    try testing.expect(std.mem.indexOf(u8, list, "ReadMcpResourceTool") == null);
+    try testing.expect(std.mem.indexOf(u8, list, "ReadMcpResourceDirTool") == null);
+    // Every other deferred name is untouched.
+    try testing.expect(std.mem.indexOf(u8, list, "AttachContext") != null);
+
+    // And with nothing advertised they are all still listed.
+    const unfiltered = try renderDeferredToolNamesListFor(testing.allocator, false, false, &.{});
+    defer testing.allocator.free(unfiltered);
+    try testing.expect(std.mem.indexOf(u8, unfiltered, "ListMcpResourcesTool") != null);
+    try testing.expect(std.mem.indexOf(u8, unfiltered, "ReadMcpResourceDirTool") != null);
+}
+
+test "mcp: a resources-capable server adds the list and read resource tools" {
+    if (@import("../core/env.zig").getenv("CI") != null) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "servers.json", .data = "[]" });
+
+    // A newline-delimited-JSON server (the MCP stdio transport) that declares
+    // ONLY `resources`, so the two tools can come from nothing else. It
+    // answers tools/list with "method not found", exactly as a server that
+    // never declared the tools capability must.
+    const script_body =
+        \\import sys, json
+        \\for line in sys.stdin:
+        \\    line = line.strip()
+        \\    if not line:
+        \\        continue
+        \\    msg = json.loads(line)
+        \\    method = msg.get("method")
+        \\    rid = msg.get("id")
+        \\    if method == "initialize":
+        \\        out = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-06-18","capabilities":{"resources":{}},"serverInfo":{"name":"res","version":"1.0"}}}
+        \\    elif method == "resources/list":
+        \\        out = {"jsonrpc":"2.0","id":rid,"result":{"resources":[{"uri":"bench://doc","name":"doc"}]}}
+        \\    elif rid is None:
+        \\        continue
+        \\    else:
+        \\        out = {"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"not supported"}}
+        \\    sys.stdout.write(json.dumps(out) + "\n")
+        \\    sys.stdout.flush()
+    ;
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "res_server.py", .data = script_body });
+    const script = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "res_server.py");
+    defer testing.allocator.free(script);
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "servers.json");
+    defer testing.allocator.free(registry);
+
+    var client = try mcp_client.Client.init(testing.allocator, registry);
+    defer client.deinit();
+    const transport = try std.fmt.allocPrint(testing.allocator, "python3 -I -u '{s}'", .{script});
+    defer testing.allocator.free(transport);
+    try client.add("res", transport);
+
+    // Connect via a capability the server DOES have, so the handshake (and
+    // with it the capability record) happens without needing tools/list.
+    {
+        const resources = client.listResources("res") catch |err| {
+            std.debug.print("skipping resources-capability schema test: {}\n", .{err});
+            return;
+        };
+        mcp_client.freeResourceInfos(testing.allocator, resources);
+    }
+    try testing.expect(client.isConnected("res"));
+    try testing.expect(client.serverCapabilities("res").?.resources);
+    try testing.expect(!client.serverCapabilities("res").?.tools);
+    try testing.expect(client.anyConnectedServerSupportsResources());
+
+    const schemas = try collectSchemas(testing.allocator, &client, null);
+    defer freeSchemas(testing.allocator, schemas);
+    var saw_list = false;
+    var saw_read = false;
+    for (schemas) |s| {
+        if (std.mem.eql(u8, s.name, "ListMcpResourcesTool")) saw_list = true;
+        if (std.mem.eql(u8, s.name, "ReadMcpResourceTool")) saw_read = true;
+    }
+    try testing.expect(saw_list);
+    try testing.expect(saw_read);
+}
+
 test "tools-03: a stub MCP server's tools are advertised as mcp__<server>__<tool> once connected" {
     if (@import("../core/env.zig").getenv("CI") != null) return error.SkipZigTest;
 
@@ -1426,4 +1591,65 @@ test "tools-03: a stub MCP server's tools are advertised as mcp__<server>__<tool
         }
     }
     try testing.expect(saw_it);
+}
+
+test "mcp: collectSchemas never initiates a connection, even with the startup-connect policy on" {
+    if (@import("../core/env.zig").getenv("CI") != null) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "servers.json", .data = "[]" });
+
+    const script_body =
+        \\import sys, json
+        \\for line in sys.stdin:
+        \\    line = line.strip()
+        \\    if not line:
+        \\        continue
+        \\    msg = json.loads(line)
+        \\    rid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        out = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"lazy","version":"1.0"}}}
+        \\    elif method == "tools/list":
+        \\        out = {"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"ping","description":"ping","inputSchema":{"type":"object","properties":{}}}]}}
+        \\    elif rid is None:
+        \\        continue
+        \\    else:
+        \\        out = {"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"not supported"}}
+        \\    sys.stdout.write(json.dumps(out) + "\n")
+        \\    sys.stdout.flush()
+    ;
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "lazy_server.py", .data = script_body });
+    const script = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "lazy_server.py");
+    defer testing.allocator.free(script);
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "servers.json");
+    defer testing.allocator.free(registry);
+
+    var client = try mcp_client.Client.init(testing.allocator, registry);
+    defer client.deinit();
+    const transport = try std.fmt.allocPrint(testing.allocator, "python3 -I -u '{s}'", .{script});
+    defer testing.allocator.free(transport);
+    try client.add("lazy", transport);
+
+    // The non-interactive run policy. Even so, building the tool set must
+    // not spawn anything: the schema builder runs once per tool ROUND, and
+    // connecting from it turned every round into a scan of every configured
+    // server (and made the first API call of a `-p` run wait on servers the
+    // user never asked this invocation to start).
+    client.setConnectUpfront(true);
+
+    const schemas = try collectSchemas(testing.allocator, &client, null);
+    defer freeSchemas(testing.allocator, schemas);
+    try testing.expect(!client.isConnected("lazy"));
+    for (schemas) |s| {
+        try testing.expect(std.mem.indexOf(u8, s.name, "mcp__lazy__") == null);
+    }
+
+    // A server registered on disk (no `alwaysLoad`) is not one this
+    // invocation supplied with `--mcp-config`, so the startup connect leaves
+    // it for the first tool call that needs it.
+    try testing.expect(!client.loadsToolsUpfront("lazy"));
+    client.connectUpfrontServers();
+    try testing.expect(!client.isConnected("lazy"));
 }

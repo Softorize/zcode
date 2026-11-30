@@ -123,10 +123,90 @@ pub const TransformContext = struct {
     /// Absolute directory blobs spill into. Null disables disk spill.
     spill_dir: ?[]const u8 = null,
 
+    /// True when the result being transformed is an ERROR result
+    /// (`isError: true`, or a JSON-RPC error envelope). An error result is
+    /// never persisted to a file -- "Claude receives the result's text as the
+    /// tool's error message" -- it is middle-elided past ~11,000 characters
+    /// instead.
+    is_error: bool = false,
+
+    /// True when the result carries image (or audio) content. The
+    /// persist-to-file rule is documented for "a successful result with NO
+    /// image content", so such a result keeps the older inline cap instead.
+    has_media: bool = false,
+
+    /// The tool's own `_meta["anthropic/maxResultSizeChars"]`, when it
+    /// declared one, which raises that tool's persist threshold.
+    max_result_size_chars: ?usize = null,
+
     /// The pure context: no server name, no spill. Used by callers that only
     /// want a flat string and never write to disk.
     pub const none: TransformContext = .{};
 };
+
+/// One MCP `tools/call` outcome: the text the model sees, plus whether the
+/// server marked it an error. The flag is what a `tool_result` block's
+/// `is_error` must carry -- dropping it reported a failed call as a
+/// successful one.
+pub const ToolCallResult = struct {
+    text: []u8,
+    is_error: bool,
+
+    pub fn deinit(self: *ToolCallResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        self.* = undefined;
+    }
+};
+
+/// Whether a `tools/call` response is an error, and whether it carries media
+/// content. Pure; an unparseable response is neither.
+pub fn toolCallResultFlags(allocator: std.mem.Allocator, response_json: []const u8) struct { is_error: bool, has_media: bool } {
+    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch return .{ .is_error = false, .has_media = false };
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{ .is_error = false, .has_media = false };
+    // A JSON-RPC error envelope is an error result too: the call did not
+    // succeed, so the text it yields is an error message.
+    if (parsed.value.object.get("error")) |err_val| {
+        if (err_val == .object) return .{ .is_error = true, .has_media = false };
+    }
+    const result = parsed.value.object.get("result") orelse return .{ .is_error = false, .has_media = false };
+    if (result != .object) return .{ .is_error = false, .has_media = false };
+    var is_error = false;
+    if (result.object.get("isError")) |flag| {
+        if (flag == .bool) is_error = flag.bool;
+    }
+    var has_media = false;
+    if (result.object.get("content")) |content| {
+        if (content == .array) {
+            for (content.array.items) |item| {
+                if (item != .object) continue;
+                const t = getString(item.object, "type") orelse continue;
+                if (std.mem.eql(u8, t, "image") or std.mem.eql(u8, t, "audio")) {
+                    has_media = true;
+                    break;
+                }
+            }
+        }
+    }
+    return .{ .is_error = is_error, .has_media = has_media };
+}
+
+/// Transform one `tools/call` response into the text the model sees AND the
+/// error flag the `tool_result` block must carry. The size rule follows the
+/// flag: an error result is middle-elided, a successful text result is
+/// persisted to `ctx.spill_dir` once past its threshold.
+pub fn extractToolCallResult(
+    allocator: std.mem.Allocator,
+    response_json: []const u8,
+    ctx: TransformContext,
+) !ToolCallResult {
+    const flags = toolCallResultFlags(allocator, response_json);
+    var effective = ctx;
+    effective.is_error = flags.is_error;
+    effective.has_media = flags.has_media;
+    const text = try extractToolCallResultTextCtx(allocator, response_json, effective);
+    return .{ .text = text, .is_error = flags.is_error };
+}
 
 fn flattenContentValue(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
     return flattenContentValueCtx(allocator, value, TransformContext.none);
@@ -400,6 +480,36 @@ pub fn parseInitializeInfo(allocator: std.mem.Allocator, response_json: []const 
         .server_name = try allocator.dupe(u8, server_name),
         .server_version = try allocator.dupe(u8, server_version),
         .instructions = instructions,
+    };
+}
+
+/// Which top-level capabilities an `initialize` response declared. The MCP
+/// spec's InitializeResult carries `capabilities: {tools?, resources?,
+/// prompts?, ...}`; a capability the server did not declare must not be
+/// used, so this is what decides whether the resource tools are advertised
+/// at all ("Claude Code automatically provides tools to list and read MCP
+/// resources when servers support them").
+///
+/// Pure and allocation-free, so the mapping is directly testable. An
+/// unparseable response declares nothing, which fails closed.
+pub const DeclaredCapabilities = struct {
+    tools: bool = false,
+    resources: bool = false,
+    prompts: bool = false,
+};
+
+pub fn parseDeclaredCapabilities(allocator: std.mem.Allocator, response_json: []const u8) DeclaredCapabilities {
+    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch return .{};
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{};
+    const result = parsed.value.object.get("result") orelse return .{};
+    if (result != .object) return .{};
+    const caps = result.object.get("capabilities") orelse return .{};
+    if (caps != .object) return .{};
+    return .{
+        .tools = caps.object.get("tools") != null,
+        .resources = caps.object.get("resources") != null,
+        .prompts = caps.object.get("prompts") != null,
     };
 }
 
@@ -946,9 +1056,30 @@ pub fn extractToolCallResultTextCtx(
 /// spill dir is configured, write it to disk and return a small pointer block
 /// instead. Otherwise return `text` unchanged. Takes ownership of `text`.
 fn maybeSpillResult(allocator: std.mem.Allocator, text: []u8, ctx: TransformContext) ![]u8 {
-    if (!output_limits.shouldSpill(text.len)) return text;
-    const dir = ctx.spill_dir orelse return text;
+    // An error result is never written to a file: "Claude receives the
+    // result's text as the tool's error message". Past ~11,000 characters it
+    // keeps its first and last 5,000 with a count of what was dropped, so the
+    // message stays readable without the whole body.
+    if (ctx.is_error) {
+        if (text.len <= output_limits.MAX_ERROR_TEXT_CHARS) return text;
+        const elided = output_limits.elideErrorText(allocator, text) catch return text;
+        allocator.free(text);
+        return elided;
+    }
 
+    // A successful TEXT result (no image/audio content) is persisted past the
+    // documented 50,000-character threshold and replaced by a message naming
+    // the file, so a huge result does not land in the conversation whole. A
+    // result that carries media keeps the older byte-size inline cap, because
+    // the character rule is documented only for results with no image
+    // content.
+    const over = if (ctx.has_media)
+        output_limits.shouldSpill(text.len)
+    else
+        output_limits.shouldPersistTextResult(text.len, ctx.max_result_size_chars);
+    if (!over) return text;
+
+    const dir = ctx.spill_dir orelse return text;
     var result = blob_spill.persistBlobToDir(allocator, dir, text, "text/plain", ctx.server_name) catch return text;
     defer result.deinit(allocator);
     defer allocator.free(text);
@@ -1088,6 +1219,141 @@ test "transform inlines a resource with text behind a provenance prefix" {
     try testing.expect(std.mem.indexOf(u8, out, "hello world") != null);
     // ...behind the `[Resource from <server> at <uri>]` provenance prefix.
     try testing.expect(std.mem.indexOf(u8, out, "[Resource from docs-server at file:///doc.md]") != null);
+}
+
+test "mcp: an isError result reports is_error with the server's own text" {
+    const raw =
+        \\{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"BENCH-MCP-ISERROR-8D42"}],"isError":true}}
+    ;
+    var out = try extractToolCallResult(testing.allocator, raw, TransformContext.none);
+    defer out.deinit(testing.allocator);
+    try testing.expect(out.is_error);
+    try testing.expectEqualStrings("BENCH-MCP-ISERROR-8D42", out.text);
+}
+
+test "mcp: a successful result reports is_error false" {
+    const raw =
+        \\{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"echo:hi"}],"isError":false}}
+    ;
+    var out = try extractToolCallResult(testing.allocator, raw, TransformContext.none);
+    defer out.deinit(testing.allocator);
+    try testing.expect(!out.is_error);
+    try testing.expectEqualStrings("echo:hi", out.text);
+}
+
+test "mcp: an absent isError field is not an error" {
+    const raw =
+        \\{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"fine"}]}}
+    ;
+    var out = try extractToolCallResult(testing.allocator, raw, TransformContext.none);
+    defer out.deinit(testing.allocator);
+    try testing.expect(!out.is_error);
+}
+
+test "mcp: a JSON-RPC error envelope is an error result" {
+    const raw =
+        \\{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"tools are not supported"}}
+    ;
+    var out = try extractToolCallResult(testing.allocator, raw, TransformContext.none);
+    defer out.deinit(testing.allocator);
+    try testing.expect(out.is_error);
+    try testing.expect(std.mem.indexOf(u8, out.text, "tools are not supported") != null);
+}
+
+test "mcp: a successful result past 50,000 characters is persisted, not inlined" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, ".");
+    defer testing.allocator.free(dir);
+
+    const marker = "BENCH-BIG-TAIL-4D7E";
+    const body = try testing.allocator.alloc(u8, 60_000);
+    defer testing.allocator.free(body);
+    @memset(body, 'b');
+    @memcpy(body[body.len - marker.len ..], marker);
+    const raw = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{f}}}],\"isError\":false}}}}",
+        .{std.json.fmt(body, .{})},
+    );
+    defer testing.allocator.free(raw);
+
+    var out = try extractToolCallResult(testing.allocator, raw, .{ .server_name = "bench", .spill_dir = dir });
+    defer out.deinit(testing.allocator);
+    try testing.expect(!out.is_error);
+    // The body is gone from the conversation and replaced by a reference to
+    // the file that holds it, so its tail marker cannot be in the result.
+    try testing.expect(std.mem.indexOf(u8, out.text, marker) == null);
+    try testing.expect(std.mem.indexOf(u8, out.text, "saved to") != null);
+    try testing.expect(out.text.len < 1000);
+}
+
+test "mcp: a result just under the threshold is still inlined whole" {
+    const body = try testing.allocator.alloc(u8, 40_000);
+    defer testing.allocator.free(body);
+    @memset(body, 'b');
+    const raw = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{f}}}]}}}}",
+        .{std.json.fmt(body, .{})},
+    );
+    defer testing.allocator.free(raw);
+    var out = try extractToolCallResult(testing.allocator, raw, .{ .server_name = "bench", .spill_dir = "/nonexistent" });
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 40_000), out.text.len);
+}
+
+test "mcp: a huge ERROR result is elided in the middle, never written to a file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, ".");
+    defer testing.allocator.free(dir);
+
+    const body = try testing.allocator.alloc(u8, 30_000);
+    defer testing.allocator.free(body);
+    @memset(body, 'e');
+    @memcpy(body[0..5], "HEAD!");
+    @memcpy(body[body.len - 5 ..], "TAIL!");
+    const raw = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{f}}}],\"isError\":true}}}}",
+        .{std.json.fmt(body, .{})},
+    );
+    defer testing.allocator.free(raw);
+
+    var out = try extractToolCallResult(testing.allocator, raw, .{ .server_name = "bench", .spill_dir = dir });
+    defer out.deinit(testing.allocator);
+    try testing.expect(out.is_error);
+    // "Claude receives the result's text as the tool's error message" -- so
+    // the text is kept, head and tail, not swapped for a file path.
+    try testing.expect(std.mem.indexOf(u8, out.text, "saved to") == null);
+    try testing.expect(std.mem.indexOf(u8, out.text, "HEAD!") != null);
+    try testing.expect(std.mem.indexOf(u8, out.text, "TAIL!") != null);
+    try testing.expect(std.mem.indexOf(u8, out.text, "characters removed") != null);
+    try testing.expect(out.text.len < body.len);
+}
+
+test "mcp: declared capabilities come from the initialize response" {
+    const only_resources =
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"resources":{}},"serverInfo":{"name":"bench","version":"1.0.0"}}}
+    ;
+    const caps = parseDeclaredCapabilities(testing.allocator, only_resources);
+    try testing.expect(caps.resources);
+    try testing.expect(!caps.tools);
+    try testing.expect(!caps.prompts);
+
+    const all =
+        \\{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{},"resources":{},"prompts":{}}}}
+    ;
+    const every = parseDeclaredCapabilities(testing.allocator, all);
+    try testing.expect(every.tools and every.resources and every.prompts);
+
+    // Nothing declared, and an unreadable response, both declare nothing --
+    // a capability we were not told about must not be used.
+    const none = parseDeclaredCapabilities(testing.allocator, "{\"result\":{}}");
+    try testing.expect(!none.tools and !none.resources and !none.prompts);
+    const broken = parseDeclaredCapabilities(testing.allocator, "not json");
+    try testing.expect(!broken.tools and !broken.resources and !broken.prompts);
 }
 
 test "transform formats a resource_link block" {

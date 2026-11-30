@@ -7,6 +7,7 @@ const parse_helpers = @import("../core/parse_helpers.zig");
 const mcp_client = @import("../mcp/client.zig");
 const browser_bridge = @import("../mcp/browser_bridge.zig");
 const mcp_name = @import("../core/mcp_name.zig");
+const mcp_args = @import("../core/mcp_args.zig");
 const shell_tool = @import("shell.zig");
 const file_tool = @import("file.zig");
 const git_tool = @import("git.zig");
@@ -250,14 +251,36 @@ const dispatch_table = [_]DispatchEntry{
     .{ .names = &.{ "StructuredOutput", "structured_output" }, .handler = handleStructuredOutput },
 };
 
+/// One dispatched call's output, plus whether the tool itself reported
+/// failure. Only a tool that HAS a failure channel of its own can set the
+/// flag -- today that is an MCP server marking a result `isError: true`.
+/// Everything else returns `false` and is judged, as before, by the
+/// permission/execution state the caller already tracks.
+pub const DispatchOutcome = struct {
+    text: []u8,
+    is_error: bool = false,
+};
+
 pub fn dispatch(
     allocator: std.mem.Allocator,
     mcp: ?*mcp_client.Client,
     req: ToolExecutionRequest,
 ) ![]u8 {
+    const outcome = try dispatchDetailed(allocator, mcp, req);
+    return outcome.text;
+}
+
+/// `dispatch`, but also reporting whether the tool reported its own failure.
+/// Callers that build a `tool_result` block use this one so an MCP
+/// `isError: true` is not presented to the model as a successful call.
+pub fn dispatchDetailed(
+    allocator: std.mem.Allocator,
+    mcp: ?*mcp_client.Client,
+    req: ToolExecutionRequest,
+) !DispatchOutcome {
     for (dispatch_table) |entry| {
         if (matchesName(req.name, entry.names)) {
-            return entry.handler(allocator, mcp, req);
+            return .{ .text = try entry.handler(allocator, mcp, req) };
         }
     }
 
@@ -265,10 +288,14 @@ pub fn dispatch(
     // form (kept for one release so saved registries / in-flight sessions keep
     // working) both route to the dynamic MCP handler.
     if (std.mem.startsWith(u8, req.name, "mcp__") or std.mem.startsWith(u8, req.name, "mcp::")) {
-        return handleMcpDynamic(allocator, mcp, req);
+        const outcome = try invokeMcpDynamic(allocator, mcp, req);
+        return .{ .text = outcome.text, .is_error = outcome.is_error };
     }
 
-    return std.fmt.allocPrint(allocator, "error: unknown tool '{s}'. Use a known tool name.", .{req.name});
+    return .{
+        .text = try std.fmt.allocPrint(allocator, "error: unknown tool '{s}'. Use a known tool name.", .{req.name}),
+        .is_error = true,
+    };
 }
 
 const matchesName = parse_helpers.matchesAnyName;
@@ -1517,19 +1544,67 @@ fn handleMcpLoggingSetLevel(allocator: std.mem.Allocator, mcp: ?*mcp_client.Clie
 }
 
 fn handleMcpDynamic(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
+    const outcome = try invokeMcpDynamic(allocator, mcp, req);
+    return outcome.text;
+}
+
+fn invokeMcpDynamic(
+    allocator: std.mem.Allocator,
+    mcp: ?*mcp_client.Client,
+    req: ToolExecutionRequest,
+) !mcp_client.ToolCallResult {
     const parsed = parseMcpToolName(req.name) orelse return error.InvalidMcpToolName;
     const payload = getArg(req.args, "payload") orelse req.args;
 
     // Route chrome tools through the browser bridge
     if (std.mem.eql(u8, parsed.server, "chrome")) {
         if (req.browser) |bridge| {
-            return bridge.invoke(parsed.tool, payload);
+            return .{ .text = try bridge.invoke(parsed.tool, payload), .is_error = false };
         }
-        return allocator.dupe(u8, "Chrome bridge not available. Set browser_bridge_enabled = true in config.");
+        return .{
+            .text = try allocator.dupe(u8, "Chrome bridge not available. Set browser_bridge_enabled = true in config."),
+            .is_error = true,
+        };
     }
 
-    if (mcp == null) return allocator.dupe(u8, "MCP client unavailable");
-    return mcp.?.invoke(parsed.server, parsed.tool, payload);
+    if (mcp == null) return .{ .text = try allocator.dupe(u8, "MCP client unavailable"), .is_error = true };
+
+    // The model called `mcp__<server>__<tool>` with a JSON input object, which
+    // the dispatch layer has already flattened to `key=value;...`. Rebuild
+    // that object from the tool's own `inputSchema` so the server receives the
+    // arguments it declared, instead of one `input` string holding the
+    // flattened text -- which is what reached it before, so every declared
+    // argument was missing and the call failed on its own parameters.
+    const rebuilt = rebuildMcpArguments(allocator, mcp.?, parsed.server, parsed.tool, req.args);
+    defer if (rebuilt) |json| allocator.free(json);
+    return mcp.?.invokeDetailed(parsed.server, parsed.tool, rebuilt orelse payload);
+}
+
+/// Best-effort: look up `tool`'s declared input schema on `server` and
+/// marshal `flat_args` against it. Null when the schema is unavailable or
+/// carries nothing the call supplied, in which case the caller keeps the raw
+/// payload it already had.
+fn rebuildMcpArguments(
+    allocator: std.mem.Allocator,
+    mcp: *mcp_client.Client,
+    server: []const u8,
+    tool: []const u8,
+    flat_args: []const u8,
+) ?[]u8 {
+    if (mcp_args.looksLikeJsonDocument(flat_args)) return null;
+
+    // The startup connect already listed this server's tools, so the schema
+    // is normally in hand; only an unlisted server costs a round trip.
+    if (mcp.cachedToolInputSchema(server, tool)) |schema| {
+        return mcp_args.buildArgumentsJson(allocator, flat_args, schema) catch null;
+    }
+    const tools = mcp.listTools(server) catch return null;
+    defer mcp_client.freeToolInfos(allocator, tools);
+    for (tools) |info| {
+        if (!std.mem.eql(u8, info.name, tool)) continue;
+        return mcp_args.buildArgumentsJson(allocator, flat_args, info.input_schema) catch null;
+    }
+    return null;
 }
 
 const ParsedMcpToolName = struct {

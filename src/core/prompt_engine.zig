@@ -289,7 +289,10 @@ pub fn build(
 
     const tool_schemas_owned = try prompt_helpers.cloneToolSchemas(a, tool_schemas);
     const system_policy = try prompt_helpers.renderSystemPolicy(a, cfg, policy, cwd, user_turn, effective_output_style_name, session_system_prompt, preferred_language, prompt_mode);
-    const dynamic_policy = try prompt_helpers.renderDynamicSystemPolicy(a, cfg, policy, cwd, user_turn, effective_output_style_name, session_system_prompt, preferred_language, prompt_mode, is_headless);
+    // `tool_schemas` is the advertised set for THIS request, so the
+    // deferred-tool advisory inside the dynamic policy cannot name a tool
+    // whose schema is already present.
+    const dynamic_policy = try prompt_helpers.renderDynamicSystemPolicy(a, cfg, policy, cwd, user_turn, effective_output_style_name, session_system_prompt, preferred_language, prompt_mode, is_headless, tool_schemas);
 
     // Per-turn skill awareness listing budget (skills-09). Resolved here
     // rather than at the point of use so the history window below can charge
