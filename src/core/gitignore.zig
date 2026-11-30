@@ -40,6 +40,89 @@ pub fn isPathGitignored(allocator: std.mem.Allocator, cwd: []const u8, path: []c
     return result.term == .exited and result.term.exited == 0;
 }
 
+/// Which of `candidates` git reports as ignored inside the repo at `cwd`, as a set
+/// of the same slices the caller passed in (borrowed, so they must outlive
+/// the returned set). Caller calls `deinit` on it.
+///
+/// `isPathGitignored` spawns one `git` per path, which is fine for a single
+/// probe and hopeless for a search: a Grep over a few thousand files would
+/// mean a few thousand processes. This asks once, over `--stdin`, which is
+/// how Grep can respect .gitignore the way the docs say it does without
+/// reimplementing git's pattern semantics (nested .gitignore files, negation,
+/// `core.excludesFile`, `.git/info/exclude`) and getting them subtly wrong.
+///
+/// `--no-index` is deliberate: it asks "do the ignore rules match this
+/// path?", not "is this path untracked AND ignored?". That is the question
+/// ripgrep answers too -- rg knows nothing about the index and skips a
+/// tracked-but-ignored file all the same.
+///
+/// Fails open, exactly like `isPathGitignored`: no git, not a repo, or a
+/// crashed invocation yields an empty set, so a probe failure can only ever
+/// mean "nothing was filtered", never "everything was".
+pub fn ignoredPathSet(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    candidates: []const []const u8,
+) std.StringHashMap(void) {
+    var set = std.StringHashMap(void).init(allocator);
+    if (candidates.len == 0) return set;
+
+    // Index the caller's slices by value so the set ends up holding THEIR
+    // pointers, not ones into git's stdout (freed before we return).
+    var by_value = std.StringHashMap([]const u8).init(allocator);
+    defer by_value.deinit();
+    for (candidates) |p| by_value.put(p, p) catch return set;
+
+    var argv = std.array_list.Managed([]const u8).init(allocator);
+    defer argv.deinit();
+
+    var next: usize = 0;
+    while (next < candidates.len) {
+        argv.clearRetainingCapacity();
+        // `--no-index` asks "do the ignore rules match?" rather than "is
+        // this untracked and ignored?". No `-z`: git refuses it outside
+        // `--stdin` ("fatal: -z only makes sense with --stdin"), so the
+        // output is newline-separated. A path containing a literal newline
+        // therefore cannot be matched back to its candidate and is simply
+        // not filtered -- failing open on a pathological filename, which is
+        // the same direction every other failure here takes.
+        argv.appendSlice(&.{ "git", "check-ignore", "--no-index", "--" }) catch return set;
+
+        // One invocation per argv-sized batch: ARG_MAX is ~1 MiB on the
+        // platforms we run on, and a repo-wide search can hand us tens of
+        // thousands of paths.
+        var batch_bytes: usize = 0;
+        while (next < candidates.len and batch_bytes < 64 * 1024) {
+            argv.append(candidates[next]) catch return set;
+            batch_bytes += candidates[next].len + 1;
+            next += 1;
+        }
+
+        const result = std.process.run(allocator, rt.io, .{
+            .argv = argv.items,
+            .cwd = .{ .path = cwd },
+            .stdout_limit = .limited(16 * 1024 * 1024),
+            .stderr_limit = .limited(64 * 1024),
+        }) catch return set;
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+
+        // 0 = some of these paths are ignored, 1 = none are, anything else =
+        // git could not answer (no repo, bad args). Only exit 0 carries a
+        // list; exit 1 is a clean "nothing here", and the rest fail open.
+        if (result.term == .exited and result.term.exited == 1) continue;
+        if (!(result.term == .exited and result.term.exited == 0)) return set;
+
+        var it = std.mem.splitScalar(u8, result.stdout, '\n');
+        while (it.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (line.len == 0) continue;
+            if (by_value.get(line)) |owned| set.put(owned, {}) catch return set;
+        }
+    }
+    return set;
+}
+
 /// The conventional global gitignore path: `$HOME/.config/git/ignore`.
 /// Mirrors the reference's `getGlobalGitignorePath`. Caller owns the slice.
 pub fn getGlobalGitignorePath(allocator: std.mem.Allocator) ![]u8 {
@@ -166,6 +249,41 @@ test "isPathGitignored reports an ignored path as true and others false" {
 
     try testing.expect(isPathGitignored(testing.allocator, cwd, "secret.txt"));
     try testing.expect(!isPathGitignored(testing.allocator, cwd, "keep.txt"));
+}
+
+test "ignoredPathSet answers for a whole candidate list in one pass" {
+    // The batched form of the probe above: a Grep over a few thousand files
+    // cannot afford one `git` per file, which is why this exists at all.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    runGit(cwd, &.{ "git", "init" }) catch return; // skip if git unavailable
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "secret.txt\nbuild/\n" });
+    try tmp.dir.createDirPath(rt.io, "build");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "secret.txt", .data = "shh\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "keep.txt", .data = "ok\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "build/out.o", .data = "bin\n" });
+
+    const candidates = [_][]const u8{ "secret.txt", "keep.txt", "build/out.o" };
+    var set = ignoredPathSet(testing.allocator, cwd, &candidates);
+    defer set.deinit();
+
+    try testing.expect(set.contains("secret.txt"));
+    try testing.expect(set.contains("build/out.o"));
+    try testing.expect(!set.contains("keep.txt"));
+
+    // The set holds the CALLER's slices, so it stays valid after git's own
+    // stdout is freed -- which it is, before the call returns.
+    try testing.expectEqual(@as(u32, 2), set.count());
+}
+
+test "ignoredPathSet is empty for an empty candidate list" {
+    var set = ignoredPathSet(testing.allocator, ".", &.{});
+    defer set.deinit();
+    try testing.expectEqual(@as(u32, 0), set.count());
 }
 
 // Note: a "fails open outside a repo" test is intentionally omitted. The

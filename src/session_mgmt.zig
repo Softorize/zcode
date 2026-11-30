@@ -26,8 +26,36 @@ const sdk_headless = @import("sdk/headless.zig");
 const cost_mod = @import("core/cost.zig");
 const session_registry = @import("core/session_registry.zig");
 const tmux_socket = @import("core/tmux_socket.zig");
+const streaming_child = @import("core/streaming_child.zig");
 
 const AgentRuntime = agent_runtime.AgentRuntime;
+
+/// How long a headless run stays open waiting for commands the Bash tool
+/// moved to the background at their timeout. Documented behaviour: the run
+/// "stays open after its result until that command exits" -- otherwise the
+/// process would exit while the work it promised to keep going is still in
+/// flight, and the whole point of moving it rather than stopping it is lost.
+///
+/// Bounded, and tunable with `ZCODE_BACKGROUND_WAIT_TIMEOUT_MS`, because a
+/// moved command can be a server that never exits on its own; a headless run
+/// must terminate either way.
+const BACKGROUND_WAIT_DEFAULT_NS: u64 = 120 * std.time.ns_per_s;
+
+fn backgroundWaitTimeoutNs() u64 {
+    const raw = @import("core/env.zig").getenv("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS") orelse
+        return BACKGROUND_WAIT_DEFAULT_NS;
+    const ms = std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch
+        return BACKGROUND_WAIT_DEFAULT_NS;
+    return ms * std.time.ns_per_ms;
+}
+
+/// Block until every command the Bash tool moved to the background has
+/// exited, or the bound above runs out. A no-op when nothing was moved,
+/// which is the overwhelmingly common case.
+fn awaitMovedBackgroundCommands() void {
+    if (streaming_child.detachedCount() == 0) return;
+    _ = streaming_child.awaitDetached(backgroundWaitTimeoutNs());
+}
 
 // Re-export sub-modules so callers can continue using session_mgmt.cmdXxx.
 pub const session_cmds = @import("session_cmds.zig");
@@ -461,6 +489,10 @@ pub fn runOneShot(
         defer allocator.free(activation);
     }
 
+    // A command the Bash tool moved to the background at its timeout is
+    // still running: stay open until it exits (bounded) before this run's
+    // caller is allowed to see the process go away.
+    defer awaitMovedBackgroundCommands();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
 
@@ -581,6 +613,10 @@ pub fn runHeadlessResult(
         defer allocator.free(activation);
     }
 
+    // A command the Bash tool moved to the background at its timeout is
+    // still running: stay open until it exits (bounded) before this run's
+    // caller is allowed to see the process go away.
+    defer awaitMovedBackgroundCommands();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
 
@@ -696,6 +732,10 @@ pub fn runHeadlessResumeResult(
         .cwd = cwd,
     });
 
+    // A command the Bash tool moved to the background at its timeout is
+    // still running: stay open until it exits (bounded) before this run's
+    // caller is allowed to see the process go away.
+    defer awaitMovedBackgroundCommands();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
 

@@ -51,6 +51,22 @@ pub const Outcome = enum {
     cancelled,
 };
 
+/// What to do with a child that is still running when `timeout_ns` elapses.
+pub const TimeoutAction = enum {
+    /// SIGTERM the group, grace, SIGKILL, reap. The historical behaviour.
+    terminate,
+    /// Leave the child running and hand it to a reaper thread, which keeps
+    /// draining its pipes (so a chatty command cannot wedge on a full pipe)
+    /// and reaps it when it finally exits. `Result.detached` is set and
+    /// `Result.term` is meaningless.
+    ///
+    /// This is what "a foreground command that reaches its timeout is moved
+    /// to the background instead of being stopped" means at this layer: the
+    /// work already in flight is not thrown away, and `awaitDetached` is the
+    /// hook a one-shot run uses to stay open until it finishes.
+    detach,
+};
+
 pub const Options = struct {
     argv: []const []const u8,
     cwd: ?[]const u8 = null,
@@ -69,6 +85,10 @@ pub const Options = struct {
     on_chunk_ctx: ?*anyopaque = null,
     /// Time between SIGTERM and SIGKILL when terminating the child.
     kill_grace_ns: u64 = 500 * std.time.ns_per_ms,
+    /// What happens to a child that is still alive at `timeout_ns`.
+    /// A `cancel` always terminates, whatever this says: the user asked for
+    /// the command to stop, which is the opposite of moving it along.
+    timeout_action: TimeoutAction = .terminate,
 };
 
 pub const Result = struct {
@@ -78,6 +98,11 @@ pub const Result = struct {
     outcome: Outcome,
     stdout_truncated: bool,
     stderr_truncated: bool,
+    /// True when the child outlived the call: it hit `timeout_ns` under
+    /// `timeout_action = .detach` and is still running. `term` says nothing
+    /// in that case, and whatever the child does next is its own business
+    /// until `awaitDetached` collects it.
+    detached: bool = false,
 
     pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
         allocator.free(self.stdout);
@@ -126,6 +151,86 @@ pub fn killActiveGroup() void {
     const pid = active_pgid.load(.acquire);
     if (pid <= 0) return;
     signalGroup(@intCast(pid), std.posix.SIG.TERM);
+}
+
+// --- Detached children -----------------------------------------------------
+//
+// A child moved to the background at its timeout still owns two pipes we
+// hold the read ends of. Nobody draining them means a chatty command blocks
+// forever the moment the 64 KiB pipe buffer fills -- "moved to the
+// background" would quietly become "frozen". So each detached child gets a
+// reaper thread that keeps reading (and discarding) until EOF, then waits.
+//
+// `live` is the count of reapers that have not finished. `awaitDetached`
+// polls it, which is how a one-shot run stays open until the command it
+// moved along has actually exited.
+
+var detached_live: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+/// Number of detached children still running. 0 means nothing is pending.
+pub fn detachedCount() u32 {
+    return detached_live.load(.acquire);
+}
+
+const ReapCtx = struct {
+    allocator: std.mem.Allocator,
+    child: std.process.Child,
+};
+
+fn reapDetached(ctx: *ReapCtx) void {
+    defer {
+        const allocator = ctx.allocator;
+        allocator.destroy(ctx);
+        _ = detached_live.fetchSub(1, .release);
+    }
+
+    var scratch: [4096]u8 = undefined;
+    var out_open = ctx.child.stdout != null;
+    var err_open = ctx.child.stderr != null;
+    while (out_open or err_open) {
+        var fds: [2]std.posix.pollfd = undefined;
+        var count: usize = 0;
+        var out_slot: ?usize = null;
+        var err_slot: ?usize = null;
+        if (out_open) {
+            fds[count] = .{ .fd = ctx.child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 };
+            out_slot = count;
+            count += 1;
+        }
+        if (err_open) {
+            fds[count] = .{ .fd = ctx.child.stderr.?.handle, .events = std.posix.POLL.IN, .revents = 0 };
+            err_slot = count;
+            count += 1;
+        }
+        const ready = std.posix.poll(fds[0..count], 50) catch 0;
+        if (ready == 0) continue;
+        if (out_slot) |slot| if (fds[slot].revents != 0) {
+            const n = ctx.child.stdout.?.readStreaming(rt.io, &.{&scratch}) catch 0;
+            if (n == 0) out_open = false;
+        };
+        if (err_slot) |slot| if (fds[slot].revents != 0) {
+            const n = ctx.child.stderr.?.readStreaming(rt.io, &.{&scratch}) catch 0;
+            if (n == 0) err_open = false;
+        };
+    }
+    _ = ctx.child.wait(rt.io) catch {};
+}
+
+/// Wait for every detached child to exit, or until `timeout_ns` elapses
+/// (0 = wait as long as it takes). Returns true when nothing is pending any
+/// more, false when the bound ran out first.
+///
+/// This is the "a headless run stays open after its result until that
+/// command exits" half of moving a command to the background: without it the
+/// process would exit while the work it promised to keep going was still
+/// in flight, and the command's effects would be lost after all.
+pub fn awaitDetached(timeout_ns: u64) bool {
+    const start = clock.nowNanos();
+    while (detached_live.load(.acquire) != 0) {
+        if (timeout_ns != 0 and clock.nowNanos() - start >= @as(i128, @intCast(timeout_ns))) return false;
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    return true;
 }
 
 pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
@@ -196,6 +301,33 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
             if (fds[slot].revents != 0) {
                 if (!try drainOnce(allocator, child.stderr.?, .stderr, &err_capture, opts)) err_open = false;
             }
+        }
+    }
+
+    // A timeout under `.detach` hands the still-running child to a reaper
+    // thread instead of killing it. The partial output captured so far is
+    // still returned -- it is what the model is told about the command it
+    // started -- but the command itself carries on.
+    if (outcome == .timed_out and opts.timeout_action == .detach and child.id != null) {
+        const ctx = try allocator.create(ReapCtx);
+        ctx.* = .{ .allocator = allocator, .child = child };
+        _ = detached_live.fetchAdd(1, .release);
+        if (std.Thread.spawn(.{}, reapDetached, .{ctx})) |thread| {
+            thread.detach();
+            return .{
+                .stdout = try out_capture.buf.toOwnedSlice(allocator),
+                .stderr = try err_capture.buf.toOwnedSlice(allocator),
+                .term = .{ .unknown = 0 },
+                .outcome = .timed_out,
+                .stdout_truncated = out_capture.truncated,
+                .stderr_truncated = err_capture.truncated,
+                .detached = true,
+            };
+        } else |_| {
+            // No thread to hand it to: undo the bookkeeping and fall through
+            // to the terminate path rather than leaking an undrained child.
+            _ = detached_live.fetchSub(1, .release);
+            allocator.destroy(ctx);
         }
     }
 
@@ -303,6 +435,82 @@ test "reliability-06: a hung child is terminated at the timeout, not waited on" 
     // And we are back in well under the child's own 600s sleep.
     const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
     try testing.expect(elapsed_ms < 30_000);
+}
+
+test "a timeout under .detach keeps the child running instead of stopping it" {
+    // The child prints, then sleeps past the timeout, then writes a marker.
+    // Under `.terminate` the marker never appears; under `.detach` the call
+    // still returns at the timeout but the work finishes anyway, which is
+    // exactly the documented "moved to the background instead of stopped".
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const marker = try std.fs.path.join(testing.allocator, &.{ dir, "moved.txt" });
+    defer testing.allocator.free(marker);
+    const script = try std.fmt.allocPrint(
+        testing.allocator,
+        "echo started; sleep 0.6; echo moved > {s}",
+        .{marker},
+    );
+    defer testing.allocator.free(script);
+
+    const started = clock.nowNanos();
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", script },
+        .timeout_ns = 150 * std.time.ns_per_ms,
+        .timeout_action = .detach,
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(Outcome.timed_out, result.outcome);
+    try testing.expect(result.detached);
+    // The call came back at the timeout, not after the child's own sleep.
+    const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 500);
+    // Whatever the child printed before being moved along still reached us.
+    try testing.expectEqualStrings("started\n", result.stdout);
+
+    // And the child really does finish: awaitDetached is what a one-shot run
+    // uses to stay open until then.
+    try testing.expect(awaitDetached(20 * std.time.ns_per_s));
+    try testing.expectEqual(@as(u32, 0), detachedCount());
+    const moved_exists = if (tmp.dir.access(rt.io, "moved.txt", .{})) |_| true else |_| false;
+    try testing.expect(moved_exists);
+}
+
+test "a timeout under .terminate still stops the child" {
+    // The complement of the test above: with backgrounding switched off the
+    // marker must never be written, because the child is killed at 150ms and
+    // its post-sleep `echo` never runs.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const marker = try std.fs.path.join(testing.allocator, &.{ dir, "leaked.txt" });
+    defer testing.allocator.free(marker);
+    const script = try std.fmt.allocPrint(
+        testing.allocator,
+        "echo started; sleep 2; echo leaked > {s}",
+        .{marker},
+    );
+    defer testing.allocator.free(script);
+
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", script },
+        .timeout_ns = 150 * std.time.ns_per_ms,
+        .kill_grace_ns = 100 * std.time.ns_per_ms,
+        .timeout_action = .terminate,
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(Outcome.timed_out, result.outcome);
+    try testing.expect(!result.detached);
+    clock.sleepNanos(300 * std.time.ns_per_ms);
+    const leaked_exists = if (tmp.dir.access(rt.io, "leaked.txt", .{})) |_| true else |_| false;
+    try testing.expect(!leaked_exists);
 }
 
 var cancel_after_first_chunk: bool = false;

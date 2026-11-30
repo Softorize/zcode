@@ -22,17 +22,28 @@ pub const EditMode = enum {
     insert,
     delete,
 
+    /// The documented default is `replace` ("replace: overwrite the cell's
+    /// source. This is the default."), not `append`.
+    ///
+    /// zcode defaulted to `append`, which is the one mode that ignores the
+    /// cell target entirely -- so `NotebookEdit(cell_id, new_source)` with
+    /// no `edit_mode`, exactly the call a model trained on the reference
+    /// schema makes, quietly added a cell at the end and left the cell the
+    /// model meant to rewrite untouched, outputs and execution count and
+    /// all. The call reported success, so nothing pointed at the mistake.
+    pub const default: EditMode = .replace;
+
     pub fn parse(raw: ?[]const u8) EditMode {
-        const name = raw orelse return .append;
+        const name = raw orelse return default;
         const trimmed = std.mem.trim(u8, name, " \t\r\n");
-        if (trimmed.len == 0) return .append;
+        if (trimmed.len == 0) return default;
         if (std.ascii.eqlIgnoreCase(trimmed, "replace")) return .replace;
         if (std.ascii.eqlIgnoreCase(trimmed, "insert")) return .insert;
         if (std.ascii.eqlIgnoreCase(trimmed, "delete")) return .delete;
         if (std.ascii.eqlIgnoreCase(trimmed, "remove")) return .delete;
         if (std.ascii.eqlIgnoreCase(trimmed, "append")) return .append;
         if (std.ascii.eqlIgnoreCase(trimmed, "add")) return .append;
-        return .append;
+        return default;
     }
 };
 
@@ -288,7 +299,7 @@ pub fn notebookEditAt(
     return switch (edit_mode) {
         .append => std.fmt.allocPrint(allocator, "notebook updated: {s} (appended cell)", .{notebook_path}),
         .replace => std.fmt.allocPrint(allocator, "notebook updated: {s} (replaced cell {d})", .{ notebook_path, cell_number }),
-        .insert => std.fmt.allocPrint(allocator, "notebook updated: {s} (inserted cell at {d})", .{ notebook_path, cell_number }),
+        .insert => std.fmt.allocPrint(allocator, "notebook updated: {s} (inserted cell after cell {d})", .{ notebook_path, cell_number }),
         .delete => std.fmt.allocPrint(allocator, "notebook updated: {s} (deleted cell {d})", .{ notebook_path, cell_number }),
     };
 }
@@ -467,11 +478,20 @@ fn applyIndexedEdit(
             }
         },
         .insert => {
+            // Documented: "insert: add a new cell AFTER the target". The old
+            // loop put it before, so `insert(cell_id="cell-two")` landed the
+            // new cell between cell-one and cell-two -- the wrong side of
+            // the cell the model named, and silently so, because the result
+            // line only said "inserted cell at N".
+            //
+            // `cell_number == existing_cells.len` still means "append",
+            // which is what the bounds check above admits one past the end
+            // for; a target inside the notebook inserts at `cell_number + 1`.
             for (existing_cells, 0..) |cell, idx| {
-                if (idx == cell_number) try next_cells.append(new_cell.?);
                 try next_cells.append(cell);
+                if (idx == cell_number) try next_cells.append(new_cell.?);
             }
-            if (cell_number == existing_cells.len) {
+            if (cell_number >= existing_cells.len) {
                 try next_cells.append(new_cell.?);
             }
         },
@@ -668,21 +688,43 @@ fn createNotebookJson(allocator: std.mem.Allocator, cell_json: []const u8) ![]u8
     );
 }
 
+/// A fresh nbformat 4.5 cell id: 8 hex characters, well inside the spec's
+/// 1-64 characters of `[a-zA-Z0-9-_]`.
+///
+/// nbformat_minor >= 5 REQUIRES an `id` on every cell, and a cell built here
+/// had none at all -- so an appended or inserted cell left the notebook
+/// invalid for a 4.5 reader, and the docs' "the new cell gets a generated
+/// id" was simply not true of zcode. The replace path carries the
+/// overwritten cell's id across instead, so it never sees this one.
+fn generateCellId(buf: *[8]u8) []const u8 {
+    var raw: [4]u8 = undefined;
+    rng.bytes(&raw);
+    const hex = "0123456789abcdef";
+    for (raw, 0..) |byte, i| {
+        buf[i * 2] = hex[byte >> 4];
+        buf[i * 2 + 1] = hex[byte & 0x0f];
+    }
+    return buf[0..];
+}
+
 fn buildNotebookCellJson(allocator: std.mem.Allocator, source: []const u8, cell_type: []const u8) ![]u8 {
     const src_json = try buildNotebookSourceArray(allocator, source);
     defer allocator.free(src_json);
 
+    var id_buf: [8]u8 = undefined;
+    const cell_id = generateCellId(&id_buf);
+
     if (std.mem.eql(u8, cell_type, "markdown")) {
         return std.fmt.allocPrint(
             allocator,
-            "    {{\"cell_type\":\"markdown\",\"metadata\":{{}},\"source\":{s}}}",
-            .{src_json},
+            "    {{\"cell_type\":\"markdown\",\"id\":\"{s}\",\"metadata\":{{}},\"source\":{s}}}",
+            .{ cell_id, src_json },
         );
     }
     return std.fmt.allocPrint(
         allocator,
-        "    {{\"cell_type\":\"code\",\"execution_count\":null,\"metadata\":{{}},\"outputs\":[],\"source\":{s}}}",
-        .{src_json},
+        "    {{\"cell_type\":\"code\",\"id\":\"{s}\",\"execution_count\":null,\"metadata\":{{}},\"outputs\":[],\"source\":{s}}}",
+        .{ cell_id, src_json },
     );
 }
 
@@ -787,8 +829,14 @@ test "appendNotebookCell survives metadata containing cells string" {
 }
 
 test "EditMode.parse accepts reference keywords and synonyms" {
-    try testing.expectEqual(EditMode.append, EditMode.parse(null));
-    try testing.expectEqual(EditMode.append, EditMode.parse(""));
+    // Documented: "replace: overwrite the cell's source. This is the
+    // default." An omitted, empty or unrecognised edit_mode must NOT fall
+    // through to `append`, the one mode that ignores the cell target --
+    // which turned the reference's own `NotebookEdit(cell_id, new_source)`
+    // call into "add a cell at the end and leave the target alone".
+    try testing.expectEqual(EditMode.replace, EditMode.parse(null));
+    try testing.expectEqual(EditMode.replace, EditMode.parse(""));
+    try testing.expectEqual(EditMode.replace, EditMode.default);
     try testing.expectEqual(EditMode.append, EditMode.parse("append"));
     try testing.expectEqual(EditMode.append, EditMode.parse("add"));
     try testing.expectEqual(EditMode.replace, EditMode.parse("replace"));
@@ -796,7 +844,7 @@ test "EditMode.parse accepts reference keywords and synonyms" {
     try testing.expectEqual(EditMode.insert, EditMode.parse("insert"));
     try testing.expectEqual(EditMode.delete, EditMode.parse("delete"));
     try testing.expectEqual(EditMode.delete, EditMode.parse("remove"));
-    try testing.expectEqual(EditMode.append, EditMode.parse("bogus-mode"));
+    try testing.expectEqual(EditMode.replace, EditMode.parse("bogus-mode"));
 }
 
 test "applyIndexedEdit replace overwrites the target cell" {
@@ -819,7 +867,10 @@ test "applyIndexedEdit replace overwrites the target cell" {
     try testing.expect(std.mem.indexOf(u8, result, "print(1)") == null);
 }
 
-test "applyIndexedEdit insert splices a new cell at the index" {
+test "applyIndexedEdit insert puts the new cell AFTER the target" {
+    // Documented: "insert: add a new cell after the target". Inserting at
+    // index 0 of [A, B] must give [A, NEW, B] -- not [NEW, A, B], which is
+    // the wrong side of the cell the caller named.
     const alloc = testing.allocator;
     const notebook =
         \\{
@@ -832,13 +883,53 @@ test "applyIndexedEdit insert splices a new cell at the index" {
         \\  "nbformat_minor": 5
         \\}
     ;
-    const result = (try applyIndexedEdit(alloc, notebook, "MIDDLE", "code", 1, .insert)).ok;
+    const result = (try applyIndexedEdit(alloc, notebook, "MIDDLE", "code", 0, .insert)).ok;
     defer alloc.free(result);
     const a_idx = std.mem.indexOf(u8, result, "\"A\"") orelse return error.MissingA;
     const mid_idx = std.mem.indexOf(u8, result, "MIDDLE") orelse return error.MissingMiddle;
     const b_idx = std.mem.indexOf(u8, result, "\"B\"") orelse return error.MissingB;
     try testing.expect(a_idx < mid_idx);
     try testing.expect(mid_idx < b_idx);
+}
+
+test "applyIndexedEdit insert after the last cell appends, exactly once" {
+    // Inserting after the final cell, and the one-past-the-end spelling the
+    // bounds check admits, both mean "append" -- and must not emit the new
+    // cell twice, which the two append branches could.
+    const alloc = testing.allocator;
+    const notebook =
+        \\{
+        \\  "cells": [
+        \\    {"cell_type":"code","metadata":{},"outputs":[],"source":["A"]},
+        \\    {"cell_type":"code","metadata":{},"outputs":[],"source":["B"]}
+        \\  ],
+        \\  "metadata": {},
+        \\  "nbformat": 4,
+        \\  "nbformat_minor": 5
+        \\}
+    ;
+    for ([_]usize{ 1, 2 }) |at| {
+        const result = (try applyIndexedEdit(alloc, notebook, "TAIL", "code", at, .insert)).ok;
+        defer alloc.free(result);
+        const b_idx = std.mem.indexOf(u8, result, "\"B\"") orelse return error.MissingB;
+        const tail_idx = std.mem.indexOf(u8, result, "TAIL") orelse return error.MissingTail;
+        try testing.expect(b_idx < tail_idx);
+        try testing.expect(std.mem.indexOf(u8, result[tail_idx + 4 ..], "TAIL") == null);
+    }
+}
+
+test "a cell built for insert or append carries a generated nbformat id" {
+    // nbformat_minor >= 5 requires an `id` on every cell, and the docs say
+    // the inserted cell "gets a generated id". A cell with none left the
+    // notebook invalid for a 4.5 reader.
+    const alloc = testing.allocator;
+    const cell = try buildNotebookCellJson(alloc, "print(1)\n", "code");
+    defer alloc.free(cell);
+    try testing.expect(std.mem.indexOf(u8, cell, "\"id\":\"") != null);
+
+    const markdown = try buildNotebookCellJson(alloc, "# hi\n", "markdown");
+    defer alloc.free(markdown);
+    try testing.expect(std.mem.indexOf(u8, markdown, "\"id\":\"") != null);
 }
 
 test "applyIndexedEdit insert at the end appends" {
