@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""The parity benchmark's assertion vocabulary.
+
+Every assertion is a JSON object with a ``type`` key naming one of the checks
+below; the remaining keys are that check's arguments.  Assertions run against
+an ``Outcome``: the CLI's exit code, stdout, stderr, wall time, the scenario's
+working directory, and the mock's request capture.
+
+The vocabulary is deliberately restricted to **observable outcomes and
+structure** -- exit codes, stdout shape, files on disk, how many requests were
+made, which tool *names* a request advertised, whether a tool_result followed a
+tool_use, whether a marker string the scenario itself planted came back.  It
+has no way to assert on model-facing prose, which is how the benchmark stays
+black-box: no system-prompt text, no tool descriptions, nothing proprietary
+ever becomes an expectation.
+
+To add a check, write a function and register it in ``CHECKS``.  A check
+receives ``(outcome, spec)`` and returns ``None`` when it passes, or a
+``Failure`` when it does not.
+
+VOCABULARY
+----------
+Process:
+    {"type": "exit_code", "equals": 0}
+    {"type": "exit_code", "in": [0, 2]}
+    {"type": "exit_code", "not_equals": 0}
+    {"type": "wall_time", "max_sec": 30, "min_sec": 0}
+
+Stdout / stderr:
+    {"type": "stdout_json"}                      stdout parses as one JSON doc
+    {"type": "stdout_jsonl"}                     every non-blank line is JSON
+    {"type": "stdout_contains", "value": "s"}
+    {"type": "stdout_not_contains", "value": "s"}
+    {"type": "stderr_contains", "value": "s"}
+    {"type": "stderr_not_contains", "value": "s"}
+
+JSON paths address the parsed stdout.  A path is dotted with optional
+``[n]`` indexes and an optional leading ``$.``: ``$.usage.input_tokens``,
+``messages[0].role``.  ``jsonl_line`` selects a line of JSONL stdout
+instead (``-1`` is the last line, the usual result envelope).
+    {"type": "json_path", "path": "$.subtype", "equals": "success"}
+    {"type": "json_path", "path": "$.result", "contains": "s"}
+    {"type": "json_path", "path": "$.is_error", "equals": false}
+    {"type": "json_path_exists", "path": "$.session_id"}
+    {"type": "json_path_type", "path": "$.usage", "is": "object"}
+        is: object | array | string | number | bool | null
+    {"type": "json_path", "path": "$.subtype", "equals": "success",
+     "jsonl_line": -1}
+
+Files, relative to the scenario working directory unless absolute (a path may
+use the adapter placeholders, so {CONFIG_DIR}/settings.json works):
+    {"type": "file_exists", "path": "out.txt"}
+    {"type": "file_not_exists", "path": "out.txt"}
+    {"type": "file_equals", "path": "out.txt", "value": "hi\n"}
+    {"type": "file_contains", "path": "out.txt", "value": "hi"}
+    {"type": "file_not_contains", "path": "out.txt", "value": "hi"}
+    {"type": "file_unchanged", "path": "seed.txt"}   byte-identical to setup
+    {"type": "hook_fired", "path": "hook.log", "contains": "PreToolUse"}
+        file_exists plus an optional substring; names the intent in a report
+
+Requests (``main`` requests only, unless ``kind`` says otherwise -- side
+traffic such as title generation never shifts an index):
+    {"type": "request_count", "equals": 2}
+    {"type": "request_count", "min": 1, "max": 3}
+    {"type": "request_count", "kind": "side", "max": 2}
+    {"type": "request_tools_include", "names": ["Write", "Edit"],
+     "request_index": 0}
+    {"type": "request_tools_exclude", "names": ["Bash"], "request_index": 0}
+    {"type": "request_marker", "value": "MARKER", "where": "any",
+     "request_index": 0}
+        where: system | messages | any -- is the scenario's own marker
+        string present in the request's system blocks or message content?
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_1",
+     "is_error": false, "content_contains": "created"}
+        the N-th main-loop request carries a tool_result block for that
+        tool_use id, with that error flag and content substring
+    {"type": "tool_result_absent", "request_index": 1,
+     "tool_use_id": "toolu_1"}
+    {"type": "no_request_to", "path_contains": "/v1/complete"}
+"""
+
+import json
+import os
+import re
+
+
+class Failure(object):
+    __slots__ = ("assertion", "expected", "actual")
+
+    def __init__(self, assertion, expected, actual):
+        self.assertion = assertion
+        self.expected = expected
+        self.actual = actual
+
+    def as_dict(self):
+        return {
+            "assertion": self.assertion,
+            "expected": self.expected,
+            "actual": self.actual,
+        }
+
+    def __str__(self):
+        return "%s: expected %s, actual %s" % (self.assertion, self.expected, self.actual)
+
+
+class Outcome(object):
+    """Everything an assertion may look at after a CLI run."""
+
+    def __init__(self, exit_code, stdout, stderr, wall_sec, workdir, capture,
+                 placeholders=None, setup_digests=None, timed_out=False):
+        self.exit_code = exit_code
+        self.stdout = stdout
+        self.stderr = stderr
+        self.wall_sec = wall_sec
+        self.workdir = workdir
+        self.capture = capture or []
+        self.placeholders = placeholders or {}
+        self.setup_digests = setup_digests or {}
+        self.timed_out = timed_out
+
+    def requests(self, kind="main"):
+        if kind == "any":
+            return list(self.capture)
+        return [r for r in self.capture if r.get("kind") == kind]
+
+    def resolve(self, path):
+        for name, value in self.placeholders.items():
+            path = path.replace("{%s}" % name, value)
+        if os.path.isabs(path):
+            return path
+        return os.path.join(self.workdir, path)
+
+    def read(self, path):
+        full = self.resolve(path)
+        if not os.path.exists(full):
+            return None
+        with open(full, "rb") as handle:
+            return handle.read().decode("utf-8", "replace")
+
+    def stdout_doc(self, line=None):
+        """Parse stdout as JSON, or select one line of JSONL."""
+        if line is None:
+            return json.loads(self.stdout)
+        lines = [l for l in self.stdout.splitlines() if l.strip()]
+        if not lines:
+            raise ValueError("stdout has no lines")
+        return json.loads(lines[line])
+
+
+# ---------------------------------------------------------------- helpers
+
+def _label(spec):
+    extra = {k: v for k, v in spec.items() if k != "type"}
+    return "%s %s" % (spec["type"], json.dumps(extra, sort_keys=True)) if extra else spec["type"]
+
+
+def _dig(doc, path):
+    """Walk a dotted/indexed path.  Raises KeyError with the failing prefix."""
+    cursor = doc
+    walked = []
+    tokens = [t for t in re.split(r"\.(?![^\[]*\])", path.lstrip("$").lstrip(".")) if t]
+    for token in tokens:
+        name = token.split("[")[0]
+        indexes = [int(m) for m in re.findall(r"\[(-?\d+)\]", token)]
+        if name:
+            if not isinstance(cursor, dict) or name not in cursor:
+                raise KeyError(".".join(walked + [name]))
+            cursor = cursor[name]
+            walked.append(name)
+        for index in indexes:
+            if not isinstance(cursor, list) or index >= len(cursor) or index < -len(cursor):
+                raise KeyError("%s[%d]" % (".".join(walked), index))
+            cursor = cursor[index]
+            walked.append("[%d]" % index)
+    return cursor
+
+
+def _bounds(spec, value, name):
+    if "equals" in spec and value != spec["equals"]:
+        return Failure(_label(spec), "%s == %r" % (name, spec["equals"]), value)
+    if "min" in spec and value < spec["min"]:
+        return Failure(_label(spec), "%s >= %r" % (name, spec["min"]), value)
+    if "max" in spec and value > spec["max"]:
+        return Failure(_label(spec), "%s <= %r" % (name, spec["max"]), value)
+    return None
+
+
+def _pick_request(outcome, spec):
+    """(request, failure) -- the request an assertion targets."""
+    kind = spec.get("kind", "main")
+    requests = outcome.requests(kind)
+    index = spec.get("request_index", 0)
+    try:
+        return requests[index], None
+    except IndexError:
+        return None, Failure(
+            _label(spec),
+            "a %s request at index %d" % (kind, index),
+            "only %d %s request(s) were made" % (len(requests), kind),
+        )
+
+
+def _tool_names(request):
+    tools = (request.get("body") or {}).get("tools")
+    tools = tools if isinstance(tools, list) else []
+    return [t.get("name") for t in tools if isinstance(t, dict)]
+
+
+def _flatten_text(node, out):
+    """Collect every string that is message/system content, not a key name."""
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            _flatten_text(item, out)
+    elif isinstance(node, dict):
+        for key in ("text", "content", "thinking", "input"):
+            if key in node:
+                _flatten_text(node[key], out)
+        if node.get("type") == "tool_use" and isinstance(node.get("input"), dict):
+            _flatten_text(list(node["input"].values()), out)
+
+
+def _tool_results(request):
+    body = request.get("body") or {}
+    found = []
+    for message in body.get("messages") or []:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                found.append(block)
+    return found
+
+
+# ----------------------------------------------------------------- checks
+
+def check_exit_code(outcome, spec):
+    if outcome.timed_out:
+        return Failure(_label(spec), "the CLI to exit", "it hit the scenario timeout")
+    if "equals" in spec and outcome.exit_code != spec["equals"]:
+        return Failure(_label(spec), "exit code %r" % spec["equals"], outcome.exit_code)
+    if "not_equals" in spec and outcome.exit_code == spec["not_equals"]:
+        return Failure(_label(spec), "exit code != %r" % spec["not_equals"], outcome.exit_code)
+    if "in" in spec and outcome.exit_code not in spec["in"]:
+        return Failure(_label(spec), "exit code in %r" % (spec["in"],), outcome.exit_code)
+    return None
+
+
+def check_wall_time(outcome, spec):
+    bounds = {"type": spec["type"]}
+    if "min_sec" in spec:
+        bounds["min"] = spec["min_sec"]
+    if "max_sec" in spec:
+        bounds["max"] = spec["max_sec"]
+    return _bounds(bounds, round(outcome.wall_sec, 3), "wall seconds")
+
+
+def check_stdout_json(outcome, spec):
+    try:
+        outcome.stdout_doc()
+    except ValueError as err:
+        return Failure(_label(spec), "stdout to be one JSON document",
+                       "%s; stdout starts %r" % (err, outcome.stdout[:200]))
+    return None
+
+
+def check_stdout_jsonl(outcome, spec):
+    lines = [l for l in outcome.stdout.splitlines() if l.strip()]
+    if not lines:
+        return Failure(_label(spec), "at least one JSONL line", "stdout was empty")
+    for number, line in enumerate(lines, 1):
+        try:
+            json.loads(line)
+        except ValueError as err:
+            return Failure(_label(spec), "every stdout line to be JSON",
+                           "line %d is not: %s (%r)" % (number, err, line[:200]))
+    return None
+
+
+def _contains(spec, haystack, name):
+    value = spec["value"]
+    if spec.get("negate"):
+        if value in haystack:
+            return Failure(_label(spec), "%s not to contain %r" % (name, value),
+                           "it does")
+        return None
+    if value not in haystack:
+        return Failure(_label(spec), "%s to contain %r" % (name, value),
+                       haystack[-600:] if haystack else "<empty>")
+    return None
+
+
+def check_stdout_contains(outcome, spec):
+    return _contains(spec, outcome.stdout, "stdout")
+
+
+def check_stdout_not_contains(outcome, spec):
+    return _contains(dict(spec, negate=True), outcome.stdout, "stdout")
+
+
+def check_stderr_contains(outcome, spec):
+    return _contains(spec, outcome.stderr, "stderr")
+
+
+def check_stderr_not_contains(outcome, spec):
+    return _contains(dict(spec, negate=True), outcome.stderr, "stderr")
+
+
+def _stdout_value(outcome, spec):
+    doc = outcome.stdout_doc(spec.get("jsonl_line"))
+    return _dig(doc, spec["path"])
+
+
+def check_json_path(outcome, spec):
+    try:
+        value = _stdout_value(outcome, spec)
+    except ValueError as err:
+        return Failure(_label(spec), "stdout to be JSON", str(err))
+    except KeyError as err:
+        return Failure(_label(spec), "path %s to exist" % spec["path"],
+                       "missing at %s" % err.args[0])
+    if "equals" in spec and value != spec["equals"]:
+        return Failure(_label(spec), spec["equals"], value)
+    if "not_equals" in spec and value == spec["not_equals"]:
+        return Failure(_label(spec), "!= %r" % spec["not_equals"], value)
+    if "contains" in spec:
+        if not isinstance(value, (str, list)) or spec["contains"] not in value:
+            return Failure(_label(spec), "to contain %r" % spec["contains"], value)
+    if "in" in spec and value not in spec["in"]:
+        return Failure(_label(spec), "one of %r" % (spec["in"],), value)
+    return None
+
+
+def check_json_path_exists(outcome, spec):
+    try:
+        _stdout_value(outcome, spec)
+    except ValueError as err:
+        return Failure(_label(spec), "stdout to be JSON", str(err))
+    except KeyError as err:
+        return Failure(_label(spec), "path %s to exist" % spec["path"],
+                       "missing at %s" % err.args[0])
+    return None
+
+
+JSON_TYPES = {
+    "object": dict,
+    "array": list,
+    "string": str,
+    "number": (int, float),
+    "bool": bool,
+    "null": type(None),
+}
+
+
+def check_json_path_type(outcome, spec):
+    try:
+        value = _stdout_value(outcome, spec)
+    except ValueError as err:
+        return Failure(_label(spec), "stdout to be JSON", str(err))
+    except KeyError as err:
+        return Failure(_label(spec), "path %s to exist" % spec["path"],
+                       "missing at %s" % err.args[0])
+    want = JSON_TYPES.get(spec["is"])
+    if want is None:
+        return Failure(_label(spec), "a known JSON type", "unknown type %r" % spec["is"])
+    if spec["is"] == "number" and isinstance(value, bool):
+        return Failure(_label(spec), "a number", "a bool")
+    if not isinstance(value, want):
+        return Failure(_label(spec), "type %s" % spec["is"], type(value).__name__)
+    return None
+
+
+def check_file_exists(outcome, spec):
+    if not os.path.exists(outcome.resolve(spec["path"])):
+        return Failure(_label(spec), "%s to exist" % spec["path"],
+                       "it does not (looked at %s)" % outcome.resolve(spec["path"]))
+    return None
+
+
+def check_file_not_exists(outcome, spec):
+    if os.path.exists(outcome.resolve(spec["path"])):
+        return Failure(_label(spec), "%s not to exist" % spec["path"], "it does")
+    return None
+
+
+def check_file_equals(outcome, spec):
+    body = outcome.read(spec["path"])
+    if body is None:
+        return Failure(_label(spec), "%s to exist" % spec["path"], "it does not")
+    want = spec["value"]
+    if spec.get("strip"):
+        body, want = body.strip(), want.strip()
+    if body != want:
+        return Failure(_label(spec), want, body)
+    return None
+
+
+def check_file_contains(outcome, spec):
+    body = outcome.read(spec["path"])
+    if body is None:
+        return Failure(_label(spec), "%s to exist" % spec["path"], "it does not")
+    if spec["value"] not in body:
+        return Failure(_label(spec), "%s to contain %r" % (spec["path"], spec["value"]), body)
+    return None
+
+
+def check_file_not_contains(outcome, spec):
+    body = outcome.read(spec["path"])
+    if body is None:
+        return None
+    if spec["value"] in body:
+        return Failure(_label(spec),
+                       "%s not to contain %r" % (spec["path"], spec["value"]), body)
+    return None
+
+
+def check_file_unchanged(outcome, spec):
+    path = spec["path"]
+    before = outcome.setup_digests.get(path)
+    if before is None:
+        return Failure(_label(spec), "%s to have been created by setup" % path,
+                       "the scenario's setup never wrote it, so 'unchanged' is meaningless")
+    after = outcome.read(path)
+    if after is None:
+        return Failure(_label(spec), "%s to still exist" % path, "it was deleted")
+    if after != before:
+        return Failure(_label(spec), before, after)
+    return None
+
+
+def check_hook_fired(outcome, spec):
+    body = outcome.read(spec["path"])
+    if body is None:
+        return Failure(_label(spec), "the hook to write %s" % spec["path"],
+                       "the file was never created, so the hook did not run")
+    if "contains" in spec and spec["contains"] not in body:
+        return Failure(_label(spec),
+                       "the hook's output to contain %r" % spec["contains"], body)
+    return None
+
+
+def check_request_count(outcome, spec):
+    kind = spec.get("kind", "main")
+    return _bounds(spec, len(outcome.requests(kind)), "%s request count" % kind)
+
+
+def check_request_tools_include(outcome, spec):
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    names = _tool_names(request)
+    missing = [n for n in spec["names"] if n not in names]
+    if missing:
+        return Failure(_label(spec), "tools named %r" % (spec["names"],),
+                       "missing %r; advertised %r" % (missing, sorted(names)))
+    return None
+
+
+def check_request_tools_exclude(outcome, spec):
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    names = _tool_names(request)
+    present = [n for n in spec["names"] if n in names]
+    if present:
+        return Failure(_label(spec), "no tool named %r" % (spec["names"],),
+                       "found %r" % present)
+    return None
+
+
+def check_request_marker(outcome, spec):
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    body = request.get("body") or {}
+    where = spec.get("where", "any")
+    chunks = []
+    if where in ("system", "any"):
+        _flatten_text(body.get("system"), chunks)
+    if where in ("messages", "any"):
+        _flatten_text(body.get("messages"), chunks)
+    if any(spec["value"] in chunk for chunk in chunks):
+        return None
+    return Failure(
+        _label(spec),
+        "the marker %r in the request's %s" % (spec["value"], where),
+        "not present (%d text chunk(s) searched)" % len(chunks),
+    )
+
+
+def check_tool_result(outcome, spec):
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    results = _tool_results(request)
+    wanted = spec.get("tool_use_id")
+    matches = [r for r in results if wanted is None or r.get("tool_use_id") == wanted]
+    if not matches:
+        return Failure(
+            _label(spec),
+            "a tool_result for tool_use id %r" % wanted,
+            "request has tool_result ids %r" % [r.get("tool_use_id") for r in results],
+        )
+    block = matches[0]
+    if "is_error" in spec:
+        actual = bool(block.get("is_error", False))
+        if actual != bool(spec["is_error"]):
+            return Failure(_label(spec), "is_error == %r" % spec["is_error"], actual)
+    if "content_contains" in spec:
+        chunks = []
+        _flatten_text(block.get("content"), chunks)
+        joined = "\n".join(chunks)
+        if spec["content_contains"] not in joined:
+            return Failure(_label(spec),
+                           "tool_result content to contain %r" % spec["content_contains"],
+                           joined[:600] or "<empty>")
+    return None
+
+
+def check_tool_result_absent(outcome, spec):
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    ids = [r.get("tool_use_id") for r in _tool_results(request)]
+    if spec.get("tool_use_id") in ids:
+        return Failure(_label(spec),
+                       "no tool_result for %r" % spec["tool_use_id"], "one is present")
+    return None
+
+
+def check_no_request_to(outcome, spec):
+    needle = spec["path_contains"]
+    hits = [r["path"] for r in outcome.capture if needle in r.get("path", "")]
+    if hits:
+        return Failure(_label(spec), "no request whose path contains %r" % needle, hits)
+    return None
+
+
+CHECKS = {
+    "exit_code": check_exit_code,
+    "wall_time": check_wall_time,
+    "stdout_json": check_stdout_json,
+    "stdout_jsonl": check_stdout_jsonl,
+    "stdout_contains": check_stdout_contains,
+    "stdout_not_contains": check_stdout_not_contains,
+    "stderr_contains": check_stderr_contains,
+    "stderr_not_contains": check_stderr_not_contains,
+    "json_path": check_json_path,
+    "json_path_exists": check_json_path_exists,
+    "json_path_type": check_json_path_type,
+    "file_exists": check_file_exists,
+    "file_not_exists": check_file_not_exists,
+    "file_equals": check_file_equals,
+    "file_contains": check_file_contains,
+    "file_not_contains": check_file_not_contains,
+    "file_unchanged": check_file_unchanged,
+    "hook_fired": check_hook_fired,
+    "request_count": check_request_count,
+    "request_tools_include": check_request_tools_include,
+    "request_tools_exclude": check_request_tools_exclude,
+    "request_marker": check_request_marker,
+    "tool_result": check_tool_result,
+    "tool_result_absent": check_tool_result_absent,
+    "no_request_to": check_no_request_to,
+}
+
+
+def validate(assertions):
+    """Return a list of complaints about an assertion list (empty when fine)."""
+    problems = []
+    for position, spec in enumerate(assertions):
+        if not isinstance(spec, dict) or "type" not in spec:
+            problems.append("assertion %d: not an object with a 'type'" % position)
+        elif spec["type"] not in CHECKS:
+            problems.append("assertion %d: unknown type %r" % (position, spec["type"]))
+    return problems
+
+
+def run(outcome, assertions):
+    """Run every assertion; return the list of Failures (empty when all pass)."""
+    failures = []
+    for spec in assertions:
+        check = CHECKS.get(spec.get("type"))
+        if check is None:
+            failures.append(Failure(str(spec.get("type")), "a known assertion type",
+                                    "unknown assertion type"))
+            continue
+        try:
+            failure = check(outcome, spec)
+        except Exception as err:  # a malformed assertion must not kill the run
+            failure = Failure(_label(spec), "the assertion to evaluate",
+                              "%s: %s" % (type(err).__name__, err))
+        if failure is not None:
+            failures.append(failure)
+    return failures

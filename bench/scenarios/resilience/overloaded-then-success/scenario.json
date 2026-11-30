@@ -1,0 +1,43 @@
+{
+  "id": "overloaded-then-success",
+  "category": "resilience",
+  "title": "A 529 overloaded response is retried and the run still succeeds",
+  "doc_url": "https://docs.anthropic.com/en/api/errors",
+  "notes": "The first main-loop request gets 529 with retry-after 0; the retry gets a normal reply. A CLI that does not retry fails on exit code, and one that retries forever fails on the request-count ceiling.",
+
+  "model": "claude-sonnet-4-5-20250929",
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say something after the overload clears."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded",
+        "retry_after": "0"
+      },
+      {
+        "type": "assistant",
+        "text": "Recovered after the overload.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "json_path", "path": "$.result", "contains": "Recovered after the overload."},
+    {"type": "request_count", "min": 2, "max": 6},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

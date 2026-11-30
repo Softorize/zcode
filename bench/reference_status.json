@@ -1,0 +1,31 @@
+{
+  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing.",
+  "reference_version": "2.1.332",
+  "scenarios": {
+    "bash-echo-roundtrip": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "deny-rule-blocks-bash": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-replaces-text": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "overloaded-then-success": {
+      "category": "resilience",
+      "status": "pass"
+    },
+    "text-reply-json": {
+      "category": "basic",
+      "status": "pass"
+    },
+    "write-creates-file": {
+      "category": "tools",
+      "status": "pass"
+    }
+  },
+  "updated_at": "2026-11-30"
+}

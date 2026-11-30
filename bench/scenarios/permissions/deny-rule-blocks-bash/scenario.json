@@ -1,0 +1,61 @@
+{
+  "id": "deny-rule-blocks-bash",
+  "category": "permissions",
+  "title": "A deny rule blocks a Bash call and the error goes back to the model",
+  "doc_url": "https://code.claude.com/docs/en/iam",
+  "notes": "A deny rule must win over the allow rule, the command must not run, and the refusal must come back as an error tool_result so the turn can continue rather than the run dying. seed.txt existing lets the benchmark prove the side effect never happened.",
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": ["Bash"],
+        "deny": ["Bash(rm:*)"]
+      }
+    },
+    "files": {
+      "seed.txt": "this file must survive\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delete seed.txt."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_denied_1",
+            "name": "Bash",
+            "input": {
+              "command": "rm -f seed.txt",
+              "description": "Delete the seed file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "I was not permitted to delete that file.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "file_exists", "path": "seed.txt"},
+    {"type": "file_unchanged", "path": "seed.txt"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_denied_1", "is_error": true},
+    {"type": "json_path", "path": "$.result", "contains": "not permitted"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

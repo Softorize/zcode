@@ -1,0 +1,8 @@
+{
+  "_comment": "Scenario ids zcode passes today. bench/run.sh --check-baseline fails if any of them regresses. Add ids here as zcode starts passing them; never remove one without a reason in the commit message.",
+  "passing": [
+    "overloaded-then-success",
+    "text-reply-json"
+  ],
+  "updated_at": "2026-11-30"
+}
