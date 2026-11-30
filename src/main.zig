@@ -706,6 +706,46 @@ fn requestsPermissionBypass(opts: *const cli.CliOptions, cfg: *const config_mod.
     return false;
 }
 
+/// permissions-settings-006: take the bypass away from a run that asked for
+/// it, leaving the run itself intact.
+///
+/// Used when `permissions.disableBypassPermissionsMode` comes from the
+/// ordinary settings chain rather than machine policy (see the call site).
+/// Every spelling `requestsPermissionBypass` recognizes has to be cleared, or
+/// the mode would come back from whichever field was missed -- so this is the
+/// exact inverse of that predicate, and `requestsPermissionBypass` is false
+/// once it returns.
+///
+/// The landing mode is `default`, the baseline that asks about everything it
+/// is not told to allow. Not zcode's native `tiered-auto`: someone who asked
+/// for bypass asked for the widest mode there is, so the setting that refuses
+/// it should leave them at the narrowest, where each call faces the rules.
+fn downgradeRequestedBypassMode(
+    allocator: std.mem.Allocator,
+    opts: *cli.CliOptions,
+    cfg: *config_mod.Config,
+) !void {
+    const landing = @import("core/permission_decision.zig").modeToString(.default);
+    opts.yolo = false;
+    opts.dangerously_skip_permissions = false;
+    if (permission_rules_mod.isBypassModeName(cfg.approval_mode)) {
+        try cfg.setOwnedString(allocator, &cfg.approval_mode, landing);
+    }
+    if (permission_rules_mod.isBypassModeName(cfg.permission_mode)) {
+        try cfg.setOwnedString(allocator, &cfg.permission_mode, landing);
+    }
+    std.log.warn(
+        "permission bypass refused: permissions.disableBypassPermissionsMode is set; running in '{s}' mode",
+        .{landing},
+    );
+    try std_io.stderrWriter().print(
+        "warning: permission bypass is disabled by permissions.disableBypassPermissionsMode\n" ++
+            "  - continuing in '{s}' mode; tool calls face the normal permission rules.\n" ++
+            "  - Remove the key from your settings.json to use bypass mode again.\n",
+        .{landing},
+    );
+}
+
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
     if (opts.used_permission_mode_flag) {
         // approval_mode already carries the (possibly auto->tiered-auto
@@ -1435,11 +1475,23 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
-    // permissions-settings-006: `permissions.disableBypassPermissionsMode` in
-    // MANAGED settings is how a fleet forbids permission bypass. Enforce it
-    // here, before a single tool can run, and fail the invocation outright
-    // rather than silently downgrading the mode -- an operator who asked for
-    // bypass must learn that it was refused, not wonder later which mode ran.
+    // permissions-settings-006: `permissions.disableBypassPermissionsMode` is
+    // how permission bypass is forbidden. Enforce it here, before a single
+    // tool can run. The key is documented as working from "any scope", and
+    // the two kinds of scope earn different consequences:
+    //
+    //   - MANAGED/policy settings: fail the invocation outright rather than
+    //     silently downgrading the mode -- an operator who asked for bypass
+    //     must learn that it was refused by machine policy, not wonder later
+    //     which mode ran.
+    //   - The ordinary chain (--settings, user, project, local): the
+    //     documented use is "a user can set it in their own settings to lock
+    //     themselves out of bypass mode", a self-imposed guard rail, not a
+    //     policy violation. So the run STARTS, in a mode that is simply not
+    //     bypass, and every call it makes faces the normal gate. Aborting
+    //     here instead would turn a user's own safety setting into a broken
+    //     CLI for every script that passes `--permission-mode
+    //     bypassPermissions`.
     if (requestsPermissionBypass(&opts, &loaded_cfg.config)) {
         if (permission_rules_mod.bypassPermissionsDisabled(allocator, cwd)) {
             std.log.warn(
@@ -1454,6 +1506,9 @@ pub fn main(init: std.process.Init) !void {
                     "  - Re-run without them, or ask whoever manages this machine's policy.\n",
             );
             std.process.exit(2);
+        }
+        if (permission_rules_mod.bypassPermissionsDisabledInSettings(allocator, cwd, opts.settings_path)) {
+            try downgradeRequestedBypassMode(allocator, &opts, &loaded_cfg.config);
         }
     }
 
