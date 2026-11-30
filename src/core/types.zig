@@ -301,6 +301,17 @@ pub const PromptEnvelope = struct {
     /// of it (contrast `--append-system-prompt`, which does layer on top and
     /// is unaffected by this field).
     system_prompt_override: []const u8 = "",
+    /// The operator/session `--append-system-prompt` text (empty = none).
+    ///
+    /// It normally rides into the system block inside `dynamic_policy` (see
+    /// `prompt_helpers.renderDynamicSystemPolicy`), which
+    /// `system_prompt_override` skips wholesale -- so passing both flags
+    /// silently dropped the appended text. The docs are explicit that they
+    /// combine: "To replace the default prompt and still append your own
+    /// text, pass --append-system-prompt ... together with --system-prompt"
+    /// (code.claude.com/docs/en/cli-reference#system-prompt-flags). Carried
+    /// as its own field so the replacement path can still honour it.
+    system_prompt_append: []const u8 = "",
 };
 
 pub const PromptEnvelopeOwned = struct {

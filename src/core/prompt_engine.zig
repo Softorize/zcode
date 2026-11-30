@@ -254,6 +254,15 @@ pub fn build(
         for (snapshot.file_focus, 0..) |p, i| targets[i + 1] = p;
         break :blk targets;
     };
+    // `claudeMdExcludes` from every settings scope. Collected per turn with
+    // the arena allocator, alongside the discovery call it feeds, because it
+    // is part of the same "what instruction files load" decision -- and
+    // because a mid-session settings reload must be able to change it.
+    const md_excludes = if (cfg.safe_mode)
+        &.{}
+    else
+        instructions.loadClaudeMdExcludes(a, cwd) catch &.{};
+
     const instruction_stack = if (cfg.safe_mode)
         try a.alloc(types.InstructionEntry, 0)
     else
@@ -268,6 +277,7 @@ pub fn build(
                 .cache = instruction_cache,
                 .axis_epoch = instruction_axis_epoch,
                 .target_paths = rule_targets,
+                .excludes = md_excludes,
             },
         );
 
@@ -509,6 +519,15 @@ pub fn build(
         // rules stay uniform (every string field is arena-owned) even
         // though `cfg` outlives it anyway.
         .system_prompt_override = try a.dupe(u8, cfg.system_prompt_override),
+        // `--append-system-prompt` must survive `--system-prompt`: the two
+        // flags are documented to combine. Both the operator-level append
+        // (`cfg.append_system_prompt`, from the flag or config) and the
+        // session-level one are carried, in that order.
+        .system_prompt_append = try joinSystemPromptAppends(
+            a,
+            cfg.append_system_prompt,
+            session_system_prompt,
+        ),
     };
 
     return .{
@@ -640,15 +659,46 @@ pub fn renderPromptPacket(allocator: std.mem.Allocator, env: *const types.Prompt
     };
 }
 
+/// Concatenate the operator and session `--append-system-prompt` texts into
+/// one arena-owned block, skipping empties. Always returns an allocation (the
+/// empty string when there is nothing to append) so the envelope's "every
+/// string field is arena-owned" rule holds.
+fn joinSystemPromptAppends(
+    allocator: std.mem.Allocator,
+    operator: []const u8,
+    session: []const u8,
+) ![]u8 {
+    const op = std.mem.trim(u8, operator, " \t\r\n");
+    const se = std.mem.trim(u8, session, " \t\r\n");
+    if (op.len == 0 and se.len == 0) return allocator.dupe(u8, "");
+    if (se.len == 0) return allocator.dupe(u8, op);
+    if (op.len == 0) return allocator.dupe(u8, se);
+    return std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ op, se });
+}
+
 fn renderSystemPromptPacket(allocator: std.mem.Allocator, env: *const types.PromptEnvelope) ![]u8 {
     // cli-flags-10: `--system-prompt`/`--system-prompt-file` replace the
     // ENTIRE system prompt -- none of zcode's default sections (runtime
     // policy, security advisory, epistemic honesty, tone/style, tool
     // schemas, skills listing, etc) are included, matching Claude Code's own
-    // documented behavior for this flag (distinct from
-    // `--append-system-prompt`, which layers on top and is unaffected here).
+    // documented behavior for this flag.
+    //
+    // `--append-system-prompt` is the one thing that survives the
+    // replacement. The two flags are documented to combine -- "To replace the
+    // default prompt and still append your own text, pass
+    // --append-system-prompt or --append-system-prompt-file together with
+    // --system-prompt or --system-prompt-file" -- and the append text used to
+    // reach the request only inside `dynamic_policy`, which this early return
+    // skips, so passing both made the append silently vanish.
     if (env.system_prompt_override.len > 0) {
-        return allocator.dupe(u8, env.system_prompt_override);
+        if (env.system_prompt_append.len == 0) {
+            return allocator.dupe(u8, env.system_prompt_override);
+        }
+        return std.fmt.allocPrint(
+            allocator,
+            "{s}\n\n{s}",
+            .{ env.system_prompt_override, env.system_prompt_append },
+        );
     }
 
     var buf = std_io.StringBuilder.init(allocator);
@@ -1393,6 +1443,55 @@ test "cli-flags-10: system_prompt_override replaces the entire rendered system p
     try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-runtime-policy") == null);
     try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-epistemic-honesty") == null);
     try testing.expect(std.mem.indexOf(u8, rendered.system, "base-policy") == null);
+}
+
+test "--append-system-prompt survives --system-prompt instead of being dropped" {
+    const allocator = testing.allocator;
+    const env = types.PromptEnvelope{
+        .system_policy = "base-policy",
+        .dynamic_policy = "# Environment\ncwd=/tmp/zcode-test\n",
+        .instruction_stack = &.{},
+        .user_turn = "inspect src/main.zig",
+        .tool_schemas = &.{},
+        .history = &.{},
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(100, 10, 10),
+        .cache_hints = &.{},
+        .system_prompt_override = "You are a terse bot.",
+        .system_prompt_append = "Extra rule: answer in one line.",
+    };
+
+    var rendered = try renderPromptPacket(allocator, &env);
+    defer rendered.deinit(allocator);
+
+    // Both flags' texts are present: the docs say they combine, and the
+    // append used to ride only inside `dynamic_policy`, which the override
+    // path skips entirely.
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "You are a terse bot.") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "Extra rule: answer in one line.") != null);
+    // The replacement is still a replacement: no default section leaks in.
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-runtime-policy") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "base-policy") == null);
+}
+
+test "joinSystemPromptAppends combines the operator and session appends" {
+    const allocator = testing.allocator;
+
+    const both = try joinSystemPromptAppends(allocator, " op text ", "session text");
+    defer allocator.free(both);
+    try testing.expectEqualStrings("op text\n\nsession text", both);
+
+    const only_op = try joinSystemPromptAppends(allocator, "op text", "");
+    defer allocator.free(only_op);
+    try testing.expectEqualStrings("op text", only_op);
+
+    const only_session = try joinSystemPromptAppends(allocator, "   ", "session text");
+    defer allocator.free(only_session);
+    try testing.expectEqualStrings("session text", only_session);
+
+    const neither = try joinSystemPromptAppends(allocator, "", "\n");
+    defer allocator.free(neither);
+    try testing.expectEqualStrings("", neither);
 }
 
 test "cli-flags-10: build() threads cfg.system_prompt_override into the envelope" {
