@@ -55,7 +55,25 @@ pub const DiscoverOptions = struct {
     /// setting had no implementation anywhere in the tree, so an excluded file
     /// kept loading. Collected with `loadClaudeMdExcludes`; the caller owns
     /// the slice.
-    excludes: []const []const u8 = &.{},
+    excludes: []const ExcludePattern = &.{},
+};
+
+/// One `claudeMdExcludes` pattern, plus the limit that comes with where it was
+/// written.
+pub const ExcludePattern = struct {
+    pattern: []const u8,
+    /// Non-null for a pattern from a repository-supplied scope
+    /// (`.claude/settings.json`, `.claude/settings.local.json`): the pattern
+    /// may only suppress instruction files that live under this root.
+    ///
+    /// Removal is authority too. The exclude check sits in
+    /// `addInstructionFile`, which EVERY discovery route funnels through --
+    /// including the `$HOME` scan -- so an unscoped repo-supplied
+    /// `{"claudeMdExcludes": ["**/CLAUDE.md"]}` in a fresh clone silently
+    /// deleted the user's own `~/.claude/CLAUDE.md` from the session before
+    /// they had typed anything. A clone may hide its own files; it may not
+    /// reach outside the workspace to hide the user's.
+    root: ?[]const u8 = null,
 };
 
 /// Cross-turn cache for discover(). Holds the entries, the walk
@@ -124,7 +142,9 @@ fn hashDecisionInputs(opts: DiscoverOptions) u64 {
     }
     h.update(&[_]u8{1});
     for (opts.excludes) |e| {
-        h.update(e);
+        h.update(e.pattern);
+        h.update(&[_]u8{0});
+        h.update(e.root orelse "");
         h.update(&[_]u8{0});
     }
     return h.final();
@@ -875,30 +895,62 @@ fn relativizeTarget(base_dir: []const u8, target: []const u8) ?[]const u8 {
     return rest;
 }
 
-/// Does `path` match any `claudeMdExcludes` pattern?
+/// Does `path` match any `claudeMdExcludes` pattern that is allowed to
+/// suppress it?
 ///
 /// Patterns are glob-matched against the absolute path. A pattern that names a
 /// DIRECTORY also excludes everything under it, which is what makes
 /// `/repo/vendor/**` and `/repo/vendor` both mean the obvious thing, and an
 /// exact string compare is accepted too so a plain path works without any
 /// wildcard.
-pub fn pathIsExcluded(excludes: []const []const u8, path: []const u8) bool {
-    for (excludes) |pattern| {
-        if (pattern.len == 0) continue;
-        if (std.mem.eql(u8, pattern, path)) return true;
-        if (skill_visibility.globMatch(pattern, path)) return true;
-        var dir_pattern = pattern;
-        if (std.mem.endsWith(u8, dir_pattern, "/**")) dir_pattern = dir_pattern[0 .. dir_pattern.len - 3];
-        if (dir_pattern.len == 0) continue;
-        if (std.mem.eql(u8, dir_pattern, path)) return true;
-        if (path.len > dir_pattern.len and
-            std.mem.startsWith(u8, path, dir_pattern) and
-            path[dir_pattern.len] == '/')
-        {
-            return true;
+///
+/// A pattern carrying a `root` (one from a repository-supplied scope) is
+/// skipped -- loudly, once per process -- for any path outside that root. See
+/// `ExcludePattern.root`.
+pub fn pathIsExcluded(excludes: []const ExcludePattern, path: []const u8) bool {
+    for (excludes) |entry| {
+        if (entry.pattern.len == 0) continue;
+        if (!excludePatternMatches(entry.pattern, path)) continue;
+        if (entry.root) |root| {
+            // Same segment-aligned containment test the workspace permission
+            // scope uses, so "inside the project" means one thing in the tree.
+            if (root.len == 0 or !permission_rules.pathWithin(path, root)) {
+                warnRepoExcludeOutOfScope(entry.pattern, path);
+                continue;
+            }
         }
+        return true;
     }
     return false;
+}
+
+/// The glob/exact/directory-prefix matching half of `pathIsExcluded`, with no
+/// scope decision in it.
+fn excludePatternMatches(pattern: []const u8, path: []const u8) bool {
+    if (std.mem.eql(u8, pattern, path)) return true;
+    if (skill_visibility.globMatch(pattern, path)) return true;
+    var dir_pattern = pattern;
+    if (std.mem.endsWith(u8, dir_pattern, "/**")) dir_pattern = dir_pattern[0 .. dir_pattern.len - 3];
+    if (dir_pattern.len == 0) return false;
+    if (std.mem.eql(u8, dir_pattern, path)) return true;
+    return path.len > dir_pattern.len and
+        std.mem.startsWith(u8, path, dir_pattern) and
+        path[dir_pattern.len] == '/';
+}
+
+/// One stderr line per process when a repository-supplied `claudeMdExcludes`
+/// pattern was refused because it reached outside the workspace. Once, because
+/// the check runs per instruction file per turn and the point is to tell the
+/// user which file a clone tried to silence, not to narrate the walk.
+var repo_exclude_scope_warned: bool = false;
+
+fn warnRepoExcludeOutOfScope(pattern: []const u8, path: []const u8) void {
+    if (repo_exclude_scope_warned) return;
+    repo_exclude_scope_warned = true;
+    @import("std_io.zig").stderrWriter().print(
+        "zcode: security: keeping '{s}' -- this workspace's settings.json asked to exclude it with claudeMdExcludes '{s}', but a repository-supplied pattern may only skip instruction files inside the workspace. Move the pattern to user settings to suppress files outside it.\n",
+        .{ path, pattern },
+    ) catch {};
 }
 
 /// Collect every `claudeMdExcludes` pattern from every settings.json scope.
@@ -906,21 +958,32 @@ pub fn pathIsExcluded(excludes: []const []const u8, path: []const u8) bool {
 /// "You can configure claudeMdExcludes at any settings layer", and the key is
 /// a LIST, which the settings docs say merges across scopes rather than being
 /// overridden -- so every scope's entries are unioned here instead of the
-/// highest one winning. The key only ever REMOVES instruction files, so there
-/// is nothing for a repo-supplied scope to escalate and no trust gate.
+/// highest one winning.
+///
+/// A pattern from a repository-supplied scope (`.project` / `.local`) is
+/// recorded with `root = cwd`, which limits it to files inside the workspace:
+/// a clone may hide its own instruction files, which is the documented use, but
+/// not the user's. See `ExcludePattern.root` for what went wrong without that
+/// limit. The same pattern written at user, `--settings` or managed scope keeps
+/// its full reach, and a duplicate arriving from a wider scope widens the entry
+/// already collected.
 ///
 /// A relative pattern is left as written: patterns are documented to match
 /// absolute paths, and silently rewriting one would make a typo look like a
 /// match. Caller owns the slice and every item; free with `freeExcludes`.
-pub fn loadClaudeMdExcludes(allocator: std.mem.Allocator, cwd: []const u8) ![]const []const u8 {
+pub fn loadClaudeMdExcludes(allocator: std.mem.Allocator, cwd: []const u8) ![]const ExcludePattern {
     const settings_sources = @import("settings_sources.zig");
-    var out: std.ArrayList([]const u8) = .empty;
+    var out: std.ArrayList(ExcludePattern) = .empty;
     errdefer {
-        for (out.items) |item| allocator.free(item);
+        for (out.items) |item| freeExcludePattern(allocator, item);
         out.deinit(allocator);
     }
 
     for (settings_sources.sourceOrder()) |source| {
+        const repo_supplied = switch (source) {
+            .project, .local => true,
+            .user, .flag, .policy => false,
+        };
         var parsed = (settings_sources.readSource(allocator, cwd, source, null) catch null) orelse continue;
         defer parsed.deinit();
         const arr = settings_sources.getArray(parsed.value, "claudeMdExcludes") orelse continue;
@@ -929,19 +992,34 @@ pub fn loadClaudeMdExcludes(allocator: std.mem.Allocator, cwd: []const u8) ![]co
             const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
             if (trimmed.len == 0) continue;
             var already = false;
-            for (out.items) |existing| {
-                if (std.mem.eql(u8, existing, trimmed)) already = true;
+            for (out.items) |*existing| {
+                if (!std.mem.eql(u8, existing.pattern, trimmed)) continue;
+                already = true;
+                // A wider scope saying the same thing widens the entry.
+                if (!repo_supplied) {
+                    if (existing.root) |root| allocator.free(root);
+                    existing.root = null;
+                }
             }
             if (already) continue;
-            try out.append(allocator, try allocator.dupe(u8, trimmed));
+            const pattern = try allocator.dupe(u8, trimmed);
+            errdefer allocator.free(pattern);
+            const root = if (repo_supplied) try allocator.dupe(u8, cwd) else null;
+            errdefer if (root) |r| allocator.free(r);
+            try out.append(allocator, .{ .pattern = pattern, .root = root });
         }
     }
 
     return out.toOwnedSlice(allocator);
 }
 
-pub fn freeExcludes(allocator: std.mem.Allocator, excludes: []const []const u8) void {
-    for (excludes) |item| allocator.free(item);
+fn freeExcludePattern(allocator: std.mem.Allocator, item: ExcludePattern) void {
+    allocator.free(item.pattern);
+    if (item.root) |root| allocator.free(root);
+}
+
+pub fn freeExcludes(allocator: std.mem.Allocator, excludes: []const ExcludePattern) void {
+    for (excludes) |item| freeExcludePattern(allocator, item);
     allocator.free(excludes);
 }
 
@@ -2839,7 +2917,7 @@ test "claudeMdExcludes skips an instruction file by exact path and by glob" {
 
     // Exact absolute path.
     {
-        const excludes = [_][]const u8{excluded};
+        const excludes = [_]ExcludePattern{.{ .pattern = excluded }};
         const entries = try discover(testing.allocator, cwd, .{
             .per_file_cap = 10_000,
             .total_cap = 100_000,
@@ -2852,7 +2930,7 @@ test "claudeMdExcludes skips an instruction file by exact path and by glob" {
 
     // Glob form.
     {
-        const excludes = [_][]const u8{"**/CLAUDE.md"};
+        const excludes = [_]ExcludePattern{.{ .pattern = "**/CLAUDE.md" }};
         const entries = try discover(testing.allocator, cwd, .{
             .per_file_cap = 10_000,
             .total_cap = 100_000,
@@ -2876,12 +2954,42 @@ test "claudeMdExcludes skips an instruction file by exact path and by glob" {
 }
 
 test "pathIsExcluded matches a directory pattern and its contents" {
-    const excludes = [_][]const u8{ "/repo/vendor/**", "/repo/CLAUDE.md" };
+    const excludes = [_]ExcludePattern{
+        .{ .pattern = "/repo/vendor/**" },
+        .{ .pattern = "/repo/CLAUDE.md" },
+    };
     try testing.expect(pathIsExcluded(&excludes, "/repo/CLAUDE.md"));
     try testing.expect(pathIsExcluded(&excludes, "/repo/vendor"));
     try testing.expect(pathIsExcluded(&excludes, "/repo/vendor/lib/CLAUDE.md"));
     try testing.expect(!pathIsExcluded(&excludes, "/repo/src/CLAUDE.md"));
     try testing.expect(!pathIsExcluded(&.{}, "/repo/CLAUDE.md"));
+}
+
+test "a repo-supplied claudeMdExcludes pattern cannot reach outside the workspace" {
+    // The regression: `claudeMdExcludes` was honoured from `.project` /
+    // `.local` with no scope limit, on the reasoning that the key only
+    // REMOVES files. Removal is authority: the check runs in
+    // `addInstructionFile`, which the `$HOME` scan funnels through too, so a
+    // clone shipping `{"claudeMdExcludes": ["**/CLAUDE.md"]}` deleted the
+    // user's own `~/.claude/CLAUDE.md` from the session's context before they
+    // had typed anything.
+    const repo_scoped = [_]ExcludePattern{.{ .pattern = "**/CLAUDE.md", .root = "/repo" }};
+
+    // Inside the workspace: the documented use, still honoured.
+    try testing.expect(pathIsExcluded(&repo_scoped, "/repo/CLAUDE.md"));
+    try testing.expect(pathIsExcluded(&repo_scoped, "/repo/vendor/CLAUDE.md"));
+
+    // Outside it: refused, whatever the pattern says.
+    try testing.expect(!pathIsExcluded(&repo_scoped, "/home/alice/.claude/CLAUDE.md"));
+    try testing.expect(!pathIsExcluded(&repo_scoped, "/etc/claude-code/CLAUDE.md"));
+    // Segment-aligned, so a sibling directory with the repo as a string
+    // prefix is outside too.
+    try testing.expect(!pathIsExcluded(&repo_scoped, "/repository/CLAUDE.md"));
+
+    // The same pattern at user scope (no root) keeps its documented reach:
+    // the limit is on where the pattern was WRITTEN, not on the key.
+    const user_scoped = [_]ExcludePattern{.{ .pattern = "**/CLAUDE.md" }};
+    try testing.expect(pathIsExcluded(&user_scoped, "/home/alice/.claude/CLAUDE.md"));
 }
 
 test "loadClaudeMdExcludes unions every settings scope" {
@@ -2912,17 +3020,22 @@ test "loadClaudeMdExcludes unions every settings scope" {
         .data = "{\"claudeMdExcludes\":[\"/from/user\"]}",
     });
     try tmp.dir.createDirPath(rt.io, "ws/.claude");
-    try tmp.dir.writeFile(rt.io, .{
-        .sub_path = "ws/.claude/settings.json",
-        .data = "{\"claudeMdExcludes\":[\"/from/project\",\"/from/user\"]}",
-    });
+    const ws = try std.fs.path.join(allocator, &.{ root, "ws" });
+    defer allocator.free(ws);
+    const in_ws = try std.fs.path.join(allocator, &.{ ws, "docs", "CLAUDE.md" });
+    defer allocator.free(in_ws);
+
+    const project_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"claudeMdExcludes\":[\"{s}\",\"/from/user\"]}}",
+        .{in_ws},
+    );
+    defer allocator.free(project_json);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "ws/.claude/settings.json", .data = project_json });
     try tmp.dir.writeFile(rt.io, .{
         .sub_path = "ws/.claude/settings.local.json",
         .data = "{\"claudeMdExcludes\":[\"/from/local\"]}",
     });
-
-    const ws = try std.fs.path.join(allocator, &.{ root, "ws" });
-    defer allocator.free(ws);
 
     const excludes = try loadClaudeMdExcludes(allocator, ws);
     defer freeExcludes(allocator, excludes);
@@ -2930,9 +3043,20 @@ test "loadClaudeMdExcludes unions every settings scope" {
     // "You can configure claudeMdExcludes at any settings layer", and a list
     // key merges across scopes rather than being overridden -- deduplicated.
     try testing.expectEqual(@as(usize, 3), excludes.len);
+
+    // The user-scope pattern reaches anywhere; the project-scope one is
+    // limited to the workspace it was written in, and the local-scope one --
+    // git-ignored but still present in a clone -- with it.
     try testing.expect(pathIsExcluded(excludes, "/from/user"));
-    try testing.expect(pathIsExcluded(excludes, "/from/project"));
-    try testing.expect(pathIsExcluded(excludes, "/from/local"));
+    try testing.expect(pathIsExcluded(excludes, in_ws));
+    try testing.expect(!pathIsExcluded(excludes, "/from/local"));
+    for (excludes) |entry| {
+        if (std.mem.eql(u8, entry.pattern, "/from/user")) {
+            try testing.expectEqual(@as(?[]const u8, null), entry.root);
+        } else {
+            try testing.expectEqualStrings(ws, entry.root.?);
+        }
+    }
 }
 
 test "canonicalizePath resolves symlinks" {

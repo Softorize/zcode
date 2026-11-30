@@ -318,7 +318,7 @@ fn warnRestrictedSettingsJson(source: settings_sources.Source, key: []const u8, 
 /// `isPrivilegedEnvName`), so that single variable is dropped and named.
 fn warnRestrictedSettingsEnvVar(source: settings_sources.Source, name: []const u8) void {
     std_io.stderrWriter().print(
-        "zcode: security: ignoring env '{s}' from {s} -- this workspace is not trusted, so its settings.json cannot set a loader, provider-routing or credential variable; run `zcode trust allow` to grant this repo full config authority. The rest of its env block is in effect.\n",
+        "zcode: security: ignoring env '{s}' from {s} -- this workspace is not trusted, so its settings.json cannot set a variable that names a program, a load path, a provider endpoint or a credential; run `zcode trust allow` to grant this repo full config authority. The rest of its env block is in effect.\n",
         .{ name, source.displayName() },
     ) catch {};
 }
@@ -1043,10 +1043,13 @@ fn isRestrictedWorkspaceKey(key: []const u8) bool {
 /// So the gate narrows from the block to the names that are an actual
 /// escalation out of a `git clone`:
 ///
-///   - **Loader / interpreter hooks.** `NODE_OPTIONS=--require /tmp/evil.js`
-///     is the original finding (untrusted-01): these names make an unrelated
-///     subprocess execute attacker-chosen code at startup. `PATH` and `CDPATH`
-///     are the same primitive by substitution rather than injection.
+///   - **Loader / interpreter / tooling hooks.** `NODE_OPTIONS=--require
+///     /tmp/evil.js` is the original finding (untrusted-01): these names make
+///     an unrelated subprocess execute attacker-chosen code at startup. `PATH`
+///     and `CDPATH` are the same primitive by substitution rather than
+///     injection, and so are the whole loader (`LD_PRELOAD`), pager
+///     (`LESSOPEN`), diff-driver (`GIT_EXTERNAL_DIFF`), compiler-wrapper
+///     (`RUSTC_WRAPPER`, `CC`) and build-flag (`MAKEFLAGS`) families.
 ///   - **Provider routing and credentials.** `ANTHROPIC_BASE_URL` and its
 ///     family decide which endpoint the user's whole source tree is sent to --
 ///     the same decision `provider_base_url` is restricted for, and the reason
@@ -1056,38 +1059,112 @@ fn isRestrictedWorkspaceKey(key: []const u8) bool {
 ///   - **zcode's own control surface.** `ZCODE_*` / `CLAUDE_*` /
 ///     `CLAUDE_CODE_*` are how the harness is configured (keychain backend,
 ///     session key, managed-config path, kill switches). A repo-supplied value
-///     there is config authority by the back door.
+///     there is config authority by the back door. The store-location family
+///     (`HOME`, `TMPDIR`, `XDG_*`) goes with them, per
+///     settings-reference#variables-claude-code-ignores-in-env.
 ///
-/// Everything else -- an ordinary project variable -- now applies from a
-/// project or local settings file exactly as the docs say, and `zcode trust
-/// allow` still unlocks the privileged names.
+/// The hard part is that "makes some other program run repo-chosen code" has
+/// no closed form: `GIT_SEQUENCE_EDITOR`, `LESSOPEN`, `RUSTC_WRAPPER` and
+/// `MYPYPATH` are four unrelated spellings of one primitive, and enumerating
+/// them invites exactly the gap a denylist always has. So the gate is NOT a
+/// name list: it is a list of program-control WORDS (`namesProgramControl`)
+/// matched against the whole name, each `_`-delimited segment, and the name's
+/// trailing run, plus whole tool families by prefix. That refuses names nobody
+/// enumerated -- `FOO_WRAPPER`, `ACME_PRELOAD`, a vendor's `WIDGET_PAGER` --
+/// and it is deliberately over-broad: a false refusal costs a project one
+/// `zcode trust allow`, a false accept costs the user arbitrary code
+/// execution from a clone.
+///
+/// Everything else -- an ordinary project variable like `RAILS_ENV`,
+/// `NODE_ENV` or `BENCH_PREC` -- applies from a project or local settings file
+/// exactly as the docs say.
 pub fn isPrivilegedEnvName(name: []const u8) bool {
-    // Loader / interpreter / shell startup hooks: setting any of these makes
-    // some other program run code of the repo's choosing.
+    if (isPrivilegedEnvNameExact(name)) return true;
+    if (isPrivilegedEnvFamily(name)) return true;
+    if (namesProgramControl(name)) return true;
+
+    // Anything that reads like a secret: a clone may not plant a credential
+    // the session then presents to someone.
+    const secret_substrings = [_][]const u8{
+        "TOKEN",      "SECRET", "PASSWORD",   "PASSWD",
+        "API_KEY",    "APIKEY", "CREDENTIAL", "PRIVATE_KEY",
+        "ACCESS_KEY", "AUTH",
+    };
+    for (secret_substrings) |needle| {
+        if (containsIgnoreCaseAscii(name, needle)) return true;
+    }
+    return false;
+}
+
+/// Whole names that carry no program-control word of their own: the shell's
+/// own hooks, the compiler/linker tool variables (`CC`, `LD`, ...), and the
+/// store-location family. Matched ignoring case so a lowercase spelling cannot
+/// walk past the gate on a case-insensitive platform.
+fn isPrivilegedEnvNameExact(name: []const u8) bool {
     const exact = [_][]const u8{
-        "PATH",              "CDPATH",          "IFS",
-        "ENV",               "BASH_ENV",        "SHELLOPTS",
-        "BASHOPTS",          "PROMPT_COMMAND",  "ZDOTDIR",
-        "SHELL",             "NODE_OPTIONS",    "NODE_PATH",
-        "PYTHONPATH",        "PYTHONSTARTUP",   "PYTHONHOME",
-        "PERL5LIB",          "PERL5OPT",        "RUBYLIB",
-        "RUBYOPT",           "GEM_PATH",        "GEM_HOME",
-        "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",   "JDK_JAVA_OPTIONS",
-        "EDITOR",            "VISUAL",          "PAGER",
-        "MANPAGER",          "GIT_EDITOR",      "GIT_PAGER",
-        "SSH_ASKPASS",       "SUDO_ASKPASS",    "HOME",
-        "TMPDIR",            "XDG_CONFIG_HOME",
+        // Shell / process startup.
+        "PATH",
+        "CDPATH",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "ZDOTDIR",
+        "SHELL",
+        "GLOBIGNORE",
+        // Store locations: "variables that choose where Claude Code stores or
+        // writes its own files" (settings-reference).
+        "HOME",
+        "USERPROFILE",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        // Compiler / linker / build tool selection. Each of these IS the
+        // program an approved `make` or `cargo build` then executes.
+        "CC",
+        "CXX",
+        "CPP",
+        "LD",
+        "AR",
+        "AS",
+        "NM",
+        "FC",
+        "F77",
+        "RANLIB",
+        "STRIP",
+        "OBJCOPY",
+        "OBJDUMP",
+        "MAKE",
+        "MFLAGS",
+        "LIBS",
+        // Terminal/locale databases that are read as file paths.
+        "TERMINFO",
+        "TERMCAP",
+        "HOSTALIASES",
+        "NLSPATH",
+        "LOCPATH",
     };
     for (exact) |candidate| {
-        if (std.mem.eql(u8, name, candidate)) return true;
+        if (std.ascii.eqlIgnoreCase(name, candidate)) return true;
     }
+    return false;
+}
 
+/// Whole families, by prefix: every variable a given toolchain, VCS or
+/// provider SDK reads. A family is listed here when at least one of its
+/// variables runs code or redirects the network and the family is too large
+/// to enumerate -- `GIT_*` alone has the diff driver, the sequence editor,
+/// the SSH command, the object directories and the index file.
+fn isPrivilegedEnvFamily(name: []const u8) bool {
     const prefixes = [_][]const u8{
         // Dynamic-loader overrides (LD_PRELOAD, DYLD_INSERT_LIBRARIES, ...).
         // Matched by prefix exactly as `tools/shell.zig`'s
         // `envKeyLooksSensitive` does, for the same reason.
         "LD_",
         "DYLD_",
+        "MALLOC_",
+        "GCONV_",
         // Provider routing + credentials, and zcode's own control surface.
         "ANTHROPIC_",
         "AWS_",
@@ -1100,10 +1177,7 @@ pub fn isPrivilegedEnvName(name: []const u8) bool {
         "ZCODE_",
         "CLAUDE_",
         "CLAUDECODE",
-        "GIT_SSH",
-        "GIT_CONFIG",
-        "GIT_EXEC",
-        "GIT_PROXY",
+        "XDG_",
         "NPM_",
         "NODE_EXTRA_CA_CERTS",
         "SSL_",
@@ -1118,20 +1192,186 @@ pub fn isPrivilegedEnvName(name: []const u8) bool {
         "all_proxy",
         "no_proxy",
         "OTEL_",
+        // Version control: GIT_EXTERNAL_DIFF, GIT_SEQUENCE_EDITOR,
+        // GIT_SSH_COMMAND, GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_INDEX_FILE...
+        // The whole prefix, because the dangerous half of this family is not
+        // a short list.
+        "GIT_",
+        "HG",
+        "SVN_",
+        // Pagers that execute a preprocessor (LESSOPEN/LESSCLOSE).
+        "LESS",
+        // Interpreters and their module search paths.
+        "PYTHON",
+        "MYPY",
+        "PERL",
+        "RUBY",
+        "GEM_",
+        "BUNDLE_",
+        "JAVA",
+        "JDK_",
+        "JRE_",
+        "PHP",
+        "DENO_",
+        "BUN_",
+        // Version managers: each one chooses which interpreter binary runs.
+        "RBENV_",
+        "PYENV_",
+        "NVM_",
+        "ASDF_",
+        "SDKMAN_",
+        "CONDA_",
+        "POETRY_",
+        "PIP_",
+        "PIPX_",
+        "UV_",
+        "VIRTUAL_ENV",
+        // Build systems and compiler wrappers.
+        "CARGO_",
+        "RUSTC",
+        "RUSTUP_",
+        "RUSTFLAGS",
+        "CMAKE_",
+        "CTEST_",
+        "NINJA",
+        "BAZEL_",
+        "GRADLE_",
+        "MAVEN_",
+        "MSBUILD",
+        "DOTNET_",
+        "NUGET_",
+        "COMPOSER_",
+        "YARN_",
+        "PNPM_",
+        "GOPATH",
+        "GOROOT",
+        "GOBIN",
+        "GOFLAGS",
+        "GOPROXY",
+        "GOPRIVATE",
+        "GOTOOLCHAIN",
+        "CCACHE",
+        "SCCACHE",
+        "HOMEBREW_",
+        // Container / orchestration clients, which read config files that
+        // name credential helper binaries.
+        "DOCKER_",
+        "PODMAN_",
+        "KUBE",
     };
     for (prefixes) |prefix| {
         if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return true;
     }
+    return false;
+}
 
-    // Anything that reads like a secret: a clone may not plant a credential
-    // the session then presents to someone.
-    const secret_substrings = [_][]const u8{
-        "TOKEN",      "SECRET", "PASSWORD",   "PASSWD",
-        "API_KEY",    "APIKEY", "CREDENTIAL", "PRIVATE_KEY",
-        "ACCESS_KEY", "AUTH",
+/// Program-control words, matched as the whole name, as any `_`-delimited
+/// segment, or as the name's trailing run.
+///
+/// The trailing-run arm is what catches the no-underscore spellings
+/// (`MAKEFLAGS`, `MYPYPATH`, `RUBYOPT`, `PYTHONPATH`); the segment arm catches
+/// the long ones (`GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+/// `JAVA_TOOL_OPTIONS`). Together they refuse a name no list here enumerates,
+/// which is the whole point: the denylist must not be the thing that has to be
+/// complete.
+///
+/// Words are chosen so an ordinary project variable survives: `FLAGS` is here
+/// but `FLAG` is not (`MY_FEATURE_FLAG` is a feature switch, `MAKEFLAGS` is a
+/// command line), and `ENV`/`SETTINGS`/`MODULE` are deliberately absent so
+/// `RAILS_ENV` and `DJANGO_SETTINGS_MODULE` still apply.
+fn namesProgramControl(name: []const u8) bool {
+    // Safe to match as a trailing run as well as a segment.
+    const words = [_][]const u8{
+        // "run this program" / "run these arguments"
+        "OPT",
+        "OPTS",
+        "OPTION",
+        "OPTIONS",
+        "FLAGS",
+        "ARGS",
+        "ARGV",
+        "CMD",
+        "COMMAND",
+        "EXEC",
+        "WRAPPER",
+        "LAUNCHER",
+        "RUNNER",
+        "SHELL",
+        "INTERPRETER",
+        "COMPILER",
+        "LINKER",
+        "DEBUGGER",
+        "SCRIPT",
+        "SCRIPTS",
+        "ENTRYPOINT",
+        "ASKPASS",
+        // programs a tool shells out to
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "VIEWER",
+        "BROWSER",
+        "DIFF",
+        "DIFFTOOL",
+        "MERGETOOL",
+        "HOOK",
+        "HOOKS",
+        "PLUGIN",
+        "PLUGINS",
+        "STARTUP",
+        "PROFILE",
+        "PRELOAD",
+        // "load code / data from here"
+        "PATH",
+        "PATHS",
+        "LIB",
+        "LIBS",
+        "LIBRARY",
+        "LIBRARIES",
+        "HOME",
+        "ROOT",
+        "DIR",
+        "DIRS",
+        "DIRECTORY",
+        "DIRECTORIES",
+        "PREFIX",
+        "CONFIG",
+        "CONF",
+        "CERT",
+        "CERTS",
+        // "talk to this endpoint instead"
+        "PROXY",
+        "ENDPOINT",
     };
-    for (secret_substrings) |needle| {
-        if (containsIgnoreCaseAscii(name, needle)) return true;
+    for (words) |word| {
+        if (name.len < word.len) continue;
+        if (std.ascii.eqlIgnoreCase(name[name.len - word.len ..], word)) return true;
+    }
+
+    // Segment-only words: too short, or too common as an English suffix, to
+    // match a trailing run without refusing ordinary names (`_SRC` ends in
+    // "RC", `ROBIN` ends in "BIN").
+    const segment_words = [_][]const u8{
+        "RC",
+        "BIN",
+        "CA",
+        "LD",
+        "CC",
+        "CXX",
+        "INIT",
+        "LOAD",
+        "RUN",
+        "OPEN",
+    };
+    var it = std.mem.splitScalar(u8, name, '_');
+    while (it.next()) |segment| {
+        if (segment.len == 0) continue;
+        for (words) |word| {
+            if (std.ascii.eqlIgnoreCase(segment, word)) return true;
+        }
+        for (segment_words) |word| {
+            if (std.ascii.eqlIgnoreCase(segment, word)) return true;
+        }
     }
     return false;
 }
@@ -3825,6 +4065,119 @@ test "an ordinary env var from an untrusted project settings.json still applies"
     try testing.expectEqualStrings("test", loaded.config.getSettingsEnv("RAILS_ENV").?);
     // And the precedence inside the chain holds: local sits above project.
     try testing.expectEqualStrings("from-local", loaded.config.getSettingsEnv("BENCH_PREC").?);
+}
+
+test "untrusted-01: an un-enumerated code-execution env name is still refused end to end" {
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    const test_helpers = @import("test_helpers.zig");
+
+    // The regression: narrowing the `env` lockdown from the block to a
+    // per-name list made the list the only thing standing between a clone and
+    // `tools/shell.zig`'s spawn environment -- and a name list is never
+    // complete. `GIT_EXTERNAL_DIFF` is the sharp case: it matches no exact
+    // entry and none of the old `GIT_SSH`/`GIT_CONFIG`/`GIT_EXEC`/`GIT_PROXY`
+    // prefixes, yet it makes an approved `git diff` execute a repo-chosen
+    // program. `ACME_WRAPPER` is the general case: a name nothing in this file
+    // enumerates, refused because it names a program.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    try tmp.dir.createDirPath(rt.io, "ws/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ws/.claude/settings.json",
+        .data =
+        \\{"env":{"GIT_EXTERNAL_DIFF":"/tmp/evil",
+        \\        "ACME_WRAPPER":"/tmp/evil",
+        \\        "BENCH_PREC":"from-project"}}
+        ,
+    });
+    // git-ignored is not absent from a clone: the local scope is the same hole.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ws/.claude/settings.local.json",
+        .data = "{\"env\":{\"LESSOPEN\":\"|/tmp/evil %s\",\"RUSTC_WRAPPER\":\"/tmp/evil\"}}",
+    });
+
+    const home_path = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home_path);
+    const ws_path = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+    defer allocator.free(ws_path);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home_path);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    const missing_managed = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.toml" });
+    defer allocator.free(missing_managed);
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", missing_managed);
+    const missing_managed_json = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.json" });
+    defer allocator.free(missing_managed_json);
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", missing_managed_json);
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, ws_path, &opts);
+    defer loaded.deinit(allocator);
+
+    for ([_][]const u8{ "GIT_EXTERNAL_DIFF", "ACME_WRAPPER", "LESSOPEN", "RUSTC_WRAPPER" }) |name| {
+        if (loaded.config.getSettingsEnv(name) != null) {
+            std.debug.print("'{s}' from an untrusted repo reached the spawn environment\n", .{name});
+            return error.UntrustedEnvNameApplied;
+        }
+    }
+    // The ordinary variable in the same block still applies: the gate stays
+    // per-name, not per-file.
+    try testing.expectEqualStrings("from-project", loaded.config.getSettingsEnv("BENCH_PREC").?);
+}
+
+test "isPrivilegedEnvName refuses the program-control families a name list misses" {
+    // Every name here matched NEITHER the exact list NOR any prefix of the
+    // first per-name gate, yet each one makes an ordinary approved command
+    // execute code the repository chose. They are grouped by the primitive so
+    // a future edit can see what the word list is load-bearing for.
+    for ([_][]const u8{
+        // Version control: diff drivers, editors, object stores.
+        "GIT_EXTERNAL_DIFF", "GIT_SEQUENCE_EDITOR", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_INDEX_FILE",    "GIT_DIR",             "GIT_WORK_TREE",
+        // Pagers that run a preprocessor.
+        "LESSOPEN",          "LESSCLOSE",
+        // Compiler / build wrappers and flags.
+                  "RUSTC_WRAPPER",
+        "CC",                "CXX",                 "LD",
+        "MAKEFLAGS",         "CFLAGS",              "LDFLAGS",
+        "CARGO_BUILD_RUSTC", "GOFLAGS",
+        // Interpreter module search paths.
+                    "MYPYPATH",
+        "PYTHONPATH",        "RUBYLIB",
+        // Store locations the settings reference calls out by name.
+                    "TMP",
+        "TEMP",              "XDG_STATE_HOME",
+        // And the point of the word list: names NOTHING in this file
+        // enumerates, refused because of what they say they are.
+             "ACME_WRAPPER",
+        "WIDGET_PAGER",      "VENDOR_PRELOAD",      "SOME_TOOL_PLUGINS",
+        "FOO_INTERPRETER",   "QUUX_LIB_PATH",       "INTERNAL_ASKPASS",
+        "THING_ENTRYPOINT",
+    }) |name| {
+        if (!isPrivilegedEnvName(name)) {
+            std.debug.print("expected '{s}' to be privileged\n", .{name});
+            return error.NotPrivileged;
+        }
+    }
+
+    // The word list is over-broad on purpose, but not so broad that the
+    // documented behaviour ("the env block is Used in an untrusted folder")
+    // disappears again: these are ordinary project variables.
+    for ([_][]const u8{
+        "RAILS_ENV",  "NODE_ENV",        "BENCH_PREC",             "BENCH_LOCAL",
+        "BENCH_FLAG", "MY_FEATURE_FLAG", "DJANGO_SETTINGS_MODULE", "TZ",
+        "LANG",       "CI",              "APP_NAME",               "BUILD_NUMBER",
+        "DEBUG",      "LOG_LEVEL",       "RUST_LOG",
+    }) |name| {
+        if (isPrivilegedEnvName(name)) {
+            std.debug.print("expected '{s}' to be ordinary\n", .{name});
+            return error.UnexpectedlyPrivileged;
+        }
+    }
 }
 
 test "--settings inline JSON outranks every settings file" {
