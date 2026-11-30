@@ -22,6 +22,7 @@ const web_summarize = @import("web_summarize.zig");
 const config_mod = @import("../core/config.zig");
 const config_tool = @import("config_tool.zig");
 const structured_output = @import("structured_output.zig");
+const args_json = @import("../core/args_json.zig");
 const json_query = @import("json_query.zig");
 const tool_search_score = @import("tool_search_score.zig");
 const test_runner = @import("test_runner.zig");
@@ -659,15 +660,28 @@ fn handleConfigTool(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: T
 /// On a schema mismatch we return the `Output does not match required schema:`
 /// message so the model retries. The args JSON IS the candidate object.
 fn handleStructuredOutput(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
-    const candidate = std.mem.trim(u8, req.args, " \t\r\n");
-    if (candidate.len == 0 or candidate[0] != '{') {
-        return std.fmt.allocPrint(
-            allocator,
-            "Output does not match required schema: root: expected a JSON object as the tool arguments",
-            .{},
-        );
-    }
+    const candidate = try structuredOutputCandidate(allocator, req.args);
+    defer allocator.free(candidate);
     return structured_output.run(allocator, req.response_schema, candidate);
+}
+
+/// The StructuredOutput tool's arguments as a JSON object.
+///
+/// This tool is the one whose arguments ARE the document, so it has to see
+/// them as JSON. Everything upstream has already flattened them: a provider's
+/// native `tool_use.input` object is rewritten into zcode's `key=value;...`
+/// mini-format by `core/parse_json.parseNativeToolCallsJson`, so what arrives
+/// here is `functions=["alpha","beta"]`, not `{"functions":["alpha","beta"]}`.
+/// Rejecting anything not starting with `{` therefore rejected every REAL
+/// call: the tool answered "expected a JSON object as the tool arguments" to
+/// a model that had sent exactly that, the agent loop retried, and the run
+/// burned its whole structured-output budget on byte-identical requests.
+///
+/// `core/args_json.toJsonObject` is the single inverse of that flattening
+/// (and passes an args string that is already a JSON object straight
+/// through), so this is a lookup, not a second parser.
+fn structuredOutputCandidate(allocator: std.mem.Allocator, raw_args: []const u8) ![]u8 {
+    return args_json.toJsonObject(allocator, raw_args);
 }
 
 fn handleWebSearch(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -2135,6 +2149,42 @@ test "parse canonical mcp__ tool name" {
     // server-only canonical name has no tool to dispatch -> rejected.
     try testing.expect(parseMcpToolName("mcp__chrome") == null);
     try testing.expect(parseMcpToolName("Write") == null);
+}
+
+test "bench-r1 headless-contract: StructuredOutput reads its kv args as the JSON document they were" {
+    // A provider's native `tool_use.input` object is flattened into zcode's
+    // `key=value;...` mini-format by `core/parse_json.parseNativeToolCallsJson`
+    // before any handler sees it. Demanding a leading `{` therefore rejected
+    // every REAL call: the tool answered "expected a JSON object as the tool
+    // arguments" to a model that had sent exactly that.
+    const alloc = testing.allocator;
+
+    const from_kv = try structuredOutputCandidate(alloc, "functions=[\"alpha\",\"beta\"]");
+    defer alloc.free(from_kv);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, from_kv, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.object.get("functions").?.array;
+    try testing.expectEqual(@as(usize, 2), arr.items.len);
+    try testing.expectEqualStrings("alpha", arr.items[0].string);
+    try testing.expectEqualStrings("beta", arr.items[1].string);
+
+    // Args that already ARE a JSON object pass straight through.
+    const from_json = try structuredOutputCandidate(alloc, "{\"functions\":[\"alpha\"]}");
+    defer alloc.free(from_json);
+    try testing.expectEqualStrings("{\"functions\":[\"alpha\"]}", from_json);
+
+    // And the whole path end to end: a kv-shaped call validates against the
+    // caller's schema and comes back as the structured object.
+    const out = try dispatch(alloc, null, .{
+        .name = "StructuredOutput",
+        .args = "functions=[\"alpha\",\"beta\"]",
+        .cwd = "",
+        .browser = null,
+        .response_schema = "{\"type\":\"object\",\"required\":[\"functions\"],\"properties\":{\"functions\":{\"type\":\"array\"}}}",
+    });
+    defer alloc.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "does not match required schema") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "alpha") != null);
 }
 
 test "canonical mcp__chrome name routes to browser bridge" {

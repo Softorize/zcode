@@ -7,6 +7,7 @@ const paths = @import("paths.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const workspace_dirs = @import("workspace_dirs.zig");
 const git_fs = @import("git_fs.zig");
+const permission_rules = @import("permission_rules.zig");
 
 /// Cross-turn cache for the three subprocess-heavy git captures
 /// (`git status`, `git diff --stat`, and the directory walk that
@@ -58,12 +59,18 @@ pub const GitCaptureCache = struct {
     }
 };
 
+/// `read_rules` is the run's permission-rule store, consulted before any
+/// file's BYTES are auto-injected into the context: a `Read` deny rule has to
+/// cover this surface too, not just the Read tool. Null means "no store
+/// available" (unit tests, the benchmark harness) and injection proceeds as
+/// before; every production caller passes the real store.
 pub fn gather(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     user_prompt: []const u8,
     snapshot: *const types.SessionSnapshot,
     capture_cache: ?*GitCaptureCache,
+    read_rules: ?*const permission_rules.Store,
 ) ![]types.ContextBlock {
     var blocks = std.array_list.Managed(types.ContextBlock).init(allocator);
     // NOT `freeBlocks(allocator, blocks.items)`: `freeBlocks` ends in
@@ -101,10 +108,10 @@ pub fn gather(
         }
     }
 
-    try addPromptReferencedFiles(allocator, &blocks, cwd, user_prompt, now);
+    try addPromptReferencedFiles(allocator, &blocks, cwd, user_prompt, now, read_rules);
     try addSessionMemory(allocator, &blocks, snapshot, now);
     try addRecentToolOutcomes(allocator, &blocks, snapshot, now);
-    try addToolReferencedFiles(allocator, &blocks, cwd, snapshot, now);
+    try addToolReferencedFiles(allocator, &blocks, cwd, snapshot, now, read_rules);
     try addWorkspaceDirs(allocator, &blocks, now);
 
     std.mem.sort(types.ContextBlock, blocks.items, {}, lessThan);
@@ -598,12 +605,26 @@ fn captureGitDiffSummary(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
     return owned;
 }
 
+/// True when a `Read` deny rule covers `abs_path`, so its bytes must not be
+/// auto-injected into the model context. A null store (unit tests, the
+/// benchmark harness) denies nothing -- the production callers all pass the
+/// real one.
+fn readInjectionDenied(
+    read_rules: ?*const permission_rules.Store,
+    cwd: []const u8,
+    abs_path: []const u8,
+) bool {
+    const rules = read_rules orelse return false;
+    return rules.readDeniesPath(cwd, abs_path);
+}
+
 fn addPromptReferencedFiles(
     allocator: std.mem.Allocator,
     blocks: *std.array_list.Managed(types.ContextBlock),
     cwd: []const u8,
     prompt: []const u8,
     now: i64,
+    read_rules: ?*const permission_rules.Store,
 ) !void {
     var seen = std.StringHashMap(void).init(allocator);
     defer {
@@ -620,6 +641,13 @@ fn addPromptReferencedFiles(
         // context. See resolveReferencedFile for details.
         const abs = resolveReferencedFile(allocator, cwd, word) catch continue;
         defer allocator.free(abs);
+
+        // A `Read` deny rule covers this surface, not just the Read tool.
+        // Checked before the read, so the denied bytes never enter the
+        // process -- a prompt that merely NAMES `secret.txt` used to get its
+        // contents injected into every request of the run, with no tool call
+        // anywhere for the gate to refuse.
+        if (readInjectionDenied(read_rules, cwd, abs)) continue;
 
         const key = try allocator.dupe(u8, word);
         if (seen.contains(key)) {
@@ -798,6 +826,7 @@ fn addToolReferencedFiles(
     cwd: []const u8,
     snapshot: *const types.SessionSnapshot,
     now: i64,
+    read_rules: ?*const permission_rules.Store,
 ) !void {
     if (snapshot.recent_tool_outcomes.len == 0) return;
 
@@ -826,6 +855,12 @@ fn addToolReferencedFiles(
             // have zcode auto-inject the file into the next prompt.
             const abs = resolveReferencedFile(allocator, cwd, path) catch continue;
             defer allocator.free(abs);
+
+            // Same `Read` deny gate as the prompt-referenced path above. A
+            // tool outcome naming a denied path is if anything the easier
+            // leak to trigger: a refused Read's own refusal message carries
+            // the path it was refused for.
+            if (readInjectionDenied(read_rules, cwd, abs)) continue;
 
             const key = try allocator.dupe(u8, path);
             try seen.put(key, {});
@@ -1112,12 +1147,12 @@ test "GitCaptureCache hits on a second gather with unchanged working tree" {
         .handoff_summary = "",
     };
 
-    const first = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache);
+    const first = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null);
     freeBlocks(testing.allocator, first);
     try testing.expectEqual(@as(u64, 1), cache.misses);
     try testing.expectEqual(@as(u64, 0), cache.hits);
 
-    const second = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache);
+    const second = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null);
     freeBlocks(testing.allocator, second);
     try testing.expectEqual(@as(u64, 1), cache.misses);
     try testing.expectEqual(@as(u64, 1), cache.hits);

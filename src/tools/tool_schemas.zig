@@ -881,6 +881,90 @@ pub fn maxResultSizeForTool(tool_name: []const u8, global_default: usize) usize 
     return global_default;
 }
 
+/// Is `StructuredOutput` already in `schemas`?
+pub fn hasStructuredOutput(schemas: []const types.ToolSchema) bool {
+    for (schemas) |s| {
+        if (std.mem.eql(u8, s.name, structured_output_tool_name)) return true;
+    }
+    return false;
+}
+
+pub const structured_output_tool_name = "StructuredOutput";
+
+/// `schemas` plus the `StructuredOutput` tool, advertised EAGERLY with the
+/// caller's `--json-schema` as its input schema.
+///
+/// Documented (headless, "Get structured output"): `--json-schema` is
+/// delivered to the model as a tool it must call, and "the structured output
+/// [lands] in the structured_output field". zcode defines the tool and
+/// validates its payload, but left it in the DEFERRED set -- reachable only
+/// through a ToolSearch advisory -- so a `--json-schema` run advertised no
+/// `StructuredOutput` anywhere in its request. The model could not call the
+/// one tool it was required to call exactly once, every round failed the
+/// structured-output check, and the run burned its whole retry budget on
+/// byte-identical requests before exiting
+/// `error_max_structured_output_retries`. A tool the run REQUIRES cannot be
+/// one the model has to go looking for.
+///
+/// The tool's input schema is the caller's schema verbatim, which is both what
+/// the reference does and what makes the advertised contract match the one
+/// `tools/structured_output.validate` enforces; an empty/absent caller schema
+/// falls back to the builtin's permissive `{"type":"object"}`.
+///
+/// Returns a fresh list owned by the caller (free with `freeSchemas`);
+/// `schemas` is left untouched, so the caller frees it as before.
+pub fn withEagerStructuredOutput(
+    allocator: std.mem.Allocator,
+    schemas: []const types.ToolSchema,
+    caller_schema_json: []const u8,
+) ![]types.ToolSchema {
+    const template = blk: {
+        for (builtin_schemas) |s| {
+            if (std.mem.eql(u8, s.name, structured_output_tool_name)) break :blk s;
+        }
+        return error.StructuredOutputSchemaMissing;
+    };
+
+    var out = std.array_list.Managed(types.ToolSchema).init(allocator);
+    errdefer {
+        freeSchemas(allocator, out.toOwnedSlice() catch &.{});
+    }
+    try out.ensureUnusedCapacity(schemas.len + 1);
+    for (schemas) |s| try out.append(try dupeSchema(allocator, s));
+
+    var eager = template;
+    const trimmed = std.mem.trim(u8, caller_schema_json, " \t\r\n");
+    if (trimmed.len > 0) eager.json_schema = trimmed;
+    // Eager, not deferred: that is the whole point of this function.
+    eager.should_defer = false;
+    try out.append(try dupeSchema(allocator, eager));
+
+    return out.toOwnedSlice();
+}
+
+/// Deep-copy one schema with the exact field ownership `freeSchemas` expects.
+fn dupeSchema(allocator: std.mem.Allocator, s: types.ToolSchema) !types.ToolSchema {
+    const name = try allocator.dupe(u8, s.name);
+    errdefer allocator.free(name);
+    const description = try allocator.dupe(u8, s.description);
+    errdefer allocator.free(description);
+    const json_schema = try allocator.dupe(u8, s.json_schema);
+    errdefer allocator.free(json_schema);
+    const usage_hint = try allocator.dupe(u8, s.usage_hint);
+    errdefer allocator.free(usage_hint);
+    const search_hint = try allocator.dupe(u8, s.search_hint);
+    errdefer allocator.free(search_hint);
+    const output_schema = try allocator.dupe(u8, s.output_schema);
+    var copy = s;
+    copy.name = name;
+    copy.description = description;
+    copy.json_schema = json_schema;
+    copy.usage_hint = usage_hint;
+    copy.search_hint = search_hint;
+    copy.output_schema = output_schema;
+    return copy;
+}
+
 pub fn freeSchemas(
     allocator: std.mem.Allocator,
     schemas: []types.ToolSchema,
@@ -1001,6 +1085,55 @@ test "collectSchemas round-trips output_schema without leak" {
     // WebFetch is always-loaded (not deferred) and carries an output_schema, so
     // at least one collected schema must have a non-empty one.
     try testing.expect(saw_nonempty_output_schema);
+}
+
+test "bench-r1 headless-contract: --json-schema advertises StructuredOutput eagerly, with the caller's schema" {
+    // "Use `--output-format json` with `--json-schema` ... the structured
+    // output [goes] in the structured_output field", and the tool's own
+    // prompt says "You MUST call this tool exactly once". A run that REQUIRES
+    // a tool cannot leave it in the deferred set for the model to go looking
+    // for: zcode advertised 19 tools and none of them was StructuredOutput,
+    // so every round failed the structured-output check and the run burned
+    // its whole retry budget on byte-identical requests.
+    const alloc = testing.allocator;
+    const base = [_]types.ToolSchema{
+        .{ .name = "Read", .description = "d", .json_schema = "{}" },
+        .{ .name = "Bash", .description = "d", .json_schema = "{}" },
+    };
+    try testing.expect(!hasStructuredOutput(&base));
+
+    const caller_schema = "{\"type\":\"object\",\"required\":[\"functions\"]}";
+    const widened = try withEagerStructuredOutput(alloc, &base, caller_schema);
+    defer freeSchemas(alloc, widened);
+
+    try testing.expect(hasStructuredOutput(widened));
+    try testing.expectEqual(@as(usize, base.len + 1), widened.len);
+    // The pre-existing tools survive untouched, in order.
+    try testing.expectEqualStrings("Read", widened[0].name);
+    try testing.expectEqualStrings("Bash", widened[1].name);
+
+    const so = widened[widened.len - 1];
+    try testing.expectEqualStrings(structured_output_tool_name, so.name);
+    // The tool's INPUT schema is the caller's schema, so the advertised
+    // contract is the one the validator actually enforces.
+    try testing.expectEqualStrings(caller_schema, so.json_schema);
+    // Eager, not deferred -- that is the whole point.
+    //
+    // `isDeferredTool` is NOT asserted here, and still reports true for this
+    // copy: for a builtin it is keyed on the NAME
+    // (`!isAlwaysLoadedToolName`), not on the `should_defer` flag. Nothing on
+    // this path consults it -- `collectSchemas` applies that filter while
+    // building its list and the eager copy is appended afterwards, by
+    // `agent_runtime`'s per-round schema assembly -- so widening
+    // `isAlwaysLoadedToolName` would advertise StructuredOutput in every
+    // session instead of only the ones that asked for a schema.
+    try testing.expect(!so.should_defer);
+
+    // No caller schema: fall back to the builtin's permissive object shape
+    // rather than advertising an empty contract.
+    const permissive = try withEagerStructuredOutput(alloc, &base, "  ");
+    defer freeSchemas(alloc, permissive);
+    try testing.expectEqualStrings("{\"type\":\"object\"}", permissive[permissive.len - 1].json_schema);
 }
 
 test "StructuredOutput is present in the non-interactive tool set and absent in interactive" {

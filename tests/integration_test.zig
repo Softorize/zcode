@@ -106,6 +106,19 @@ fn expectExitZero(result: RunResult) !void {
     try testing.expectEqual(@as(u8, 0), result.exit_code);
 }
 
+// ── mock_scripted_approval_mode_note ──────────────────────────────────────
+//
+// Why several mock-scripted cases below pass `--approval-mode tiered-auto`.
+//
+// Those cases are about tool PARSING and the agent loop, not about
+// permissions: they script a tool call and then assert on what the loop did
+// with its result. A headless run now starts in the reference's Manual mode
+// (`core/config_parse.applyHeadlessManualDefault`) and denies a call that no
+// allow rule, flag or permission mode approves, so the legacy auto-approving
+// mode these cases were written against has to be asked for explicitly
+// instead of inherited from the built-in default. Spelling the flag out at
+// each site is also the honest record of what that case depends on.
+
 test "zcode version outputs version string" {
     const result = try runZcode(testing.allocator, &.{"version"});
     defer testing.allocator.free(result.stdout);
@@ -162,6 +175,9 @@ test "mock scripted schema wrapper executes real shell tool call" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "--sandbox",
         // This case verifies schema-wrapper parsing and shell execution. Keep
         // sandbox behavior out of scope so Linux CI does not depend on nested
@@ -220,6 +236,9 @@ test "mock scripted timed progress auto-continues with status check" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "--sandbox",
         "read-only",
         "exec",
@@ -411,6 +430,9 @@ test "mock scripted mutation requires verification before final response" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "exec",
         "--json",
         "implement the change in notes.txt and make sure it is verified before you stop",
@@ -464,6 +486,9 @@ test "mock scripted repeated reads trigger action-only stall guard" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "exec",
         "--json",
         "implement the requested change in output.txt",
@@ -526,6 +551,9 @@ test "mock scripted repeated next-step text after edit forces tool call" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "exec",
         "--json",
         "remove crypto-js and keep the lockfile consistent",
@@ -688,6 +716,9 @@ test "mock scripted bare shell prompt dispatches Bash before model" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "--sandbox",
         "danger-full-access",
         "exec",

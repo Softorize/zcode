@@ -68,6 +68,109 @@ pub const Scope = union(enum) {
     }
 };
 
+/// One entry of a reference tool-list flag value (`--allowedTools`,
+/// `--disallowedTools`, `--tools`), split on commas and whitespace -- except
+/// inside a rule's parenthesised content, where a separator is part of the
+/// content.
+///
+/// `Bash(npm run test:*)` is ONE entry. A plain `tokenizeAny(csv, ", ")`
+/// yields `Bash(npm`, `run` and `test:*)` instead, which is how
+/// `--allowedTools "Bash(mkdir:*)"` came to be read as a list naming a tool
+/// called `Bash` and nothing else, and how `Bash(git add, commit)` was read
+/// as two rules. Escapes are honoured (`permission_rule_string` escapes a
+/// literal paren as `\(`), so an escaped paren never opens or closes content.
+pub const ToolListIterator = struct {
+    rest: []const u8,
+
+    pub fn next(self: *ToolListIterator) ?[]const u8 {
+        var start: usize = 0;
+        while (start < self.rest.len and isToolListSeparator(self.rest[start])) : (start += 1) {}
+        if (start >= self.rest.len) {
+            self.rest = self.rest[self.rest.len..];
+            return null;
+        }
+        var i = start;
+        var depth: usize = 0;
+        while (i < self.rest.len) : (i += 1) {
+            const c = self.rest[i];
+            if (c == '\\') {
+                // Skip the escaped byte with it, so `\(` neither opens
+                // content nor terminates the entry.
+                i += 1;
+                continue;
+            }
+            if (c == '(') {
+                depth += 1;
+                continue;
+            }
+            if (c == ')') {
+                if (depth > 0) depth -= 1;
+                continue;
+            }
+            if (depth == 0 and isToolListSeparator(c)) break;
+        }
+        const end = @min(i, self.rest.len);
+        const entry = self.rest[start..end];
+        self.rest = self.rest[end..];
+        return entry;
+    }
+};
+
+fn isToolListSeparator(c: u8) bool {
+    return c == ',' or c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+pub fn toolListEntries(csv: []const u8) ToolListIterator {
+    return .{ .rest = csv };
+}
+
+/// The tool-name half of a tool-list entry: everything before the first
+/// unescaped `(`. `Bash(rm:*)` -> `Bash`, `Bash` -> `Bash`.
+pub fn toolListEntryName(entry: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < entry.len) : (i += 1) {
+        if (entry[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (entry[i] == '(') return std.mem.trim(u8, entry[0..i], " \t");
+    }
+    return std.mem.trim(u8, entry, " \t");
+}
+
+/// True when `entry` names a tool with NO parenthesised content.
+///
+/// This is the distinction that decides whether a `--disallowedTools` entry
+/// removes a tool from the advertised set or merely denies one call shape: a
+/// bare name "removes the matching tool from Claude's context", while
+/// `Bash(rm:*)` is a permission rule about one command and must leave the
+/// Bash tool advertised -- otherwise the model can never make the call the
+/// rule exists to refuse, and a run with only a scoped deny makes no tool
+/// call at all.
+pub fn toolListEntryIsBare(entry: []const u8) bool {
+    return toolListEntryName(entry).len == entry.len and
+        std.mem.indexOfScalar(u8, entry, '(') == null;
+}
+
+/// Does `csv` contain a BARE entry naming `tool_name` (case-insensitively)?
+pub fn toolListHasBareName(csv: []const u8, tool_name: []const u8) bool {
+    var it = toolListEntries(csv);
+    while (it.next()) |entry| {
+        if (!toolListEntryIsBare(entry)) continue;
+        if (std.ascii.eqlIgnoreCase(toolListEntryName(entry), tool_name)) return true;
+    }
+    return false;
+}
+
+/// Does `csv` name `tool_name` at all, bare or scoped?
+pub fn toolListNamesTool(csv: []const u8, tool_name: []const u8) bool {
+    var it = toolListEntries(csv);
+    while (it.next()) |entry| {
+        if (std.ascii.eqlIgnoreCase(toolListEntryName(entry), tool_name)) return true;
+    }
+    return false;
+}
+
 pub const Rule = struct {
     action: Action,
     scope: Scope,
@@ -284,6 +387,87 @@ pub const Store = struct {
             0,
             source_label,
         );
+    }
+
+    /// Layer `--allowedTools` / `--disallowedTools` into the store as real
+    /// permission rules (`cli_arg` scope, per `settings_sources`' own naming
+    /// for the runtime sources this file's `loadFromSettingsJson` deliberately
+    /// skips).
+    ///
+    /// Documented (cli-reference): `--allowedTools` is "a list of tools that
+    /// should be allowed without prompting the user for permission, in
+    /// addition to settings.json files" -- a PRE-APPROVAL, layered on top of
+    /// the settings rules, and `--disallowedTools` its mirror image. Neither
+    /// is a restriction of the advertised tool set; `--tools` is the flag that
+    /// narrows the surface, and zcode keeps it in a separate field.
+    ///
+    /// Before this existed the two flags reached the schema filter and nothing
+    /// else, which is both halves of the same bug: `--allowedTools
+    /// "Bash(mkdir:*)"` pre-approved nothing (the call was still denied in a
+    /// headless run) while *also* silently deleting every tool except Bash
+    /// from the request, and `--disallowedTools "Bash(rm:*)"` removed the
+    /// whole Bash tool instead of denying one command shape -- so
+    /// `--allowedTools Bash --disallowedTools "Bash(rm:*)"` advertised no
+    /// tools at all and the model never got a chance to make the call the
+    /// deny rule was written for.
+    ///
+    /// Deny is appended after allow for readability only: `decideForm` scans
+    /// by behavior class (deny, then ask, then allow), so a deny rule wins
+    /// whatever order the two lists went in.
+    pub fn loadFromCliToolFlags(
+        self: *Store,
+        allowed_csv: []const u8,
+        disallowed_csv: []const u8,
+    ) !void {
+        const lists = [_]struct { csv: []const u8, action: Action, label: []const u8 }{
+            .{ .csv = allowed_csv, .action = .allow, .label = "--allowedTools" },
+            .{ .csv = disallowed_csv, .action = .deny, .label = "--disallowedTools" },
+        };
+        for (lists) |list| {
+            var it = toolListEntries(list.csv);
+            while (it.next()) |entry| {
+                // A malformed entry is skipped, not fatal -- the same
+                // tolerance `loadSourceRules` gives a malformed settings.json
+                // entry. The flag parser in cli/args.zig has already reported
+                // anything it can detect syntactically.
+                self.addSettingsRule(list.action, .global, entry, "", list.label) catch continue;
+            }
+        }
+    }
+
+    /// Is `path` covered by a `Read` DENY rule?
+    ///
+    /// For the surfaces that put a file's BYTES in front of the model without
+    /// any tool call: the prompt-context assembler's auto-injection of files
+    /// a prompt mentions, and of files a recent tool outcome mentions
+    /// (`core/context.zig`). Documented (permissions): "Claude makes a
+    /// best-effort attempt to apply `Read(path)` deny rules to all built-in
+    /// tools that read files", and explicitly to "`@file` mentions in your
+    /// prompts and to the selection and open-file context that a connected
+    /// IDE shares with Claude".
+    ///
+    /// This is strictly worse than a missed tool gate when it is wrong: a
+    /// denied Read tool call at least produces a refusal the model can see,
+    /// whereas an auto-injected block hands over the bytes silently, in
+    /// EVERY request of the run, with no tool call to deny. `secret.txt`
+    /// named in the prompt reached the model twice under a
+    /// `deny: ["Read(./secret.txt)"]` rule.
+    ///
+    /// `path` should already be absolute (what both call sites resolve to);
+    /// `pathPatternMatches` handles the relative and basename rule forms
+    /// against it. Deny rules only -- an `ask` rule has nobody to ask on this
+    /// path, and an `allow` rule is not a reason to inject anything.
+    pub fn readDeniesPath(self: *const Store, cwd: []const u8, path: []const u8) bool {
+        for (self.rules.items) |*rule| {
+            if (rule.action != .deny) continue;
+            if (!scopeMatches(rule.scope, cwd)) continue;
+            if (!(std.mem.eql(u8, rule.tool, "Read") or std.mem.eql(u8, rule.tool, "*"))) continue;
+            // A bare `Read` (or `*`) deny rule denies reading anything.
+            if (rule.args_contains.len == 0) return true;
+            if (std.mem.eql(u8, rule.args_contains, "*")) return true;
+            if (pathPatternMatches(rule.args_contains, cwd, path)) return true;
+        }
+        return false;
     }
 
     pub fn saveToFile(self: *const Store, path: []const u8) !void {
@@ -642,7 +826,13 @@ pub const Store = struct {
 /// hooks-permissions-12: tools whose rule content is a file path (or glob over
 /// paths), mirroring the reference's `filePatternTools`. Content for any other
 /// tool is never tilde-expanded.
-const FILE_PATTERN_TOOLS = [_][]const u8{ "Read", "Write", "Edit", "Glob", "NotebookRead", "NotebookEdit", "Cd" };
+/// `MultiEdit` and `Grep` are in the list because `ruleToolCovers` now routes
+/// a path-scoped `Edit(...)` / `Read(...)` rule at calls to them -- "use
+/// `Edit(docs/**)` in place of `Write(docs/**)`" names "legacy `MultiEdit`"
+/// explicitly, and "use `Read(docs/**)` in place of `Grep(docs/**)`" names
+/// Grep. Without them `contentMatches` would treat the rule's content as free
+/// text for those calls and only ever match by blob substring.
+const FILE_PATTERN_TOOLS = [_][]const u8{ "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "NotebookRead", "NotebookEdit", "Cd" };
 
 fn isFilePatternTool(tool: []const u8) bool {
     for (FILE_PATTERN_TOOLS) |t| {
@@ -790,10 +980,71 @@ fn ruleMatches(
     form: ArgsForm,
 ) bool {
     if (!scopeMatches(rule.scope, cwd)) return false;
-    if (!toolMatches(rule.tool, tool)) return false;
+    if (!ruleToolCovers(rule, tool)) return false;
     if (rule.args_contains.len > 0 and
         !contentMatches(rule.action, tool, rule.args_contains, cwd, args, form)) return false;
     return true;
+}
+
+/// The built-in tools an `Edit(path)` rule governs.
+///
+/// Documented (permissions, "What `Read` and `Edit` rules cover"): "`Edit`
+/// rules apply to all built-in tools that edit files", and the companion
+/// paragraph names the substitution explicitly -- "**`Write`,
+/// `NotebookEdit`, or legacy `MultiEdit`**: use `Edit(docs/**)` in place of
+/// `Write(docs/**)`". So `Edit` is the ONE spelling that reaches the whole
+/// file-mutation family; there is no per-tool path rule for the others.
+const EDIT_FAMILY_CALLS = [_][]const u8{ "Edit", "Write", "MultiEdit", "NotebookEdit" };
+
+/// The built-in tools a `Read(path)` rule governs. Documented: "Claude makes
+/// a best-effort attempt to apply `Read(path)` deny rules to all built-in
+/// tools that read files like Grep and Glob", plus the companion "**`Glob` or
+/// `Grep`**: use `Read(docs/**)` in place of `Grep(docs/**)`".
+const READ_FAMILY_CALLS = [_][]const u8{ "Read", "NotebookRead", "Grep", "Glob" };
+
+/// The tools a `Read` DENY rule additionally reaches. Documented: "A `Read`
+/// deny rule also blocks the Edit and Write tools on the same path, including
+/// creating a new file there. NotebookEdit isn't covered, so add an `Edit`
+/// deny rule for paths no tool may change."
+///
+/// `NotebookEdit` is absent on purpose -- the sentence above says so in as
+/// many words, and silently covering it would make the documented advice to
+/// add a separate `Edit` rule read as superfluous.
+const READ_DENY_ALSO_BLOCKS = [_][]const u8{ "Edit", "Write", "MultiEdit" };
+
+fn inList(list: []const []const u8, tool: []const u8) bool {
+    for (list) |t| {
+        if (std.mem.eql(u8, t, tool)) return true;
+    }
+    return false;
+}
+
+/// Does `rule` govern a call to `tool`?
+///
+/// Exact (and MCP-glob) tool equality first -- `toolMatches` -- then the two
+/// documented file-tool FAMILIES. The family expansion is deliberately
+/// restricted to rules that carry path content: a BARE tool name is
+/// documented as "match all uses of a tool" for that one tool ("To match
+/// every use of one of these tools regardless of path, write only the tool
+/// name"), so `allow: ["Edit"]` must not also hand out `Write`, and
+/// `allow: ["Write"]` must keep meaning Write.
+///
+/// The read->write cascade is asymmetric on purpose, and this is the whole
+/// safety argument for the function: an `allow: ["Read(x)"]` rule never
+/// authorizes WRITING `x` (widening an allow rule is the one direction a
+/// permission gate may never drift), while a `deny: ["Read(x)"]` rule blocks
+/// every tool that could change `x`. Without that cascade,
+/// `deny: ["Read(secret/**)"]` plus `allow: ["Write"]` let `Write` create
+/// `secret/leak.txt`.
+fn ruleToolCovers(rule: *const Rule, tool: []const u8) bool {
+    if (toolMatches(rule.tool, tool)) return true;
+    if (rule.args_contains.len == 0) return false;
+    if (std.mem.eql(u8, rule.tool, "Edit")) return inList(&EDIT_FAMILY_CALLS, tool);
+    if (std.mem.eql(u8, rule.tool, "Read")) {
+        if (inList(&READ_FAMILY_CALLS, tool)) return true;
+        return rule.action == .deny and inList(&READ_DENY_ALSO_BLOCKS, tool);
+    }
+    return false;
 }
 
 /// What the `args` string handed to the gate actually IS. The two encodings
@@ -2950,4 +3201,200 @@ test "config-layout-13: readAdditionalDirectoriesFromSettings is empty with no c
     const dirs = try readAdditionalDirectoriesFromSettings(testing.allocator, home, null);
     defer testing.allocator.free(dirs);
     try testing.expectEqual(@as(usize, 0), dirs.len);
+}
+
+// ── bench-r1 headless-contract ────────────────────────────────────────────
+
+/// Serialized args in the JSON form the gate accepts, for a file tool.
+fn pathArgsJson(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{{\"file_path\":\"{s}\"}}", .{path});
+}
+
+test "bench-r1: an Edit(path) rule governs the whole file-mutation family" {
+    // "`Edit` rules apply to all built-in tools that edit files", and
+    // "**Write, NotebookEdit, or legacy MultiEdit**: use `Edit(docs/**)` in
+    // place of `Write(docs/**)`."
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Edit", "./config/**", "", 0, "test");
+
+    const blocked = try pathArgsJson(alloc, "/ws/config/app.json");
+    defer alloc.free(blocked);
+    const elsewhere = try pathArgsJson(alloc, "/ws/notes/ok.txt");
+    defer alloc.free(elsewhere);
+
+    // Write, MultiEdit and NotebookEdit are all reached by the Edit rule.
+    for ([_][]const u8{ "Edit", "Write", "MultiEdit", "NotebookEdit" }) |tool| {
+        const decided = store.decide("/ws", tool, blocked);
+        try testing.expect(decided != null);
+        try testing.expectEqual(Action.deny, decided.?.action);
+    }
+    // A path the rule does not cover is untouched, for every one of them.
+    for ([_][]const u8{ "Edit", "Write", "MultiEdit", "NotebookEdit" }) |tool| {
+        try testing.expect(store.decide("/ws", tool, elsewhere) == null);
+    }
+    // And the rule does not leak onto unrelated tools.
+    try testing.expect(store.decide("/ws", "Bash", blocked) == null);
+    try testing.expect(store.decide("/ws", "Read", blocked) == null);
+}
+
+test "bench-r1: a Read deny rule also blocks Write/Edit, but a Read ALLOW rule does not" {
+    // "A `Read` deny rule also blocks the Edit and Write tools on the same
+    // path, including creating a new file there. NotebookEdit isn't covered."
+    //
+    // The asymmetry is the safety argument: widening a DENY is safe, widening
+    // an ALLOW is the one direction a permission gate may never drift.
+    const alloc = testing.allocator;
+    const args = try pathArgsJson(alloc, "/ws/secret/leak.txt");
+    defer alloc.free(args);
+
+    {
+        var deny_store = Store.init(alloc);
+        defer deny_store.deinit();
+        try deny_store.addRule(.deny, .global, "Read", "secret/**", "", 0, "test");
+        // A broad Write allow must not survive it -- deny wins by class.
+        try deny_store.addRule(.allow, .global, "Write", "", "", 0, "test");
+
+        for ([_][]const u8{ "Read", "Write", "Edit", "MultiEdit" }) |tool| {
+            const decided = deny_store.decide("/ws", tool, args);
+            try testing.expect(decided != null);
+            try testing.expectEqual(Action.deny, decided.?.action);
+        }
+        // Documented exclusion: NotebookEdit is NOT covered by a Read rule.
+        // The broad Write allow does not name it either, so nothing matches.
+        try testing.expect(deny_store.decide("/ws", "NotebookEdit", args) == null);
+    }
+
+    {
+        var allow_store = Store.init(alloc);
+        defer allow_store.deinit();
+        try allow_store.addRule(.allow, .global, "Read", "secret/**", "", 0, "test");
+        // Reading is permitted...
+        const read_decided = allow_store.decide("/ws", "Read", args);
+        try testing.expect(read_decided != null);
+        try testing.expectEqual(Action.allow, read_decided.?.action);
+        // ...but WRITING there is not something a Read allow rule grants.
+        try testing.expect(allow_store.decide("/ws", "Write", args) == null);
+        try testing.expect(allow_store.decide("/ws", "Edit", args) == null);
+    }
+}
+
+test "bench-r1: a BARE tool-name rule still means exactly that tool" {
+    // "To match every use of one of these tools regardless of path, write
+    // only the tool name." The family expansion must not turn
+    // `allow: ["Edit"]` into `allow: ["Write"]` as well.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addRule(.allow, .global, "Edit", "", "", 0, "test");
+
+    const args = try pathArgsJson(alloc, "/ws/a.txt");
+    defer alloc.free(args);
+
+    const edit = store.decide("/ws", "Edit", args);
+    try testing.expect(edit != null);
+    try testing.expectEqual(Action.allow, edit.?.action);
+    try testing.expect(store.decide("/ws", "Write", args) == null);
+    try testing.expect(store.decide("/ws", "NotebookEdit", args) == null);
+}
+
+test "bench-r1: readDeniesPath covers the context assembler's auto-injection" {
+    // A `Read` deny rule has to cover the surfaces that put a file's BYTES in
+    // front of the model with no tool call at all -- the prompt-referenced
+    // and tool-referenced file blocks `core/context.zig` assembles. Leaking
+    // there is worse than a missed gate: there is no refusal for the model to
+    // see and no tool call for anything to deny.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Read", "./secret.txt", "", 0, "test");
+    try store.addRule(.allow, .global, "Read", "", "", 0, "test");
+
+    try testing.expect(store.readDeniesPath("/ws", "/ws/secret.txt"));
+    try testing.expect(!store.readDeniesPath("/ws", "/ws/public.txt"));
+
+    // A bare `Read` deny denies every path.
+    var bare = Store.init(alloc);
+    defer bare.deinit();
+    try bare.addRule(.deny, .global, "Read", "", "", 0, "test");
+    try testing.expect(bare.readDeniesPath("/ws", "/ws/anything.txt"));
+
+    // An allow rule is never a reason to inject.
+    var allow_only = Store.init(alloc);
+    defer allow_only.deinit();
+    try allow_only.addRule(.allow, .global, "Read", "./secret.txt", "", 0, "test");
+    try testing.expect(!allow_only.readDeniesPath("/ws", "/ws/secret.txt"));
+}
+
+test "bench-r1: a tool-list flag value splits on separators OUTSIDE parentheses" {
+    // `--allowedTools "Bash(npm run test:*)"` is ONE entry. A plain
+    // `tokenizeAny(", ")` split produced `Bash(npm`, `run`, `test:*)`.
+    var it = toolListEntries("Bash(npm run test:*), Read Write(./a b.txt)");
+    try testing.expectEqualStrings("Bash(npm run test:*)", it.next().?);
+    try testing.expectEqualStrings("Read", it.next().?);
+    try testing.expectEqualStrings("Write(./a b.txt)", it.next().?);
+    try testing.expect(it.next() == null);
+
+    // An escaped paren neither opens content nor ends the entry.
+    var esc = toolListEntries("Bash(python -c \\(1\\)) Read");
+    try testing.expectEqualStrings("Bash(python -c \\(1\\))", esc.next().?);
+    try testing.expectEqualStrings("Read", esc.next().?);
+    try testing.expect(esc.next() == null);
+
+    // Empty and separator-only values yield nothing.
+    var empty = toolListEntries("  , ,\t");
+    try testing.expect(empty.next() == null);
+}
+
+test "bench-r1: bare vs scoped tool-list entries are distinguished" {
+    try testing.expect(toolListEntryIsBare("Bash"));
+    try testing.expect(!toolListEntryIsBare("Bash(rm:*)"));
+    try testing.expectEqualStrings("Bash", toolListEntryName("Bash(rm:*)"));
+    try testing.expectEqualStrings("Bash", toolListEntryName("Bash"));
+
+    // This is the distinction that decides whether a tool is REMOVED from the
+    // advertised set or merely has one call shape denied: with
+    // `--disallowedTools "Bash(rm:*)"` the Bash tool must stay advertised, or
+    // the model can never make the call the rule exists to refuse.
+    try testing.expect(!toolListHasBareName("Bash(rm:*)", "Bash"));
+    try testing.expect(toolListHasBareName("Bash", "Bash"));
+    try testing.expect(toolListHasBareName("Read, Bash, Write", "bash"));
+    // "names the tool at all" is the looser question, still answerable.
+    try testing.expect(toolListNamesTool("Bash(rm:*)", "Bash"));
+    try testing.expect(!toolListNamesTool("Bash(rm:*)", "Read"));
+}
+
+test "bench-r1: --allowedTools/--disallowedTools become real permission rules" {
+    // "`--allowedTools`: a list of tools that should be allowed without
+    // prompting the user for permission, IN ADDITION to settings.json files."
+    // Before this, both flags reached the schema filter and nothing else, so
+    // `--allowedTools "Bash(mkdir:*)"` pre-approved nothing.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.loadFromCliToolFlags("Bash(mkdir:*)", "Bash(rm:*)");
+
+    const mkdir = store.decideRawCommand("/ws", "Bash", "mkdir allowed-dir");
+    try testing.expect(mkdir != null);
+    try testing.expectEqual(Action.allow, mkdir.?.action);
+
+    // And the deny half wins for the command it names, even though the allow
+    // list is the broader of the two.
+    var both = Store.init(alloc);
+    defer both.deinit();
+    try both.loadFromCliToolFlags("Bash", "Bash(rm:*)");
+    const rm = both.decideRawCommand("/ws", "Bash", "rm -f seed.txt");
+    try testing.expect(rm != null);
+    try testing.expectEqual(Action.deny, rm.?.action);
+    // A different command is still covered by the bare allow.
+    const ls = both.decideRawCommand("/ws", "Bash", "ls");
+    try testing.expect(ls != null);
+    try testing.expectEqual(Action.allow, ls.?.action);
+
+    // Empty flag values add nothing.
+    var none = Store.init(alloc);
+    defer none.deinit();
+    try none.loadFromCliToolFlags("", "");
+    try testing.expectEqual(@as(usize, 0), none.rules.items.len);
 }

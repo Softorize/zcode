@@ -110,6 +110,30 @@ pub fn validatePromptSuggestionsGate(print: bool, format: OutputFormat, prompt_s
     }
 }
 
+/// `--include-partial-messages` is only meaningful in stream-json output: the
+/// flag's whole job is to emit extra `stream_event` lines, and a
+/// `stream_event` line interleaved into `--output-format json` would break
+/// that format's single-JSON-object contract.
+///
+/// The CLI flag table states the requirement outright ("Requires --print and
+/// --output-format stream-json"), and the headless page states when it must
+/// be enforced: "If you pass an invalid flag, Claude Code reports the error
+/// to stderr before the run starts." zcode accepted the combination silently
+/// instead -- the run made its model request, printed a normal `json`
+/// envelope and exited 0, so the one thing the flag was asked for (partial
+/// messages) was the one thing that did not happen, and nothing said so.
+/// Refusing BEFORE any request is what makes the failure visible rather than
+/// just unhelpful, and it is the same shape as the three gates above.
+pub fn validatePartialMessagesGate(print: bool, format: OutputFormat, include_partial_messages: bool) error{PartialMessagesRequiresStreamJson}!void {
+    if (include_partial_messages and !(print and format == .stream_json)) {
+        std_io.stderrWriter().print(
+            "Error: --include-partial-messages requires --print and --output-format=stream-json.\n",
+            .{},
+        ) catch {};
+        return error.PartialMessagesRequiresStreamJson;
+    }
+}
+
 /// cli-headless-03: `--permission-prompt-tool <mcp__server__tool>` names an
 /// EXTERNAL authorizer that must gate every tool call. It is honored on the
 /// SDK-transport headless paths (`--output-format json|stream-json`, or
@@ -211,6 +235,13 @@ pub const Result = struct {
     duration_api_ms: i64 = 0,
     /// Why the turn stopped (e.g. "end_turn", "max_turns"). Empty -> omitted.
     stop_reason: []const u8 = "",
+    /// HTTP status of the API failure that ended the run, when one did.
+    /// Null -> the `api_error_status` key is omitted, which is what a run
+    /// that never hit an API error should say. A documented
+    /// SDKResultMessage field, and the only machine-readable answer to "is
+    /// retrying worth anything?" -- a 429 or 529 says yes, a 400 or 401
+    /// says no.
+    api_error_status: ?u16 = null,
     /// Structured-output payload as raw JSON (from --json-schema), or empty.
     structured_output_json: []const u8 = "",
     /// A fresh UUIDv4 minted per result line (headless-sdk-05). Every reference
@@ -298,13 +329,24 @@ pub fn serializeResult(
         try w.writeAll(result.structured_output_json);
     }
 
-    // On success carry the assistant text under `result`; on error carry it
-    // under `error` (matching SDKResultErrorSchema's free-text field).
+    if (result.api_error_status) |status| {
+        try w.print(",\"api_error_status\":{d}", .{status});
+    }
+
+    // `result` is emitted on EVERY outcome, and an error subtype additionally
+    // repeats the text under `error`.
+    //
+    // Documented (headless): "When a failure happens inside the run, such as
+    // missing authentication, Claude Code prints the failure as the result on
+    // stdout." Emitting only `error` on the failure arm meant the field every
+    // consumer reads to find out what happened was absent exactly when
+    // something had happened -- a script doing `jq -r .result` got `null` for
+    // a failed run and the real message was on stderr, outside the JSON
+    // contract. `error` stays because SDKResultErrorSchema names it.
+    try w.writeAll(",\"result\":");
+    try writeJsonString(w, result.result_text);
     if (result.subtype.isError()) {
         try w.writeAll(",\"error\":");
-        try writeJsonString(w, result.result_text);
-    } else {
-        try w.writeAll(",\"result\":");
         try writeJsonString(w, result.result_text);
     }
 
@@ -1071,7 +1113,38 @@ test "serializeResult: error subtype sets is_error and carries error text" {
     try testing.expectEqualStrings("error_max_turns", obj.get("subtype").?.string);
     try testing.expectEqual(true, obj.get("is_error").?.bool);
     try testing.expectEqualStrings("turn budget exhausted", obj.get("error").?.string);
-    try testing.expect(obj.get("result") == null);
+    // `result` is present on the failure arm too, and carries the same text.
+    //
+    // This assertion used to read `obj.get("result") == null`. That was the
+    // wrong contract: the headless docs say "when a failure happens inside
+    // the run ... Claude Code prints the failure as the result on stdout", so
+    // omitting `result` hid the failure from the one field every consumer
+    // reads -- `jq -r .result` returned `null` for a failed run and the real
+    // message was only on stderr, outside the JSON contract.
+    try testing.expectEqualStrings("turn budget exhausted", obj.get("result").?.string);
+    // No API error here, so the status key stays absent.
+    try testing.expect(obj.get("api_error_status") == null);
+}
+
+test "bench-r1 headless-contract: api_error_status rides on the result envelope" {
+    const allocator = testing.allocator;
+    const result = Result{
+        .subtype = .error_during_execution,
+        .result_text = "Model error: BadRequest\n\nAPI said: the scripted API refuses this request",
+        .api_error_status = 400,
+    };
+    const line = try serializeResult(allocator, result, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqual(true, obj.get("is_error").?.bool);
+    try testing.expectEqual(@as(i64, 400), obj.get("api_error_status").?.integer);
+    // The provider's own message reaches the consumer through `result`, not
+    // just stderr -- a 400 and a 429 call for different handling, and the
+    // status is the only machine-readable way to tell them apart.
+    try testing.expect(std.mem.indexOf(u8, obj.get("result").?.string, "refuses this request") != null);
 }
 
 test "serializeResult: permission_denials array carries entries" {
@@ -1341,6 +1414,23 @@ test "headless-sdk-14: validateForwardSubagentTextGate requires --print and stre
     try testing.expectError(error.ForwardSubagentTextRequiresStreamJson, validateForwardSubagentTextGate(false, .stream_json, true));
     // On, wrong output format -> rejected.
     try testing.expectError(error.ForwardSubagentTextRequiresStreamJson, validateForwardSubagentTextGate(true, .json, true));
+}
+
+test "bench-r1 headless-contract: validatePartialMessagesGate requires --print and stream-json" {
+    // The flag table says --include-partial-messages "Requires --print and
+    // --output-format stream-json", and the headless page says an invalid
+    // flag is reported "to stderr before the run starts". zcode accepted the
+    // combination silently: the run made its request, printed a normal `json`
+    // envelope and exited 0, so the partial messages the caller asked for
+    // were the one thing that did not happen and nothing said so.
+    try validatePartialMessagesGate(true, .stream_json, true);
+    // Absent flag: never a usage error, whatever the format.
+    try validatePartialMessagesGate(true, .json, false);
+    try validatePartialMessagesGate(false, .text, false);
+    // Present but unusable: refused before any request.
+    try testing.expectError(error.PartialMessagesRequiresStreamJson, validatePartialMessagesGate(true, .json, true));
+    try testing.expectError(error.PartialMessagesRequiresStreamJson, validatePartialMessagesGate(true, .text, true));
+    try testing.expectError(error.PartialMessagesRequiresStreamJson, validatePartialMessagesGate(false, .stream_json, true));
 }
 
 test "headless-sdk-15: validatePromptSuggestionsGate requires --print and stream-json" {

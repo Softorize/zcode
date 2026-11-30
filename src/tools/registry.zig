@@ -14,6 +14,8 @@ pub const dispatch = tool_dispatch.dispatch;
 pub const builtinSchemas = tool_schemas.builtinSchemas;
 pub const collectSchemas = tool_schemas.collectSchemas;
 pub const freeSchemas = tool_schemas.freeSchemas;
+pub const hasStructuredOutput = tool_schemas.hasStructuredOutput;
+pub const withEagerStructuredOutput = tool_schemas.withEagerStructuredOutput;
 pub const maxResultSizeForTool = tool_schemas.maxResultSizeForTool;
 pub const getArg = arg_parse.getArg;
 

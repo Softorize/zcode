@@ -1,6 +1,13 @@
 //! Converts zcode's internal tool-args mini-format into a JSON object, for
 //! embedding in SDK wire messages (`tool_use.input`, `can_use_tool.input`,
-//! `result.permission_denials[].tool_input`) that require a real JSON value.
+//! `result.permission_denials[].tool_input`) that require a real JSON value,
+//! and for the one TOOL whose arguments ARE a JSON document in their own
+//! right (`StructuredOutput`).
+//!
+//! Lives in `core/` rather than `sdk/` for that second caller: the kv format
+//! is a core concern (`core/parse_json.zig` creates it, `core/arg_parse.zig`
+//! reads it), so the inverse belongs beside them and not inside one
+//! particular consumer.
 //!
 //! `ToolCall`/`ToolTrace.args` is deliberately NEVER JSON internally: when a
 //! provider's native tool call carries JSON input, `core/parse_json.zig`
@@ -22,7 +29,7 @@
 //! whole line.
 
 const std = @import("std");
-const std_io = @import("../core/std_io.zig");
+const std_io = @import("std_io.zig");
 
 /// True when `bytes` parses as a JSON object -- the rare case where `args` is
 /// already JSON (e.g. an empty/placeholder value some path already stores as

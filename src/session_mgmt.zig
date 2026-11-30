@@ -642,6 +642,7 @@ pub fn runHeadlessResult(
         .usage = usage,
         .model = try allocator.dupe(u8, runtime.active_model),
         .stop_reason = stop_reason,
+        .api_error_status = result.api_error_status,
         // cli-headless-08: the model's own validated structured payload, not
         // the caller's `--json-schema` echoed back under the output key.
         .structured_output_json = try sdk_headless.structuredOutputFor(allocator, caps.json_schema, result.final_text),
@@ -734,6 +735,7 @@ pub fn runHeadlessResumeResult(
         .usage = usage,
         .model = try allocator.dupe(u8, runtime.active_model),
         .stop_reason = seeded.stop_reason,
+        .api_error_status = result.api_error_status,
         .structured_output_json = "",
     };
 }

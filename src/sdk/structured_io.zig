@@ -32,7 +32,7 @@ const types = @import("../core/types.zig");
 const control = @import("control.zig");
 const env = @import("../core/env.zig");
 const output = @import("output.zig");
-const args_json = @import("args_json.zig");
+const args_json = @import("../core/args_json.zig");
 
 /// The two `--input-format` choices. `stream_json` is spelled with an
 /// underscore in Zig but parses from / renders to the hyphenated wire token

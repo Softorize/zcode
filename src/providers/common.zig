@@ -148,6 +148,29 @@ pub fn lastErrorBody() []const u8 {
     return last_error_body;
 }
 
+/// HTTP status of the most recent error response, stashed alongside the body
+/// for the same reason the body is: the mapped Zig error (`error.BadRequest`,
+/// `error.CircuitBreakerOpen`, ...) cannot carry it, and by the time the retry
+/// stack gives up the status is the only thing that says WHICH failure the run
+/// died of. The SDK result envelope's documented `api_error_status` field is
+/// built from this; without it a headless run reported a bare
+/// `error_during_execution` and left the "HTTP 400" on stderr only, where no
+/// JSON consumer sees it. 0 means "no HTTP error captured this request".
+var last_error_status: u16 = 0;
+
+fn setLastErrorStatus(status: u16) void {
+    last_error_status = status;
+}
+
+pub fn lastErrorStatus() u16 {
+    return last_error_status;
+}
+
+/// Test-only seam, paired with `setLastErrorBodyForTest`.
+pub fn setLastErrorStatusForTest(status: u16) void {
+    setLastErrorStatus(status);
+}
+
 /// Test-only seam: stash an error body as if a real HTTP error had set it, so
 /// fake-adapter tests in agent_history.zig can exercise the body-driven retry
 /// paths (reactive compaction sizing, max_tokens overflow parse) without a live
@@ -163,6 +186,7 @@ fn clearLastErrorBody() void {
     }
     last_error_body = "";
     last_error_body_alloc = null;
+    last_error_status = 0;
 }
 
 /// Free the process-lifetime error-response stashes at shutdown. beginNewRequest
@@ -840,6 +864,7 @@ pub fn callHttpWithHeadersAndPolicy(
         // token gap (Task 7.5). Best-effort: an OOM here leaves the body empty,
         // and the retry falls back to a default reduction window.
         setLastErrorBody(allocator, sanitized);
+        setLastErrorStatus(parsed.status_code);
         noteAuthFailure(parsed.status_code);
         const mapped = mapHttpStatusError(parsed.status_code, sanitized);
         allocator.free(payload);
@@ -1137,6 +1162,7 @@ pub fn callHttpStreamingWithPolicy(
             // x-should-retry, body for the reactive-compaction token gap.
             setLastResponseHeaders(allocator, readAndParseHeaderDump(allocator, header_dump_path));
             setLastErrorBody(allocator, sanitized);
+            setLastErrorStatus(e.status_code);
             noteAuthFailure(e.status_code);
             return mapHttpStatusError(e.status_code, sanitized);
         },

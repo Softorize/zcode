@@ -1648,6 +1648,17 @@ fn dispatch(
         return;
     }
 
+    // Documented `cat file | claude -p '...'` support: a headless run folds
+    // piped stdin into its prompt. Done here, once, ahead of EVERY headless
+    // path (the SDK transports, the legacy text one-shot and `exec`) so no
+    // single path can forget it, and before the first model request so the
+    // piped bytes are in the prompt the model actually sees. A no-op on a
+    // TTY, under `--input-format stream-json` (stdin is the control stream
+    // there), and for the interactive REPL. The merged prompt lives for the
+    // rest of the process, like the parsed prompt it replaces.
+    const merged_prompt = try cli.mergePipedStdinIntoPrompt(allocator, opts);
+    defer if (merged_prompt) |p| allocator.free(p);
+
     switch (opts.command) {
         .version => {
             try stdout.print("zcode {s}\n", .{build_options.app_version});
@@ -2627,6 +2638,20 @@ fn runHeadlessDispatch(
         transport.output_format,
         transport.input_format == .stream_json,
         opts.permission_prompt_tool,
+    ) catch {
+        std.process.exit(2);
+    };
+    // Checked here, ahead of the `isSdkShaped` early return, so
+    // `--print --output-format text --include-partial-messages` is refused
+    // too rather than quietly falling back to the legacy text path with the
+    // flag ignored. The documented contract is that an invalid flag
+    // combination is reported "before the run starts", so this must happen
+    // before any model request -- which is why it is not deferred to the
+    // place that would actually have emitted the stream events.
+    sdk_output.validatePartialMessagesGate(
+        opts.print or opts.headless,
+        transport.output_format,
+        opts.include_partial_messages,
     ) catch {
         std.process.exit(2);
     };

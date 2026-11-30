@@ -59,7 +59,7 @@ const plugins_mod = @import("../core/plugins.zig");
 const permission_decision_mod = @import("../core/permission_decision.zig");
 const approval_mod = @import("../core/approval.zig");
 const env_mod = @import("../core/env.zig");
-const args_json = @import("args_json.zig");
+const args_json = @import("../core/args_json.zig");
 const skills_mod = @import("../core/skills.zig");
 
 const agent_runtime = @import("../agent_runtime.zig");
@@ -956,6 +956,7 @@ fn runTurn(
             .usage = usage,
             .model = try allocator.dupe(u8, runtime.active_model),
             .stop_reason = stop_reason,
+            .api_error_status = result.api_error_status,
             // cli-headless-08: the model's own validated payload, not the
             // caller's schema echoed back.
             .structured_output_json = try structuredOutputFor(allocator, rc.caps.json_schema, result.final_text),
@@ -2094,6 +2095,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 .final_thinking = self.last_thinking,
                 .model = runtime.active_model,
                 .stop_reason = stop_reason,
+                .api_error_status = tr.api_error_status,
                 .structured_output_json = "",
                 .uuid = self.last_result_uuid,
             };
@@ -3050,10 +3052,14 @@ test "cli-headless-01: LIVE a hard provider failure emits an error result, not s
     const obj = parsed.value.object;
     try testing.expectEqualStrings("error_during_execution", obj.get("subtype").?.string);
     try testing.expectEqual(true, obj.get("is_error").?.bool);
-    // On an error the text moves to `error`; there is no `result` to mistake
-    // for an assistant answer.
-    try testing.expect(obj.get("result") == null);
+    // The failure is reported under BOTH keys: `error` for
+    // SDKResultErrorSchema, and `result` because the headless docs say
+    // "Claude Code prints the failure as the result on stdout". `is_error`
+    // and `subtype` above are what stop a consumer mistaking it for an
+    // assistant answer -- an absent `result` just hid the message from
+    // everything that reads that field.
     try testing.expect(std.mem.indexOf(u8, obj.get("error").?.string, "Model error: MissingApiKey") != null);
+    try testing.expect(std.mem.indexOf(u8, obj.get("result").?.string, "Model error: MissingApiKey") != null);
 }
 
 /// cli-headless-03: a stub external authorizer standing in for a real
