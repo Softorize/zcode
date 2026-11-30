@@ -4287,12 +4287,8 @@ pub const AgentRuntime = struct {
         self.recordInvokedSkill(spec.name); // compaction-survival memory
 
         // Session-scoped auto-allow of the skill's declared tools (ADR: matches
-        // Claude Code's alwaysAllowRules intent; reuses session_approved_tools).
-        for (spec.allowed_tools) |tool| {
-            if (self.session_approved_tools.contains(tool)) continue;
-            const key = self.allocator.dupe(u8, tool) catch continue;
-            self.session_approved_tools.put(key, {}) catch self.allocator.free(key);
-        }
+        // Claude Code's alwaysAllowRules intent).
+        self.grantSessionAllowedTools(spec.allowed_tools);
 
         var timer = clock.Timer.start() catch null;
         const fork = spec.context == .fork and self.depth < 3; // depth guard
@@ -6376,7 +6372,7 @@ pub const AgentRuntime = struct {
     /// owned reason. A no-op (returns `.{}`) under test or when nothing ran.
     pub fn fireLifecycleHook(self: *AgentRuntime, ctx: hooks_mod.HookContext) LifecycleOutcome {
         if (!hooksLiveEnabled()) return .{};
-        var result = hooks_mod.runEvent(self.allocator, ctx) catch return .{};
+        var result = hooks_mod.runEvent(self.allocator, self.withSessionFields(ctx)) catch return .{};
         defer result.deinit(self.allocator);
 
         // Inject additionalContext (or the configured hook's stdout, when it
@@ -6393,6 +6389,74 @@ pub const AgentRuntime = struct {
             break :blk null;
         };
         return .{ .blocked = result.blocked, .reason = reason };
+    }
+
+    /// Grant a slash command's or skill's `allowed-tools` for this session.
+    ///
+    /// The docs describe `allowed-tools` as "the tools Claude may use without
+    /// asking during the turn that invoked the command" -- a grant, never a
+    /// restriction (the narrowing half is `disallowed-tools`, handled by
+    /// `setActiveSkillRestriction`).
+    ///
+    /// Two grants, because `allowed-tools` entries come in two shapes:
+    ///
+    ///   * `Bash(touch:*)` -- the settings.json rule-string grammar. It has to
+    ///     go through the permission-rule store, parsed by the SAME grammar a
+    ///     settings file would use, or the identical line means two different
+    ///     things depending on where it was written. This was the half that was
+    ///     missing: the old code put the whole string into
+    ///     `session_approved_tools`, which is keyed on a bare tool name, so a
+    ///     parenthesised entry matched nothing at all and a skill that declared
+    ///     `Bash(touch *)` still had its first `touch` refused.
+    ///   * `Bash` / `Write` -- a bare tool name, which is also a legal rule
+    ///     string, but is additionally recorded in `session_approved_tools` so
+    ///     the blanket-grant fast path upstream of the rule engine sees it too.
+    ///
+    /// Best-effort by construction: a malformed entry (one the rule grammar
+    /// rejects) is skipped rather than failing the invocation, exactly as a
+    /// malformed rule in a settings file is.
+    pub fn grantSessionAllowedTools(self: *AgentRuntime, tools: []const []const u8) void {
+        for (tools) |raw| {
+            const tool = std.mem.trim(u8, raw, " \t\r\n");
+            if (tool.len == 0) continue;
+
+            self.permission_rules.addRuleString(
+                .allow,
+                .global,
+                tool,
+                "",
+                "command allowed-tools",
+            ) catch {};
+
+            if (std.mem.indexOfScalar(u8, tool, '(') == null) {
+                if (self.session_approved_tools.contains(tool)) continue;
+                const key = self.allocator.dupe(u8, tool) catch continue;
+                self.session_approved_tools.put(key, {}) catch self.allocator.free(key);
+            }
+        }
+    }
+
+    /// Fill in the session-identifying fields the hooks contract puts on EVERY
+    /// hook invocation -- `session_id`, `transcript_path`, `permission_mode`,
+    /// `agent_id`, `prompt_id` -- for a caller that only supplied the event and
+    /// its own discriminating field.
+    ///
+    /// The tool-event call sites in `agent_tools` have always passed these
+    /// through explicitly; the ~20 lifecycle call sites that funnel through
+    /// `fireLifecycleHook` never did, so a SessionStart / UserPromptSubmit /
+    /// SessionEnd payload reached the hook with no `session_id` at all, even
+    /// though the docs list it as always present and a hook that correlates its
+    /// log lines by session has nothing else to key on. Filling them in one
+    /// place -- here, at the single funnel -- is what keeps the next lifecycle
+    /// event from forgetting again. An explicitly-set field is respected, so a
+    /// caller with a better answer (a sub-agent's own id, say) still wins.
+    fn withSessionFields(self: *AgentRuntime, ctx: hooks_mod.HookContext) hooks_mod.HookContext {
+        var out = ctx;
+        if (out.session_id.len == 0) out.session_id = self.session_id;
+        if (out.transcript_path.len == 0) out.transcript_path = self.transcript_path;
+        if (out.prompt_id.len == 0) out.prompt_id = self.promptId();
+        if (out.agent_id.len == 0) out.agent_id = self.agentId();
+        return out;
     }
 
     /// Fire SessionStart exactly once, lazily, on the first turn. The
@@ -9073,4 +9137,49 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 comptime {
     _ = agent_tools;
     _ = agent_history;
+}
+
+test "grantSessionAllowedTools adds a rule-shaped allowed-tools entry to the permission store" {
+    // `allowed-tools: Bash(touch:*)` used to be stuffed whole into
+    // `session_approved_tools`, which is keyed on a BARE tool name -- so a
+    // parenthesised entry matched nothing and the grant was inert. It has to be
+    // parsed by the same rule-string grammar a settings.json entry would be.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    h.runtime.grantSessionAllowedTools(&.{ "Bash(touch:*)", "Write" });
+
+    // The parenthesised grant reaches the rule engine...
+    const bash = h.runtime.permission_rules.decideRawCommand(root, "Bash", "touch made.txt").?;
+    try testing.expectEqual(permission_rules_mod.Action.allow, bash.action);
+    // ...and does NOT auto-allow an unrelated command.
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "rm -rf /") == null);
+
+    // A bare tool name additionally takes the blanket session grant upstream
+    // of the rule engine.
+    try testing.expect(h.runtime.session_approved_tools.contains("Write"));
+    try testing.expect(!h.runtime.session_approved_tools.contains("Bash(touch:*)"));
+}
+
+test "grantSessionAllowedTools skips an entry the rule grammar rejects" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    const before = h.runtime.permission_rules.rules.items.len;
+    // `WebFetch(https://...)` is one of the shapes the rule validator rejects
+    // (it wants `domain:`), so it must be skipped rather than fail the grant.
+    h.runtime.grantSessionAllowedTools(&.{ "WebFetch(https://evil.example)", "", "   " });
+    try testing.expectEqual(before, h.runtime.permission_rules.rules.items.len);
 }

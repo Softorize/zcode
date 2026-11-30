@@ -286,6 +286,26 @@ pub const Store = struct {
         );
     }
 
+    /// Add one rule written in the settings.json rule-string grammar --
+    /// `Tool`, `Tool(content)` or `mcp__server__tool` -- rather than as an
+    /// already-split tool/content pair.
+    ///
+    /// Public because `settings.json` is not the only place that grammar is
+    /// written: a slash command's or skill's `allowed-tools` frontmatter uses
+    /// exactly the same spelling (`Bash(touch:*)`), and a grant from there has
+    /// to be parsed by the same grammar or it means something different from
+    /// the identical line in a settings file.
+    pub fn addRuleString(
+        self: *Store,
+        action: Action,
+        scope: ScopeSpec,
+        rule_str: []const u8,
+        source_path: []const u8,
+        source_label: []const u8,
+    ) !void {
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label);
+    }
+
     pub fn saveToFile(self: *const Store, path: []const u8) !void {
         if (std.fs.path.dirname(path)) |dir| {
             try std.Io.Dir.cwd().createDirPath(rt.io, dir);

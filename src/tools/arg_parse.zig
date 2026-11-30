@@ -33,106 +33,137 @@ pub fn primaryPathArg(input_args: []const u8) ?[]const u8 {
 }
 
 fn getArgDepth(input_args: []const u8, key: []const u8, depth: usize) ?[]const u8 {
-    var i: usize = 0;
-    while (i < input_args.len) {
-        while (i < input_args.len and (input_args[i] == ';' or input_args[i] == ',' or input_args[i] == '\n' or std.ascii.isWhitespace(input_args[i]))) : (i += 1) {}
-        if (i >= input_args.len) break;
-
-        const start = i;
-
-        // Length-prefixed pair (`key#<len>=<len raw bytes>`) -- the
-        // lossless form `core/parse_helpers.writeKvPair` emits for any
-        // value the scanner below would truncate. Checked before the
-        // scanner so the payload is never searched for separators: a
-        // `content` holding `;`, a newline or a quote comes back
-        // byte-identical instead of being cut at the first one.
-        if (scanLengthPrefixedPair(input_args, start)) |pair| {
-            if (std.mem.eql(u8, pair.key, key)) return pair.value;
-            if (depth < 4 and isArgumentContainerKey(pair.key)) {
-                if (unwrapObjectBody(pair.value)) |nested| {
-                    if (getArgDepth(nested, key, depth + 1)) |nested_match| return nested_match;
-                }
+    var it = PairIterator.init(input_args);
+    while (it.next()) |pair| {
+        if (std.mem.eql(u8, pair.key, key)) return pair.value;
+        if (depth < 4 and isArgumentContainerKey(pair.key)) {
+            if (unwrapObjectBody(pair.value)) |nested| {
+                if (getArgDepth(nested, key, depth + 1)) |nested_match| return nested_match;
             }
-            i = pair.end;
-            if (i < input_args.len and (input_args[i] == ';' or input_args[i] == ',' or input_args[i] == '\n')) i += 1;
-            continue;
         }
+    }
+    return null;
+}
 
-        var nesting: usize = 0;
-        var in_string = false;
-        var quote: u8 = 0;
-        scan: while (i < input_args.len) : (i += 1) {
-            const ch = input_args[i];
-            if (in_string) {
-                if (ch == '\\' and i + 1 < input_args.len) {
-                    i += 1;
+/// One top-level `key=value` pair out of a flattened tool-arg blob, as
+/// borrowed sub-slices of the input (no allocation, no un-escaping -- the
+/// zero-copy contract `getArg` has always had).
+pub const Pair = struct {
+    key: []const u8,
+    value: []const u8,
+    /// True when the pair arrived in the lossless length-prefixed form, so
+    /// `value` is byte-exact rather than scanner-delimited.
+    length_prefixed: bool,
+};
+
+/// Walk the top-level pairs of a flattened tool-arg blob, in order.
+///
+/// This holds the scanner that used to be inlined in `getArgDepth`, which is
+/// now a search over it. Anything that needs to see *all* the arguments rather
+/// than look one up -- rebuilding them as the JSON object a hook's stdin
+/// payload documents, for instance -- must walk them through here as well:
+/// see `policy/policy.zig`'s `parseArgValue` doc comment for what a second,
+/// stale decoder of this encoding cost the last time there were two.
+pub const PairIterator = struct {
+    input: []const u8,
+    i: usize = 0,
+
+    pub fn init(input_args: []const u8) PairIterator {
+        return .{ .input = input_args };
+    }
+
+    pub fn next(self: *PairIterator) ?Pair {
+        const input_args = self.input;
+        while (self.i < input_args.len) {
+            while (self.i < input_args.len and (input_args[self.i] == ';' or input_args[self.i] == ',' or input_args[self.i] == '\n' or std.ascii.isWhitespace(input_args[self.i]))) : (self.i += 1) {}
+            if (self.i >= input_args.len) break;
+
+            const start = self.i;
+
+            // Length-prefixed pair (`key#<len>=<len raw bytes>`) -- the
+            // lossless form `core/parse_helpers.writeKvPair` emits for any
+            // value the scanner below would truncate. Checked before the
+            // scanner so the payload is never searched for separators: a
+            // `content` holding `;`, a newline or a quote comes back
+            // byte-identical instead of being cut at the first one.
+            if (scanLengthPrefixedPair(input_args, start)) |pair| {
+                self.i = pair.end;
+                if (self.i < input_args.len and (input_args[self.i] == ';' or input_args[self.i] == ',' or input_args[self.i] == '\n')) self.i += 1;
+                return .{ .key = pair.key, .value = pair.value, .length_prefixed = true };
+            }
+
+            var i = start;
+            var nesting: usize = 0;
+            var in_string = false;
+            var quote: u8 = 0;
+            scan: while (i < input_args.len) : (i += 1) {
+                const ch = input_args[i];
+                if (in_string) {
+                    if (ch == '\\' and i + 1 < input_args.len) {
+                        i += 1;
+                        continue;
+                    }
+                    if (ch == quote) {
+                        in_string = false;
+                        quote = 0;
+                    }
                     continue;
                 }
-                if (ch == quote) {
-                    in_string = false;
-                    quote = 0;
-                }
-                continue;
-            }
 
-            switch (ch) {
-                '"', '\'' => {
-                    in_string = true;
-                    quote = ch;
-                },
-                '[', '{', '(' => nesting += 1,
-                ']', '}', ')' => {
-                    if (nesting > 0) nesting -= 1;
-                },
-                ';', ',', '\n' => {
-                    if (nesting == 0) break :scan;
-                },
-                else => {},
-            }
-        }
-
-        // Recovery path: if an unclosed quote swallowed the rest of the input,
-        // the scan above will have walked all the way to the end and every
-        // subsequent `,`/`;` was ignored. Rewind to `start` and find the real
-        // top-level separator without string handling so later keys remain
-        // discoverable. Without this, a malformed payload like
-        // `name="unclosed, model=gpt-4` would make `model` silently unfindable.
-        if (in_string and i == input_args.len) {
-            i = start;
-            var recover_nest: usize = 0;
-            while (i < input_args.len) : (i += 1) {
-                const ch = input_args[i];
                 switch (ch) {
-                    '[', '{', '(' => recover_nest += 1,
+                    '"', '\'' => {
+                        in_string = true;
+                        quote = ch;
+                    },
+                    '[', '{', '(' => nesting += 1,
                     ']', '}', ')' => {
-                        if (recover_nest > 0) recover_nest -= 1;
+                        if (nesting > 0) nesting -= 1;
                     },
                     ';', ',', '\n' => {
-                        if (recover_nest == 0) break;
+                        if (nesting == 0) break :scan;
                     },
                     else => {},
                 }
             }
-        }
 
-        const pair = std.mem.trim(u8, input_args[start..i], " \t");
-        const sep = std.mem.indexOfScalar(u8, pair, '=') orelse std.mem.indexOfScalar(u8, pair, ':') orelse {
-            if (i < input_args.len) i += 1;
-            continue;
-        };
-        const k = std.mem.trim(u8, pair[0..sep], " \t\"'");
-        const v = trimOuterQuotes(std.mem.trim(u8, pair[sep + 1 ..], " \t"));
-        if (std.mem.eql(u8, k, key)) return v;
-        if (depth < 4 and isArgumentContainerKey(k)) {
-            if (unwrapObjectBody(v)) |nested| {
-                if (getArgDepth(nested, key, depth + 1)) |nested_match| return nested_match;
+            // Recovery path: if an unclosed quote swallowed the rest of the input,
+            // the scan above will have walked all the way to the end and every
+            // subsequent `,`/`;` was ignored. Rewind to `start` and find the real
+            // top-level separator without string handling so later keys remain
+            // discoverable. Without this, a malformed payload like
+            // `name="unclosed, model=gpt-4` would make `model` silently unfindable.
+            if (in_string and i == input_args.len) {
+                i = start;
+                var recover_nest: usize = 0;
+                while (i < input_args.len) : (i += 1) {
+                    const ch = input_args[i];
+                    switch (ch) {
+                        '[', '{', '(' => recover_nest += 1,
+                        ']', '}', ')' => {
+                            if (recover_nest > 0) recover_nest -= 1;
+                        },
+                        ';', ',', '\n' => {
+                            if (recover_nest == 0) break;
+                        },
+                        else => {},
+                    }
+                }
             }
-        }
 
-        if (i < input_args.len and (input_args[i] == ';' or input_args[i] == ',' or input_args[i] == '\n')) i += 1;
+            self.i = i;
+            const pair = std.mem.trim(u8, input_args[start..i], " \t");
+            const sep = std.mem.indexOfScalar(u8, pair, '=') orelse std.mem.indexOfScalar(u8, pair, ':') orelse {
+                if (self.i < input_args.len) self.i += 1;
+                continue;
+            };
+            const k = std.mem.trim(u8, pair[0..sep], " \t\"'");
+            const v = trimOuterQuotes(std.mem.trim(u8, pair[sep + 1 ..], " \t"));
+            if (self.i < input_args.len and (input_args[self.i] == ';' or input_args[self.i] == ',' or input_args[self.i] == '\n')) self.i += 1;
+            return .{ .key = k, .value = v, .length_prefixed = false };
+        }
+        return null;
     }
-    return null;
-}
+};
 
 /// One pair in the length-prefixed form `key#<len>=<len raw bytes>`.
 const LengthPrefixedPair = struct {
@@ -431,4 +462,50 @@ test "MultiEdit edits array with separator-bearing strings round-trips" {
         "x = 1;\ny = 2;",
         parsed.value.array.items[0].object.get("old_string").?.string,
     );
+}
+
+test "PairIterator enumerates every top-level pair in order" {
+    var it = PairIterator.init("file_path=/a.txt;content=hello;replace_all=true");
+    const first = it.next().?;
+    try testing.expectEqualStrings("file_path", first.key);
+    try testing.expectEqualStrings("/a.txt", first.value);
+    const second = it.next().?;
+    try testing.expectEqualStrings("content", second.key);
+    try testing.expectEqualStrings("hello", second.value);
+    const third = it.next().?;
+    try testing.expectEqualStrings("replace_all", third.key);
+    try testing.expectEqualStrings("true", third.value);
+    try testing.expect(it.next() == null);
+}
+
+test "PairIterator flags a length-prefixed pair and returns its payload verbatim" {
+    var it = PairIterator.init("file_path=src/foo.zig;content#15=one;\ntwo, three;");
+    const first = it.next().?;
+    try testing.expect(!first.length_prefixed);
+    const second = it.next().?;
+    try testing.expect(second.length_prefixed);
+    try testing.expectEqualStrings("content", second.key);
+    try testing.expectEqualStrings("one;\ntwo, three", second.value);
+    try testing.expect(it.next() == null);
+}
+
+test "PairIterator yields nothing for input with no key=value pair" {
+    var it = PairIterator.init("ls -la");
+    try testing.expect(it.next() == null);
+    var empty = PairIterator.init("");
+    try testing.expect(empty.next() == null);
+}
+
+test "PairIterator and getArg agree on a malformed unclosed-quote payload" {
+    // The recovery path getArg has always had: an unclosed quote must not make
+    // later keys unfindable. The iterator is now the only copy of that scanner,
+    // so the two cannot drift apart.
+    const input = "name=\"unclosed, model=gpt-4";
+    try testing.expectEqualStrings("gpt-4", getArg(input, "model").?);
+    var it = PairIterator.init(input);
+    var saw_model = false;
+    while (it.next()) |pair| {
+        if (std.mem.eql(u8, pair.key, "model")) saw_model = true;
+    }
+    try testing.expect(saw_model);
 }

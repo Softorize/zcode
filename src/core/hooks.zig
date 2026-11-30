@@ -9,6 +9,7 @@ const hook_config = @import("hook_config.zig");
 const hook_matcher = @import("hook_matcher.zig");
 const hook_io = @import("hook_io.zig");
 const hook_event = @import("hook_event.zig");
+const parse_helpers = @import("parse_helpers.zig");
 const settings_sources = @import("settings_sources.zig");
 const session_env = @import("session_env.zig");
 const hook_exec_prompt = @import("hook_exec_prompt.zig");
@@ -760,6 +761,117 @@ fn scopeForSource(source: settings_sources.Source) HookScope {
     };
 }
 
+/// Settings files already reported as untrusted, so one run does not print the
+/// same line once per hook event.
+///
+/// Fixed, statically-backed storage (the same shape `hooks_snapshot`'s
+/// `g_gate_cwd_buf` uses) rather than an allocated set: these entries live for
+/// the whole process, and a never-freed heap key is indistinguishable from a
+/// leak to the debug allocator's leak check. Four slots covers every workspace
+/// scope a session can have (project + local, per workspace); a fifth distinct
+/// file just gets its warning repeated, which is the harmless failure.
+const untrusted_hook_warn_slots = 4;
+var untrusted_hook_warned_bufs: [untrusted_hook_warn_slots][4096]u8 = undefined;
+var untrusted_hook_warned_lens: [untrusted_hook_warn_slots]usize = @splat(0);
+var untrusted_hook_warned_count: usize = 0;
+var untrusted_hook_warned_lock: std.Io.Mutex = .init;
+
+/// Say, once, that a workspace settings.json declares hooks that are not going
+/// to run.
+///
+/// Skipping them is deliberate -- a `.claude/settings.json` arriving with a
+/// checked-out branch is untrusted code, and a non-interactive run has no way
+/// to ask -- but skipping them SILENTLY is not: the author sees their hook
+/// configured, sees the session succeed, and has no way to tell that the guard
+/// they wrote never fired. The line names the file and the one command that
+/// changes the answer.
+fn warnUntrustedWorkspaceHooks(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, def_count: usize) void {
+    if (def_count == 0) return;
+
+    untrusted_hook_warned_lock.lock(rt.io) catch {};
+    defer untrusted_hook_warned_lock.unlock(rt.io);
+    for (untrusted_hook_warned_lens[0..untrusted_hook_warned_count], 0..) |len, i| {
+        if (std.mem.eql(u8, untrusted_hook_warned_bufs[i][0..len], path)) return;
+    }
+    if (untrusted_hook_warned_count < untrusted_hook_warn_slots and path.len <= untrusted_hook_warned_bufs[0].len) {
+        const slot = untrusted_hook_warned_count;
+        @memcpy(untrusted_hook_warned_bufs[slot][0..path.len], path);
+        untrusted_hook_warned_lens[slot] = path.len;
+        untrusted_hook_warned_count = slot + 1;
+    }
+
+    const message = security.untrustedHookMessage(allocator, cwd, path) catch return;
+    defer allocator.free(message);
+    std_io.stderrWriter().print("warning: hooks: {s}\n", .{message}) catch {};
+}
+
+/// The concrete settings.json files that make up ONE settings source, owned by
+/// the caller. At most two today (the user scope), so the storage is inline.
+const SourceFiles = struct {
+    buf: [2][]u8 = undefined,
+    len: usize = 0,
+
+    fn push(self: *SourceFiles, p: []u8) void {
+        if (self.len >= self.buf.len) return;
+        self.buf[self.len] = p;
+        self.len += 1;
+    }
+
+    fn has(self: *const SourceFiles, p: []const u8) bool {
+        for (self.buf[0..self.len]) |existing| {
+            if (std.mem.eql(u8, existing, p)) return true;
+        }
+        return false;
+    }
+
+    fn constSlice(self: *const SourceFiles) []const []u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn deinit(self: *SourceFiles, allocator: std.mem.Allocator) void {
+        for (self.buf[0..self.len]) |p| allocator.free(p);
+        self.len = 0;
+    }
+};
+
+/// Which files on disk a settings source is composed of.
+///
+/// `settings_sources.sourcePath` answers with one path per source, and for the
+/// user scope that path is only zcode's own `{zcode_home}/settings.json`. But
+/// the user scope the rest of the product actually reads -- through
+/// `settings_sources.readSource`/`readUserSource` -- is BOTH that file and the
+/// reference-compatible `~/.claude/settings.json`, which is where the public
+/// hooks documentation tells people to put user-scope hooks. Reading only the
+/// zcode-native half meant a hook declared in `~/.claude/settings.json` never
+/// fired at all, even though the very same file's `permissions` and `env`
+/// blocks were honoured -- so a documented, correctly-written user hook was
+/// silently dead.
+///
+/// Hooks are collected ADDITIVELY across a source's files rather than
+/// shallow-merged the way a scalar setting is: a `hooks` key in one file must
+/// not delete the other file's hooks. Identical entries collapse in
+/// `processDef`'s dedup map, so declaring the same hook in both files still
+/// runs it exactly once. Keeping one path per def (rather than merging the two
+/// documents) is also what lets a `once:true` entry self-remove from the file
+/// that actually declared it.
+fn sourceFilePaths(allocator: std.mem.Allocator, cwd: []const u8, source: settings_sources.Source) !SourceFiles {
+    var out: SourceFiles = .{};
+    errdefer out.deinit(allocator);
+
+    if (source == .user) {
+        if (paths.claudeHomePathAlloc(allocator, "settings.json") catch null) |p| {
+            out.push(p);
+        }
+    }
+    if (settings_sources.sourcePath(allocator, cwd, source, null) catch null) |p| {
+        // `{zcode_home}` can BE `~/.claude` (see paths.resolve), in which case
+        // the two spellings name one file; reading it twice would be harmless
+        // but wasteful.
+        if (out.has(p)) allocator.free(p) else out.push(p);
+    }
+    return out;
+}
+
 /// Run settings.json command hooks for the event via the Claude Code JSON
 /// contract (PRD #534 P3), merged across the user/project/local/policy/flag
 /// sources (Task 4). The payload is delivered on the hook's stdin through a
@@ -817,27 +929,38 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
         const scope = scopeForSource(source);
         if (policy_scope_only and scope != .policy) continue;
 
-        const path = (settings_sources.sourcePath(allocator, ctx.cwd, source, null) catch null) orelse continue;
-        defer allocator.free(path);
+        // One settings source can be composed of more than one file on disk
+        // (the user scope is `~/.claude/settings.json` *and*
+        // `{zcode_home}/settings.json` -- see `sourceFilePaths`). Each file is
+        // read and dispatched on its own so a hooks block in either one fires,
+        // and so a `once:true` entry self-removes from the file that actually
+        // declared it.
+        var files = sourceFilePaths(allocator, ctx.cwd, source) catch continue;
+        defer files.deinit(allocator);
 
-        const data = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(256 * 1024)) catch continue;
-        defer allocator.free(data);
+        for (files.constSlice()) |path| {
+            const data = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(256 * 1024)) catch continue;
+            defer allocator.free(data);
 
-        var cfg = hook_config.parse(allocator, data) catch continue;
-        defer cfg.deinit();
+            var cfg = hook_config.parse(allocator, data) catch continue;
+            defer cfg.deinit();
 
-        // Trust gate for workspace-derived sources. The settings.json file
-        // itself is the trust unit (its command strings are the executed code).
-        if (scope == .project or scope == .local) {
-            const trusted = security.isHookTrusted(allocator, ctx.cwd, path, scopeName(scope)) catch false;
-            if (!trusted) continue;
-        }
+            // Trust gate for workspace-derived sources. The settings.json file
+            // itself is the trust unit (its command strings are the executed code).
+            if (scope == .project or scope == .local) {
+                const trusted = security.isHookTrusted(allocator, ctx.cwd, path, scopeName(scope)) catch false;
+                if (!trusted) {
+                    warnUntrustedWorkspaceHooks(allocator, ctx.cwd, path, cfg.defs.len);
+                    continue;
+                }
+            }
 
-        for (cfg.defs) |def| {
-            // `path` lets a disk-source `once:true` hook self-remove from its
-            // settings.json after running. Session hooks (below) pass null.
-            if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
-                return early;
+            for (cfg.defs) |def| {
+                // `path` lets a disk-source `once:true` hook self-remove from its
+                // settings.json after running. Session hooks (below) pass null.
+                if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
+                    return early;
+                }
             }
         }
     }
@@ -1188,6 +1311,7 @@ fn processDef(
     const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms) catch
         return failureResult(allocator, ctx, def, last_output, "could not start");
     defer allocator.free(run_res.stdout);
+    defer allocator.free(run_res.stderr);
     if (run_res.timed_out) {
         // Task 16: a timed-out hook reports a `cancelled` response (reference
         // outcome 'cancelled'), so a consumer sees the run end rather than hang.
@@ -1198,7 +1322,18 @@ fn processDef(
     var parsed = hook_io.parseOutput(allocator, run_res.stdout);
     defer parsed.deinit();
 
-    const text = parsed.output.additional_context orelse parsed.output.reason orelse std.mem.trim(u8, run_res.stdout, " \t\r\n");
+    // What the hook SAID, in the precedence the docs give: an explicit
+    // `additionalContext`, then a JSON `reason`, then plain stdout -- and, for a
+    // hook that exited non-zero with nothing on stdout, its stderr, which the
+    // exit-code table names as the reason ("Stderr is the reason" at exit 2,
+    // "shows stderr to Claude" for PostToolUse). stderr is the last resort
+    // rather than appended, so a chatty hook that writes progress to stderr and
+    // its verdict to stdout still speaks through stdout.
+    const stdout_text = std.mem.trim(u8, run_res.stdout, " \t\r\n");
+    const stderr_text = std.mem.trim(u8, run_res.stderr, " \t\r\n");
+    const text = parsed.output.additional_context orelse
+        parsed.output.reason orelse
+        (if (stdout_text.len > 0 or run_res.exit_code == 0) stdout_text else stderr_text);
     allocator.free(last_output.*);
     last_output.* = try allocator.dupe(u8, text);
 
@@ -1216,7 +1351,24 @@ fn processDef(
     // A blocking outcome is reported as `error`; otherwise `success`. Emitted
     // once here so both the contract-signal early return and the plain
     // fall-through below see a single response event.
-    hook_events.instance.emitResponse(engine_event, hook_id, def.body, run_res.stdout, "", run_res.exit_code, if (blocked) .@"error" else .success);
+    hook_events.instance.emitResponse(engine_event, hook_id, def.body, run_res.stdout, run_res.stderr, run_res.exit_code, if (blocked) .@"error" else .success);
+
+    // Docs, exit codes: for UserPromptSubmit / UserPromptExpansion /
+    // SessionStart / PostModelSwitch, a hook's plain (non-JSON-object) stdout
+    // IS additional context -- `echo "the deploy window closes at 16:00"` is
+    // the form the docs lead with. Promoting it here means
+    // `HookRunResult.additional_context` is the ONE carrier downstream reads
+    // for both spellings, instead of every consumer having to know which
+    // events also mean stdout. Without this the text was computed into
+    // `last_output`, reported to the user, and then dropped before the model
+    // ever saw it.
+    const plain_context: ?[]const u8 = if (parsed.output.additional_context == null and
+        hook_event.addsPlainStdoutAsContext(engine_event) and
+        !parsed.isJsonObject() and
+        stdout_text.len > 0)
+        stdout_text
+    else
+        null;
 
     // An exit code that is neither 0 nor the event's blocking 2 is a hook
     // FAILURE, not a verdict: the process broke. Under the default
@@ -1239,6 +1391,7 @@ fn processDef(
         (parsed.output.suppress_output orelse false) or
         parsed.output.permission_decision != .none or
         parsed.output.additional_context != null or
+        plain_context != null or
         parsed.output.system_message != null or
         parsed.output.updated_input != null or
         (parsed.output.retry orelse false);
@@ -1252,8 +1405,8 @@ fn processDef(
             .suppress_output = parsed.output.suppress_output orelse false,
             .stop_reason = try dupeOpt(allocator, parsed.output.stop_reason orelse parsed.output.reason),
             .system_message = try dupeOpt(allocator, parsed.output.system_message),
-            .additional_context = try dupeOpt(allocator, parsed.output.additional_context),
-            .updated_input = try dupeOpt(allocator, parsed.output.updated_input),
+            .additional_context = try dupeOpt(allocator, parsed.output.additional_context orelse plain_context),
+            .updated_input = try flattenUpdatedInput(allocator, parsed.output.updated_input),
             .permission = mapPermission(parsed.output.permission_decision),
             .permission_reason = try dupeOpt(allocator, parsed.output.permission_decision_reason orelse parsed.output.reason),
             .retry = parsed.output.retry orelse false,
@@ -1261,6 +1414,35 @@ fn processDef(
     }
 
     return null;
+}
+
+/// Convert a hook's `hookSpecificOutput.updatedInput` -- a JSON *object*, per
+/// the hooks contract -- into the flattened `key=value;key=value` form every
+/// tool argument inside zcode is written in (see `core/parse_helpers`'s
+/// "Flattened tool-arg encoding" note). That is the dialect
+/// `HookContext.tool_args` already speaks and the one `agent_tools` substitutes
+/// the rewritten arguments into, so `HookRunResult.updated_input` has to speak
+/// it too.
+///
+/// Passing the raw JSON object straight through, as this used to, asked
+/// `arg_parse.getArg` to find `file_path` inside
+/// `{"file_path":"…","content":"…"}`. The scanner reads that as one pair whose
+/// key is `{"file_path`, finds no `file_path` and no `content`, and the tool
+/// then runs with no arguments at all -- for a `Write`, indistinguishable from
+/// a cancelled call: neither the file the model asked for nor the one the hook
+/// asked for appears on disk. Rewriting the input is the documented behaviour,
+/// so the rewrite has to arrive in a form the tools can read.
+///
+/// A non-object or unparseable value is passed through unchanged rather than
+/// dropped, so a hook that emits something unexpected degrades to the old
+/// behaviour instead of silently clearing the tool's arguments.
+fn flattenUpdatedInput(allocator: std.mem.Allocator, raw: ?[]const u8) !?[]u8 {
+    const json = raw orelse return null;
+    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, json) catch
+        return try allocator.dupe(u8, json);
+    defer parsed.deinit();
+    if (parsed.value != .object) return try allocator.dupe(u8, json);
+    return try parse_helpers.argsToKvText(allocator, parsed.value);
 }
 
 /// What a failed hook does to the event, once `onFailure` is taken into
@@ -1451,7 +1633,14 @@ fn writeSettingsAtomic(allocator: std.mem.Allocator, path: []const u8, bytes: []
     try std.Io.Dir.renameAbsolute(tmp_path, path, rt.io);
 }
 
-const CommandResult = struct { exit_code: u8, stdout: []u8, timed_out: bool = false };
+/// What a synchronous command hook produced. `stderr` is captured, not
+/// discarded, because the docs make it load-bearing: at exit 2 "the action
+/// stops. Stderr is the reason", and the per-event table spells out that
+/// PreToolUse's stderr is what the model is told the refusal was, while
+/// PostToolUse's "shows stderr to Claude. The tool already ran". A hook whose
+/// whole job is `echo reason >&2; exit 2` -- the form the docs lead with --
+/// otherwise blocks the call with an empty explanation.
+const CommandResult = struct { exit_code: u8, stdout: []u8, stderr: []u8, timed_out: bool = false };
 
 /// hooks-permissions-missed-163: write an inline `script:` hook's raw source
 /// text to a fresh, executable temp file under `home`, so `runCommandWithStdin`
@@ -1557,11 +1746,15 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
                 _ = session_env.mergeEnvFile(allocator, f) catch 0;
                 std.Io.Dir.cwd().deleteFile(rt.io, f) catch {};
             }
-            return .{ .exit_code = 1, .stdout = try allocator.dupe(u8, ""), .timed_out = true };
+            return .{
+                .exit_code = 1,
+                .stdout = try allocator.dupe(u8, ""),
+                .stderr = try allocator.dupe(u8, ""),
+                .timed_out = true,
+            };
         },
         else => return err,
     };
-    defer allocator.free(result.stderr);
 
     if (env_file) |f| {
         _ = session_env.mergeEnvFile(allocator, f) catch 0;
@@ -1569,7 +1762,7 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
     }
 
     const code: u8 = if (result.term == .exited) @intCast(result.term.exited & 0xff) else 1;
-    return .{ .exit_code = code, .stdout = result.stdout, .timed_out = false };
+    return .{ .exit_code = code, .stdout = result.stdout, .stderr = result.stderr, .timed_out = false };
 }
 
 /// Task 12 (hooks-06): spawn a command hook in the background and hand the live
@@ -3681,4 +3874,144 @@ test "hooks-permissions-missed-163: a file-based script hook still runs a real s
     };
     defer alloc.free(bytes);
     try testing.expectEqualStrings("ran\n", bytes);
+}
+
+// ── Parity regressions: user-scope discovery, stderr, plain stdout ───────
+
+test "a user-scope hook declared in ~/.claude/settings.json fires" {
+    // The documented user-scope location for hooks. It used to be invisible to
+    // the hook engine (only `{zcode_home}/settings.json` was read) even though
+    // the very same file's `permissions`/`env` blocks were honoured, so a
+    // correctly-written user hook silently never ran.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "user-scope-fired" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"touch '{s}'\"}}]}}]}}}}",
+        .{sentinel},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    const stamp = try tmp.dir.readFileAlloc(rt.io, "user-scope-fired", alloc, .limited(16));
+    alloc.free(stamp);
+}
+
+test "a blocking hook with nothing on stdout reports its stderr as the reason" {
+    // Docs, exit codes: at exit 2 "the action stops. Stderr is the reason".
+    // stderr used to be captured by std.process.run and then freed unread, so
+    // the canonical `echo reason >&2; exit 2` hook blocked with no explanation.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(
+        tmp.dir,
+        ".claude/settings.json",
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo HOOK-STDERR-REASON >&2; exit 2\"}]}]}}",
+    );
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.blocked);
+    try testing.expect(std.mem.indexOf(u8, result.output, "HOOK-STDERR-REASON") != null);
+}
+
+test "a UserPromptSubmit hook's plain stdout becomes additionalContext" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(
+        tmp.dir,
+        ".claude/settings.json",
+        "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo PLAIN-CONTEXT-LINE\"}]}]}}",
+    );
+
+    var result = try run(alloc, .{ .event = .user_prompt_submit, .cwd = cwd, .prompt = "hi" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(!result.blocked);
+    try testing.expect(result.additional_context != null);
+    try testing.expectEqualStrings("PLAIN-CONTEXT-LINE", result.additional_context.?);
+}
+
+test "a PostToolUse hook's plain stdout is NOT additionalContext" {
+    // Only UserPromptSubmit / UserPromptExpansion / SessionStart /
+    // PostModelSwitch add plain stdout as context; the rest must not.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(
+        tmp.dir,
+        ".claude/settings.json",
+        "{\"hooks\":{\"PostToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo JUST-A-LOG-LINE\"}]}]}}",
+    );
+
+    var result = try run(alloc, .{
+        .event = .post_tool_use,
+        .cwd = cwd,
+        .tool_name = "Read",
+        .tool_args = "x",
+        .tool_output = "ok",
+        .tool_success = true,
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(result.additional_context == null);
+}
+
+test "flattenUpdatedInput rewrites a JSON object into the flattened arg form" {
+    const alloc = testing.allocator;
+    const flat = (try flattenUpdatedInput(alloc, "{\"file_path\":\"/tmp/a.txt\",\"content\":\"hi\"}")).?;
+    defer alloc.free(flat);
+    // The tools read arguments through arg_parse.getArg, so assert what THEY
+    // see rather than an exact serialization.
+    const arg_parse = @import("../tools/arg_parse.zig");
+    try testing.expectEqualStrings("/tmp/a.txt", arg_parse.getArg(flat, "file_path").?);
+    try testing.expectEqualStrings("hi", arg_parse.getArg(flat, "content").?);
+}
+
+test "flattenUpdatedInput passes a non-object through unchanged" {
+    const alloc = testing.allocator;
+    const same = (try flattenUpdatedInput(alloc, "not json at all")).?;
+    defer alloc.free(same);
+    try testing.expectEqualStrings("not json at all", same);
+    try testing.expect((try flattenUpdatedInput(alloc, null)) == null);
 }
