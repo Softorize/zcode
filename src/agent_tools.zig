@@ -552,11 +552,22 @@ fn toolNameListContains(csv: []const u8, tool_name: []const u8) bool {
 /// own wording for `--tools`: an unset (not-passed) `--tools`, or the literal
 /// value "default", leaves the base tool set unrestricted; `--tools ""`
 /// (flag passed with an empty value) disables every tool; any other
-/// `--tools` value narrows the base set to just those names. `--allowedTools`
-/// then further narrows to its own list, and `--disallowedTools` removes its
-/// names last, so a name in both an allow-list and a deny-list ends up
-/// denied (deny wins, matching Claude's own "subtract disallowed" semantics
-/// already used by `filterAgentSchemas`/`agents_mod.allowsTool` above).
+/// `--tools` value narrows the base set to just those names.
+/// `--disallowedTools` removes its names last, so a name in both an
+/// allow-list and a deny-list ends up denied (deny wins, matching Claude's
+/// own "subtract disallowed" semantics already used by
+/// `filterAgentSchemas`/`agents_mod.allowsTool` above).
+///
+/// `--allowedTools` does NOT narrow this list. It is a PRE-APPROVAL -- "a
+/// list of tools that should be allowed without prompting the user for
+/// permission, in addition to settings.json files" (cli-reference) -- which
+/// `permission_rules.Store.loadFromCliToolFlags` layers in as real allow
+/// rules. Note what a bare entry therefore means: `--allowedTools Bash`
+/// pre-approves every shell command for the run, which the flag help and
+/// docs/guides/permissions-and-sandbox.md now say out loud. This paragraph
+/// used to claim the flag narrowed the list, contradicting the function
+/// below that actually decides it.
+///
 /// cli-flags-04: the single source of truth for whether `tool_name` is shut
 /// out by `--allowedTools`/`--disallowedTools`/`--tools`. Shared by
 /// `filterByCliToolFlags` (advertised-schema visibility) and
@@ -570,8 +581,18 @@ pub fn isToolBlockedByCliFlags(cfg: *const @import("core/config.zig").Config, to
     if (cfg.tools_flag_set and tools_csv_trimmed.len == 0) return true; // --tools ""
     const tools_unrestricted = !cfg.tools_flag_set or std.ascii.eqlIgnoreCase(tools_csv_trimmed, "default");
     if (!tools_unrestricted and !toolNameListContains(cfg.tools_allowlist, tool_name)) return true;
-    if (cfg.allowed_tools.len > 0 and !toolNameListContains(cfg.allowed_tools, tool_name)) return true;
-    if (cfg.disallowed_tools.len > 0 and toolNameListContains(cfg.disallowed_tools, tool_name)) return true;
+    // `--allowedTools` is deliberately absent from this function.
+    //
+    // Documented (cli-reference): it is "a list of tools that should be
+    // allowed without prompting the user for permission, in ADDITION to
+    // settings.json files" -- a pre-approval, which
+    // `permission_rules.Store.loadFromCliToolFlags` now layers in as real
+    // allow rules. `--tools` is the flag that narrows the advertised surface,
+    // and it is handled above. Treating `--allowedTools` as a restriction too
+    // meant `--allowedTools "Bash(mkdir:*)"` deleted Read, Write, Grep and
+    // everything else from the request while still not approving the mkdir.
+    if (cfg.disallowed_tools.len > 0 and
+        permission_rules_mod.toolListHasBareName(cfg.disallowed_tools, tool_name)) return true;
     return false;
 }
 
@@ -1039,6 +1060,87 @@ pub fn effectiveApprovalMode(ctx: ToolExecContext) []const u8 {
         return permission_decision.modeToString(mode);
     }
     return ctx.cfg.approval_mode;
+}
+
+/// The approval-mode string the gate DECIDES under, as opposed to the one it
+/// reports: `effectiveApprovalMode` plus plan mode's documented exit.
+///
+/// "Except in interactive terminal sessions with bypass permissions
+/// available, edits stay blocked UNTIL YOU APPROVE THE PLAN"
+/// (permission-modes). zcode's plan-approval flow sets `plan_approved` and
+/// nothing else -- `repl_commands.__plan_approve_on`, reached from every
+/// "execute the approved plan" affordance in `cli/repl.zig`; no assignment
+/// anywhere moves `permission_mode_override` off `.plan`. So without this the
+/// `until` half of that sentence was unimplemented: an approved plan's very
+/// first Edit was refused, and `/permissions` was the only way out.
+///
+/// Once the plan is approved the mode stops governing: the call drops to the
+/// ordinary posture (rule engine, then tier), which is what the reference's
+/// post-approval execution does. `effectiveApprovalMode` stays the honest
+/// answer to "what mode is this session in" and is what the footer chip,
+/// `/status` and the hook payloads keep reporting.
+fn gateApprovalMode(ctx: ToolExecContext) []const u8 {
+    const named = effectiveApprovalMode(ctx);
+    if (ctx.plan_approved and permission_decision.modeFromString(named) == .plan) {
+        return permission_decision.modeToString(.default);
+    }
+    return named;
+}
+
+/// True when the effective permission MODE refuses this call outright, so an
+/// allow/ask rule (or a session "always allow") must not be able to let it
+/// through.
+///
+/// Today that is plan mode and only plan mode: "Plan mode keeps its blocks
+/// wherever Claude Code runs without an interactive terminal, including
+/// non-interactive runs with `-p`" (permission-modes). The rule engine's
+/// `.allow`/`.ask` classes are handled in `executeToolCall` *before*
+/// `approval.evaluate` runs, so without this check a run with
+/// `permissions.allow: ["Write"]` and `--permission-mode plan` wrote the
+/// file: the allow rule short-circuited the gate and the mode never got a
+/// say. `permission_decision.modeVetoesAllowRule` is the single definition
+/// both paths share.
+fn modeVetoesCall(ctx: ToolExecContext, effective_name: []const u8, risk: types.RiskTier) bool {
+    // The veto runs ahead of `approval.evaluate`, where yolo mode is honoured,
+    // so it has to know about the second documented exception itself: "Except
+    // in interactive terminal sessions with bypass permissions available".
+    // Without this, turning on bypass inside a plan-mode session stopped
+    // lifting the block -- a regression the veto introduced, since the
+    // pre-veto gate reached `evaluate` and its `yolo_mode` arm.
+    if (ctx.yolo_mode) return false;
+    return permission_decision.modeVetoesAllowRule(
+        // `gateApprovalMode`, so an approved plan is no longer vetoing.
+        permission_decision.modeFromString(gateApprovalMode(ctx)),
+        risk,
+        // `isPathSafetyTool`, not `isEditTool`: plan mode asks "does this
+        // change the source?", and Delete/Move/Copy do, even though
+        // acceptEdits (which `isEditTool` serves) deliberately does not
+        // auto-approve them.
+        approval_mod.isPathSafetyTool(effective_name),
+    );
+}
+
+/// The refusal trace for a call `modeVetoesCall` rejected. Shaped exactly like
+/// the gate's other denials (a `.denied` trace, the PermissionDenied hook
+/// fired, the attempt in the audit log) so a denied-by-mode call is reported
+/// through the same surfaces -- `result.permission_denials`, the stream-json
+/// `tool_result`, `/permissions` -- as a denied-by-rule one.
+fn modeVetoTrace(
+    ctx: ToolExecContext,
+    effective_name: []const u8,
+    args: []const u8,
+    risk: types.RiskTier,
+    start: i64,
+) !ToolTrace {
+    const output = try std.fmt.allocPrint(
+        ctx.allocator,
+        "denied by permission mode '{s}': this mode blocks the call regardless of any allow rule",
+        .{effectiveApprovalMode(ctx)},
+    );
+    firePermissionDeniedHook(ctx, effective_name, args, output);
+    const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .denied, false, 0, output);
+    logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+    return trace;
 }
 
 /// bash-shell-09: true when the acceptEdits permission mode should auto-allow
@@ -1895,6 +1997,16 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         .none => {}, // fall through to the normal approval flow below
     }
 
+    // The permission MODE's own veto. It runs ahead of EVERY path below that
+    // can authorize a call without reaching `approval.evaluate`: the
+    // per-segment Bash evaluator, the rule engine's allow/ask classes, the
+    // acceptEdits bash shortcut and the session-approval shortcut. A deny
+    // RULE is not weakened by running second -- it also denies, so the
+    // outcome is the same either way.
+    if (modeVetoesCall(ctx, effective_name, risk)) {
+        return modeVetoTrace(ctx, effective_name, args, risk, start);
+    }
+
     // bash-shell-04: for compound/piped Bash commands, evaluate each segment
     // through the rule store (deny if any denies, ask if any asks) plus the
     // multi-cd and cd+git bare-repo guards. This MUST run before the whole-args
@@ -1974,7 +2086,9 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
 
     const approver = effectiveApproval(ctx, &stdin_prompt_token);
     const approval = try approval_mod.evaluate(
-        effectiveApprovalMode(ctx),
+        // `gateApprovalMode`: an approved plan already got past the veto
+        // above, and this path must not re-deny what the veto let through.
+        gateApprovalMode(ctx),
         risk,
         approval_mod.isEditTool(effective_name),
         effectiveInteractive(ctx),
@@ -6283,6 +6397,78 @@ test "permission_mode_override drives the gate through evaluate (acceptEdits)" {
     try testing.expect(!bash_dec.approved);
 }
 
+test "plan mode's edit veto lifts once the plan is approved" {
+    // Regression: `modeVetoesCall` consulted only the mode, the tier and
+    // `isPathSafetyTool`, so zcode's plan-approval flow -- which sets
+    // `plan_approved` and nothing else (`repl_commands.__plan_approve_on`;
+    // no assignment anywhere moves `permission_mode_override` off `.plan`) --
+    // could never reach an Edit. The veto short-circuits the gate ahead of
+    // the rule engine, so the old escape hatch (an explicit allow rule) was
+    // gone too: after approving a plan there was no way to proceed at all
+    // short of `/permissions`. The documented contract is "edits stay blocked
+    // until you approve the plan" (permission-modes); the `until` half has to
+    // mean something.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var session_tools = std.StringHashMap(void).init(testing.allocator);
+    defer session_tools.deinit();
+
+    var ctx = ToolExecContext{
+        .allocator = testing.allocator,
+        .cwd = "/repo",
+        .cfg = &cfg,
+        .policy = undefined,
+        .mcp = undefined,
+        .browser = null,
+        .audit = undefined,
+        .active_agent = null,
+        .interactive = true,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .permission_mode_override = .plan,
+    };
+
+    // Before approval the block stands, for the whole file-mutation family.
+    try testing.expect(modeVetoesCall(ctx, "Edit", .MEDIUM));
+    try testing.expect(modeVetoesCall(ctx, "Write", .MEDIUM));
+    try testing.expect(modeVetoesCall(ctx, "Delete", .HIGH));
+    // Exploration was never blocked.
+    try testing.expect(!modeVetoesCall(ctx, "Read", .LOW));
+
+    // After approval the mode stops vetoing, so the call reaches the rule
+    // engine and the ordinary tier gate like any other.
+    ctx.plan_approved = true;
+    try testing.expect(!modeVetoesCall(ctx, "Edit", .MEDIUM));
+    try testing.expect(!modeVetoesCall(ctx, "Write", .MEDIUM));
+
+    // Bypass permissions is the other documented exception ("Except in
+    // interactive terminal sessions with bypass permissions available").
+    // The veto ran ahead of `approval.evaluate`, where yolo_mode is honoured,
+    // so it had started refusing those too.
+    ctx.plan_approved = false;
+    ctx.yolo_mode = true;
+    try testing.expect(!modeVetoesCall(ctx, "Edit", .MEDIUM));
+
+    // And the mode the gate evaluates under follows the same lift, so the
+    // generic path below the veto does not re-deny what the veto let past.
+    ctx.yolo_mode = false;
+    ctx.plan_approved = true;
+    try testing.expectEqualStrings("default", gateApprovalMode(ctx));
+    ctx.plan_approved = false;
+    try testing.expectEqualStrings("plan", gateApprovalMode(ctx));
+}
+
 test "no permission_mode_override falls back to cfg.approval_mode byte-for-byte" {
     // No-regression: when the override is absent the gate must pass the config
     // string unchanged so legacy tiered-auto/manual/strict behavior is intact.
@@ -7498,6 +7684,63 @@ test "cli-flags-04: --tools narrows the advertised schema list to just the named
     try testing.expectEqual(@as(usize, 2), filtered.len);
     try testing.expectEqualStrings("Read", filtered[0].name);
     try testing.expectEqualStrings("Grep", filtered[1].name);
+}
+
+test "bench-r1 headless-contract: --allowedTools pre-approves, it does not restrict the tool set" {
+    // "`--allowedTools`: a list of tools that should be allowed without
+    // prompting the user for permission, IN ADDITION to settings.json files."
+    // `--tools` is the flag that narrows the advertised surface.
+    //
+    // Treating the allow list as a restriction meant `--allowedTools
+    // "Bash(mkdir:*)"` deleted Read, Write, Grep and everything else from the
+    // request while still not approving the mkdir -- the exact opposite of
+    // what the flag is for, in both halves.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+    testing.allocator.free(cfg.allowed_tools);
+    cfg.allowed_tools = try testing.allocator.dupe(u8, "Bash(mkdir:*)");
+
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "Bash"));
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "Read"));
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "Write"));
+
+    // A bare name in the allow list is just as non-restrictive.
+    testing.allocator.free(cfg.allowed_tools);
+    cfg.allowed_tools = try testing.allocator.dupe(u8, "Bash");
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "Read"));
+
+    // `--tools` still narrows, which is its documented job.
+    testing.allocator.free(cfg.tools_allowlist);
+    cfg.tools_allowlist = try testing.allocator.dupe(u8, "Read,Grep");
+    cfg.tools_flag_set = true;
+    try testing.expect(isToolBlockedByCliFlags(&cfg, "Bash"));
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "Read"));
+}
+
+test "bench-r1 headless-contract: a SCOPED --disallowedTools entry keeps the tool advertised" {
+    // A bare name "removes the matching tool from Claude's context"; a scoped
+    // entry is a permission rule about one call shape and must leave the tool
+    // in place. With `--allowedTools Bash --disallowedTools "Bash(rm:*)"`
+    // removing Bash outright, the run advertised zero tools and made no
+    // main-loop request at all -- so the deny rule the run existed to test
+    // never got a call to refuse.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+    testing.allocator.free(cfg.allowed_tools);
+    cfg.allowed_tools = try testing.allocator.dupe(u8, "Bash");
+    testing.allocator.free(cfg.disallowed_tools);
+    cfg.disallowed_tools = try testing.allocator.dupe(u8, "Bash(rm:*)");
+
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "Bash"));
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "Read"));
+
+    // The bare form still removes the tool (the other half of the contract).
+    testing.allocator.free(cfg.disallowed_tools);
+    cfg.disallowed_tools = try testing.allocator.dupe(u8, "Bash");
+    try testing.expect(isToolBlockedByCliFlags(&cfg, "Bash"));
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "Read"));
 }
 
 test "cli-flags-04: --disallowedTools removes just the named tool" {

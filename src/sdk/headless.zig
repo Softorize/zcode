@@ -59,7 +59,7 @@ const plugins_mod = @import("../core/plugins.zig");
 const permission_decision_mod = @import("../core/permission_decision.zig");
 const approval_mod = @import("../core/approval.zig");
 const env_mod = @import("../core/env.zig");
-const args_json = @import("args_json.zig");
+const args_json = @import("../core/args_json.zig");
 const skills_mod = @import("../core/skills.zig");
 const slash_expansion = @import("../core/slash_expansion.zig");
 
@@ -538,6 +538,33 @@ pub const TerminalMapping = struct {
 ///
 /// `.aborted` is mapped to an error deliberately: an interrupted turn never
 /// produced an answer, so a `--print` caller must not be told it succeeded.
+///
+/// ── max_turns_is_not_re_derived ──────────────────────────────────────────
+/// This mapping is the WHOLE answer for `--max-turns`, and the three result
+/// builders deliberately do NOT second-guess it with a
+/// `result.rounds >= max_turns` override of their own.
+///
+/// Those two numbers are not the same quantity. `--max-turns` feeds
+/// `AgentRuntime.max_tool_rounds_override`, which the loop compares against
+/// its TOOL-round counter (`if (rounds >= round_budget)`), while
+/// `TurnResult.rounds` reports MODEL ROUND TRIPS -- one more than the tool
+/// rounds whenever the turn ended on a final answer. Re-deriving the cap from
+/// the reported count therefore fired on turns the cap never stopped:
+/// `--max-turns 2` on a turn that made one tool round and then answered
+/// reported `error_max_turns` / `stop_reason: "max_turns"` / `is_error: true`
+/// / exit 1 over a perfectly complete answer, and `--max-turns 1` did the
+/// same to a prompt with no tool calls at all.
+///
+/// The loop is the only thing that knows whether its budget is what stopped
+/// it, and it already says so: `agent_runtime` sets `terminal_reason =
+/// .max_turns` at exactly that point -- including the case where an early
+/// `break` left its `rounds` counter one short of the budget, which that
+/// check handles by also looking at the rounds that actually ran and at
+/// whether the model's last response was still asking for tool calls.
+/// That holds whether the budget came from `--max-turns` or from
+/// `max_tool_rounds`. The override also silently outranked an honest
+/// `.api_error`/`.aborted` reason on the same turn, which the seeding was
+/// added to stop.
 pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
     return switch (reason) {
         .completed => .{ .subtype = .success, .stop_reason = "end_turn" },
@@ -942,17 +969,12 @@ fn runTurn(
     const tool_events = try buildToolEvents(allocator, runtime.session_id, result.tool_traces);
     errdefer freeToolEvents(allocator, tool_events);
 
-    // cli-headless-01: seed the subtype from the turn's own terminal reason
-    // first; the caps below only ever tighten it.
+    // cli-headless-01: the subtype comes from the turn's own terminal reason,
+    // which already covers the round cap. No `--max-turns` override here --
+    // see `max_turns_is_not_re_derived` on mapTerminalReason.
     const seeded = mapTerminalReason(result.terminal_reason);
     var subtype: output.ResultSubtype = seeded.subtype;
     var stop_reason: []const u8 = seeded.stop_reason;
-    if (rc.caps.max_turns) |mt| {
-        if (result.rounds >= mt) {
-            subtype = .error_max_turns;
-            stop_reason = "max_turns";
-        }
-    }
 
     const usage = blk: {
         runtime.token_status_lock.lock(rt.io) catch {};
@@ -997,6 +1019,7 @@ fn runTurn(
             .usage = usage,
             .model = try allocator.dupe(u8, runtime.active_model),
             .stop_reason = stop_reason,
+            .api_error_status = result.api_error_status,
             // cli-headless-08: the model's own validated payload, not the
             // caller's schema echoed back.
             .structured_output_json = try structuredOutputFor(allocator, rc.caps.json_schema, result.final_text),
@@ -2079,18 +2102,13 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             if (self.last_tool_events.len > 0) freeToolEvents(allocator, self.last_tool_events);
             self.last_tool_events = tool_events;
 
-            // cli-headless-01: same terminal-reason seeding as runTurn, so a
-            // turn that failed hard mid-session is reported as an error on
-            // the stream-json wire too.
+            // cli-headless-01: same terminal-reason mapping as runTurn (and
+            // the same deliberate absence of a `--max-turns` override -- see
+            // `max_turns_is_not_re_derived`), so a turn that failed hard
+            // mid-session is reported as an error on the stream-json wire too.
             const seeded = mapTerminalReason(tr.terminal_reason);
-            var subtype: output.ResultSubtype = seeded.subtype;
-            var stop_reason: []const u8 = seeded.stop_reason;
-            if (self.rc.caps.max_turns) |mt| {
-                if (tr.rounds >= mt) {
-                    subtype = .error_max_turns;
-                    stop_reason = "max_turns";
-                }
-            }
+            const subtype: output.ResultSubtype = seeded.subtype;
+            const stop_reason: []const u8 = seeded.stop_reason;
             const usage = blk: {
                 runtime.token_status_lock.lock(rt.io) catch {};
                 defer runtime.token_status_lock.unlock(rt.io);
@@ -2135,6 +2153,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 .final_thinking = self.last_thinking,
                 .model = runtime.active_model,
                 .stop_reason = stop_reason,
+                .api_error_status = tr.api_error_status,
                 .structured_output_json = "",
                 .uuid = self.last_result_uuid,
             };
@@ -3091,10 +3110,14 @@ test "cli-headless-01: LIVE a hard provider failure emits an error result, not s
     const obj = parsed.value.object;
     try testing.expectEqualStrings("error_during_execution", obj.get("subtype").?.string);
     try testing.expectEqual(true, obj.get("is_error").?.bool);
-    // On an error the text moves to `error`; there is no `result` to mistake
-    // for an assistant answer.
-    try testing.expect(obj.get("result") == null);
+    // The failure is reported under BOTH keys: `error` for
+    // SDKResultErrorSchema, and `result` because the headless docs say
+    // "Claude Code prints the failure as the result on stdout". `is_error`
+    // and `subtype` above are what stop a consumer mistaking it for an
+    // assistant answer -- an absent `result` just hid the message from
+    // everything that reads that field.
     try testing.expect(std.mem.indexOf(u8, obj.get("error").?.string, "Model error: MissingApiKey") != null);
+    try testing.expect(std.mem.indexOf(u8, obj.get("result").?.string, "Model error: MissingApiKey") != null);
 }
 
 /// cli-headless-03: a stub external authorizer standing in for a real

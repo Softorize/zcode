@@ -189,7 +189,8 @@ zcode --strict exec --json "apply fix with hard policy gates"
 
 # scope what the agent may do
 zcode --sandbox no-network --approval-mode strict run "audit the repo"
-zcode --allowedTools "Read,Grep,Bash(git status)" --print "what changed?"
+zcode --tools "Read,Grep,Bash" --print "what changed?"           # narrow the tool set
+zcode --allowedTools "Bash(git status:*)" --print "what changed?" # pre-approve, don't prompt
 zcode --worktree=review --tmux run "review the branch"
 
 # review, sessions, background sessions

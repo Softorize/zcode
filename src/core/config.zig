@@ -11,6 +11,13 @@ const permission_decision = @import("permission_decision.zig");
 pub const load = config_parse.load;
 pub const resolveWorkingDirectory = config_parse.resolveWorkingDirectory;
 
+/// zcode's built-in `approval_mode`, used by `Config.init` and named here so
+/// a caller can ask "is this still the built-in default?" without hard-coding
+/// the spelling. `config_parse.applyHeadlessManualDefault` is that caller: a
+/// `--print` run must fail closed, and the ONLY value it is allowed to
+/// replace is this one.
+pub const default_approval_mode = "tiered-auto";
+
 /// A single settings-sourced environment variable (settings-02). Both
 /// `name` and `value` are owned by `Config`; freed in `Config.deinit`.
 pub const EnvPair = struct {
@@ -489,7 +496,7 @@ pub const Config = struct {
             .provider_timeout_ms = 60_000,
             .provider_retry_count = 2,
             .profile = try allocator.dupe(u8, "default"),
-            .approval_mode = try allocator.dupe(u8, "tiered-auto"),
+            .approval_mode = try allocator.dupe(u8, default_approval_mode),
             .sandbox = try allocator.dupe(u8, "workspace-write"),
             .interactive_streaming = true,
             .intent_reprompt_enabled = true,
@@ -828,7 +835,15 @@ pub const Config = struct {
     }
 
     fn isKnownApprovalMode(name: []const u8) bool {
-        const known = [_][]const u8{ "tiered-auto", "manual", "strict" };
+        // `default` is the reference's BASELINE mode name ("Manual mode ...
+        // appears as `default` in SDK options and settings"), which
+        // `permission_decision.isReferenceModeName` deliberately excludes so
+        // that "did the user name a reference mode explicitly?" stays
+        // answerable. It is still a perfectly valid value to hold -- it is
+        // what `config_parse.applyHeadlessManualDefault` installs for a
+        // `--print` run and what `permissions.defaultMode: "default"` means
+        // -- so the validator has to know it.
+        const known = [_][]const u8{ "tiered-auto", "manual", "strict", "default" };
         for (known) |k| {
             if (std.ascii.eqlIgnoreCase(name, k)) return true;
         }

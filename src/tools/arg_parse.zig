@@ -166,7 +166,7 @@ pub const PairIterator = struct {
 };
 
 /// One pair in the length-prefixed form `key#<len>=<len raw bytes>`.
-const LengthPrefixedPair = struct {
+pub const LengthPrefixedPair = struct {
     key: []const u8,
     /// Borrowed sub-slice of the input: the payload verbatim, with no
     /// un-escaping and therefore no allocation.
@@ -189,7 +189,16 @@ const LengthPrefixedPair = struct {
 /// at the end of the input or on a top-level separator; that boundary
 /// check is what keeps a legacy value that merely happens to look like
 /// `foo#3=bar...` from being misread as length-prefixed.
-fn scanLengthPrefixedPair(input: []const u8, start: usize) ?LengthPrefixedPair {
+///
+/// Public because `core/args_json.zig` walks the same blob to rebuild a
+/// JSON object from it (`tool_use.input` on the SDK wire, and the whole
+/// `StructuredOutput` document). Re-splitting a segment on its first
+/// `=` the way it used to turned `summary#8=one, two;` into the key
+/// `summary#8` with the value `one` -- wrong key, value cut at the
+/// comma -- so that walker has to recognise this form, and recognising
+/// it means calling this scanner rather than growing a second copy of
+/// it that would drift.
+pub fn scanLengthPrefixedPair(input: []const u8, start: usize) ?LengthPrefixedPair {
     var i = start;
     while (i < input.len) : (i += 1) {
         switch (input[i]) {

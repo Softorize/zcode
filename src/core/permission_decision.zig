@@ -78,6 +78,27 @@ pub fn isReferenceModeName(s: []const u8) bool {
         std.ascii.eqlIgnoreCase(s, "auto");
 }
 
+/// True for every mode name `decide` can actually resolve: the five reference
+/// names above PLUS the baseline `default` ("Manual mode ... appears as
+/// `default` in SDK options and settings").
+///
+/// `isReferenceModeName` answers a different question -- "did the caller name
+/// a *reference* mode explicitly?", which `resolveInitialPermissionMode` and
+/// `config_parse.applyHeadlessManualDefault` both depend on excluding
+/// `default` from -- so it cannot double as the dispatch predicate.
+/// `approval.evaluate` used `isReferenceModeName` for the dispatch and
+/// therefore had no branch at all for `default`: it fell through every legacy
+/// string compare to the terminal "unknown approval mode" denial, which
+/// refused every call no rule matched in a flagless `--print` run.
+///
+/// Note the asymmetry with `modeFromString`, whose catch-all maps ANY
+/// unrecognized string to `.default`: this predicate must stay a real name
+/// check so a typo'd mode keeps failing closed as an unknown mode rather than
+/// silently becoming the baseline.
+pub fn isDecidableModeName(s: []const u8) bool {
+    return isReferenceModeName(s) or std.ascii.eqlIgnoreCase(s, "default");
+}
+
 fn tierDefault(tier: types.RiskTier) Outcome {
     return switch (tier) {
         .LOW => .allow,
@@ -102,6 +123,30 @@ pub fn decide(
 
     switch (mode) {
         .bypassPermissions => return .allow,
+        // Plan mode's EDIT block is not something an allow rule can lift,
+        // which is why it is resolved HERE, above the
+        // `rule_result == .allow` branch below. Documented
+        // (permission-modes, "Analyze before you edit with plan mode"):
+        // "Claude reads files, runs shell commands to explore, and writes a
+        // plan, but does not edit your source. Except in interactive terminal
+        // sessions with bypass permissions available, edits stay blocked
+        // until you approve the plan", and "Plan mode keeps its blocks
+        // wherever Claude Code runs without an interactive terminal,
+        // including non-interactive runs with `-p`".
+        //
+        // Layering the mode UNDER the allow rules (the previous order) meant
+        // `permissions.allow: ["Write"]` plus `--permission-mode plan` wrote
+        // the file: the allow rule matched first and returned before plan was
+        // ever consulted. An allow rule says "you need not ask about this";
+        // plan mode says "this does not happen yet". The second is not a
+        // weaker form of the first.
+        //
+        // Only the EDIT half is unliftable. Plan mode exists so the model can
+        // look around, and the sentence above says it "runs shell commands to
+        // explore", so a non-mutating call keeps the ordinary posture below:
+        // an allow rule still applies to it, and without one anything above
+        // the read-only tier is still refused.
+        .plan => if (is_edit) return .deny,
         .dontAsk => {
             // Like default, but never prompts: a tier that would ask is denied.
             if (rule_result == .allow or session_allowed) return .allow;
@@ -116,6 +161,8 @@ pub fn decide(
 
     return switch (mode) {
         .acceptEdits => if (is_edit) .allow else tierDefault(tier),
+        // Only the non-edit half reaches here: an edit already returned
+        // `.deny` above, where no allow rule could reach it.
         .plan => if (tier == .LOW) .allow else .deny,
         // `auto` has no classifier in zcode (see the Mode doc comment), so it
         // is a documented approximation of `.default`'s ask-on-tier behavior
@@ -123,6 +170,26 @@ pub fn decide(
         .default, .auto => tierDefault(tier),
         .bypassPermissions, .dontAsk => unreachable,
     };
+}
+
+/// True when `mode` itself refuses this call, whatever the rule engine said.
+///
+/// `decide` already encodes this (plan's edit block resolves before the allow
+/// branch), but the tool gate does NOT always route through `decide`: when the
+/// rule engine returns `.allow` or `.ask` for a call,
+/// `agent_tools.executeToolCall` acts on that class directly and
+/// `approval.evaluate` is never reached. Exposing the mode's veto as its own
+/// predicate is what lets that fast path stay fast and still honour the mode
+/// -- one definition of "the mode blocks this", used by both sites.
+///
+/// `mutates_files` is the question plan mode actually asks ("does this change
+/// the source?"), which is a strictly WIDER set than `decide`'s `is_edit`
+/// (that one answers "does acceptEdits auto-approve this?" and deliberately
+/// excludes Delete/Move/Copy). Callers should pass
+/// `approval.isPathSafetyTool`, not `approval.isEditTool`: deleting a file is
+/// not exploration.
+pub fn modeVetoesAllowRule(mode: Mode, tier: types.RiskTier, mutates_files: bool) bool {
+    return decide(mode, .allow, tier, mutates_files, true) == .deny;
 }
 
 const testing = std.testing;
@@ -232,4 +299,75 @@ test "default mode tier mapping" {
     try testing.expectEqual(Outcome.allow, decide(.default, null, .LOW, false, false));
     try testing.expectEqual(Outcome.ask, decide(.default, null, .MEDIUM, false, false));
     try testing.expectEqual(Outcome.ask, decide(.default, null, .HIGH, false, false));
+}
+
+test "bench-r1 headless-contract: plan mode's EDIT block is not liftable by an allow rule" {
+    // "Plan mode ... does not edit your source. Except in interactive
+    // terminal sessions with bypass permissions available, edits stay blocked
+    // until you approve the plan", and "Plan mode keeps its blocks wherever
+    // Claude Code runs without an interactive terminal, including
+    // non-interactive runs with -p."
+    //
+    // The regression this guards: `permissions.allow: ["Write"]` plus
+    // `--permission-mode plan` wrote the file, because `rule_result == .allow`
+    // was resolved before the mode was.
+    try testing.expectEqual(Outcome.deny, decide(.plan, .allow, .MEDIUM, true, false));
+    // A session "always allow" cannot lift it either.
+    try testing.expectEqual(Outcome.deny, decide(.plan, null, .MEDIUM, true, true));
+    // An edit is blocked even when its tier is LOW: the block is about not
+    // changing anything, not about risk.
+    try testing.expectEqual(Outcome.deny, decide(.plan, .allow, .LOW, true, false));
+
+    // Exploration still works, which is what plan mode is FOR: "Claude reads
+    // files, runs shell commands to explore, and writes a plan." A read-only
+    // call proceeds, and a non-edit call with an explicit allow rule keeps the
+    // posture it had before this change.
+    try testing.expectEqual(Outcome.allow, decide(.plan, null, .LOW, false, false));
+    try testing.expectEqual(Outcome.allow, decide(.plan, .allow, .MEDIUM, false, false));
+    // Without a rule, anything above read-only is still refused, and plan
+    // mode never prompts.
+    try testing.expectEqual(Outcome.deny, decide(.plan, null, .MEDIUM, false, false));
+    try testing.expectEqual(Outcome.deny, decide(.plan, null, .HIGH, false, false));
+    // A deny rule still wins, as it does in every mode.
+    try testing.expectEqual(Outcome.deny, decide(.plan, .deny, .LOW, false, false));
+
+    // No other mode gained a veto: they all still honour an allow rule.
+    for ([_]Mode{ .default, .acceptEdits, .dontAsk, .auto, .bypassPermissions }) |mode| {
+        try testing.expectEqual(Outcome.allow, decide(mode, .allow, .MEDIUM, true, false));
+    }
+}
+
+test "bench-r1 headless-contract: modeVetoesAllowRule agrees with decide everywhere" {
+    // The tool gate acts on the rule engine's `.allow`/`.ask` classes without
+    // reaching `decide`, so the two must not be able to disagree.
+    for ([_]Mode{ .default, .acceptEdits, .plan, .bypassPermissions, .dontAsk, .auto }) |mode| {
+        for ([_]types.RiskTier{ .LOW, .MEDIUM, .HIGH }) |tier| {
+            for ([_]bool{ true, false }) |mutates| {
+                const vetoed = modeVetoesAllowRule(mode, tier, mutates);
+                const via_decide = decide(mode, .allow, tier, mutates, true) == .deny;
+                try testing.expectEqual(via_decide, vetoed);
+            }
+        }
+    }
+    // Concretely: plan mode vetoes a file-mutating call, and nothing else
+    // vetoes anything.
+    try testing.expect(modeVetoesAllowRule(.plan, .MEDIUM, true));
+    try testing.expect(!modeVetoesAllowRule(.plan, .MEDIUM, false));
+    try testing.expect(!modeVetoesAllowRule(.default, .MEDIUM, true));
+    try testing.expect(!modeVetoesAllowRule(.acceptEdits, .MEDIUM, true));
+    try testing.expect(!modeVetoesAllowRule(.bypassPermissions, .HIGH, true));
+}
+
+test "bench-r1 headless-contract: Manual (default) mode asks for what a -p run must deny" {
+    // The floor of `claude -p`: "with no permission mode set start in Manual
+    // mode ... Calls needing approval are denied unless you approve them with
+    // an allow rule, hook, canUseTool callback, or --permission-prompt-tool."
+    // `decide` reports `.ask`; `approval.evaluate` turns that into a denial
+    // when there is no approver (covered by its own tests).
+    try testing.expectEqual(Outcome.ask, decide(.default, null, .MEDIUM, false, false));
+    try testing.expectEqual(Outcome.ask, decide(.default, null, .HIGH, false, false));
+    // An allow rule is the documented way out.
+    try testing.expectEqual(Outcome.allow, decide(.default, .allow, .MEDIUM, false, false));
+    // Reads inside the working directory need no approval.
+    try testing.expectEqual(Outcome.allow, decide(.default, null, .LOW, false, false));
 }

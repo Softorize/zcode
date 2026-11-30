@@ -28,7 +28,7 @@ closer to the project.
 Per run:
 
 ```bash
-zcode --allowedTools "Read,Grep,Bash(git status)" --print "what changed?"
+zcode --allowedTools "Read,Grep,Bash(git status:*)" --print "what changed?"
 zcode --disallowedTools "Bash,Write" --print "review this diff"
 zcode --tools ""           # disable all tools
 zcode --tools default      # unrestricted
@@ -37,18 +37,33 @@ zcode --tools default      # unrestricted
 `--allowedTools` / `--disallowedTools` are comma-separated and repeatable.
 Inside a session, `/permissions` shows and edits the rules.
 
+`--allowedTools` **pre-approves**, it does not restrict: each entry becomes an
+allow rule "in addition to settings.json files", so the named calls run
+without a prompt and everything else keeps its usual posture. It does *not*
+narrow the tool set advertised to the model — `--tools` is the flag that does
+that, and `--disallowedTools` is the one that removes a tool. Note what that
+means for a bare tool name: `--allowedTools Bash` pre-approves *every* shell
+command for the run, so scope it (`--allowedTools "Bash(git status:*)"`) when
+that is not what you want.
+
 ## Approval modes
 
 `--approval-mode <mode>`, also spelled `--permission-mode`. Default
-`tiered-auto`. Also settable as `approval_mode` in `config.toml`.
+`tiered-auto` interactively; a headless run (`--print`, `run`, `exec`) with no
+mode flag starts in the reference's Manual mode instead, which appears as
+`default` and denies any call no allow rule, hook or flag approved. Also
+settable as `approval_mode` in `config.toml`, and as
+`permissions.defaultMode` in `settings.json` — either of which wins over that
+headless default.
 
 | Mode | Behaviour |
 | --- | --- |
-| `tiered-auto` | Low/medium-risk calls run; high-risk calls prompt. The default. |
+| `tiered-auto` | Low/medium-risk calls run; high-risk calls prompt. The interactive default. |
+| `default` | Read-only calls run; anything else prompts, and is denied where there is nobody to prompt. The headless default. |
 | `manual` | Prompt for anything that is not explicitly allowed. |
 | `strict` | Never prompt. A call that would need approval is blocked. |
 | `acceptEdits` | Accept file edits without prompting. |
-| `plan` | Plan only; no mutating tool calls. |
+| `plan` | Plan only; no mutating tool calls, and no allow rule lifts that — until you approve the plan, after which the session returns to the ordinary posture. |
 | `bypassPermissions` | Skip permission checks. |
 | `dontAsk` | Never prompt. |
 | `auto` | Accepted for compatibility, and approximated - there is no cloud classifier behind it. |

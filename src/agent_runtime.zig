@@ -16,6 +16,7 @@ const instructions_mod = @import("core/instructions.zig");
 const model_output = @import("core/model_output.zig");
 const parse_helpers = @import("core/parse_helpers.zig");
 const wire_turn = @import("core/wire_turn.zig");
+const args_json_mod = @import("core/args_json.zig");
 const types = @import("core/types.zig");
 const skills_types = @import("core/skill_types.zig");
 const provider_caps = @import("core/provider_caps.zig");
@@ -249,6 +250,9 @@ pub const TerminalReason = enum {
 pub const TurnResult = struct {
     final_text: []u8,
     tool_traces: []ToolTrace,
+    /// Model round trips this turn made -- the "agentic turns" `--max-turns`
+    /// bounds and the SDK result envelope's `num_turns`. A turn that called a
+    /// tool and then gave a final answer is 2.
     rounds: usize,
     compaction_applied: bool,
     strict_violation: bool,
@@ -256,6 +260,15 @@ pub const TurnResult = struct {
     /// Why the turn ended. Defaults to `.completed` so existing struct
     /// literals that omit it keep the prior (normal-completion) meaning.
     terminal_reason: TerminalReason = .completed,
+    /// HTTP status of the API failure that ended the turn, when one did.
+    ///
+    /// Null on every other path. Feeds the SDK result envelope's documented
+    /// `api_error_status` field: a terminal API error used to reach stdout as
+    /// a bare `error_during_execution` with the actual "HTTP 400 ..." only on
+    /// stderr, so an automated consumer could tell the run failed but not
+    /// whether it was a bad request, an auth problem or a rate limit -- the
+    /// one thing it needs to decide whether retrying can help.
+    api_error_status: ?u16 = null,
     /// headless-sdk-missed-184: the extended-thinking text for the round
     /// that produced `final_text`, when the model returned one and
     /// `cfg.ui_thinking_summary` is on. Null on every early-return path
@@ -571,6 +584,55 @@ fn resolveInitialPermissionMode(cfg_approval_mode: []const u8, from_settings: ?p
         return permission_decision_mod.modeFromString(cfg_approval_mode);
     }
     return from_settings;
+}
+
+/// The model's `StructuredOutput` call in this round's tool calls, or null.
+/// Matches the dispatch synonym as well as the canonical name, so the lookup
+/// agrees with `tools/tool_dispatch.zig`'s own name table.
+fn findStructuredOutputCall(calls: []const parse_helpers.ToolCall) ?parse_helpers.ToolCall {
+    for (calls) |call| {
+        if (std.mem.eql(u8, call.name, structured_output_mod.TOOL_NAME) or
+            std.mem.eql(u8, call.name, "structured_output")) return call;
+    }
+    return null;
+}
+
+/// The human-readable part of an API error response body, or null when there
+/// is nothing usable.
+///
+/// The Messages API shape is `{"type":"error","error":{"type":"...",
+/// "message":"..."}}`, so `error.message` is preferred. Anything else that is
+/// non-empty is returned whole rather than discarded: a CDN's plain-text 502,
+/// a gateway's own JSON shape and a proxy's HTML title (already reduced by
+/// `sanitizeHtmlPayload` upstream) are all more use to whoever reads the run's
+/// result than no detail at all. Truncated, because this ends up in the
+/// result envelope and an error page can be arbitrarily long.
+///
+/// Caller owns the result.
+fn apiErrorDetail(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const max_detail = 2048;
+
+    if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("error")) |err_val| {
+                if (err_val == .object) {
+                    if (err_val.object.get("message")) |msg| {
+                        if (msg == .string and msg.string.len > 0) {
+                            return allocator.dupe(u8, msg.string[0..@min(msg.string.len, max_detail)]) catch null;
+                        }
+                    }
+                }
+                if (err_val == .string and err_val.string.len > 0) {
+                    return allocator.dupe(u8, err_val.string[0..@min(err_val.string.len, max_detail)]) catch null;
+                }
+            }
+        }
+    } else |_| {}
+
+    return allocator.dupe(u8, trimmed[0..@min(trimmed.len, max_detail)]) catch null;
 }
 
 fn resolvePermissionRulesPath(allocator: std.mem.Allocator) ![]u8 {
@@ -1251,6 +1313,11 @@ pub const AgentRuntime = struct {
             // directly in core/permission_rules.zig.
             permission_rules.loadFromSettingsJson(allocator, cwd, null) catch {};
         }
+        // `--allowedTools` / `--disallowedTools` are permission rules, layered
+        // on top of the disk sources ("in addition to settings.json files").
+        // NOT behind the is_test guard: this reads only `cfg`, touches no
+        // disk, and a test that sets the fields should see their effect.
+        permission_rules.loadFromCliToolFlags(cfg.allowed_tools, cfg.disallowed_tools) catch {};
 
         // Additional workspace roots registered via `/add-dir`. Loaded once
         // here so the sandbox treats them as in-bounds (permissions-05).
@@ -2322,6 +2389,23 @@ pub const AgentRuntime = struct {
         }
 
         var rounds: usize = 0;
+        // Model round trips actually made this turn -- what `TurnResult.rounds`
+        // reports and what `--max-turns` is measured against. Deliberately
+        // NOT the `rounds` loop variable: that one is the index of the round
+        // being set up (every `rounds == 0` check below means "first round"),
+        // and because the loop `break`s out of its final iteration before the
+        // `rounds += 1` continue expression runs, it ends up counting
+        // COMPLETED TOOL rounds -- one less than the number of requests sent
+        // whenever the turn ended on a final answer. A tool round plus a
+        // final reply is two agentic turns and two requests, and reporting it
+        // as `num_turns: 1` made the field unreadable; the same undercount
+        // also meant `--max-turns 2` never compared equal and reported
+        // `success` where the limit had in fact been reached.
+        var model_round_trips: usize = 0;
+        // True when the most recent model response asked for tool calls, i.e.
+        // the model wanted another round. Starts false so a turn that never
+        // got a response cannot be blamed on the round budget.
+        var last_response_requested_tools = false;
         // Phase 5 (hooks-01): the Stop hook can force the turn to continue (exit
         // 2 / decision:block). `round_budget` starts at max_rounds and is bumped
         // by a small allowance each time a Stop hook forces a continuation, so a
@@ -2339,6 +2423,10 @@ pub const AgentRuntime = struct {
         // skips Stop hooks when the last turn is an API error). Set true in the
         // error-break path below; consulted at the turn-end Stop-hook gate.
         var api_error_break = false;
+        // HTTP status of the API failure that ends the turn, for the result
+        // envelope's `api_error_status`. Only ever set on the `.api_error`
+        // break below.
+        var api_error_status: ?u16 = null;
         // hooks-permissions-02 (corrected semantics): StopFailure fires
         // INSTEAD OF Stop when this turn ends because the model/API call
         // itself errored -- see `fireStopFailureHook`'s doc comment for the
@@ -2505,6 +2593,23 @@ pub const AgentRuntime = struct {
                         owned_tool_schemas = filtered;
                         tool_schemas = filtered;
                     }
+
+                    // A run with an active response schema (`--json-schema`)
+                    // REQUIRES one StructuredOutput call, so the tool is
+                    // advertised eagerly instead of sitting in the deferred
+                    // set behind a ToolSearch advisory. Applied last, after
+                    // every filter above, so a `--disallowedTools` entry
+                    // cannot leave the run demanding a tool it just removed
+                    // and then exhausting its retry budget. See
+                    // `tool_registry.withEagerStructuredOutput`.
+                    if (self.pending_response_schema) |schema_json| {
+                        if (!tool_registry.hasStructuredOutput(tool_schemas)) {
+                            const with_so = try tool_registry.withEagerStructuredOutput(self.allocator, tool_schemas, schema_json);
+                            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
+                            owned_tool_schemas = with_so;
+                            tool_schemas = with_so;
+                        }
+                    }
                 }
 
                 const mcp_instruction_delta = try self.collectMcpInstructionDeltas(tool_schemas, true);
@@ -2512,7 +2617,7 @@ pub const AgentRuntime = struct {
                 const skip_preprocessor = self.history.len() > 2 and agent_history.isShortFollowUp(prompt);
                 if (rounds == 0 and self.preprocessor_enabled and !skip_preprocessor) {
                     emitProgress(reporter, "running context preprocessor");
-                    const context_candidates = try context.gather(self.allocator, self.cwd, prompt, &self.snapshot, &self.git_capture_cache);
+                    const context_candidates = try context.gather(self.allocator, self.cwd, prompt, &self.snapshot, &self.git_capture_cache, &self.permission_rules);
                     defer context.freeBlocks(self.allocator, context_candidates);
                     preprocessor_result = preprocessor.preprocessWithSettings(
                         self.allocator,
@@ -2635,6 +2740,7 @@ pub const AgentRuntime = struct {
                     working_context,
                     prompt_mode,
                     !self.interactive,
+                    &self.permission_rules,
                 );
                 defer built.envelope.deinit();
 
@@ -2822,7 +2928,30 @@ pub const AgentRuntime = struct {
                         }
                         break :blk null;
                     };
-                    const err_msg = try std.fmt.allocPrint(self.allocator, "Model error: {s} (provider={s}, model={s})\n\n{s}", .{ @errorName(err), self.active_provider, self.active_model, description });
+                    // What the API itself said, when it said anything. The
+                    // mapped Zig error is a classification (`BadRequest`,
+                    // `CircuitBreakerOpen` once the retry stack gives up), not
+                    // a diagnosis -- the provider's own message is the only
+                    // text that names the actual problem, and it was being
+                    // dropped on the floor after the stderr warning. It has to
+                    // be IN the turn's final text, because that is what the
+                    // headless envelope prints as the run's `result`.
+                    const http_status = common.lastErrorStatus();
+                    if (http_status != 0) api_error_status = http_status;
+                    const api_detail = apiErrorDetail(self.allocator, common.lastErrorBody());
+                    defer if (api_detail) |d| self.allocator.free(d);
+                    const err_msg = if (api_detail) |detail|
+                        try std.fmt.allocPrint(
+                            self.allocator,
+                            "Model error: {s} (provider={s}, model={s}, http_status={d})\n\n{s}\n\nAPI said: {s}",
+                            .{ @errorName(err), self.active_provider, self.active_model, http_status, description, detail },
+                        )
+                    else
+                        try std.fmt.allocPrint(
+                            self.allocator,
+                            "Model error: {s} (provider={s}, model={s})\n\n{s}",
+                            .{ @errorName(err), self.active_provider, self.active_model, description },
+                        );
                     try self.appendHistoryTurn(.assistant, err_msg);
                     self.allocator.free(final_text);
                     final_text = err_msg;
@@ -2836,6 +2965,10 @@ pub const AgentRuntime = struct {
                     terminal_reason = .api_error;
                     break;
                 };
+                // One model round trip completed. Counted here, at the single
+                // place a response comes back, so the count cannot drift from
+                // the requests actually sent.
+                model_round_trips += 1;
                 defer self.allocator.free(response.raw);
                 defer self.allocator.free(response.text);
                 defer if (response.tool_calls_json.len > 0) self.allocator.free(response.tool_calls_json);
@@ -2923,6 +3056,13 @@ pub const AgentRuntime = struct {
 
                 var parsed = try model_output.parseWithNativeToolCalls(self.allocator, response.text, response.tool_calls_json);
                 defer parsed.deinit(self.allocator);
+
+                // Did the model's LAST word ask to keep going? Recorded here,
+                // beside the parse, because it is what separates "the round
+                // budget is what stopped this turn" from "the model finished
+                // and the budget merely happened to be spent" -- see the
+                // post-loop reason check.
+                last_response_requested_tools = parsed.tool_calls.len > 0;
 
                 // Check for cancellation after the model call returns. Done AFTER the
                 // parse (Phase 22, agent-loop-deep-01) so that if the model emitted
@@ -3550,6 +3690,47 @@ pub const AgentRuntime = struct {
                     break;
                 }
 
+                // A `StructuredOutput` call IS the turn's final answer, not a
+                // step on the way to one.
+                //
+                // Documented (headless, "Get structured output"):
+                // `--json-schema` is delivered to the model as a tool and
+                // "the structured output [goes] in the structured_output
+                // field" -- the model is told to "call this tool exactly once
+                // at the end of your response". Running it as an ordinary tool
+                // and looping for more left the turn with nowhere to end: the
+                // model had already given its final answer, the loop asked
+                // for another, and the run exhausted its budget. The payload
+                // becomes `final_text`, which is where
+                // `sdk/headless.structuredOutputFor` reads the envelope's
+                // `structured_output` from.
+                //
+                // A payload that does NOT validate falls through to the
+                // normal dispatch path below, where the tool returns the
+                // validator's corrective message and the existing
+                // schema-retry accounting gets its chance to nudge the model.
+                if (self.pending_response_schema) |schema_json| {
+                    if (findStructuredOutputCall(parsed.tool_calls)) |call| {
+                        const candidate = try args_json_mod.toJsonObject(self.allocator, call.args);
+                        var accepted = false;
+                        {
+                            errdefer self.allocator.free(candidate);
+                            var vres = try structured_output_mod.validate(self.allocator, schema_json, candidate);
+                            defer vres.deinit(self.allocator);
+                            accepted = vres.ok;
+                        }
+                        if (accepted) {
+                            errdefer self.allocator.free(candidate);
+                            try self.appendHistoryTurn(.assistant, candidate);
+                            self.allocator.free(final_text);
+                            final_text = candidate;
+                            emitProgress(reporter, "structured output accepted");
+                            break;
+                        }
+                        self.allocator.free(candidate);
+                    }
+                }
+
                 emitProgressFmt(reporter, "executing {d} tool call(s)", .{parsed.tool_calls.len});
                 var any_executed = false;
                 var round_had_mutation_block = false;
@@ -4140,7 +4321,29 @@ pub const AgentRuntime = struct {
         // Compare against round_budget (not max_rounds) so a Stop-hook
         // continuation that finishes naturally within its extra allowance is not
         // mislabeled as a max-rounds stop.
-        if (rounds >= round_budget) {
+        //
+        // Two readings of "the budget ran out", because `rounds` and the
+        // number of rounds that actually RAN are not the same number:
+        //   * `rounds >= round_budget` -- the `while` condition itself failed,
+        //     which is the plain exhaustion case.
+        //   * the loop `break`s out of its final iteration before the
+        //     `rounds += 1` continue expression runs, so after an early break
+        //     `rounds` is one short. `model_round_trips` counts the rounds
+        //     that ran, and when THAT reaches the budget while the model's
+        //     last response was still asking for tool calls, the turn stopped
+        //     because it had no round left -- not because the model was done.
+        //     (A `--max-turns 2` run whose second response repeats a tool call
+        //     is ended by the no-progress guard one statement before the
+        //     `while` condition would have ended it, and reported `success`
+        //     with an empty answer.)
+        // `last_response_requested_tools` is what keeps the second reading
+        // from firing on a turn that ENDED on a final answer, which is the
+        // whole reason the cap is not re-derived from the reported round
+        // count in the result builders (sdk/headless.mapTerminalReason,
+        // `max_turns_is_not_re_derived`).
+        if (rounds >= round_budget or
+            (last_response_requested_tools and model_round_trips >= round_budget))
+        {
             // Phase 22 (agent-loop-deep-11): promote the max-rounds stop from an
             // untyped text sentinel to the typed terminal reason. Only mark it
             // when an earlier terminal break (USD cap / structured-output cap)
@@ -4275,11 +4478,12 @@ pub const AgentRuntime = struct {
         return .{
             .final_text = final_text,
             .tool_traces = try traces.toOwnedSlice(),
-            .rounds = rounds,
+            .rounds = model_round_trips,
             .compaction_applied = compaction_applied_any,
             .strict_violation = strict_violation_any,
             .preprocessor_summary = pp_summary,
             .terminal_reason = terminal_reason,
+            .api_error_status = api_error_status,
             .final_thinking = self.thinkingForFinalText(final_text),
         };
     }
@@ -7794,6 +7998,7 @@ pub const AgentRuntime = struct {
             working_context,
             @fromBackingInt(@intCast(@backingInt(effective_mode))),
             !self.interactive,
+            &self.permission_rules,
         );
         defer built.envelope.deinit();
 
@@ -9122,6 +9327,74 @@ test "config-layout-missed-148: resolveInitialPermissionMode falls back to setti
 test "config-layout-missed-148: resolveInitialPermissionMode is null when neither source sets it" {
     try testing.expect(resolveInitialPermissionMode("tiered-auto", null) == null);
     try testing.expect(resolveInitialPermissionMode("strict", null) == null);
+}
+
+test "bench-r1 headless-contract: the headless `default` fallback does not shadow settings.json defaultMode" {
+    // `applyHeadlessManualDefault` stores the string "default", which
+    // `permission_decision.isReferenceModeName` deliberately excludes -- so a
+    // configured `permissions.defaultMode` still wins over it, exactly as it
+    // did over the old `tiered-auto`. If "default" counted as an explicit
+    // reference mode here, the fail-closed fix would silently have overridden
+    // every team's checked-in defaultMode.
+    try testing.expectEqual(
+        permission_decision_mod.Mode.acceptEdits,
+        resolveInitialPermissionMode("default", .acceptEdits).?,
+    );
+    try testing.expect(resolveInitialPermissionMode("default", null) == null);
+    // An explicit reference mode still beats settings.json.
+    try testing.expectEqual(
+        permission_decision_mod.Mode.plan,
+        resolveInitialPermissionMode("plan", .acceptEdits).?,
+    );
+}
+
+test "bench-r1 headless-contract: apiErrorDetail surfaces what the API actually said" {
+    // The mapped Zig error is a classification (`BadRequest`, or
+    // `CircuitBreakerOpen` once the retry stack gives up), not a diagnosis.
+    // The provider's own message was logged to stderr and then dropped, so a
+    // headless `result` said "An unexpected error occurred" about a response
+    // that had explained itself.
+    const alloc = testing.allocator;
+
+    const anthropic = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"the scripted API refuses this request\"}}";
+    const msg = apiErrorDetail(alloc, anthropic).?;
+    defer alloc.free(msg);
+    try testing.expectEqualStrings("the scripted API refuses this request", msg);
+
+    // A gateway's `error` string instead of an object.
+    const flat = apiErrorDetail(alloc, "{\"error\":\"upstream timeout\"}").?;
+    defer alloc.free(flat);
+    try testing.expectEqualStrings("upstream timeout", flat);
+
+    // Anything else non-empty is better than nothing: a CDN's plain-text 502
+    // or a reduced HTML title still names the problem.
+    const plain = apiErrorDetail(alloc, "  502 Bad Gateway\n").?;
+    defer alloc.free(plain);
+    try testing.expectEqualStrings("502 Bad Gateway", plain);
+
+    // Nothing captured -> nothing claimed. Never a fabricated detail.
+    try testing.expect(apiErrorDetail(alloc, "") == null);
+    try testing.expect(apiErrorDetail(alloc, "   \n\t") == null);
+}
+
+test "bench-r1 headless-contract: findStructuredOutputCall recognizes the tool and its dispatch synonym" {
+    var calls = [_]parse_helpers.ToolCall{
+        .{ .name = @constCast("Read"), .args = @constCast("path=a") },
+        .{ .name = @constCast("StructuredOutput"), .args = @constCast("functions=[\"alpha\"]") },
+    };
+    const found = findStructuredOutputCall(&calls).?;
+    try testing.expectEqualStrings("functions=[\"alpha\"]", found.args);
+
+    var snake = [_]parse_helpers.ToolCall{
+        .{ .name = @constCast("structured_output"), .args = @constCast("a=1") },
+    };
+    try testing.expect(findStructuredOutputCall(&snake) != null);
+
+    var none = [_]parse_helpers.ToolCall{
+        .{ .name = @constCast("Bash"), .args = @constCast("command=ls") },
+    };
+    try testing.expect(findStructuredOutputCall(&none) == null);
+    try testing.expect(findStructuredOutputCall(&.{}) == null);
 }
 
 test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved round with both tool_calls present" {

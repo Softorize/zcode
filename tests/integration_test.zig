@@ -106,6 +106,19 @@ fn expectExitZero(result: RunResult) !void {
     try testing.expectEqual(@as(u8, 0), result.exit_code);
 }
 
+// ── mock_scripted_approval_mode_note ──────────────────────────────────────
+//
+// Why several mock-scripted cases below pass `--approval-mode tiered-auto`.
+//
+// Those cases are about tool PARSING and the agent loop, not about
+// permissions: they script a tool call and then assert on what the loop did
+// with its result. A headless run now starts in the reference's Manual mode
+// (`core/config_parse.applyHeadlessManualDefault`) and denies a call that no
+// allow rule, flag or permission mode approves, so the legacy auto-approving
+// mode these cases were written against has to be asked for explicitly
+// instead of inherited from the built-in default. Spelling the flag out at
+// each site is also the honest record of what that case depends on.
+
 test "zcode version outputs version string" {
     const result = try runZcode(testing.allocator, &.{"version"});
     defer testing.allocator.free(result.stdout);
@@ -162,6 +175,9 @@ test "mock scripted schema wrapper executes real shell tool call" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "--sandbox",
         // This case verifies schema-wrapper parsing and shell execution. Keep
         // sandbox behavior out of scope so Linux CI does not depend on nested
@@ -220,6 +236,9 @@ test "mock scripted timed progress auto-continues with status check" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "--sandbox",
         "read-only",
         "exec",
@@ -411,6 +430,9 @@ test "mock scripted mutation requires verification before final response" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "exec",
         "--json",
         "implement the change in notes.txt and make sure it is verified before you stop",
@@ -464,6 +486,9 @@ test "mock scripted repeated reads trigger action-only stall guard" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "exec",
         "--json",
         "implement the requested change in output.txt",
@@ -526,6 +551,9 @@ test "mock scripted repeated next-step text after edit forces tool call" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "exec",
         "--json",
         "remove crypto-js and keep the lockfile consistent",
@@ -688,6 +716,9 @@ test "mock scripted bare shell prompt dispatches Bash before model" {
         "mock",
         "--model",
         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode",
+        "tiered-auto",
         "--sandbox",
         "danger-full-access",
         "exec",
@@ -765,6 +796,117 @@ test "headless-sdk-missed-184: --output-format stream-json emits a real thinking
         try testing.expectEqualStrings("The answer is 42.", try objectString(content[1].object, "text"));
     }
     try testing.expect(found_assistant);
+}
+
+test "a flagless headless run still reads a workspace file" {
+    // Regression for the headless fail-closed default. `--print` with no mode
+    // flag now starts in the reference's Manual mode, stored as the string
+    // `default`, which `core/approval.evaluate` had no branch for -- so it
+    // fell through to the terminal "unknown approval mode" denial and every
+    // call no rule matched was refused, LOW-tier reads inside the workspace
+    // included. `zcode -p "summarise README.md"` could not read anything.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io(), "workspace");
+    try tmp.dir.writeFile(rt.io(), .{ .sub_path = "workspace/readme.txt", .data = "marker-9F31-headless-read\n" });
+    const home_dir = try realPathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(home_dir);
+    const workspace_dir = try realPathAlloc(testing.allocator, tmp.dir, "workspace");
+    defer testing.allocator.free(workspace_dir);
+
+    const responses = [_][]const u8{
+        "{\"assistant\":\"Reading the file.\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"path\":\"readme.txt\"}}],\"control\":{\"continue\":true}}",
+        "{\"assistant\":\"The marker is marker-9F31-headless-read.\",\"tool_calls\":[],\"control\":{\"continue\":false}}",
+    };
+    const scripted = try scriptResponsesJson(testing.allocator, responses[0..]);
+    defer testing.allocator.free(scripted);
+
+    const result = try runZcodeWithEnvAtPath(testing.allocator, &.{
+        "--provider", "mock",
+        "--model",    "mock-agent",
+        // Deliberately NO --approval-mode: the flagless default is the thing
+        // under test.
+        "--print",    "--output-format",
+        "json",       "--max-turns",
+        "2",          "summarise readme.txt",
+    }, &.{
+        .{ .key = "HOME", .value = home_dir },
+        .{ .key = "ZCODE_MOCK_RESPONSES", .value = scripted },
+    }, workspace_dir);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    try expectExitZero(result);
+
+    var parsed = try parseJsonOutput(testing.allocator, result.stdout);
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    // The Read was not refused.
+    const denials = obj.get("permission_denials") orelse return error.MissingField;
+    if (denials.array.items.len != 0) {
+        std.debug.print("\n--- unexpected permission_denials:\n{s}\n", .{result.stdout});
+    }
+    try testing.expectEqual(@as(usize, 0), denials.array.items.len);
+
+    // And a turn that finished INSIDE `--max-turns 2` reports itself honestly.
+    // `num_turns` counts model round trips (a tool round plus the final reply
+    // is 2) while the cap is measured in tool rounds, so re-deriving the cap
+    // from `num_turns >= max_turns` turned every normally-completed run into
+    // `error_max_turns` / `is_error: true` / exit 1.
+    try testing.expectEqualStrings("success", try objectString(obj, "subtype"));
+    try testing.expectEqual(@as(i64, 2), obj.get("num_turns").?.integer);
+    try testing.expect(!obj.get("is_error").?.bool);
+}
+
+test "--max-turns still reports error_max_turns when the cap is what stopped the turn" {
+    // The companion of the case above: the honest `error_max_turns` must not
+    // be lost while fixing the false one. The same tool round is scripted
+    // forever and the cap is 2, so the model is still asking for tool calls
+    // when its last permitted round runs -- the loop, not the model, ends the
+    // turn. That second round is also where the no-progress guard breaks out
+    // of the loop one statement before the `while` condition would have, so
+    // the loop's own `rounds` counter is one short of the budget and only the
+    // ran-rounds reading of "out of budget" fires. Reporting that as `success`
+    // (with an empty answer, since the mock never produced a final text) is
+    // exactly what the removed `num_turns >= max_turns` override was hiding.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io(), "workspace");
+    try tmp.dir.writeFile(rt.io(), .{ .sub_path = "workspace/readme.txt", .data = "marker-4C02-capped\n" });
+    const home_dir = try realPathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(home_dir);
+    const workspace_dir = try realPathAlloc(testing.allocator, tmp.dir, "workspace");
+    defer testing.allocator.free(workspace_dir);
+
+    const responses = [_][]const u8{
+        "{\"assistant\":\"Reading again.\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"path\":\"readme.txt\"}}],\"control\":{\"continue\":true}}",
+    };
+    const scripted = try scriptResponsesJson(testing.allocator, responses[0..]);
+    defer testing.allocator.free(scripted);
+
+    const result = try runZcodeWithEnvAtPath(testing.allocator, &.{
+        "--provider", "mock",
+        "--model",    "mock-agent",
+        "--print",    "--output-format",
+        "json",       "--max-turns",
+        "2",          "keep reading readme.txt",
+    }, &.{
+        .{ .key = "HOME", .value = home_dir },
+        .{ .key = "ZCODE_MOCK_RESPONSES", .value = scripted },
+    }, workspace_dir);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    var parsed = try parseJsonOutput(testing.allocator, result.stdout);
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("error_max_turns", try objectString(obj, "subtype"));
+    try testing.expectEqualStrings("max_turns", try objectString(obj, "stop_reason"));
+    try testing.expect(obj.get("is_error").?.bool);
+    try testing.expect(result.exit_code != 0);
 }
 
 test "prompt inspect summary reports skipped preprocessor and omits packets" {

@@ -1659,6 +1659,44 @@ fn setOwnedStringLower(allocator: std.mem.Allocator, target: *[]u8, value: []con
     target.* = next;
 }
 
+/// The permission mode a headless run starts in when nothing on the command
+/// line asked for one.
+///
+/// Documented contract (permission-modes, "Tool calls denied in `claude -p`
+/// and Agent SDK runs"): a `-p` run "with no permission mode set start[s] in
+/// Manual mode. This mode appears as `default` in SDK options and settings.
+/// Calls needing approval are denied unless you approve them with an allow
+/// rule, hook, `canUseTool` callback, or `--permission-prompt-tool`."
+///
+/// zcode's own built-in default is `tiered-auto`, which auto-approves every
+/// LOW *and MEDIUM* tier call with no approver consulted at all
+/// (`core/approval.zig`). In an interactive session that is a deliberate
+/// ergonomics choice; in a non-interactive `--print` run it is a fail-OPEN
+/// gate: `Bash(mkdir x)`, `Write` and `Edit` all executed with no allow rule,
+/// no flag and no permission mode, which also made every path-scoped deny
+/// rule and every allow-rule shape untestable because the tool ran either
+/// way.
+///
+/// Only the built-in default is replaced, and only for a headless run:
+///   * an explicit `--permission-mode` / `--approval-mode` is handled by the
+///     caller and never reaches here;
+///   * `strict` / `manual` / any reference spelling from config.toml is left
+///     alone (all of them are at least as restrictive already);
+///   * `permissions.defaultMode` from settings.json still wins, because
+///     `agent_runtime.resolveInitialPermissionMode` only lets
+///     `cfg.approval_mode` override it when it names a *reference* mode, and
+///     `default` deliberately is not one (`permission_decision
+///     .isReferenceModeName`).
+///
+/// Known, accepted approximation (the same one `resolveInitialPermissionMode`
+/// documents): a user who writes `approval_mode = "tiered-auto"` into
+/// config.toml by hand is indistinguishable here from one who never set it.
+/// Resolving that needs a "was this explicit" bit threaded through `Config`.
+fn applyHeadlessManualDefault(allocator: std.mem.Allocator, cfg: *Config) !void {
+    if (!std.mem.eql(u8, cfg.approval_mode, config_mod.default_approval_mode)) return;
+    try cfg.setOwnedString(allocator, &cfg.approval_mode, "default");
+}
+
 fn applyCliOverrides(allocator: std.mem.Allocator, cfg: *Config, opts: *const cli.CliOptions) !void {
     if (opts.provider) |v| {
         try setOwnedStringLower(allocator, &cfg.default_provider, v);
@@ -1671,6 +1709,8 @@ fn applyCliOverrides(allocator: std.mem.Allocator, cfg: *Config, opts: *const cl
     }
     if (opts.approval_mode) |v| {
         try setOwnedStringLower(allocator, &cfg.approval_mode, v);
+    } else if (opts.print or opts.headless) {
+        try applyHeadlessManualDefault(allocator, cfg);
     }
     if (opts.sandbox) |v| {
         try setOwnedStringLower(allocator, &cfg.sandbox, v);
@@ -1880,6 +1920,74 @@ pub fn resolveWorkingDirectory(allocator: std.mem.Allocator, opts: *const cli.Cl
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "bench-r1 headless-contract: a -p run with no mode flag falls back to Manual, not tiered-auto" {
+    // "In Claude Code v2.1.302 or later, `claude -p` and Agent SDK runs with
+    // no permission mode set start in Manual mode. This mode appears as
+    // `default` in SDK options and settings."
+    //
+    // The regression this guards: zcode's built-in `tiered-auto` auto-approves
+    // every LOW *and MEDIUM* call with no approver at all, so a headless run
+    // executed mkdir, Write and Edit with no allow rule, no flag and no
+    // permission mode -- and the resulting fail-open also made every deny
+    // rule and allow-rule shape untestable, because the tool ran either way.
+    const allocator = testing.allocator;
+
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try testing.expectEqualStrings(config_mod.default_approval_mode, cfg.approval_mode);
+    try applyHeadlessManualDefault(allocator, &cfg);
+    try testing.expectEqualStrings("default", cfg.approval_mode);
+    // And it validates -- `default` is the reference's baseline mode name.
+    try cfg.validate();
+
+    // Idempotent: a second pass does not flip anything back.
+    try applyHeadlessManualDefault(allocator, &cfg);
+    try testing.expectEqualStrings("default", cfg.approval_mode);
+}
+
+test "bench-r1 headless-contract: only the BUILT-IN approval mode is replaced" {
+    const allocator = testing.allocator;
+    // Anything the user (or a config file) actually chose is left alone --
+    // including zcode's own stricter legacy modes and every reference
+    // spelling. Replacing those would be a behaviour change nobody asked for,
+    // and in `bypassPermissions`' case a security one.
+    const preserved = [_][]const u8{
+        "manual",  "strict",       "plan",    "acceptEdits",
+        "dontAsk", "auto",         "default", "bypassPermissions",
+        "bypass",  "accept-edits",
+    };
+    for (preserved) |mode| {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try cfg.setOwnedString(allocator, &cfg.approval_mode, mode);
+        try applyHeadlessManualDefault(allocator, &cfg);
+        try testing.expectEqualStrings(mode, cfg.approval_mode);
+    }
+}
+
+test "bench-r1 headless-contract: the fallback is headless-only" {
+    const allocator = testing.allocator;
+    // An interactive session keeps `tiered-auto`: there IS somebody to
+    // prompt there, which is the whole reason the mode exists.
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    var opts = cli.CliOptions{};
+    try applyCliOverrides(allocator, &cfg, &opts);
+    try testing.expectEqualStrings(config_mod.default_approval_mode, cfg.approval_mode);
+
+    // `--print` flips it.
+    opts.print = true;
+    try applyCliOverrides(allocator, &cfg, &opts);
+    try testing.expectEqualStrings("default", cfg.approval_mode);
+
+    // An explicit flag still wins over the fallback.
+    var flagged = try Config.init(allocator);
+    defer flagged.deinit(allocator);
+    var flag_opts = cli.CliOptions{ .print = true, .approval_mode = "acceptEdits" };
+    try applyCliOverrides(allocator, &flagged, &flag_opts);
+    try testing.expectEqualStrings("acceptedits", flagged.approval_mode);
+}
 
 test "strip quotes" {
     try testing.expectEqualStrings("abc", stripQuotes("\"abc\""));

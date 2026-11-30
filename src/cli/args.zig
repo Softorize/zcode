@@ -753,6 +753,91 @@ fn validateMcpConfigEntry(allocator: std.mem.Allocator, raw: []const u8) !void {
     parsed.deinit();
 }
 
+/// Upper bound on the piped stdin a headless run folds into its prompt.
+/// Generous enough for the documented use (`cat build-error.txt | claude -p`)
+/// and for a whole log file, bounded so a `yes | zcode -p ...` cannot grow the
+/// process without limit. Past the cap the leading bytes are kept and the rest
+/// dropped, which is the useful half of a build log.
+pub const max_piped_stdin_bytes = 4 * 1024 * 1024;
+
+/// Does this invocation want piped stdin folded into the prompt?
+///
+/// Pure predicate so the decision is testable without a real pipe. Three
+/// conditions, all necessary:
+///   * a headless run (`--print`, or the `run`/`exec` one-shots, which are
+///     documented print-equivalent entry points) -- the interactive REPL
+///     reads stdin as the user typing;
+///   * stdin is NOT a terminal -- on a TTY there is nothing piped to read and
+///     a blocking read would hang the run waiting for the user to press
+///     ctrl-D;
+///   * `--input-format stream-json` is NOT selected -- there stdin is the
+///     NDJSON control stream that drives the turns, and consuming it here
+///     would eat the first message.
+///
+/// "Was anything actually piped?" is answered by the caller, after the read:
+/// an empty pipe leaves the prompt alone.
+fn wantsPipedStdin(opts: *const CliOptions, stdin_is_tty: bool) bool {
+    if (!(opts.print or opts.headless or opts.command == .run or opts.command == .exec)) return false;
+    if (stdin_is_tty) return false;
+    if (opts.input_format) |fmt| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, fmt, " \t"), "stream-json")) return false;
+    }
+    return true;
+}
+
+/// Join a CLI prompt and piped stdin into the single prompt the turn runs on.
+/// Caller owns the result.
+///
+/// Either side may be absent: `cat log | zcode --print` (no positional
+/// prompt) sends the piped text as the whole prompt, and a prompt with no
+/// pipe is returned unchanged. When both are present the piped text follows
+/// the prompt after a blank line, so the instruction reads first and the data
+/// it refers to reads second -- the order the documented example
+/// (`cat build-error.txt | claude -p 'explain this build error'`) implies.
+pub fn joinPromptAndStdin(
+    allocator: std.mem.Allocator,
+    prompt: ?[]const u8,
+    piped: []const u8,
+) ![]u8 {
+    const trimmed = std.mem.trim(u8, piped, " \t\r\n");
+    const base = prompt orelse "";
+    if (trimmed.len == 0) return allocator.dupe(u8, base);
+    if (base.len == 0) return allocator.dupe(u8, trimmed);
+    return std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ base, trimmed });
+}
+
+/// Fold piped stdin into `opts.prompt` for a headless run.
+///
+/// Documented (headless, "Pipe data through Claude"): "Non-interactive mode
+/// reads stdin, so you can pipe data in and redirect the response out", with
+/// `cat build-error.txt | claude -p 'explain this build error'` as the worked
+/// example. zcode read nothing: the piped bytes were discarded and the model
+/// was asked to explain an error it had never been shown -- the failure mode
+/// is a confidently wrong answer, not an error message, which is why this is
+/// worth a bounded read rather than a diagnostic.
+///
+/// Returns the allocated prompt when it replaced `opts.prompt` (caller owns
+/// it; `opts.prompt` points into it), or null when nothing changed.
+pub fn mergePipedStdinIntoPrompt(allocator: std.mem.Allocator, opts: *CliOptions) !?[]u8 {
+    const stdin_is_tty = std.c.isatty(std.Io.File.stdin().handle) != 0;
+    if (!wantsPipedStdin(opts, stdin_is_tty)) return null;
+
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    var chunk: [16 * 1024]u8 = undefined;
+    const reader = std_io.stdinReader();
+    while (buf.items().len < max_piped_stdin_bytes) {
+        const n = reader.read(&chunk) catch break;
+        if (n == 0) break;
+        try buf.appendSlice(chunk[0..n]);
+    }
+    if (std.mem.trim(u8, buf.items(), " \t\r\n").len == 0) return null;
+
+    const merged = try joinPromptAndStdin(allocator, opts.prompt, buf.items());
+    opts.prompt = merged;
+    return merged;
+}
+
 pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions {
     // cli-flags-25: `claude -v` (with NO other arguments) prints the
     // version and exits; zcode keeps `-v` bound to --verbose everywhere
@@ -2889,7 +2974,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  -w, --worktree[=name]           Create (or reuse) a git worktree for this session
         \\      --tmux[=classic]            Spawn a detached tmux session rooted at the worktree (needs --worktree)
         \\      --add-dir <dir>             Additional directory to allow tool access to (repeatable)
-        \\      --allowedTools, --allowed-tools <tools...>      Comma/repeatable allow-list of tool names
+        \\      --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
         \\      --disallowedTools, --disallowed-tools <tools...>  Comma/repeatable deny-list of tool names
         \\      --tools <tools...>          Restrict the available tool set; "" disables all, "default" is unrestricted
         \\      --mcp-config <json-or-path> Load MCP servers from a JSON file or inline JSON string (repeatable)
@@ -2976,6 +3061,57 @@ pub fn printUsage(writer: anytype) !void {
 }
 
 const testing = std.testing;
+
+test "bench-r1 headless-contract: piped stdin joins the prompt, in reading order" {
+    // "Non-interactive mode reads stdin, so you can pipe data in and redirect
+    // the response out", worked example `cat build-error.txt | claude -p
+    // 'explain this build error'`. zcode dropped the piped bytes entirely, so
+    // the model was asked to explain an error it had never been shown -- a
+    // confidently wrong answer rather than an error message.
+    const alloc = testing.allocator;
+
+    const both = try joinPromptAndStdin(alloc, "explain this build error", "ERROR marker-B82C\n");
+    defer alloc.free(both);
+    // The instruction reads first, the data it refers to second.
+    try testing.expectEqualStrings("explain this build error\n\nERROR marker-B82C", both);
+
+    // Piped text with no positional prompt IS the prompt.
+    const piped_only = try joinPromptAndStdin(alloc, null, "just this\n");
+    defer alloc.free(piped_only);
+    try testing.expectEqualStrings("just this", piped_only);
+
+    // Nothing piped leaves the prompt untouched.
+    const prompt_only = try joinPromptAndStdin(alloc, "do the thing", "   \n\t");
+    defer alloc.free(prompt_only);
+    try testing.expectEqualStrings("do the thing", prompt_only);
+
+    const neither = try joinPromptAndStdin(alloc, null, "");
+    defer alloc.free(neither);
+    try testing.expectEqualStrings("", neither);
+}
+
+test "bench-r1 headless-contract: stdin is only consumed when it is safe to" {
+    // A TTY has nothing piped and a blocking read would hang the run;
+    // `--input-format stream-json` owns stdin as its control stream, so
+    // eating a line here would swallow the first message; and the
+    // interactive REPL reads stdin as the user typing.
+    var headless = CliOptions{ .print = true, .command = .run };
+    try testing.expect(wantsPipedStdin(&headless, false));
+    try testing.expect(!wantsPipedStdin(&headless, true)); // a terminal
+
+    var streamed = CliOptions{ .print = true, .command = .run, .input_format = "stream-json" };
+    try testing.expect(!wantsPipedStdin(&streamed, false));
+    // Case and padding do not let it through either.
+    streamed.input_format = " Stream-Json ";
+    try testing.expect(!wantsPipedStdin(&streamed, false));
+
+    var repl = CliOptions{ .command = .repl };
+    try testing.expect(!wantsPipedStdin(&repl, false));
+
+    // The `run`/`exec` one-shots are documented print-equivalent entry points.
+    var exec = CliOptions{ .command = .exec };
+    try testing.expect(wantsPipedStdin(&exec, false));
+}
 
 test "parse run command" {
     const allocator = testing.allocator;

@@ -96,7 +96,7 @@ Flags:
   -w, --worktree[=name]           Create (or reuse) a git worktree for this session
       --tmux[=classic]            Spawn a detached tmux session rooted at the worktree (needs --worktree)
       --add-dir <dir>             Additional directory to allow tool access to (repeatable)
-      --allowedTools, --allowed-tools <tools...>      Comma/repeatable allow-list of tool names
+      --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
       --disallowedTools, --disallowed-tools <tools...>  Comma/repeatable deny-list of tool names
       --tools <tools...>          Restrict the available tool set; "" disables all, "default" is unrestricted
       --mcp-config <json-or-path> Load MCP servers from a JSON file or inline JSON string (repeatable)
