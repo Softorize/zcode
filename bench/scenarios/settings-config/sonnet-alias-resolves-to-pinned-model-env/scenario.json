@@ -1,0 +1,33 @@
+{
+  "id": "sonnet-alias-resolves-to-pinned-model-env",
+  "category": "settings-config",
+  "title": "ANTHROPIC_DEFAULT_SONNET_MODEL decides what the sonnet alias resolves to",
+  "doc_url": "https://code.claude.com/docs/en/env-vars#variables",
+  "notes": "The variables table describes ANTHROPIC_DEFAULT_SONNET_MODEL as the \"Model ID that the `sonnet` alias resolves to\". The scenario asks for the bare alias (model: \"sonnet\") and pins the alias to an explicit id, so the id on the wire shows whether the alias was resolved through the variable.",
+
+  "model": "sonnet",
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-5-20250929"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "One short line.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_model", "request_index": 0, "equals": "claude-sonnet-4-5-20250929"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

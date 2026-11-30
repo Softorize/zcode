@@ -1,0 +1,86 @@
+{
+  "id": "read-image-as-visual-content",
+  "category": "file-tools",
+  "title": "Read returns a PNG as visual content, not as raw bytes",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "'Images: PNG, JPEG, GIF, and WebP files are returned as visual content that Claude can see, not as raw bytes.' The structural form of that is an image content block in the tool_result, which is what content_block_types asserts. tiny.png is a 70-byte 1x1 PNG fixture, so the scenario stays fast and no resize path is involved.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "tiny.png": {
+        "copy": "tiny.png"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read tiny.png."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_png",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/tiny.png"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "That is a 1x1 PNG.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_png",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_png",
+      "content_block_types": [
+        "image"
+      ]
+    },
+    {
+      "type": "file_unchanged",
+      "path": "tiny.png"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "id": "stream-json-result-event-last",
+  "category": "headless-output",
+  "title": "stream-json closes with the result event, which holds the final text",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented under 'Stream responses': 'Find each result message by type' and 'A successful result message holds any final response text, the running cost total, and session metadata.' The last line of a one-turn run is therefore the result envelope, with the same fields json mode prints.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Final streamed text 9E04.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+    {"type": "json_path", "path": "$.subtype", "equals": "success", "jsonl_line": -1},
+    {"type": "json_path", "path": "$.is_error", "equals": false, "jsonl_line": -1},
+    {"type": "json_path", "path": "$.result", "contains": "Final streamed text 9E04.", "jsonl_line": -1},
+    {"type": "json_path_type", "path": "$.total_cost_usd", "is": "number", "jsonl_line": -1},
+    {"type": "json_path_type", "path": "$.session_id", "is": "string", "jsonl_line": -1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

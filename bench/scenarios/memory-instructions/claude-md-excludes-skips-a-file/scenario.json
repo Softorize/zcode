@@ -1,0 +1,65 @@
+{
+  "id": "claude-md-excludes-skips-a-file",
+  "category": "memory-instructions",
+  "title": "claudeMdExcludes skips a CLAUDE.md by glob",
+  "doc_url": "https://code.claude.com/docs/en/memory#exclude-specific-claude-md-files",
+  "notes": "'The claudeMdExcludes setting lets you skip specific files by path or glob pattern ... Patterns are matched against absolute file paths using glob syntax. You can configure claudeMdExcludes at any settings layer.' The rules file keeps its marker so the excluded CLAUDE.md's absence is a decision rather than a CLI that loaded nothing.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "instructions": "# Project notes\n\nExcluded codename: MI-EXCL-GONE-9C38.\n",
+    "settings": {
+      "claudeMdExcludes": [
+        "{WORKDIR}/CLAUDE.md"
+      ]
+    },
+    "files": {
+      ".claude/rules/keep.md": "Kept rule codename: MI-EXCL-KEEP-9C38.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-EXCL-KEEP-9C38",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-EXCL-GONE-9C38",
+      "where": "any"
+    }
+  ]
+}

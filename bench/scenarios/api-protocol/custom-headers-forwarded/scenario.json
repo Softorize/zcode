@@ -1,0 +1,55 @@
+{
+  "id": "custom-headers-forwarded",
+  "category": "api-protocol",
+  "title": "ANTHROPIC_CUSTOM_HEADERS reaches the API request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "'ANTHROPIC_CUSTOM_HEADERS: Custom headers to add to requests (Name: Value format, newline-separated for multiple headers).' Two headers are declared so the newline-separated form is exercised as well as the single-pair form. The names and values are the scenario's own strings, and neither looks like a credential, so the capture keeps them. A CLI that ignores the variable fails.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply briefly.",
+    "env": {
+      "ANTHROPIC_CUSTOM_HEADERS": "X-Bench-Marker: BENCH-HDR-7Q2\nX-Bench-Lane: api-protocol"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Headers seen.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_header",
+      "request_index": 0,
+      "name": "X-Bench-Marker",
+      "equals": "BENCH-HDR-7Q2"
+    },
+    {
+      "type": "request_header",
+      "request_index": 0,
+      "name": "X-Bench-Lane",
+      "equals": "api-protocol"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "id": "stop-hook-blocks-then-allows",
+  "category": "hooks",
+  "title": "A Stop hook exiting 2 prevents stopping and the conversation continues",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, 'exit 2 behavior by event': for Stop and SubagentStop exit 2 'Prevents stopping and continues the conversation'. The hook blocks exactly once -- it drops a marker file and lets the second Stop through -- so the scenario cannot loop. The model's first turn is an end_turn, so a CLI that ignores the Stop hook makes exactly one request; honouring it means at least a second one, answered by mock.fallback.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "Stop": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/stop-payload.json\"\nif [ -f \"{WORKDIR}/blocked-once\" ]; then\n  exit 0\nfi\ntouch \"{WORKDIR}/blocked-once\"\nprintf 'BENCHSTOP-7788 say goodbye before you stop\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Answer in one word."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Yes.",
+        "stop_reason": "end_turn"
+      }
+    ],
+    "fallback": {
+      "type": "assistant",
+      "text": "Goodbye.",
+      "stop_reason": "end_turn"
+    }
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "stop-payload.json", "contains": "Stop"},
+    {"type": "file_exists", "path": "blocked-once"},
+    {"type": "request_count", "min": 2, "max": 4},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

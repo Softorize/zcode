@@ -1,0 +1,61 @@
+{
+  "id": "mcp-strict-config-ignores-project",
+  "category": "mcp",
+  "title": "--strict-mcp-config loads only --mcp-config servers and skips .mcp.json",
+  "doc_url": "https://code.claude.com/docs/en/mcp",
+  "notes": "Documented as: 'Claude Code then loads the servers you pass with --mcp-config and skips the ones configured in places such as .mcp.json.' Two servers are configured from the same fixture, one in each place; only the flag-supplied one may reach the model. The scenario fails for a CLI that accepts the flag and ignores it, and for one that drops both servers.",
+
+  "setup": {
+    "git_init": true,
+    "mcp_servers": {
+      "projsrv": {
+        "type": "stdio",
+        "command": "python3",
+        "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+        "env": {"BENCH_MCP_CAPS": "tools"},
+        "alwaysLoad": true
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "clisrv": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json", "--strict-mcp-config"]
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["mcp__clisrv__echo"], "request_index": 0},
+    {"type": "request_tools_exclude", "names": ["mcp__projsrv__echo"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

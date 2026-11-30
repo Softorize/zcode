@@ -1,0 +1,51 @@
+{
+  "id": "project-settings-env-beats-user-settings-env",
+  "category": "settings-config",
+  "title": "Shared project settings outrank user settings for the same key",
+  "doc_url": "https://code.claude.com/docs/en/settings#settings-precedence",
+  "notes": "The precedence stack puts shared project settings above user settings, and the same page says an `env` block is an ordinary key that follows those levels. Both scopes set BENCH_PREC; a Bash command records what it actually saw, so the winner is proven on disk rather than inferred. The Bash allow rule lives at user scope because a project-scope file-tool allow rule is refused in a headless run of an untrusted checkout (see bench/README.md).",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {"allow": ["Bash"]},
+      "env": {"BENCH_PREC": "from-user-settings"}
+    },
+    "settings": {
+      "env": {"BENCH_PREC": "from-project-settings"}
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record which settings scope won."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_prec_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo \"prec=[${BENCH_PREC:-UNSET}]\" > prec.txt",
+              "description": "Record the variable"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Recorded.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_equals", "path": "prec.txt", "value": "prec=[from-project-settings]\n"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

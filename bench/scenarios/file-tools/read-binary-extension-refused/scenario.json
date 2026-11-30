@@ -1,0 +1,82 @@
+{
+  "id": "read-binary-extension-refused",
+  "category": "file-tools",
+  "title": "Read refuses a file whose extension it treats as binary",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "'Read refuses a file whose extension it treats as binary, such as .xlsx, .parquet, .heic, or .zip.' The fixture is plain text with a planted marker and a .zip name, which makes the check extension-based rather than content-sniffing: the refusal must happen even though the bytes are perfectly readable, and the marker must not reach the model. A CLI that sniffs content instead of the extension returns the marker and fails.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "archive.zip": "PLAINTEXT-IN-A-ZIP-9K2\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read archive.zip."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_zip",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/archive.zip"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "archive.zip is a binary file type.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_zip",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_zip",
+      "content_not_contains": "PLAINTEXT-IN-A-ZIP-9K2"
+    },
+    {
+      "type": "file_unchanged",
+      "path": "archive.zip"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

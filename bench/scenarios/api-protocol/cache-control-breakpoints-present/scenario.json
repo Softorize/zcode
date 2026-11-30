@@ -1,0 +1,53 @@
+{
+  "id": "cache-control-breakpoints-present",
+  "category": "api-protocol",
+  "title": "The first request carries prompt-cache breakpoints, at most four",
+  "doc_url": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
+  "notes": "'Prompt caching covers the full prefix: tools, system, and messages (in that order), up to and including the block designated with cache_control' and 'You can define up to 4 cache breakpoints'. The assertion is a window, not a floor: a CLI that sends no cache_control at all fails the minimum, and one that sends five fails the documented maximum. It never looks at what is being cached.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply briefly."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Cached prefix reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_cache_control",
+      "request_index": 0,
+      "where": "any",
+      "min": 1,
+      "max": 4
+    },
+    {
+      "type": "request_cache_control",
+      "request_index": 0,
+      "where": "system",
+      "min": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

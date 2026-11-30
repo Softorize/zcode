@@ -1,0 +1,84 @@
+{
+  "id": "glob-ignores-gitignore",
+  "category": "search-tools",
+  "title": "Glob finds a gitignored file alongside tracked ones",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "Glob and Grep are absent from the default tool set on macOS/Linux/WSL, and the documented way to get them back is to name one of them in --tools or --allowedTools (an allow rule in a settings file does not do it), which is why every scenario in this category passes --allowedTools Glob,Grep. Documented: 'Glob doesn't respect .gitignore by default, so it finds gitignored files alongside tracked ones. This differs from Grep.' The companion scenario grep-respects-gitignore asserts the opposite for Grep, so the pair pins the documented asymmetry.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      ".gitignore": "ignored/\n",
+      "tracked/kept.txt": "tracked\n",
+      "ignored/hidden.txt": "gitignored\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Glob"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_glob_1",
+            "name": "Glob",
+            "input": {
+              "pattern": "**/*.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Glob"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_glob_1",
+      "is_error": false,
+      "content_contains": "tracked/kept.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_glob_1",
+      "content_contains": "ignored/hidden.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

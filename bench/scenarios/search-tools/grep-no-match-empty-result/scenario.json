@@ -1,0 +1,88 @@
+{
+  "id": "grep-no-match-empty-result",
+  "category": "search-tools",
+  "title": "A Grep pattern with no matches returns an empty, non-error result",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "Glob and Grep are absent from the default tool set on macOS/Linux/WSL, and the documented way to get them back is to name one of them in --tools or --allowedTools (an allow rule in a settings file does not do it), which is why every scenario in this category passes --allowedTools Glob,Grep. Grep 'searches file contents for patterns'; a pattern that is simply absent is an empty result rather than a tool failure, which is what lets the agent widen the search. The assertion pins is_error false and requires neither file in the tree to be listed, so a CLI that ignores the pattern fails.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "one.txt": "entirely unrelated text\n",
+      "two.txt": "also unrelated\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Grep"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_grep_1",
+            "name": "Grep",
+            "input": {
+              "pattern": "QQZZNOMATCHQQZZ"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_not_contains": "one.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_not_contains": "two.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

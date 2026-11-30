@@ -1,0 +1,84 @@
+{
+  "id": "malformed-tool-input-error-result",
+  "category": "api-protocol",
+  "title": "A tool_use missing a required input field gets an is_error result",
+  "doc_url": "https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls",
+  "notes": "'If Claude's attempted use of a tool is invalid (for example, missing required parameters) ... you can also continue the conversation with a tool_result that indicates the error.' The scripted Bash call has no `command` field at all, so the call cannot be run; the CLI must answer that tool_use id with is_error true rather than inventing a command or dropping the block.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the shell command."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Running it.",
+        "tool_use": [
+          {
+            "id": "toolu_api_bad_1",
+            "name": "Bash",
+            "input": {
+              "description": "no command field was sent"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "I will stop there.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_api_bad_1",
+      "is_error": true
+    },
+    {
+      "type": "request_block",
+      "request_index": 1,
+      "role": "user",
+      "block_type": "tool_result",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -55,6 +55,12 @@ use the adapter placeholders, so {CONFIG_DIR}/settings.json works):
     {"type": "file_contains", "path": "out.txt", "value": "hi"}
     {"type": "file_not_contains", "path": "out.txt", "value": "hi"}
     {"type": "file_unchanged", "path": "seed.txt"}   byte-identical to setup
+    {"type": "file_glob_exists", "glob": "{CONFIG_DIR}/**/*.jsonl",
+     "min_count": 1}
+    {"type": "file_glob_not_exists", "glob": "{CONFIG_DIR}/**/*.jsonl"}
+        for a file the CLI names itself -- a session transcript named after
+        the session id, under a directory named after the working directory.
+        `**` recurses; only regular files count
     {"type": "hook_fired", "path": "hook.log", "contains": "PreToolUse"}
         file_exists plus an optional substring; names the intent in a report
 
@@ -68,17 +74,54 @@ traffic such as title generation never shifts an index):
     {"type": "request_tools_exclude", "names": ["Bash"], "request_index": 0}
     {"type": "request_marker", "value": "MARKER", "where": "any",
      "request_index": 0}
+    {"type": "request_marker_absent", "value": "MARKER", "where": "any",
+     "request_index": 0}
+        the negation, for a file the docs say loads on demand rather than
+        at launch: absent from request 0, present in a later one
         where: system | messages | any -- is the scenario's own marker
         string present in the request's system blocks or message content?
     {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_1",
      "is_error": false, "content_contains": "created"}
+        also "content_not_contains": "s" and "content_matches": "<regex>"
+        (re.DOTALL), for a result that must exclude something or must come
+        back in a particular order, and "content_block_types": ["image"]
+        for a result whose content must be blocks of those types (an image
+        Read comes back as a visual block, not as text)
         the N-th main-loop request carries a tool_result block for that
         tool_use id, with that error flag and content substring
     {"type": "tool_result_absent", "request_index": 1,
      "tool_use_id": "toolu_1"}
     {"type": "no_request_to", "path_contains": "/v1/complete"}
+
+Wire protocol -- the structure of what the CLI actually sent.  Every argument
+is a count, a type name, a header name, or an id the scenario itself planted,
+so none of these can express an expectation about model-facing prose:
+    {"type": "request_model", "request_index": 0,
+     "equals": "claude-sonnet-4-5-20250929"}
+    {"type": "request_model", "request_index": 0, "contains": "claude-sonnet",
+     "not_equals": "sonnet"}
+        the `model` field the CLI asked for -- did --model (or an alias)
+        actually reach the request?
+    {"type": "request_cache_control", "request_index": 0, "where": "system",
+     "min": 1, "max": 4}
+        prompt-caching breakpoints in tools | system | messages | any
+    {"type": "request_header", "name": "X-Bench-Marker", "equals": "V"}
+    {"type": "request_header", "name": "X-Bench-Marker", "absent": true}
+        a header the capture kept; credential-looking headers are dropped by
+        mockapi.py before the record is written, so they are never visible
+    {"type": "request_block", "request_index": 1, "role": "assistant",
+     "block_type": "thinking", "min": 1}
+        how many content blocks of a type a role's messages carry
+    {"type": "tool_result_order", "request_index": 1,
+     "tool_use_ids": ["toolu_a", "toolu_b"], "same_message": true,
+     "first_in_content": true, "ordered": false}
+        the documented reply shape: one tool_result per tool_use, all in one
+        user message, ahead of any text in that message.  "ordered": false
+        compares the ids as a set, which is what a parallel turn requires --
+        the docs prescribe no execution order
 """
 
+import glob as globlib
 import json
 import os
 import re
@@ -430,6 +473,34 @@ def check_file_unchanged(outcome, spec):
     return None
 
 
+def _glob_matches(outcome, spec):
+    pattern = outcome.resolve(spec["glob"])
+    return pattern, sorted(p for p in globlib.glob(pattern, recursive=True)
+                           if os.path.isfile(p))
+
+
+def check_file_glob_exists(outcome, spec):
+    """At least `min_count` (default 1) files match the pattern.
+
+    For a file whose name a CLI chooses -- a session transcript named after
+    the session id, sitting in a directory named after the working directory
+    -- the exact path is not something a neutral scenario can spell.
+    """
+    pattern, found = _glob_matches(outcome, spec)
+    want = spec.get("min_count", 1)
+    if len(found) < want:
+        return Failure(_label(spec), "at least %d file(s) matching %s" % (want, pattern),
+                       "%d matched: %s" % (len(found), found))
+    return None
+
+
+def check_file_glob_not_exists(outcome, spec):
+    pattern, found = _glob_matches(outcome, spec)
+    if found:
+        return Failure(_label(spec), "no file matching %s" % pattern, found)
+    return None
+
+
 def check_hook_fired(outcome, spec):
     body = outcome.read(spec["path"])
     if body is None:
@@ -490,6 +561,34 @@ def check_request_marker(outcome, spec):
     )
 
 
+def check_request_marker_absent(outcome, spec):
+    """The negation of request_marker: the planted string must NOT have arrived.
+
+    This is what lets a scenario pin a *conditional* load -- a subdirectory
+    CLAUDE.md or a path-scoped rule that the docs say loads on demand rather
+    than at launch -- by asserting the marker is missing from the first
+    request and present in a later one.
+    """
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    body = request.get("body") or {}
+    where = spec.get("where", "any")
+    chunks = []
+    if where in ("system", "any"):
+        _flatten_text(body.get("system"), chunks)
+    if where in ("messages", "any"):
+        _flatten_text(body.get("messages"), chunks)
+    hits = sum(1 for chunk in chunks if spec["value"] in chunk)
+    if not hits:
+        return None
+    return Failure(
+        _label(spec),
+        "the marker %r absent from the request's %s" % (spec["value"], where),
+        "it is present in %d of %d text chunk(s)" % (hits, len(chunks)),
+    )
+
+
 def check_tool_result(outcome, spec):
     request, failure = _pick_request(outcome, spec)
     if failure:
@@ -516,6 +615,35 @@ def check_tool_result(outcome, spec):
             return Failure(_label(spec),
                            "tool_result content to contain %r" % spec["content_contains"],
                            joined[:600] or "<empty>")
+    if "content_not_contains" in spec:
+        chunks = []
+        _flatten_text(block.get("content"), chunks)
+        joined = "\n".join(chunks)
+        if spec["content_not_contains"] in joined:
+            return Failure(
+                _label(spec),
+                "tool_result content NOT to contain %r" % spec["content_not_contains"],
+                joined[:600] or "<empty>")
+    if "content_matches" in spec:
+        chunks = []
+        _flatten_text(block.get("content"), chunks)
+        joined = "\n".join(chunks)
+        if re.search(spec["content_matches"], joined, re.DOTALL) is None:
+            return Failure(_label(spec),
+                           "tool_result content to match /%s/" % spec["content_matches"],
+                           joined[:600] or "<empty>")
+    if "content_block_types" in spec:
+        content = block.get("content")
+        present = [b.get("type") for b in content
+                   if isinstance(b, dict)] if isinstance(content, list) else []
+        missing = [t for t in spec["content_block_types"] if t not in present]
+        if missing:
+            return Failure(
+                _label(spec),
+                "tool_result content to carry block type(s) %r" % (spec["content_block_types"],),
+                "missing %r; content blocks are %r" % (missing, present)
+                if present else "content is not a list of blocks (%s)" % type(content).__name__,
+            )
     return None
 
 
@@ -538,6 +666,186 @@ def check_no_request_to(outcome, spec):
     return None
 
 
+# ------------------------------------------------- wire-protocol checks
+# These five look at the *structure* of what the CLI put on the wire -- which
+# model id it asked for, whether cache breakpoints are present, whether a
+# header it was told to add arrived, how many blocks of a type a role's
+# messages carry, and the order of tool_result blocks.  None of them can read
+# model-facing prose: every argument is a count, a type name, a header name or
+# an id the scenario itself planted.
+
+
+def check_request_model(outcome, spec):
+    """The `model` field the CLI actually asked for.
+
+    Proves --model (or an alias) reached the request rather than being
+    dropped in favour of the CLI's own default.
+    """
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    value = (request.get("body") or {}).get("model")
+    if "equals" in spec and value != spec["equals"]:
+        return Failure(_label(spec), "model == %r" % spec["equals"], value)
+    if "not_equals" in spec and value == spec["not_equals"]:
+        return Failure(_label(spec), "model != %r" % spec["not_equals"], value)
+    if "contains" in spec:
+        if not isinstance(value, str) or spec["contains"] not in value:
+            return Failure(_label(spec), "model containing %r" % spec["contains"], value)
+    return None
+
+
+def _cache_breakpoints(node):
+    """Count `cache_control` keys anywhere under a request fragment."""
+    if isinstance(node, dict):
+        found = 1 if isinstance(node.get("cache_control"), dict) else 0
+        return found + sum(_cache_breakpoints(v) for k, v in node.items()
+                           if k != "cache_control")
+    if isinstance(node, list):
+        return sum(_cache_breakpoints(item) for item in node)
+    return 0
+
+
+def check_request_cache_control(outcome, spec):
+    """How many prompt-caching breakpoints a request carries.
+
+    ``where`` is tools | system | messages | any (default any).  The public
+    rule the scenarios lean on: a breakpoint goes on a block in tools, system
+    or messages, and a request may carry at most four of them.
+    """
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    body = request.get("body") or {}
+    where = spec.get("where", "any")
+    if where == "any":
+        fragment = {k: body.get(k) for k in ("tools", "system", "messages")}
+        fragment["cache_control"] = body.get("cache_control")
+    else:
+        fragment = body.get(where)
+    count = _cache_breakpoints(fragment)
+    bounds = {"type": spec["type"]}
+    for name in ("equals", "min", "max"):
+        if name in spec:
+            bounds[name] = spec[name]
+    return _bounds(bounds, count, "cache_control breakpoints in %s" % where)
+
+
+def check_request_header(outcome, spec):
+    """A request header, matched case-insensitively by name.
+
+    Only headers the capture kept are visible: mockapi.py drops anything whose
+    name looks like a credential before a record is written, so this can never
+    see an api key or an authorization value.
+    """
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    wanted = spec["name"].lower()
+    headers = {str(k).lower(): v for k, v in (request.get("headers") or {}).items()}
+    value = headers.get(wanted)
+    if spec.get("absent"):
+        if value is not None:
+            return Failure(_label(spec), "no %s header" % spec["name"], "it is present")
+        return None
+    if value is None:
+        return Failure(_label(spec), "a %s header" % spec["name"],
+                       "not present (headers: %s)" % sorted(headers))
+    if "equals" in spec and value != spec["equals"]:
+        return Failure(_label(spec), "%s == %r" % (spec["name"], spec["equals"]), value)
+    if "contains" in spec and spec["contains"] not in str(value):
+        return Failure(_label(spec),
+                       "%s containing %r" % (spec["name"], spec["contains"]), value)
+    return None
+
+
+def check_request_block(outcome, spec):
+    """Count content blocks of one ``block_type`` in one ``role``'s messages.
+
+    Structural only: it counts blocks, never looks inside them.  Used to pin
+    that a thinking block was echoed back, or that exactly N tool_result
+    blocks were returned.
+    """
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    role = spec.get("role")
+    kind = spec["block_type"]
+    count = 0
+    for message in (request.get("body") or {}).get("messages") or []:
+        if role and message.get("role") != role:
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        count += sum(1 for b in content
+                     if isinstance(b, dict) and b.get("type") == kind)
+    bounds = {"type": spec["type"]}
+    for name in ("equals", "min", "max"):
+        if name in spec:
+            bounds[name] = spec[name]
+    return _bounds(bounds, count, "%s blocks in %s messages" % (kind, role or "all"))
+
+
+def check_tool_result_order(outcome, spec):
+    """The documented shape of a tool_result reply.
+
+    ``tool_use_ids`` must appear as tool_result blocks in that order.  With
+    ``same_message`` they must all sit in one message; with ``first_in_content``
+    they must occupy the head of that message's content array, which is the
+    documented requirement that tool_result blocks come first and any text
+    comes after them.
+
+    Pass ``"ordered": false`` to compare the ids as a set instead.  That is the
+    right setting for a parallel turn: the docs say to match each result to its
+    call with ``tool_use_id`` and explicitly do not prescribe an execution
+    order, so the block order carries no requirement (calibration: the
+    reference returns parallel results in completion order).
+    """
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    wanted = list(spec["tool_use_ids"])
+    found = []  # (message_index, position, tool_use_id)
+    messages = (request.get("body") or {}).get("messages") or []
+    for m_index, message in enumerate(messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for position, block in enumerate(content):
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                found.append((m_index, position, block.get("tool_use_id"),
+                              message.get("role")))
+    sequence = [item[2] for item in found]
+    if spec.get("ordered", True):
+        if sequence != wanted:
+            return Failure(_label(spec), "tool_result ids in the order %r" % (wanted,),
+                           sequence or "no tool_result blocks at all")
+    elif sorted(filter(None, sequence)) != sorted(wanted):
+        return Failure(_label(spec), "tool_result ids %r in any order" % (wanted,),
+                       sequence or "no tool_result blocks at all")
+    roles = {item[3] for item in found}
+    if roles - {"user"}:
+        return Failure(_label(spec), "every tool_result in a 'user' message",
+                       sorted(r for r in roles if r != "user"))
+    if spec.get("same_message"):
+        holders = {item[0] for item in found}
+        if len(holders) != 1:
+            return Failure(_label(spec),
+                           "all %d tool_result blocks in one message" % len(wanted),
+                           "they are spread over %d messages" % len(holders))
+    if spec.get("first_in_content"):
+        for expected_position, item in enumerate(found):
+            if item[1] != expected_position:
+                return Failure(
+                    _label(spec),
+                    "tool_result blocks first in the content array",
+                    "id %r sits at position %d, not %d"
+                    % (item[2], item[1], expected_position),
+                )
+    return None
+
+
 CHECKS = {
     "exit_code": check_exit_code,
     "wall_time": check_wall_time,
@@ -556,14 +864,22 @@ CHECKS = {
     "file_contains": check_file_contains,
     "file_not_contains": check_file_not_contains,
     "file_unchanged": check_file_unchanged,
+    "file_glob_exists": check_file_glob_exists,
+    "file_glob_not_exists": check_file_glob_not_exists,
     "hook_fired": check_hook_fired,
     "request_count": check_request_count,
     "request_tools_include": check_request_tools_include,
     "request_tools_exclude": check_request_tools_exclude,
     "request_marker": check_request_marker,
+    "request_marker_absent": check_request_marker_absent,
     "tool_result": check_tool_result,
     "tool_result_absent": check_tool_result_absent,
     "no_request_to": check_no_request_to,
+    "request_model": check_request_model,
+    "request_cache_control": check_request_cache_control,
+    "request_header": check_request_header,
+    "request_block": check_request_block,
+    "tool_result_order": check_tool_result_order,
 }
 
 

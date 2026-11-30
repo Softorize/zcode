@@ -1,0 +1,54 @@
+{
+  "id": "bash-quotes-and-separators-survive",
+  "category": "bash-tool",
+  "title": "A command carrying quotes, commas, semicolons, a comment and newlines reaches the shell intact",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#bash-tool-behavior",
+  "notes": "The Bash tool takes one `command` string and 'runs each command in a separate process', so the shell is what interprets the string: the semicolon and quotes inside shell quoting are literal text, the newlines are statement separators, and the # line is a comment. A CLI that re-splits the string on shell metacharacters to classify it for permissions, to log it, or to rebuild an argv -- or that joins the lines with a space, which would let the comment swallow the line after it -- writes different bytes. The exact file content is the whole assertion, so nothing here depends on CLI prose or reply shape.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the two payload lines to quoted-proof.txt."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_quote_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf '%s\\n' 'alpha,beta;gamma \"delta\" (epsilon) #zeta' > quoted-proof.txt\n# this comment must not swallow the next line\nprintf '%s\\n' \"it's done\" >> quoted-proof.txt",
+              "description": "Write the payload lines"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Wrote both payload lines.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "file_equals", "path": "quoted-proof.txt", "value": "alpha,beta;gamma \"delta\" (epsilon) #zeta\nit's done\n"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

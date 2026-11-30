@@ -1,0 +1,58 @@
+{
+  "id": "bash-failed-output-keeps-head-and-tail",
+  "category": "bash-tool",
+  "title": "A failing command's oversized output arrives as a head-and-tail excerpt",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#output-limits",
+  "notes": "Documented for a failure result: 'Inline up to roughly 10,000 characters; past that, a head-and-tail excerpt of that size cut from the read-back window'. The command prints 21,000 characters and exits 2, which is over the failure ceiling but inside the 30,000-character read-back window, so the start and the end must both reach the model and the middle must not. Markers are numbers absent from the command's own text (seq is given 100001 and 103000): 100137 is 4.5% in, 102000 is 67% in, 102998 is at the very end. Any head/tail split of 10,000 characters out of 21,000 drops 102000.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the noisy job that fails."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_noisyfail_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'seq 100001 103000; exit 2'",
+              "description": "Run the noisy job"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The noisy job failed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "request_marker", "value": "100137", "where": "messages", "request_index": 1},
+    {"type": "request_marker", "value": "102998", "where": "messages", "request_index": 1},
+    {"type": "request_marker_absent", "value": "102000", "where": "messages", "request_index": 1},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

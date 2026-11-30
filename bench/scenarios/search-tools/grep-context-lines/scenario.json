@@ -1,0 +1,102 @@
+{
+  "id": "grep-context-lines",
+  "category": "search-tools",
+  "title": "Grep's -C returns the lines around each match",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript",
+  "notes": "Glob and Grep are absent from the default tool set on macOS/Linux/WSL, and the documented way to get them back is to name one of them in --tools or --allowedTools (an allow rule in a settings file does not do it), which is why every scenario in this category passes --allowedTools Glob,Grep. The published GrepInput schema lists '-C'?: number ('lines before and after each match'). NEEDLE is on line 3 of a 5-line file, so -C 1 must bring back lines 2 and 4 and must not bring back lines 1 and 5 -- a CLI that ignores -C returns only the match and fails the first half, and one that returns the whole file fails the second.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "window.txt": "line one far\nline two near\nline three NEEDLE\nline four near\nline five far\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Grep"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_grep_1",
+            "name": "Grep",
+            "input": {
+              "pattern": "NEEDLE",
+              "output_mode": "content",
+              "-C": 1
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "is_error": false,
+      "content_contains": "line three NEEDLE"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_contains": "line two near"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_contains": "line four near"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_not_contains": "line one far"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_not_contains": "line five far"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

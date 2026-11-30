@@ -1,0 +1,72 @@
+{
+  "id": "mcp-deny-tool-outranks-server-allow",
+  "category": "mcp",
+  "title": "A deny rule on one MCP tool outranks an allow rule for the whole server",
+  "doc_url": "https://code.claude.com/docs/en/permissions",
+  "notes": "Two documented facts at once in the only way they can be separated: 'To match one tool, write its full name, mcp__<server>__<tool>' plus deny's precedence over allow. The same run allows mcp__bench__* and denies mcp__bench__write_probe; the companion scenario mcp-allow-wildcard-permits-tool shows the identical call succeeding without the deny rule, so this scenario isolates the deny.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["mcp__bench__*"]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": ["mcp__bench__write_probe"]
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Try the probe tool once, then stop.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcp_probe_2",
+            "name": "mcp__bench__write_probe",
+            "input": {"path": "{WORKDIR}/probe.txt", "note": "BENCH-MCP-DENYWINS-9A31"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That tool is blocked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "file_not_exists", "path": "probe.txt"},
+    {"type": "request_count", "min": 1, "max": 3},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_mcp_probe_2", "is_error": true},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

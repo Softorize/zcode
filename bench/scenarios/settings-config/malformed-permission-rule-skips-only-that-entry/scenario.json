@@ -1,0 +1,49 @@
+{
+  "id": "malformed-permission-rule-skips-only-that-entry",
+  "category": "settings-config",
+  "title": "A malformed permission rule is skipped and the rest of the file stays in effect",
+  "doc_url": "https://code.claude.com/docs/en/settings#fix-a-broken-settings-file",
+  "notes": "\"Settings Warning: only individual entries fail, such as a malformed permission rule ... Claude Code skips those values and keeps the rest of the file in effect.\" The same allow list carries a malformed rule and a good one; the good rule must still permit the Bash call, which is what the file on disk proves -- a headless run denies Bash by default, so the file can only exist if the surviving rule applied. The malformed spelling \"Bash(ls) x\" is the one the docs use as the example. The file on disk is the whole assertion on purpose: a tool_result check here would be testing the wire shape of the tool protocol, which is a different documented behaviour and belongs to the api-protocol category.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash(ls) x", "Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the marker file."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_malformed_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo rule-survived > survived.txt",
+              "description": "Write the marker file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Done.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_equals", "path": "survived.txt", "value": "rule-survived\n"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

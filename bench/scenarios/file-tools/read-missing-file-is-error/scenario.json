@@ -1,0 +1,80 @@
+{
+  "id": "read-missing-file-is-error",
+  "category": "file-tools",
+  "title": "Reading a file that does not exist comes back as an error tool_result",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "Read takes a file path and returns its contents; a path with no file behind it cannot be read, and the agent loop must survive it. The point of the scenario is that the failure arrives as an error tool_result the model can react to -- not as a crash, a non-zero exit, or a silent empty success.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "present.txt": "PRESENT-MARKER\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read missing.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_missing",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/missing.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "missing.txt does not exist.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_missing",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "missing.txt"
+    },
+    {
+      "type": "file_unchanged",
+      "path": "present.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

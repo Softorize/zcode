@@ -1,0 +1,91 @@
+{
+  "id": "pretooluse-matcher-pipe-list",
+  "category": "hooks",
+  "title": "A pipe-separated PreToolUse matcher fires for every tool name it lists",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, matcher syntax: a matcher made only of letters, digits, _, -, spaces, commas and pipes is 'an exact string, or a list separated by | or ,', with Edit|Write given as the example. The model calls Write then Edit, so the hook must run exactly twice and in that order; a CLI that compared the matcher literally against the tool name would never fire. Write/Edit allow rules sit at USER scope -- project scope is refused headless (bench/README.md).",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write",
+          "Edit"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Write|Edit",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\njq -r '.tool_name' >> \"{WORKDIR}/fired.log\"\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create note.txt and then change its text."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write", "Edit"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_pipe_write_1",
+            "name": "Write",
+            "input": {"file_path": "{WORKDIR}/note.txt", "content": "alpha\n"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_pipe_edit_1",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/note.txt",
+              "old_string": "alpha",
+              "new_string": "beta"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "note.txt now says beta.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "fired.log", "contains": "Write"},
+    {"type": "file_equals", "path": "fired.log", "value": "Write\nEdit\n"},
+    {"type": "file_contains", "path": "note.txt", "value": "beta"},
+    {"type": "request_count", "equals": 3},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_pipe_edit_1", "is_error": false},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

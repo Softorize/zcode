@@ -1,0 +1,54 @@
+{
+  "id": "project-claude-md-in-dot-claude",
+  "category": "memory-instructions",
+  "title": "A project CLAUDE.md at .claude/CLAUDE.md is loaded",
+  "doc_url": "https://code.claude.com/docs/en/memory#set-up-a-project-claude-md",
+  "notes": "The docs name two project locations: ./CLAUDE.md and ./.claude/CLAUDE.md. The seed scenario basic/text-reply-json already pins the first, so this one pins only the second: there is deliberately no ./CLAUDE.md here, so a CLI that only looks at the repo root sends no marker and fails.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "files": {
+      ".claude/CLAUDE.md": "# Project notes\n\nProject codename: MI-DOTCLAUDE-5B2F.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-DOTCLAUDE-5B2F",
+      "where": "any"
+    }
+  ]
+}

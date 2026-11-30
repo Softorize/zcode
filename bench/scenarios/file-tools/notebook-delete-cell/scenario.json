@@ -1,0 +1,133 @@
+{
+  "id": "notebook-delete-cell",
+  "category": "file-tools",
+  "title": "NotebookEdit deletes the target cell and leaves the rest",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "'delete: remove the target cell.' The call carries new_source: \"\" because calibration showed the reference validates new_source as required even in delete mode -- the scenario was fixed rather than the expectation. The deleted cell's marker must be gone from the file and the surviving cell's marker must still be there, so a CLI that rewrote the whole notebook or deleted the wrong cell fails.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit",
+          "Write",
+          "NotebookEdit"
+        ]
+      }
+    },
+    "files": {
+      "nb.ipynb": {
+        "json": {
+          "cells": [
+            {
+              "cell_type": "code",
+              "id": "cell-one",
+              "metadata": {},
+              "execution_count": null,
+              "outputs": [],
+              "source": [
+                "print('NB-KEEP-SRC-ONE')\n"
+              ]
+            },
+            {
+              "cell_type": "markdown",
+              "id": "cell-three",
+              "metadata": {},
+              "source": [
+                "NB-DELETE-ME-SRC\n"
+              ]
+            }
+          ],
+          "metadata": {},
+          "nbformat": 4,
+          "nbformat_minor": 5
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delete the last cell of nb.ipynb."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_nb3",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/nb.ipynb"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nb_delete",
+            "name": "NotebookEdit",
+            "input": {
+              "notebook_path": "{WORKDIR}/nb.ipynb",
+              "cell_id": "cell-three",
+              "edit_mode": "delete",
+              "new_source": ""
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Deleted cell-three.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_nb_delete",
+      "is_error": false
+    },
+    {
+      "type": "file_not_contains",
+      "path": "nb.ipynb",
+      "value": "NB-DELETE-ME-SRC"
+    },
+    {
+      "type": "file_contains",
+      "path": "nb.ipynb",
+      "value": "NB-KEEP-SRC-ONE"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

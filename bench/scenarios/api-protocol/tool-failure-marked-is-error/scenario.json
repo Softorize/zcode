@@ -1,0 +1,87 @@
+{
+  "id": "tool-failure-marked-is-error",
+  "category": "api-protocol",
+  "title": "A failing tool comes back as a tool_result with is_error true",
+  "doc_url": "https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls",
+  "notes": "'When a client tool fails or a call is invalid, send a tool_result block with is_error set to true.' The scripted command reads a path that cannot exist, so the tool genuinely fails; the run must still finish cleanly. A CLI that reports the failure as a successful result fails the is_error assertion.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": [
+          "Bash(cat:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read the missing file with Bash."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Reading it now.",
+        "tool_use": [
+          {
+            "id": "toolu_api_fail_1",
+            "name": "Bash",
+            "input": {
+              "command": "cat {WORKDIR}/no-such-bench-file.txt",
+              "description": "read a missing file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That file does not exist.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_api_fail_1",
+      "is_error": true
+    },
+    {
+      "type": "tool_result_order",
+      "request_index": 1,
+      "tool_use_ids": [
+        "toolu_api_fail_1"
+      ],
+      "same_message": true,
+      "first_in_content": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

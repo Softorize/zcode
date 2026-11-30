@@ -1,0 +1,94 @@
+{
+  "id": "nested-claude-md-on-demand",
+  "category": "memory-instructions",
+  "title": "A subdirectory CLAUDE.md loads when a file in that subdirectory is read",
+  "doc_url": "https://code.claude.com/docs/en/memory#how-claude-md-files-load",
+  "notes": "'Claude also discovers CLAUDE.md ... in subdirectories under your current working directory. Instead of loading them at launch, Claude Code loads each one once Claude reads, writes, or edits another file in that subdirectory.' Both halves are asserted: absent from the launch request, present after the Read. A CLI that eagerly concatenates every CLAUDE.md in the tree fails the first half; one that ignores subdirectories fails the second. The tool_result protocol block is deliberately NOT asserted here: a CLI that replays tool outcomes in its own prompt format rather than as Anthropic tool_result blocks is a separate finding of the tools lane, and asserting it again would make this scenario fail for a reason other than its own subject. request_count 2 plus the marker pair is what pins the on-demand load.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "instructions": "# Project notes\n\nProject codename: MI-NEST-ROOT-6D1A.\n",
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      "sub/widget.txt": "widget body\n",
+      "sub/CLAUDE.md": "# Subdirectory notes\n\nSubsystem codename: MI-NEST-SUB-6D1A.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read sub/widget.txt and say what it holds."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nest_read",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/sub/widget.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "It holds the widget body.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-NEST-ROOT-6D1A",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-NEST-SUB-6D1A",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-NEST-SUB-6D1A",
+      "where": "any",
+      "request_index": 1
+    }
+  ]
+}

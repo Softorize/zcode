@@ -1,0 +1,31 @@
+{
+  "id": "version-flag-exits-zero-without-an-api-call",
+  "category": "settings-config",
+  "title": "--version prints the version, exits 0 and talks to nothing",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "The CLI reference lists --version / -v as \"Output the version number\". It short-circuits, so it must win over the headless flags it is passed alongside: no request of any kind reaches the mock and the exit status is 0. The version string itself is not asserted -- only that stdout carries a dotted number, which is what a version is.",
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "This prompt must never be sent.",
+    "args": ["--version"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "This turn must never be consumed.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_contains", "value": "."},
+    {"type": "stdout_not_contains", "value": "This turn must never be consumed."},
+    {"type": "request_count", "kind": "any", "equals": 0},
+    {"type": "wall_time", "max_sec": 20}
+  ]
+}

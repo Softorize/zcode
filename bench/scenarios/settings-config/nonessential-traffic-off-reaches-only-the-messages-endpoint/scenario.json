@@ -1,0 +1,43 @@
+{
+  "id": "nonessential-traffic-off-reaches-only-the-messages-endpoint",
+  "category": "settings-config",
+  "title": "With the DISABLE_* switches set, nothing but the Messages endpoint is contacted",
+  "doc_url": "https://code.claude.com/docs/en/env-vars#variables",
+  "notes": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, DISABLE_TELEMETRY, DISABLE_ERROR_REPORTING, DISABLE_AUTOUPDATER and DISABLE_BUG_COMMAND are the documented switches for an environment that must not carry anything but model traffic. The mock is the only endpoint the process can reach -- ANTHROPIC_BASE_URL points at loopback -- so the check is that every captured request is a main-loop POST to /v1/messages and the mock logged no other path. The settings env block is used as well as the launch environment, so the scenario also covers the documented route of setting these from a settings file.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "env": {
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_TELEMETRY": "1",
+        "DISABLE_ERROR_REPORTING": "1",
+        "DISABLE_AUTOUPDATER": "1",
+        "DISABLE_BUG_COMMAND": "1"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Only the mock was contacted.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_count", "kind": "unknown_path", "equals": 0},
+    {"type": "request_count", "kind": "any", "max": 2},
+    {"type": "no_request_to", "path_contains": "/v1/complete"},
+    {"type": "no_request_to", "path_contains": "/api/"},
+    {"type": "no_request_to", "path_contains": "bench-no-updates"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

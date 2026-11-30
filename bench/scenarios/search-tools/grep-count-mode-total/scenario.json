@@ -1,0 +1,90 @@
+{
+  "id": "grep-count-mode-total",
+  "category": "search-tools",
+  "title": "Grep output_mode count reports per-file counts and a total across files",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "Glob and Grep are absent from the default tool set on macOS/Linux/WSL, and the documented way to get them back is to name one of them in --tools or --allowedTools (an allow rule in a settings file does not do it), which is why every scenario in this category passes --allowedTools Glob,Grep. Documented: 'count: match count per file, followed by a total across all matching files.' five.txt holds 5 matches and six.txt holds 6, so the two per-file counts are 5 and 6 and the cross-file total is the only place 11 can appear. That keeps the assertion on the documented fact rather than on the wording the CLI prints around it.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "five.txt": "NEEDLE\nNEEDLE\nNEEDLE\nNEEDLE\nNEEDLE\n",
+      "six.txt": "NEEDLE\nNEEDLE\nNEEDLE\nNEEDLE\nNEEDLE\nNEEDLE\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Grep"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_grep_1",
+            "name": "Grep",
+            "input": {
+              "pattern": "NEEDLE",
+              "output_mode": "count"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "is_error": false,
+      "content_matches": "five\\.txt\\D*5"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_matches": "six\\.txt\\D*6"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_matches": "11"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

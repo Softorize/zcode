@@ -1,0 +1,40 @@
+{
+  "id": "stream-json-assistant-message-event",
+  "category": "headless-output",
+  "title": "stream-json emits the assistant message as its own event",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented under 'Follow subagent messages': assistant replies 'appear in the stream as assistant and user messages', and 'Messages from the main conversation carry null in that field' (parent_tool_use_id). So a one-turn run emits an assistant event between init and result, carrying the API message in `message` and null parent_tool_use_id. Line 1 is asserted rather than searched, which is what calibration showed the sequence to be.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Assistant event text C7A2.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "json_path", "path": "$.type", "equals": "assistant", "jsonl_line": 1},
+    {"type": "json_path", "path": "$.message.role", "equals": "assistant", "jsonl_line": 1},
+    {"type": "json_path", "path": "$.message.content[0].type", "equals": "text", "jsonl_line": 1},
+    {"type": "json_path", "path": "$.message.content[0].text", "contains": "Assistant event text C7A2.", "jsonl_line": 1},
+    {"type": "json_path", "path": "$.parent_tool_use_id", "equals": null, "jsonl_line": 1},
+    {"type": "json_path_type", "path": "$.session_id", "is": "string", "jsonl_line": 1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "id": "resume-missing-transcript-path-errors-cleanly",
+  "category": "sessions",
+  "title": "--resume with a transcript path that does not exist fails cleanly",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference: \"In place of an ID, you can pass the absolute path to a session's .jsonl transcript file.\" When that file does not exist there is no conversation to resume, so the run must fail before any model request instead of starting a fresh conversation.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--resume",
+      "{TMPDIR}/no-such-session.jsonl"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "max": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

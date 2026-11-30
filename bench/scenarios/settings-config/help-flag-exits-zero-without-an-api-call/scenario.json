@@ -1,0 +1,31 @@
+{
+  "id": "help-flag-exits-zero-without-an-api-call",
+  "category": "settings-config",
+  "title": "--help prints usage, exits 0 and talks to nothing",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "The CLI reference says `claude --help` lists flags (\"--help does not list every flag\"), which makes it a documented, successful, request-free command. Like --version it must short-circuit ahead of the headless flags it is passed with. The assertion looks for the name of a flag the reference documents as supported rather than for any particular help wording.",
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "This prompt must never be sent.",
+    "args": ["--help"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "This turn must never be consumed.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_contains", "value": "--output-format"},
+    {"type": "stdout_not_contains", "value": "This turn must never be consumed."},
+    {"type": "request_count", "kind": "any", "equals": 0},
+    {"type": "wall_time", "max_sec": 20}
+  ]
+}

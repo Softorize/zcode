@@ -1,0 +1,46 @@
+{
+  "id": "mcp-project-config-loads",
+  "category": "mcp",
+  "title": "A headless run connects the servers in the project's .mcp.json",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "From 'Start faster with bare mode': 'Without --bare, a -p session runs the hooks in a project's .claude/settings.json and connects the servers in its .mcp.json, even in a folder you've never trusted. A -p session shows no workspace trust dialog and no per-server approval prompt.' So the project-scope .mcp.json route needs no flag and no approval, and its tool must reach the model under the mcp__<server>__<tool> name.",
+
+  "setup": {
+    "git_init": true,
+    "mcp_servers": {
+      "projsrv": {
+        "type": "stdio",
+        "command": "python3",
+        "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+        "env": {"BENCH_MCP_CAPS": "tools"},
+        "alwaysLoad": true
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"}
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["mcp__projsrv__echo"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -1,0 +1,74 @@
+{
+  "id": "posttooluse-exit2-feeds-stderr",
+  "category": "hooks",
+  "title": "A PostToolUse hook exiting 2 shows its stderr to the model but the tool has already run",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, 'exit 2 behavior by event': for PostToolUse exit 2 'Shows stderr to Claude. The tool already ran'. Both halves are asserted: made.txt exists (the tool was not rolled back) and the hook's own marker string is present in the follow-up request. The marker is invented by this scenario, so nothing model-facing is asserted on.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      },
+      "hooks": {
+        "PostToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf 'BENCHPOSTERR-5523 that file belongs in docs/\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt with touch."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_posterr_1",
+            "name": "Bash",
+            "input": {"command": "touch made.txt", "description": "Create made.txt"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Understood.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "hook.log", "contains": "PostToolUse"},
+    {"type": "file_exists", "path": "made.txt"},
+    {"type": "request_count", "min": 2, "max": 3},
+    {"type": "request_marker", "value": "BENCHPOSTERR-5523", "where": "messages", "request_index": 1},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

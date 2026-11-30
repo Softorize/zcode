@@ -1,0 +1,72 @@
+{
+  "id": "bash-background-does-not-block",
+  "category": "bash-tool",
+  "title": "run_in_background returns at once and the task still finishes before the headless run exits",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#background-commands",
+  "notes": "Two documented facts in one run. 'Claude can set run_in_background: true to start the command as a background task and continue working while it runs', and 'a run in non-interactive mode with the -p flag stays open after its result until that command exits'. The background command waits for go.txt before writing its marker, and the second command writes order-proof.txt BEFORE creating go.txt, so the ordering is a handshake rather than a race against the clock: late-proof.txt cannot exist when order-proof.txt is written, however slow the round trips are. A CLI that runs the command in the foreground instead blocks until the wait gives up, by which time the marker is there and order-proof.txt reads PRESENT. A CLI that kills background work when the run ends never produces late-proof.txt at all. Calibration fact: the request count is a window, not 3 -- the background task's completion costs one extra main-loop round trip, which mock.fallback answers with a clean end_turn.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Start the watcher in the background, then check on it."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bg_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'n=0; while [ ! -f {WORKDIR}/go.txt ] && [ $n -lt 150 ]; do n=$((n+1)); sleep 0.1; done; echo late > {WORKDIR}/late-proof.txt'",
+              "description": "Start the watcher",
+              "run_in_background": true
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bg_2",
+            "name": "Bash",
+            "input": {
+              "command": "if [ -f {WORKDIR}/late-proof.txt ]; then echo PRESENT > {WORKDIR}/order-proof.txt; else echo ABSENT > {WORKDIR}/order-proof.txt; fi; : > {WORKDIR}/go.txt",
+              "description": "Check on the watcher and release it"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The watcher was still running when I checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "min": 3, "max": 6},
+    {"type": "file_equals", "path": "order-proof.txt", "value": "ABSENT\n"},
+    {"type": "file_exists", "path": "late-proof.txt"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

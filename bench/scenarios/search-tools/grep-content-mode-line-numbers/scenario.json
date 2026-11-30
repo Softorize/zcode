@@ -1,0 +1,89 @@
+{
+  "id": "grep-content-mode-line-numbers",
+  "category": "search-tools",
+  "title": "Grep output_mode content returns matching lines with file and line number",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "Glob and Grep are absent from the default tool set on macOS/Linux/WSL, and the documented way to get them back is to name one of them in --tools or --allowedTools (an allow rule in a settings file does not do it), which is why every scenario in this category passes --allowedTools Glob,Grep. Documented: 'content: matching lines with file and line number.' The matching text sits on line 3 of a 4-line file, so the assertion can require the ':3:' locator next to the line -- a CLI that returns bare lines, or that reports the wrong line, fails.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "notes.txt": "one\ntwo\nthree has NEEDLE in it\nfour\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Grep"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_grep_1",
+            "name": "Grep",
+            "input": {
+              "pattern": "NEEDLE",
+              "output_mode": "content"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "is_error": false,
+      "content_contains": "three has NEEDLE in it"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_matches": "notes\\.txt:3:"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_not_contains": "two"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

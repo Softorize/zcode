@@ -1,0 +1,52 @@
+{
+  "id": "mcp-resource-tools-advertised",
+  "category": "mcp",
+  "title": "A server that supports resources adds the list and read resource tools",
+  "doc_url": "https://code.claude.com/docs/en/mcp",
+  "notes": "From 'Use MCP resources': 'Claude Code automatically provides tools to list and read MCP resources when servers support them.' The tools reference names them: ListMcpResourcesTool 'Lists resources exposed by connected MCP servers' and ReadMcpResourceTool 'Reads a specific MCP resource by URI'. The fixture declares only the resources capability here, so the two tools can only come from that capability.",
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "resources"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"],
+    "env": {"ENABLE_TOOL_SEARCH": "false"}
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["ListMcpResourcesTool", "ReadMcpResourceTool"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

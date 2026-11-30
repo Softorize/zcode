@@ -1,0 +1,55 @@
+{
+  "id": "append-system-prompt-flag",
+  "category": "memory-instructions",
+  "title": "--append-system-prompt text arrives in the system prompt",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#system-prompt-flags",
+  "notes": "'--append-system-prompt | Appends to the default prompt'. The marker is asserted in the system block specifically, not anywhere in the request, which is what distinguishes appending to the system prompt from pasting the text into the first user message.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word.",
+    "args": [
+      "--append-system-prompt",
+      "Bench appended rule, codename MI-APPEND-SP-6E41."
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-APPEND-SP-6E41",
+      "where": "system"
+    }
+  ]
+}

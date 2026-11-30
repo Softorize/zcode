@@ -1,0 +1,74 @@
+{
+  "id": "plugin-dir-skill-namespaced",
+  "category": "skills-commands-agents",
+  "title": "--plugin-dir loads a local plugin and its skill runs as /plugin:skill",
+  "doc_url": "https://code.claude.com/docs/en/plugins/create",
+  "notes": "A plugin is a directory with a .claude-plugin/plugin.json manifest; --plugin-dir loads one straight from its folder, and a skill it ships is invoked as /plugin-name:skill-name. The plugin name comes from the manifest, not the directory name -- the folder here is called plug and the manifest says benchplug, so a CLI that guessed from the path would fail.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchplug",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark."
+        }
+      },
+      "{WORKDIR}/plug/skills/review/SKILL.md": "---\nname: review\ndescription: PLUGIN-SKILL-DESC-4F19 -- review the bench changes.\n---\n\nPLUGIN-SKILL-BODY-E703 is the plugin review brief. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/benchplug:review",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Plugin review ran.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "PLUGIN-SKILL-BODY-E703",
+      "where": "any"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Plugin review ran."
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

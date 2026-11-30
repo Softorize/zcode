@@ -1,0 +1,42 @@
+{
+  "id": "stream-json-init-event-first",
+  "category": "headless-output",
+  "title": "stream-json opens with a system/init event carrying session metadata",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented under 'Read session metadata': the system/init event reports the session metadata including the model, tools and MCP servers, and 'is the first event in the stream unless startup events precede it'. This scenario configures no hooks and no plugins, so nothing may precede it. Field names and types come from SDKSystemMessage.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Stream opened.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "json_path", "path": "$.type", "equals": "system", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "init", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.session_id", "is": "string", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.tools", "is": "array", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.mcp_servers", "is": "array", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.model", "is": "string", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.cwd", "is": "string", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.permissionMode", "is": "string", "jsonl_line": 0},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

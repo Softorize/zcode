@@ -1,0 +1,57 @@
+{
+  "id": "settings-flag-inline-json-beats-local-settings",
+  "category": "settings-config",
+  "title": "--settings with inline JSON outranks every settings file",
+  "doc_url": "https://code.claude.com/docs/en/settings#settings-precedence",
+  "notes": "Level 2 of the precedence stack is the command line: JSON passed with --settings overrides the same key in the local, project and user files for that one session. All three lower scopes set BENCH_FLAG so nothing but the flag can produce the asserted value.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {"allow": ["Bash"]},
+      "env": {"BENCH_FLAG": "from-user-settings"}
+    },
+    "settings": {
+      "env": {"BENCH_FLAG": "from-project-settings"}
+    },
+    "files": {
+      ".claude/settings.local.json": {
+        "json": {"env": {"BENCH_FLAG": "from-local-settings"}}
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record which settings scope won.",
+    "args": ["--settings", "{\"env\":{\"BENCH_FLAG\":\"from-settings-flag\"}}"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_flag_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo \"flag=[${BENCH_FLAG:-UNSET}]\" > flag.txt",
+              "description": "Record the variable"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Recorded.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_equals", "path": "flag.txt", "value": "flag=[from-settings-flag]\n"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

@@ -1,0 +1,105 @@
+{
+  "id": "parallel-tool-results-one-message",
+  "category": "api-protocol",
+  "title": "Two tool_use blocks in one turn come back as two results in one message",
+  "doc_url": "https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use",
+  "notes": "'Whichever strategy you use, return one tool_result for each tool_use block, all together in the next user message. Match each result to its call with tool_use_id, and put every tool_result block before any text content in that message.' A CLI that answers one call per request, or splits the results over two user messages, or reorders them, fails. Calibration: the reference runs the two calls concurrently and returns the results in completion order, so the ids are compared as a set (ordered: false) -- the docs say 'The API doesn't prescribe an execution order' and only require matching each result to its call with tool_use_id. What stays pinned is the part the docs do require: one result per call, all in one user message, ahead of any text.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo both markers."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Running both echoes.",
+        "tool_use": [
+          {
+            "id": "toolu_api_par_a",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-PAR-A",
+              "description": "first echo"
+            }
+          },
+          {
+            "id": "toolu_api_par_b",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-PAR-B",
+              "description": "second echo"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both markers echoed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result_order",
+      "request_index": 1,
+      "tool_use_ids": [
+        "toolu_api_par_a",
+        "toolu_api_par_b"
+      ],
+      "same_message": true,
+      "first_in_content": true,
+      "ordered": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_api_par_a",
+      "is_error": false,
+      "content_contains": "BENCH-PAR-A"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_api_par_b",
+      "is_error": false,
+      "content_contains": "BENCH-PAR-B"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

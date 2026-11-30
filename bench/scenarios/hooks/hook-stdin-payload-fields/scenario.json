@@ -1,0 +1,73 @@
+{
+  "id": "hook-stdin-payload-fields",
+  "category": "hooks",
+  "title": "A PreToolUse hook receives session_id, cwd, hook_event_name, tool_name and tool_input on stdin",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, 'stdin payload': every event carries session_id, cwd and hook_event_name, and tool events add tool_name and tool_input (the worked example is a PreToolUse payload with tool_input.command). The hook reduces the payload to one tab-separated line with jq so the assertion is exact rather than a loose substring search: the event name, the tool name, the command out of tool_input, whether session_id is a non-empty string, and cwd -- which must be the directory the CLI was started in.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\njq -r '[.hook_event_name, .tool_name, .tool_input.command, ((.session_id | type) == \"string\" and (.session_id | length) > 0), .cwd] | @tsv' > \"{WORKDIR}/payload.tsv\"\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt with touch."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_payload_1",
+            "name": "Bash",
+            "input": {"command": "touch made.txt", "description": "Create made.txt"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "hook_fired", "path": "payload.tsv", "contains": "PreToolUse"},
+    {"type": "file_equals", "path": "payload.tsv", "value": "PreToolUse\tBash\ttouch made.txt\ttrue\t{WORKDIR}\n"},
+    {"type": "file_exists", "path": "made.txt"},
+    {"type": "request_count", "equals": 2},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "id": "command-user-scope-expands",
+  "category": "skills-commands-agents",
+  "title": "A user-scope commands directory file is expanded by /name",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "Same behaviour as command-project-file-expands, one scope up: a personal command outside the repository. {COMMANDS_DIR} is the adapter's per-CLI personal commands directory, so the scenario stays CLI-neutral.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{COMMANDS_DIR}/bench-personal.md": "---\ndescription: Print the personal bench brief\n---\n\nUSER-COMMAND-BODY-77C2 is the personal brief. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-personal"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Personal brief acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "USER-COMMAND-BODY-77C2",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

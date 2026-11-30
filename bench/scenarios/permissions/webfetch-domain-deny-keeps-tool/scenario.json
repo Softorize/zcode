@@ -1,0 +1,88 @@
+{
+  "id": "webfetch-domain-deny-keeps-tool",
+  "category": "permissions",
+  "title": "A domain-scoped WebFetch deny rule keeps the tool and refuses the fetch",
+  "doc_url": "https://code.claude.com/docs/en/permissions#allow-or-deny-every-fetch",
+  "notes": "The documented difference between the two shapes of WebFetch deny rule: a bare `WebFetch` deny \"removes the WebFetch tool, so Claude can't fetch at all\", while the `domain:` form \"keeps the tool and refuses each fetch\". This scenario pins the second half, which is the discriminating one: WebFetch must still be advertised in the request, and the call to the denied host must come back as an error without the request ever reaching the loopback mock. --tools names the tool set because both CLIs otherwise reach WebFetch through a deferred-tool mechanism, which would make the structural assertion vacuous. The URL is the benchmark's own loopback mock, so nothing can leave the machine either way.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "WebFetch"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "WebFetch(domain:127.0.0.1)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Fetch the bench page and summarise it.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,WebFetch"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fetchdeny_1",
+            "name": "WebFetch",
+            "input": {
+              "url": "http://127.0.0.1:{PORT}/bench-fetch-target",
+              "prompt": "What does this page say?"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "WebFetch"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "no_request_to",
+      "path_contains": "/bench-fetch-target"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_fetchdeny_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "id": "env-block-adds-custom-request-header",
+  "category": "settings-config",
+  "title": "An env block in settings reaches the API client, not just subprocesses",
+  "doc_url": "https://code.claude.com/docs/en/env-vars#variables",
+  "notes": "ANTHROPIC_CUSTOM_HEADERS is documented as \"Custom headers to add to requests (Name: Value format)\". Setting it from a user-scope settings env block proves two documented things at once in one observable: the env block is applied to the CLI's own process, and the variable adds the header. The header name is the scenario's own marker, so nothing model-facing is asserted; credential-looking header names are dropped by the capture, which is why a neutral X- name is used.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "env": {"ANTHROPIC_CUSTOM_HEADERS": "X-Bench-Marker: bench-7KQ"}
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "One short line.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_header", "request_index": 0, "name": "X-Bench-Marker", "contains": "bench-7KQ"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

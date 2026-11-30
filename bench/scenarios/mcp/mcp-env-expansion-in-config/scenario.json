@@ -1,0 +1,57 @@
+{
+  "id": "mcp-env-expansion-in-config",
+  "category": "mcp",
+  "title": "${VAR} in a stdio server's env block is expanded before the server starts",
+  "doc_url": "https://code.claude.com/docs/en/mcp",
+  "notes": "Documented under environment variable expansion: the ${VAR} form is allowed in command, args and env, and 'Substitution applies to command, args, and env for stdio'. The fixture server dumps the BENCH_* variables it actually received, so the assertion reads what the host expanded rather than what the config said. A CLI that passes ${BENCH_OUTER_TOKEN} through literally fails both assertions. CALIBRATION NOTE: zcode currently stalls about 31 s whenever --mcp-config names a server that actually starts, so this scenario passes on zcode with only a few seconds of the wall-time ceiling to spare. A wall_time failure here means that stall got worse, not that the MCP behaviour broke.",
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_DUMP": "{WORKDIR}/server-dump.json",
+                "BENCH_MCP_PASSED": "${BENCH_OUTER_TOKEN}"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"],
+    "env": {"BENCH_OUTER_TOKEN": "bench-expanded-A17C"}
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "server-dump.json"},
+    {"type": "file_contains", "path": "server-dump.json", "value": "bench-expanded-A17C"},
+    {"type": "file_not_contains", "path": "server-dump.json", "value": "${BENCH_OUTER_TOKEN}"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

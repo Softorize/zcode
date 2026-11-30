@@ -1,0 +1,53 @@
+{
+  "id": "continue-with-no-prior-session-starts-a-fresh-one",
+  "category": "sessions",
+  "title": "--continue with nothing to continue still completes the run",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference lists `claude -c -p \"query\"` as a supported form (--continue \"Load the most recent conversation in the current directory\"). CALIBRATION: in a working directory with no stored conversation the reference does not fail -- it exits 0, sends the prompt as a new conversation and persists it. My first draft asserted a clean error here; the reference said otherwise, so the scenario was fixed, not the expectation. What it pins now is that --continue never turns a headless run into a dead end.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--continue"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.session_id"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "file_glob_exists",
+      "glob": "{CONFIG_DIR}/**/*.jsonl"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

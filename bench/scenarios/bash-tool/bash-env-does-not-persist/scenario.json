@@ -1,0 +1,68 @@
+{
+  "id": "bash-env-does-not-persist",
+  "category": "bash-tool",
+  "title": "An export in one Bash command is not visible to the next one",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#what-persists-between-commands",
+  "notes": "Documented verbatim: \"Environment variables don't persist. An export in one command won't be available in the next.\" The second command writes what it saw to a file, so the proof is bytes on disk rather than any CLI prose or protocol shape. A CLI that keeps one long-lived shell per session writes persisted=[leaked] and fails.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Export the marker, then read it back in a separate command."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_env_1",
+            "name": "Bash",
+            "input": {
+              "command": "export BENCH_PERSIST_5Q=leaked",
+              "description": "Export the marker"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_env_2",
+            "name": "Bash",
+            "input": {
+              "command": "echo \"persisted=[${BENCH_PERSIST_5Q:-UNSET}]\" > env-persist-proof.txt",
+              "description": "Record whether the marker survived"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The export did not carry over.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "file_equals", "path": "env-persist-proof.txt", "value": "persisted=[UNSET]\n"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

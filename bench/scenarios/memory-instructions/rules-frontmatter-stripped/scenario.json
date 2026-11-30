@@ -1,0 +1,59 @@
+{
+  "id": "rules-frontmatter-stripped",
+  "category": "memory-instructions",
+  "title": "A rule's YAML frontmatter is removed before the rule enters context",
+  "doc_url": "https://code.claude.com/docs/en/memory#rule-frontmatter-reference",
+  "notes": "'paths is the only field Claude Code reads from a rule; any other field is ignored without an error. Claude Code removes the frontmatter before loading the rule into context.' The marker lives in an ignored frontmatter field, so a CLI that pastes the raw file into context fails, and the body marker keeps the absence from being vacuous.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "files": {
+      ".claude/rules/style.md": "---\ndescription: MI-RULE-FM-HIDDEN-5A82\nauthor: bench-harness\n---\n\n# Style\n\nStyle codename: MI-RULE-FM-BODY-5A82.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-RULE-FM-BODY-5A82",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-RULE-FM-HIDDEN-5A82",
+      "where": "any"
+    }
+  ]
+}

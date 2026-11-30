@@ -1,0 +1,39 @@
+{
+  "id": "include-partial-messages-stream-events",
+  "category": "headless-output",
+  "title": "--include-partial-messages adds stream_event lines with text deltas",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented under 'Stream responses': with --include-partial-messages 'Each line is a JSON object representing an event', and the worked jq example selects `.type == \"stream_event\" and .event.delta.type? == \"text_delta\"`. So the flag must produce stream_event lines whose event carries text_delta deltas. The flag is spelled identically on both CLIs, so it goes in cli.args.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Write one short sentence.",
+    "args": ["--include-partial-messages"]
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Partial events arrive as deltas.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "stdout_contains", "value": "\"stream_event\""},
+    {"type": "stdout_contains", "value": "\"text_delta\""},
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+    {"type": "json_path", "path": "$.subtype", "equals": "success", "jsonl_line": -1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

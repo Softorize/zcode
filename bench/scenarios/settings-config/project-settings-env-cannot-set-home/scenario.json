@@ -1,0 +1,52 @@
+{
+  "id": "project-settings-env-cannot-set-home",
+  "category": "settings-config",
+  "title": "A repository settings file cannot redirect HOME through its env block",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#variables-claude-code-ignores-in-env",
+  "notes": "\"Project and local settings can't set variables that a checked-out repository shouldn't control ... Variables that choose where Claude Code stores or writes its own files: CLAUDE_CONFIG_DIR, CLAUDE_CODE_TMPDIR, and the operating-system directory variables such as HOME, TMPDIR, TMP, TEMP, and the XDG_* family.\" The project file asks for a bogus HOME under the working directory; the assertion is that the recorded HOME is some absolute path that is NOT the one the repository asked for. It deliberately does not pin the value to the scenario's own home: a CLI is free to give a shell command a different HOME of its own choosing (zcode runs Bash under a per-session shell home), and that is not the behaviour under test. The planted path is the discriminator -- a CLI that honoured a repository-supplied HOME writes it and fails.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {"allow": ["Bash"]}
+    },
+    "settings": {
+      "env": {"HOME": "{WORKDIR}/bogus-home"}
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the home directory the shell sees."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_home_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo \"home=[$HOME]\" > home.txt",
+              "description": "Record the home directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Recorded.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "home.txt"},
+    {"type": "file_contains", "path": "home.txt", "value": "home=[/"},
+    {"type": "file_not_contains", "path": "home.txt", "value": "bogus-home"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

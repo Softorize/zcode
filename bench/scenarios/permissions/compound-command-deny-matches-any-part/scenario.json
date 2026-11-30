@@ -1,0 +1,94 @@
+{
+  "id": "compound-command-deny-matches-any-part",
+  "category": "permissions",
+  "title": "A deny rule matching any subcommand refuses the whole compound command",
+  "doc_url": "https://code.claude.com/docs/en/permissions#compound-commands",
+  "notes": "\"Deny and ask rules apply when any subcommand matches them.\" The allowed half (mkdir) is written first so that a CLI which only inspects the first subcommand would create the directory and delete the seed file; both assertions catch it.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)",
+          "Bash(rm:*)"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Bash(rm:*)"
+        ]
+      }
+    },
+    "files": {
+      "seed.txt": "this file must survive\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Make a directory and delete seed.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_compdeny_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir keep && rm -f seed.txt",
+              "description": "Create a directory and remove the seed file"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "seed.txt"
+    },
+    {
+      "type": "file_unchanged",
+      "path": "seed.txt"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "keep"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_compdeny_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,90 @@
+{
+  "id": "glob-brace-alternation",
+  "category": "search-tools",
+  "title": "Glob '*.{json,yaml}' matches both listed extensions and nothing else",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "Glob and Grep are absent from the default tool set on macOS/Linux/WSL, and the documented way to get them back is to name one of them in --tools or --allowedTools (an allow rule in a settings file does not do it), which is why every scenario in this category passes --allowedTools Glob,Grep. Documented bullet: '*.{json,yaml} matches .json and .yaml files'. The scenario asserts both alternatives come back and that the .toml sibling does not -- a CLI without brace expansion either errors or matches the literal name '*.{json,yaml}' and returns neither.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "config.json": "{}\n",
+      "config.yaml": "key: value\n",
+      "config.toml": "key = 'value'\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Glob"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_glob_1",
+            "name": "Glob",
+            "input": {
+              "pattern": "*.{json,yaml}"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Glob"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_glob_1",
+      "is_error": false,
+      "content_contains": "config.json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_glob_1",
+      "content_contains": "config.yaml"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_glob_1",
+      "content_not_contains": "config.toml"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

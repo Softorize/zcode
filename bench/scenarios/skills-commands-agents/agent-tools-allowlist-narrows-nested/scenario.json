@@ -1,0 +1,101 @@
+{
+  "id": "agent-tools-allowlist-narrows-nested",
+  "category": "skills-commands-agents",
+  "timeout_sec": 90,
+  "title": "A subagent's tools field is an allowlist for its nested loop",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents",
+  "notes": "tools is an allowlist: the subagent gets those tools instead of inheriting the parent's set. Asserting the parent request still advertises Write, Edit and Bash while the nested request does not is what makes this a narrowing test rather than a test that some CLI is simply tool-poor.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-worker.md": "---\nname: bench-worker\ndescription: AGENT-DESC-2F6B -- a worker subagent for the bench.\ntools: Read, Grep\nbackground: false\n---\n\nAGENT-SYSTEM-8A52 You are the bench worker subagent. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench worker."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_agent_tools_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-worker",
+              "description": "Run the bench worker",
+              "prompt": "AGENT-PROMPT-7D30 reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "NESTED-REPLY-4C19",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Top-level finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Grep"
+      ],
+      "request_index": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

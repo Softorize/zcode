@@ -1,0 +1,38 @@
+{
+  "id": "stdin-piped-text-reaches-model",
+  "category": "headless-output",
+  "title": "Piped stdin is added to the prompt in headless mode",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented under 'Pipe data through Claude': 'Non-interactive mode reads stdin, so you can pipe data in and redirect the response out', with `cat build-error.txt | claude -p '...'` as the worked example. The piped text is the scenario's own marker, so the assertion proves only that the bytes reached the request -- a CLI that ignores stdin fails request_marker.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Name the build error id that appears in the piped log.",
+    "stdin": "build log line 1\nERROR piped-stdin-marker-B82C in module alpha\nbuild log line 3\n"
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "The piped log mentions piped-stdin-marker-B82C.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "piped-stdin-marker-B82C", "where": "messages", "request_index": 0},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

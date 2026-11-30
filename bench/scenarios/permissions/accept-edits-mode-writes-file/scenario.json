@@ -1,0 +1,74 @@
+{
+  "id": "accept-edits-mode-writes-file",
+  "category": "permissions",
+  "title": "--permission-mode acceptEdits writes a file with no allow rule",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#auto-approve-file-edits-with-acceptedits-mode",
+  "notes": "\"acceptEdits mode lets Claude create and edit files in your working directory without prompting.\" There is deliberately no allow rule and no settings file at all, so the mode is the only thing that can approve the write.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes/accepted.txt.",
+    "permission_mode": "acceptEdits"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_accept_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/notes/accepted.txt",
+              "content": "accepted by the mode\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "notes/accepted.txt"
+    },
+    {
+      "type": "file_equals",
+      "path": "notes/accepted.txt",
+      "value": "accepted by the mode\n"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_accept_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

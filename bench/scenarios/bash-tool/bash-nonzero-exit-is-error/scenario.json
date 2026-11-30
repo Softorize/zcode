@@ -1,0 +1,54 @@
+{
+  "id": "bash-nonzero-exit-is-error",
+  "category": "bash-tool",
+  "title": "A Bash command that exits non-zero comes back as an error tool_result that still carries its output",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#output-limits",
+  "notes": "The output-limits table splits a Bash result into Valid and Failure, and the paragraph under it says a command that exits non-zero counts as a failure unless it is an exit 1 from one of the named benign commands. Exit 7 is in nobody's benign list, so the tool_result must carry is_error true -- and the failure row says Claude still gets the output inline, so the marker must survive.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the check script."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_exit7_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'echo bench-fail-8B2C; exit 7'",
+              "description": "Run the check script"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The check script failed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_exit7_1", "is_error": true, "content_contains": "bench-fail-8B2C"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

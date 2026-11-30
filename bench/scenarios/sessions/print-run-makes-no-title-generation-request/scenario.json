@@ -1,0 +1,51 @@
+{
+  "id": "print-run-makes-no-title-generation-request",
+  "category": "sessions",
+  "title": "A headless run spends no extra model request on a session title",
+  "doc_url": "https://code.claude.com/docs/en/sessions",
+  "notes": "sessions, \"Name your sessions\": the generated session title is \"written by a background request to the small/fast model\", and \"A `claude -p` run you start directly from a shell or script doesn't get one\". So a headless run makes exactly one main-loop request for this conversation and no auxiliary request at all.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--session-id",
+      "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_count",
+      "kind": "side",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "kind": "count_tokens",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

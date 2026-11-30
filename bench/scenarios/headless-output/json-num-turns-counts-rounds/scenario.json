@@ -1,0 +1,57 @@
+{
+  "id": "json-num-turns-counts-rounds",
+  "category": "headless-output",
+  "title": "num_turns grows with the agentic rounds the run actually took",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript",
+  "notes": "SDKResultMessage carries num_turns, and --max-turns is documented as limiting 'the number of agentic turns', so num_turns must reflect the rounds taken rather than being a constant. The mock scripts exactly one tool round followed by a final reply; the expected value was calibrated against the reference, not guessed.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": ["Bash(echo:*)"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo the marker, then tell me what it was."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_turns_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo turns-marker-41D7",
+              "description": "Echo the marker"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The marker was turns-marker-41D7.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.num_turns", "equals": 2},
+    {"type": "request_count", "equals": 2},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

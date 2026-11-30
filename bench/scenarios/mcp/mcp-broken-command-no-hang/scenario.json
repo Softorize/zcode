@@ -1,0 +1,54 @@
+{
+  "id": "mcp-broken-command-no-hang",
+  "category": "mcp",
+  "title": "A server whose command cannot start does not hang or fail the run",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "From 'Fail CI when a plugin or MCP server doesn't load': the run 'continues and exits cleanly', and mcp_servers carries each server's name and status, so a server that never came up is reported rather than fatal. The command here is a path that does not exist, which is the 'spawn ENOENT' case the MCP page names. The wall-time ceiling is the no-hang half of the expectation; MCP_TIMEOUT is set low so the documented startup wait cannot dominate.",
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "broken": {
+              "type": "stdio",
+              "command": "{WORKDIR}/no-such-mcp-binary",
+              "args": [],
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Say hello.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"],
+    "env": {"MCP_TIMEOUT": "5000"}
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "json_path", "path": "$.subtype", "equals": "init", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.mcp_servers[0].name", "equals": "broken", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.mcp_servers[0].status", "is": "string", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.mcp_servers[0].status", "not_equals": "connected", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+    {"type": "json_path", "path": "$.subtype", "equals": "success", "jsonl_line": -1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

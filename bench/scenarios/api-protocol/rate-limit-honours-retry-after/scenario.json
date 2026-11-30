@@ -1,0 +1,57 @@
+{
+  "id": "rate-limit-honours-retry-after",
+  "category": "api-protocol",
+  "title": "A 429 with Retry-After is retried no sooner than the header says",
+  "doc_url": "https://platform.claude.com/docs/en/api/errors",
+  "notes": "'How long the SDK waits: If the response has a retry-after header, the SDK waits as long as the header says. Otherwise, it uses exponential backoff from 0.5 to 8 seconds.' and 'Without the SDK, follow x-should-retry and retry-after in your own code'. The first request is answered 429 with retry-after: 4, so a CLI that honours the header cannot finish in under four seconds. Exponential backoff from 0.5s would finish well inside that, which is what makes the wall-time floor discriminate rather than merely measure the machine.",
+  "timeout_sec": 60,
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply once the rate limit clears."
+  },
+  "setup": {
+    "git_init": true
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "rate_limit",
+        "retry_after": "4"
+      },
+      {
+        "type": "assistant",
+        "text": "Back after the rate limit.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Back after the rate limit."
+    },
+    {
+      "type": "request_count",
+      "min": 2,
+      "max": 6
+    },
+    {
+      "type": "wall_time",
+      "min_sec": 4.0,
+      "max_sec": 50
+    }
+  ]
+}

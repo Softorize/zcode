@@ -1,0 +1,88 @@
+{
+  "id": "pretooluse-matcher-regex-anchored",
+  "category": "hooks",
+  "title": "An anchored-regex PreToolUse matcher fires only for the tool it anchors on",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, matcher syntax: a matcher containing any character outside [A-Za-z0-9_ ,|-] is 'a JavaScript regular expression, unanchored', and '^...$' is the documented way to ask for a whole-string match. Two matcher groups are registered, ^Bash$ and ^Write$; only Bash is called. A CLI that string-compared the matcher would fire neither, and one that substring-matched both patterns loosely could fire the wrong one -- so the pair of assertions pins the behaviour from both sides.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "^Bash$",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/bash-hook.sh"
+              }
+            ]
+          },
+          {
+            "matcher": "^Write$",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/write-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "bash-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\njq -r '.tool_name' >> \"{WORKDIR}/bash-fired.log\"\nexit 0\n"
+      },
+      "write-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\njq -r '.tool_name' >> \"{WORKDIR}/write-fired.log\"\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt with touch."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_regex_bash_1",
+            "name": "Bash",
+            "input": {"command": "touch made.txt", "description": "Create made.txt"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "made.txt exists.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "bash-fired.log", "contains": "Bash"},
+    {"type": "file_equals", "path": "bash-fired.log", "value": "Bash\n"},
+    {"type": "file_not_exists", "path": "write-fired.log"},
+    {"type": "file_exists", "path": "made.txt"},
+    {"type": "request_count", "equals": 2},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

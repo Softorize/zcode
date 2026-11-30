@@ -1,0 +1,121 @@
+{
+  "id": "edit-after-file-changed-on-disk",
+  "category": "file-tools",
+  "title": "An edit still applies after the file changed on disk, and keeps the other change",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "'A file that changed on disk after Claude last read it can still be edited when old_string matches the current content exactly and unambiguously.' The middle turn replaces the file behind the agent's back with cp, which calibration showed is the route that works: a shell redirection into the working directory needs approval even with a Bash allow rule, while Bash(cp:*) at project scope does not. file_equals proves two things at once -- the edit applied against the file's current content, and the external third line was not clobbered by a stale copy.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": [
+          "Bash(cp:*)"
+        ]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit",
+          "Bash(cp:*)"
+        ]
+      }
+    },
+    "files": {
+      "target.txt": "line one\nline two\n",
+      "replacement.txt": "line one\nline two\nline three\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Uppercase the first line of target.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Edit"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_target",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/target.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bash_replace",
+            "name": "Bash",
+            "input": {
+              "command": "cp {WORKDIR}/replacement.txt {WORKDIR}/target.txt",
+              "description": "Replace the file on disk"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_edit_stale",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/target.txt",
+              "old_string": "line one",
+              "new_string": "LINE ONE"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Edited target.txt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 4
+    },
+    {
+      "type": "tool_result",
+      "request_index": 3,
+      "tool_use_id": "toolu_edit_stale",
+      "is_error": false
+    },
+    {
+      "type": "file_equals",
+      "path": "target.txt",
+      "value": "LINE ONE\nline two\nline three\n"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

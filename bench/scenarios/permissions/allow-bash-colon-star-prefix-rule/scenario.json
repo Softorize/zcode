@@ -1,0 +1,75 @@
+{
+  "id": "allow-bash-colon-star-prefix-rule",
+  "category": "permissions",
+  "title": "Bash(prefix:*) in settings.allow is the trailing-wildcard form and runs the command",
+  "doc_url": "https://code.claude.com/docs/en/permissions#wildcard-patterns",
+  "notes": "\"The :* suffix is an equivalent way to write a trailing wildcard, so Bash(ls:*) matches the same commands as Bash(ls *).\" A CLI that treats the colon form as a literal denies the call. The allow rule is at USER scope because a repo's own allow rules are not applied in a headless run (see bench/README.md on the project-scope allow calibration).",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called colon-star."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_colon_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir colon-star",
+              "description": "Create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "colon-star"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_colon_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

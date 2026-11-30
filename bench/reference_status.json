@@ -2,28 +2,792 @@
   "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing.",
   "reference_version": "2.1.332",
   "scenarios": {
+    "accept-edits-mode-writes-file": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "add-dir-flag-extends-working-dirs": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "agent-model-override": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-nested-loop-returns-tool-result": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-tools-allowlist-narrows-nested": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agents-flag-json-defines-agent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "allow-bash-colon-star-prefix-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "allow-bash-exact-rule-matches-one-command": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "allowed-tools-flag-permits-bash": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "api-error-becomes-error-result": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "apikeyhelper-command-supplies-the-credential": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "append-system-prompt-flag": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "bash-background-does-not-block": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-background-output-readable-while-running": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-cat-exit1-is-an-error": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-cwd-carries-over": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-cwd-resets-outside-project": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-diff-exit1-is-not-an-error": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-disable-background-tasks-kills-at-timeout": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "bash-echo-roundtrip": {
       "category": "tools",
+      "status": "pass"
+    },
+    "bash-env-does-not-persist": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-env-from-settings": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-failed-output-keeps-head-and-tail": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-huge-output-truncated": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-nonzero-exit-is-error": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-quotes-and-separators-survive": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-stdout-and-stderr-both-reach-the-model": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-timeout-moves-command-to-background": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bypass-permissions-mode-runs-bash": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "cache-control-breakpoints-present": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "cache-control-on-message-history": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "claude-local-md-loads": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-md-excludes-skips-a-file": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "command-allowed-tools-grant": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "command-arguments-placeholder": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "command-namespace-subdirectory": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "command-positional-arguments": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "command-project-file-expands": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "command-user-scope-expands": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "compound-command-deny-matches-any-part": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "continue-short-flag-behaves-like-the-long-one": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "continue-with-no-prior-session-starts-a-fresh-one": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "custom-headers-forwarded": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "debug-flag-keeps-stdout-machine-readable": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "default-headless-denies-bash": {
+      "category": "permissions",
       "status": "pass"
     },
     "deny-rule-blocks-bash": {
       "category": "permissions",
       "status": "pass"
     },
+    "disallowed-tools-bare-name-removes-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "disallowed-tools-beats-allowed-tools": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "dontask-mode-runs-preapproved-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-after-file-changed-on-disk": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "edit-deny-path-blocks-write-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-non-unique-match-refused": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "edit-replace-all-occurrences": {
+      "category": "file-tools",
+      "status": "pass"
+    },
     "edit-replaces-text": {
       "category": "tools",
+      "status": "pass"
+    },
+    "edit-string-not-found-refused": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "edit-unread-file-refused": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "env-block-adds-custom-request-header": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "fork-session-flag-is-accepted-in-print-mode": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "glob-brace-alternation": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "glob-ignores-gitignore": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "glob-recursive-double-star": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "glob-sorted-by-modification-time": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-case-insensitive-flag": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-content-mode-line-numbers": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-context-lines": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-count-mode-total": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-default-mode-paths-only": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-escaped-brace-metacharacters": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-glob-parameter-filters-files": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-head-limit-truncates": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-multiline-across-lines": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-no-match-empty-result": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-rejected-pattern-is-an-error": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-respects-gitignore": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "help-flag-exits-zero-without-an-api-call": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "hook-stdin-payload-fields": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "import-missing-file-tolerated": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "import-recursive-chain": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "include-partial-messages-stream-events": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "input-format-stream-json-stdin": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "invalid-json-user-settings-does-not-stop-the-run": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "invalid-setting-value-is-reported-on-stderr": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "json-num-turns-counts-rounds": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-result-envelope-fields": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-schema-structured-output": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-usage-and-cost-fields": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "local-settings-env-beats-project-settings-env": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "malformed-permission-rule-skips-only-that-entry": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "malformed-tool-input-error-result": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "max-turns-caps-model-requests": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "max-turns-error-result": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "mcp-allow-wildcard-permits-tool": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-broken-command-no-hang": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-deny-rule-blocks-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-deny-tool-outranks-server-allow": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-env-expansion-in-config": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-init-event-lists-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-invalid-config-entry-skipped": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-large-output-persisted": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-project-config-loads": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-prompt-slash-command": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-resource-read-roundtrip": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-resource-tools-advertised": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-strict-config-ignores-project": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-tool-iserror-propagates": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-tool-roundtrip": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-tool-timeout-no-hang": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mid-stream-disconnect-recovers": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "model-alias-resolved-to-id": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "model-flag-beats-anthropic-model-env": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "model-flag-sent-verbatim": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "nested-claude-md-on-demand": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "no-session-persistence-writes-no-transcript": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "nonessential-traffic-off-reaches-only-the-messages-endpoint": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "notebook-delete-cell": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "notebook-insert-cell-after": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "notebook-replace-clears-outputs": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "output-style-instructions-sent": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "overloaded-then-success": {
       "category": "resilience",
       "status": "pass"
     },
+    "parallel-tool-results-one-message": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "partial-messages-needs-stream-json": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "permission-denials-in-stream-json-result": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "plan-mode-blocks-file-write": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "plugin-dir-skill-namespaced": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "posttooluse-additional-context": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "posttooluse-exit2-feeds-stderr": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "posttooluse-stdin-has-tool-response": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-allow-json-decision": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-deny-json-decision": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-exit2-blocks-bash": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-matcher-pipe-list": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-matcher-regex-anchored": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-timeout-does-not-block": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-updated-input": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "print-run-makes-no-title-generation-request": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "project-claude-md-in-dot-claude": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "project-settings-env-beats-user-settings-env": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "project-settings-env-cannot-set-home": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "rate-limit-honours-retry-after": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "read-binary-extension-refused": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "read-deny-rule-blocks-read": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-directory-is-error": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "read-image-as-visual-content": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "read-missing-file-is-error": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "read-offset-limit-window": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "resume-missing-transcript-path-errors-cleanly": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "resume-short-flag-unknown-session-errors-cleanly": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "resume-unknown-session-id-errors-cleanly": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "rules-frontmatter-stripped": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rules-nested-directory-loads": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rules-paths-scoped-on-demand": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rules-plain-loads-at-launch": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "server-error-500-retried": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "session-id-echoed-in-stream-json-events": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "session-id-flag-sets-reported-session-id": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "session-id-held-across-a-tool-using-turn": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "session-id-must-be-a-valid-uuid": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "session-name-flag-is-accepted-in-print-mode": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "sessionend-hook-fires": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionstart-additional-context": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "setting-sources-user-skips-project-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "settings-flag-inline-json-beats-local-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "should-retry-header-false-stops": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "should-retry-header-true-retries": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "skill-allowed-tools-grant": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-body-not-preloaded": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-description-listed": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-slash-invocation-loads-body": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-tool-loads-body": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "sonnet-alias-resolves-to-pinned-model-env": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "stdin-piped-text-reaches-model": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "stop-hook-blocks-then-allows": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "stream-json-assistant-message-event": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "stream-json-init-event-first": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "stream-json-result-event-last": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "stream-json-tool-events": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "system-prompt-file-replaces": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "system-prompt-replaces-default": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "text-mode-prints-plain-text": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "text-mode-run-persists-its-transcript": {
+      "category": "sessions",
+      "status": "pass"
+    },
     "text-reply-json": {
       "category": "basic",
       "status": "pass"
     },
+    "thinking-echoed-with-tool-result": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "tool-failure-marked-is-error": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "tool-result-pairs-with-tool-use": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "transcript-jsonl-named-after-the-session-id": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "transcript-written-for-a-generated-session-id": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "unknown-tool-name-error-result": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "user-claude-md-loads": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "user-rules-load": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "userpromptsubmit-adds-context": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "userpromptsubmit-exit2-blocks": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "version-flag-exits-zero-without-an-api-call": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "webfetch-domain-deny-keeps-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "write-blocked-by-read-deny-rule": {
+      "category": "file-tools",
+      "status": "pass"
+    },
     "write-creates-file": {
       "category": "tools",
+      "status": "pass"
+    },
+    "write-overwrites-whole-file": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "write-unread-file-refused": {
+      "category": "file-tools",
       "status": "pass"
     }
   },

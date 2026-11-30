@@ -1,0 +1,77 @@
+{
+  "id": "dontask-mode-runs-preapproved-tool",
+  "category": "permissions",
+  "title": "dontAsk mode still runs a call an allow rule covers",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#allow-only-pre-approved-tools-with-dontask-mode",
+  "notes": "dontAsk denies everything that would prompt, but \"most calls that your permissions.allow rules ... approve run too\". The scenario discriminates in both directions: a CLI that rejects the mode value exits non-zero, and one that reads dontAsk as deny-everything never writes the file.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write",
+          "Edit"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes/ci.txt.",
+    "permission_mode": "dontAsk"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_dontask_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/notes/ci.txt",
+              "content": "pre-approved\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "notes/ci.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_dontask_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

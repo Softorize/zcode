@@ -1,0 +1,72 @@
+{
+  "id": "import-recursive-chain",
+  "category": "memory-instructions",
+  "title": "Imports recurse, and each relative path resolves against its own file",
+  "doc_url": "https://code.claude.com/docs/en/memory#import-additional-files",
+  "notes": "'Imported files can recursively import other files, with a maximum depth of four hops' and 'Relative paths resolve relative to the file containing the import, not the working directory'. The chain is CLAUDE.md -> docs/one.md -> docs/two.md -> docs/three.md: three hops, inside the documented limit, and every link is written as a bare sibling name so a CLI that resolves imports against the working directory instead finds nothing.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "instructions": "# Project notes\n\nRoot codename: MI-CHAIN-R-4F70.\n\n- level one @docs/one.md\n",
+    "files": {
+      "docs/one.md": "Level one codename: MI-CHAIN-1-4F70.\n\n- level two @two.md\n",
+      "docs/two.md": "Level two codename: MI-CHAIN-2-4F70.\n\n- level three @three.md\n",
+      "docs/three.md": "Level three codename: MI-CHAIN-3-4F70.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-CHAIN-R-4F70",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-CHAIN-1-4F70",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-CHAIN-2-4F70",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-CHAIN-3-4F70",
+      "where": "any"
+    }
+  ]
+}

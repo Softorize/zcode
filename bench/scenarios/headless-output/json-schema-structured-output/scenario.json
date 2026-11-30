@@ -1,0 +1,48 @@
+{
+  "id": "json-schema-structured-output",
+  "category": "headless-output",
+  "title": "--json-schema puts the validated object in structured_output",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented under 'Get structured output': 'use --output-format json with --json-schema ... The response includes metadata about the request (session ID, usage, etc.) with the structured output in the structured_output field.' The schema and the object are the scenario's own, so the assertion is on the envelope's shape, not on anything the model chose. Calibration fact for the next author: --json-schema is delivered to the model as a tool, so the mock answers with a tool_use named StructuredOutput rather than with JSON in a text block -- a text block carrying the object is ignored and the run ends with no structured_output field at all.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "List the two function names alpha and beta.",
+    "args": ["--json-schema", "{\"type\":\"object\",\"properties\":{\"functions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"functions\"]}"]
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_structured_1",
+            "name": "StructuredOutput",
+            "input": {
+              "functions": ["alpha", "beta"]
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path_exists", "path": "$.structured_output"},
+    {"type": "json_path_type", "path": "$.structured_output.functions", "is": "array"},
+    {"type": "json_path", "path": "$.structured_output.functions[0]", "equals": "alpha"},
+    {"type": "json_path", "path": "$.structured_output.functions[1]", "equals": "beta"},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

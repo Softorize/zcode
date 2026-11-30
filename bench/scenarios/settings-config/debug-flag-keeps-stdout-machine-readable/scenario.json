@@ -1,0 +1,32 @@
+{
+  "id": "debug-flag-keeps-stdout-machine-readable",
+  "category": "settings-config",
+  "title": "--debug does not corrupt the JSON on stdout",
+  "doc_url": "https://code.claude.com/docs/en/headless#get-structured-output",
+  "notes": "Headless mode promises a parseable document on stdout for --output-format json, and --debug is documented as a diagnostic switch, not an output format. So the two combined must still leave stdout a single JSON object: debug chatter belongs on stderr. The assertion parses stdout, which is the whole point -- a CLI that interleaves debug lines into stdout fails here even though its exit code is 0.",
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--debug"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Clean stdout.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.type", "equals": "result"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.result", "contains": "Clean stdout."},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

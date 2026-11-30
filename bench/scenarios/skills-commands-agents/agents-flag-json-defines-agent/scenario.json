@@ -1,0 +1,105 @@
+{
+  "id": "agents-flag-json-defines-agent",
+  "category": "skills-commands-agents",
+  "timeout_sec": 90,
+  "title": "--agents JSON defines a session-only subagent",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents",
+  "notes": "A subagent defined entirely on the command line, with nothing on disk: each top-level key is the agent name and `prompt` stands in for the markdown body. The nested request must carry that prompt as its system prompt and the JSON's tools as its tool set, which is what proves the flag was parsed rather than ignored.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the flag worker.",
+    "args": [
+      "--agents",
+      "{\"bench-flagged\": {\"description\": \"FLAG-DESC-9B07 -- a session-only bench subagent.\", \"prompt\": \"FLAG-SYSTEM-6E44 You are the flag-defined bench subagent.\", \"tools\": [\"Read\", \"Grep\"], \"model\": \"haiku\", \"background\": false}}"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_flag_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-flagged",
+              "description": "Run the flag worker",
+              "prompt": "FLAG-PROMPT-1C85 reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "FLAG-REPLY-5A72",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Top-level finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker",
+      "value": "FLAG-SYSTEM-6E44",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Grep"
+      ],
+      "request_index": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Write",
+        "Edit"
+      ],
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_flag_1",
+      "is_error": false,
+      "content_contains": "FLAG-REPLY-5A72"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

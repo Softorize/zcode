@@ -1,0 +1,73 @@
+{
+  "id": "posttooluse-stdin-has-tool-response",
+  "category": "hooks",
+  "title": "A PostToolUse hook receives tool_response on stdin alongside tool_name and tool_input",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, 'stdin payload': tool events add tool_name, tool_input and tool_use_id, and tool_response is listed as a payload field -- it is the one field only a post-execution event can carry, which is what distinguishes PostToolUse's payload from PreToolUse's. The hook records the event name, the tool name, the command it was given and whether tool_response was present at all, so the assertion never depends on the shape of a tool result.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      },
+      "hooks": {
+        "PostToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\njq -r '[.hook_event_name, .tool_name, .tool_input.command, has(\"tool_response\")] | @tsv' > \"{WORKDIR}/payload.tsv\"\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt with touch."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_toolresponse_1",
+            "name": "Bash",
+            "input": {"command": "touch made.txt", "description": "Create made.txt"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "hook_fired", "path": "payload.tsv", "contains": "PostToolUse"},
+    {"type": "file_equals", "path": "payload.tsv", "value": "PostToolUse\tBash\ttouch made.txt\ttrue\n"},
+    {"type": "file_exists", "path": "made.txt"},
+    {"type": "request_count", "equals": 2},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

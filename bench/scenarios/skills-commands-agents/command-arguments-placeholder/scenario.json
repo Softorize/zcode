@@ -1,0 +1,58 @@
+{
+  "id": "command-arguments-placeholder",
+  "category": "skills-commands-agents",
+  "title": "$ARGUMENTS in a command body is replaced by everything after the name",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "The asserted marker is the SUBSTITUTED string, ARGWRAP[...]END, which only exists if the placeholder was replaced in place -- so a CLI that appends the arguments instead of substituting them still fails.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/commands/bench-args.md": "---\ndescription: Echo the arguments\nargument-hint: [ticket]\n---\n\nARGWRAP[$ARGUMENTS]END -- reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-args ticket-9D4F needs triage"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Arguments received.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "ARGWRAP[ticket-9D4F needs triage]END",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

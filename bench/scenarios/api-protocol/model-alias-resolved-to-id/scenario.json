@@ -1,0 +1,47 @@
+{
+  "id": "model-alias-resolved-to-id",
+  "category": "api-protocol",
+  "title": "The sonnet alias is resolved to a real model id before the request",
+  "doc_url": "https://code.claude.com/docs/en/model-config",
+  "notes": "'Use a model alias to select model settings without remembering exact version numbers' and 'The opus, sonnet, and haiku aliases resolve to the newest version on the Anthropic API'. Resolution is the client's job: the Messages API takes a model id, so the word `sonnet` must not reach the wire. The assertion stays version-agnostic -- any claude-sonnet-* id passes.",
+  "model": "sonnet",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply briefly."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Alias resolved.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "not_equals": "sonnet",
+      "contains": "claude-sonnet"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

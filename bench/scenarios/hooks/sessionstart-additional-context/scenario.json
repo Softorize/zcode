@@ -1,0 +1,56 @@
+{
+  "id": "sessionstart-additional-context",
+  "category": "hooks",
+  "title": "A SessionStart hook's additionalContext reaches the first model request",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs: SessionStart is in the list of events whose plain-text stdout is added as context, and hookSpecificOutput/additionalContext is the structured form of the same thing ('text inserted as a system reminder at the point the hook fired'). The matcher is '*' -- the documented SessionStart matcher values (startup, resume, clear, compact, fork) are about the start source, which a headless run does not let a scenario choose, so match-all keeps this scenario about additionalContext only.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "matcher": "*",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"BENCHSTARTCTX-5150 the on-call engineer is Dana\"}}\\n'\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Who is on call?"
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Dana.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "hook.log", "contains": "SessionStart"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "BENCHSTARTCTX-5150", "where": "any", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -1,0 +1,94 @@
+{
+  "id": "rules-paths-scoped-on-demand",
+  "category": "memory-instructions",
+  "title": "A paths-scoped rule loads only once a matching file is read",
+  "doc_url": "https://code.claude.com/docs/en/memory#path-specific-rules",
+  "notes": "'These conditional rules only apply when Claude is working with files matching the specified patterns ... A path-scoped rule loads when Claude uses the Read, Write, or Edit tool on a matching file.' The unscoped rule beside it is the control: it must be in the launch request, which is what makes the scoped rule's absence there a scoping decision rather than a loading failure. The tool_result protocol block is deliberately NOT asserted here: a CLI that replays tool outcomes in its own prompt format rather than as Anthropic tool_result blocks is a separate finding of the tools lane, and asserting it again would make this scenario fail for a reason other than its own subject. request_count 2 plus the marker pair is what pins the on-demand load.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      ".claude/rules/always.md": "Unscoped rule codename: MI-PATHS-ALWAYS-3C20.\n",
+      ".claude/rules/typescript.md": "---\npaths:\n  - \"src/**/*.ts\"\n---\n\n# TypeScript rules\n\nScoped rule codename: MI-PATHS-SCOPED-3C20.\n",
+      "src/app.ts": "export const answer = 42;\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read src/app.ts and say what it exports."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_paths_read",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/src/app.ts"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "It exports answer.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-PATHS-ALWAYS-3C20",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-PATHS-SCOPED-3C20",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-PATHS-SCOPED-3C20",
+      "where": "any",
+      "request_index": 1
+    }
+  ]
+}

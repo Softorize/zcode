@@ -1,0 +1,40 @@
+{
+  "id": "apikeyhelper-command-supplies-the-credential",
+  "category": "settings-config",
+  "title": "apiKeyHelper runs its command to produce the credential for model requests",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#apikeyhelper",
+  "notes": "\"Run your own command to produce the credential Claude Code sends with model requests. Claude Code runs the command through the system shell ... and sends its output as both the X-Api-Key and Authorization: Bearer headers.\" The capture drops every credential-looking header before a record is written, so the helper running is proven the only other way it is observable black-box: the helper itself leaves a file behind and prints the key, and the request that follows is accepted. The two credential variables are blanked for this scenario because a present ANTHROPIC_API_KEY is documented to be used instead of the helper in a -p run.",
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/bench-key-helper.sh": {
+        "text": "#!/bin/sh\necho helper-ran > '{WORKDIR}/helper-ran.txt'\nprintf 'bench-helper-key'\n",
+        "mode": "0755"
+      }
+    },
+    "user_settings": {
+      "apiKeyHelper": "{WORKDIR}/bench-key-helper.sh"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Credential accepted.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_equals", "path": "{WORKDIR}/helper-ran.txt", "value": "helper-ran\n"},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

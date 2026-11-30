@@ -1,0 +1,54 @@
+{
+  "id": "bash-cat-exit1-is-an-error",
+  "category": "bash-tool",
+  "title": "cat exiting 1 on a missing file is an error Bash result, because cat is not on the benign list",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#output-limits",
+  "notes": "The other half of the documented sentence that bash-grep-exit1-is-not-an-error covers: 'Every other command that exits 1 counts as a failure.' cat is not one of the named benign commands, so a missing-file cat must come back with is_error true. A CLI that blanket-whitelists exit 1, or that only looks at exit codes above 1, fails this. The content check is the operating system's own strerror text for a missing path, not CLI prose, and it is there so the scenario cannot pass vacuously on a CLI that refused the command outright instead of running it.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Show me the contents of the report."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cat_1",
+            "name": "Bash",
+            "input": {
+              "command": "cat bench-no-such-report-9D.txt",
+              "description": "Print the report"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That report does not exist.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_cat_1", "is_error": true, "content_contains": "No such file or directory"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

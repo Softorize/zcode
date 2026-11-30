@@ -1,0 +1,91 @@
+{
+  "id": "edit-unread-file-refused",
+  "category": "file-tools",
+  "title": "Edit refuses a file this model has not read in the conversation",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "'Read-before-edit: Claude reads the file in the current conversation before editing it ... Claude Opus 4.6, Claude Haiku 4.5, and older models always require the read.' The scenario's model is claude-sonnet-4-5, in that older set, so the refusal is documented rather than model-dependent. No Read turn precedes the Edit, and the Edit allow rule is present so the refusal cannot be mistaken for a permission denial.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit"
+        ]
+      }
+    },
+    "files": {
+      "locked.txt": "UNTOUCHED-MARKER\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Change UNTOUCHED-MARKER in locked.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Edit"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_edit_unread",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/locked.txt",
+              "old_string": "UNTOUCHED-MARKER",
+              "new_string": "EDITED-MARKER"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "I have to read locked.txt first.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_edit_unread",
+      "is_error": true
+    },
+    {
+      "type": "file_unchanged",
+      "path": "locked.txt"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "locked.txt",
+      "value": "EDITED-MARKER"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

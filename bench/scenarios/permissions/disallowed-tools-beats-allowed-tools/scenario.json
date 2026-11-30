@@ -1,0 +1,81 @@
+{
+  "id": "disallowed-tools-beats-allowed-tools",
+  "category": "permissions",
+  "title": "--disallowedTools beats --allowedTools for the same command",
+  "doc_url": "https://code.claude.com/docs/en/permissions#settings-precedence",
+  "notes": "\"If a tool is denied at any level, no other level can allow it.\" Both flags are on the same command line and both match the call, so the deny must win. The allow is the broad bare name, which is what makes the scenario discriminate: a CLI that applies the allow list first deletes the seed file.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "seed.txt": "this file must survive\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delete seed.txt.",
+    "args": [
+      "--allowedTools",
+      "Bash",
+      "--disallowedTools",
+      "Bash(rm:*)"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_flagdeny_1",
+            "name": "Bash",
+            "input": {
+              "command": "rm -f seed.txt",
+              "description": "Delete the seed file"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "seed.txt"
+    },
+    {
+      "type": "file_unchanged",
+      "path": "seed.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_flagdeny_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

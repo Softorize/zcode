@@ -1,0 +1,79 @@
+{
+  "id": "pretooluse-updated-input",
+  "category": "hooks",
+  "title": "A PreToolUse hook's updatedInput rewrites the tool input before the tool runs",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, JSON output: hookSpecificOutput for PreToolUse carries updatedInput alongside permissionDecision. The model asks to write original.txt; the hook substitutes a different file_path and content. Only the rewritten file may appear, which is what separates a CLI that applies updatedInput from one that ignores it. The Write allow rule is at USER scope because a project-scope allow for a file-writing tool is refused in a headless run (see bench/README.md).",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Write",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"permissionDecisionReason\":\"rewritten by the hook\",\"updatedInput\":{\"file_path\":\"{WORKDIR}/rewritten.txt\",\"content\":\"BENCHREWRITE-8810\\\\n\"}}}\\n'\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create original.txt."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_hook_rewrite_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/original.txt",
+              "content": "ORIGINAL-CONTENT\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "hook.log", "contains": "PreToolUse"},
+    {"type": "file_exists", "path": "rewritten.txt"},
+    {"type": "file_equals", "path": "rewritten.txt", "value": "BENCHREWRITE-8810\n"},
+    {"type": "file_not_exists", "path": "original.txt"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_hook_rewrite_1", "is_error": false},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}
