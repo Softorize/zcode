@@ -20,6 +20,7 @@ const std = @import("std");
 const env = @import("env.zig");
 const config = @import("config.zig");
 const memory = @import("memory.zig");
+const bare_mode = @import("bare_mode.zig");
 
 /// Whether auto-memory features are enabled. Enabled by default. Priority
 /// chain (first defined wins), porting paths.ts:30-55, plus a zcode-native
@@ -54,8 +55,9 @@ pub fn isAutoMemoryEnabled(cfg: *const config.Config) bool {
     if (envDefinedFalsyEither("ZCODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_AUTO_MEMORY")) {
         return true;
     }
-    // 2. --bare / SIMPLE => OFF.
-    if (envTruthyEither("ZCODE_SIMPLE", "CLAUDE_CODE_SIMPLE")) {
+    // 2. --bare / SIMPLE => OFF. The same decision every other bare-mode gate
+    // reads, so auto-memory cannot drift from hooks/skills/CLAUDE.md.
+    if (bare_mode.enabled()) {
         return false;
     }
     // 3. Explicit setting (tri-state). Only decisive when the user set it.

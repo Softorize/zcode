@@ -8,6 +8,7 @@ const skill_types = @import("skill_types.zig");
 const frontmatter = @import("frontmatter.zig");
 const command_namespace = @import("command_namespace.zig");
 const shell_refs = @import("command_shell_refs.zig");
+const bare_mode = @import("bare_mode.zig");
 
 pub const CommandScope = enum {
     user,
@@ -141,6 +142,12 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]CommandSpec {
         for (out.items) |*command| command.deinit(allocator);
         out.deinit();
     }
+
+    // `--bare` skips custom-command auto-discovery (public docs, "Start
+    // faster with bare mode"). Every source below is a disk scan of a
+    // user/workspace/`.claude` commands directory; zcode's own built-in slash
+    // commands do not come from here, so none of them are affected.
+    if (bare_mode.skipsDiscovery()) return out.toOwnedSlice();
 
     if (userCommandsRoot(allocator)) |root| {
         defer allocator.free(root);
@@ -795,6 +802,43 @@ test "list finds a user ~/.claude/commands/ entry with no .zcode counterpart" {
     const spec = findInList(commands, "note") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(CommandScope.user, spec.scope);
     try testing.expectEqualStrings("user-scope note command", spec.description);
+}
+
+test "--bare skips custom-command auto-discovery" {
+    // "Add --bare to reduce startup time by skipping auto-discovery of your
+    // hooks, skills, custom commands, subagents, installed plugins, MCP
+    // servers, auto memory, and CLAUDE.md." (public docs, "Start faster with
+    // bare mode"). This asserts the custom-commands clause.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/bare-probe.md",
+        .data = "---\ndescription: probe\n---\nDo the thing.\n",
+    });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+    try env_mod.setOverride("HOME", cwd);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    // Control: without the flag the command is discovered, so a passing
+    // bare-mode assertion below cannot be a false negative.
+    {
+        const found = try list(allocator, cwd);
+        defer freeList(allocator, found);
+        try testing.expect(findInList(found, "bare-probe") != null);
+    }
+
+    try env_mod.setOverride("ZCODE_SIMPLE", "1");
+    const bare = try list(allocator, cwd);
+    defer freeList(allocator, bare);
+    try testing.expect(findInList(bare, "bare-probe") == null);
+    try testing.expectEqual(@as(usize, 0), bare.len);
 }
 
 test "renderRun binds named arguments from frontmatter" {

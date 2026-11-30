@@ -460,6 +460,24 @@ pub const Config = struct {
     /// config). Plugins, hooks, custom commands/agents, and keybindings are
     /// not yet gated -- a follow-on for whichever package owns each one.
     safe_mode: bool,
+    /// `--bare` / `--simple`: headless bare mode. Per the public docs
+    /// ("Start faster with bare mode"), it skips auto-discovery of hooks,
+    /// skills, custom commands, subagents, installed plugins, MCP servers,
+    /// auto memory AND CLAUDE.md -- while STILL reading the settings files
+    /// and their permission rules, so a deny (or allow) rule in
+    /// `~/.claude/settings.json` applies exactly as it does without the flag.
+    ///
+    /// This field is the in-process carrier for the callers that already hold
+    /// a `Config`: `core/prompt_engine.zig` (skips instruction-file discovery
+    /// and the skills listing) and `main.zig` (skips `mcp.enableScopedConfig`,
+    /// so only `--mcp-config` servers connect). The leaf discovery modules
+    /// that deliberately do not depend on this file -- `core/hooks*.zig`,
+    /// `core/skills.zig`, `core/commands.zig`, `core/agents.zig`,
+    /// `core/plugins.zig`, `core/memory_gate.zig` -- read the same decision
+    /// through `core/bare_mode.zig`, which keys off the `ZCODE_SIMPLE`
+    /// env-equivalent that `src/cli/args.zig` sets from the same flag.
+    /// `core/bare_mode.zig` is the module-level contract for both halves.
+    bare: bool,
     /// `--brief`: enables the `SendUserMessage` tool (agent-to-user
     /// proactive messaging), which is otherwise hidden from the advertised
     /// tool set -- default OFF, matching Claude's own "Enable SendUserMessage
@@ -618,6 +636,7 @@ pub const Config = struct {
             .disable_slash_commands = false,
             .system_prompt_override = try allocator.dupe(u8, ""),
             .safe_mode = false,
+            .bare = false,
             .brief = false,
             .settings_env = std.array_list.Managed(EnvPair).init(allocator),
         };

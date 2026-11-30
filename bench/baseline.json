@@ -16,6 +16,8 @@
     "apikeyhelper-command-supplies-the-credential",
     "append-system-prompt-flag",
     "ask-rule-outranks-an-allow-rule-in-an-unattended-run",
+    "bare-mode-does-not-run-a-user-hook",
+    "bare-mode-skips-claude-md",
     "bare-mode-still-applies-a-deny-rule",
     "bash-background-does-not-block",
     "bash-background-output-readable-while-running",

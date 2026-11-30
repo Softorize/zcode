@@ -13,6 +13,7 @@ const command_namespace = @import("command_namespace.zig");
 const gitignore = @import("gitignore.zig");
 const path_utils = @import("path_utils.zig");
 const shell_refs = @import("command_shell_refs.zig");
+const bare_mode = @import("bare_mode.zig");
 
 // The skill data model + frontmatter parser live in skill_types.zig (a leaf
 // module so the pure transforms are unit-testable and the listing/visibility
@@ -51,6 +52,15 @@ pub fn listWithTouched(
     }
 
     try appendBuiltinSkills(allocator, &out);
+
+    // `--bare` skips skill auto-discovery (public docs, "Start faster with
+    // bare mode"). The gate sits AFTER the built-in skills: those ship inside
+    // the binary and are not discovered from disk, so the flag's "skipping
+    // auto-discovery of your skills" has nothing to say about them, and
+    // dropping them would silently change what the Skill tool can invoke.
+    // Everything below this line is a disk scan of a user/workspace/plugin
+    // directory, which is exactly what bare mode is documented to skip.
+    if (bare_mode.skipsDiscovery()) return out.toOwnedSlice();
 
     var resolved = try paths.resolve(allocator);
     defer resolved.deinit(allocator);
@@ -827,6 +837,52 @@ test "workspace skill overrides builtin and renders detail" {
 
     try testing.expect(std.mem.indexOf(u8, detail, "scope=workspace") != null);
     try testing.expect(std.mem.indexOf(u8, detail, "Follow the local debug workflow.") != null);
+}
+
+test "--bare skips skill auto-discovery but keeps the built-in skills" {
+    // "skipping auto-discovery of your [...] skills" (public docs, "Start
+    // faster with bare mode"). The built-in skills ship inside the binary and
+    // are not discovered from disk, so the flag has nothing to say about them
+    // -- dropping them would silently change what the Skill tool can invoke,
+    // which is why the gate sits after `appendBuiltinSkills`.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/bare-probe");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/bare-probe/SKILL.md",
+        .data = "# Bare Probe\n\nA workspace skill planted by the test.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    var builtin_count: usize = 0;
+
+    // Control: the workspace skill is discovered without the flag.
+    {
+        const found = try list(alloc, cwd);
+        defer freeList(alloc, found);
+        var saw_probe = false;
+        for (found) |s| {
+            if (std.mem.eql(u8, s.name, "bare-probe")) saw_probe = true;
+            if (s.scope == .builtin) builtin_count += 1;
+        }
+        try testing.expect(saw_probe);
+        try testing.expect(builtin_count > 0);
+    }
+
+    try env.setOverride("ZCODE_SIMPLE", "1");
+    const bare = try list(alloc, cwd);
+    defer freeList(alloc, bare);
+    for (bare) |s| {
+        try testing.expect(!std.mem.eql(u8, s.name, "bare-probe"));
+        try testing.expectEqual(SkillScope.builtin, s.scope);
+    }
+    try testing.expectEqual(builtin_count, bare.len);
 }
 
 test "skill in a subdirectory gets a namespaced name" {

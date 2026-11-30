@@ -36,6 +36,7 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const settings_sources = @import("settings_sources.zig");
+const bare_mode = @import("bare_mode.zig");
 
 /// The resolved policy gate. `disable_all` short-circuits every hook;
 /// `policy_scope_only` restricts the surviving scopes to the policy
@@ -74,6 +75,24 @@ var g_mutex: std.Io.Mutex = .init;
 ///   - policy `strictPluginOnlyCustomization` -> policy_scope_only.
 ///   - any non-policy `disableAllHooks`       -> policy_scope_only.
 pub fn computeGate(allocator: std.mem.Allocator, cwd: []const u8) Gate {
+    // `--bare` short-circuits every hook source, before any settings read.
+    //
+    // The public docs are explicit that this is not a settings-file skip:
+    // "In bare mode, Claude Code still reads settings files and their
+    // permission rules, but a hook in ~/.claude/settings.json [...] won't
+    // run", and separately "Hooks still don't run in bare mode when you pass
+    // them with --settings, or in the hooks/hooks.json [...] of a plugin you
+    // load with a flag." So the gate belongs here, on the hook engine's own
+    // entry, and NOT in settings_sources -- a deny/allow rule in the same
+    // `~/.claude/settings.json` whose `hooks` block is skipped must still
+    // apply. `disable_all` is the existing "no hooks run, no exceptions"
+    // decision, which `hooks.runDispatch` honours ahead of all four sources
+    // (legacy `.sh` files, plugin manifests, settings.json, session hooks),
+    // so bare mode reuses it rather than inventing a parallel path.
+    if (bare_mode.skipsDiscovery()) {
+        return .{ .disable_all = true, .policy_scope_only = false, .plugin_hooks_allowed = false };
+    }
+
     // policy disableAllHooks short-circuits everything else.
     if (settings_sources.sourceScalarBool(allocator, cwd, null, .policy, "disableAllHooks") orelse false) {
         return .{ .disable_all = true, .policy_scope_only = false, .plugin_hooks_allowed = false };

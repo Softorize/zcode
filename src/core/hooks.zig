@@ -18,6 +18,8 @@ const hook_exec_mcp_tool = @import("hook_exec_mcp_tool.zig");
 const mcp_client = @import("../mcp/client.zig");
 const async_hook_registry = @import("async_hook_registry.zig");
 const hooks_snapshot = @import("hooks_snapshot.zig");
+const bare_mode = @import("bare_mode.zig");
+const permission_rules = @import("permission_rules.zig");
 const session_hooks = @import("session_hooks.zig");
 const hook_events = @import("hook_events.zig");
 const plugin_hooks = @import("plugin_hooks.zig");
@@ -431,6 +433,14 @@ pub fn scopeName(scope: HookScope) []const u8 {
 }
 
 pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]HookSpec {
+    // `--bare` skips hook auto-discovery entirely (public docs, "Start faster
+    // with bare mode"). The dispatcher already refuses to run anything in bare
+    // mode via `hooks_snapshot`'s `disable_all` gate; this second gate means no
+    // caller can get a hook path out of discovery in the first place, so a
+    // future dispatch path cannot reintroduce the behaviour by forgetting the
+    // snapshot. Deliberately NOT a settings-file skip: see bare_mode.zig.
+    if (bare_mode.skipsDiscovery()) return &.{};
+
     var out = std.array_list.Managed(HookSpec).init(allocator);
     // NOT `freeList(allocator, out.items)`: see agents.zig:list -- freeing
     // a slice sized to `.items.len` against an allocation sized to
@@ -3909,6 +3919,92 @@ test "a user-scope hook declared in ~/.claude/settings.json fires" {
     try testing.expect(result.ran);
     const stamp = try tmp.dir.readFileAlloc(rt.io, "user-scope-fired", alloc, .limited(16));
     alloc.free(stamp);
+}
+
+test "--bare leaves a user settings.json hook unrun while that file's permission rules still load" {
+    // The two halves of one documented sentence ("Start faster with bare
+    // mode" on the headless docs page): "In bare mode, Claude Code still
+    // reads settings files and their permission rules, but a hook in
+    // ~/.claude/settings.json [...] won't run."
+    //
+    // Both halves are asserted against the SAME `~/.claude/settings.json`,
+    // because the failure mode this guards against is implementing the skip as
+    // "ignore the user settings file" -- which would satisfy the hook half and
+    // break the permission half. The parity-bench scenarios this pins are
+    // `hooks/bare-mode-does-not-run-a-user-hook` (whose Edit is expected to
+    // SUCCEED via an allow rule in that very file) and
+    // `permissions/bare-mode-still-applies-a-deny-rule`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // One file carrying BOTH a blocking PreToolUse hook and permission rules.
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "bare-hook-fired" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"permissions\":{{\"allow\":[\"Edit\"],\"deny\":[\"Bash(echo:*)\"]}}," ++
+            "\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"touch '{s}'; exit 2\"}}]}}]}}}}",
+        .{sentinel},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+
+    // Control: with bare mode off the hook fires and blocks, so the fixture is
+    // discriminating rather than vacuous.
+    {
+        @import("env.zig").clearOverrides();
+        hooks_snapshot.resetForTest();
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Edit", .tool_args = "x" });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        try testing.expect(result.blocked);
+        const stamp = try tmp.dir.readFileAlloc(rt.io, "bare-hook-fired", alloc, .limited(16));
+        alloc.free(stamp);
+        try tmp.dir.deleteFile(rt.io, "bare-hook-fired");
+    }
+
+    // Bare mode: the hook does not run, does not block, and leaves no trace.
+    {
+        @import("env.zig").clearOverrides();
+        defer @import("env.zig").clearOverrides();
+        try @import("env.zig").setOverride("ZCODE_SIMPLE", "1");
+        hooks_snapshot.resetForTest();
+        defer hooks_snapshot.resetForTest();
+
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Edit", .tool_args = "x" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+        try testing.expect(!result.blocked);
+        try testing.expectError(
+            error.FileNotFound,
+            tmp.dir.statFile(rt.io, "bare-hook-fired", .{}),
+        );
+
+        // Discovery yields nothing either, so no caller can reach the hook.
+        const listed = try list(alloc, cwd);
+        defer freeList(alloc, listed);
+        try testing.expectEqual(@as(usize, 0), listed.len);
+
+        // ...and the permission rules in that SAME file still load and decide.
+        // `loadFromSettingsJson` walks the real disk sources, and HOME is
+        // overridden to the tmp root, so the `.user` source IS the file above.
+        var store = permission_rules.Store.init(alloc);
+        defer store.deinit();
+        try store.loadFromSettingsJson(alloc, cwd, null);
+        const allowed = store.decide(cwd, "Edit", "x") orelse return error.TestExpectedRule;
+        try testing.expectEqual(permission_rules.Action.allow, allowed.action);
+        const denied = store.decideRawCommand(cwd, "Bash", "echo hi") orelse return error.TestExpectedRule;
+        try testing.expectEqual(permission_rules.Action.deny, denied.action);
+    }
 }
 
 test "a blocking hook with nothing on stdout reports its stderr as the reason" {

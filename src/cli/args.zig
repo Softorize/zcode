@@ -381,11 +381,19 @@ pub const CliOptions = struct {
     /// A `--bg` spawner also forwards it as ZCODE_SESSION_NAME so the detached
     /// child self-names. Mirrors the reference `main.tsx` `-n, --name <name>`.
     name: ?[]const u8 = null,
-    /// --bare / --simple: minimal mode. Among other things this disables
-    /// the auto-memory subsystem (taxonomy prompt, MEMORY.md index, turn-end
-    /// extraction). Mirrors claude-code-main's CLAUDE_CODE_SIMPLE gate
-    /// (memdir/paths.ts:41). Parsed into the ZCODE_SIMPLE env-equivalent that
-    /// core/memory_gate.zig reads.
+    /// --bare / --simple: headless bare mode -- the auto-discovery kill
+    /// switch. Per the public docs ("Start faster with bare mode"), it skips
+    /// auto-discovery of hooks, skills, custom commands, subagents, installed
+    /// plugins, MCP servers, auto memory and CLAUDE.md, while STILL reading
+    /// the settings files and their permission rules -- so a deny (or allow)
+    /// rule in `~/.claude/settings.json` applies exactly as it does without
+    /// the flag, even though the `hooks` block in that same file does not run.
+    ///
+    /// `core/bare_mode.zig` holds the contract and is the gate every skipped
+    /// subsystem reads. This flag feeds it two ways, which are documented to
+    /// agree: the ZCODE_SIMPLE env-equivalent set below (what the leaf
+    /// discovery modules and a spawned child see) and `Config.bare` set from
+    /// this field in main.zig (what prompt_engine and the MCP wiring see).
     bare: bool = false,
     /// --no-memory: force-disable auto-memory for this run, equivalent to
     /// setting auto_memory_enabled = false (memory-10). Read by
@@ -1093,11 +1101,11 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
             } else if (std.mem.eql(u8, arg, "--yolo")) {
                 options.yolo = true;
             } else if (std.mem.eql(u8, arg, "--bare") or std.mem.eql(u8, arg, "--simple")) {
-                // --bare disables auto-memory (among other minimal-mode
-                // effects). The gate (core/memory_gate.zig) is the single
-                // source of truth and reads ZCODE_SIMPLE, so mirror the flag
-                // into the env-equivalent the same way claude-code-main keys
-                // off CLAUDE_CODE_SIMPLE.
+                // --bare turns off every auto-discovery subsystem (see the
+                // field's doc comment and core/bare_mode.zig). The gate reads
+                // ZCODE_SIMPLE, so mirror the flag into the env-equivalent --
+                // which also carries it to any child zcode spawns, the same
+                // way claude-code-main keys off CLAUDE_CODE_SIMPLE.
                 options.bare = true;
                 _ = setenv("ZCODE_SIMPLE", "1", 1);
             } else if (std.mem.eql(u8, arg, "--no-memory")) {

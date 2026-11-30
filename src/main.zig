@@ -730,6 +730,7 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
     cfg.verbose = cfg.verbose or opts.verbose;
     cfg.disable_slash_commands = cfg.disable_slash_commands or opts.disable_slash_commands;
     cfg.safe_mode = cfg.safe_mode or opts.safe_mode;
+    cfg.bare = cfg.bare or opts.bare;
     cfg.brief = cfg.brief or opts.brief;
 }
 
@@ -1686,7 +1687,14 @@ pub fn main(init: std.process.Init) !void {
     // the input loop off MCP I/O.
     mcp.setConnectUpfront(!mcp_interactive);
 
-    if (!loaded_cfg.config.safe_mode) mcp.enableScopedConfig();
+    // `--bare` skips MCP-server auto-discovery: per the public docs, "only
+    // servers supplied on the command line connect, for example with
+    // --mcp-config". `enableScopedConfig` is exactly the switch that lets the
+    // client read the scoped registries (project `.mcp.json`, the user/
+    // workspace settings scopes), and `--mcp-config` arrives separately
+    // through `setCliMcpConfig` above -- so leaving it off is the whole of the
+    // documented behaviour, with the command-line servers unaffected.
+    if (!loaded_cfg.config.safe_mode and !loaded_cfg.config.bare) mcp.enableScopedConfig();
 
     // Chrome browser bridge (WebSocket server for lchrome extension)
     var browser_bridge = browser_bridge_mod.BrowserBridge.init(allocator, loaded_cfg.config.browser_bridge_port);
@@ -2964,6 +2972,7 @@ comptime {
     _ = @import("core/memory.zig");
     _ = @import("core/memory_messages.zig");
     _ = @import("core/memory_gate.zig");
+    _ = @import("core/bare_mode.zig");
     _ = @import("core/effort_level.zig");
     _ = @import("core/memory_prompt.zig");
     _ = @import("core/memory_relevance.zig");
