@@ -210,6 +210,17 @@ pub const Config = struct {
     /// instruction the `/commit` slash command's prompt template tells the
     /// model to append (repl_commands.zig).
     include_co_authored_by: bool = true,
+    /// settings.json `bashOutputMaxChars`: how much of a Bash command's
+    /// output the model receives inline, and the size of the read-back window
+    /// that output is captured into -- the two are sized together
+    /// (code.claude.com/docs/en/tools-reference#timeout-and-output-limits).
+    /// 0 (the default) means the setting is absent, and
+    /// `BASH_MAX_OUTPUT_LENGTH` governs as before; any non-zero value
+    /// OUTRANKS that env var. Clamped to the documented 128,000-character
+    /// ceiling where it is parsed (`config_parse.applySettingsJsonBridge`).
+    /// Consumed by `tools/shell.zig`'s `maxOutputLength`, reached via
+    /// `tool_dispatch`'s `config_ctx`.
+    bash_output_max_chars: u32 = 0,
     max_tool_rounds: usize,
     /// Phase 22 (agent-loop-deep-11): per-turn USD budget ceiling. 0 (the
     /// default) disables the cap. When > 0, an agentic turn stops once its

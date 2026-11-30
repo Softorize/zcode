@@ -451,7 +451,14 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
     // a runtime config is plumbed through. Empty slice (no config) preserves
     // the historical inherit-the-raw-process-env behavior.
     const settings_env: []const config_mod.EnvPair = if (req.config_ctx) |c| c.settings_env.items else &.{};
-    return shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, settings_env);
+    // settings.json `bashOutputMaxChars`: when set it sizes the inline
+    // ceiling and the read-back window together and outranks
+    // BASH_MAX_OUTPUT_LENGTH. 0 (no config, or the setting absent) keeps the
+    // env-var-governed default.
+    const limits: shell_tool.OutputLimits = .{
+        .max_chars = if (req.config_ctx) |c| c.bash_output_max_chars else 0,
+    };
+    return shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, settings_env, limits);
 }
 
 fn renderManagedBackgroundShellStart(allocator: std.mem.Allocator, command: []const u8, raw: []const u8) ![]u8 {

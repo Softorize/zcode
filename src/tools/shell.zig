@@ -109,6 +109,13 @@ fn timeoutActionFor(command: []const u8) streaming_child.TimeoutAction {
 const BASH_MAX_OUTPUT_DEFAULT: usize = 30_000;
 const BASH_MAX_OUTPUT_UPPER: usize = 150_000;
 
+/// The documented ceiling on the settings.json `bashOutputMaxChars` value:
+/// "up to 128,000 characters". Lower than `BASH_MAX_OUTPUT_UPPER` because the
+/// two knobs document different limits -- the setting is clamped where it is
+/// parsed (`core/config_parse.zig`), and clamped again here so a value that
+/// reached this function another way is still bounded.
+const BASH_OUTPUT_MAX_CHARS_UPPER: usize = 128_000;
+
 /// The tighter ceiling a FAILED command's output gets: roughly 10,000
 /// characters, cut as a head-and-tail excerpt once the output is larger than
 /// that. Bench scenario `bash-failed-output-keeps-head-and-tail` pins the
@@ -131,7 +138,21 @@ fn maxFailureOutputLength(window: usize) usize {
     return @min(window, BASH_MAX_OUTPUT_FAILURE_DEFAULT);
 }
 
-fn maxOutputLength() usize {
+/// The model-visible output cap and read-back window for one command.
+///
+/// `setting` is the settings.json `bashOutputMaxChars` value (0 == absent,
+/// `Config.bash_output_max_chars`). When it is set it OUTRANKS
+/// `BASH_MAX_OUTPUT_LENGTH` outright -- documented as "set the
+/// bashOutputMaxChars setting instead ... Claude Code then ignores
+/// BASH_MAX_OUTPUT_LENGTH"
+/// (code.claude.com/docs/en/tools-reference#timeout-and-output-limits) -- so
+/// the env var is not even read on that path. Sizing one number sizes both
+/// ceilings, because `capture_ceiling` is derived from this return value.
+///
+/// With the setting absent, the env var governs exactly as before, which
+/// `bash-max-output-length-env-shrinks-the-window` pins.
+fn maxOutputLength(setting: usize) usize {
+    if (setting > 0) return @min(setting, BASH_OUTPUT_MAX_CHARS_UPPER);
     const raw = env_mod.getenv("BASH_MAX_OUTPUT_LENGTH");
     // The validator only allocates a `message` for the `.capped` /
     // `.invalid` paths; we don't surface it here, so free it immediately.
@@ -328,6 +349,17 @@ const ExecutionPlan = struct {
     }
 };
 
+/// How much of a command's output this call may carry back, when the session
+/// has a settings.json answer for it. Separate from the env-var default so a
+/// call site with no Config in reach (`run`, `runWithSnapshot`, tests) can
+/// pass `.{}` and keep the historical behaviour.
+pub const OutputLimits = struct {
+    /// settings.json `bashOutputMaxChars` (`Config.bash_output_max_chars`).
+    /// 0 means the setting is absent, so `BASH_MAX_OUTPUT_LENGTH` governs;
+    /// non-zero outranks that env var. See `maxOutputLength`.
+    max_chars: usize = 0,
+};
+
 pub fn run(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -350,13 +382,16 @@ pub fn runWithSnapshot(
     sandbox_profile: []const u8,
     snapshot_path: ?[]const u8,
 ) ![]u8 {
-    return runWithSnapshotAndEnv(allocator, cwd, command, timeout_seconds, sandbox_profile, snapshot_path, &.{});
+    return runWithSnapshotAndEnv(allocator, cwd, command, timeout_seconds, sandbox_profile, snapshot_path, &.{}, .{});
 }
 
 /// Same as `runWithSnapshot`, but also applies settings-sourced env (the
 /// `[env]` config table, settings-02) to the spawned tool. The agent runtime
 /// passes `cfg.settings_env.items`; other call sites pass an empty slice to
 /// keep their behavior. Settings env is lower precedence than `/env set`.
+///
+/// `limits` carries the settings.json output sizing (`bashOutputMaxChars`);
+/// `.{}` means "no setting", so `BASH_MAX_OUTPUT_LENGTH` governs.
 pub fn runWithSnapshotAndEnv(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -365,6 +400,7 @@ pub fn runWithSnapshotAndEnv(
     sandbox_profile: []const u8,
     snapshot_path: ?[]const u8,
     settings_env: SettingsEnv,
+    limits: OutputLimits,
 ) ![]u8 {
     // Input validation before any security/analysis work: empty,
     // null-byte, over-long. Cheap and surfaces clean errors.
@@ -405,11 +441,12 @@ pub fn runWithSnapshotAndEnv(
     }
 
     const effective_timeout_seconds = @max(@as(usize, 1), @min(timeout_seconds, 3600));
-    // bash-shell-10: model-visible output cap, governed by
+    // bash-shell-10: model-visible output cap, governed by the
+    // `bashOutputMaxChars` setting when it is set and otherwise by
     // BASH_MAX_OUTPUT_LENGTH (default 30_000, capped at 150_000). This
     // is the truncation the model sees; the 32 KiB persistence spill
     // below is a separate threshold and is unaffected.
-    const max_output_bytes = maxOutputLength();
+    const max_output_bytes = maxOutputLength(limits.max_chars);
 
     var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, settings_env);
     defer plan.deinit(allocator);
@@ -1636,30 +1673,71 @@ test "shouldCloseStdin decision boolean for representative commands" {
 test "maxOutputLength defaults to 30000 with no env" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     _ = unsetenv("BASH_MAX_OUTPUT_LENGTH");
-    try testing.expectEqual(@as(usize, 30_000), maxOutputLength());
+    try testing.expectEqual(@as(usize, 30_000), maxOutputLength(0));
 }
 
 test "maxOutputLength caps an oversized env value at 150000" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     _ = setenv("BASH_MAX_OUTPUT_LENGTH", "999999", 1);
     defer _ = unsetenv("BASH_MAX_OUTPUT_LENGTH");
-    try testing.expectEqual(@as(usize, 150_000), maxOutputLength());
+    try testing.expectEqual(@as(usize, 150_000), maxOutputLength(0));
 }
 
 test "maxOutputLength honors an in-range env value" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     _ = setenv("BASH_MAX_OUTPUT_LENGTH", "500", 1);
     defer _ = unsetenv("BASH_MAX_OUTPUT_LENGTH");
-    try testing.expectEqual(@as(usize, 500), maxOutputLength());
+    try testing.expectEqual(@as(usize, 500), maxOutputLength(0));
 }
 
 test "maxOutputLength falls back to default for garbage and zero" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     _ = setenv("BASH_MAX_OUTPUT_LENGTH", "not-a-number", 1);
-    try testing.expectEqual(@as(usize, 30_000), maxOutputLength());
+    try testing.expectEqual(@as(usize, 30_000), maxOutputLength(0));
     _ = setenv("BASH_MAX_OUTPUT_LENGTH", "0", 1);
-    try testing.expectEqual(@as(usize, 30_000), maxOutputLength());
+    try testing.expectEqual(@as(usize, 30_000), maxOutputLength(0));
     _ = unsetenv("BASH_MAX_OUTPUT_LENGTH");
+}
+
+// bench `bash-output-max-chars-setting-ignores-the-env-var`: the documented
+// precedence. Before this the setting did not exist, so a session that set
+// `bashOutputMaxChars` to a generous window still had a tiny
+// BASH_MAX_OUTPUT_LENGTH cut the output down.
+test "bashOutputMaxChars setting outranks BASH_MAX_OUTPUT_LENGTH" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    _ = setenv("BASH_MAX_OUTPUT_LENGTH", "500", 1);
+    defer _ = unsetenv("BASH_MAX_OUTPUT_LENGTH");
+
+    // The env var does not merely lose a tie-break -- it is ignored, in both
+    // directions: a larger setting widens the window...
+    try testing.expectEqual(@as(usize, 60_000), maxOutputLength(60_000));
+    // ...and a smaller one narrows it below what the env var asked for.
+    try testing.expectEqual(@as(usize, 80), maxOutputLength(80));
+
+    // Clamped to the documented 128,000-character ceiling, not to the env
+    // var's 150,000 one.
+    try testing.expectEqual(@as(usize, 128_000), maxOutputLength(400_000));
+
+    // 0 means "setting absent", so the env var governs again.
+    try testing.expectEqual(@as(usize, 500), maxOutputLength(0));
+}
+
+test "OutputLimits defaults to the env-governed window" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    _ = unsetenv("BASH_MAX_OUTPUT_LENGTH");
+    const limits: OutputLimits = .{};
+    try testing.expectEqual(@as(usize, 0), limits.max_chars);
+    try testing.expectEqual(@as(usize, 30_000), maxOutputLength(limits.max_chars));
+}
+
+// The failure excerpt stays the tighter of the two, and follows the setting
+// when the setting is what sized the window.
+test "maxFailureOutputLength follows a bashOutputMaxChars-sized window" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    _ = setenv("BASH_MAX_OUTPUT_LENGTH", "500", 1);
+    defer _ = unsetenv("BASH_MAX_OUTPUT_LENGTH");
+    try testing.expectEqual(@as(usize, 10_000), maxFailureOutputLength(maxOutputLength(60_000)));
+    try testing.expectEqual(@as(usize, 80), maxFailureOutputLength(maxOutputLength(80)));
 }
 
 test "isImageDataUri detects base64 image payloads" {
