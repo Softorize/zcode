@@ -939,10 +939,14 @@ pub const Client = struct {
     /// `alwaysLoad: true` server is waited for either way.
     connect_upfront_by_default: bool = false,
 
-    /// Servers `connectUpfrontServers` has already tried, so a server that
-    /// cannot be reached costs its connect timeout once per session rather
-    /// than once per round. Owned keys; freed in `deinit`.
-    upfront_attempted: std.StringHashMapUnmanaged(void) = .{},
+    /// Servers whose startup connect FAILED, so an unreachable server costs
+    /// its connect timeout once per session rather than once per round.
+    ///
+    /// Only failures are recorded. A server that connected and later had its
+    /// session dropped -- which is what a tool-call timeout does -- must be
+    /// reconnected on the next round, or its tools silently vanish from the
+    /// tool set for the rest of the turn. Owned keys; freed in `deinit`.
+    upfront_failed: std.StringHashMapUnmanaged(void) = .{},
 
     /// The last `tools/list` result per server, kept so a tool call can read
     /// the called tool's `inputSchema` (to marshal its arguments) without
@@ -1538,9 +1542,9 @@ pub const Client = struct {
         var caps_it = self.server_caps.keyIterator();
         while (caps_it.next()) |key| self.allocator.free(key.*);
         self.server_caps.deinit(self.allocator);
-        var upfront_it = self.upfront_attempted.keyIterator();
+        var upfront_it = self.upfront_failed.keyIterator();
         while (upfront_it.next()) |key| self.allocator.free(key.*);
-        self.upfront_attempted.deinit(self.allocator);
+        self.upfront_failed.deinit(self.allocator);
         var list_it = self.tool_list_cache.iterator();
         while (list_it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -1694,24 +1698,33 @@ pub const Client = struct {
         for (servers) |server| {
             if (self.isConnected(server.name)) continue;
             if (!self.loadsToolsUpfront(server.name)) continue;
-            // Attempt each server at most ONCE per session. Without this, a
-            // server that spawns but never completes its handshake would be
-            // retried on every round of every turn, paying its whole connect
-            // timeout again each time -- turning one slow server into a
-            // permanently slow session.
-            if (self.upfront_attempted.contains(server.name)) continue;
-            const owned_key = self.allocator.dupe(u8, server.name) catch continue;
-            if (self.upfront_attempted.fetchPut(self.allocator, owned_key, {}) catch {
-                self.allocator.free(owned_key);
-                continue;
-            }) |old| self.allocator.free(old.key);
+            // A server that already failed to come up is not tried again.
+            // Without this, a server that spawns but never completes its
+            // handshake would be retried on every round of every turn,
+            // paying its whole connect timeout each time -- turning one
+            // unreachable server into a permanently slow session.
+            if (self.upfront_failed.contains(server.name)) continue;
 
             // `listTools` performs the real `initialize` handshake, which is
             // what installs the session (and caches the server's declared
             // capabilities) for everything downstream.
-            const tools = self.listTools(server.name) catch continue;
+            const tools = self.listTools(server.name) catch {
+                // `tools/list` also fails for a server that connected but
+                // declares no tools capability, so only a server with no
+                // session counts as a failed connect.
+                if (!self.isConnected(server.name)) self.noteUpfrontFailure(server.name);
+                continue;
+            };
             freeToolInfos(self.allocator, tools);
         }
+    }
+
+    fn noteUpfrontFailure(self: *Client, server_name: []const u8) void {
+        const owned_key = self.allocator.dupe(u8, server_name) catch return;
+        if (self.upfront_failed.fetchPut(self.allocator, owned_key, {}) catch {
+            self.allocator.free(owned_key);
+            return;
+        }) |old| self.allocator.free(old.key);
     }
 
     /// The read budget for one RPC to `server_name`, honouring that server's
