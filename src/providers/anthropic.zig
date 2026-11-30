@@ -9,12 +9,20 @@ const parse_helpers = @import("../core/parse_helpers.zig");
 const model_alias = @import("../core/model_alias.zig");
 const prompt_engine = @import("../core/prompt_engine.zig");
 const comptime_str = @import("../core/comptime_str.zig");
+const wire_protocol = @import("../core/wire_protocol.zig");
+const retry_after = @import("../core/retry_after.zig");
 
 /// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
 /// modifier that both widens the local context budget AND has to be asked for
 /// on the wire; without this token the API keeps the standard 200k window even
 /// when the caller believes it has a megatoken.
 const context_1m_beta = "context-1m-2025-08-07";
+
+/// Upper bound on a single header-driven retry wait. A server (or a hostile
+/// endpoint impersonating one) that answers `retry-after: 86400` must not be
+/// able to park the turn for a day; the turn fails and the caller decides.
+/// Generous enough for every real rate-limit window the API hands out.
+const RETRY_DELAY_CEILING_MS: u64 = 60 * 1000;
 
 /// How a model id reaches the wire, and whether this request wants the
 /// 1M-context beta.
@@ -280,8 +288,22 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
                 try_cache_directive = false;
                 continue;
             }
-            if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // The documented HTTP retry contract, not a guess: the response's
+            // own `x-should-retry` decides whether to come back at all, and
+            // `retry-after` / `anthropic-ratelimit-unified-reset` decide when.
+            // The error we caught is a plain Zig error and cannot carry the
+            // headers, so they come from the per-request stash the transport
+            // fills on every >= 400 response. Without this a 429 that said
+            // "come back in 4 seconds" was retried after 100ms (or, before
+            // `shouldRetryApiError`, not retried at all), and a 500 that said
+            // "do not retry" burned the whole budget.
+            const response_headers = common.lastResponseHeaders();
+            if (!common.shouldRetryApiError(err, response_headers) or retries >= self.retry_count) return err;
+            const computed_ms: u64 = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            const delay_ms: u64 = @min(
+                retry_after.effectiveDelayMs(response_headers, clock.nowMillis(), computed_ms),
+                RETRY_DELAY_CEILING_MS,
+            );
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -301,9 +323,18 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         const native_tool_calls = common.extractNativeToolCalls(allocator, raw);
         const truncated = common.isResponseTruncated(allocator, raw);
 
+        // The thinking block, kept with its signature so the follow-up request
+        // can echo it back unmodified beside the tool_result for this same
+        // assistant turn, which is what the API asks for. Best-effort: a parse
+        // failure leaves it empty and the turn proceeds without thinking.
+        var thinking = common.extractAnthropicThinking(allocator, raw) catch
+            common.ThinkingBlock{ .thinking = &.{}, .signature = &.{} };
+
         if (text.len > 0 or native_tool_calls.len > 0 or retries >= self.retry_count) {
             const usage = common.extractTokenUsage(allocator, raw);
             return .{
+                .reasoning_text = thinking.thinking,
+                .reasoning_signature = thinking.signature,
                 .raw = raw,
                 .text = text,
                 .usage_input_tokens = usage.input_tokens orelse (tokenizer.estimateText("anthropic", request.model, request.system_prompt) + tokenizer.estimateText("anthropic", request.model, request.prompt)),
@@ -322,6 +353,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         allocator.free(raw);
         allocator.free(text);
         if (native_tool_calls.len > 0) allocator.free(native_tool_calls);
+        thinking.deinit(allocator);
         retries += 1;
     }
 }
@@ -600,34 +632,21 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
             }
         }
     }
-    try writer.writeAll(",\"messages\":[{\"role\":\"user\",\"content\":[");
-
-    // If the flat prompt carries <zcode-image> blocks (from Read on an
-    // image file or a clipboard paste), split them out into Anthropic
-    // `{"type":"image",...}` content entries instead of dumping the raw
-    // base64 into the text body — the model could not see the image
-    // before, and the base64 silently consumed thousands of tokens per
-    // paste. Caching is mutually exclusive with image-bearing prompts
-    // in this path: cache splitting operates on a single contiguous
-    // text buffer, so if images are present we fall through to the
-    // plain image/text emission and skip the 2-block cache split.
-    if (common.hasImageSegment(request.prompt)) {
-        try common.writeContentWithImagesAnthropic(writer, request.prompt);
-    } else if (can_cache) {
-        try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(split.stable_prefix, .{})});
-        try writer.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}},");
-
-        try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(split.volatile_suffix, .{})});
-        try writer.writeAll("}");
+    try writer.writeAll(",\"messages\":");
+    if (request.wire_messages.len > 0) {
+        // The real Messages-API conversation: assistant messages carrying
+        // `tool_use` blocks with the model's own ids, each followed by the
+        // user message whose `tool_result` blocks answer them. `request.prompt`
+        // is deliberately NOT emitted here -- the opening user message of
+        // `wire_messages` already is the rendered user packet, and sending
+        // both would replay every tool call as flattened text beside its
+        // structured form.
+        try writeWireMessages(writer, request.wire_messages, can_cache);
     } else {
-        try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(request.prompt, .{})});
-        try writer.writeAll("}");
+        try writer.writeAll("[{\"role\":\"user\",\"content\":[");
+        try writeUserTextContent(writer, request.prompt, split, can_cache);
+        try writer.writeAll("]}]");
     }
-
-    try writer.writeAll("]}]");
 
     // Emit Anthropic's native `tools` array so the model can produce
     // content[] entries of type tool_use. Previously the Anthropic
@@ -696,6 +715,91 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     }
 
     try writer.writeAll("}");
+}
+
+/// Emit the content blocks for one user text payload.
+///
+/// If the text carries <zcode-image> blocks (from Read on an image file or a
+/// clipboard paste), split them out into Anthropic `{"type":"image",...}`
+/// content entries instead of dumping the raw base64 into the text body — the
+/// model could not see the image before, and the base64 silently consumed
+/// thousands of tokens per paste. Caching is mutually exclusive with
+/// image-bearing content here: cache splitting operates on a single contiguous
+/// text buffer, so if images are present we fall through to the plain
+/// image/text emission and skip the 2-block cache split.
+fn writeUserTextContent(writer: anytype, text: []const u8, split: PromptSplit, can_cache: bool) !void {
+    if (common.hasImageSegment(text)) {
+        try common.writeContentWithImagesAnthropic(writer, text);
+    } else if (can_cache) {
+        try writer.writeAll("{\"type\":\"text\",\"text\":");
+        try writer.print("{f}", .{std.json.fmt(split.stable_prefix, .{})});
+        try writer.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}},");
+
+        try writer.writeAll("{\"type\":\"text\",\"text\":");
+        try writer.print("{f}", .{std.json.fmt(split.volatile_suffix, .{})});
+        try writer.writeAll("}");
+    } else {
+        try writer.writeAll("{\"type\":\"text\",\"text\":");
+        try writer.print("{f}", .{std.json.fmt(text, .{})});
+        try writer.writeAll("}");
+    }
+}
+
+/// Serialise a real multi-message conversation.
+///
+/// The block shapes come from `core/wire_protocol.zig` so there is one
+/// definition of them; this function adds the two things that are specific to
+/// this endpoint and cannot live in a provider-agnostic module:
+///
+///   * the prompt-cache breakpoint, which goes at the end of the stable head
+///     of the FIRST user message (the rendered user packet) -- exactly where
+///     the single-message path puts it, so turning the conversation on does
+///     not change what is cacheable;
+///   * a `tool_result` whose text carries a <zcode-image> segment, which the
+///     API wants as an array of content blocks with a real `image` block
+///     rather than base64 buried in a string. A Read of a PNG is the normal
+///     way this happens.
+fn writeWireMessages(writer: anytype, msgs: []const wire_protocol.Message, can_cache: bool) !void {
+    try writer.writeAll("[");
+    for (msgs, 0..) |msg, msg_index| {
+        if (msg_index > 0) try writer.writeByte(',');
+        try writer.print("{{\"role\":{f},\"content\":[", .{std.json.fmt(msg.role, .{})});
+        for (msg.content, 0..) |block, block_index| {
+            if (block_index > 0) try writer.writeByte(',');
+            switch (block) {
+                .text => |t| {
+                    const cache_here = can_cache and msg_index == 0 and
+                        std.mem.eql(u8, msg.role, "user");
+                    if (cache_here) {
+                        const s = splitPromptForCache(t.text);
+                        try writeUserTextContent(
+                            writer,
+                            t.text,
+                            s,
+                            s.stable_prefix.len > 0 and s.volatile_suffix.len > 0,
+                        );
+                    } else {
+                        try block.toJson(writer);
+                    }
+                },
+                .tool_result => |tr| {
+                    if (common.hasImageSegment(tr.content)) {
+                        try writer.print(
+                            "{{\"type\":\"tool_result\",\"tool_use_id\":{f},\"content\":[",
+                            .{std.json.fmt(tr.tool_use_id, .{})},
+                        );
+                        try common.writeContentWithImagesAnthropic(writer, tr.content);
+                        try writer.print("],\"is_error\":{}}}", .{tr.is_error});
+                    } else {
+                        try block.toJson(writer);
+                    }
+                },
+                else => try block.toJson(writer),
+            }
+        }
+        try writer.writeAll("]}");
+    }
+    try writer.writeAll("]");
 }
 
 fn healthcheck(ctx: *anyopaque, allocator: std.mem.Allocator) !void {
@@ -884,6 +988,137 @@ test "buildAnthropicBetaValue asks for the 1M context beta when [1m] is set" {
     const haiku = wireModel("claude-haiku-4-5[1m]");
     try testing.expectEqualStrings("claude-haiku-4-5", haiku.id);
     try testing.expect(!haiku.one_m);
+}
+
+test "writeRequestBody emits the real message array when wire_messages is set" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const msgs = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "do it" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .text = .{ .text = "running" } },
+            .{ .tool_use = .{ .id = "toolu_stream_1", .name = "Bash", .input = "{\"command\":\"echo hi\"}" } },
+        } },
+        .{ .role = "user", .content = &.{.{ .tool_result = .{
+            .tool_use_id = "toolu_stream_1",
+            .content = "hi",
+            .is_error = false,
+        } }} },
+    };
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "[USER]\ndo it",
+        .wire_messages = &msgs,
+        .max_output_tokens = 256,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    defer parsed.deinit();
+    const messages = parsed.value.object.get("messages").?.array.items;
+    try testing.expectEqual(@as(usize, 3), messages.len);
+    try testing.expectEqualStrings("assistant", messages[1].object.get("role").?.string);
+    const assistant_blocks = messages[1].object.get("content").?.array.items;
+    try testing.expectEqualStrings("tool_use", assistant_blocks[1].object.get("type").?.string);
+    // The model's own id survives to the wire, and the tool_result answers it.
+    try testing.expectEqualStrings("toolu_stream_1", assistant_blocks[1].object.get("id").?.string);
+    const result_block = messages[2].object.get("content").?.array.items[0];
+    try testing.expectEqualStrings("tool_result", result_block.object.get("type").?.string);
+    try testing.expectEqualStrings("toolu_stream_1", result_block.object.get("tool_use_id").?.string);
+    try testing.expectEqual(false, result_block.object.get("is_error").?.bool);
+    // The flattened prompt is NOT also sent: that would replay the same call
+    // as text beside its structured form.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "[USER]\\ndo it") == null);
+}
+
+test "writeRequestBody keeps the single-message shape when wire_messages is empty" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "[USER]\nhello",
+        .max_output_tokens = 256,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    defer parsed.deinit();
+    const messages = parsed.value.object.get("messages").?.array.items;
+    try testing.expectEqual(@as(usize, 1), messages.len);
+    try testing.expectEqualStrings("user", messages[0].object.get("role").?.string);
+}
+
+test "writeRequestBody sends an image tool_result as content blocks, not base64 text" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const msgs = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "look" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "toolu_png", .name = "Read", .input = "{}" } },
+        } },
+        .{ .role = "user", .content = &.{.{ .tool_result = .{
+            .tool_use_id = "toolu_png",
+            .content = "read image:\n<zcode-image media_type=\"image/png\" path=\"a.png\" bytes=\"4\">\niVBORw0KGgo=\n</zcode-image>\n",
+            .is_error = false,
+        } }} },
+    };
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "x",
+        .wire_messages = &msgs,
+        .max_output_tokens = 256,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    defer parsed.deinit();
+    const messages = parsed.value.object.get("messages").?.array.items;
+    const result_block = messages[2].object.get("content").?.array.items[0];
+    const inner = result_block.object.get("content").?.array.items;
+    var saw_image = false;
+    for (inner) |b| {
+        if (std.mem.eql(u8, b.object.get("type").?.string, "image")) saw_image = true;
+    }
+    try testing.expect(saw_image);
+}
+
+test "writeRequestBody puts the cache breakpoint on the opening user packet" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const boundary = prompt_engine.user_packet_static_boundary;
+    const packet = "[PROMPT_GUIDE]\n" ++ comptime_str.repeat("tool schema line\n", 400) ++
+        boundary ++ "\n\n[USER]\nhi\n";
+    const msgs = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = packet } }} },
+        .{ .role = "assistant", .content = &.{.{ .text = .{ .text = "ok" } }} },
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "[BUDGET]\nround=2" } }} },
+    };
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = packet,
+        .wire_messages = &msgs,
+        .max_output_tokens = 256,
+        .cache_hints = &.{.{ .key = "prefix", .ttl_seconds = 300 }},
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, true);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    defer parsed.deinit();
+    const messages = parsed.value.object.get("messages").?.array.items;
+    // The opening packet is split in two, the stable head carrying the
+    // breakpoint, exactly as the single-message path does it.
+    const first = messages[0].object.get("content").?.array.items;
+    try testing.expectEqual(@as(usize, 2), first.len);
+    try testing.expect(first[0].object.get("cache_control") != null);
+    try testing.expect(first[1].object.get("cache_control") == null);
+    // No later message carries a breakpoint -- the budget of 4 per request is
+    // shared with the system prompt and the tools array.
+    const last = messages[2].object.get("content").?.array.items;
+    try testing.expect(last[0].object.get("cache_control") == null);
 }
 
 test "writeRequestBody includes cache_control when enabled" {

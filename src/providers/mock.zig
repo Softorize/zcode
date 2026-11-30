@@ -143,7 +143,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
 fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) ![]const u8 {
     const response = try send(ctx, allocator, request);
     allocator.free(response.raw);
-    if (response.reasoning_text.len > 0) allocator.free(response.reasoning_text);
+    response.freeReasoning(allocator);
     return response.text;
 }
 
@@ -334,7 +334,7 @@ test "headless-sdk-missed-184: mock send honors ZCODE_MOCK_THINKING as reasoning
     });
     defer alloc.free(response.raw);
     defer alloc.free(response.text);
-    defer if (response.reasoning_text.len > 0) alloc.free(response.reasoning_text);
+    defer response.freeReasoning(alloc);
     try testing.expectEqualStrings("canned reply for a deterministic test", response.text);
     try testing.expectEqualStrings("reasoning through the deterministic test", response.reasoning_text);
 }

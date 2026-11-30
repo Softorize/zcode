@@ -16,9 +16,21 @@
 const std = @import("std");
 
 /// A content block within a message. Matches the Anthropic API
-/// ContentBlock union (text, tool_use, tool_result variants).
+/// ContentBlock union (text, thinking, tool_use, tool_result variants).
 pub const ContentBlock = union(enum) {
     text: struct { text: []const u8 },
+    /// An extended-thinking block. The API requires it to be echoed back
+    /// "complete and unmodified" alongside the tool_result that answers the
+    /// same assistant turn, signature included -- so `signature` is the
+    /// provider's own opaque string, never something zcode invents. An empty
+    /// signature omits the key, but that is damage control, not a legal shape:
+    /// the API wants a signature on a returned thinking block, so an unsigned
+    /// block fails the request whether the key is missing or `""`. Such a block
+    /// must not be built in the first place -- `wire_turn.addThinking` drops it.
+    thinking: struct {
+        thinking: []const u8,
+        signature: []const u8 = "",
+    },
     tool_use: struct {
         id: []const u8,
         name: []const u8,
@@ -33,6 +45,13 @@ pub const ContentBlock = union(enum) {
     pub fn toJson(self: ContentBlock, w: anytype) !void {
         switch (self) {
             .text => |t| try w.print("{{\"type\":\"text\",\"text\":{f}}}", .{std.json.fmt(t.text, .{})}),
+            .thinking => |th| {
+                try w.print("{{\"type\":\"thinking\",\"thinking\":{f}", .{std.json.fmt(th.thinking, .{})});
+                if (th.signature.len > 0) {
+                    try w.print(",\"signature\":{f}", .{std.json.fmt(th.signature, .{})});
+                }
+                try w.writeAll("}");
+            },
             .tool_use => |tu| try w.print(
                 "{{\"type\":\"tool_use\",\"id\":{f},\"name\":{f},\"input\":{s}}}",
                 .{ std.json.fmt(tu.id, .{}), std.json.fmt(tu.name, .{}), tu.input },
@@ -227,6 +246,38 @@ test "assistant message with tool_use block round-trips" {
     try expectJsonEqlStructural(testing.allocator, buf.writer.buffered(), expected);
 }
 
+test "assistant message echoes a thinking block ahead of its tool_use" {
+    var buf = std.Io.Writer.Allocating.init(testing.allocator);
+    defer buf.deinit();
+
+    const msg = Message{
+        .role = "assistant",
+        .content = &.{
+            .{ .thinking = .{ .thinking = "weighing the options", .signature = "sig-abc" } },
+            .{ .tool_use = .{ .id = "toolu_01", .name = "Bash", .input = "{\"command\":\"ls\"}" } },
+        },
+    };
+    try msg.toJson(&buf.writer);
+
+    const expected =
+        \\{"role":"assistant","content":[{"type":"thinking","thinking":"weighing the options","signature":"sig-abc"},{"type":"tool_use","id":"toolu_01","name":"Bash","input":{"command":"ls"}}]}
+    ;
+    try expectJsonEqlStructural(testing.allocator, buf.writer.buffered(), expected);
+}
+
+test "a hand-built thinking block with no signature omits the key" {
+    var buf = std.Io.Writer.Allocating.init(testing.allocator);
+    defer buf.deinit();
+
+    const block = ContentBlock{ .thinking = .{ .thinking = "no signature here" } };
+    try block.toJson(&buf.writer);
+
+    try testing.expectEqualStrings(
+        "{\"type\":\"thinking\",\"thinking\":\"no signature here\"}",
+        buf.writer.buffered(),
+    );
+}
+
 test "user message with tool_result block round-trips" {
     var buf = std.Io.Writer.Allocating.init(testing.allocator);
     defer buf.deinit();
@@ -281,6 +332,10 @@ test "parseMessage round-trips a user text message" {
         for (msg.content) |b| {
             switch (b) {
                 .text => |t| testing.allocator.free(t.text),
+                .thinking => |th| {
+                    testing.allocator.free(th.thinking);
+                    if (th.signature.len > 0) testing.allocator.free(th.signature);
+                },
                 .tool_use => |tu| {
                     testing.allocator.free(tu.id);
                     testing.allocator.free(tu.name);

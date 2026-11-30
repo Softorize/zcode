@@ -3566,7 +3566,41 @@ pub fn looksLikeBlatantActionNarration(text: []const u8) bool {
         "got it, i’ll ",
     };
     for (narration_openers) |opener| {
-        if (startsWithIgnoreCase(trimmed, opener)) return true;
+        if (startsWithIgnoreCase(trimmed, opener)) return !declaresStopping(trimmed);
+    }
+    return false;
+}
+
+/// True when a first-person sentence announces that the model is NOT going to
+/// act -- "I will stop there", "I'll leave it at that", "Let me hold off".
+///
+/// The narration heuristic above exists to catch an announcement whose action
+/// never followed. An announcement of stopping has no pending action to chase,
+/// so nudging it ("you described what you would do but did not emit a tool
+/// call") spends a whole extra model round arguing with a model that has
+/// already, correctly, ended its turn. The openers are the same words in both
+/// cases -- "I will run it" and "I will stop there" both begin "I will " --
+/// so the verb has to be looked at, not just the opener.
+fn declaresStopping(trimmed: []const u8) bool {
+    const stop_cues = [_][]const u8{
+        "stop there",
+        "stop here",
+        "stop now",
+        "end here",
+        "end there",
+        "leave it there",
+        "leave it at that",
+        "leave this here",
+        "not proceed",
+        "not continue",
+        "not go further",
+        "hold off",
+        "wait for your",
+        "wait for you",
+        "defer to you",
+    };
+    for (stop_cues) |cue| {
+        if (containsIgnoreCase(trimmed, cue)) return true;
     }
     return false;
 }
@@ -3832,6 +3866,37 @@ pub fn toolActionSucceeded(name: []const u8, args: []const u8, output: []const u
     return !outputLooksLikeFailure(output);
 }
 
+/// The `is_error` flag for the `tool_result` block that answers one call.
+///
+/// The docs are specific about what the flag means: "When a client tool fails
+/// or a call is invalid, send a `tool_result` block with `is_error` set to
+/// true", and a result must be sent "even if the tool failed". So three
+/// distinct things set it, and nothing else does:
+///
+///   * a permission gate refused the call (`denied` / `blocked`),
+///   * the call never ran (a dispatch-layer throw, an unknown tool, invalid
+///     input -- `executed == false`),
+///   * the call ran and reported failure in its own output. That last one is
+///     `toolActionSucceeded`'s existing judgment, which already knows that a
+///     `diff` exiting 1 means "files differ" and not "error", while a `cat`
+///     exiting 1 does mean error.
+///
+/// A result that merely found nothing -- `grep` with no matches, an empty Glob
+/// -- is NOT an error: the call did exactly what it was asked.
+pub fn traceIsError(trace: ToolTrace) bool {
+    if (trace.approval_state == .denied or trace.approval_state == .blocked) return true;
+    if (!trace.executed) return true;
+    if (!toolActionSucceeded(trace.name, trace.args, trace.output)) return true;
+    // `toolActionSucceeded` only judges concrete ACTION tools and waves
+    // everything else through, so a read-only tool that refused its target --
+    // `Read` on a missing path, on a directory, on a binary extension -- came
+    // back looking like a success. Those tools announce the refusal by opening
+    // their output with a failure marker. The substring half of the failure
+    // heuristic stays out of it: a Grep whose matched line happens to read
+    // "deploy failed: timeout" is a successful search, not a failed tool.
+    return outputStartsWithFailureMarker(trace.output);
+}
+
 fn shellLikeOutputSucceeded(output: []const u8) bool {
     if (containsIgnoreCase(output, "[invalid_input=true]") or
         containsIgnoreCase(output, "[interactive_reroute=true]") or
@@ -3863,6 +3928,22 @@ fn shellLikeOutputSucceeded(output: []const u8) bool {
 }
 
 fn outputLooksLikeFailure(output: []const u8) bool {
+    if (outputStartsWithFailureMarker(output)) return true;
+    const trimmed = std.mem.trim(u8, output, " \t\r\n");
+    return containsIgnoreCase(trimmed, "[BLOCKED]") or
+        containsIgnoreCase(trimmed, " failed:") or
+        containsIgnoreCase(trimmed, " failed\n");
+}
+
+/// True when a tool's output OPENS with one of zcode's own failure markers.
+///
+/// Split out from `outputLooksLikeFailure` because the substring half of that
+/// check cannot be applied to a tool whose output is other people's text: a
+/// Grep that matched the line `deploy failed: timeout` in a source file, or a
+/// Read of a log, is a perfectly successful call. A marker at the very start of
+/// the output is a different matter -- that is the tool speaking, not its
+/// subject -- so this half is safe for any tool.
+fn outputStartsWithFailureMarker(output: []const u8) bool {
     const trimmed = std.mem.trim(u8, output, " \t\r\n");
     if (trimmed.len == 0) return false;
 
@@ -3890,10 +3971,7 @@ fn outputLooksLikeFailure(output: []const u8) bool {
     for (prefix_failures) |prefix| {
         if (startsWithIgnoreCase(trimmed, prefix)) return true;
     }
-
-    return containsIgnoreCase(trimmed, "[BLOCKED]") or
-        containsIgnoreCase(trimmed, " failed:") or
-        containsIgnoreCase(trimmed, " failed\n");
+    return false;
 }
 
 pub fn looksLikeVerificationBlockedOrExplained(text: []const u8) bool {
@@ -4774,6 +4852,107 @@ test "enterprise-ops-002: the audit args field is always a valid UTF-8 string" {
     const payload = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(.{ .args = sanitised }, .{})});
     defer allocator.free(payload);
     try testing.expect(std.mem.startsWith(u8, payload, "{\"args\":\""));
+}
+
+test "traceIsError flags refusals, non-runs and self-reported failures" {
+    const shell_ok = "$ diff a b\n1c1\n[exit_code=1]\n[shell_result] " ++
+        "{\"return_code_interpretation\":\"files_differ\"}\n";
+    const shell_bad = "$ cat missing\n[stderr]\nNo such file or directory\n[exit_code=1]\n" ++
+        "[shell_result] {\"return_code_interpretation\":\"error\"}\n";
+
+    // A permission gate said no.
+    try testing.expect(traceIsError(.{
+        .name = @constCast("Bash"),
+        .args = @constCast("command=\"rm -rf /\""),
+        .risk = .BLOCKED,
+        .approval_state = .denied,
+        .executed = false,
+        .duration_ms = 0,
+        .output = @constCast("denied by rule"),
+    }));
+    // The call never ran (dispatch threw, unknown tool, invalid input).
+    try testing.expect(traceIsError(.{
+        .name = @constCast("Read"),
+        .args = @constCast("file_path=/missing"),
+        .risk = .LOW,
+        .approval_state = .auto_approved,
+        .executed = false,
+        .duration_ms = 0,
+        .output = @constCast("tool execution error: FileNotFound"),
+    }));
+    // It ran and reported failure in its own output.
+    try testing.expect(traceIsError(.{
+        .name = @constCast("Bash"),
+        .args = @constCast("command=\"cat missing\""),
+        .risk = .LOW,
+        .approval_state = .auto_approved,
+        .executed = true,
+        .duration_ms = 1,
+        .output = @constCast(shell_bad),
+    }));
+    // A documented benign exit 1 is NOT an error.
+    try testing.expect(!traceIsError(.{
+        .name = @constCast("Bash"),
+        .args = @constCast("command=\"diff a b\""),
+        .risk = .LOW,
+        .approval_state = .auto_approved,
+        .executed = true,
+        .duration_ms = 1,
+        .output = @constCast(shell_ok),
+    }));
+    // Finding nothing is not failing: the call did what it was asked.
+    try testing.expect(!traceIsError(.{
+        .name = @constCast("Grep"),
+        .args = @constCast("pattern=nope"),
+        .risk = .LOW,
+        .approval_state = .auto_approved,
+        .executed = true,
+        .duration_ms = 1,
+        .output = @constCast("No matches found"),
+    }));
+    // A read-only tool that refused its target opens its output with a marker.
+    try testing.expect(traceIsError(.{
+        .name = @constCast("Read"),
+        .args = @constCast("file_path=/tmp/sub"),
+        .risk = .LOW,
+        .approval_state = .auto_approved,
+        .executed = true,
+        .duration_ms = 1,
+        .output = @constCast("error: '/tmp/sub' is a directory, not a file."),
+    }));
+    // ...but a search that MATCHED somebody else's failure text has not failed.
+    try testing.expect(!traceIsError(.{
+        .name = @constCast("Grep"),
+        .args = @constCast("pattern=failed"),
+        .risk = .LOW,
+        .approval_state = .auto_approved,
+        .executed = true,
+        .duration_ms = 1,
+        .output = @constCast("deploy.log:12:  deploy failed: timeout\n"),
+    }));
+}
+
+test "action narration: a promise of action still nudges" {
+    try testing.expect(looksLikeBlatantActionNarration("I'll run the tests now."));
+    try testing.expect(looksLikeBlatantActionNarration("Let me check the config."));
+    try testing.expect(looksLikeBlatantActionNarration("I will look up the docs."));
+    try testing.expect(looksLikeBlatantActionNarration("I'm going to create the file."));
+}
+
+test "action narration: announcing a stop is not a pending action" {
+    // Same opener, opposite meaning: the model ended its turn on purpose, so
+    // there is nothing to chase and no extra round to spend.
+    try testing.expect(!looksLikeBlatantActionNarration("I will stop there."));
+    try testing.expect(!looksLikeBlatantActionNarration("I'll stop here and wait for your call."));
+    try testing.expect(!looksLikeBlatantActionNarration("Let me hold off until you confirm."));
+    try testing.expect(!looksLikeBlatantActionNarration("I'll leave it at that."));
+    try testing.expect(!looksLikeBlatantActionNarration("I will not proceed without your approval."));
+}
+
+test "action narration: a stop declaration does not reprompt for tool calls" {
+    const none: model_output.ControlActions = .{};
+    try testing.expect(!shouldRepromptForToolCalls("Run the shell command.", "I will stop there.", none));
+    try testing.expect(shouldRepromptForToolCalls("Run the shell command.", "I'll run it now.", none));
 }
 
 test "isGitTool recognizes git tools (for non-git workspace filtering)" {

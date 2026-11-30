@@ -1034,6 +1034,32 @@ fn hasAnyTool(tools: []const types.ToolSchema, names: []const []const u8) bool {
 /// holds the growing history.
 pub const user_packet_static_boundary = "__USER_PACKET_STATIC_BOUNDARY__";
 
+/// The per-round guidance to carry forward on the SECOND and later rounds of a
+/// turn, given the full user packet rendered for this round.
+///
+/// A turn that speaks the real Messages API sends the rendered packet once, as
+/// the opening user message, and then grows the conversation with assistant
+/// `tool_use` and user `tool_result` messages. But the blocks below the static
+/// boundary -- the budget line, [WORKING_CONTEXT] with the round counter and
+/// the required next action, the preprocessor hints, the selected context
+/// blocks -- really are regenerated every round and the model needs the fresh
+/// copy, so they ride along as a text block in the same user message as that
+/// round's tool results.
+///
+/// The [USER] turn is deliberately cut off: it is already the opening message
+/// of the conversation, and repeating it each round is what used to make the
+/// request look like a brand-new single-turn conversation. Returns a sub-slice
+/// of `rendered_user` (no allocation), or "" when neither marker is present --
+/// a prompt that did not come from `renderUserPromptPacket` has no per-round
+/// region to extract.
+pub fn roundDelta(rendered_user: []const u8) []const u8 {
+    const boundary = std.mem.indexOf(u8, rendered_user, user_packet_static_boundary) orelse return "";
+    const after = boundary + user_packet_static_boundary.len;
+    const rest = rendered_user[after..];
+    const user_marker = std.mem.indexOf(u8, rest, "[USER]\n") orelse return "";
+    return std.mem.trim(u8, rest[0..user_marker], " \t\r\n");
+}
+
 fn renderUserPromptPacket(allocator: std.mem.Allocator, env: *const types.PromptEnvelope) ![]u8 {
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
@@ -1172,6 +1198,27 @@ pub fn renderPromptText(allocator: std.mem.Allocator, env: *const types.PromptEn
 }
 
 const testing = std.testing;
+
+test "roundDelta keeps the per-round blocks and drops the user turn" {
+    const rendered = "<prompt-context>\n[TOOLS]\nBash\n\n" ++
+        user_packet_static_boundary ++ "\n\n" ++
+        "[BUDGET]\nctx_window=200000\n\n[WORKING_CONTEXT]\nround=2\n\n" ++
+        "[USER]\ndo the thing\n</prompt-context>\n";
+    const delta = roundDelta(rendered);
+    try testing.expect(std.mem.indexOf(u8, delta, "[WORKING_CONTEXT]") != null);
+    try testing.expect(std.mem.indexOf(u8, delta, "round=2") != null);
+    try testing.expect(std.mem.indexOf(u8, delta, "[BUDGET]") != null);
+    // Neither the stable head nor the user turn comes along.
+    try testing.expect(std.mem.indexOf(u8, delta, "[TOOLS]") == null);
+    try testing.expect(std.mem.indexOf(u8, delta, "do the thing") == null);
+    try testing.expect(std.mem.indexOf(u8, delta, "[USER]") == null);
+}
+
+test "roundDelta is empty when the packet has no boundary or no user turn" {
+    try testing.expectEqualStrings("", roundDelta("a plain prompt with no markers"));
+    try testing.expectEqualStrings("", roundDelta(user_packet_static_boundary ++ "\n[BUDGET]\nx\n"));
+    try testing.expectEqualStrings("", roundDelta("[USER]\nonly a user turn\n"));
+}
 
 test "getCharBudget returns default with no tokens and no override" {
     try testing.expectEqual(@as(usize, 8000), getCharBudget(0, null));

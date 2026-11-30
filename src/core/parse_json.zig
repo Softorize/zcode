@@ -36,6 +36,8 @@ pub fn parseNativeToolCallsJson(allocator: std.mem.Allocator, json: []const u8) 
         for (out.items) |tc| {
             allocator.free(tc.name);
             allocator.free(tc.args);
+            if (tc.id.len > 0) allocator.free(tc.id);
+            if (tc.raw_input.len > 0) allocator.free(tc.raw_input);
         }
         out.deinit();
     }
@@ -55,11 +57,30 @@ pub fn parseNativeToolCallsJson(allocator: std.mem.Allocator, json: []const u8) 
         } else try allocator.dupe(u8, "");
         errdefer allocator.free(args_kv);
 
+        // The model's own tool_use id and the untouched JSON input object.
+        // Both are needed to echo this call back as a `tool_use` block and to
+        // pair its `tool_result` by id; `args_kv` above has already lost the
+        // JSON shape. Absent fields leave them empty, which downstream reads
+        // as "this call has no wire identity".
+        const id_val = item.object.get("id");
+        const dup_id: []u8 = if (id_val) |v|
+            (if (v == .string and v.string.len > 0) try allocator.dupe(u8, v.string) else &.{})
+        else
+            &.{};
+        errdefer if (dup_id.len > 0) allocator.free(dup_id);
+        const raw_input: []u8 = if (args_val == .string and args_val.string.len > 0)
+            try allocator.dupe(u8, args_val.string)
+        else
+            &.{};
+        errdefer if (raw_input.len > 0) allocator.free(raw_input);
+
         try out.ensureUnusedCapacity(1);
         const dup_name = try allocator.dupe(u8, name_val.string);
         out.appendAssumeCapacity(.{
             .name = dup_name,
             .args = args_kv,
+            .id = dup_id,
+            .raw_input = raw_input,
         });
     }
 
@@ -416,4 +437,20 @@ test "parseNativeToolCallsJson reads a single-element array" {
     try testing.expectEqual(@as(usize, 1), res.?.len);
     try testing.expectEqualStrings("Bash", res.?[0].name);
     try testing.expect(std.mem.indexOf(u8, res.?[0].args, "command") != null);
+    // No id in the payload: the call has no wire identity, which is the signal
+    // that there is no tool_use block to answer.
+    try testing.expectEqual(@as(usize, 0), res.?[0].id.len);
+}
+
+test "parseNativeToolCallsJson keeps the model's tool_use id and raw input" {
+    const payload = "[{\"name\":\"Bash\",\"id\":\"toolu_stream_1\"," ++
+        "\"args\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}]";
+    const res = try parseNativeToolCallsJson(testing.allocator, payload);
+    try testing.expect(res != null);
+    defer helpers.freeToolCalls(testing.allocator, res.?);
+
+    // The id pairs the tool_result to this call; `raw_input` is what the
+    // tool_use block echoes back, since `args` has been flattened for dispatch.
+    try testing.expectEqualStrings("toolu_stream_1", res.?[0].id);
+    try testing.expectEqualStrings("{\"command\":\"echo hi\"}", res.?[0].raw_input);
 }

@@ -29,6 +29,8 @@ pub const parseSseText = extractors.parseSseText;
 pub const parseSseToolCalls = extractors.parseSseToolCalls;
 pub const extractFirstText = extractors.extractFirstText;
 pub const extractNativeToolCalls = extractors.extractNativeToolCalls;
+pub const ThinkingBlock = extractors.ThinkingBlock;
+pub const extractAnthropicThinking = extractors.extractAnthropicThinking;
 pub const CurlResponseWithStatus = extractors.CurlResponseWithStatus;
 pub const parseCurlResponseWithStatus = extractors.parseCurlResponseWithStatus;
 
@@ -1388,6 +1390,55 @@ pub fn shouldRetryHttpErrorWithHeaders(err: anyerror, headers: []const HeaderPai
         }
     }
     return shouldRetryHttpError(err);
+}
+
+/// The server's own verdict on retrying this response, read from
+/// `x-should-retry`: true, false, or null when the header is absent or carries
+/// something neither. "If the response has an `x-should-retry` header (true or
+/// false), the SDK follows it", so a caller that gets a non-null answer here
+/// must not second-guess it with its own status table.
+pub fn retryHeaderVerdict(headers: []const HeaderPair) ?bool {
+    const raw = extractors.findHeader(headers, "x-should-retry") orelse return null;
+    const v = std.mem.trim(u8, raw, " \t");
+    if (std.ascii.eqlIgnoreCase(v, "true")) return true;
+    if (std.ascii.eqlIgnoreCase(v, "false")) return false;
+    return null;
+}
+
+/// The retry contract the public API documents, for an adapter that has the
+/// response headers in hand. Source: <https://platform.claude.com/docs/en/api/errors>
+///
+///   * "If the response has an `x-should-retry` header (true or false), the SDK
+///     follows it." -- so `false` is final here, with no carve-out. The
+///     `429 - rate_limit_error` and `500 - api_error` rows both qualify it the
+///     same way ("Retry only if the response's `x-should-retry` header isn't
+///     false"), which leaves no class of error the server cannot wave off.
+///   * A 429 IS retried, and "if the response has a `retry-after` header, the
+///     SDK waits as long as the header says". Timing is the caller's job --
+///     `core/retry_after.zig` reads those headers; this function only decides
+///     whether to come back.
+///   * Everything else keeps the status-based table: transport faults, 408/409,
+///     529/503 overload are transient; auth, balance, 404, a 413 that has not
+///     yet been shrunk, and an unknown 4xx are not.
+///
+/// `shouldRetryHttpError` stays as the header-less table the adapters that do
+/// not yet capture their response headers call, and it deliberately still
+/// declines a 429 there -- without the timing header, retrying a rate limit
+/// immediately just burns the budget, which is the judgment call PRD #560
+/// recorded. Once an adapter can read its headers it should call this instead.
+pub fn shouldRetryApiError(err: anyerror, headers: []const HeaderPair) bool {
+    // Cancellation (ESC / Ctrl+C) short-circuits everything, header or not.
+    if (cancel_requested.load(.acquire)) return false;
+    if (retryHeaderVerdict(headers)) |verdict| return verdict;
+    return switch (err) {
+        error.HttpTransport,
+        error.ConnectionTimeout,
+        error.ConnectionRefused,
+        error.ServerOverloaded,
+        error.RateLimited,
+        => true,
+        else => false,
+    };
 }
 
 const circuit_breaker_mod = @import("circuit_breaker.zig");
@@ -2843,6 +2894,60 @@ test "shouldRetryHttpErrorWithHeaders obeys x-should-retry header" {
     const empty: []const HeaderPair = &.{};
     try testing.expect(shouldRetryHttpErrorWithHeaders(error.ConnectionTimeout, empty));
     try testing.expect(!shouldRetryHttpErrorWithHeaders(error.HttpStatusCode, empty));
+}
+
+test "shouldRetryApiError: an x-should-retry: false response is never retried" {
+    // The documented wording leaves no carve-out: the 500 - api_error row says
+    // "Retry only if the response's x-should-retry header isn't false", so a
+    // 500 (HttpTransport) that says no must stop after one request.
+    const no_retry = [_]HeaderPair{.{ .name = "x-should-retry", .value = "false" }};
+    try testing.expect(!shouldRetryApiError(error.HttpTransport, &no_retry));
+    try testing.expect(!shouldRetryApiError(error.ServerOverloaded, &no_retry));
+    try testing.expect(!shouldRetryApiError(error.RateLimited, &no_retry));
+    try testing.expect(!shouldRetryApiError(error.HttpStatusCode, &no_retry));
+
+    // The value is matched case-insensitively and tolerates padding. (Names
+    // arrive already lowercased from `parseCurlHeaderDump`.)
+    const padded = [_]HeaderPair{.{ .name = "x-should-retry", .value = " FALSE " }};
+    try testing.expect(!shouldRetryApiError(error.HttpTransport, &padded));
+}
+
+test "shouldRetryApiError: x-should-retry: true overrides a non-retriable class" {
+    const force = [_]HeaderPair{.{ .name = "x-should-retry", .value = "true" }};
+    try testing.expect(shouldRetryApiError(error.HttpStatusCode, &force));
+    try testing.expect(shouldRetryApiError(error.AuthenticationFailed, &force));
+}
+
+test "shouldRetryApiError: a 429 is retriable without any header" {
+    const empty: []const HeaderPair = &.{};
+    try testing.expect(shouldRetryApiError(error.RateLimited, empty));
+    try testing.expect(shouldRetryApiError(error.ServerOverloaded, empty));
+    try testing.expect(shouldRetryApiError(error.ConnectionTimeout, empty));
+    // Client errors, auth and an un-shrunk 413 still terminate.
+    try testing.expect(!shouldRetryApiError(error.HttpStatusCode, empty));
+    try testing.expect(!shouldRetryApiError(error.AuthenticationFailed, empty));
+    try testing.expect(!shouldRetryApiError(error.InsufficientBalance, empty));
+    try testing.expect(!shouldRetryApiError(error.RequestTooLarge, empty));
+}
+
+test "shouldRetryApiError: an unrecognized header value falls through to the table" {
+    const junk = [_]HeaderPair{.{ .name = "x-should-retry", .value = "maybe" }};
+    try testing.expect(shouldRetryApiError(error.RateLimited, &junk));
+    try testing.expect(!shouldRetryApiError(error.HttpStatusCode, &junk));
+}
+
+test "retryHeaderVerdict distinguishes 'the server said no' from 'the server said nothing'" {
+    const no = [_]HeaderPair{.{ .name = "x-should-retry", .value = "false" }};
+    const yes = [_]HeaderPair{.{ .name = "x-should-retry", .value = "True" }};
+    const other = [_]HeaderPair{.{ .name = "retry-after", .value = "4" }};
+    try testing.expectEqual(@as(?bool, false), retryHeaderVerdict(&no));
+    try testing.expectEqual(@as(?bool, true), retryHeaderVerdict(&yes));
+    // Absent, or present but unparseable: no verdict, so the caller keeps its
+    // own status-based decision rather than being forced either way.
+    try testing.expectEqual(@as(?bool, null), retryHeaderVerdict(&other));
+    try testing.expectEqual(@as(?bool, null), retryHeaderVerdict(&.{}));
+    const junk = [_]HeaderPair{.{ .name = "x-should-retry", .value = "sometimes" }};
+    try testing.expectEqual(@as(?bool, null), retryHeaderVerdict(&junk));
 }
 
 test "formatRetryStatus matches the reference retry-status vocabulary" {
