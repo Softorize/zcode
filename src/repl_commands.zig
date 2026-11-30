@@ -33,6 +33,7 @@ const git_ref = @import("core/git_ref.zig");
 const git_fs = @import("core/git_fs.zig");
 const git_extra = @import("tools/git_extra.zig");
 const skill_usage_mod = @import("core/skill_usage.zig");
+const slash_expansion = @import("core/slash_expansion.zig");
 const arg_sub = @import("core/argument_substitution.zig");
 const trust_mod = @import("core/trust.zig");
 const compaction_mod = @import("core/compaction.zig");
@@ -3069,54 +3070,22 @@ pub const ResolveOutcome = union(enum) {
 /// skill that exists but is not user-invocable, and `.none` when nothing matches
 /// (so the caller's unknown-command path still fires).
 pub fn resolveCustomOrSkill(allocator: std.mem.Allocator, cwd: []const u8, command: []const u8, session_id: []const u8) !ResolveOutcome {
-    if (command.len < 2 or command[0] != '/') return .none;
-
-    // Split `/deploy staging` into name `deploy` and args `staging`. Split on
-    // the first space only; a namespaced name like `frontend:build` keeps its
-    // colon (Task 3 produces those) because we never split on colon.
-    const rest = command[1..];
-    const name = if (std.mem.indexOfScalar(u8, rest, ' ')) |sp|
-        std.mem.trim(u8, rest[0..sp], " \t")
-    else
-        std.mem.trim(u8, rest, " \t");
-    const args = if (std.mem.indexOfScalar(u8, rest, ' ')) |sp|
-        std.mem.trim(u8, rest[sp + 1 ..], " \t")
-    else
-        "";
-
-    if (name.len == 0) return .none;
-
-    // 1. Custom commands. `findByName` errors with CommandNotFound when absent;
-    //    treat that (and only that) as a miss so genuine errors still surface.
-    if (commands_mod.renderRun(allocator, cwd, name, args)) |prompt| {
-        // Record the invocation for usage-frequency ranking (misc-utils-15).
-        skill_usage_mod.recordSkill(allocator, name);
-        return .{ .prompt = prompt };
-    } else |err| switch (err) {
-        error.CommandNotFound => {},
-        else => return err,
+    // The resolution itself lives in `core/slash_expansion.zig` so the headless
+    // (`--print`) path expands a `/name` invocation through the very same code
+    // the REPL does. This wrapper keeps the REPL's narrower return shape: the
+    // REPL dispatches the prompt and has no per-turn permission grant to apply,
+    // so the expansion's `allowed_tools` is dropped here.
+    var outcome = try slash_expansion.resolve(allocator, cwd, command, session_id);
+    switch (outcome) {
+        .none => return .none,
+        .message => |m| return .{ .message = m },
+        .expanded => |*exp| {
+            const prompt = exp.prompt;
+            exp.prompt = &.{};
+            exp.deinit(allocator);
+            return .{ .prompt = prompt };
+        },
     }
-
-    // 2. Skills. `findByName` returns null when absent. A skill that exists but
-    //    is not user-invocable returns a message rather than falling through to
-    //    "unknown command" -- it tells the user why their `/name` did nothing.
-    if (try skills_mod.findByName(allocator, cwd, name)) |found| {
-        var skill = found;
-        defer skill.deinit(allocator);
-        if (!skill.user_invocable) {
-            return .{ .message = try std.fmt.allocPrint(
-                allocator,
-                "skill '{s}' is not user-invocable",
-                .{name},
-            ) };
-        }
-        const prompt = try skills_mod.renderRun(allocator, cwd, name, args, session_id);
-        // Record the invocation for usage-frequency ranking (misc-utils-15).
-        skill_usage_mod.recordSkill(allocator, name);
-        return .{ .prompt = prompt };
-    }
-
-    return .none;
 }
 
 /// Build the `/statusline` instruction prompt (commands-07). `hint` is the

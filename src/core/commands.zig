@@ -247,6 +247,20 @@ pub fn renderDetail(allocator: std.mem.Allocator, cwd: []const u8, name: []const
 pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, name: []const u8, args: []const u8) ![]u8 {
     var command = try findByName(allocator, cwd, name);
     defer command.deinit(allocator);
+    return renderSpec(allocator, cwd, &command, args);
+}
+
+/// Resolve one command by name, exactly as `renderRun` does. Public so a caller
+/// that needs the command's own frontmatter as well as its rendered body -- the
+/// `allowed-tools` grant that applies to the invoking turn, say -- can resolve
+/// it once instead of scanning every command root twice.
+pub fn findSpecByName(allocator: std.mem.Allocator, cwd: []const u8, name: []const u8) !CommandSpec {
+    return findByName(allocator, cwd, name);
+}
+
+/// The body `/name args` expands to, for an already-resolved command.
+pub fn renderSpec(allocator: std.mem.Allocator, cwd: []const u8, command_in: *const CommandSpec, args: []const u8) ![]u8 {
+    const command = command_in.*;
 
     // Substitute on the frontmatter-stripped prompt so YAML never leaks into the
     // model prompt. Run BOTH placeholder syntaxes so user templates from either
