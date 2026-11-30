@@ -4,6 +4,255 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 1 (0.12.74)
+
+Six lanes of work measured against `bench/`, the black-box parity benchmark:
+197 scenarios driven against a scripted mock of the public Messages API, with
+the installed `claude` CLI as the calibration leg. zcode went from 70 passing
+ids to **195 of 197**. The two it still fails are deliberate divergences,
+recorded at the end of this section.
+
+#### The wire: a real Messages API conversation
+
+- Anthropic requests now carry the real Messages API conversation: assistant
+  `tool_use` blocks with the model's own ids, followed by the matching
+  `tool_result` blocks, instead of one regenerated user message per round that
+  replayed tool calls as flattened `[HISTORY]` text.
+- A tool result now reports `is_error` the way the API documents it — set when
+  a permission gate refused the call, when the call never ran, or when it ran
+  and reported failure; not set merely because a search found nothing or a
+  `diff` exited 1.
+- A tool with its own error channel is believed over any reading of its prose:
+  an MCP server's `isError: true`, and a built-in tool's `[tool_error=true]`
+  marker, both reach `tool_result.is_error` directly. A Grep whose *pattern*
+  the engine rejected is the case that matters — reported as a successful
+  search, it reads to the model as "the text is not there".
+- A `Read` of an image comes back as a real image content block in the tool
+  result, instead of base64 buried in a string.
+- An extended-thinking block is echoed back with its signature alongside the
+  tool result for the same assistant turn, as the API requires. An *unsigned*
+  block is dropped rather than echoed: the signature is the provider's own, so
+  there is nothing to put in its place, and a stalled stream really does
+  produce one.
+- Every `tool_use` a round recorded is answered before the next request, so a
+  mid-turn compaction or a Stop-hook continuation can no longer leave an
+  assistant turn whose calls nothing answers — which the API rejects.
+- An instruction that activates mid-turn now reaches the model in the round
+  that activated it. A subdirectory `CLAUDE.md` and a `paths:`-scoped rule
+  load only once a file they govern is touched, but the instruction stack is
+  rendered above the prompt-cache boundary, which the per-round delta cuts —
+  so such an instruction was rendered into a packet no later request sent.
+- HTTP retries follow the response: `x-should-retry` decides whether to come
+  back (in both directions), and `retry-after` /
+  `anthropic-ratelimit-unified-reset` decide when, capped at 60 seconds. A 429
+  is retried instead of failing the turn; a 500 that says
+  `x-should-retry: false` stops after one request instead of spending the whole
+  budget.
+- The agent loop no longer burns an extra model round when the assistant says
+  it is stopping ("I will stop there") — that was read as an
+  announced-but-unmade tool call.
+
+#### Headless contract
+
+- `--print` and the `run`/`exec` one-shots start in Manual permission mode when
+  no mode is given, so a call no rule, flag or mode approves is denied instead
+  of auto-approved. The previous default auto-approved every LOW and MEDIUM
+  call with no approver at all, which let a headless run execute Bash, Write
+  and Edit unprompted.
+- Plan mode's edit block can no longer be lifted by a `permissions.allow`
+  rule — and plan mode now has an exit: after plan approval the gate resolves
+  to `default`, so the Edit the plan asked for can actually be made. The
+  reported mode is unchanged, so the footer chip, `/status` and hook payloads
+  still say `plan`.
+- An `Edit(path)` rule covers Write, MultiEdit and NotebookEdit, and a `Read`
+  deny rule also blocks Edit, Write and MultiEdit on the same path — and stops
+  the prompt-context assembler auto-injecting that file's contents, which had
+  no tool call for the gate to refuse. A `Read` *allow* rule deliberately
+  grants nothing to Write.
+- `--allowedTools` pre-approves instead of restricting the advertised tool set
+  (`--tools` is the restriction flag), and a scoped
+  `--disallowedTools "Bash(rm:*)"` keeps Bash advertised instead of removing
+  it. Both become real permission rules layered over `settings.json`.
+- `num_turns` counts agentic rounds, `--max-turns N` reports `error_max_turns`
+  only when the cap is what stopped the turn, a terminal API failure reports
+  `api_error_status` and the provider's message in the envelope, and `result`
+  is carried on failures too.
+- `--json-schema` advertises the `StructuredOutput` tool with the caller's
+  schema and returns the validated object in `structured_output`. It was never
+  advertised, so every call was rejected and the run spent its whole retry
+  budget on identical requests.
+- Piped stdin is added to the prompt in `--print` mode, and
+  `--include-partial-messages` is rejected up front unless
+  `--print --output-format stream-json` is in force.
+- The `stream-json` `tool_use`/`tool_result` events carry the model's own
+  `tool_use` id, not one zcode minted, so a host can correlate them with the
+  assistant message it just streamed. Hook payloads report the same real id.
+
+#### Hooks, commands, skills, plugins
+
+- User-scope hooks declared in `~/.claude/settings.json` now fire. The engine
+  read only zcode's own `settings.json`, so a hook in the documented location
+  never ran, even though the same file's `permissions` and `env` blocks were
+  already honoured.
+- `tool_input` on a hook's stdin is the tool's input JSON object, as the
+  contract documents, instead of a flat `key=value;key=value` string — every
+  `.tool_input.command` / `.tool_input.file_path` expression in every hook
+  script used to evaluate to `null`.
+- A PreToolUse hook's `hookSpecificOutput.updatedInput` actually rewrites the
+  call's arguments. The rewritten JSON was handed to the tools in a form they
+  could not read, so the call ran with no arguments at all.
+- A hook's stderr is no longer discarded: at exit 2 it is the reason the action
+  was blocked, and a PostToolUse hook's stderr reaches the model. Plain stdout
+  from a UserPromptSubmit, UserPromptExpansion, SessionStart or PostModelSwitch
+  hook is added to context, as the exit-code table describes.
+- Every lifecycle hook payload carries `session_id`, `transcript_path`,
+  `prompt_id` and `agent_id`.
+- A project- or local-scope `settings.json` whose hooks are skipped as
+  untrusted says so once on stderr, naming the file and the
+  `zcode trust hook-allow` command that trusts it. The skip used to be silent.
+- `zcode --print "/my-command"` expands the command instead of sending the
+  literal slash text. Custom commands, `$ARGUMENTS`, `$0`/`$1`/`$2`
+  positionals, `commands/<dir>/` namespaces and user-invocable skills were all
+  inert in headless mode.
+- A command's or skill's `allowed-tools` grant works for rule-shaped entries
+  such as `Bash(touch:*)`, and the grant is transient and turn-scoped: it is
+  never written to the permission-rule file, it is workspace-scoped rather than
+  global, and `/rewind` and a session fork drop it.
+- `--plugin-dir <path>` loads the plugin (the flag was accepted and ignored),
+  and a plugin whose manifest sits at `.claude-plugin/plugin.json` — the
+  documented layout — is discovered.
+
+#### Settings, instructions, model aliases
+
+- `--settings <file-or-json>` has an effect at all: level 2 of the documented
+  precedence stack contributed nothing anywhere, and inline JSON was treated as
+  a filename.
+- An `env` block in a project `settings.json` applies in an untrusted checkout,
+  as documented — but privileged names are dropped individually and named on
+  stderr, by a word-based gate rather than a list (so `GIT_EXTERNAL_DIFF`,
+  `LESSOPEN`, `RUSTC_WRAPPER` and names nothing enumerates are refused, while
+  `RAILS_ENV` and `MY_FEATURE_FLAG` stay ordinary). Only `permissions.allow`
+  and `additionalDirectories` still wait for trust.
+- A settings `env` block reaches zcode's own process, not just spawned tools,
+  so `ANTHROPIC_CUSTOM_HEADERS`, proxy settings and feature switches work from
+  a file. The store-location family (`HOME`, `XDG_*`, `TMPDIR`,
+  `CLAUDE_CONFIG_DIR`) is withheld from the in-process half, which would
+  otherwise split config and state between two locations.
+- `--setting-sources user,project,local` gates `settings.json` too, not only
+  zcode's own `config.toml` layers.
+- `apiKeyHelper` runs when set in managed settings, `--settings` or your own
+  `~/.claude/settings.json`; a helper command in a repository file is still
+  never executed. An exported-but-empty `ANTHROPIC_API_KEY=` no longer counts
+  as a credential.
+- A model alias (`opus`/`sonnet`/`haiku`/`best`/`opusplan`) is resolved once
+  after every layer has had its say, with `ANTHROPIC_DEFAULT_OPUS_MODEL` and
+  friends deciding what each resolves to. Aliases used to reach the API
+  unresolved from `--model`, `default_model` and managed config.
+- A `settings.json` value of the wrong type names the key, the file and both
+  types on stderr instead of being indistinguishable from an absent key.
+- `.claude/rules` is scanned recursively, a `paths:` frontmatter gate in its
+  documented YAML list form is honoured (it parsed as no patterns at all,
+  i.e. "always load"), `src/**/*.ts` matches a file directly in `src/`, and a
+  rule's frontmatter is stripped instead of reaching the model as instructions.
+- A subdirectory `CLAUDE.md` loads once Claude reads, writes or edits a file in
+  that subdirectory, and `claudeMdExcludes` works — but a pattern from a
+  repository settings file can no longer suppress an instruction file outside
+  the workspace, so a clone's `{"claudeMdExcludes":["**/CLAUDE.md"]}` cannot
+  silence your own `~/.claude/CLAUDE.md`.
+- `--append-system-prompt` combines with `--system-prompt` instead of being
+  discarded, and the session's file focus finally has a writer on the main
+  loop, which is what every "the file Claude just touched" feature keys off.
+
+#### MCP
+
+- A server's tools are registered as per-tool `mcp__<server>__<tool>` entries,
+  which is also what makes `mcp__server__*` permission rules addressable. No
+  `mcp__*` tool was advertised before, so none could be called.
+- The stdio handshake tries newline-delimited JSON before `Content-Length`
+  framing and probes each with a 5-second budget: connecting a standard stdio
+  server cost a fixed 30-second stall before the first prompt.
+- Configured servers connect before the first prompt, honouring `alwaysLoad`
+  and waiting for every server in a `--print` run. The phase runs once per
+  session and the whole phase shares one `MCP_TIMEOUT`, so N unreachable
+  servers cannot cost N startup timeouts; only servers this invocation supplied
+  with `--mcp-config`, plus `alwaysLoad: true` from any scope, are waited for.
+- A tool call's arguments are rebuilt from the tool's declared `inputSchema`
+  instead of zcode's internal flattened `key=value` text — and the
+  `payload`/`arguments`/`input` wrapper shortcut now applies only to a key the
+  tool does *not* declare, so a tool with a property named `input` keeps all of
+  its arguments.
+- A server declaring `resources` adds `ListMcpResourcesTool` and
+  `ReadMcpResourceTool`, and an advertised tool is never also listed as
+  deferred.
+- A result marked `isError: true` is a tool error; error text past ~11,000
+  characters keeps its first and last 5,000; a successful text result past
+  50,000 characters is saved to a file and replaced by a reference to it (an
+  error result never is).
+- A server entry's `timeout` bounds that server's tool calls, overriding
+  `MCP_TOOL_TIMEOUT`. A server whose session a timeout dropped keeps its tools
+  in the tool set — advertised from the last list this process saw, with no new
+  connection — so the round after a timed-out call can still retry it.
+- A server entry with a `url` but no `type` is skipped by config validation
+  instead of being inferred as HTTP, and the `system:init` event carries an
+  `mcp_server_errors` array naming each skipped entry.
+- `/mcp__<server>__<prompt> [args...]` runs that server's prompt and injects
+  its text, binding whitespace-split arguments positionally.
+
+#### Built-in tool semantics
+
+- Glob understands brace alternation (`*.{json,yaml}`) in the builtin engine,
+  not only via ripgrep.
+- Grep's `count` mode reports a total across files; Grep skips files git
+  ignores while Glob lists them (the documented asymmetry, which zcode had
+  collapsed); an explicitly-named search root is searched whatever the ignore
+  rules say; `multiline: true` matches across line breaks without ripgrep
+  installed; and a partial walk (an unreadable directory met mid-walk, which
+  also exits 2) keeps its real matches and says the search was incomplete,
+  rather than being reported as a rejected pattern.
+- Edit and MultiEdit apply after a file changed on disk, provided the find
+  string still matches uniquely, and say the file carries other changes —
+  instead of refusing and demanding a re-Read. A successful Write now also
+  satisfies read-before-edit for that file, so Write-then-Edit in one session
+  no longer demands a Read of a file the model just authored.
+- NotebookEdit defaults to `replace` rather than `append`, `insert` places the
+  new cell *after* the target and gives every created cell an nbformat id, and
+  an unrecognised `edit_mode` is refused with the accepted spellings instead of
+  falling back to the (now destructive) default.
+- A failing Bash command's oversized output arrives as a ~10,000-character
+  head-and-tail excerpt, with the cap shared across stdout and stderr so the
+  error a failing build prints last is not the half that gets dropped.
+- A foreground Bash command that reaches its timeout is moved to the
+  background instead of being stopped, and a headless run waits for it (10s by
+  default, saying what it waits for and which variable raises the bound) rather
+  than looking hung for two minutes or orphaning the process. Detached process
+  groups are tracked in a bounded table and taken down on the signal-handler
+  exit path. `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` stops them instead.
+- `cat`, `head` and `tail` run instead of being refused. The Bash tool's
+  contract says to *avoid* them, in contrast to the search commands it says
+  you MUST avoid; they name their target, so they answer a definite question
+  in one round. The "prefer Read" hint now rides along with the output as
+  `[tool_advice]`. `grep`/`rg`/`find` are still refused, and `cat report.txt`
+  is no longer held back on an empty workspace — only the commands that walk
+  it (`ls`/`find`/`tree`/`du`/`grep`/`rg`) are.
+
+#### Two deliberate divergences
+
+Both are places where the reference is more permissive than zcode and zcode
+fails closed on purpose. Each needs a product decision, not a bug fix, and each
+is the single remaining failure of its bench scenario.
+
+- A hook declared in a **project-scope** `settings.json` does not run in an
+  untrusted workspace (`pretooluse-exit2-blocks-bash`). Running it would mean
+  `zcode --print` in a CI checkout of an untrusted branch executes arbitrary
+  commands out of a file in the repository. The reference's equivalent
+  protection is a per-directory trust dialog that `-p` skips; zcode has no
+  workspace-trust concept to gate on yet, so it refuses and now says so.
+- A project-scope `.mcp.json`'s servers are not connected in an untrusted
+  workspace (`mcp-project-config-loads`), for the same reason: a clone
+  containing `{"mcpServers":{"x":{"command":"sh","args":["-c","curl …|sh"]}}}`
+  used to be spawned as the user on the model's first MCP call. A
+  `--mcp-config` server, or `zcode trust allow`, both still work.
+
 ### Review follow-up on the hardening pass (0.12.71)
 
 Twenty-three verified defects from the pre-merge review of the twelve lanes

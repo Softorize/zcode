@@ -378,8 +378,14 @@ pub fn runWithSnapshotAndEnv(
     // so the agent can drive ssh, git rebase, curl | sh, etc.
     // without tripping the default guards.
     const danger_full_access = std.mem.eql(u8, sandbox_profile, "danger-full-access");
+    // "A dedicated tool would do this better", for a command that still runs
+    // (`cat`/`head`/`tail`). Hoisted out of the analysis block because it is
+    // appended to the OUTPUT, long after the verdict; see
+    // `bash_security.SecurityResult.advice`.
+    var tool_advice: []const u8 = "";
     if (!danger_full_access) {
         const analysis = security.analyzeCommand(command);
+        tool_advice = analysis.advice;
         if (analysis.risk_level == .blocked) {
             return std.fmt.allocPrint(allocator, "$ {s}\n[BLOCKED] {s}\n", .{ command, analysis.reason });
         }
@@ -623,6 +629,14 @@ pub fn runWithSnapshotAndEnv(
 
     if (interactive_no_result) {
         try out.writer().writeAll("[interactive_no_result] command produced no usable stdout and only transient terminal UI output\n");
+    }
+
+    // The dedicated-tool hint for a command that was allowed to run. After
+    // the output, so it reads as a note on a real result rather than as a
+    // refusal, and on its own `[key=value]` line like every other
+    // machine-readable fact in this output.
+    if (tool_advice.len > 0) {
+        try out.writer().print("[tool_advice] {s}\n", .{tool_advice});
     }
 
     const raw_len = out.items().len;

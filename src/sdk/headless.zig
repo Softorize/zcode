@@ -217,11 +217,13 @@ pub const RunContext = struct {
 /// after a turn finishes (before the TurnResult that owns the traces is
 /// freed) so the mapped fields outlive it.
 ///
-/// `tool_use_id` is SYNTHESIZED (`toolu_<session>_<round-index>`), not the
-/// model's own id: zcode's `core/parse_helpers.ToolCall` does not carry a
-/// per-call id from the provider response today, so there is no real id to
-/// thread through. This is a documented approximation -- every OTHER field
-/// (name, input, output, denied) reflects the real dispatched call.
+/// `tool_use_id` is the model's OWN id whenever the response carried one: it
+/// arrives on `parse_helpers.ToolCall.id`, is stamped onto the trace as
+/// `ToolTrace.call_id`, and is what a host correlates these events against the
+/// assistant message it just streamed. Only a call with no wire id -- the
+/// text-protocol fallback, or a call zcode synthesized locally -- falls back
+/// to `toolu_<session>_<round-index>`, which labels nothing but is at least
+/// unique within the run.
 const ToolEvent = struct {
     tool_use_id: []u8,
     name: []u8,
@@ -279,7 +281,10 @@ fn buildToolEvents(
         allocator.free(out);
     }
     for (traces, 0..) |t, idx| {
-        const id = try std.fmt.allocPrint(allocator, "toolu_{s}_{d}", .{ session_id, idx });
+        const id = if (t.call_id.len > 0)
+            try allocator.dupe(u8, t.call_id)
+        else
+            try std.fmt.allocPrint(allocator, "toolu_{s}_{d}", .{ session_id, idx });
         errdefer allocator.free(id);
         const name = try allocator.dupe(u8, t.name);
         errdefer allocator.free(name);

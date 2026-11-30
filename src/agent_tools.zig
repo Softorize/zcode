@@ -24,6 +24,7 @@ const destructive_warning = @import("core/destructive_warning.zig");
 const path_safety_mod = @import("core/path_safety.zig");
 const arg_parse = @import("tools/arg_parse.zig");
 const tool_registry = @import("tools/registry.zig");
+const tool_error_mod = @import("tools/tool_error.zig");
 const auto_checkpoint = @import("session/auto_checkpoint.zig");
 pub const web_summarize = @import("tools/web_summarize.zig");
 pub const ask_question = @import("tools/ask_question.zig");
@@ -1049,6 +1050,13 @@ pub const ToolExecContext = struct {
     /// own tool calls and the parent's SubagentStart/SubagentStop hooks about
     /// it all carry the same id.
     agent_id: []const u8 = "",
+    /// The `tool_use` id the model minted for the call about to be executed
+    /// (`parse_helpers.ToolCall.id`), when the caller has one. Borrowed for
+    /// the duration of the call. Empty at every call site that has no wire
+    /// call to name -- a locally synthesized call, the text-protocol
+    /// fallback, a test -- and `executeToolCall` then synthesizes a per-call
+    /// correlator as before.
+    wire_call_id: []const u8 = "",
 };
 
 /// Resolve the approval-mode string the gate evaluates under: a live permission
@@ -1799,12 +1807,19 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // before this call's own PreToolUse hook fires below, and threaded
     // through every downstream path (segmentedBashPermission,
     // runApprovedToolTrace, toolExecErrorTrace) so every hook firing for
-    // THIS call shares one id. SYNTHESIZED: zcode's
-    // `core.parse_helpers.ToolCall` carries no id from the model response
-    // (see `sdk/headless.zig`'s `ToolEvent` doc comment for the same
-    // documented gap at the SDK output layer).
+    // THIS call shares one id.
+    //
+    // The MODEL's own id when the caller has one (`ctx.wire_call_id`, from
+    // `parse_helpers.ToolCall.id`): a hook that logs `tool_use_id` is
+    // correlating against the assistant message, and an id zcode invents
+    // matches nothing there. Synthesized only for a call with no wire id --
+    // the text-protocol fallback, a locally synthesized call, a test -- where
+    // uniqueness within the run is all the field can offer.
     var tool_use_id_buf: [32]u8 = undefined;
-    const tool_use_id = std.fmt.bufPrint(&tool_use_id_buf, "toolu_{x}", .{clock.nowNanos()}) catch "";
+    const tool_use_id = if (ctx.wire_call_id.len > 0)
+        ctx.wire_call_id
+    else
+        std.fmt.bufPrint(&tool_use_id_buf, "toolu_{x}", .{clock.nowNanos()}) catch "";
 
     // Refuse git tools in a non-git workspace at dispatch: weak models call
     // GitStatus from habit even when it isn't advertised, and running it just
@@ -4010,6 +4025,23 @@ pub fn toolActionSucceeded(name: []const u8, args: []const u8, output: []const u
 pub fn traceIsError(trace: ToolTrace) bool {
     if (trace.approval_state == .denied or trace.approval_state == .blocked) return true;
     if (!trace.executed) return true;
+    // A tool that has its OWN error channel is believed over any heuristic
+    // read of its text. Two of them exist:
+    //
+    //   * `trace.tool_error` -- an MCP server's `isError: true`. The server
+    //     said the call failed; the prose it failed with is the server's, and
+    //     no marker or phrase list can be expected to recognise it.
+    //   * `tools/tool_error.marker` -- a built-in tool's leading
+    //     `[tool_error=true]` line. A Grep whose PATTERN the engine rejected
+    //     is the case this exists for: the output is a diagnostic, and
+    //     reporting it as a successful search reads to the model as "the text
+    //     is not there", which is the exact mistake the Grep docs warn about.
+    //
+    // Both are checked before `toolActionSucceeded`, which waves read-only
+    // tools through, and before the failure-marker prefix scan, whose list
+    // knows nothing of either signal.
+    if (trace.tool_error) return true;
+    if (tool_error_mod.isError(trace.output)) return true;
     if (!toolActionSucceeded(trace.name, trace.args, trace.output)) return true;
     // `toolActionSucceeded` only judges concrete ACTION tools and waves
     // everything else through, so a read-only tool that refused its target --

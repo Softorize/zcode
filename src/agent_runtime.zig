@@ -171,11 +171,22 @@ pub const ToolTrace = struct {
     /// carry `is_error: true`, which the executed/approved flags alone cannot
     /// express. Defaults false, so every existing producer is unchanged.
     tool_error: bool = false,
+    /// The `tool_use` id the MODEL minted for this call, when the response
+    /// carried one (`parse_helpers.ToolCall.id`). Empty for a call that came
+    /// from the text-protocol fallback or was synthesized locally.
+    ///
+    /// Carried on the trace because the trace is what outlives the round: the
+    /// headless `stream-json` output has to label its `tool_use` /
+    /// `tool_result` events with the model's own id, and an id zcode invents
+    /// labels nothing a host could correlate against the assistant message it
+    /// just saw. Owned; freed by `deinit` when non-empty.
+    call_id: []u8 = &.{},
 
     pub fn deinit(self: *ToolTrace, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         allocator.free(self.args);
         allocator.free(self.output);
+        if (self.call_id.len > 0) allocator.free(self.call_id);
     }
 };
 
@@ -1222,6 +1233,12 @@ pub const AgentRuntime = struct {
     /// dispatch is unaffected. The owned path string lives on the child's stack
     /// in runSessionMemory for the duration of the fork.
     session_mem_file_restriction: ?[]const u8 = null,
+    /// The `tool_use` id of the call currently being dispatched, or "" between
+    /// calls. Set by the round loop immediately around a dispatch and read by
+    /// `buildToolExecContext`, so every hook firing for that call reports the
+    /// model's own id rather than one zcode invented. Borrowed from the
+    /// round's parsed response, which outlives the dispatch.
+    active_wire_call_id: []const u8 = "",
 
     /// Write one session-lifecycle audit record (`session_start` /
     /// `session_resume`) for `session_id`. Best-effort: a failed audit
@@ -2500,6 +2517,16 @@ pub const AgentRuntime = struct {
         // request is built, not where it is set, so a reset can never land
         // between a round's `tool_use` records and its `tool_result`s.
         var wire_restart_pending = false;
+        // The `[INSTRUCTIONS]` region as the conversation last carried it.
+        // A subdirectory `CLAUDE.md` and a `paths:`-scoped rule under
+        // `.claude/rules/` are documented to load only once a file they govern
+        // is read, written or edited -- which happens mid-turn, after the
+        // opening message is already on the wire. That region lives above the
+        // static boundary (it is the packet's largest cacheable block), so
+        // `roundDelta` cuts it, and without this the instruction would be
+        // rendered into a packet no later request ever sends.
+        var wire_instructions_sent: []u8 = try self.allocator.alloc(u8, 0);
+        defer self.allocator.free(wire_instructions_sent);
         stop_retry: while (true) {
             while (!skip_model_loop and rounds < round_budget) : (rounds += 1) {
                 // sdk-headless-06: an SDK `interrupt` control_request sets a
@@ -2880,15 +2907,33 @@ pub const AgentRuntime = struct {
                 } else {
                     _ = try wire_conv.answerPendingToolUses(UNEXECUTED_TOOL_RESULT);
                 }
+                const instructions_now = prompt_engine.instructionsRegion(rendered_prompt.user);
                 if (wire_conv.isEmpty()) {
                     try wire_conv.addText(.user, rendered_prompt.user);
                 } else {
                     const delta = prompt_engine.roundDelta(rendered_prompt.user);
-                    if (delta.len > 0) {
-                        try wire_conv.addText(.user, delta);
+                    // Instructions that only became active this round ride with
+                    // the delta: the opening message cannot have carried them.
+                    const activated = try prompt_engine.newInstructionEntries(
+                        self.allocator,
+                        wire_instructions_sent,
+                        instructions_now,
+                    );
+                    defer self.allocator.free(activated);
+                    if (delta.len > 0 or activated.len > 0) {
+                        if (activated.len > 0) try wire_conv.addText(.user, activated);
+                        if (delta.len > 0) try wire_conv.addText(.user, delta);
                     } else if (wire_conv.lastRole()) |role| {
                         if (role == .assistant) try wire_conv.addText(.user, "Continue.");
                     }
+                }
+                // Record what the conversation now carries, whichever branch put
+                // it there -- a reset re-sends the whole packet, so the opening
+                // message's region counts as sent too.
+                if (!std.mem.eql(u8, wire_instructions_sent, instructions_now)) {
+                    const next = try self.allocator.dupe(u8, instructions_now);
+                    self.allocator.free(wire_instructions_sent);
+                    wire_instructions_sent = next;
                 }
                 const wire_messages = try wire_conv.messages();
 
@@ -3963,6 +4008,17 @@ pub const AgentRuntime = struct {
                                 errdefer self.allocator.free(trace_args);
                                 const trace_output = try self.allocator.dupe(u8, output.output);
                                 errdefer self.allocator.free(trace_output);
+                                // The model's own `tool_use` id for this call.
+                                // `approved_indices` maps a batch slot back to
+                                // its index in `parsed.tool_calls`, which is
+                                // the only place that id lives. See
+                                // `ToolTrace.call_id`.
+                                const batch_call_id: []u8 = blk: {
+                                    const src = parsed.tool_calls[approved_indices.items[i]].id;
+                                    if (src.len == 0) break :blk &.{};
+                                    break :blk try self.allocator.dupe(u8, src);
+                                };
+                                errdefer if (batch_call_id.len > 0) self.allocator.free(batch_call_id);
                                 const batch_trace: agent_tools.ToolTrace = .{
                                     .name = trace_name,
                                     .args = trace_args,
@@ -3971,6 +4027,7 @@ pub const AgentRuntime = struct {
                                     .executed = output.executed,
                                     .duration_ms = output.duration_ms,
                                     .output = trace_output,
+                                    .call_id = batch_call_id,
                                 };
                                 // Audit record: a batched call used to leave no
                                 // trace in the invocation log at all.
@@ -4063,6 +4120,12 @@ pub const AgentRuntime = struct {
                     var tool_summary_buf: [160]u8 = undefined;
                     const tool_summary = agent_tools.summarizeToolCallForProgress(&tool_summary_buf, effective_call_name, call.args);
                     emitProgressFmt(reporter, "running tool {s}: {s}", .{ effective_call_name, tool_summary });
+                    // Scoped to this one dispatch: `buildToolExecContext` reads
+                    // it, so the call's hooks report the model's own
+                    // `tool_use_id`. Cleared on the way out so a later call
+                    // with no wire id cannot inherit this one's.
+                    self.active_wire_call_id = call.id;
+                    defer self.active_wire_call_id = "";
                     var trace = if (agent_tools.isAskUserQuestionTool(effective_call_name))
                         try self.handleAskUserQuestionToolDispatch(effective_call_name, call.args)
                     else if (agent_tools.isTodoTool(effective_call_name))
@@ -4074,6 +4137,12 @@ pub const AgentRuntime = struct {
                     else
                         try self.executeToolCallDispatch(effective_call_name, call.args);
                     errdefer trace.deinit(self.allocator);
+                    // Label the trace with the model's own `tool_use` id,
+                    // whichever of the branches above produced it. See
+                    // `ToolTrace.call_id`.
+                    if (call.id.len > 0 and trace.call_id.len == 0) {
+                        trace.call_id = try self.allocator.dupe(u8, call.id);
+                    }
                     any_executed = any_executed or trace.executed;
                     self.recordDenialTrackingOutcome(trace);
                     if (trace.executed) {
@@ -6629,6 +6698,7 @@ pub const AgentRuntime = struct {
     fn buildToolExecContext(self: *AgentRuntime) agent_tools.ToolExecContext {
         return .{
             .allocator = self.allocator,
+            .wire_call_id = self.active_wire_call_id,
             .cwd = self.shell_cwd,
             .cfg = self.cfg,
             .policy = self.policy,

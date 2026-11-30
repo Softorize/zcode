@@ -16,10 +16,11 @@
 //! to be taught to a reader of tool output -- and `isError` is the single
 //! predicate anything rendering a tool result can use to set its error flag.
 //!
-//! Scope note: this module provides the signal and the predicate. Wiring it
-//! into the provider-facing `tool_result.is_error` field belongs to whoever
-//! owns the request serializer, because zcode does not yet emit `tool_result`
-//! blocks at all (see `core/wire_protocol.zig`, which defines the shape).
+//! Where it is read: `agent_tools.traceIsError` consults `isError` ahead of
+//! every heuristic, and that verdict is what reaches the wire as a
+//! `tool_result` block's `is_error` field (`core/wire_turn.addToolResult`) and
+//! the headless stream's `tool_result` event. A tool that only *says* it
+//! failed in prose gets neither.
 
 const std = @import("std");
 

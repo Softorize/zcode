@@ -1666,6 +1666,22 @@ pub fn writeApproved(
     // diagnostics for it (best-effort, no-op without a manager).
     notifyLspAfterWrite(allocator, abs, content);
 
+    // Record the post-write state, exactly as the Edit and MultiEdit success
+    // paths do. A full rewrite means the model dictated every byte now in the
+    // file, so it satisfies read-before-edit by the same argument those two
+    // use ("the caller logically knows the file state because it just produced
+    // it") -- and the mtime it stores is the one this write just made, so the
+    // staleness check keeps working.
+    //
+    // Without this, Write-then-Edit on the same path in the same session was
+    // refused with "has not been read yet in this session", demanding a Read
+    // of a file the model had just authored. Pinned by bench scenario
+    // `pretooluse-matcher-pipe-list`, whose second round edits the file its
+    // first round created. Append mode is deliberately excluded: it adds to
+    // contents the model has not necessarily seen, and it already bypasses the
+    // guard rather than satisfying it.
+    trackerRecordRead(allocator, abs);
+
     // Full rewrite: treat the delta as "removed old_lines, added new_lines".
     // This matches the /cost "Total code changes" figure users see in
     // Claude Code, which also counts overwrites as full rewrites rather

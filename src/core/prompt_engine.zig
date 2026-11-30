@@ -1119,6 +1119,97 @@ pub fn roundDelta(rendered_user: []const u8) []const u8 {
     return std.mem.trim(u8, rest[0..user_marker], " \t\r\n");
 }
 
+/// The `[INSTRUCTIONS]` region of a rendered user packet, entry separators and
+/// all, or "" when the packet carries no instruction stack.
+///
+/// The region sits ABOVE the static boundary, because the project instruction
+/// stack is the single largest stable block in the packet and caching depends
+/// on it not moving. That is correct for every instruction known at launch and
+/// wrong for the ones that are not: a subdirectory `CLAUDE.md` and a
+/// `paths:`-scoped rule in `.claude/rules/` are documented to load only once a
+/// file they govern is read, written or edited, which is to say mid-turn, after
+/// the opening message has already gone out. `roundDelta` cuts everything above
+/// the boundary, so such an instruction would be rendered into a packet that
+/// never reaches the wire again. Pairing this with `newInstructionEntries` is
+/// what carries it into the round that activated it.
+pub fn instructionsRegion(rendered_user: []const u8) []const u8 {
+    const head = std.mem.indexOf(u8, rendered_user, "[INSTRUCTIONS]\n") orelse return "";
+    const body = rendered_user[head + "[INSTRUCTIONS]\n".len ..];
+    // The renderer closes every entry with `---\n` and then writes one blank
+    // line after the last of them, so the first `---\n\n` is the end of the
+    // block -- an intermediate separator is followed by the next `source=`
+    // line, never by a blank one. The boundary marker is the backstop for a
+    // packet whose instruction stack happens to be the last block above it.
+    if (std.mem.indexOf(u8, body, "---\n\n")) |end| {
+        return std.mem.trim(u8, body[0 .. end + "---\n".len], " \t\r\n");
+    }
+    if (std.mem.indexOf(u8, body, user_packet_static_boundary)) |end| {
+        return std.mem.trim(u8, body[0..end], " \t\r\n");
+    }
+    return std.mem.trim(u8, body, " \t\r\n");
+}
+
+/// Separator the instruction renderer writes between stack entries.
+const instruction_entry_separator = "\n---\n";
+
+/// Drop one trailing `---` line from an instruction entry, and nothing else.
+fn stripEntrySeparator(entry: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, entry, "\n---")) {
+        return std.mem.trimEnd(u8, entry[0 .. entry.len - "\n---".len], " \t\r\n");
+    }
+    if (std.mem.eql(u8, entry, "---")) return "";
+    return entry;
+}
+
+/// The instruction entries in `current` that `previous` did not have, rendered
+/// as a block to append to a mid-turn user message, or "" when nothing is new.
+///
+/// Entry-level rather than region-level on purpose: when a subdirectory
+/// `CLAUDE.md` activates on round 2, re-sending the whole stack would repeat
+/// every launch-time instruction the opening message already carries, in every
+/// round after the one that activated it. Only the entry that just became
+/// active is new information.
+///
+/// The caller owns the result. `previous` and `current` are both
+/// `instructionsRegion` outputs.
+pub fn newInstructionEntries(
+    allocator: std.mem.Allocator,
+    previous: []const u8,
+    current: []const u8,
+) ![]u8 {
+    if (current.len == 0) return allocator.alloc(u8, 0);
+    if (std.mem.eql(u8, previous, current)) return allocator.alloc(u8, 0);
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    var wrote_header = false;
+
+    var it = std.mem.splitSequence(u8, current, instruction_entry_separator);
+    while (it.next()) |raw| {
+        // The final entry carries the renderer's closing separator, which the
+        // split cannot consume. Stripped so the containment test below compares
+        // the same bytes the previous round's region holds.
+        const entry = stripEntrySeparator(std.mem.trim(u8, raw, " \t\r\n"));
+        if (entry.len == 0) continue;
+        // Substring containment is the right test: `previous` is the same
+        // renderer's output for the same entries, so an entry it already
+        // carried appears in it byte for byte.
+        if (std.mem.indexOf(u8, previous, entry) != null) continue;
+        if (!wrote_header) {
+            try out.writer().writeAll("[INSTRUCTIONS_ACTIVATED]\n");
+            try out.writer().writeAll(
+                "scope_note=these project instructions became active this round because a file they govern was read, written or edited. They have the same authority as the [INSTRUCTIONS] in the opening message.\n",
+            );
+            wrote_header = true;
+        }
+        try out.writer().writeAll(entry);
+        try out.writer().writeAll("\n---\n");
+    }
+
+    if (!wrote_header) return allocator.alloc(u8, 0);
+    return out.toOwnedSlice();
+}
+
 fn renderUserPromptPacket(allocator: std.mem.Allocator, env: *const types.PromptEnvelope) ![]u8 {
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
@@ -1271,6 +1362,68 @@ test "roundDelta keeps the per-round blocks and drops the user turn" {
     try testing.expect(std.mem.indexOf(u8, delta, "[TOOLS]") == null);
     try testing.expect(std.mem.indexOf(u8, delta, "do the thing") == null);
     try testing.expect(std.mem.indexOf(u8, delta, "[USER]") == null);
+}
+
+/// A packet shaped like `renderUserPromptPacket`'s instruction region, for the
+/// two tests below.
+fn testPacketWithInstructions(comptime entries: []const u8) []const u8 {
+    return "<prompt-context>\n[PROMPT_GUIDE]\nx\n\n" ++
+        "[INSTRUCTIONS]\n" ++ entries ++ "\n" ++
+        "[TOOLS]\nRead :: reads\n\n" ++
+        user_packet_static_boundary ++ "\n\n" ++
+        "[BUDGET]\nctx_window=200000\n\n[WORKING_CONTEXT]\nround=2\n\n" ++
+        "[USER]\nread the file\n</prompt-context>\n";
+}
+
+test "instructionsRegion extracts the instruction stack and stops at the next block" {
+    const packet = testPacketWithInstructions(
+        "source=CLAUDE.md precedence=1\nroot body ROOT-MARK\n---\n",
+    );
+    const region = instructionsRegion(packet);
+    try testing.expect(std.mem.indexOf(u8, region, "ROOT-MARK") != null);
+    // Neither the block before nor the block after comes along.
+    try testing.expect(std.mem.indexOf(u8, region, "[PROMPT_GUIDE]") == null);
+    try testing.expect(std.mem.indexOf(u8, region, "[TOOLS]") == null);
+    try testing.expect(std.mem.indexOf(u8, region, "Read :: reads") == null);
+    try testing.expectEqualStrings("", instructionsRegion("a packet with no instruction stack"));
+}
+
+test "an instruction that activates mid-turn is carried into that round" {
+    // Regression: a subdirectory CLAUDE.md and a `paths:`-scoped rule under
+    // .claude/rules/ load only once a file they govern is read, written or
+    // edited -- i.e. on round 2 of a turn, after the opening message has gone
+    // out. The instruction stack is rendered ABOVE the static boundary (it is
+    // the packet's largest cacheable block) and `roundDelta` cuts everything
+    // above that boundary, so the newly active instruction reached no request
+    // at all. Pinned by bench ids nested-claude-md-on-demand and
+    // rules-paths-scoped-on-demand.
+    const allocator = testing.allocator;
+    const round1 = instructionsRegion(testPacketWithInstructions(
+        "source=CLAUDE.md precedence=1\nroot body ROOT-MARK\n---\n",
+    ));
+    const round2 = instructionsRegion(testPacketWithInstructions(
+        "source=CLAUDE.md precedence=1\nroot body ROOT-MARK\n---\n" ++
+            "source=sub/CLAUDE.md precedence=2\nsub body SUB-MARK\n---\n",
+    ));
+
+    const activated = try newInstructionEntries(allocator, round1, round2);
+    defer allocator.free(activated);
+    // The instruction that just became active is there...
+    try testing.expect(std.mem.indexOf(u8, activated, "SUB-MARK") != null);
+    try testing.expect(std.mem.indexOf(u8, activated, "sub/CLAUDE.md") != null);
+    // ...and the one the opening message already carried is not repeated.
+    try testing.expect(std.mem.indexOf(u8, activated, "ROOT-MARK") == null);
+
+    // An unchanged stack contributes nothing, in either direction.
+    const same = try newInstructionEntries(allocator, round2, round2);
+    defer allocator.free(same);
+    try testing.expectEqualStrings("", same);
+    const gone = try newInstructionEntries(allocator, round2, round1);
+    defer allocator.free(gone);
+    try testing.expectEqualStrings("", gone);
+    const none = try newInstructionEntries(allocator, "", "");
+    defer allocator.free(none);
+    try testing.expectEqualStrings("", none);
 }
 
 test "roundDelta is empty when the packet has no boundary or no user turn" {

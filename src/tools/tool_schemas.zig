@@ -831,9 +831,20 @@ pub fn collectSchemas(
         const servers = client.list() catch break :blk;
         defer mcp_client.freeServers(allocator, servers);
         for (servers) |server| {
-            if (!client.isConnected(server.name)) continue;
-            const server_tools = client.listTools(server.name) catch continue;
-            defer mcp_client.freeToolInfos(allocator, server_tools);
+            // A live session is listed fresh; a server whose session has gone
+            // away is advertised from the last list this process saw of it.
+            // See `Client.cachedToolList` for why a dropped session must not
+            // take the server's tools out of the tool set: the terminal-error
+            // path of a `tools/call` clears the stdio session, so the round
+            // after a per-server `timeout` fired would otherwise offer no
+            // `mcp__*` tool at all. Neither branch connects.
+            const listed: ?[]mcp_client.ToolInfo = if (client.isConnected(server.name))
+                client.listTools(server.name) catch null
+            else
+                null;
+            defer if (listed) |l| mcp_client.freeToolInfos(allocator, l);
+            const server_tools: []const mcp_client.ToolInfo = listed orelse
+                (client.cachedToolList(server.name) orelse continue);
             for (server_tools) |tool| {
                 try out.ensureUnusedCapacity(1);
                 const schema_name = try mcp_name.buildMcpToolName(allocator, server.name, tool.name);

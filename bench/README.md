@@ -73,6 +73,16 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
+**Current score: 195 / 197 = 99%** (zcode 0.12.74, reference `claude` 2.1.332).
+Round 1 of the parity loop took this from 70. The two remaining failures are
+deliberate divergences where zcode fails closed and the reference does not —
+`pretooluse-exit2-blocks-bash` (a hook declared in a project-scope
+`settings.json` does not run in an untrusted workspace) and
+`mcp-project-config-loads` (a project-scope `.mcp.json`'s servers are not
+spawned in one). Both need a workspace-trust product decision rather than a
+fix; see the 0.12.74 section of `CHANGELOG.md`. Do not "fix" either by
+loosening the check.
+
 ### The ratchet
 
 `baseline.json` lists the ids zcode passes today. `bench/run.sh --check-baseline`

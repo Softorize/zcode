@@ -2378,6 +2378,24 @@ pub const Client = struct {
         gop.value_ptr.* = owned;
     }
 
+    /// The tools `server_name` last reported, or null when it has never been
+    /// listed in this process. Borrowed; valid until the next list of that
+    /// server. Strictly read-only: it never connects and never sends an RPC.
+    ///
+    /// For the tool-set builder, which runs once per round and must not
+    /// initiate a connection. A server's tools do not stop existing because
+    /// its transport went away -- and one does go away mid-turn: the
+    /// terminal-error path of a `tools/call` clears the stdio session, which
+    /// is what a per-server `timeout` produces. Advertising only live
+    /// sessions meant the round AFTER a timed-out MCP call offered no
+    /// `mcp__*` tool at all, so the model could not retry the call, and the
+    /// request was no longer even recognisable as the agent's main loop. The
+    /// call path reconnects on demand, so a name advertised from here is
+    /// still callable. Pinned by bench scenario `mcp-tool-timeout-no-hang`.
+    pub fn cachedToolList(self: *Client, server_name: []const u8) ?[]const ToolInfo {
+        return self.tool_list_cache.get(server_name);
+    }
+
     /// The declared `inputSchema` of `tool_name` on `server_name`, from the
     /// last `tools/list` this process saw, or null when that server has not
     /// been listed yet. Borrowed; valid until the next list of that server.
