@@ -23,7 +23,10 @@ pub const ContentBlock = union(enum) {
     /// "complete and unmodified" alongside the tool_result that answers the
     /// same assistant turn, signature included -- so `signature` is the
     /// provider's own opaque string, never something zcode invents. An empty
-    /// signature is omitted rather than sent as `""`, which the API rejects.
+    /// signature omits the key, but that is damage control, not a legal shape:
+    /// the API wants a signature on a returned thinking block, so an unsigned
+    /// block fails the request whether the key is missing or `""`. Such a block
+    /// must not be built in the first place -- `wire_turn.addThinking` drops it.
     thinking: struct {
         thinking: []const u8,
         signature: []const u8 = "",
@@ -262,7 +265,7 @@ test "assistant message echoes a thinking block ahead of its tool_use" {
     try expectJsonEqlStructural(testing.allocator, buf.writer.buffered(), expected);
 }
 
-test "thinking block with no signature omits the key rather than sending an empty one" {
+test "a hand-built thinking block with no signature omits the key" {
     var buf = std.Io.Writer.Allocating.init(testing.allocator);
     defer buf.deinit();
 

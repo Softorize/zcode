@@ -469,6 +469,12 @@ const EMPTY_RETRY_NUDGE_GENERIC =
 const EMPTY_FINAL_MSG =
     "The model returned no output after several attempts. This is usually transient -- re-run or rephrase the prompt to be more specific. If it persists, check provider status or increase max_output_tokens.";
 
+/// api-protocol: the `tool_result` content for a `tool_use` the round recorded
+/// but never ran. Used both by the per-round emitter and by the invariant guard
+/// that runs just before a request is built, so the same wording covers a call
+/// dropped mid-batch and a call the round abandoned on its way out.
+const UNEXECUTED_TOOL_RESULT = "This tool call was not executed.";
+
 /// Phase 7 (compaction-04): cap on consecutive failed LLM auto-compaction
 /// attempts before the circuit breaker trips for the rest of the session.
 /// Mirrors the reference `MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES`
@@ -2350,6 +2356,14 @@ pub const AgentRuntime = struct {
         // one `deinit` frees every block.
         var wire_conv = wire_turn.Conversation.init(self.allocator);
         defer wire_conv.deinit();
+        // Set when the conversation must be rebuilt from scratch before the next
+        // request instead of grown: mid-turn compaction rewrote the history the
+        // opening user packet was rendered from, and a Stop-hook continuation
+        // appended a system turn that only a re-render carries (the per-round
+        // delta deliberately excludes [HISTORY]). Consumed at the one place a
+        // request is built, not where it is set, so a reset can never land
+        // between a round's `tool_use` records and its `tool_result`s.
+        var wire_restart_pending = false;
         stop_retry: while (true) {
             while (!skip_model_loop and rounds < round_budget) : (rounds += 1) {
                 // sdk-headless-06: an SDK `interrupt` control_request sets a
@@ -2695,6 +2709,23 @@ pub const AgentRuntime = struct {
                 // message with nothing after it would be read as a prefill to
                 // continue, so the delta also guarantees the array ends on a
                 // user message.
+                //
+                // Two things have to be settled before the array is read, and
+                // this is the only place both are in scope. A pending restart
+                // (mid-turn compaction, or a Stop-hook continuation) throws the
+                // accumulated messages away so the freshly rendered packet --
+                // which carries the compacted [HISTORY] and the hook's own
+                // system turn -- becomes message 0 again. Otherwise any
+                // `tool_use` the previous round recorded and then abandoned on
+                // its way out gets an explicit result, because the API rejects
+                // an assistant turn whose calls nothing answers and there are
+                // several exits from the round body above the emitter.
+                if (wire_restart_pending) {
+                    wire_conv.reset();
+                    wire_restart_pending = false;
+                } else {
+                    _ = try wire_conv.answerPendingToolUses(UNEXECUTED_TOOL_RESULT);
+                }
                 if (wire_conv.isEmpty()) {
                     try wire_conv.addText(.user, rendered_prompt.user);
                 } else {
@@ -3217,6 +3248,14 @@ pub const AgentRuntime = struct {
 
                 if (built.compaction_applied) {
                     compaction_applied_any = true;
+                    // The history this turn's opening user packet was rendered
+                    // from has just been replaced by a summary. Message 0 still
+                    // holds the pre-compaction [HISTORY] verbatim, and the
+                    // per-round delta excludes everything above the static
+                    // boundary -- so without a rebuild the compaction saves
+                    // nothing on the wire for the rest of the turn, which is
+                    // the entire point of compacting.
+                    wire_restart_pending = true;
                     freeSnapshot(self.allocator, self.snapshot);
                     self.snapshot = try cloneSnapshot(self.allocator, &built.snapshot);
 
@@ -3259,6 +3298,10 @@ pub const AgentRuntime = struct {
                     // distinguish it from a manual `/compact`. compactionCleanup
                     // runs inside forceCompactionWithTrigger (compaction-18).
                     try self.forceCompactionWithTrigger("auto");
+                    // Same reason as the `built.compaction_applied` rebuild
+                    // above: the compacted history only reaches the wire if the
+                    // opening user packet is re-rendered from it.
+                    wire_restart_pending = true;
                 }
 
                 if (parsed.tool_calls.len == 0) {
@@ -3896,11 +3939,7 @@ pub const AgentRuntime = struct {
                     if (round_results[result_idx]) |r| {
                         try wire_conv.addToolResult(call.id, r.content, r.is_error);
                     } else {
-                        try wire_conv.addToolResult(
-                            call.id,
-                            "This tool call was not executed.",
-                            true,
-                        );
+                        try wire_conv.addToolResult(call.id, UNEXECUTED_TOOL_RESULT, true);
                     }
                 }
 
@@ -4069,6 +4108,14 @@ pub const AgentRuntime = struct {
                     defer self.allocator.free(nudge);
                     try self.appendHistoryTurn(.system, nudge);
                     emitProgress(reporter, "Stop hook forced continuation");
+                    // The continuation is a fresh conversation, not another
+                    // round of the one that just stopped. Two reasons, both
+                    // fatal otherwise: the stop may have happened above the
+                    // tool-result emitter, leaving `tool_use` blocks nothing
+                    // answers, and the hook's nudge went into the history,
+                    // which only a re-rendered opening packet carries (the
+                    // per-round delta cuts [HISTORY] off).
+                    wire_restart_pending = true;
                     skip_model_loop = false;
                     continue :stop_retry;
                 }

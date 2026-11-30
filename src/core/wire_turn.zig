@@ -106,8 +106,18 @@ pub const Conversation = struct {
 
     /// Echo back the assistant's extended-thinking block. `signature` is the
     /// provider's own opaque value; pass "" when the response carried none.
+    ///
+    /// An unsigned block is dropped rather than echoed. The API requires the
+    /// signature on a returned thinking block, so a block without one fails the
+    /// request whether the key is omitted or sent as `""` -- and the signature
+    /// is the provider's own, so there is nothing zcode can put there. This is
+    /// not hypothetical: a stalled stream can deliver `thinking_delta` frames
+    /// and never the `signature_delta`, and that is a path the turn loop
+    /// auto-continues from, so echoing it back would 400 the next round. The
+    /// thinking text still reaches the user through the history; only the
+    /// unreplayable wire block goes.
     pub fn addThinking(self: *Conversation, thinking: []const u8, signature: []const u8) !void {
-        if (thinking.len == 0) return;
+        if (thinking.len == 0 or signature.len == 0) return;
         const a = self.arena.allocator();
         const entry = try self.entryFor(.assistant);
         try entry.blocks.append(a, .{ .thinking = .{
@@ -172,6 +182,42 @@ pub const Conversation = struct {
             }
         }
         return false;
+    }
+
+    /// Answer every `tool_use` in the trailing assistant message with one
+    /// explicit error result -- i.e. every call that was recorded and then left
+    /// without an outcome.
+    ///
+    /// The API rejects a request whose assistant turn carries `tool_use` blocks
+    /// no `tool_result` answers, and the round body has many exits between
+    /// `addToolUse` and the point where the real results are emitted (a
+    /// no-progress stop, a mode-guidance stop, an interrupt). Any of them would
+    /// otherwise leave the conversation unsendable for the rest of the turn, so
+    /// the loop calls this at the single place a request is built, where it is
+    /// the last word on the invariant regardless of which exit was taken.
+    ///
+    /// Returns how many results it had to invent -- zero on the normal path,
+    /// where the emitter already answered them all. A no-op unless the newest
+    /// message is an assistant message with unanswered calls.
+    pub fn answerPendingToolUses(self: *Conversation, content: []const u8) !usize {
+        if (self.entries.items.len == 0) return 0;
+        const last_index = self.entries.items.len - 1;
+        if (self.entries.items[last_index].role != .assistant) return 0;
+
+        // Snapshot the ids before the first insert: `addToolResult` appends a
+        // new user entry, which can reallocate `entries` and invalidate the
+        // block slice this loop reads. The id strings themselves live in the
+        // arena and do not move.
+        const a = self.arena.allocator();
+        var pending: std.ArrayList([]const u8) = .empty;
+        for (self.entries.items[last_index].blocks.items) |block| {
+            switch (block) {
+                .tool_use => |tu| try pending.append(a, tu.id),
+                else => {},
+            }
+        }
+        for (pending.items) |id| try self.addToolResult(id, content, true);
+        return pending.items.len;
     }
 
     /// The conversation as the provider adapter wants it. Messages that ended
@@ -309,6 +355,90 @@ test "a thinking block is echoed back ahead of the tool_use it preceded" {
     try testing.expectEqual(@as(usize, 3), msgs[0].content.len);
     try testing.expectEqualStrings("deciding", msgs[0].content[0].thinking.thinking);
     try testing.expectEqualStrings("sig-1", msgs[0].content[0].thinking.signature);
+}
+
+test "a thinking block with no signature is dropped, not echoed unsigned" {
+    // A stalled stream delivers thinking_delta frames and no signature_delta,
+    // so reasoning_text is non-empty while reasoning_signature is "". Echoing
+    // that back -- with the key omitted or with "" -- is a 400 either way, and
+    // the turn loop auto-continues from exactly that stream, so the next round
+    // would carry the poison.
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addThinking("half a thought", "");
+    try conv.addText(.assistant, "visible answer");
+    try conv.addToolUse("toolu_unsigned", "Bash", "{}");
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 1), msgs.len);
+    try testing.expectEqual(@as(usize, 2), msgs[0].content.len);
+    for (msgs[0].content) |block| {
+        try testing.expect(block != .thinking);
+    }
+    try testing.expectEqualStrings("visible answer", msgs[0].content[0].text.text);
+}
+
+test "a round that recorded tool calls and never answered them is still sendable" {
+    // The round body can break out between `addToolUse` and the tool-result
+    // emitter (a no-progress stop, mode guidance, an interrupt). A Stop hook
+    // that forces a continuation then builds the next request from this same
+    // conversation, and an assistant turn whose tool_use blocks have no
+    // tool_result is rejected outright.
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "do the thing");
+    try conv.addText(.assistant, "running two");
+    try conv.addToolUse("toolu_p1", "Bash", "{}");
+    try conv.addToolUse("toolu_p2", "Read", "{}");
+
+    try testing.expectEqual(@as(usize, 2), try conv.answerPendingToolUses("not executed"));
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 3), msgs.len);
+    try testing.expectEqualStrings("user", msgs[2].role);
+    try testing.expectEqual(@as(usize, 2), msgs[2].content.len);
+    try testing.expectEqualStrings("toolu_p1", msgs[2].content[0].tool_result.tool_use_id);
+    try testing.expect(msgs[2].content[0].tool_result.is_error);
+    try testing.expectEqualStrings("not executed", msgs[2].content[0].tool_result.content);
+    try testing.expectEqualStrings("toolu_p2", msgs[2].content[1].tool_result.tool_use_id);
+}
+
+test "answerPendingToolUses leaves an already-answered round alone" {
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addToolUse("toolu_a", "Bash", "{}");
+    try conv.addToolResult("toolu_a", "ok", false);
+    try testing.expectEqual(@as(usize, 0), try conv.answerPendingToolUses("not executed"));
+
+    // Nor does it invent a result for an assistant turn that made no calls.
+    try conv.addText(.assistant, "just text");
+    try testing.expectEqual(@as(usize, 0), try conv.answerPendingToolUses("not executed"));
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 3), msgs.len);
+    try testing.expectEqual(@as(usize, 1), msgs[1].content.len);
+}
+
+test "reset drops a round's unanswered tool calls instead of carrying them" {
+    // The other way out of the same corner: a compaction or a Stop-hook
+    // continuation re-renders the opening user packet, and the half-finished
+    // round must not survive into it.
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet with the pre-compaction history");
+    try conv.addToolUse("toolu_dangling", "Bash", "{}");
+
+    conv.reset();
+    try testing.expect(conv.isEmpty());
+    try conv.addText(.user, "packet re-rendered from the compacted history");
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 1), msgs.len);
+    try testing.expectEqual(@as(usize, 1), msgs[0].content.len);
+    try testing.expectEqualStrings(
+        "packet re-rendered from the compacted history",
+        msgs[0].content[0].text.text,
+    );
 }
 
 test "a non-object tool_use input degrades to {} instead of a malformed body" {
