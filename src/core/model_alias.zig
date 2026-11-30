@@ -33,17 +33,42 @@ const env = @import("env.zig");
 /// The `[1m]` long-context suffix, lowercased for matching.
 const ONE_M_SUFFIX = "[1m]";
 
+/// Pin an alias to an explicit model id from the environment.
+///
+/// `ANTHROPIC_DEFAULT_SONNET_MODEL` is documented as the "Model ID that the
+/// `sonnet` alias resolves to" (code.claude.com/docs/en/env-vars), with the
+/// same for the opus and haiku families, and it is how a gateway or a fleet
+/// pins the alias to a deployment id it actually serves. zcode knew the names
+/// only as strings to classify in `managed_env.zig`; nothing read them, so the
+/// alias always resolved to zcode's own built-in default.
+///
+/// The `ZCODE_`-namespaced spelling wins when both are set, matching
+/// `ZCODE_CUSTOM_HEADERS` / `ANTHROPIC_CUSTOM_HEADERS`.
+///
+/// The returned slice borrows env storage (libc's or the in-process override
+/// map's), exactly like every other `env.getenv` result, and is consumed
+/// immediately by `resolve`.
+fn pinnedFamilyModel(zcode_name: []const u8, anthropic_name: []const u8) ?[]const u8 {
+    const raw = env.getenv(zcode_name) orelse env.getenv(anthropic_name) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return trimmed;
+}
+
 /// zcode's default concrete model IDs per family. Single owner; do not duplicate.
 pub fn getDefaultOpusModel() []const u8 {
-    return "claude-opus-4-6";
+    return pinnedFamilyModel("ZCODE_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL") orelse
+        "claude-opus-4-6";
 }
 
 pub fn getDefaultSonnetModel() []const u8 {
-    return "claude-sonnet-4-6";
+    return pinnedFamilyModel("ZCODE_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL") orelse
+        "claude-sonnet-4-6";
 }
 
 pub fn getDefaultHaikuModel() []const u8 {
-    return "claude-haiku-4-5";
+    return pinnedFamilyModel("ZCODE_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL") orelse
+        "claude-haiku-4-5";
 }
 
 /// The bare aliases the user may type. `best` maps to opus; `opusplan` maps to
@@ -258,6 +283,53 @@ test "has1mContext honors CLAUDE_CODE_DISABLE_1M_CONTEXT" {
     defer _ = unsetenv("CLAUDE_CODE_DISABLE_1M_CONTEXT");
     // Even with the [1m] suffix present, the disable switch forces false.
     try testing.expect(!has1mContext("claude-sonnet-4-6[1m]"));
+}
+
+test "ANTHROPIC_DEFAULT_SONNET_MODEL decides what the sonnet alias resolves to" {
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-4-5-20250929");
+
+    const r = try resolve(testing.allocator, "sonnet");
+    defer r.deinit(testing.allocator);
+    try testing.expectEqualStrings("claude-sonnet-4-5-20250929", r.model);
+
+    // The other families are untouched by the sonnet pin.
+    const o = try resolve(testing.allocator, "opus");
+    defer o.deinit(testing.allocator);
+    try testing.expectEqualStrings("claude-opus-4-6", o.model);
+}
+
+test "a pinned family model still carries the [1m] suffix" {
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ANTHROPIC_DEFAULT_SONNET_MODEL", "gateway-sonnet");
+
+    const r = try resolve(testing.allocator, "sonnet[1m]");
+    defer r.deinit(testing.allocator);
+    try testing.expectEqualStrings("gateway-sonnet[1m]", r.model);
+    try testing.expect(r.one_m);
+}
+
+test "the ZCODE_ spelling of a family pin wins over the ANTHROPIC_ one" {
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ANTHROPIC_DEFAULT_HAIKU_MODEL", "from-anthropic");
+    try env_mod.setOverride("ZCODE_DEFAULT_HAIKU_MODEL", "from-zcode");
+
+    const r = try resolve(testing.allocator, "haiku");
+    defer r.deinit(testing.allocator);
+    try testing.expectEqualStrings("from-zcode", r.model);
+}
+
+test "an empty family pin falls back to the built-in default" {
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ANTHROPIC_DEFAULT_SONNET_MODEL", "   ");
+
+    const r = try resolve(testing.allocator, "sonnet");
+    defer r.deinit(testing.allocator);
+    try testing.expectEqualStrings("claude-sonnet-4-6", r.model);
 }
 
 test "modelSupports1M matches sonnet-4 and opus-4-6" {

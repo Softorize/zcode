@@ -114,38 +114,55 @@ const ProviderConfigOwned = struct {
     }
 };
 
+/// Read a credential from the environment, treating an EMPTY value as unset.
+///
+/// `env.getOwned` returns `""` for `ANTHROPIC_API_KEY=` (exported but blank),
+/// which is not a credential: it cannot authenticate anything, and taking it
+/// as one skipped every fallback below -- the credential helper, then the OS
+/// keychain -- and sent an empty `x-api-key` header instead. Blanking a
+/// variable is the documented way to say "use the helper rather than this
+/// key", so an empty export has to read as absent.
+fn envCredential(allocator: std.mem.Allocator, name: []const u8) ?[]u8 {
+    const owned = @import("../core/env.zig").getOwned(allocator, name) catch return null;
+    if (std.mem.trim(u8, owned, " \t\r\n").len == 0) {
+        allocator.free(owned);
+        return null;
+    }
+    return owned;
+}
+
 fn makeProviderConfig(allocator: std.mem.Allocator, provider_name: []const u8, overrides: AdapterOverrides) !ProviderConfigOwned {
     const name = try allocator.dupe(u8, provider_name);
 
     var api_key: ?[]u8 = null;
     var auth_scheme: types.AuthScheme = .api_key;
     if (std.mem.eql(u8, provider_name, "openai")) {
-        api_key = @import("../core/env.zig").getOwned(allocator, "OPENAI_API_KEY") catch null;
+        api_key = envCredential(allocator, "OPENAI_API_KEY");
     } else if (std.mem.eql(u8, provider_name, "openai-compatible")) {
-        api_key = @import("../core/env.zig").getOwned(allocator, "OPENAI_COMPAT_API_KEY") catch null;
+        api_key = envCredential(allocator, "OPENAI_COMPAT_API_KEY");
     } else if (std.mem.eql(u8, provider_name, "deepseek")) {
-        api_key = @import("../core/env.zig").getOwned(allocator, "DEEPSEEK_API_KEY") catch null;
+        api_key = envCredential(allocator, "DEEPSEEK_API_KEY");
     } else if (std.mem.eql(u8, provider_name, "anthropic")) {
-        api_key = @import("../core/env.zig").getOwned(allocator, "ANTHROPIC_API_KEY") catch null;
+        api_key = envCredential(allocator, "ANTHROPIC_API_KEY");
         // ANTHROPIC_AUTH_TOKEN: an OAuth / gateway bearer token rather than an
         // API key. Previously this name appeared in exactly one place in the
         // tree -- managed_env's strip list -- so a gateway minting short-lived
         // bearer tokens had no supported path at all. ANTHROPIC_API_KEY still
         // wins when both are set (an explicit key is the more specific intent).
         if (api_key == null) {
-            if (@import("../core/env.zig").getOwned(allocator, "ANTHROPIC_AUTH_TOKEN") catch null) |tok| {
+            if (envCredential(allocator, "ANTHROPIC_AUTH_TOKEN")) |tok| {
                 api_key = tok;
                 auth_scheme = .bearer;
             }
         }
     } else if (std.mem.eql(u8, provider_name, "gemini")) {
-        api_key = @import("../core/env.zig").getOwned(allocator, "GEMINI_API_KEY") catch null;
+        api_key = envCredential(allocator, "GEMINI_API_KEY");
     } else if (std.mem.eql(u8, provider_name, "groq")) {
-        api_key = @import("../core/env.zig").getOwned(allocator, "GROQ_API_KEY") catch null;
+        api_key = envCredential(allocator, "GROQ_API_KEY");
     } else if (std.mem.eql(u8, provider_name, "openrouter")) {
-        api_key = @import("../core/env.zig").getOwned(allocator, "OPENROUTER_API_KEY") catch null;
+        api_key = envCredential(allocator, "OPENROUTER_API_KEY");
     } else if (std.mem.eql(u8, provider_name, "azure") or std.mem.eql(u8, provider_name, "azure-openai")) {
-        api_key = @import("../core/env.zig").getOwned(allocator, "AZURE_OPENAI_API_KEY") catch null;
+        api_key = envCredential(allocator, "AZURE_OPENAI_API_KEY");
     }
 
     // Credential-helper fallback: a command whose stdout is the credential,
@@ -154,8 +171,10 @@ fn makeProviderConfig(allocator: std.mem.Allocator, provider_name: []const u8, o
     // below both hold a long-lived static secret, which left every deployment
     // behind a token-minting gateway (or on SSO-backed cloud credentials) with
     // no supported path. It sits ahead of the keychain deliberately: a freshly
-    // minted token beats a possibly-stale stored one. See
-    // core/credential_helper.zig for why the command is env-only.
+    // minted token beats a possibly-stale stored one. The command comes from
+    // `ZCODE_API_KEY_HELPER` or from a user-authority settings.json scope --
+    // see `credential_helper.HELPER_SETTINGS_SOURCES` for why a repository
+    // file is still never one of them.
     if (api_key == null and overrides.api_key == null) {
         if (credential_helper.fetch(allocator)) |from_helper| {
             api_key = from_helper;

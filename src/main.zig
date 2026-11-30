@@ -715,6 +715,36 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
     cfg.brief = cfg.brief or opts.brief;
 }
 
+/// Make the settings `env` block visible to zcode's OWN process, not just to
+/// the tools it spawns.
+///
+/// `env` is documented as "Set environment variables for every session and its
+/// subprocesses", and the trust table lists the block beside `apiKeyHelper` as
+/// something the CLI itself consumes. zcode only ever wrote `cfg.settings_env`
+/// into the spawn environment in `tools/shell.zig`, so a variable that
+/// configures the CLIENT -- `ANTHROPIC_CUSTOM_HEADERS` for a gateway's routing
+/// header, a proxy setting, a feature switch -- was collected, validated,
+/// precedence-merged and then read by nobody: every `env.getenv` caller inside
+/// zcode still saw only the real process environment.
+///
+/// Installed through `core/env.zig`'s in-process override map (the same
+/// mechanism `--autocompact`, `--agents`, `--betas` and the SDK's
+/// `update_environment_variables` already use), so there is one place every
+/// reader consults and no libc `setenv` on the startup path.
+///
+/// A variable already present in the real environment is left alone: an
+/// explicit `VAR=x zcode ...` export is the operator speaking right now and
+/// must outrank a file. That also keeps a settings file from shadowing the
+/// harness variables a caller set deliberately.
+fn applySettingsEnvToProcess(cfg: *const config_mod.Config) void {
+    const env_mod = @import("core/env.zig");
+    for (cfg.settings_env.items) |pair| {
+        if (pair.name.len == 0) continue;
+        if (env_mod.getenv(pair.name) != null) continue;
+        env_mod.setOverride(pair.name, pair.value) catch {};
+    }
+}
+
 /// cli-flags-23: apply `--autocompact <auto|N[k]>` as a process-wide
 /// override via `core/env.zig`'s in-process override map, so
 /// `autocompact_threshold.zig`'s existing `*FromEnv` readers pick it up
@@ -1105,6 +1135,25 @@ pub fn main(init: std.process.Init) !void {
     // Never fails startup: each migration logs-and-skips on error.
     @import("core/config_migrations.zig").runAll(allocator, cwd);
 
+    // `--settings <file-or-json>` is level 2 of the documented settings
+    // precedence stack -- above local, project and user, below managed. Every
+    // consumer of `settings_sources.sourceOrder()` reads that level with no
+    // flag path of its own, so installing the value here, before the first
+    // settings read, is what makes the flag reach any of them. Must precede
+    // `config_mod.load`, which is the first such read.
+    @import("core/settings_sources.zig").installFlagSource(opts.settings_path);
+
+    // `--setting-sources user,project,local` gated zcode's own TOML layers
+    // only, so a scope the operator left out still contributed its
+    // settings.json -- its env block, its permission rules, its hooks.
+    // Installing the selection here applies it to every settings.json read
+    // for the rest of the process.
+    @import("core/settings_sources.zig").installEnabledSources(if (opts.setting_sources) |s| .{
+        .user = s.user,
+        .project = s.project,
+        .local = s.local,
+    } else null);
+
     var loaded_cfg = config_mod.load(allocator, cwd, &opts) catch |err| {
         // FileTooBig / StreamTooLong (0.16's readFileAlloc(.limited(N))
         // error for an over-limit read): config_parse already emitted a
@@ -1157,6 +1206,11 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
     defer loaded_cfg.deinit(allocator);
+    // The settings `env` block configures this process too, not only the tools
+    // it spawns -- see `applySettingsEnvToProcess`. Applied straight after the
+    // load so every later reader (provider routing, custom headers, the
+    // credential helper, feature switches) sees the merged value.
+    applySettingsEnvToProcess(&loaded_cfg.config);
     loaded_cfg.config.validate() catch |err| {
         const stderr = std_io.stderrWriter();
         // Surface per-error hints that name the valid set. Before this,
@@ -3046,6 +3100,32 @@ const testing = std.testing;
 
 test "main module compiles and version is available" {
     try testing.expect(build_options.app_version.len > 0);
+}
+
+test "the settings env block reaches zcode's own process, without shadowing a real export" {
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    defer env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    try cfg.upsertSettingsEnv(allocator, "ZCODE_TEST_SETTINGS_ONLY", "from-settings");
+    try cfg.upsertSettingsEnv(allocator, "ZCODE_TEST_ALREADY_EXPORTED", "from-settings");
+
+    // Stand in for a real export: an override is what every `env.getenv`
+    // caller sees, so it is indistinguishable from one here.
+    try env_mod.setOverride("ZCODE_TEST_ALREADY_EXPORTED", "from-the-shell");
+
+    applySettingsEnvToProcess(&cfg);
+
+    // The block is documented to apply to "every session and its
+    // subprocesses"; zcode only ever wrote it into the spawn environment, so
+    // nothing inside the CLI -- the custom-headers reader, the credential
+    // helper, the provider routing -- could see it.
+    try testing.expectEqualStrings("from-settings", env_mod.getenv("ZCODE_TEST_SETTINGS_ONLY").?);
+    // An explicit export is the operator speaking now, and still wins.
+    try testing.expectEqualStrings("from-the-shell", env_mod.getenv("ZCODE_TEST_ALREADY_EXPORTED").?);
 }
 
 test "cli-headless-02: resume notices leave stdout to the NDJSON under every SDK transport" {

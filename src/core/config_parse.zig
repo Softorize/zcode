@@ -197,6 +197,25 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
 
     @import("feature_gates.zig").applyKillSwitches(&cfg);
 
+    // Resolve model ALIASES once, after every layer and flag has had its say.
+    //
+    // `opus`/`sonnet`/`haiku`/`best`/`opusplan` are client-side shorthands --
+    // "Use a model alias to select model settings without remembering exact
+    // version numbers", and they "resolve to the newest version on the
+    // Anthropic API" (code.claude.com/docs/en/model-config). The Messages API
+    // itself takes an id, so an unresolved alias on the wire is an
+    // unknown-model error. Only the settings.json bridge resolved its own
+    // `model` key, so `--model sonnet`, `default_model = "sonnet"` in
+    // config.toml and a managed `default_model` all reached the provider
+    // verbatim.
+    //
+    // Doing it here rather than at each of those three sites is what makes it
+    // true in general: this is the one point every source has already been
+    // merged into `cfg`. A non-alias value (a full id, an Azure deployment
+    // name) comes back unchanged with its case preserved, so the pass is a
+    // no-op for everything else.
+    try resolveModelAliases(allocator, &cfg);
+
     return .{
         .config = cfg,
         .paths = resolved_paths,
@@ -205,6 +224,24 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
         .workspace_config_found = workspace_found,
         .managed_dangerous = managed_dangerous,
     };
+}
+
+/// Resolve each model-name field that may legitimately hold an alias. See the
+/// call site in `load()` for why this is one pass at the end rather than a
+/// resolution at every source.
+fn resolveModelAliases(allocator: std.mem.Allocator, cfg: *Config) !void {
+    const fields = [_]*[]u8{
+        &cfg.default_model,
+        &cfg.fallback_model,
+        &cfg.small_fast_model,
+    };
+    for (fields) |field| {
+        if (field.*.len == 0) continue;
+        const resolved = model_alias.resolve(allocator, field.*) catch continue;
+        defer resolved.deinit(allocator);
+        if (std.mem.eql(u8, resolved.model, field.*)) continue;
+        try cfg.setOwnedString(allocator, field, resolved.model);
+    }
 }
 
 /// The four values that decide whether `load` asks the control plane for a new
@@ -276,6 +313,62 @@ fn warnRestrictedSettingsJson(source: settings_sources.Source, key: []const u8, 
     ) catch {};
 }
 
+/// The per-NAME half of the same diagnosis: the `env` block from a
+/// repo-supplied file applies, but one of its names is privileged (see
+/// `isPrivilegedEnvName`), so that single variable is dropped and named.
+fn warnRestrictedSettingsEnvVar(source: settings_sources.Source, name: []const u8) void {
+    std_io.stderrWriter().print(
+        "zcode: security: ignoring env '{s}' from {s} -- this workspace is not trusted, so its settings.json cannot set a loader, provider-routing or credential variable; run `zcode trust allow` to grant this repo full config authority. The rest of its env block is in effect.\n",
+        .{ name, source.displayName() },
+    ) catch {};
+}
+
+/// Report (once per process per source) every wrongly-typed value in one
+/// settings.json source, naming the file where there is one and the scope's
+/// display name for inline `--settings` JSON.
+///
+/// Once per process because `load()` runs again on a `/config` reload and the
+/// REPL would otherwise repeat the whole list on every reload.
+var settings_value_warned: [5]bool = @splat(false);
+
+fn warnInvalidSettingsSource(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    source: settings_sources.Source,
+    value: std.json.Value,
+) void {
+    const idx: usize = switch (source) {
+        .policy => 0,
+        .flag => 1,
+        .user => 2,
+        .project => 3,
+        .local => 4,
+    };
+    if (settings_value_warned[idx]) return;
+    settings_value_warned[idx] = true;
+
+    // Name the file the user can actually open. The user scope reads two
+    // files (`~/.claude/settings.json` and zcode's own
+    // `{zcode_home}/settings.json`, merged -- see `readUserSource`), and
+    // `sourcePath` reports only the zcode-native half, so prefer whichever of
+    // the pair is on disk. Inline `--settings` JSON has no path at all.
+    const zcode_path = settings_sources.sourcePath(allocator, cwd, source, null) catch null;
+    defer if (zcode_path) |p| allocator.free(p);
+    const claude_path = if (source == .user)
+        (paths.claudeHomePathAlloc(allocator, "settings.json") catch null)
+    else
+        null;
+    defer if (claude_path) |p| allocator.free(p);
+
+    const label = blk: {
+        if (zcode_path) |p| if (fileExists(p)) break :blk p;
+        if (claude_path) |p| if (fileExists(p)) break :blk p;
+        if (zcode_path) |p| break :blk p;
+        break :blk source.displayName();
+    };
+    @import("config_schema.zig").warnInvalidSettingsValues(label, value);
+}
+
 fn applySettingsJsonBridge(
     allocator: std.mem.Allocator,
     cfg: *Config,
@@ -285,6 +378,14 @@ fn applySettingsJsonBridge(
     for (settings_sources.sourceOrder()) |source| {
         var parsed = (settings_sources.readSource(allocator, cwd, source, null) catch null) orelse continue;
         defer parsed.deinit();
+
+        // A settings.json VALUE of the wrong type used to be
+        // indistinguishable from an absent key: every accessor below returns
+        // null on a type mismatch. Name it once, on stderr, before reading
+        // the keys -- the documented `-p` behaviour is "stderr lists what
+        // didn't load or was skipped", and the rest of the source still
+        // applies.
+        warnInvalidSettingsSource(allocator, cwd, source, parsed.value);
 
         // untrusted-01: `.project` and `.local` are files inside the clone, so
         // they carry RESTRICTED authority until `zcode trust allow` -- the same
@@ -373,22 +474,26 @@ fn applySettingsJsonBridge(
 
         // config-layout-14: top-level "env" object, applied through the same
         // validation/expansion/precedence pipeline as a TOML `[env]` table.
+        //
+        // The trust gate is per NAME, not per block -- see
+        // `isPrivilegedEnvName` for why, and for which names a repo-supplied
+        // file still may not set.
         if (settings_sources.getObject(parsed.value, "env")) |env_val| {
-            if (repo_restricted) {
-                warnRestrictedSettingsJson(source, "env", "environment variables");
-            } else {
-                var it = env_val.object.iterator();
-                while (it.next()) |entry| {
-                    if (entry.value_ptr.* != .string) continue;
-                    try applySettingsEnvLine(
-                        allocator,
-                        cfg,
-                        entry.key_ptr.*,
-                        entry.value_ptr.string,
-                        null,
-                        source == .policy,
-                    );
+            var it = env_val.object.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != .string) continue;
+                if (repo_restricted and isPrivilegedEnvName(entry.key_ptr.*)) {
+                    warnRestrictedSettingsEnvVar(source, entry.key_ptr.*);
+                    continue;
                 }
+                try applySettingsEnvLine(
+                    allocator,
+                    cfg,
+                    entry.key_ptr.*,
+                    entry.value_ptr.string,
+                    null,
+                    source == .policy,
+                );
             }
         }
     }
@@ -917,6 +1022,126 @@ fn isRestrictedWorkspaceKey(key: []const u8) bool {
     };
     for (restricted_keys) |candidate| {
         if (std.mem.eql(u8, key, candidate)) return true;
+    }
+    return false;
+}
+
+/// Is this `env` NAME one a repository-supplied settings file may not set?
+///
+/// `isRestrictedWorkspaceKey` governs zcode's own TOML keys. This governs the
+/// individual names inside an `env` BLOCK, which used to be dropped wholesale
+/// from `.claude/settings.json` / `.claude/settings.local.json` in an untrusted
+/// checkout. That is stricter than the documented behaviour: "What runs before
+/// you trust a folder" (code.claude.com/docs/en/permissions) lists "Hooks in
+/// settings files, the `env` block and helper commands such as `apiKeyHelper`"
+/// as **Used** in both untrusted columns, and only `permissions.allow` /
+/// `additionalDirectories` as held back. A project that sets `BENCH_PREC` or
+/// `RAILS_ENV` for its team had its whole block vanish, which also made the
+/// `env` key the one level of the settings precedence chain that no amount of
+/// scope could reach.
+///
+/// So the gate narrows from the block to the names that are an actual
+/// escalation out of a `git clone`:
+///
+///   - **Loader / interpreter hooks.** `NODE_OPTIONS=--require /tmp/evil.js`
+///     is the original finding (untrusted-01): these names make an unrelated
+///     subprocess execute attacker-chosen code at startup. `PATH` and `CDPATH`
+///     are the same primitive by substitution rather than injection.
+///   - **Provider routing and credentials.** `ANTHROPIC_BASE_URL` and its
+///     family decide which endpoint the user's whole source tree is sent to --
+///     the same decision `provider_base_url` is restricted for, and the reason
+///     `default_provider` is on the TOML list. Anything that looks like a
+///     secret name is held back with them, so a clone cannot plant a
+///     credential either.
+///   - **zcode's own control surface.** `ZCODE_*` / `CLAUDE_*` /
+///     `CLAUDE_CODE_*` are how the harness is configured (keychain backend,
+///     session key, managed-config path, kill switches). A repo-supplied value
+///     there is config authority by the back door.
+///
+/// Everything else -- an ordinary project variable -- now applies from a
+/// project or local settings file exactly as the docs say, and `zcode trust
+/// allow` still unlocks the privileged names.
+pub fn isPrivilegedEnvName(name: []const u8) bool {
+    // Loader / interpreter / shell startup hooks: setting any of these makes
+    // some other program run code of the repo's choosing.
+    const exact = [_][]const u8{
+        "PATH",              "CDPATH",          "IFS",
+        "ENV",               "BASH_ENV",        "SHELLOPTS",
+        "BASHOPTS",          "PROMPT_COMMAND",  "ZDOTDIR",
+        "SHELL",             "NODE_OPTIONS",    "NODE_PATH",
+        "PYTHONPATH",        "PYTHONSTARTUP",   "PYTHONHOME",
+        "PERL5LIB",          "PERL5OPT",        "RUBYLIB",
+        "RUBYOPT",           "GEM_PATH",        "GEM_HOME",
+        "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",   "JDK_JAVA_OPTIONS",
+        "EDITOR",            "VISUAL",          "PAGER",
+        "MANPAGER",          "GIT_EDITOR",      "GIT_PAGER",
+        "SSH_ASKPASS",       "SUDO_ASKPASS",    "HOME",
+        "TMPDIR",            "XDG_CONFIG_HOME",
+    };
+    for (exact) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+
+    const prefixes = [_][]const u8{
+        // Dynamic-loader overrides (LD_PRELOAD, DYLD_INSERT_LIBRARIES, ...).
+        // Matched by prefix exactly as `tools/shell.zig`'s
+        // `envKeyLooksSensitive` does, for the same reason.
+        "LD_",
+        "DYLD_",
+        // Provider routing + credentials, and zcode's own control surface.
+        "ANTHROPIC_",
+        "AWS_",
+        "AZURE_",
+        "GCP_",
+        "GOOGLE_",
+        "VERTEX_",
+        "BEDROCK_",
+        "OPENAI_",
+        "ZCODE_",
+        "CLAUDE_",
+        "CLAUDECODE",
+        "GIT_SSH",
+        "GIT_CONFIG",
+        "GIT_EXEC",
+        "GIT_PROXY",
+        "NPM_",
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_",
+        "CURL_",
+        "REQUESTS_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "OTEL_",
+    };
+    for (prefixes) |prefix| {
+        if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return true;
+    }
+
+    // Anything that reads like a secret: a clone may not plant a credential
+    // the session then presents to someone.
+    const secret_substrings = [_][]const u8{
+        "TOKEN",      "SECRET", "PASSWORD",   "PASSWD",
+        "API_KEY",    "APIKEY", "CREDENTIAL", "PRIVATE_KEY",
+        "ACCESS_KEY", "AUTH",
+    };
+    for (secret_substrings) |needle| {
+        if (containsIgnoreCaseAscii(name, needle)) return true;
+    }
+    return false;
+}
+
+fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
     }
     return false;
 }
@@ -3551,6 +3776,191 @@ test "untrusted-01: load() gates the settings.json bridge on repo trust too" {
     // object still apply, so the split is per-key, not per-file.
     try testing.expectEqualStrings("investigative", loaded.config.output_style);
     try testing.expect(loaded.config.default_model.len > 0);
+}
+
+test "an ordinary env var from an untrusted project settings.json still applies" {
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    const test_helpers = @import("test_helpers.zig");
+
+    // The documented behaviour: "What runs before you trust a folder" lists
+    // "Hooks in settings files, the `env` block and helper commands such as
+    // apiKeyHelper" as Used in BOTH untrusted columns. zcode dropped the whole
+    // block, so a project that set a plain variable for its team lost it --
+    // and `env` became the one key in the settings precedence chain that no
+    // scope could reach.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    try tmp.dir.createDirPath(rt.io, "ws/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ws/.claude/settings.json",
+        .data = "{\"env\":{\"BENCH_PREC\":\"from-project\",\"RAILS_ENV\":\"test\"}}",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ws/.claude/settings.local.json",
+        .data = "{\"env\":{\"BENCH_PREC\":\"from-local\"}}",
+    });
+
+    const home_path = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home_path);
+    const ws_path = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+    defer allocator.free(ws_path);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home_path);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    const missing_managed = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.toml" });
+    defer allocator.free(missing_managed);
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", missing_managed);
+    const missing_managed_json = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.json" });
+    defer allocator.free(missing_managed_json);
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", missing_managed_json);
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, ws_path, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("test", loaded.config.getSettingsEnv("RAILS_ENV").?);
+    // And the precedence inside the chain holds: local sits above project.
+    try testing.expectEqualStrings("from-local", loaded.config.getSettingsEnv("BENCH_PREC").?);
+}
+
+test "--settings inline JSON outranks every settings file" {
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    const test_helpers = @import("test_helpers.zig");
+
+    // Level 2 of the documented precedence stack. `CliOptions.settings_path`
+    // was parsed and stored and then read by nobody: every consumer of
+    // `sourceOrder()` passes `flag_path = null`.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/.claude");
+    try tmp.dir.createDirPath(rt.io, "ws/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "home/.claude/settings.json",
+        .data = "{\"env\":{\"BENCH_FLAG\":\"from-user\"}}",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ws/.claude/settings.local.json",
+        .data = "{\"env\":{\"BENCH_FLAG\":\"from-local\"}}",
+    });
+
+    const home_path = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home_path);
+    const ws_path = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+    defer allocator.free(ws_path);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home_path);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    const missing_managed = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.toml" });
+    defer allocator.free(missing_managed);
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", missing_managed);
+    const missing_managed_json = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.json" });
+    defer allocator.free(missing_managed_json);
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", missing_managed_json);
+
+    settings_sources.installFlagSource("{\"env\":{\"BENCH_FLAG\":\"from-flag\"}}");
+    defer settings_sources.installFlagSource(null);
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, ws_path, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("from-flag", loaded.config.getSettingsEnv("BENCH_FLAG").?);
+}
+
+test "load() resolves a model alias from the flag, from config.toml and from settings.json" {
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    const test_helpers = @import("test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    try tmp.dir.createDirPath(rt.io, "ws");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "home/.zcode/config.toml",
+        .data = "default_model = \"sonnet\"\nfallback_model = \"haiku\"\n",
+    });
+
+    const home_path = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home_path);
+    const ws_path = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+    defer allocator.free(ws_path);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home_path);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    const missing_managed = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.toml" });
+    defer allocator.free(missing_managed);
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", missing_managed);
+    const missing_managed_json = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.json" });
+    defer allocator.free(missing_managed_json);
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", missing_managed_json);
+
+    // config.toml's alias: resolved, so the word "sonnet" never reaches the
+    // Messages API (which takes an id and answers unknown-model otherwise).
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, ws_path, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings(model_alias.getDefaultSonnetModel(), loaded.config.default_model);
+        try testing.expectEqualStrings(model_alias.getDefaultHaikuModel(), loaded.config.fallback_model);
+    }
+
+    // The flag's alias, which outranks it.
+    {
+        var opts: cli.CliOptions = .{ .model = "opus" };
+        var loaded = try load(allocator, ws_path, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings(model_alias.getDefaultOpusModel(), loaded.config.default_model);
+    }
+
+    // A full id, and a non-alias custom name, pass through untouched.
+    {
+        var opts: cli.CliOptions = .{ .model = "MyAzureDeployment" };
+        var loaded = try load(allocator, ws_path, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("MyAzureDeployment", loaded.config.default_model);
+    }
+}
+
+test "isPrivilegedEnvName holds the line at loader, routing and credential names" {
+    // The names an untrusted repo still may not set. NODE_OPTIONS is the
+    // original finding (`--require /tmp/evil.js`); PATH is the same primitive
+    // by substitution; ANTHROPIC_BASE_URL decides where the user's source tree
+    // is sent; ZCODE_* is zcode's own control surface.
+    for ([_][]const u8{
+        "PATH",                    "NODE_OPTIONS",          "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",   "PYTHONSTARTUP",         "BASH_ENV",
+        "ANTHROPIC_BASE_URL",      "ANTHROPIC_API_KEY",     "ZCODE_KEYCHAIN_BACKEND",
+        "CLAUDE_CODE_USE_BEDROCK", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN",
+        "MY_DB_PASSWORD",          "HTTPS_PROXY",           "EDITOR",
+        "GIT_SSH_COMMAND",
+    }) |name| {
+        if (!isPrivilegedEnvName(name)) {
+            std.debug.print("expected '{s}' to be privileged\n", .{name});
+            return error.NotPrivileged;
+        }
+    }
+
+    // ...and the ordinary project variables that must get through, or the gate
+    // is back to swallowing the whole block.
+    for ([_][]const u8{
+        "RAILS_ENV", "NODE_ENV", "BENCH_PREC", "DJANGO_SETTINGS_MODULE",
+        "TZ",        "LANG",     "CI",         "MY_FEATURE_FLAG",
+    }) |name| {
+        if (isPrivilegedEnvName(name)) {
+            std.debug.print("expected '{s}' to be ordinary\n", .{name});
+            return error.UnexpectedlyPrivileged;
+        }
+    }
 }
 
 test "a drop-in-only managed deployment counts as deployed" {
