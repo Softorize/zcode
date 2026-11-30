@@ -1,0 +1,85 @@
+{
+  "id": "bash-output-max-chars-setting-ignores-the-env-var",
+  "category": "settings-config",
+  "title": "bashOutputMaxChars makes Claude Code ignore BASH_MAX_OUTPUT_LENGTH",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#timeout-and-output-limits",
+  "notes": "\"To change how much of a valid result Claude receives inline, set the bashOutputMaxChars setting instead, up to 128,000 characters. It sizes the inline ceiling and the read-back window together, and Claude Code then ignores BASH_MAX_OUTPUT_LENGTH.\" Same command and the same tiny variable as bash-max-output-length-env-shrinks-the-window; the setting has to win, so the tail number must arrive after all.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "bashOutputMaxChars": 60000,
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Dump the table.",
+    "env": {
+      "BASH_MAX_OUTPUT_LENGTH": "500"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_outmax_1",
+            "name": "Bash",
+            "input": {
+              "command": "seq 300001 302000",
+              "description": "Dump the table"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That was the whole table.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "300002",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "301990",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "id": "add-dir-does-not-load-its-claude-md",
+  "category": "memory-instructions",
+  "title": "--add-dir grants file access without loading that directory's CLAUDE.md",
+  "doc_url": "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration",
+  "notes": "The --add-dir entry: \"Grants file access; Claude Code doesn't discover most .claude/ configuration from these directories.\" The added directory holds a CLAUDE.md carrying the scenario's own marker, which therefore must not reach the request, while the project's own CLAUDE.md marker must -- so the scenario separates 'loaded nothing' from 'loaded the wrong thing'.",
+  "setup": {
+    "git_init": true,
+    "instructions": "Project codename: BENCH-PROJECT-MARKER-2A9.",
+    "files": {
+      "{TMPDIR}/extra-dir/CLAUDE.md": "Extra codename: BENCH-ADDDIR-MARKER-5B21.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--add-dir",
+      "{TMPDIR}/extra-dir"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-PROJECT-MARKER-2A9",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-ADDDIR-MARKER-5B21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

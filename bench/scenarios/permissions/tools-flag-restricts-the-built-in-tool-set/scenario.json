@@ -1,0 +1,67 @@
+{
+  "id": "tools-flag-restricts-the-built-in-tool-set",
+  "category": "permissions",
+  "title": "--tools narrows the built-in tools advertised to the model",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "--tools is documented as \"Restrict which built-in tools Claude can use. Use \\\"\\\" to disable all, \\\"default\\\" for the default set, or tool names like \\\"Bash,Edit,Read\\\".\" The assertion is on tool NAMES in the request the CLI sent, which is structure, not prose: Read and Write must be offered and Bash and Edit must not.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--tools",
+      "Read,Write"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Write"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Bash",
+        "Edit"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

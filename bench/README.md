@@ -73,15 +73,32 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 195 / 197 = 99%** (zcode 0.12.74, reference `claude` 2.1.332).
-Round 1 of the parity loop took this from 70. The two remaining failures are
-deliberate divergences where zcode fails closed and the reference does not —
-`pretooluse-exit2-blocks-bash` (a hook declared in a project-scope
-`settings.json` does not run in an untrusted workspace) and
-`mcp-project-config-loads` (a project-scope `.mcp.json`'s servers are not
-spawned in one). Both need a workspace-trust product decision rather than a
-fix; see the 0.12.74 section of `CHANGELOG.md`. Do not "fix" either by
-loosening the check.
+**Current score: 210 / 221 = 95%** (zcode 0.12.74, reference `claude` 2.1.333).
+Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
+added 24 scenarios for documented behaviour nothing covered, which is why the
+denominator moved and the percentage fell — the new scenarios are findings, not
+regressions.
+
+Two of the eleven failures are deliberate divergences where zcode fails closed
+and the reference does not: `pretooluse-exit2-blocks-bash` (a hook declared in a
+project-scope `settings.json` does not run in an untrusted workspace) and
+`mcp-project-config-loads` (a project-scope `.mcp.json`'s servers are not spawned
+in one). Both need a workspace-trust product decision rather than a fix; see the
+0.12.74 section of `CHANGELOG.md`. Do not "fix" either by loosening the check.
+
+The other nine are open gaps, each failing against a reference that passes:
+
+| scenario | zcode today |
+| --- | --- |
+| `bare-mode-skips-claude-md` | `--bare` still sends the project `CLAUDE.md` |
+| `bare-mode-does-not-run-a-user-hook` | `--bare` still runs a user-scope `PreToolUse` hook |
+| `disallowed-tools-star-removes-every-tool` | `--disallowedTools "*"` leaves the whole tool set advertised |
+| `read-deny-rule-blocks-grep` | a `Read(...)` deny rule does not cover `Grep` on that path |
+| `disable-bypass-permissions-mode-refuses-the-mode` | `permissions.disableBypassPermissionsMode` does not stop `--permission-mode bypassPermissions` |
+| `bash-output-max-chars-setting-ignores-the-env-var` | `bashOutputMaxChars` does not outrank `BASH_MAX_OUTPUT_LENGTH` |
+| `bash-maintain-project-working-dir-env-resets-cwd` | `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` is not honoured |
+| `api-retry-event-announces-the-retry` | no `system`/`api_retry` event before a retry |
+| `plugin-dir-missing-path-reported-not-fatal` | no `plugin_errors` in the `system`/`init` event |
 
 ### The ratchet
 

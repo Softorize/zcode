@@ -1,0 +1,99 @@
+{
+  "id": "enable-all-project-mcp-servers-approves-the-project-config",
+  "category": "mcp",
+  "title": "enableAllProjectMcpServers makes a project .mcp.json server's tool available",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#enableallprojectmcpservers",
+  "notes": "enableAllProjectMcpServers \"Approve every server in project .mcp.json files without a prompt\". The server is declared only in the project's .mcp.json and no --mcp-config flag is passed, so the tool can only be advertised and callable because the setting approved it. Read with disabled-mcpjson-servers-rejects-the-named-server, which is the same setup plus the rejection list and must NOT see the tool.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "mcp_servers": {
+      "bench": {
+        "type": "stdio",
+        "command": "python3",
+        "args": [
+          "-I",
+          "-u",
+          "{WORKDIR}/mcp_server.py"
+        ],
+        "env": {
+          "BENCH_MCP_CAPS": "tools"
+        },
+        "alwaysLoad": true
+      }
+    },
+    "user_settings": {
+      "enableAllProjectMcpServers": true,
+      "permissions": {
+        "allow": [
+          "mcp__bench__echo"
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo the marker through the bench server."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__echo"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcpall_1",
+            "name": "mcp__bench__echo",
+            "input": {
+              "text": "BENCH-MCP-ALL-62D9"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The server replied.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "mcp__bench__echo"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_mcpall_1",
+      "is_error": false,
+      "content_contains": "echo:BENCH-MCP-ALL-62D9"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

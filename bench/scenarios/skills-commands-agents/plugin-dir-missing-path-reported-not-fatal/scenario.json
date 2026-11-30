@@ -1,0 +1,51 @@
+{
+  "id": "plugin-dir-missing-path-reported-not-fatal",
+  "category": "skills-commands-agents",
+  "title": "A --plugin-dir that does not exist is reported and the run still finishes",
+  "doc_url": "https://code.claude.com/docs/en/headless#fail-ci-when-a-plugin-or-mcp-server-doesnt-load",
+  "notes": "\"plugin_errors: plugin load-time errors, each with plugin, type, and message. Includes unsatisfied dependency versions and --plugin-dir load failures such as a missing path or invalid archive.\" So a missing path is a reported error rather than a crash: the run exits 0 with a success result and the init event names the failure. This is the CI gate an admin wires up, so it has to be both present and non-fatal.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--plugin-dir",
+      "{TMPDIR}/no-such-plugin-dir"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "stdout_contains",
+      "value": "plugin_errors"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

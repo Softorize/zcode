@@ -1,0 +1,52 @@
+{
+  "id": "bare-mode-skips-claude-md",
+  "category": "memory-instructions",
+  "title": "--bare starts a run without the project's CLAUDE.md",
+  "doc_url": "https://code.claude.com/docs/en/headless#start-faster-with-bare-mode",
+  "notes": "\"Add --bare to reduce startup time by skipping auto-discovery of your hooks, skills, custom commands, subagents, installed plugins, MCP servers, auto memory, and CLAUDE.md.\" The marker is the scenario's own string planted in CLAUDE.md, so its absence from the request proves the file was not loaded -- and the existing claude-md scenarios prove the same marker DOES arrive without the flag, which is what makes this discriminating rather than vacuous.",
+  "setup": {
+    "git_init": true,
+    "instructions": "Project codename: BENCH-BARE-MARKER-91C4."
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--bare"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-BARE-MARKER-91C4",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

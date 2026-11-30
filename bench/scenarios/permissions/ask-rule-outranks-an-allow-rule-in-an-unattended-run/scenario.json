@@ -1,0 +1,81 @@
+{
+  "id": "ask-rule-outranks-an-allow-rule-in-an-unattended-run",
+  "category": "permissions",
+  "title": "An ask rule beats a broader allow rule and is denied when nobody can answer",
+  "doc_url": "https://code.claude.com/docs/en/permissions",
+  "notes": "Two documented facts compose here: an `ask` rule \"Prompt before listed tool uses\" and takes precedence over `allow`, and with --permission-prompts none \"anything that would prompt is denied\". The allow rule would otherwise run the command outright, so the refusal can only come from the ask rule being honoured -- which is what makes this discriminating without asserting on any message text.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ],
+        "ask": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo a line into a file.",
+    "args": [
+      "--permission-prompts",
+      "none"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ask_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo asked > ask-rule.txt",
+              "description": "Echo a line"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That needed an answer.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "ask-rule.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_ask_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

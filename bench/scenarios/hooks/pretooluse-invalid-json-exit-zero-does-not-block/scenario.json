@@ -1,0 +1,99 @@
+{
+  "id": "pretooluse-invalid-json-exit-zero-does-not-block",
+  "category": "hooks",
+  "title": "A PreToolUse hook whose stdout is not JSON and exits 0 does not block",
+  "doc_url": "https://code.claude.com/docs/en/hooks#hook-output",
+  "notes": "The exit-code table's \"Invalid JSON or fails schema\" row, exit 0 column: \"Non-blocking error\". A non-blocking error must not stop the tool call, so the file has to appear and the run has to finish successfully. A CLI that fails closed on unparseable hook output fails here; one that fails open on exit 2 fails pretooluse-exit2-outranks-its-own-allow-decision.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Write",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf 'this is not json at all\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create nonjson-hook.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nonjson_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/nonjson-hook.txt",
+              "content": "went through\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "file_equals",
+      "path": "nonjson-hook.txt",
+      "value": "went through\n"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_nonjson_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

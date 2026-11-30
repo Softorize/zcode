@@ -1,12 +1,20 @@
 {
   "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing.",
-  "reference_version": "2.1.332",
+  "reference_version": "2.1.333",
   "scenarios": {
     "accept-edits-mode-writes-file": {
       "category": "permissions",
       "status": "pass"
     },
+    "add-dir-does-not-load-its-claude-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "add-dir-flag-extends-working-dirs": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "additional-directories-setting-extends-file-access": {
       "category": "permissions",
       "status": "pass"
     },
@@ -42,12 +50,32 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "api-retry-event-announces-the-retry": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
     "apikeyhelper-command-supplies-the-credential": {
       "category": "settings-config",
       "status": "pass"
     },
     "append-system-prompt-flag": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "ask-rule-outranks-an-allow-rule-in-an-unattended-run": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "bare-mode-does-not-run-a-user-hook": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "bare-mode-skips-claude-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "bare-mode-still-applies-a-deny-rule": {
+      "category": "permissions",
       "status": "pass"
     },
     "bash-background-does-not-block": {
@@ -98,8 +126,20 @@
       "category": "bash-tool",
       "status": "pass"
     },
+    "bash-maintain-project-working-dir-env-resets-cwd": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-max-output-length-env-shrinks-the-window": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "bash-nonzero-exit-is-error": {
       "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-output-max-chars-setting-ignores-the-env-var": {
+      "category": "settings-config",
       "status": "pass"
     },
     "bash-quotes-and-separators-survive": {
@@ -182,8 +222,24 @@
       "category": "permissions",
       "status": "pass"
     },
+    "default-mode-accept-edits-from-settings-writes-a-file": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "deny-rule-blocks-bash": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "disable-all-hooks-setting-stops-a-blocking-hook": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-bypass-permissions-mode-refuses-the-mode": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "disabled-mcpjson-servers-rejects-the-named-server": {
+      "category": "mcp",
       "status": "pass"
     },
     "disallowed-tools-bare-name-removes-tool": {
@@ -191,6 +247,10 @@
       "status": "pass"
     },
     "disallowed-tools-beats-allowed-tools": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "disallowed-tools-star-removes-every-tool": {
       "category": "permissions",
       "status": "pass"
     },
@@ -224,6 +284,10 @@
     },
     "edit-unread-file-refused": {
       "category": "file-tools",
+      "status": "pass"
+    },
+    "enable-all-project-mcp-servers-approves-the-project-config": {
+      "category": "mcp",
       "status": "pass"
     },
     "env-block-adds-custom-request-header": {
@@ -470,6 +534,10 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "opus-alias-resolves-to-pinned-model-env": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "output-style-instructions-sent": {
       "category": "memory-instructions",
       "status": "pass"
@@ -490,8 +558,16 @@
       "category": "permissions",
       "status": "pass"
     },
+    "permission-prompts-none-denies-and-records-it": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "plan-mode-blocks-file-write": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "plugin-dir-missing-path-reported-not-fatal": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "plugin-dir-skill-namespaced": {
@@ -519,6 +595,14 @@
       "status": "pass"
     },
     "pretooluse-exit2-blocks-bash": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-exit2-outranks-its-own-allow-decision": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-invalid-json-exit-zero-does-not-block": {
       "category": "hooks",
       "status": "pass"
     },
@@ -560,6 +644,10 @@
     },
     "read-binary-extension-refused": {
       "category": "file-tools",
+      "status": "pass"
+    },
+    "read-deny-rule-blocks-grep": {
+      "category": "search-tools",
       "status": "pass"
     },
     "read-deny-rule-blocks-read": {
@@ -639,6 +727,10 @@
       "status": "pass"
     },
     "sessionstart-additional-context": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionstart-resume-matcher-stays-quiet-at-startup": {
       "category": "hooks",
       "status": "pass"
     },
@@ -736,6 +828,10 @@
     },
     "tool-result-pairs-with-tool-use": {
       "category": "api-protocol",
+      "status": "pass"
+    },
+    "tools-flag-restricts-the-built-in-tool-set": {
+      "category": "permissions",
       "status": "pass"
     },
     "transcript-jsonl-named-after-the-session-id": {

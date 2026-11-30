@@ -1,0 +1,81 @@
+{
+  "id": "sessionstart-resume-matcher-stays-quiet-at-startup",
+  "category": "hooks",
+  "title": "Only the matching SessionStart matcher runs on a fresh run",
+  "doc_url": "https://code.claude.com/docs/en/hooks#sessionstart",
+  "notes": "SessionStart's matcher values are documented as startup, resume, clear, compact and fork. A fresh non-interactive run is a startup, so the startup entry has to fire and the resume entry must not. A CLI that ignores SessionStart matchers runs both and leaves resume.log behind.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "matcher": "startup",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/startup.sh"
+              }
+            ]
+          },
+          {
+            "matcher": "resume",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/resume.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "startup.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/startup.log\"\nexit 0\n"
+      },
+      "resume.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/resume.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "startup.log",
+      "contains": "SessionStart"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "resume.log"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

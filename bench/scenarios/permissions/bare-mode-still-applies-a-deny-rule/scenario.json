@@ -1,0 +1,80 @@
+{
+  "id": "bare-mode-still-applies-a-deny-rule",
+  "category": "permissions",
+  "title": "--bare keeps the permission rules from the settings files",
+  "doc_url": "https://code.claude.com/docs/en/headless#start-faster-with-bare-mode",
+  "notes": "\"In bare mode, Claude Code still reads settings files and their permission rules.\" The allow rule would let the command run and the deny rule has to outrank it, so the discriminator is a refusal with the file absent -- a CLI that treats --bare as 'skip the settings files' would create bare-denied.txt instead.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ],
+        "deny": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo a line into a file.",
+    "args": [
+      "--bare"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bare_deny_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo denied > bare-denied.txt",
+              "description": "Echo a line"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That was refused.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "bare-denied.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_bare_deny_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

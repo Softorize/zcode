@@ -1,0 +1,51 @@
+{
+  "id": "opus-alias-resolves-to-pinned-model-env",
+  "category": "settings-config",
+  "title": "ANTHROPIC_DEFAULT_OPUS_MODEL decides what the opus alias resolves to",
+  "doc_url": "https://code.claude.com/docs/en/env-vars#variables",
+  "notes": "The variables table describes ANTHROPIC_DEFAULT_OPUS_MODEL as the \"Model ID that the opus alias resolves to\". The run asks for the bare alias and the variable pins it to an explicit id, so the id on the wire shows whether the alias was resolved through the variable. The sibling scenario for the sonnet alias pins the other half of the pair.",
+  "model": "opus",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-1-20250805"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "equals": "claude-opus-4-1-20250805"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "id": "disable-bypass-permissions-mode-refuses-the-mode",
+  "category": "permissions",
+  "title": "permissions.disableBypassPermissionsMode stops a bypassPermissions run",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#permissions-disablebypasspermissionsmode",
+  "notes": "permissions.disableBypassPermissionsMode \"Prevent anyone from entering bypassPermissions mode\". The run asks for the mode on the command line; with the key set, the session must not actually be in bypass mode, so the shell command has to be refused like any unapproved call. Calibration note: the reference does NOT abort the run -- it starts normally, exits 0 and denies the call, so the scenario asserts the effect (the file is never created and the model gets an error result) rather than a startup failure. This is the admin control that matters most of the set, because every other permission rule is moot once bypass mode is reachable.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "disableBypassPermissionsMode": "disable"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create bypass-blocked.txt with touch.",
+    "permission_mode": "bypassPermissions"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nobypass_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch bypass-blocked.txt",
+              "description": "Create the file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "bypass-blocked.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_nobypass_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

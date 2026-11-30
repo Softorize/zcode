@@ -1,0 +1,73 @@
+{
+  "id": "default-mode-accept-edits-from-settings-writes-a-file",
+  "category": "permissions",
+  "title": "permissions.defaultMode acceptEdits in settings lets a Write through",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#permissions-defaultmode",
+  "notes": "permissions.defaultMode \"Set the default permission mode for new sessions\", and --permission-mode \"Overrides defaultMode from settings files\". No flag is passed here, so the write can only succeed if the settings key chose the mode. accept-edits-mode-writes-file pins the flag form; this one pins the settings form, which is what a daily user actually configures.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "defaultMode": "acceptEdits"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create settings-mode.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_defmode_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/settings-mode.txt",
+              "content": "default mode\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_equals",
+      "path": "settings-mode.txt",
+      "value": "default mode\n"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_defmode_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

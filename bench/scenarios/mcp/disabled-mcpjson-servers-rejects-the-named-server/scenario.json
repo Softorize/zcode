@@ -1,0 +1,82 @@
+{
+  "id": "disabled-mcpjson-servers-rejects-the-named-server",
+  "category": "mcp",
+  "title": "disabledMcpjsonServers keeps a named project server out of the session",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#disabledmcpjsonservers",
+  "notes": "disabledMcpjsonServers \"Reject specific servers from a project's .mcp.json\". The setup is identical to enable-all-project-mcp-servers-approves-the-project-config -- blanket approval and an allow rule for the tool -- plus the rejection list, so the only reason the tool can be missing is that the rejection outranks the approval. A CLI that applies the lists in the other order advertises the tool and fails.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "mcp_servers": {
+      "bench": {
+        "type": "stdio",
+        "command": "python3",
+        "args": [
+          "-I",
+          "-u",
+          "{WORKDIR}/mcp_server.py"
+        ],
+        "env": {
+          "BENCH_MCP_CAPS": "tools"
+        },
+        "alwaysLoad": true
+      }
+    },
+    "user_settings": {
+      "enableAllProjectMcpServers": true,
+      "disabledMcpjsonServers": [
+        "bench"
+      ],
+      "permissions": {
+        "allow": [
+          "mcp__bench__echo"
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "mcp__bench__echo"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}
