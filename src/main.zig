@@ -659,6 +659,12 @@ fn loadCliMcpConfig(
         };
 
         const result = try mcp_config.parseMcpJson(allocator, bytes, .local, true);
+        // Stamp the provenance the startup-connect policy reads: these are
+        // the servers THIS invocation asked for, which is what "when you pass
+        // `--mcp-config` with `-p`, Claude Code waits for still-pending
+        // servers before running the first turn" is about. A server merely
+        // configured on disk is not waited for unless it says `alwaysLoad`.
+        for (result.servers) |*s| s.from_cli_flag = true;
         if (result.errors.len > 0) {
             mcp_config.renderValidationErrors(std_io.stderrWriter(), result.errors) catch {};
         }

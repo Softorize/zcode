@@ -204,6 +204,16 @@ pub const ServerConfig = struct {
     disabled: bool = false,
     plugin_source: ?[]u8 = null,
 
+    /// True when THIS invocation supplied the entry via `--mcp-config`, as
+    /// opposed to finding it in a file on disk. Not a scope (CLI entries join
+    /// the `local` scope for precedence, so the scope field cannot carry it),
+    /// but the distinction the startup-connect policy turns on: the "waits
+    /// for still-pending servers before running the first turn" behaviour is
+    /// documented for `--mcp-config` with `-p`, not for every server the user
+    /// happens to have configured. Set by the `--mcp-config` loader; false
+    /// for every parsed-from-disk scope.
+    from_cli_flag: bool = false,
+
     /// `alwaysLoad`: whether this server's tools load into the model's tool
     /// set upfront rather than behind tool search. Documented effect:
     /// "Setting `alwaysLoad: true` also makes startup wait for the server's

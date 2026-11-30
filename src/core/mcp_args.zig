@@ -40,9 +40,16 @@ pub fn looksLikeJsonDocument(text: []const u8) bool {
 ///
 /// Resolution order:
 ///   1. `args` is already a JSON document -> use it as-is.
-///   2. A `payload` / `arguments` / `input` key holding a JSON document ->
-///      use that (the explicit `mcp_invoke payload=<json>` shape).
+///   2. A `payload` / `arguments` / `input` key holding a JSON document, AND
+///      a key the tool's own schema does NOT declare as a property -> use
+///      that (the explicit `mcp_invoke payload=<json>` escape hatch).
 ///   3. Otherwise rebuild from `input_schema`'s declared properties.
+///
+/// Step 2's schema check is load-bearing: `input` and `arguments` are
+/// ordinary MCP property names, and a tool declaring one of them would
+/// otherwise have its WHOLE argument object replaced by that single value,
+/// silently dropping every sibling the model supplied -- the exact failure
+/// this module exists to fix, just one level further in.
 ///
 /// Caller owns the result.
 pub fn buildArgumentsJson(
@@ -52,22 +59,37 @@ pub fn buildArgumentsJson(
 ) !?[]u8 {
     if (looksLikeJsonDocument(args)) return try allocator.dupe(u8, std.mem.trim(u8, args, " \t\r\n"));
 
+    // Parsed BEFORE the wrapper-key shortcut so the shortcut can tell a
+    // wrapper from a property the tool genuinely declares. A schema we cannot
+    // read leaves `props_val` null, and then every wrapper key counts as
+    // undeclared -- the old behaviour, which is the only one available when
+    // the tool never told us its shape.
+    var parsed: ?std.json.Parsed(std.json.Value) =
+        parse_helpers.parseJsonBounded(std.json.Value, allocator, input_schema) catch null;
+    defer if (parsed) |*p| p.deinit();
+    const props_val: ?std.json.Value = blk: {
+        const p = parsed orelse break :blk null;
+        if (p.value != .object) break :blk null;
+        const props = p.value.object.get("properties") orelse break :blk null;
+        if (props != .object) break :blk null;
+        break :blk props;
+    };
+
     for ([_][]const u8{ "payload", "arguments", "input" }) |key| {
+        if (props_val) |props| {
+            if (props.object.get(key) != null) continue;
+        }
         const raw = arg_parse.getArg(args, key) orelse continue;
         if (looksLikeJsonDocument(raw)) return try allocator.dupe(u8, std.mem.trim(u8, raw, " \t\r\n"));
     }
 
-    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, input_schema) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const props_val = parsed.value.object.get("properties") orelse return null;
-    if (props_val != .object) return null;
+    const props = props_val orelse return null;
 
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
     try out.append('{');
     var wrote: usize = 0;
-    var it = props_val.object.iterator();
+    var it = props.object.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
         const value = arg_parse.getArg(args, name) orelse continue;
@@ -196,6 +218,73 @@ test "mcp args: an explicit JSON payload is passed through unchanged" {
     const wrapped = (try buildArgumentsJson(testing.allocator, "payload={\"text\":\"hi\"}", probe_schema)).?;
     defer testing.allocator.free(wrapped);
     try testing.expectEqualStrings("{\"text\":\"hi\"}", wrapped);
+}
+
+test "mcp args: a tool that declares `input` keeps every supplied argument" {
+    // `input` is an ordinary MCP property name. Treating it as the wrapper
+    // key replaced the whole argument object with its value, so the server
+    // received neither `input` nor `lang`.
+    const schema =
+        \\{"type":"object","properties":{"input":{"type":"object"},"lang":{"type":"string"}}}
+    ;
+    const out = (try buildArgumentsJson(
+        testing.allocator,
+        "input={\"q\":1};lang=py",
+        schema,
+    )).?;
+    defer testing.allocator.free(out);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("py", parsed.value.object.get("lang").?.string);
+    const nested = parsed.value.object.get("input").?;
+    try testing.expect(nested == .object);
+    try testing.expectEqual(@as(i64, 1), nested.object.get("q").?.integer);
+}
+
+test "mcp args: a tool that declares `arguments` keeps every supplied argument" {
+    const schema =
+        \\{"type":"object","properties":{"arguments":{"type":"array"},"cmd":{"type":"string"}}}
+    ;
+    const out = (try buildArgumentsJson(
+        testing.allocator,
+        "arguments=[1,2];cmd=run",
+        schema,
+    )).?;
+    defer testing.allocator.free(out);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("run", parsed.value.object.get("cmd").?.string);
+    try testing.expectEqual(@as(usize, 2), parsed.value.object.get("arguments").?.array.items.len);
+}
+
+test "mcp args: a tool that declares `payload` keeps every supplied argument" {
+    // zcode's own escape hatch is no exception: a tool that declares the name
+    // owns it.
+    const schema =
+        \\{"type":"object","properties":{"payload":{"type":"object"},"note":{"type":"string"}}}
+    ;
+    const out = (try buildArgumentsJson(
+        testing.allocator,
+        "payload={\"a\":true};note=hi",
+        schema,
+    )).?;
+    defer testing.allocator.free(out);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("hi", parsed.value.object.get("note").?.string);
+    try testing.expectEqual(true, parsed.value.object.get("payload").?.object.get("a").?.bool);
+}
+
+test "mcp args: the wrapper shortcut still applies for a name the schema does not declare" {
+    // The escape hatch survives for a tool that declares neither name --
+    // which is every tool the `mcp_invoke payload=<json>` shape was for.
+    for ([_][]const u8{ "payload", "arguments", "input" }) |key| {
+        const flat = try std.fmt.allocPrint(testing.allocator, "{s}={{\"text\":\"hi\"}}", .{key});
+        defer testing.allocator.free(flat);
+        const out = (try buildArgumentsJson(testing.allocator, flat, probe_schema)).?;
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("{\"text\":\"hi\"}", out);
+    }
 }
 
 test "mcp args: nothing matching the schema yields null so the caller keeps its fallback" {

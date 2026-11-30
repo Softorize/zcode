@@ -1321,6 +1321,21 @@ pub const AgentRuntime = struct {
             logSessionLifecycleEvent(allocator, audit, "session_start", session_id, cwd, cfg, interactive);
         }
 
+        // The documented startup wait, done ONCE here at session start rather
+        // than from the tool-set builder: "Setting `alwaysLoad: true` also
+        // makes startup wait for the server's tools ... since they must be
+        // present when the first prompt is built", and for `--mcp-config`
+        // with `-p`, "Claude Code waits for still-pending servers before
+        // running the first turn, up to the `MCP_TIMEOUT` startup timeout".
+        //
+        // It belongs here and not in `collectSchemas` (which runs once per
+        // tool ROUND) nor in `main`'s flag handling (which also covers
+        // `version`/`mcp list`, commands that build no prompt at all). The
+        // client's own policy decides which servers qualify and bounds the
+        // whole phase; a server that never came up is simply absent from the
+        // tool set. Idempotent, so a sub-agent's runtime costs nothing.
+        if (cfg.mcp_tool_bridge_enabled) mcp.connectUpfrontServers();
+
         return .{
             .allocator = allocator,
             .cwd = cwd,

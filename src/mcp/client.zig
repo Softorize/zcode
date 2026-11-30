@@ -930,14 +930,28 @@ pub const Client = struct {
     /// Owned keys; values are plain bitfields.
     server_caps: std.StringHashMapUnmanaged(ServerCapabilities) = .{},
 
-    /// When true, a server whose config does not say otherwise is connected
-    /// synchronously the first time the tool set is built, so its tools are
-    /// present in the first request. Set for a non-interactive run, where
-    /// "Claude Code waits for still-pending servers before running the first
-    /// turn, up to the `MCP_TIMEOUT` startup timeout". An interactive REPL
-    /// leaves it false so typing never blocks on a slow server; an
-    /// `alwaysLoad: true` server is waited for either way.
+    /// When true, a `--mcp-config` server whose config does not say otherwise
+    /// is connected synchronously at session start, so its tools are present
+    /// in the first request. Set for a non-interactive run, which is exactly
+    /// what the documented sentence covers: "When you pass `--mcp-config`
+    /// with `-p`, Claude Code waits for still-pending servers before running
+    /// the first turn, up to the `MCP_TIMEOUT` startup timeout". An
+    /// interactive REPL leaves it false so typing never blocks on a slow
+    /// server; an `alwaysLoad: true` server is waited for either way, from
+    /// any scope.
+    ///
+    /// Deliberately NOT applied to a server this invocation did not supply
+    /// (a `.mcp.json`, `~/.claude.json` or legacy `zcode mcp add` entry with
+    /// no `alwaysLoad`): a user with several configured-but-unused servers
+    /// would otherwise pay every one of their handshakes before the first API
+    /// call of every `zcode -p` run. Those stay lazy, and `alwaysLoad: true`
+    /// is how such a server opts into the wait.
     connect_upfront_by_default: bool = false,
+
+    /// True once `connectUpfrontServers` has run. The startup connect is a
+    /// session-start event, not a per-round one: without this, every tool
+    /// round re-listed the configured servers and re-scanned them.
+    upfront_connect_done: bool = false,
 
     /// Servers whose startup connect FAILED, so an unreachable server costs
     /// its connect timeout once per session rather than once per round.
@@ -967,10 +981,10 @@ pub const Client = struct {
         };
     }
 
-    /// Install the run's startup-connect policy. `.non_interactive` makes the
-    /// first tool-set build wait for every configured server (the documented
-    /// `-p` behaviour); `.interactive` waits only for `alwaysLoad: true`
-    /// servers. Call before the first turn.
+    /// Install the run's startup-connect policy. True makes the startup
+    /// connect wait for every `--mcp-config` server (the documented `-p`
+    /// behaviour); false waits only for `alwaysLoad: true` servers. Call
+    /// before the first turn.
     pub fn setConnectUpfront(self: *Client, upfront: bool) void {
         self.connect_upfront_by_default = upfront;
     }
@@ -1661,21 +1675,24 @@ pub const Client = struct {
     }
 
     /// Whether this server's tools should be in the model's tool set from the
-    /// first request, which means connecting it synchronously while the tool
-    /// set is built.
+    /// first request, which means connecting it synchronously at session
+    /// start.
     ///
     /// `alwaysLoad: true` says yes outright ("Setting `alwaysLoad: true` also
     /// makes startup wait for the server's tools ... since they must be
-    /// present when the first prompt is built"). `alwaysLoad: false` says no.
-    /// With the field absent it follows the run's policy: a non-interactive
-    /// run waits ("When you pass `--mcp-config` with `-p`, Claude Code waits
-    /// for still-pending servers before running the first turn"), while an
-    /// interactive REPL does not, so typing never blocks on a slow server.
+    /// present when the first prompt is built"), from any scope.
+    /// `alwaysLoad: false` says no. With the field absent, only a server THIS
+    /// invocation supplied with `--mcp-config` follows the run's policy --
+    /// that flag is what the documented sentence is about ("When you pass
+    /// `--mcp-config` with `-p`, Claude Code waits for still-pending servers
+    /// before running the first turn"). A server merely configured somewhere
+    /// on disk stays lazy, so `zcode -p` does not pay the handshake of every
+    /// server the user has ever registered; see
+    /// `connect_upfront_by_default`.
     pub fn loadsToolsUpfront(self: *Client, server_name: []const u8) bool {
-        if (self.serverConfigFor(server_name)) |cfg| {
-            if (cfg.always_load) |always| return always;
-        }
-        return self.connect_upfront_by_default;
+        const cfg = self.serverConfigFor(server_name) orelse return false;
+        if (cfg.always_load) |always| return always;
+        return self.connect_upfront_by_default and cfg.from_cli_flag;
     }
 
     /// Connect every configured server whose tools must be in the model's
@@ -1686,15 +1703,24 @@ pub const Client = struct {
     /// true` also makes startup wait for the server's tools ... since they
     /// must be present when the first prompt is built", and for a `-p` run
     /// "Claude Code waits for still-pending servers before running the first
-    /// turn, up to the `MCP_TIMEOUT` startup timeout". Each attempt is
-    /// bounded by that same timeout, and a server that fails is left
-    /// unconnected rather than failing the run -- the documented "run
-    /// continues and exits cleanly" behaviour for a server that never came
-    /// up. Idempotent: a server with a live session is skipped, so calling
-    /// this on every round costs nothing after the first.
+    /// turn, up to the `MCP_TIMEOUT` startup timeout". That timeout bounds
+    /// the WHOLE phase, not each server: ten unreachable servers must not
+    /// cost ten times the startup budget before the first API call. A server
+    /// left unconnected (by failure or by the budget running out) does not
+    /// fail the run -- the documented "run continues and exits cleanly"
+    /// behaviour for a server that never came up -- it is simply absent from
+    /// the tool set, and a later tool call connects it on demand.
+    ///
+    /// Called ONCE per session, from the session constructor. The schema
+    /// builder must never call it: `collectSchemas` runs once per tool round
+    /// and only ever reads sessions that already exist.
     pub fn connectUpfrontServers(self: *Client) void {
+        if (self.upfront_connect_done) return;
+        self.upfront_connect_done = true;
         const servers = self.list() catch return;
         defer freeServers(self.allocator, servers);
+        const started_ms = clock.nowMillis();
+        const budget_ms: i64 = connectionTimeoutMs();
         for (servers) |server| {
             if (self.isConnected(server.name)) continue;
             if (!self.loadsToolsUpfront(server.name)) continue;
@@ -1704,6 +1730,11 @@ pub const Client = struct {
             // paying its whole connect timeout each time -- turning one
             // unreachable server into a permanently slow session.
             if (self.upfront_failed.contains(server.name)) continue;
+            // Whole-phase budget. Checked here (rather than subtracting from
+            // each server's own read timeout) so one slow server cannot push
+            // the startup wait past what the operator asked for. The
+            // remaining servers are left for on-demand connection.
+            if (clock.nowMillis() - started_ms >= budget_ms) break;
 
             // `listTools` performs the real `initialize` handshake, which is
             // what installs the session (and caches the server's declared
@@ -5808,6 +5839,87 @@ test "cli-flags-06: --strict-mcp-config uses ONLY the --mcp-config servers, igno
     try testing.expect(client.serverConfigFor("legacy") == null);
     const foo_cfg = client.serverConfigFor("foo").?;
     try testing.expectEqualStrings("echo", foo_cfg.command.?);
+}
+
+test "mcp: the startup connect waits for --mcp-config and alwaysLoad servers only" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Three servers configured on DISK: one silent about alwaysLoad, one
+    // opting in, one opting out.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data =
+        \\{ "mcpServers": {
+        \\  "disk": { "command": "node" },
+        \\  "eager": { "command": "node", "alwaysLoad": true },
+        \\  "never": { "command": "node", "alwaysLoad": false }
+        \\} }
+        ,
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // A legacy `zcode mcp add` entry: no structured config at all, so
+    // `alwaysLoad` was never even expressible for it.
+    try client.add("legacy", "python -m server");
+
+    // ...and one supplied by THIS invocation with `--mcp-config`, also
+    // silent about alwaysLoad. `main`'s `--mcp-config` loader stamps the
+    // provenance; do the same here.
+    const parsed = try mcp_config.parseMcpJson(allocator, "{\"mcpServers\":{\"cli\":{\"command\":\"echo\"}}}", .local, false);
+    if (parsed.errors.len > 0) allocator.free(parsed.errors);
+    for (parsed.servers) |*s| s.from_cli_flag = true;
+    client.setCliMcpConfig(parsed.servers, false);
+
+    client.setConsentContext(.{ .workspace_trusted = true });
+    try client.loadScopedConfigForTest(project_dir);
+
+    // Non-interactive run: the documented wait is for the servers the flag
+    // supplied, plus any `alwaysLoad: true` server from any scope. A server
+    // merely registered on disk is NOT waited for -- otherwise every
+    // `zcode -p` paid the handshake of every server the user ever configured
+    // before its first API call.
+    client.setConnectUpfront(true);
+    try testing.expect(client.loadsToolsUpfront("cli"));
+    try testing.expect(client.loadsToolsUpfront("eager"));
+    try testing.expect(!client.loadsToolsUpfront("disk"));
+    try testing.expect(!client.loadsToolsUpfront("never"));
+    try testing.expect(!client.loadsToolsUpfront("legacy"));
+
+    // Interactive REPL: only the explicit opt-in, so the input loop never
+    // blocks on MCP I/O.
+    client.setConnectUpfront(false);
+    try testing.expect(client.loadsToolsUpfront("eager"));
+    try testing.expect(!client.loadsToolsUpfront("cli"));
+    try testing.expect(!client.loadsToolsUpfront("disk"));
+}
+
+test "mcp: the startup connect runs once per session, not once per round" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    try testing.expect(!client.upfront_connect_done);
+    client.connectUpfrontServers();
+    try testing.expect(client.upfront_connect_done);
+    // A second call is a no-op: it does not even re-list the servers, which
+    // is what made this a per-round cost when the schema builder owned it.
+    client.connectUpfrontServers();
+    try testing.expect(client.upfront_connect_done);
 }
 
 test "scoped config: resolved http headers reach the HTTP request builder" {

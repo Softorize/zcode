@@ -277,6 +277,12 @@ pub fn renderDynamicSystemPolicy(
     /// "before running a command that changes system state" paragraphs are
     /// unconditional (both interactive and headless sessions benefit).
     is_headless: bool,
+    /// The tool set this turn's request carries full schemas for. Used only
+    /// to keep the deferred-tool advisory below from naming a tool whose
+    /// schema is already in the same request (see
+    /// `tool_schemas.renderDeferredToolNamesListFor`). Pass `&.{}` when no
+    /// tool set has been built.
+    advertised_tool_schemas: []const types.ToolSchema,
 ) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
@@ -297,7 +303,7 @@ pub fn renderDynamicSystemPolicy(
         // name from the deferred-tools advisory too (not just the direct
         // schema list) unless the flag was passed, so a model cannot even
         // ToolSearch its way to a tool it was never granted.
-        const deferred_names = tool_schemas.renderDeferredToolNamesListFor(allocator, false, !cfg.brief) catch try allocator.dupe(u8, "");
+        const deferred_names = tool_schemas.renderDeferredToolNamesListFor(allocator, false, !cfg.brief, advertised_tool_schemas) catch try allocator.dupe(u8, "");
         defer allocator.free(deferred_names);
         if (deferred_names.len > 0) {
             try out.writer().print(
@@ -1226,6 +1232,7 @@ test "renderDynamicSystemPolicy injects Today's date into the prompt" {
         "",
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1267,6 +1274,7 @@ test "commands-38: renderDynamicSystemPolicy includes the Available commands sec
         "",
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1309,6 +1317,7 @@ test "renderDynamicSystemPolicy loads MEMORY.md index under its header" {
         "",
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1349,6 +1358,7 @@ test "renderDynamicSystemPolicy emits the empty-index fallback when MEMORY.md is
         "",
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1377,6 +1387,7 @@ test "renderDynamicSystemPolicy injects Language section when session override i
         "Spanish",
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1408,6 +1419,7 @@ test "renderDynamicSystemPolicy falls back to cfg.preferred_language when sessio
         "", // empty override -> use cfg
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1434,6 +1446,7 @@ test "renderDynamicSystemPolicy omits Language section when no preference is set
         "",
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1465,6 +1478,7 @@ test "renderDynamicSystemPolicy includes the memory taxonomy when the gate is on
             "",
             .execution,
             false,
+            &.{},
         );
         defer allocator.free(rendered);
 
@@ -1490,6 +1504,7 @@ test "renderDynamicSystemPolicy includes the memory taxonomy when the gate is on
             "",
             .execution,
             false,
+            &.{},
         );
         defer allocator.free(rendered);
 
@@ -1530,6 +1545,7 @@ test "renderDynamicSystemPolicy omits the memory taxonomy while /pause-memory is
             "",
             .execution,
             false,
+            &.{},
         );
         defer allocator.free(rendered);
 
@@ -1552,6 +1568,7 @@ test "renderDynamicSystemPolicy omits the memory taxonomy while /pause-memory is
             "",
             .execution,
             false,
+            &.{},
         );
         defer allocator.free(rendered);
 
@@ -1577,6 +1594,7 @@ test "renderDynamicSystemPolicy injects planning-mode contract only when mode is
         "",
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(exec_rendered);
     try testing.expect(std.mem.indexOf(u8, exec_rendered, "PLAN MODE IS ACTIVE") == null);
@@ -1592,6 +1610,7 @@ test "renderDynamicSystemPolicy injects planning-mode contract only when mode is
         "",
         .planning,
         false,
+        &.{},
     );
     defer allocator.free(plan_rendered);
     // Contract header, the five required plan sections, and the
@@ -1623,6 +1642,7 @@ test "renderDynamicSystemPolicy injects review-mode contract only when mode is r
         "",
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(exec_rendered);
     try testing.expect(std.mem.indexOf(u8, exec_rendered, "REVIEW MODE IS ACTIVE") == null);
@@ -1638,6 +1658,7 @@ test "renderDynamicSystemPolicy injects review-mode contract only when mode is r
         "",
         .review,
         false,
+        &.{},
     );
     defer allocator.free(review_rendered);
     try testing.expect(std.mem.indexOf(u8, review_rendered, "REVIEW MODE IS ACTIVE") != null);
@@ -1854,6 +1875,7 @@ test "renderDynamicSystemPolicy always includes the before-ending-turn and syste
         "",
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1881,6 +1903,7 @@ test "renderDynamicSystemPolicy includes the autonomy paragraph only when is_hea
         "",
         .execution,
         true,
+        &.{},
     );
     defer allocator.free(headless_rendered);
 
@@ -1900,6 +1923,7 @@ test "renderDynamicSystemPolicy includes the autonomy paragraph only when is_hea
         "",
         .execution,
         false,
+        &.{},
     );
     defer allocator.free(interactive_rendered);
 
