@@ -54,6 +54,48 @@ pub fn shouldCloseStdin(command: []const u8) bool {
     return !bash_ast.containsHeredoc(command) and !bash_ast.hasStdinRedirect(command);
 }
 
+/// True when the command's first word is `sleep`.
+///
+/// Documented carve-out: a foreground command that reaches its timeout is
+/// moved to the background unless its first word is `sleep`. A bare `sleep`
+/// has no effect to preserve -- keeping it alive would only hold the run open
+/// for nothing -- so it is stopped like before. Bench scenario
+/// `bash-timeout-moves-command-to-background` pins the general case.
+pub fn startsWithSleep(command: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, command, " \t\r\n");
+    if (!std.mem.startsWith(u8, trimmed, "sleep")) return false;
+    const rest = trimmed["sleep".len..];
+    // `sleep`, `sleep 5`, `sleep\t5` -- but not `sleeper` or `sleepy-cmd`.
+    if (rest.len == 0) return true;
+    return rest[0] == ' ' or rest[0] == '\t' or rest[0] == '\n' or rest[0] == ';' or rest[0] == '&';
+}
+
+/// True when auto-backgrounding is switched off.
+///
+/// `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` is the documented spelling;
+/// `ZCODE_DISABLE_BACKGROUND_TASKS` is accepted alongside it so a zcode-only
+/// deployment does not have to set a CLAUDE_ variable. Either one set to a
+/// non-empty, non-`0`/`false` value disables the move, and a command that
+/// hits its timeout is stopped instead.
+pub fn backgroundTasksDisabled() bool {
+    const names = [_][]const u8{ "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "ZCODE_DISABLE_BACKGROUND_TASKS" };
+    for (names) |name| {
+        const raw = env_mod.getenv(name) orelse continue;
+        const v = std.mem.trim(u8, raw, " \t\r\n");
+        if (v.len == 0) continue;
+        if (std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false")) continue;
+        return true;
+    }
+    return false;
+}
+
+/// What should happen to this command if it is still running at its timeout.
+fn timeoutActionFor(command: []const u8) streaming_child.TimeoutAction {
+    if (backgroundTasksDisabled()) return .terminate;
+    if (startsWithSleep(command)) return .terminate;
+    return .detach;
+}
+
 /// bash-shell-10: the model-visible output cap, read from
 /// `BASH_MAX_OUTPUT_LENGTH`. Ports the reference's
 /// `getMaxOutputLength` (src/utils/shell/outputLimits.ts:3-14):
@@ -66,6 +108,28 @@ pub fn shouldCloseStdin(command: []const u8) bool {
 /// upper limit, so the effective value is always in `[1, 150_000]`.
 const BASH_MAX_OUTPUT_DEFAULT: usize = 30_000;
 const BASH_MAX_OUTPUT_UPPER: usize = 150_000;
+
+/// The tighter ceiling a FAILED command's output gets: roughly 10,000
+/// characters, cut as a head-and-tail excerpt once the output is larger than
+/// that. Bench scenario `bash-failed-output-keeps-head-and-tail` pins the
+/// behaviour.
+///
+/// The read-back window is still `maxOutputLength()` -- the capture is
+/// unchanged -- so the two caps compose: we capture up to 30,000 bytes and,
+/// when the command failed, hand the model the first and last ~5,000 of them
+/// with the middle dropped. Why the middle: a failing build puts the
+/// invocation at the top and the actual error at the BOTTOM, and a
+/// head-only truncation at 30,000 reliably threw the error away whenever the
+/// noise in between was large enough. Before this, one cap applied whatever
+/// the exit status, so a 21,000-byte failure was sent whole and the model
+/// paid for ~11,000 bytes of middle it could not use.
+const BASH_MAX_OUTPUT_FAILURE_DEFAULT: usize = 10_000;
+
+fn maxFailureOutputLength(window: usize) usize {
+    // A user who lowered BASH_MAX_OUTPUT_LENGTH below the failure ceiling
+    // meant it: never hand back more than the window they asked for.
+    return @min(window, BASH_MAX_OUTPUT_FAILURE_DEFAULT);
+}
 
 fn maxOutputLength() usize {
     const raw = env_mod.getenv("BASH_MAX_OUTPUT_LENGTH");
@@ -110,6 +174,10 @@ const TruncatedOutput = struct {
     /// The model-visible portion of stdout (`<= cap` bytes unless the
     /// payload is an image data-URI, which is passed through whole).
     kept: []const u8,
+    /// The tail of an excerpt, emitted after the truncation notice. Empty
+    /// unless a head-and-tail excerpt was cut (the failure path); a
+    /// head-only truncation leaves this empty and `kept` is the head.
+    tail: []const u8 = "",
     /// True when the captured stdout exceeded the cap and was cut.
     truncated: bool,
     /// Number of newline-delimited lines dropped from the tail. Ports
@@ -130,18 +198,110 @@ fn truncateForModel(stdout: []const u8, cap: usize) TruncatedOutput {
     if (isImageDataUri(stdout)) {
         return .{ .kept = stdout, .truncated = false, .truncated_lines = 0, .is_image = true };
     }
-    if (stdout.len <= cap) {
-        return .{ .kept = stdout, .truncated = false, .truncated_lines = 0, .is_image = false };
+    return headOnlyCut(stdout, cap);
+}
+
+/// `truncateForModel` without the image-data-URI passthrough: the cut itself.
+fn headOnlyCut(bytes: []const u8, cap: usize) TruncatedOutput {
+    if (bytes.len <= cap) {
+        return .{ .kept = bytes, .truncated = false, .truncated_lines = 0, .is_image = false };
     }
-    const kept = stdout[0..cap];
-    const dropped = stdout[cap..];
-    // Count the lines in the dropped tail. A non-empty tail is at least
-    // one (partial) line, plus one for every newline it contains.
+    const kept = bytes[0..cap];
+    const dropped = bytes[cap..];
+    return .{
+        .kept = kept,
+        .truncated = true,
+        .truncated_lines = countLines(dropped),
+        .is_image = false,
+    };
+}
+
+/// Lines in a dropped span, for the `[N lines truncated]` note. A non-empty
+/// span is at least one (partial) line, plus one for every newline it
+/// contains.
+fn countLines(dropped: []const u8) usize {
+    if (dropped.len == 0) return 0;
     var lines: usize = 1;
     for (dropped) |ch| {
         if (ch == '\n') lines += 1;
     }
-    return .{ .kept = kept, .truncated = true, .truncated_lines = lines, .is_image = false };
+    return lines;
+}
+
+/// Cut a head-and-tail excerpt of at most `cap` bytes out of `stdout`,
+/// dropping the middle. The failure path's truncation: the head carries the
+/// invocation and the first errors, the tail carries the summary line a
+/// failing tool prints last, and the middle is the part a head-only cut
+/// would have kept at the cost of the tail.
+///
+/// Both halves are snapped to line boundaries so the model never sees half a
+/// line: the head ends after the last newline inside its budget and the tail
+/// begins after the first newline inside its own. Snapping can only shrink
+/// the excerpt, never grow it past `cap`.
+fn excerptHeadAndTail(stdout: []const u8, cap: usize) TruncatedOutput {
+    if (isImageDataUri(stdout)) {
+        return .{ .kept = stdout, .truncated = false, .truncated_lines = 0, .is_image = true };
+    }
+    return headAndTailCut(stdout, cap);
+}
+
+/// `excerptHeadAndTail` without the image-data-URI passthrough: the cut itself.
+fn headAndTailCut(stdout: []const u8, cap: usize) TruncatedOutput {
+    if (stdout.len <= cap) {
+        return .{ .kept = stdout, .truncated = false, .truncated_lines = 0, .is_image = false };
+    }
+
+    const head_budget = cap / 2;
+    const tail_budget = cap - head_budget;
+
+    var head = stdout[0..head_budget];
+    if (std.mem.lastIndexOfScalar(u8, head, '\n')) |nl| head = stdout[0 .. nl + 1];
+
+    var tail = stdout[stdout.len - tail_budget ..];
+    if (std.mem.indexOfScalar(u8, tail, '\n')) |nl| tail = tail[nl + 1 ..];
+
+    // Degenerate input (one enormous line with no newline in either budget)
+    // leaves one half empty; fall back to a plain head cut rather than
+    // emitting an excerpt that says nothing.
+    if (head.len == 0 or tail.len == 0) return headOnlyCut(stdout, cap);
+
+    const dropped = stdout[head.len .. stdout.len - tail.len];
+    return .{
+        .kept = head,
+        .tail = tail,
+        .truncated = true,
+        .truncated_lines = countLines(dropped),
+        .is_image = false,
+    };
+}
+
+/// How the model-visible cap is shared between stdout and stderr.
+///
+/// The cap governs the whole payload, not stdout alone. That matters because
+/// a failing command is usually a compiler, a linter or a test runner, and
+/// those print their diagnostics on stderr: a ceiling that only applied to
+/// stdout left the common case uncapped, while `[shell_result]
+/// max_output_bytes` still claimed the tighter number.
+///
+/// Whichever stream needs less than half the cap lends the remainder to the
+/// other, so the usual shapes -- all stdout, all stderr -- get the whole cap,
+/// and only when both are oversized is it split down the middle.
+const OutputBudget = struct { stdout: usize, stderr: usize };
+
+fn splitOutputBudget(cap: usize, stdout_len: usize, stderr_len: usize) OutputBudget {
+    if (stdout_len +| stderr_len <= cap) return .{ .stdout = cap, .stderr = cap };
+    const half = cap / 2;
+    if (stdout_len <= half) return .{ .stdout = stdout_len, .stderr = cap - stdout_len };
+    if (stderr_len <= half) return .{ .stdout = cap - stderr_len, .stderr = stderr_len };
+    return .{ .stdout = half, .stderr = cap - half };
+}
+
+/// Cut one stream to its share of the cap. stderr goes through here too, so
+/// the image-data-URI passthrough is deliberately not applied: an image is
+/// something a command prints on stdout, and letting a `data:image/...` on
+/// stderr skip the ceiling would be a hole in it.
+fn cutStderr(bytes: []const u8, cap: usize, failed: bool) TruncatedOutput {
+    return if (failed) headAndTailCut(bytes, cap) else headOnlyCut(bytes, cap);
 }
 
 const ShellBackend = enum {
@@ -280,6 +440,7 @@ pub fn runWithSnapshotAndEnv(
         .max_bytes = capture_ceiling,
         .timeout_ns = timeout_ns,
         .cancel = shellCancelRequested,
+        .timeout_action = timeoutActionFor(command),
     };
     if (plan.env_map) |*env_map| run_opts.environ_map = env_map;
 
@@ -290,6 +451,7 @@ pub fn runWithSnapshotAndEnv(
 
     var timed_out = false;
     var cancelled = false;
+    var moved_to_background = false;
     var term: std.process.Child.Term = .{ .signal = std.posix.SIG.TERM };
     {
         var result = try streaming_child.run(allocator, run_opts);
@@ -297,6 +459,7 @@ pub fn runWithSnapshotAndEnv(
         try stdout.appendSlice(allocator, result.stdout);
         try stderr.appendSlice(allocator, result.stderr);
         term = result.term;
+        moved_to_background = result.detached;
         switch (result.outcome) {
             .exited => {},
             .timed_out => timed_out = true,
@@ -304,40 +467,83 @@ pub fn runWithSnapshotAndEnv(
         }
     }
 
+    // Did the command FAIL? That decides which output ceiling applies: a
+    // failure gets the tighter head-and-tail excerpt (see
+    // BASH_MAX_OUTPUT_FAILURE_DEFAULT), a success the full read-back window.
+    // A timeout is not a failure here -- the command either carries on in
+    // the background or was stopped by us, and in both cases the partial
+    // output is all there is, so there is nothing to excerpt away.
+    const command_failed = !timed_out and !cancelled and switch (term) {
+        .exited => |code| code != 0,
+        else => true,
+    };
+    const effective_output_cap = if (command_failed)
+        maxFailureOutputLength(max_output_bytes)
+    else
+        max_output_bytes;
+
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
     try out.writer().print("$ {s}\n", .{command});
     // bash-shell-10: truncate to the model-visible cap (counting bytes)
     // and report the dropped-line count. Image data-URIs pass through
-    // untruncated.
-    const trunc = truncateForModel(stdout.items, max_output_bytes);
-    const truncated = trunc.truncated;
-    const truncated_lines = trunc.truncated_lines;
+    // untruncated. A failing command is excerpted head-and-tail so the
+    // error it printed last is never the half that gets dropped.
+    //
+    // The cap covers both streams -- see `splitOutputBudget` -- so stderr
+    // cannot smuggle the whole capture past the ceiling the contract
+    // advertises, and `output_truncated` / `truncated_lines` answer for it.
+    const budget = splitOutputBudget(effective_output_cap, stdout.items.len, stderr.items.len);
+    const trunc = if (command_failed)
+        excerptHeadAndTail(stdout.items, budget.stdout)
+    else
+        truncateForModel(stdout.items, budget.stdout);
+    const err_trunc = cutStderr(stderr.items, budget.stderr, command_failed);
+    const truncated = trunc.truncated or err_trunc.truncated;
+    const truncated_lines = trunc.truncated_lines + err_trunc.truncated_lines;
     const image_media_type: []const u8 = if (trunc.is_image) (imageMediaType(stdout.items) orelse "") else "";
     if (trunc.is_image and image_media_type.len > 0) {
         try out.writer().print("[image_output=true media_type={s}]\n", .{image_media_type});
     }
     try out.appendSlice(trunc.kept);
-    if (truncated) {
-        try out.writer().print("\n\n... [{d} lines truncated] ...\n", .{truncated_lines});
+    if (trunc.truncated) {
+        try out.writer().print("\n\n... [{d} lines truncated] ...\n", .{trunc.truncated_lines});
+        try out.appendSlice(trunc.tail);
     }
 
     if (stderr.items.len > 0) {
         try out.writer().writeAll("\n[stderr]\n");
-        try out.appendSlice(stderr.items);
+        try out.appendSlice(err_trunc.kept);
+        if (err_trunc.truncated) {
+            try out.writer().print("\n\n... [{d} lines truncated] ...\n", .{err_trunc.truncated_lines});
+            try out.appendSlice(err_trunc.tail);
+        }
     }
 
     if (timed_out) {
         try out.writer().print("\n[timeout={d}s]\n", .{effective_timeout_seconds});
+        if (moved_to_background) {
+            // Documented: a foreground command that reaches its timeout
+            // without finishing is moved to the background rather than
+            // stopped, and the run stays open until it exits. Say so, so
+            // the model knows the work is still in flight and does not
+            // restart it from scratch.
+            try out.writer().writeAll(
+                "[moved_to_background=true]\n" ++
+                    "The command passed its timeout and was moved to the background instead of being stopped. " ++
+                    "It is still running and this session stays open for it until it exits. " ++
+                    "Its effects will land on their own; do not re-run it.\n",
+            );
+        }
         try appendShellResultContract(&out, .{
             .sandbox_profile = sandbox_profile,
             .sandbox_status = sandboxStatus(sandbox_profile),
             .exit_code = null,
-            .termination = "timeout",
-            .return_code_interpretation = "timeout",
+            .termination = if (moved_to_background) "moved_to_background" else "timeout",
+            .return_code_interpretation = if (moved_to_background) "moved_to_background" else "timeout",
             .no_output_expected = false,
             .output_truncated = truncated,
-            .max_output_bytes = max_output_bytes,
+            .max_output_bytes = effective_output_cap,
             .truncated_lines = truncated_lines,
             .image_output = trunc.is_image,
             .image_media_type = image_media_type,
@@ -357,7 +563,7 @@ pub fn runWithSnapshotAndEnv(
             .return_code_interpretation = "cancelled",
             .no_output_expected = false,
             .output_truncated = truncated,
-            .max_output_bytes = max_output_bytes,
+            .max_output_bytes = effective_output_cap,
             .truncated_lines = truncated_lines,
             .image_output = trunc.is_image,
             .image_media_type = image_media_type,
@@ -387,7 +593,7 @@ pub fn runWithSnapshotAndEnv(
                 .return_code_interpretation = returnCodeInterpretation(code, semantic),
                 .no_output_expected = code == 0 and stdout.items.len == 0 and stderr.items.len == 0,
                 .output_truncated = truncated,
-                .max_output_bytes = max_output_bytes,
+                .max_output_bytes = effective_output_cap,
                 .truncated_lines = truncated_lines,
                 .image_output = trunc.is_image,
                 .image_media_type = image_media_type,
@@ -405,7 +611,7 @@ pub fn runWithSnapshotAndEnv(
                 .return_code_interpretation = "nonstandard_termination",
                 .no_output_expected = false,
                 .output_truncated = truncated,
-                .max_output_bytes = max_output_bytes,
+                .max_output_bytes = effective_output_cap,
                 .truncated_lines = truncated_lines,
                 .image_output = trunc.is_image,
                 .image_media_type = image_media_type,
@@ -1487,6 +1693,185 @@ test "truncateForModel passes image data-URIs through untruncated" {
     try testing.expect(r.is_image);
     try testing.expectEqual(@as(usize, 0), r.truncated_lines);
     try testing.expectEqualStrings(img, r.kept);
+}
+
+test "excerptHeadAndTail keeps both ends and drops the middle" {
+    // 9 lines of 2 bytes each. A cap of 8 means a 4-byte head ("a\nb\n")
+    // and a 4-byte tail snapped to a line start ("i\n", because the 4-byte
+    // window "h\ni\n" begins mid-line and is advanced past the newline).
+    const input = "a\nb\nc\nd\ne\nf\ng\nh\ni\n";
+    const r = excerptHeadAndTail(input, 8);
+    try testing.expect(r.truncated);
+    try testing.expectEqualStrings("a\nb\n", r.kept);
+    try testing.expectEqualStrings("i\n", r.tail);
+    // Dropped span is "c\nd\ne\nf\ng\nh\n": 6 newlines -> 7 by the
+    // partial-line convention truncateForModel already uses.
+    try testing.expectEqual(@as(usize, 7), r.truncated_lines);
+}
+
+test "excerptHeadAndTail leaves output inside the cap alone" {
+    const r = excerptHeadAndTail("one\ntwo\n", 30_000);
+    try testing.expect(!r.truncated);
+    try testing.expectEqualStrings("one\ntwo\n", r.kept);
+    try testing.expectEqualStrings("", r.tail);
+}
+
+test "excerptHeadAndTail still excerpts one enormous line" {
+    // No newline anywhere, so neither half can be snapped to a boundary.
+    // Both ends are still kept (mid-line), because for a single giant line
+    // the two ends are what a reader wants and a head-only cut would show
+    // the same prefix an un-excerpted result already did.
+    const input = comptime_str.repeat("x", 400);
+    const r = excerptHeadAndTail(input, 20);
+    try testing.expect(r.truncated);
+    try testing.expectEqual(@as(usize, 10), r.kept.len);
+    try testing.expectEqual(@as(usize, 10), r.tail.len);
+    // One partial line dropped.
+    try testing.expectEqual(@as(usize, 1), r.truncated_lines);
+}
+
+test "maxFailureOutputLength is the tighter of the failure ceiling and the window" {
+    try testing.expectEqual(@as(usize, 10_000), maxFailureOutputLength(30_000));
+    // A user who lowered the window below the failure ceiling keeps theirs.
+    try testing.expectEqual(@as(usize, 4_000), maxFailureOutputLength(4_000));
+}
+
+test "a failing command's oversized output arrives as a head-and-tail excerpt" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The documented asymmetry: a FAILED command gets ~10,000 characters as
+    // a head-and-tail excerpt, not the 30,000-byte window a successful one
+    // gets. `seq 100001 103000` is 21,000 bytes -- under the window, over
+    // the failure ceiling -- so before this split it was sent whole.
+    const result = try run(
+        testing.allocator,
+        ".",
+        "sh -c 'seq 100001 103000; exit 2'",
+        30,
+        "danger-full-access",
+    );
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "lines truncated") != null);
+    // 4.5% in: in the head.
+    try testing.expect(std.mem.indexOf(u8, result, "100137") != null);
+    // At the very end: in the tail, which a head-only cut would have lost.
+    try testing.expect(std.mem.indexOf(u8, result, "102998") != null);
+    // Two thirds in: the dropped middle.
+    try testing.expect(std.mem.indexOf(u8, result, "102000") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"max_output_bytes\":10000") != null);
+}
+
+test "a failing command's oversized stderr is excerpted too, and counted" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // cc, tsc, cargo, pytest and make all print their diagnostics on
+    // stderr, so a failure ceiling that only governs stdout does not apply
+    // to the common case. The contract reports `max_output_bytes`, so
+    // whatever that number is has to cover the whole model-visible payload:
+    // stderr used to be appended whole, up to the ~94 KiB capture ceiling,
+    // while the contract still claimed output_truncated=false.
+    const result = try run(
+        testing.allocator,
+        ".",
+        "sh -c 'seq 100001 103000 1>&2; exit 2'",
+        30,
+        "danger-full-access",
+    );
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "[stderr]") != null);
+    // Head and tail of stderr both reach the model...
+    try testing.expect(std.mem.indexOf(u8, result, "100137") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "102998") != null);
+    // ...and the middle is dropped, as it is for stdout.
+    try testing.expect(std.mem.indexOf(u8, result, "102000") == null);
+    // The contract says so rather than reporting an untruncated result.
+    try testing.expect(std.mem.indexOf(u8, result, "\"output_truncated\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"max_output_bytes\":10000") != null);
+    // And the payload really is inside the cap it advertises.
+    try testing.expect(result.len < 10_000 + 4096);
+}
+
+test "a failure's cap is shared between stdout and stderr" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // Both streams oversized: neither may be dropped outright, and the two
+    // together still have to fit the ceiling the contract advertises.
+    const result = try run(
+        testing.allocator,
+        ".",
+        "sh -c 'seq 200001 203000; seq 100001 103000 1>&2; exit 2'",
+        30,
+        "danger-full-access",
+    );
+    defer testing.allocator.free(result);
+
+    // A line from each stream's head, and from each stream's tail.
+    try testing.expect(std.mem.indexOf(u8, result, "200001") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "202998") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "100001") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "102998") != null);
+    try testing.expect(result.len < 10_000 + 4096);
+}
+
+test "a successful command of the same size is not excerpted" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The complement: the tighter ceiling is tied to failure, not to size.
+    // Exit 0 keeps the full 30,000-byte read-back window, so the middle
+    // survives -- which is why bash-huge-output-truncated still needs
+    // 140,000 characters to trip truncation at all.
+    const result = try run(
+        testing.allocator,
+        ".",
+        "sh -c 'seq 100001 103000'",
+        30,
+        "danger-full-access",
+    );
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "100137") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "102000") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "102998") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "lines truncated") == null);
+}
+
+test "startsWithSleep matches only a leading sleep command" {
+    try testing.expect(startsWithSleep("sleep 5"));
+    try testing.expect(startsWithSleep("  sleep"));
+    try testing.expect(startsWithSleep("sleep\t30"));
+    try testing.expect(!startsWithSleep("sleeper --forever"));
+    try testing.expect(!startsWithSleep("sh -c 'sleep 5'"));
+    try testing.expect(!startsWithSleep("npm test"));
+}
+
+test "timeoutActionFor moves a command along unless told not to" {
+    // Default: a command that outruns its timeout is moved to the
+    // background rather than stopped.
+    try testing.expectEqual(streaming_child.TimeoutAction.detach, timeoutActionFor("npm run build"));
+    // A bare sleep has no effect worth preserving.
+    try testing.expectEqual(streaming_child.TimeoutAction.terminate, timeoutActionFor("sleep 600"));
+
+    // And the documented kill switch.
+    _ = setenv("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+    try testing.expect(backgroundTasksDisabled());
+    try testing.expectEqual(streaming_child.TimeoutAction.terminate, timeoutActionFor("npm run build"));
+}
+
+test "a command moved to the background says so in its result" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const result = try run(
+        testing.allocator,
+        ".",
+        "sh -c 'echo working; sleep 1.5'",
+        1,
+        "danger-full-access",
+    );
+    defer testing.allocator.free(result);
+    defer _ = streaming_child.awaitDetached(10 * std.time.ns_per_s);
+
+    try testing.expect(std.mem.indexOf(u8, result, "[moved_to_background=true]") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "\"termination\":\"moved_to_background\"") != null);
+    // Whatever it printed before being moved along still reaches the model.
+    try testing.expect(std.mem.indexOf(u8, result, "working") != null);
 }
 
 test "shell run truncates long stdout with a lines-truncated note" {

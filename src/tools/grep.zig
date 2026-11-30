@@ -1,7 +1,9 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const rt = @import("zcode_runtime");
 const helpers = @import("helpers.zig");
 const search_fallback = @import("search_fallback.zig");
+const tool_error = @import("tool_error.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 
 const testing = std.testing;
@@ -132,7 +134,7 @@ fn rowsOnly(result: []const u8) []const u8 {
     return result[0..cut];
 }
 
-test "grep count mode returns file:count pairs" {
+test "grep count mode returns file:count pairs plus a cross-file total" {
     const result = try grep(testing.allocator, ".", "pub fn", "src", 5, false, false, 0, "", "", .count, 0, 0, 0, 0);
     defer testing.allocator.free(result);
     try testing.expect(result.len > 0);
@@ -140,10 +142,14 @@ test "grep count mode returns file:count pairs" {
     if (std.mem.indexOf(u8, rows, "unavailable") == null and
         std.mem.indexOf(u8, rows, "no matches") == null)
     {
-        // Each non-empty line should match "<path>:<integer>".
+        // Documented: per-file counts "followed by a total across all
+        // matching files". The total is the last line; every line before it
+        // must still be a bare "<path>:<integer>" row.
+        try testing.expect(std.mem.indexOf(u8, rows, "Total: ") != null);
         var line_iter = std.mem.splitScalar(u8, rows, '\n');
         while (line_iter.next()) |line| {
             if (line.len == 0) continue;
+            if (std.mem.startsWith(u8, line, "Total: ")) continue;
             const colon = std.mem.lastIndexOfScalar(u8, line, ':') orelse continue;
             const count_part = line[colon + 1 ..];
             _ = std.fmt.parseInt(usize, std.mem.trim(u8, count_part, " \t\r"), 10) catch {
@@ -152,6 +158,128 @@ test "grep count mode returns file:count pairs" {
             };
         }
     }
+}
+
+test "withCountTotal sums the per-file rows and names the file count" {
+    const rows = "./five.txt:5\n./six.txt:6\n";
+    const out = try withCountTotal(testing.allocator, rows, .count);
+    defer testing.allocator.free(out);
+    // The per-file rows survive verbatim...
+    try testing.expect(std.mem.startsWith(u8, out, rows));
+    // ...and 11 appears exactly once, in the total.
+    try testing.expect(std.mem.indexOf(u8, out, "Total: 11 matches across 2 files") != null);
+}
+
+test "withCountTotal uses singular forms and leaves other modes alone" {
+    const one = try withCountTotal(testing.allocator, "./a.txt:1\n", .count);
+    defer testing.allocator.free(one);
+    try testing.expect(std.mem.indexOf(u8, one, "Total: 1 match across 1 file") != null);
+
+    // Content mode is per-line, not per-file: a total would be nonsense.
+    const content = try withCountTotal(testing.allocator, "./a.txt:3:hit\n", .content);
+    defer testing.allocator.free(content);
+    try testing.expectEqualStrings("./a.txt:3:hit\n", content);
+
+    // Nothing parseable -> nothing appended, rather than "Total: 0".
+    const junk = try withCountTotal(testing.allocator, "no matches", .count);
+    defer testing.allocator.free(junk);
+    try testing.expectEqualStrings("no matches", junk);
+}
+
+test "a pattern the engine rejects is an error result, not an empty one" {
+    // Documented behaviour: a pattern, glob or file type the search engine
+    // cannot compile is an error carrying the engine's diagnostic, not an
+    // empty result. `interface{}` is the canonical case -- the file really
+    // does contain that text, so "no matches" would be wrong twice over.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "server.go", .data = "type Handler interface{}\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try grep(testing.allocator, cwd, "interface{}", "server.go", 10, false, false, 0, "", "", .content, 0, 0, 0, 0);
+    defer testing.allocator.free(result);
+
+    try testing.expect(tool_error.isError(result));
+    try testing.expect(std.mem.indexOf(u8, result, "grep error:") != null);
+    // The engine's own diagnostic rides along so the model can fix the input.
+    try testing.expect(std.mem.indexOf(u8, result, "interface{}") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "no matches") == null);
+}
+
+test "a walk that could not read everything keeps its matches" {
+    // End to end, through whichever engine answers: the readable match is
+    // still the answer and nothing claims the pattern was rejected. The
+    // classification itself is pinned by the unit test below, which is what
+    // covers the ripgrep exit-2 path on a host where `rg` is not installed
+    // and this call therefore lands on the builtin engine.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "visible.txt", .data = "needle here\n" });
+    try tmp.dir.createDirPath(rt.io, "locked");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "locked/inner.txt", .data = "needle hidden\n" });
+
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    const locked_abs = try std.fs.path.join(testing.allocator, &.{ cwd, "locked" });
+    defer testing.allocator.free(locked_abs);
+    const locked_z = try testing.allocator.dupeSentinel(u8, locked_abs, 0);
+    defer testing.allocator.free(locked_z);
+
+    // Unreadable for the walk, restored before cleanup so the tmp dir can be
+    // removed either way. `std.c.chmod` by path, not `Io.Dir.chmod`, which
+    // goes through fchmod on an opened directory (see session_cmds.zig).
+    if (std.c.chmod(locked_z.ptr, 0o000) != 0) return error.SkipZigTest;
+    defer _ = std.c.chmod(locked_z.ptr, 0o755);
+
+    const result = try grep(testing.allocator, cwd, "needle", ".", 10, false, false, 0, "", "", .content, 0, 0, 0, 0);
+    defer testing.allocator.free(result);
+
+    // The match that was readable is still the answer.
+    try testing.expect(std.mem.indexOf(u8, result, "needle here") != null);
+    // And nothing claims the pattern was rejected or never ran.
+    try testing.expect(std.mem.indexOf(u8, result, "rejected the pattern") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "never ran") == null);
+}
+
+test "a non-zero exit with matches on stdout is a partial walk, not a rejected pattern" {
+    // ripgrep exits 2 for an unreadable directory met mid-walk exactly as it
+    // does for a pattern it cannot compile -- and still prints the matches it
+    // found. Reporting that as a rejected pattern discards the answer AND
+    // sends the model off to escape metacharacters in a pattern that was
+    // always fine. Diagnostics below are rg 15's own wording.
+    const walk_err = "rg: ./locked: Permission denied (os error 13)\n";
+    try testing.expectEqual(
+        NonZeroExit.partial_walk,
+        classifyNonZeroExit("./visible.txt:1:needle here\n", walk_err),
+    );
+    // Nothing on stdout and a walk error: still not the pattern's fault, so
+    // it is reported as an engine failure rather than a rejection.
+    try testing.expectEqual(NonZeroExit.engine_failure, classifyNonZeroExit("", walk_err));
+    // A real compile failure, which is the only case that may claim the
+    // pattern never ran.
+    try testing.expectEqual(
+        NonZeroExit.rejected_input,
+        classifyNonZeroExit("", "regex parse error:\n    interface{}\nerror: repetition quantifier expects a valid decimal\n"),
+    );
+    // And a compile failure never outranks printed matches, because a
+    // pattern that did not compile cannot have produced any.
+    try testing.expectEqual(
+        NonZeroExit.partial_walk,
+        classifyNonZeroExit("./a.go:1:hit\n", "regex parse error"),
+    );
+}
+
+test "looksLikeRejectedInput tells a compile diagnostic from a walk error" {
+    try testing.expect(looksLikeRejectedInput("regex parse error:\n    interface{}\nerror: repetition quantifier expects a valid decimal"));
+    try testing.expect(looksLikeRejectedInput("error parsing glob '*.{a': unclosed alternate group"));
+    try testing.expect(looksLikeRejectedInput("unrecognized file type: zigg"));
+    // The walk errors: not about the input at all.
+    try testing.expect(!looksLikeRejectedInput("rg: ./locked: Permission denied (os error 13)"));
+    try testing.expect(!looksLikeRejectedInput("rg: ./gone.txt: No such file or directory (os error 2)"));
+    try testing.expect(!looksLikeRejectedInput(""));
 }
 
 test "OutputMode.fromString recognises aliases" {
@@ -557,6 +685,7 @@ fn grepUnsanitized(
             expanded_search_path,
             max_results,
             case_insensitive,
+            multiline,
             glob,
             type_filter,
             output_mode,
@@ -575,14 +704,48 @@ fn grepUnsanitized(
         return allocator.dupe(u8, "no matches");
     }
     if (!(result.term == .exited and result.term.exited == 0)) {
-        const msg = try std.fmt.allocPrint(allocator, "grep failed\n{s}", .{result.stderr});
-        allocator.free(result.stdout);
-        return msg;
+        // Exit 2 covers two very different things. An input ripgrep cannot
+        // compile -- a pattern, glob or `--type` -- never ran, and is an
+        // ERROR with a diagnostic attached rather than an empty result (see
+        // `rejectedPatternError`). But the same status also reports an
+        // ordinary partial walk: an unreadable directory or file met along
+        // the way, with real matches on stdout all the same.
+        //
+        // Only the first is a rejected pattern. Telling the model to escape
+        // its metacharacters because a sibling directory was mode 000 sends
+        // it to mangle a pattern that was fine, and throwing the matches away
+        // to do it loses the answer it actually asked for.
+        switch (classifyNonZeroExit(result.stdout, result.stderr)) {
+            .partial_walk => {
+                defer allocator.free(result.stdout);
+                const paged = if (head_limit == 0 and offset == 0)
+                    try allocator.dupe(u8, result.stdout)
+                else
+                    try paginateLines(allocator, result.stdout, offset, head_limit);
+                defer allocator.free(paged);
+                const rows = try withCountTotal(allocator, paged, output_mode);
+                defer allocator.free(rows);
+                return partialSearchResult(allocator, rows, result.stderr);
+            },
+            .rejected_input => {
+                allocator.free(result.stdout);
+                return rejectedPatternError(allocator, pattern, result.stderr);
+            },
+            .engine_failure => {
+                allocator.free(result.stdout);
+                return searchEngineError(allocator, result.stderr);
+            },
+        }
     }
 
-    if (head_limit == 0 and offset == 0) return result.stdout;
-    defer allocator.free(result.stdout);
-    return paginateLines(allocator, result.stdout, offset, head_limit);
+    const paged = if (head_limit == 0 and offset == 0)
+        result.stdout
+    else blk: {
+        defer allocator.free(result.stdout);
+        break :blk try paginateLines(allocator, result.stdout, offset, head_limit);
+    };
+    defer allocator.free(paged);
+    return withCountTotal(allocator, paged, output_mode);
 }
 
 /// Content search without ripgrep, via `tools/search_fallback`.
@@ -598,6 +761,7 @@ fn grepWithoutRipgrep(
     expanded_search_path: []const u8,
     max_results: usize,
     case_insensitive: bool,
+    multiline: bool,
     glob_filter: []const u8,
     type_filter: []const u8,
     output_mode: OutputMode,
@@ -620,6 +784,7 @@ fn grepWithoutRipgrep(
         .pattern = pattern,
         .max_results = max_results,
         .case_insensitive = case_insensitive,
+        .multiline = multiline,
         .glob = glob_filter,
         .type_filter = type_filter,
         .before_lines = if (output_mode == .content) before else 0,
@@ -629,23 +794,170 @@ fn grepWithoutRipgrep(
             .files_with_matches => .files_with_matches,
             .count => .count,
         },
+        // `cwd` rather than the search root: git has to discover the repo,
+        // and the root may be a single file or a subdirectory.
+        .gitignore_cwd = cwd,
     });
 
     switch (result) {
-        .unsupported => |message| return message,
+        // A pattern the engine refuses is an ERROR, not a quiet "no matches".
+        // See `rejectedPatternError`.
+        .unsupported => |message| {
+            defer allocator.free(message);
+            return rejectedPatternError(allocator, pattern, message);
+        },
         .rows => |rows| {
             defer allocator.free(rows);
             if (rows.len == 0) {
                 return std.fmt.allocPrint(allocator, "no matches\n{s}", .{search_fallback.engine_note});
             }
-            if (head_limit == 0 and offset == 0) {
-                return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ rows, search_fallback.engine_note });
-            }
-            const paged = try paginateLines(allocator, rows, offset, head_limit);
+            const paged = if (head_limit == 0 and offset == 0)
+                try allocator.dupe(u8, rows)
+            else
+                try paginateLines(allocator, rows, offset, head_limit);
             defer allocator.free(paged);
-            return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ paged, search_fallback.engine_note });
+            const totalled = try withCountTotal(allocator, paged, output_mode);
+            defer allocator.free(totalled);
+            return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ totalled, search_fallback.engine_note });
         },
     }
+}
+
+/// The canonical error result for a pattern, glob or file type the search
+/// engine rejects.
+///
+/// Documented behaviour: an input the search engine cannot compile comes back
+/// as an error carrying the engine's own diagnostic, so the caller can correct
+/// it and search again -- never as an empty result. zcode put the rejection in
+/// the ordinary output slot instead, so a pattern like `interface{}`, which
+/// the engine really cannot compile, read to the model as "there is no such
+/// text here" and it moved on believing the symbol did not exist.
+///
+/// `tool_error.marker` is the machine-readable half, so a caller that renders
+/// a tool result can flag it as an error rather than having to pattern-match
+/// prose.
+fn rejectedPatternError(allocator: std.mem.Allocator, pattern: []const u8, diagnostic: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\ngrep error: the search engine rejected the pattern '{s}'.\n{s}\n" ++
+            "This is not an empty result -- the pattern never ran. Escape the metacharacters " ++
+            "(for example '{{' and '}}') or rewrite the pattern, then search again.",
+        .{ tool_error.marker, pattern, std.mem.trim(u8, diagnostic, " \t\r\n") },
+    );
+}
+
+/// What a non-zero, non-1 exit from the search engine actually means.
+pub const NonZeroExit = enum {
+    /// Matches were printed; something along the walk could not be read.
+    partial_walk,
+    /// Nothing ran: the pattern, glob or file type would not compile.
+    rejected_input,
+    /// Nothing ran, for a reason that is not about the input.
+    engine_failure,
+};
+
+/// Classify a non-zero exit. Matches on stdout settle it: ripgrep only
+/// prints them when the pattern compiled and the walk started, so whatever
+/// stderr says is about part of the tree, not about the input.
+pub fn classifyNonZeroExit(stdout: []const u8, stderr: []const u8) NonZeroExit {
+    if (stdout.len > 0) return .partial_walk;
+    if (looksLikeRejectedInput(stderr)) return .rejected_input;
+    return .engine_failure;
+}
+
+/// True when the engine's diagnostic is about an input it could not compile,
+/// rather than something it met during the walk.
+///
+/// Deliberately a whitelist of compile diagnostics: anything unrecognised is
+/// reported as a plain engine error, which says less but says nothing false.
+/// Claiming "the pattern never ran" for a permission error would send the
+/// model to rewrite a pattern that was correct.
+fn looksLikeRejectedInput(diagnostic: []const u8) bool {
+    const needles = [_][]const u8{
+        "regex parse error",
+        "error parsing regex",
+        "error parsing glob",
+        "unrecognized file type",
+        "unrecognized flag",
+        "pattern syntax error",
+        "repetition quantifier",
+        "unclosed",
+        "unopened",
+    };
+    for (needles) |needle| {
+        if (std.ascii.findIgnoreCase(diagnostic, needle) != null) return true;
+    }
+    return false;
+}
+
+/// A search that failed for a reason that is not about the input: no matches
+/// were printed, so there is nothing to return, but the cause is named
+/// verbatim instead of being guessed at.
+fn searchEngineError(allocator: std.mem.Allocator, diagnostic: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, diagnostic, " \t\r\n");
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\ngrep error: the search engine failed.\n{s}\n" ++
+            "This is not an empty result -- the search did not complete. " ++
+            "The pattern itself was accepted.",
+        .{ tool_error.marker, if (trimmed.len > 0) trimmed else "(no diagnostic)" },
+    );
+}
+
+/// A walk that hit something it could not read but still produced matches.
+/// The matches are the answer and come first; the diagnostic rides along so
+/// the caller knows the answer may be incomplete. NOT an error result: the
+/// rows below it are real.
+fn partialSearchResult(allocator: std.mem.Allocator, rows: []const u8, diagnostic: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, diagnostic, " \t\r\n");
+    if (trimmed.len == 0) return allocator.dupe(u8, rows);
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\n[search_incomplete=true] The search engine could not read part of the tree, so these matches may be incomplete:\n{s}",
+        .{ rows, trimmed },
+    );
+}
+
+/// Append the documented cross-file total to count-mode output.
+///
+/// Documented behaviour for `count` mode: a match count per file, followed by
+/// a total across all matching files. zcode emitted only the per-file rows,
+/// so the one number
+/// the mode exists to produce -- how common the pattern is across the
+/// codebase -- was left for the model to add up, which it is both bad at and
+/// should not have to do. A non-count mode passes straight through.
+///
+/// The total is computed from the rows actually being returned, so it agrees
+/// with what the caller can see even after `head_limit`/`offset` paginate.
+fn withCountTotal(allocator: std.mem.Allocator, rows: []const u8, output_mode: OutputMode) ![]u8 {
+    if (output_mode != .count) return allocator.dupe(u8, rows);
+
+    var total: usize = 0;
+    var files: usize = 0;
+    var lines = std.mem.splitScalar(u8, rows, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        const colon = std.mem.lastIndexOfScalar(u8, trimmed, ':') orelse continue;
+        const count = std.fmt.parseInt(usize, std.mem.trim(u8, trimmed[colon + 1 ..], " \t"), 10) catch continue;
+        total += count;
+        files += 1;
+    }
+    if (files == 0) return allocator.dupe(u8, rows);
+
+    const sep: []const u8 = if (std.mem.endsWith(u8, rows, "\n")) "" else "\n";
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}{s}Total: {d} {s} across {d} {s}",
+        .{
+            rows,
+            sep,
+            total,
+            if (total == 1) "match" else "matches",
+            files,
+            if (files == 1) "file" else "files",
+        },
+    );
 }
 
 /// tools-20: skip `offset` lines, then keep at most `head_limit` of the

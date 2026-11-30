@@ -311,6 +311,41 @@ test "glob rejects a regular file passed as search_path" {
     try testing.expect(std.mem.indexOf(u8, result, "Grep") != null);
 }
 
+test "glob lists a gitignored file, unlike Grep" {
+    // Documented asymmetry: Glob ignores .gitignore, Grep respects it.
+    // ripgrep respects it by default, so without `--no-ignore-vcs` on the
+    // `rg --files` argv, `Glob("dist/**/*.js")` answered "no matches found"
+    // in every repo that gitignores its build output -- and the builtin
+    // engine, which never filtered, disagreed with the rg path about what
+    // the same call means.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const init_result = std.process.run(testing.allocator, rt.io, .{
+        .argv = &.{ "git", "init", "-q", "." },
+        .cwd = .{ .path = cwd },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.SkipZigTest;
+    testing.allocator.free(init_result.stdout);
+    testing.allocator.free(init_result.stderr);
+    if (!(init_result.term == .exited and init_result.term.exited == 0)) return error.SkipZigTest;
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "generated.txt\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "generated.txt", .data = "built\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "source.txt", .data = "written\n" });
+
+    const result = try glob(testing.allocator, cwd, "*.txt", ".", 50);
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "source.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "generated.txt") != null);
+}
+
 test "glob dot path short-circuits the validation check" {
     // The default search_path "." means cwd. Validation is skipped
     // so a caller doesn't need rg + statFile + the full path
@@ -406,9 +441,16 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
         }
     }
 
+    // `--no-ignore-vcs` is the documented asymmetry between the two search
+    // tools: Glob ignores .gitignore, Grep respects it. ripgrep respects it
+    // by default, so without this flag `Glob("dist/**/*.js")` answered "no
+    // matches found" in every repo that gitignores its build output -- the
+    // one place a model most often needs to look at a generated file. Hidden
+    // files stay excluded (rg's default), so `.git/` is still skipped.
     const argv = [_][]const u8{
         "rg",
         "--files",
+        "--no-ignore-vcs",
         "-g",
         effective_pattern,
         effective_search_path,
