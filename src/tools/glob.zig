@@ -141,6 +141,96 @@ test "glob returns results or unavailable message" {
     try testing.expect(result.len > 0);
 }
 
+test "glob answers a relative pattern that carries a directory prefix" {
+    // The regression, end to end through the builtin engine: the custom test
+    // runner gives `std.process.run` no PATH, so rg is "not found" here and
+    // this is the walker answering. `pricing/**/*.py` used to return "no
+    // matches found" on every host without ripgrep, because the walker spells
+    // its candidates `./pricing/...` and the pattern was matched against that
+    // leading `.`.
+    //
+    // Documented: "src/**/*.ts matches all .ts files under src/"
+    // (tools-reference, "Glob tool behavior").
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "pricing/rules");
+    try tmp.dir.createDirPath(rt.io, "pricing/nested/deep");
+    try tmp.dir.createDirPath(rt.io, "other");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/rules/tier_gold.py", .data = "GOLD = 1\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/nested/deep/leaf.py", .data = "LEAF = 1\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/top.py", .data = "TOP = 1\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/rules/notes.txt", .data = "not python\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "other/outside.py", .data = "OUT = 1\n" });
+
+    const result = try glob(testing.allocator, cwd, "pricing/**/*.py", ".", 50);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"pricing/**/*.py\", \".\") returned:\n[{s}]\ncwd={s}\n", .{ result, cwd });
+    try testing.expect(std.mem.indexOf(u8, result, "pricing/rules/tier_gold.py") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "pricing/nested/deep/leaf.py") != null);
+    // `**` matches zero segments too, which is what rg does.
+    try testing.expect(std.mem.indexOf(u8, result, "pricing/top.py") != null);
+    // The prefix is a filter, not decoration: nothing outside it, and no
+    // other extension.
+    try testing.expect(std.mem.indexOf(u8, result, "outside.py") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "notes.txt") == null);
+}
+
+test "glob keeps a single-star directory prefix one level deep" {
+    // The other half of rg's segment rule: `*` never crosses a `/`, so
+    // `pricing/*.py` is the files directly in `pricing/` and nothing below
+    // it. Verified against rg 15.1 on this tree.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "pricing/rules");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/top.py", .data = "TOP = 1\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/rules/tier_gold.py", .data = "GOLD = 1\n" });
+
+    const result = try glob(testing.allocator, cwd, "pricing/*.py", ".", 50);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"pricing/*.py\", \".\") returned:\n[{s}]\ncwd={s}\n", .{ result, cwd });
+    try testing.expect(std.mem.indexOf(u8, result, "pricing/top.py") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "tier_gold.py") == null);
+}
+
+test "glob splits a tilde pattern that is absolute only after expansion" {
+    // `~/sub/**/*.py` is absolute once expanded, and an absolute pattern must
+    // be split into a search root plus a relative glob before it reaches
+    // `rg -g`, which treats its argument as relative and so silently matches
+    // nothing. The gate used to read the UN-expanded pattern, where the first
+    // byte is `~`, so the tilde form never got split.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(home);
+
+    try tmp.dir.createDirPath(rt.io, "sub/deep");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/deep/found.py", .data = "FOUND = 1\n" });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+
+    const result = try glob(testing.allocator, home, "~/sub/**/*.py", ".", 50);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"~/sub/**/*.py\") returned:\n[{s}]\nhome={s}\n", .{ result, home });
+    try testing.expect(std.mem.indexOf(u8, result, "found.py") != null);
+}
+
 test "sortByMtimeAndClip orders newest file first" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -537,8 +627,21 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     var effective_pattern: []const u8 = expanded_pattern;
     var effective_search_path: []const u8 = expanded_search_path;
 
-    if (std.fs.path.isAbsolute(pattern)) {
-        const split = extractGlobBaseDirectory(pattern);
+    // Gate on the EXPANDED pattern: `~/Documents/**/*.zig` is absolute only
+    // after tilde expansion, and an absolute pattern that reaches `rg -g`
+    // unsplit silently matches nothing -- the exact failure this split exists
+    // to prevent.
+    //
+    // A RELATIVE pattern is deliberately NOT rebased. ripgrep matches `-g`
+    // against the path relative to the directory it was invoked in, prefix and
+    // all (`rg --files -g 'rules/*.py' pricing` returns nothing), so rebasing
+    // the walk would answer a different question than rg answers -- and it
+    // would also turn the prefix into an explicitly-named search root, which
+    // `search_fallback.ignoredAbsPaths` exempts from .gitignore. The prefix is
+    // handled where it belongs, in the matcher: see
+    // `search_fallback.pathGlobMatch`.
+    if (std.fs.path.isAbsolute(expanded_pattern)) {
+        const split = extractGlobBaseDirectory(expanded_pattern);
         if (split.base_dir.len > 0) {
             effective_search_path = split.base_dir;
             effective_pattern = split.relative_pattern;

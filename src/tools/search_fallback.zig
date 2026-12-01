@@ -9,9 +9,9 @@
 //! was no way out.
 //!
 //! This module is that way out: a bounded directory walker plus
-//! `core/mini_regex` for content matching and `core/skill_visibility.globMatch`
-//! for path matching. It is deliberately NOT a ripgrep clone -- it is the
-//! answer to "search still has to work". Output is shaped exactly like the
+//! `core/mini_regex` for content matching and `pathGlobMatch` below for path
+//! matching. It is deliberately NOT a ripgrep clone -- it is the answer to
+//! "search still has to work". Output is shaped exactly like the
 //! ripgrep output the callers already post-process (`path:line:text`,
 //! `path-line-text` for context rows, bare paths, `path:count`), so the
 //! pagination and mtime-sorting above it need no special case.
@@ -25,7 +25,6 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const mini_regex = @import("../core/mini_regex.zig");
-const path_glob = @import("../core/skill_visibility.zig");
 const gitignore = @import("../core/gitignore.zig");
 
 /// Note appended to every builtin-engine result so the caller can tell which
@@ -107,6 +106,156 @@ fn hasAnyExtension(path: []const u8, exts: []const []const u8) bool {
     return false;
 }
 
+// --- Path globs ------------------------------------------------------------
+
+/// Path segments a glob or a candidate path is split into before matching.
+/// Past the cap the candidate simply does not match: 128 segments is five
+/// times the walker's `max_depth` plus room for an absolute search root.
+const max_glob_segments: usize = 128;
+
+/// Match a path against a ripgrep `--glob` pattern.
+///
+/// Both search tools are documented against ripgrep's glob dialect, which is
+/// SEGMENT-AWARE -- and that is the whole of this function:
+///
+///   * "`**/*.js` matches all `.js` files at any depth": `**` stands for ZERO
+///     or more whole path segments, so a `top.js` in the search root matches
+///     as well as a nested one.
+///   * "`src/**/*.ts` matches all `.ts` files under `src/`": a pattern that
+///     contains a `/` is ANCHORED at the search root, and `*` / `?` never
+///     cross a `/`. So `src/*.ts` finds only the `.ts` files directly in
+///     `src/`, and `rules/*.py` with `path: "pricing"` finds nothing, because
+///     the path it is matched against reads `pricing/rules/...`.
+///   * "`*.{json,yaml}` matches `.json` and `.yaml` files": a pattern with NO
+///     `/` is matched against the BASENAME alone, so it finds those files at
+///     any depth. (The docs gloss that bullet as "in the current directory";
+///     rg is what the reference actually runs, and `rg --files -g '*.py'`
+///     lists nested `.py` files too, so the basename rule is what parity
+///     means here. The braces are expanded by `globMatchBraces` below.)
+///
+/// (tools-reference, "Glob tool behavior". Each rule was also checked against
+/// rg 15.1 on a tree of `pricing/{top.py,rules/tier_gold.py,rules/notes.txt,
+/// nested/deep/leaf.py}` plus `other/x.py`: `-g 'pricing/**/*.py'` returns the
+/// three `.py` files including `pricing/top.py`, `-g 'pricing/*.py'` returns
+/// only `pricing/top.py`, and `-g 'rules/*.py'` returns nothing.)
+///
+/// The candidate loses a leading `./` first. The walker spells a result under
+/// the default search root `./like/this`, exactly as `rg --files` does, and rg
+/// matches its globs against the path WITHOUT that prefix -- which is why a
+/// directory-prefixed relative pattern used to find nothing here: the literal
+/// `p` of `pricing/**/*.py` was compared against the `.` of
+/// `./pricing/rules/tier_gold.py`.
+///
+/// A leading `./` on the PATTERN is not stripped, because rg does not strip it
+/// either (`-g './pricing/**/*.py'` returns nothing). A host with ripgrep and
+/// a host without have to answer one pattern the same way.
+pub fn pathGlobMatch(pattern: []const u8, path: []const u8) bool {
+    const text = stripDotSlashPrefix(path);
+
+    if (std.mem.indexOfScalar(u8, pattern, '/') == null) {
+        const base = if (std.mem.lastIndexOfScalar(u8, text, '/')) |i| text[i + 1 ..] else text;
+        return segmentMatch(pattern, base);
+    }
+    return anchoredGlobMatch(pattern, text);
+}
+
+/// Drop the `./` that `rg --files` (and the builtin walker, which copies its
+/// shape) puts in front of every result when the search root is `.`.
+fn stripDotSlashPrefix(path: []const u8) []const u8 {
+    var p = path;
+    while (std.mem.startsWith(u8, p, "./")) p = p[2..];
+    return p;
+}
+
+/// A whole-segment `**`. `***` and longer are treated the same rather than
+/// rejected, so a typo degrades to "any depth" instead of to "no matches".
+fn isDoubleStarSegment(seg: []const u8) bool {
+    if (seg.len < 2) return false;
+    for (seg) |c| {
+        if (c != '*') return false;
+    }
+    return true;
+}
+
+/// Split `s` on `/` into `buf`, or null if it has more segments than the cap.
+fn splitSegments(buf: *[max_glob_segments][]const u8, s: []const u8) ?[][]const u8 {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, s, '/');
+    while (it.next()) |seg| {
+        if (n == max_glob_segments) return null;
+        buf[n] = seg;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+/// Segment-wise wildcard match, anchored at both ends. Same two-pointer
+/// backtracking as `segmentMatch` below, one level up: a `**` segment plays
+/// the part `*` plays among bytes, and `segmentMatch` plays the part byte
+/// equality plays.
+fn anchoredGlobMatch(pattern: []const u8, text: []const u8) bool {
+    var pat_buf: [max_glob_segments][]const u8 = undefined;
+    var txt_buf: [max_glob_segments][]const u8 = undefined;
+    const pats = splitSegments(&pat_buf, pattern) orelse return false;
+    const texts = splitSegments(&txt_buf, text) orelse return false;
+
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star_pi: ?usize = null;
+    var star_ti: usize = 0;
+
+    while (ti < texts.len) {
+        // `**` first: `segmentMatch` would also accept it, but greedily and
+        // for exactly one segment, which is not what `**` means.
+        if (pi < pats.len and isDoubleStarSegment(pats[pi])) {
+            pi += 1;
+            star_pi = pi;
+            star_ti = ti;
+        } else if (pi < pats.len and segmentMatch(pats[pi], texts[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if (star_pi) |sp| {
+            // Mismatch: let the last `**` swallow one more segment and retry.
+            pi = sp;
+            star_ti += 1;
+            ti = star_ti;
+        } else return false;
+    }
+
+    // Path exhausted: whatever pattern is left has to be `**` segments, which
+    // match zero segments.
+    while (pi < pats.len and isDoubleStarSegment(pats[pi])) pi += 1;
+    return pi == pats.len;
+}
+
+/// Wildcard match within ONE path segment: `*` is any run of bytes, `?` is
+/// exactly one. Neither can match a `/`, which is free here because a segment
+/// never contains one.
+fn segmentMatch(pattern: []const u8, text: []const u8) bool {
+    var p: usize = 0;
+    var t: usize = 0;
+    var star_p: ?usize = null;
+    var star_t: usize = 0;
+
+    while (t < text.len) {
+        if (p < pattern.len and (pattern[p] == '?' or pattern[p] == text[t])) {
+            p += 1;
+            t += 1;
+        } else if (p < pattern.len and pattern[p] == '*') {
+            while (p < pattern.len and pattern[p] == '*') p += 1;
+            star_p = p;
+            star_t = t;
+        } else if (star_p) |sp| {
+            p = sp;
+            star_t += 1;
+            t = star_t;
+        } else return false;
+    }
+
+    while (p < pattern.len and pattern[p] == '*') p += 1;
+    return p == pattern.len;
+}
+
 // --- Brace alternation -----------------------------------------------------
 
 /// Longest pattern a brace expansion is attempted on. Past it the pattern is
@@ -124,17 +273,17 @@ const max_brace_depth: usize = 8;
 /// directory that plainly held both.
 ///
 /// A `{` with no matching `}` (or a group with no comma) is matched
-/// literally, which is what `skill_visibility.globMatch` does with braces
-/// anyway -- so a pattern that merely contains a brace keeps its old meaning.
+/// literally -- so a pattern that merely contains a brace keeps its old
+/// meaning.
 pub fn globMatchBraces(pattern: []const u8, path: []const u8) bool {
     return globMatchBracesDepth(pattern, path, 0);
 }
 
 fn globMatchBracesDepth(pattern: []const u8, path: []const u8, depth: usize) bool {
     if (depth >= max_brace_depth or pattern.len > max_brace_pattern_bytes) {
-        return path_glob.globMatch(pattern, path);
+        return pathGlobMatch(pattern, path);
     }
-    const group = findBraceGroup(pattern) orelse return path_glob.globMatch(pattern, path);
+    const group = findBraceGroup(pattern) orelse return pathGlobMatch(pattern, path);
 
     const prefix = pattern[0..group.open];
     const suffix = pattern[group.close + 1 ..];
@@ -144,7 +293,7 @@ fn globMatchBracesDepth(pattern: []const u8, path: []const u8, depth: usize) boo
     var alts = TopLevelCommas{ .body = body };
     while (alts.next()) |alt| {
         const total = prefix.len + alt.len + suffix.len;
-        if (total > buf.len) return path_glob.globMatch(pattern, path);
+        if (total > buf.len) return pathGlobMatch(pattern, path);
         @memcpy(buf[0..prefix.len], prefix);
         @memcpy(buf[prefix.len..][0..alt.len], alt);
         @memcpy(buf[prefix.len + alt.len ..][0..suffix.len], suffix);
@@ -1116,6 +1265,62 @@ test "grepContent refuses an unsupported pattern rather than answering wrongly" 
     defer testing.allocator.free(res.unsupported);
     try testing.expect(std.mem.indexOf(u8, res.unsupported, "word boundary") != null);
     try testing.expect(std.mem.indexOf(u8, res.unsupported, "Install ripgrep") != null);
+}
+
+test "pathGlobMatch anchors a directory-prefixed pattern at the search root" {
+    // The regression. The walker spells a result under the default root
+    // `./pricing/rules/tier_gold.py`, the way `rg --files` does, and rg
+    // matches `-g` against the path with that `./` gone. Comparing the
+    // pattern's literal `p` against the candidate's `.` made every relative
+    // pattern carrying a static directory prefix answer "no matches found".
+    try testing.expect(pathGlobMatch("pricing/**/*.py", "./pricing/rules/tier_gold.py"));
+    try testing.expect(pathGlobMatch("pricing/**/*.py", "pricing/rules/tier_gold.py"));
+    // Documented: "src/**/*.ts matches all .ts files under src/".
+    try testing.expect(pathGlobMatch("src/**/*.ts", "./src/a.ts"));
+    try testing.expect(pathGlobMatch("src/**/*.ts", "./src/deep/nested/a.ts"));
+    try testing.expect(!pathGlobMatch("src/**/*.ts", "./other/a.ts"));
+    try testing.expect(!pathGlobMatch("src/**/*.ts", "./src/a.tsx"));
+
+    // Anchored means anchored: the prefix is matched from the search root, not
+    // found anywhere in the path.
+    try testing.expect(!pathGlobMatch("rules/*.py", "./pricing/rules/tier_gold.py"));
+}
+
+test "pathGlobMatch gives * and ** ripgrep's segment semantics" {
+    // `**` is zero OR more segments: both verified against rg 15.1, where
+    // `-g 'pricing/**/*.py'` lists `pricing/top.py` alongside the nested ones.
+    try testing.expect(pathGlobMatch("pricing/**/*.py", "./pricing/top.py"));
+    try testing.expect(pathGlobMatch("pricing/**/*.py", "./pricing/nested/deep/leaf.py"));
+    // Documented: "**/*.js matches all .js files at any depth" -- depth 0 too.
+    try testing.expect(pathGlobMatch("**/*.js", "./top.js"));
+    try testing.expect(pathGlobMatch("**/*.js", "./src/deep/nested/leaf.js"));
+    try testing.expect(!pathGlobMatch("**/*.js", "./src/leaf.ts"));
+
+    // A single `*` does NOT cross a separator: `rg -g 'pricing/*.py'` returns
+    // only `pricing/top.py` on the same tree.
+    try testing.expect(pathGlobMatch("pricing/*.py", "./pricing/top.py"));
+    try testing.expect(!pathGlobMatch("pricing/*.py", "./pricing/rules/tier_gold.py"));
+
+    // `?` is one byte, and also does not cross a separator.
+    try testing.expect(pathGlobMatch("src/foo?.zig", "./src/foo1.zig"));
+    try testing.expect(!pathGlobMatch("src/foo?.zig", "./src/foo/.zig"));
+
+    // A trailing `/**` takes everything below the prefix, at any depth.
+    try testing.expect(pathGlobMatch("pricing/**", "./pricing/top.py"));
+    try testing.expect(pathGlobMatch("pricing/**", "./pricing/rules/notes.txt"));
+    try testing.expect(!pathGlobMatch("pricing/**", "./other/x.py"));
+
+    // A pattern with no separator at all is matched against the basename, so
+    // it still finds nested files -- globset's own rule, and the one the
+    // pattern-free `*.{json,yaml}` bullet relies on.
+    try testing.expect(pathGlobMatch("*.py", "./pricing/rules/tier_gold.py"));
+    try testing.expect(pathGlobMatch("*.py", "top.py"));
+    try testing.expect(!pathGlobMatch("*.py", "./pricing/rules/notes.txt"));
+
+    // An absolute candidate (the shape an absolute `path` produces) keeps
+    // working: the leading empty segment is just another segment for `**`.
+    try testing.expect(pathGlobMatch("**/*.py", "/abs/pricing/rules/tier_gold.py"));
+    try testing.expect(pathGlobMatch("*.py", "/abs/pricing/rules/tier_gold.py"));
 }
 
 test "globMatchBraces expands alternation the way ripgrep's -g does" {
