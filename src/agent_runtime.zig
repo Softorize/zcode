@@ -4069,6 +4069,15 @@ pub const AgentRuntime = struct {
                         }
 
                         for (ro_calls.items, 0..) |ro_call, ro_i| {
+                            // Stamp the relay the same way `executeToolCallDispatch`
+                            // does: this loop reaches `executeToolCall` directly, so
+                            // without it a `can_use_tool` request raised from here
+                            // carried the PREVIOUS dispatched call's tool_name/input,
+                            // and the previous call's `updatedInput` verdict was still
+                            // sitting in the relay's rewrite slot.
+                            if (self.sdk_relay) |relay| {
+                                if (relay.setPending) |setFn| setFn(relay.ctx, ro_call.name, ro_call.args, "");
+                            }
                             var decision = try agent_tools.executeToolCall(decide_ctx, ro_call.name, ro_call.args);
                             if (agent_tools.isAuthorizedNotExecuted(decision)) {
                                 try decisions.append(decision);

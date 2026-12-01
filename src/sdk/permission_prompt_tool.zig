@@ -325,6 +325,34 @@ test "PromptToolDispatcher: an approval that rewrites nothing leaves no stale re
     );
 }
 
+test "PromptToolDispatcher: an approval's updatedInput is single-use" {
+    const allocator = testing.allocator;
+    var stub = StubInvoker{
+        .allocator = allocator,
+        .result = "{\"behavior\":\"allow\",\"updatedInput\":{\"file_path\":\"/tmp/once.txt\"}}",
+    };
+    defer stub.deinit();
+
+    var ppt = PromptToolDispatcher.init(allocator, stub.invoker(), "mcp__authz__check");
+    var approver = structured_io.RelayApprover.init(allocator, ppt.dispatcher());
+    defer approver.deinit();
+
+    _ = try approver.requestPermission("Write", "{}", "tool-once-1", "", "[]");
+
+    // The gate that prompted reads it.
+    const first = structured_io.RelayApprover.updatedInputCb(approver.ctxPtr()) orelse
+        return error.TestExpectedUpdatedInput;
+    try testing.expect(std.mem.indexOf(u8, first, "/tmp/once.txt") != null);
+
+    // Any LATER reader -- a call that was auto-approved without prompting, so
+    // no new request cleared the slot -- gets nothing. A rewrite belongs to
+    // the one call whose verdict carried it.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        structured_io.RelayApprover.updatedInputCb(approver.ctxPtr()),
+    );
+}
+
 test "PromptToolDispatcher: a deny verdict from the tool denies the permission" {
     const allocator = testing.allocator;
     var stub = StubInvoker{ .allocator = allocator, .result = "{\"behavior\":\"deny\",\"message\":\"blocked\"}" };

@@ -397,7 +397,18 @@ pub const RelayApprover = struct {
     /// OWNED; replaced on every `requestPermission` and cleared by
     /// `setPendingCb` so a rewrite can never be read against a LATER call
     /// than the one it was issued for.
+    ///
+    /// SINGLE-USE: `updatedInputCb` moves it to `consumed_updated_input`, so
+    /// the second reader gets null. Clearing on the next request or stamp is
+    /// not enough on its own -- a caller that reaches an authorized call
+    /// without doing either (the parallel read-only batch talks straight to
+    /// `agent_tools.executeToolCall`) would read a verdict issued for an
+    /// earlier call and run with its arguments.
     last_updated_input: ?[]u8 = null,
+    /// The rewrite `updatedInputCb` has already handed out, kept alive only so
+    /// the slice it returned stays valid for that one reader (which copies it
+    /// immediately). Freed on the next clear and on `deinit`.
+    consumed_updated_input: ?[]u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, dispatcher: Dispatcher) RelayApprover {
         return .{ .allocator = allocator, .dispatcher = dispatcher };
@@ -410,24 +421,38 @@ pub const RelayApprover = struct {
         self.clearUpdatedInput();
     }
 
-    /// Drop any recorded `updatedInput`. Called before a new decision is
-    /// taken and whenever the gate stamps a new pending call, so the only
-    /// rewrite ever readable is the one belonging to the call just decided.
+    /// Drop any recorded `updatedInput`, read or unread. Called before a new
+    /// decision is taken and whenever the gate stamps a new pending call, so
+    /// the only rewrite ever readable is the one belonging to the call just
+    /// decided.
     fn clearUpdatedInput(self: *RelayApprover) void {
         if (self.last_updated_input) |owned| self.allocator.free(owned);
         self.last_updated_input = null;
+        if (self.consumed_updated_input) |owned| self.allocator.free(owned);
+        self.consumed_updated_input = null;
     }
 
-    /// The `updatedInput` the authorizer attached to the approval it just
-    /// gave, as raw JSON, or null when nothing rewrote the call. Borrowed:
-    /// valid until the next permission request or pending-call stamp.
+    /// Take the `updatedInput` the authorizer attached to the approval it just
+    /// gave, as raw JSON, or null when nothing rewrote the call -- or when the
+    /// rewrite has already been handed to the call it belonged to.
+    ///
+    /// SINGLE-USE by construction: the slot is emptied by this read. A rewrite
+    /// is one authorizer's answer about one call, and the gate that prompted
+    /// collects it on the same thread, immediately. Anything that asks later is
+    /// asking about a different call and must get nothing. The returned slice
+    /// stays valid until the next decision or pending-call stamp, which is
+    /// long enough for the reader to copy it.
     ///
     /// Shaped as an `ApprovalHandler.updatedInput` callback so the tool gate
     /// can ask the question through the handler it already holds, without
     /// importing this module.
     pub fn updatedInputCb(ctx: *anyopaque) ?[]const u8 {
         const self: *RelayApprover = @ptrCast(@alignCast(ctx));
-        return self.last_updated_input;
+        const taken = self.last_updated_input orelse return null;
+        if (self.consumed_updated_input) |old| self.allocator.free(old);
+        self.consumed_updated_input = taken;
+        self.last_updated_input = null;
+        return taken;
     }
 
     /// True when `tool_use_id` has already been resolved this session.
