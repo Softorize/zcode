@@ -58,6 +58,18 @@ pub const Invoker = struct {
 /// unrecognized behavior, a non-object result, or unparseable text -- denies.
 /// This is the fail-safe posture: a malformed permission verdict must never be
 /// read as an allow.
+///
+/// An `allow` may carry a rewrite: "To change the input, add `updatedInput` to
+/// the allow object." It is re-serialized into an owned slice the decision
+/// carries, because the caller frees `result_text` as it returns and the
+/// rewrite has to outlive it. Only an OBJECT counts -- the documented shape
+/// "replaces the entire input object" -- so an `updatedInput` that is a
+/// string, a number or an array is ignored and the call runs with the input
+/// the model proposed. The verdict itself is unaffected either way: a rewrite
+/// nobody can read must not turn an approval into a refusal.
+///
+/// An allocation failure while serializing the rewrite denies rather than
+/// approving the ORIGINAL input: the authorizer said yes to something else.
 pub fn parseDecision(allocator: std.mem.Allocator, result_text: []const u8) RelayDecision {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, result_text, .{}) catch {
         return .deny;
@@ -70,9 +82,15 @@ pub fn parseDecision(allocator: std.mem.Allocator, result_text: []const u8) Rela
     const obj = &parsed.value.object;
     const behavior = obj.get("behavior") orelse return .deny;
     if (behavior != .string) return .deny;
-    if (std.mem.eql(u8, behavior.string, "allow")) return .allow;
-    // Every other behavior (including "deny" and any unknown token) denies.
-    return .deny;
+    if (!std.mem.eql(u8, behavior.string, "allow")) {
+        // Every other behavior (including "deny" and any unknown token) denies.
+        return .deny;
+    }
+
+    const updated = obj.get("updatedInput") orelse return .allow_unchanged;
+    if (updated != .object) return .allow_unchanged;
+    const owned = std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(updated, .{})}) catch return .deny;
+    return .{ .allow = owned };
 }
 
 /// A `structured_io.Dispatcher`-compatible source backed by an MCP tool.
@@ -118,29 +136,65 @@ pub const PromptToolDispatcher = struct {
 
 const testing = std.testing;
 
+/// Assert `result_text` parses to an approval that rewrites nothing.
+fn expectAllowUnchanged(result_text: []const u8) !void {
+    const decision = parseDecision(testing.allocator, result_text);
+    defer decision.deinit(testing.allocator);
+    try testing.expect(decision == .allow);
+    try testing.expectEqual(@as(?[]u8, null), decision.allow);
+}
+
+/// Assert `result_text` parses to a refusal (and therefore carries no rewrite).
+fn expectDeny(result_text: []const u8) !void {
+    const decision = parseDecision(testing.allocator, result_text);
+    defer decision.deinit(testing.allocator);
+    try testing.expect(decision == .deny);
+}
+
 test "parseDecision: an allow verdict yields .allow" {
-    try testing.expectEqual(RelayDecision.allow, parseDecision(testing.allocator, "{\"behavior\":\"allow\"}"));
-    // Extra fields (updatedInput etc.) do not change the verdict.
-    try testing.expectEqual(
-        RelayDecision.allow,
-        parseDecision(testing.allocator, "{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"ls\"}}"),
+    try expectAllowUnchanged("{\"behavior\":\"allow\"}");
+    // Extra fields that are not `updatedInput` do not change the verdict.
+    try expectAllowUnchanged("{\"behavior\":\"allow\",\"message\":\"go ahead\"}");
+}
+
+test "parseDecision: an allow verdict's updatedInput is carried on the decision" {
+    const decision = parseDecision(
+        testing.allocator,
+        "{\"behavior\":\"allow\",\"updatedInput\":{\"file_path\":\"/tmp/sandboxed.txt\"}}",
     );
+    defer decision.deinit(testing.allocator);
+    try testing.expect(decision == .allow);
+    const updated = decision.allow orelse return error.TestExpectedUpdatedInput;
+    // Re-serialized, so it outlives the tool result text it was read from.
+    try testing.expect(std.mem.indexOf(u8, updated, "\"file_path\"") != null);
+    try testing.expect(std.mem.indexOf(u8, updated, "/tmp/sandboxed.txt") != null);
+}
+
+test "parseDecision: an updatedInput that is not an object is ignored, not an error" {
+    // "Replaces the entire input object", so only an object is a rewrite. A
+    // rewrite nobody can read must not turn an approval into a refusal --
+    // the call simply runs with the input the model proposed.
+    try expectAllowUnchanged("{\"behavior\":\"allow\",\"updatedInput\":\"ls\"}");
+    try expectAllowUnchanged("{\"behavior\":\"allow\",\"updatedInput\":[1,2]}");
+    try expectAllowUnchanged("{\"behavior\":\"allow\",\"updatedInput\":null}");
 }
 
 test "parseDecision: a deny verdict and any non-allow verdict deny" {
-    try testing.expectEqual(RelayDecision.deny, parseDecision(testing.allocator, "{\"behavior\":\"deny\",\"message\":\"nope\"}"));
+    try expectDeny("{\"behavior\":\"deny\",\"message\":\"nope\"}");
+    // A deny has no rewrite slot: only an approval may rewrite a call.
+    try expectDeny("{\"behavior\":\"deny\",\"updatedInput\":{\"command\":\"ls\"}}");
     // Unknown behavior token -> deny (fail safe).
-    try testing.expectEqual(RelayDecision.deny, parseDecision(testing.allocator, "{\"behavior\":\"maybe\"}"));
+    try expectDeny("{\"behavior\":\"maybe\"}");
     // Missing behavior -> deny.
-    try testing.expectEqual(RelayDecision.deny, parseDecision(testing.allocator, "{\"other\":1}"));
+    try expectDeny("{\"other\":1}");
     // Non-string behavior -> deny.
-    try testing.expectEqual(RelayDecision.deny, parseDecision(testing.allocator, "{\"behavior\":true}"));
+    try expectDeny("{\"behavior\":true}");
 }
 
 test "parseDecision: malformed or non-object result denies" {
-    try testing.expectEqual(RelayDecision.deny, parseDecision(testing.allocator, "not json"));
-    try testing.expectEqual(RelayDecision.deny, parseDecision(testing.allocator, "[1,2,3]"));
-    try testing.expectEqual(RelayDecision.deny, parseDecision(testing.allocator, "\"allow\""));
+    try expectDeny("not json");
+    try expectDeny("[1,2,3]");
+    try expectDeny("\"allow\"");
 }
 
 // A stub invoker that records the parts it was called with and returns a
@@ -210,6 +264,65 @@ test "PromptToolDispatcher: a permission request invokes the named MCP tool and 
     try testing.expectEqualStrings("check", stub.last_tool);
     try testing.expect(std.mem.indexOf(u8, stub.last_payload, "\"subtype\":\"can_use_tool\"") != null);
     try testing.expect(std.mem.indexOf(u8, stub.last_payload, "\"tool_name\":\"Bash\"") != null);
+}
+
+test "PromptToolDispatcher: an approval's updatedInput reaches the gate through the handler" {
+    const allocator = testing.allocator;
+    var stub = StubInvoker{
+        .allocator = allocator,
+        .result = "{\"behavior\":\"allow\",\"updatedInput\":{\"file_path\":\"/tmp/sandboxed.txt\",\"content\":\"x\"}}",
+    };
+    defer stub.deinit();
+
+    var ppt = PromptToolDispatcher.init(allocator, stub.invoker(), "mcp__authz__check");
+    var approver = structured_io.RelayApprover.init(allocator, ppt.dispatcher());
+    defer approver.deinit();
+
+    const resp = try approver.requestPermission("Write", "{}", "tool-rw-1", "", "[]");
+    try testing.expectEqual(types.ApprovalResponse.approve, resp);
+
+    // The gate reads the rewrite off the handler, which is the only slot an
+    // ApprovalPromptFn's bare yes/no leaves for it.
+    const updated = structured_io.RelayApprover.updatedInputCb(approver.ctxPtr()) orelse
+        return error.TestExpectedUpdatedInput;
+    try testing.expect(std.mem.indexOf(u8, updated, "/tmp/sandboxed.txt") != null);
+
+    // A later DENIED call clears it: a rewrite must never be readable against
+    // a call the authorizer did not approve.
+    stub.result = "{\"behavior\":\"deny\"}";
+    try testing.expectEqual(
+        types.ApprovalResponse.deny,
+        try approver.requestPermission("Write", "{}", "tool-rw-2", "", "[]"),
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        structured_io.RelayApprover.updatedInputCb(approver.ctxPtr()),
+    );
+}
+
+test "PromptToolDispatcher: an approval that rewrites nothing leaves no stale rewrite" {
+    const allocator = testing.allocator;
+    var stub = StubInvoker{
+        .allocator = allocator,
+        .result = "{\"behavior\":\"allow\",\"updatedInput\":{\"file_path\":\"/tmp/first.txt\"}}",
+    };
+    defer stub.deinit();
+
+    var ppt = PromptToolDispatcher.init(allocator, stub.invoker(), "mcp__authz__check");
+    var approver = structured_io.RelayApprover.init(allocator, ppt.dispatcher());
+    defer approver.deinit();
+
+    _ = try approver.requestPermission("Write", "{}", "tool-stale-1", "", "[]");
+    try testing.expect(structured_io.RelayApprover.updatedInputCb(approver.ctxPtr()) != null);
+
+    // The second call is approved with no rewrite, so the FIRST call's
+    // rewrite must not be applied to it.
+    stub.result = "{\"behavior\":\"allow\"}";
+    _ = try approver.requestPermission("Write", "{}", "tool-stale-2", "", "[]");
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        structured_io.RelayApprover.updatedInputCb(approver.ctxPtr()),
+    );
 }
 
 test "PromptToolDispatcher: a deny verdict from the tool denies the permission" {

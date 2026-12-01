@@ -1007,6 +1007,9 @@ const PromptToolGate = struct {
             .ctx = @ptrCast(&self.approver),
             .prompt = structured_io.RelayApprover.promptCb,
             .setPending = structured_io.RelayApprover.setPendingCb,
+            // The named authorizer may approve a call with a rewritten input;
+            // this is how the tool gate collects it.
+            .updatedInput = structured_io.RelayApprover.updatedInputCb,
         };
     }
 };
@@ -2060,6 +2063,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 .ctx = @ptrCast(&self.relay_approver.?),
                 .prompt = structured_io.RelayApprover.promptCb,
                 .setPending = structured_io.RelayApprover.setPendingCb,
+                .updatedInput = structured_io.RelayApprover.updatedInputCb,
             };
             // cli-headless-03: a named `--permission-prompt-tool` overrides
             // the host relay for this session -- the operator pointed at a
@@ -2091,7 +2095,9 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
 
             const decision = try self.awaitDecision(req_id);
             return switch (decision) {
-                .approve, .approve_always => .allow,
+                // The host's `control_response` carries a yes/no only, so a
+                // host-relay approval never rewrites the input.
+                .approve, .approve_always => structured_io.RelayDecision.allow_unchanged,
                 .deny => .deny,
             };
         }

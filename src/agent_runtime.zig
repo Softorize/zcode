@@ -443,6 +443,17 @@ pub const ApprovalHandler = struct {
     /// message. Called once per dispatched tool call, before `prompt` may run.
     /// `null` for every non-relay handler (REPL, stdin) -- they are unaffected.
     setPending: ?*const fn (ctx: *anyopaque, tool_name: []const u8, input_json: []const u8, tool_use_id: []const u8) void = null,
+    /// The `updatedInput` object (raw JSON) this authorizer attached to the
+    /// approval it just gave, or null when it rewrote nothing. Borrowed from
+    /// the handler and only meaningful immediately after `prompt` returned an
+    /// approval for THIS call.
+    ///
+    /// `prompt` returns a bare yes/no, so a relay-shaped authorizer that can
+    /// rewrite a call ("To change the input, add `updatedInput` to the allow
+    /// object") has nowhere to put the rewrite; this is where the gate
+    /// collects it. `null` for every handler that cannot rewrite a call (the
+    /// REPL prompt, the stdin prompt) -- they are unaffected.
+    updatedInput: ?*const fn (ctx: *anyopaque) ?[]const u8 = null,
 };
 
 /// Minimum turn duration (seconds) at which we emit a terminal

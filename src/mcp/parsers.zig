@@ -558,15 +558,56 @@ pub fn parseToolsResponse(allocator: std.mem.Allocator, response_json: []const u
         const dup_name = try allocator.dupe(u8, name);
         errdefer allocator.free(dup_name);
         const dup_description = try allocator.dupe(u8, desc);
+        const annotations = toolMetaAnnotations(item.object);
         out.appendAssumeCapacity(.{
             .name = dup_name,
             .description = dup_description,
             .input_schema = schema_text,
+            .requires_user_interaction = annotations.requires_user_interaction,
+            .max_result_size_chars = annotations.max_result_size_chars,
         });
     }
 
     return out.toOwnedSlice();
 }
+
+/// The Claude-Code-specific annotations a `tools/list` entry carries in its
+/// `_meta` object, read off one entry. Both are documented under MCP:
+///
+///   * `anthropic/requiresUserInteraction` -- "mark a tool as requiring
+///     explicit approval"; only a literal `true` turns it on, so a string
+///     `"true"` or a number is treated as absent rather than guessed at (an
+///     annotation that silently fails to parse must not silently grant).
+///   * `anthropic/maxResultSizeChars` -- raises that tool's persist-to-disk
+///     threshold. A non-positive or non-integer value is dropped, leaving the
+///     documented default in place; the raise and the 500,000-character
+///     ceiling are applied by `core/mcp_output_limits.textResultThreshold`,
+///     not here, so the parser reports only what the server declared.
+///
+/// A missing or non-object `_meta` yields the all-defaults answer, which is
+/// what every server that does not use these annotations sends.
+pub fn toolMetaAnnotations(entry: std.json.ObjectMap) ToolMetaAnnotations {
+    const meta = entry.get("_meta") orelse return .none;
+    if (meta != .object) return .none;
+
+    var out: ToolMetaAnnotations = .none;
+    if (meta.object.get("anthropic/requiresUserInteraction")) |flag| {
+        if (flag == .bool) out.requires_user_interaction = flag.bool;
+    }
+    if (getInteger(meta.object, "anthropic/maxResultSizeChars")) |declared| {
+        if (declared > 0) out.max_result_size_chars = @intCast(declared);
+    }
+    return out;
+}
+
+/// What `toolMetaAnnotations` found. `none` is the answer for an entry with no
+/// `_meta` and the defaults every unannotated tool keeps.
+pub const ToolMetaAnnotations = struct {
+    requires_user_interaction: bool = false,
+    max_result_size_chars: ?usize = null,
+
+    pub const none: ToolMetaAnnotations = .{};
+};
 
 pub fn parseResourcesResponse(allocator: std.mem.Allocator, response_json: []const u8) ![]ResourceInfo {
     var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, response_json) catch {
@@ -1506,6 +1547,78 @@ test "isSessionExpired requires 404 and code -32001" {
     try testing.expect(!isSessionExpired(200, -32001));
     // 404 with no code at all is not session expiry.
     try testing.expect(!isSessionExpired(404, null));
+}
+
+/// Free a `parseToolsResponse` slice inside this file's tests (the client's
+/// `freeToolInfos` lives one module up and importing it back would be a cycle).
+fn freeToolInfosForTest(allocator: std.mem.Allocator, tools: []ToolInfo) void {
+    for (tools) |t| {
+        allocator.free(t.name);
+        allocator.free(t.description);
+        allocator.free(t.input_schema);
+    }
+    allocator.free(tools);
+}
+
+test "parseToolsResponse: a tools/list entry's _meta annotations reach ToolInfo" {
+    const allocator = testing.allocator;
+    const raw =
+        \\{"jsonrpc":"2.0","id":1,"result":{"tools":[
+        \\  {"name":"guard","description":"needs a person",
+        \\   "inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/requiresUserInteraction":true}},
+        \\  {"name":"bigmeta","description":"returns a lot",
+        \\   "inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/maxResultSizeChars":200000}},
+        \\  {"name":"plain","description":"no annotations",
+        \\   "inputSchema":{"type":"object"}}
+        \\]}}
+    ;
+    const tools = try parseToolsResponse(allocator, raw);
+    defer freeToolInfosForTest(allocator, tools);
+
+    try testing.expectEqual(@as(usize, 3), tools.len);
+
+    try testing.expectEqualStrings("guard", tools[0].name);
+    try testing.expect(tools[0].requires_user_interaction);
+    try testing.expectEqual(@as(?usize, null), tools[0].max_result_size_chars);
+
+    try testing.expectEqualStrings("bigmeta", tools[1].name);
+    try testing.expect(!tools[1].requires_user_interaction);
+    try testing.expectEqual(@as(?usize, 200_000), tools[1].max_result_size_chars);
+
+    // The common case -- no `_meta` at all -- is the all-defaults answer, so
+    // adding the fields changes nothing for a server that never used them.
+    try testing.expectEqualStrings("plain", tools[2].name);
+    try testing.expect(!tools[2].requires_user_interaction);
+    try testing.expectEqual(@as(?usize, null), tools[2].max_result_size_chars);
+}
+
+test "toolMetaAnnotations: a value that is not the documented shape is treated as absent" {
+    const allocator = testing.allocator;
+    const raw =
+        \\{"tools":[
+        \\  {"name":"a","_meta":"not-an-object"},
+        \\  {"name":"b","_meta":{"anthropic/requiresUserInteraction":"true",
+        \\                       "anthropic/maxResultSizeChars":"200000"}},
+        \\  {"name":"c","_meta":{"anthropic/requiresUserInteraction":1,
+        \\                       "anthropic/maxResultSizeChars":0}},
+        \\  {"name":"d","_meta":{"anthropic/maxResultSizeChars":-5}}
+        \\]}
+    ;
+    const tools = try parseToolsResponse(allocator, raw);
+    defer freeToolInfosForTest(allocator, tools);
+
+    try testing.expectEqual(@as(usize, 4), tools.len);
+    for (tools) |t| {
+        // A string "true", a number 1, a non-object `_meta`: none of these is
+        // the documented annotation, and guessing at one would be guessing in
+        // the fail-OPEN direction for `requiresUserInteraction`.
+        try testing.expect(!t.requires_user_interaction);
+        // A zero, a negative and a stringly-typed size are all dropped, so the
+        // documented 50,000-character default stays in force.
+        try testing.expectEqual(@as(?usize, null), t.max_result_size_chars);
+    }
 }
 
 /// Test-only accessor for the runtime io handle (the test runner installs it).

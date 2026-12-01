@@ -20,6 +20,7 @@ const mcp_oauth = @import("oauth.zig");
 const websocket = @import("websocket.zig");
 const parsers = @import("parsers.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
+const mcp_name = @import("../core/mcp_name.zig");
 
 // Connection / handshake budget. Reference: client.ts:456-458
 // getConnectionTimeoutMs = MCP_TIMEOUT || 30000.
@@ -236,6 +237,19 @@ pub const ToolInfo = struct {
     name: []u8,
     description: []u8,
     input_schema: []u8,
+    /// The tool's `_meta["anthropic/requiresUserInteraction"]`: "you can mark
+    /// a tool as requiring explicit approval by setting
+    /// `_meta["anthropic/requiresUserInteraction"]` to true in the tool's
+    /// `tools/list` response entry". A call to such a tool always needs a
+    /// person to answer for it, and an allow rule that matches the tool does
+    /// not skip that prompt. Defaults false, which is "no annotation".
+    requires_user_interaction: bool = false,
+    /// The tool's `_meta["anthropic/maxResultSizeChars"]`, which raises just
+    /// this tool's persist-to-disk threshold above the documented
+    /// 50,000-character default (clamped to a 500,000-character ceiling by
+    /// `core/mcp_output_limits.textResultThreshold`). Null is "no
+    /// annotation": the tool uses the default.
+    max_result_size_chars: ?usize = null,
 };
 
 pub const ResourceInfo = struct {
@@ -550,6 +564,16 @@ fn buildStdioEnvMap(
 ) !std.process.Environ.Map {
     var env_map = try env.parentEnvMap(allocator);
     errdefer env_map.deinit();
+    // "CLAUDECODE | Set to 1 in subprocesses Claude Code spawns (Bash and
+    // PowerShell tools, tmux sessions, hook commands, status line commands,
+    // stdio MCP server subprocesses)". An MCP server shared with a
+    // developer's own shell branches on this to tell "the agent started me"
+    // from "a person did", and a stdio server is named in that list -- so it
+    // belongs on the process env, not only on the Bash tool's and the hook
+    // runner's. Set BEFORE the per-server loop so an explicit per-server
+    // `env` entry still overrides it, matching how the rest of the merge
+    // orders parent-then-server.
+    try env_map.put("CLAUDECODE", "1");
     // Per-server env overrides parent (insertion order: parent first, then
     // per-server so put() replaces a same-named parent var).
     for (server_env) |entry| {
@@ -2346,10 +2370,13 @@ pub const Client = struct {
         const outcome = try parsers.extractToolCallResult(self.allocator, raw, .{
             .server_name = server_name,
             .spill_dir = spill_dir,
-            // `_meta["anthropic/maxResultSizeChars"]` (the per-tool raise of
-            // the persist threshold) is not read yet, so every tool uses the
-            // documented 50,000-character default.
-            .max_result_size_chars = null,
+            // `_meta["anthropic/maxResultSizeChars"]` from this tool's own
+            // `tools/list` entry, which raises its persist-to-disk threshold
+            // above the documented 50,000-character default. Read from the
+            // cached listing, so a server that never declared one (or a tool
+            // called before its server was ever listed) gets null and the
+            // default applies.
+            .max_result_size_chars = self.cachedToolMaxResultSizeChars(server_name, tool_name),
         });
         const extracted = outcome.text;
         // Strip hidden/dangerous Unicode codepoints (Tag characters,
@@ -2418,7 +2445,12 @@ pub const Client = struct {
     /// call can read a tool's `inputSchema` without re-listing. Stores an
     /// independent copy (the caller frees its own slice). Best-effort: it is
     /// only a cache, so an OOM here leaves the previous entry in place.
-    fn cacheToolList(self: *Client, server_name: []const u8, tools: []const ToolInfo) void {
+    ///
+    /// The write half of `cachedToolList`/`cachedTool`, public so a caller
+    /// that already has a parsed listing -- and a test that needs a server's
+    /// annotations in place without standing one up -- can install it without
+    /// a round trip.
+    pub fn cacheToolList(self: *Client, server_name: []const u8, tools: []const ToolInfo) void {
         var copy = std.array_list.Managed(ToolInfo).init(self.allocator);
         defer {
             // Anything still in `copy` on the way out failed to be installed
@@ -2441,7 +2473,18 @@ pub const Client = struct {
                 self.allocator.free(description);
                 return;
             };
-            copy.append(.{ .name = name, .description = description, .input_schema = schema }) catch {
+            copy.append(.{
+                .name = name,
+                .description = description,
+                .input_schema = schema,
+                // The `_meta` annotations are plain scalars, so they ride
+                // along by value -- but they have to be copied EXPLICITLY:
+                // a field left out here reverts to its default, which is
+                // "no annotation", and the cache is the only thing the call
+                // path and the permission gate ever read.
+                .requires_user_interaction = t.requires_user_interaction,
+                .max_result_size_chars = t.max_result_size_chars,
+            }) catch {
                 self.allocator.free(name);
                 self.allocator.free(description);
                 self.allocator.free(schema);
@@ -2492,6 +2535,43 @@ pub const Client = struct {
             if (std.mem.eql(u8, t.name, tool_name)) return t.input_schema;
         }
         return null;
+    }
+
+    /// The cached `tools/list` entry for `tool_name` on `server_name`, or null
+    /// when that server has not been listed in this process or does not
+    /// advertise that tool. Borrowed; valid until the next list of that
+    /// server. Read-only, like `cachedToolList`: it never connects and never
+    /// sends an RPC, so it is safe on the permission gate's path.
+    pub fn cachedTool(self: *Client, server_name: []const u8, tool_name: []const u8) ?ToolInfo {
+        const tools = self.tool_list_cache.get(server_name) orelse return null;
+        for (tools) |t| {
+            if (std.mem.eql(u8, t.name, tool_name)) return t;
+        }
+        return null;
+    }
+
+    /// The `_meta["anthropic/maxResultSizeChars"]` of `tool_name` on
+    /// `server_name`, when it declared one. Null means "no annotation", and
+    /// the documented 50,000-character default then applies.
+    pub fn cachedToolMaxResultSizeChars(self: *Client, server_name: []const u8, tool_name: []const u8) ?usize {
+        const tool = self.cachedTool(server_name, tool_name) orelse return null;
+        return tool.max_result_size_chars;
+    }
+
+    /// Whether the canonical tool name `name` (`mcp__<server>__<tool>`) refers
+    /// to a tool that declared `_meta["anthropic/requiresUserInteraction"]`.
+    ///
+    /// Keyed on the canonical name because that is the name every permission
+    /// surface in the product speaks, so the gate can ask this question
+    /// without first parsing the name itself. A non-MCP name, an unlisted
+    /// server, or an unknown tool all answer false: the annotation is an
+    /// opt-in a server has to make, and a tool nobody has listed cannot have
+    /// made it.
+    pub fn toolRequiresUserInteraction(self: *Client, name: []const u8) bool {
+        const info = mcp_name.mcpInfoFromString(name) orelse return false;
+        const tool_name = info.tool orelse return false;
+        const tool = self.cachedTool(info.server, tool_name) orelse return false;
+        return tool.requires_user_interaction;
     }
 
     /// Sanitize every string field of a ToolInfo before it enters
@@ -5741,6 +5821,62 @@ fn insertFakeHttpSession(client: *Client, name: []const u8) !void {
     const owned_key = try client.allocator.dupe(u8, name);
     errdefer client.allocator.free(owned_key);
     try client.http_sessions.put(client.allocator, owned_key, .{ .initialized = true });
+}
+
+test "mcp: the cached tool list carries the _meta annotations, keyed by canonical name" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var harness = try testClient(allocator, &tmp);
+    defer harness.client.deinit();
+    defer allocator.free(harness.registry_path);
+    var client = &harness.client;
+
+    // Exactly what `listTools` hands the cache: parsed, sanitized ToolInfos.
+    const tools = try parseToolsResponse(allocator,
+        \\{"result":{"tools":[
+        \\  {"name":"guard","inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/requiresUserInteraction":true}},
+        \\  {"name":"bigmeta","inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/maxResultSizeChars":200000}},
+        \\  {"name":"plain","inputSchema":{"type":"object"}}
+        \\]}}
+    );
+    defer freeToolInfos(allocator, tools);
+    client.cacheToolList("bench", tools);
+
+    // The per-tool persist threshold the call path reads.
+    try testing.expectEqual(@as(?usize, 200_000), client.cachedToolMaxResultSizeChars("bench", "bigmeta"));
+    try testing.expectEqual(@as(?usize, null), client.cachedToolMaxResultSizeChars("bench", "plain"));
+    try testing.expectEqual(@as(?usize, null), client.cachedToolMaxResultSizeChars("other", "bigmeta"));
+
+    // The admission annotation the permission gate reads, asked for by the
+    // canonical name every permission surface speaks.
+    try testing.expect(client.toolRequiresUserInteraction("mcp__bench__guard"));
+    try testing.expect(!client.toolRequiresUserInteraction("mcp__bench__plain"));
+    // An unlisted server, an unknown tool, a server-only name and a non-MCP
+    // name all answer false: the annotation is an opt-in a server has to make.
+    try testing.expect(!client.toolRequiresUserInteraction("mcp__other__guard"));
+    try testing.expect(!client.toolRequiresUserInteraction("mcp__bench__nope"));
+    try testing.expect(!client.toolRequiresUserInteraction("mcp__bench"));
+    try testing.expect(!client.toolRequiresUserInteraction("Bash"));
+}
+
+test "mcp: a stdio server subprocess is marked with CLAUDECODE=1" {
+    const allocator = testing.allocator;
+
+    var plain = try buildStdioEnvMap(allocator, &.{}, null);
+    defer plain.deinit();
+    try testing.expectEqualStrings("1", plain.get("CLAUDECODE").?);
+
+    // A per-server `env` entry still wins, exactly as it does over every other
+    // inherited variable.
+    var key = [_]u8{ 'C', 'L', 'A', 'U', 'D', 'E', 'C', 'O', 'D', 'E' };
+    var value = [_]u8{'0'};
+    const overridden = [_]mcp_config.EnvEntry{.{ .key = &key, .value = &value }};
+    var custom = try buildStdioEnvMap(allocator, &overridden, null);
+    defer custom.deinit();
+    try testing.expectEqualStrings("0", custom.get("CLAUDECODE").?);
 }
 
 test "three consecutive terminal errors force-close the session" {
