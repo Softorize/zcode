@@ -37,9 +37,14 @@
 //!
 //! **What is NOT reimplemented here.** `NO_PROXY`'s matching rules (suffix
 //! matching, leading dots, ports, `*`, IP literals) stay curl's: this module
-//! only finds the list and hands it over verbatim. Re-deriving that matching
+//! only finds the list and hands it over unparsed. Re-deriving that matching
 //! would be a second, divergent implementation of a documented behaviour that
 //! the transport already has a correct one of.
+//!
+//! "Unparsed" is not "unchecked". Both fields are refused outright when they
+//! carry a control byte, because both are interpolated into the curl config
+//! file as quoted strings and a config file's quoting cannot span lines --
+//! see `valueIsUsable`. Every value that survives reaches curl byte for byte.
 
 const std = @import("std");
 const env = @import("env.zig");
@@ -53,10 +58,12 @@ pub const Resolution = struct {
     /// variable set, a variable set to the empty string (curl's own "no proxy"
     /// spelling), and a value refused by `valueIsUsable`.
     proxy: ?[]const u8 = null,
-    /// `NO_PROXY`'s list, verbatim, for the transport to pass on to curl.
-    /// Null when unset or empty. Carried even when `proxy` is null, because a
-    /// proxy can also arrive from `~/.curlrc`, and the exemption has to reach
-    /// that one too.
+    /// `NO_PROXY`'s list, unparsed, for the transport to pass on to curl --
+    /// whose matching rules it is. Null when unset, empty, or refused by
+    /// `valueIsUsable`. Carried even when `proxy` is null, because a proxy can
+    /// also arrive from `~/.curlrc`, and the exemption has to reach that one
+    /// too; that is also why its guard matters on every request and not only
+    /// on the proxied ones.
     no_proxy: ?[]const u8 = null,
 };
 
@@ -75,7 +82,12 @@ pub const Resolution = struct {
 pub fn resolve(url: []const u8) Resolution {
     var out = Resolution{ .no_proxy = firstDefined(&.{ "no_proxy", "NO_PROXY" }) };
     if (out.no_proxy) |list| {
-        if (list.len == 0) out.no_proxy = null;
+        // The same guard as `proxy`, for the same reason and then some: the
+        // `noproxy` line is written whenever the list is set, even when no
+        // proxy resolved, so it reaches every request rather than only the
+        // proxied ones. `valueIsUsable` also folds in the emptiness check --
+        // an empty `NO_PROXY` exempts nothing.
+        if (!valueIsUsable(list, "NO_PROXY")) out.no_proxy = null;
     }
 
     out.proxy = switch (schemeFamily(url)) {
@@ -84,7 +96,7 @@ pub fn resolve(url: []const u8) Resolution {
         .other => null,
     };
     if (out.proxy) |value| {
-        if (!valueIsUsable(value)) out.proxy = null;
+        if (!valueIsUsable(value, "proxy")) out.proxy = null;
     }
     return out;
 }
@@ -116,23 +128,35 @@ fn firstDefined(names: []const []const u8) ?[]const u8 {
     return null;
 }
 
-/// Is this proxy value safe to state to the transport?
+/// Is this value safe to state to the transport? Applied to both fields.
 ///
-/// Empty means "no proxy" rather than "a proxy called nothing". A control byte
-/// is refused outright: the value is interpolated into a curl `-K` config file
-/// as a quoted string, and a config file's quoting cannot span lines, so a
-/// newline in the value would end the `proxy` directive and turn whatever
-/// followed it into further curl options -- `output = /etc/...` among them.
-/// Nothing legitimate puts a control character in a proxy URL, so refusing is
-/// free, and refusing means a direct connection the operator can see fail
-/// rather than a config file that does something else entirely.
-fn valueIsUsable(value: []const u8) bool {
+/// Empty means "no proxy" / "exempt nothing" rather than a proxy called
+/// nothing. A control byte is refused outright: the value is interpolated into
+/// a curl `-K` config file as a quoted string, and a config file's quoting
+/// cannot span lines, so a newline in the value would end the `proxy` /
+/// `noproxy` directive and turn whatever followed it into further curl options
+/// in a file curl is about to obey -- `output = /path` for an arbitrary local
+/// write, or a second `url =` which curl then fetches with this request's
+/// `Authorization` header, already set in the same config. Neither payload
+/// needs a quote of its own, so the escaping is no answer on its own.
+///
+/// `providers/common.zig`'s `escapeCurlConfigQuoted` makes every value in that
+/// file line-safe by construction, and this is the fail-closed half of the
+/// pair: nothing legitimate puts a control character in a proxy URL or a
+/// no-proxy list, and refusing means a connection the operator can see go the
+/// wrong way rather than one carrying a directive someone else chose. It also
+/// matches the convention the rest of the tree states for untrusted input
+/// (`config_parse.zig`'s config-value check, `args.zig`'s
+/// `rejectControlChars`).
+///
+/// `which` names the variable family for the warning only.
+fn valueIsUsable(value: []const u8, which: []const u8) bool {
     if (value.len == 0) return false;
     for (value) |c| {
         if (c < 0x20 or c == 0x7f) {
             std.log.warn(
-                "ignoring a proxy environment variable: its value contains a control character",
-                .{},
+                "ignoring the {s} environment variable: its value contains a control character",
+                .{which},
             );
             return false;
         }
@@ -225,6 +249,20 @@ test "proxy_env: a value carrying a control character is refused, not forwarded"
     env.clearOverrides();
     try env.setOverride("HTTPS_PROXY", "http://p:1\ttrailing");
     try testing.expect(resolve("https://h/x").proxy == null);
+
+    // `NO_PROXY` reaches the same config file through the same quoting, so it
+    // needs the same guard. It used to get only an emptiness check, which left
+    // `noproxy = "<value>"` as a second injection sink on every request --
+    // including one that resolves no proxy at all, because the list is written
+    // whenever it is set.
+    env.clearOverrides();
+    try env.setOverride("NO_PROXY", "localhost\noutput = \"/tmp/zcode-noproxy-injection\"");
+    try testing.expect(resolve("http://h/x").no_proxy == null);
+    try testing.expect(resolve("https://h/x").no_proxy == null);
+
+    env.clearOverrides();
+    try env.setOverride("no_proxy", "localhost\x7f");
+    try testing.expect(resolve("http://h/x").no_proxy == null);
 }
 
 test "proxy_env: a non-http scheme has no proxy family" {
