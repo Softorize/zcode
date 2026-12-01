@@ -59,6 +59,9 @@ const api_roles = [_][]const u8{ "none", "viewer", "auditor", "editor", "owner" 
 const ui_densities = [_][]const u8{ "full", "clean" };
 const notif_channels = [_][]const u8{ "auto", "iterm2", "iterm2_with_bell", "kitty", "ghostty", "terminal_bell", "notifications_disabled" };
 const effort_levels = [_][]const u8{ "auto", "low", "medium", "high", "max" };
+/// `prompt_cache_ttl` / `promptCacheTtl`: "5m or 1h, the only values Claude
+/// Code accepts". See `core/prompt_cache_ttl.zig`.
+const prompt_cache_ttls = [_][]const u8{ "5m", "1h" };
 
 /// Canonical list of every key `config_parse.applyKeyValue` accepts. Keep in
 /// sync with the `applyKeyValue` branch list. The in-module test enforces the
@@ -71,6 +74,7 @@ pub const keys = [_]KeySpec{
     .{ .name = "fallback_provider", .kind = .string },
     .{ .name = "fallback_model", .kind = .string },
     .{ .name = "small_fast_model", .kind = .string },
+    .{ .name = "prompt_cache_ttl", .kind = .string, .enum_values = &prompt_cache_ttls },
     .{ .name = "provider_api_key", .kind = .string },
     .{ .name = "provider_base_url", .kind = .string },
     .{ .name = "local_base_url", .kind = .string },
@@ -266,6 +270,10 @@ const shape_array = [_]JsonShape{.array};
 /// `autoCompactWindow` is documented as "auto", a `<n>k` shorthand or a bare
 /// token count, so both a string and a number are correct here.
 const shape_string_or_integer = [_]JsonShape{ .string, .integer };
+/// `fallbackModel` is documented as an "array of model aliases or IDs"; a bare
+/// string is the obvious single-entry form of that array and the bridge accepts
+/// it, so reporting it as a type error would contradict the behaviour.
+const shape_array_or_string = [_]JsonShape{ .array, .string };
 
 /// Every settings.json key zcode reads, with the shape(s) it accepts. A key
 /// absent from this list is not validated (unknown keys are the reference's
@@ -287,11 +295,14 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "disabledMcpjsonServers", .shapes = &shape_array },
     .{ .name = "env", .shapes = &shape_object },
     .{ .name = "extraKnownMarketplaces", .shapes = &shape_object },
+    .{ .name = "fallbackModel", .shapes = &shape_array_or_string },
     .{ .name = "hooks", .shapes = &shape_object },
     .{ .name = "includeCoAuthoredBy", .shapes = &shape_boolean },
     .{ .name = "model", .shapes = &shape_string },
+    .{ .name = "modelOverrides", .shapes = &shape_object },
     .{ .name = "outputStyle", .shapes = &shape_string },
     .{ .name = "permissions", .shapes = &shape_object },
+    .{ .name = "promptCacheTtl", .shapes = &shape_string },
     .{ .name = "statusLine", .shapes = &shape_object },
     .{ .name = "theme", .shapes = &shape_string },
 };

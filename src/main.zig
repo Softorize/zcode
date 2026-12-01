@@ -1767,6 +1767,18 @@ pub fn main(init: std.process.Init) !void {
         loaded_cfg.config.egress_allow_private_network_plaintext,
     );
 
+    // `modelOverrides` is fleet policy in the same sense the egress lists
+    // above are: it decides which account a request is billed to, so it has to
+    // hold for EVERY request this process sends, not only the ones built by
+    // the funnel that has `cfg` in scope. Auto-compaction's summarizer, the
+    // preprocessor, the tool-use summary and prompt/agent hooks each build
+    // their own `ModelRequest`, and the hook path has no `Config` anywhere in
+    // its call chain -- see `core/model_overrides.zig`. Installed here, after
+    // every settings layer has merged and before anything can send.
+    @import("core/model_overrides.zig").configureRuntimeMap(
+        loaded_cfg.config.model_overrides.items,
+    );
+
     if (loaded_cfg.config.control_plane_policy_sync) {
         _ = try control_plane.syncPolicyBundle(
             allocator,
@@ -3507,6 +3519,16 @@ fn printResolvedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Conf
     try writer.print("local_base_url = \"{s}\"\n", .{cfg.local_base_url});
     try writer.print("provider_timeout_ms = {d}\n", .{cfg.provider_timeout_ms});
     try writer.print("provider_retry_count = {d}\n", .{cfg.provider_retry_count});
+    // The prompt-cache lifetime and the model map both decide what a request
+    // is BILLED as without changing anything the operator sees, so a resolved
+    // dump that omits them cannot answer "why is this charged here?".
+    try writer.print("prompt_cache_ttl = \"{s}\"\n", .{cfg.prompt_cache_ttl});
+    for (cfg.model_overrides.items) |entry| {
+        try writer.print(
+            "model_overrides.\"{s}\" = \"{s}\"\n",
+            .{ entry.model_id, entry.provider_model_id },
+        );
+    }
     try writer.print("approval_mode = \"{s}\"\n", .{cfg.approval_mode});
     try writer.print("sandbox = \"{s}\"\n", .{cfg.sandbox});
     try writer.print("model_context_window = {d}\n", .{cfg.model_context_window});

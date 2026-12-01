@@ -7,6 +7,7 @@ const retry_after = @import("core/retry_after.zig");
 const backoff = @import("core/backoff.zig");
 const fallback_model = @import("core/fallback_model.zig");
 const wire_limits = @import("core/wire_limits.zig");
+const prompt_cache_ttl = @import("core/prompt_cache_ttl.zig");
 const env_budgets = @import("core/env_budgets.zig");
 const reactive_compaction = @import("core/reactive_compaction.zig");
 const max_tokens_overflow = @import("core/max_tokens_overflow.zig");
@@ -624,6 +625,24 @@ pub fn callModel(
     );
     defer adapter.deinit(allocator);
 
+    // The two configuration-sourced wire knobs an adapter cannot resolve for
+    // itself, applied HERE because this is the one funnel every main-loop and
+    // subagent request passes through with `cfg` still in scope -- a provider
+    // adapter is built from the process environment alone
+    // (`providers/mod.makeProviderConfig`), so a settings key has to arrive on
+    // the request or not at all. Both are set unconditionally rather than only
+    // when the caller left them empty: no caller sets them, and one that did
+    // would be contradicting the merged configuration.
+    //
+    // Unlike the body knobs in `core/wire_limits.zig`, neither can be read
+    // from the environment at the writer: `promptCacheTtl` is third in a
+    // precedence chain whose other three arms ARE environment variables (see
+    // `core/prompt_cache_ttl.zig`), and `modelOverrides` has no environment
+    // form at all.
+    var wired = request;
+    wired.prompt_cache_ttl = prompt_cache_ttl.wireTtl(cfg.prompt_cache_ttl);
+    wired.model_overrides = cfg.model_overrides.items;
+
     // Fallback swap is gated and announced, not silent (PRD #534, Phase 7.4).
     // With default config (no `fallback_model` configured) the behavior is
     // unchanged: a failing active model surfaces its error so the user can
@@ -631,7 +650,7 @@ pub fn callModel(
     // in by configuring a distinct `fallback_model` do MAX_CONSECUTIVE_529
     // consecutive overloads trigger an announced swap (handled by callModel's
     // caller, which reads `fallback_out` and retries once with the new model).
-    return callWithAdapter(allocator, cfg, active_provider, active_model, interactive, current_reporter, &adapter, request, fallback_out, reactive_applied_out);
+    return callWithAdapter(allocator, cfg, active_provider, active_model, interactive, current_reporter, &adapter, wired, fallback_out, reactive_applied_out);
 }
 
 /// Ceiling on a single normal-mode retry wait, so a hostile or buggy

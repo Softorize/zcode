@@ -14,6 +14,8 @@ const retry_after = @import("../core/retry_after.zig");
 const wire_limits = @import("../core/wire_limits.zig");
 const extra_body = @import("../core/extra_body.zig");
 const system_prompt_mod = @import("../core/system_prompt.zig");
+const model_overrides = @import("../core/model_overrides.zig");
+const prompt_cache_ttl = @import("../core/prompt_cache_ttl.zig");
 
 /// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
 /// modifier that both widens the local context budget AND has to be asked for
@@ -51,6 +53,21 @@ fn wireModel(model: []const u8) WireModel {
         .id = base,
         .one_m = model_alias.has1mContext(model) and model_alias.modelSupports1M(base),
     };
+}
+
+/// The exact string this request's `model` field carries.
+///
+/// Two transforms, in this order and only this order:
+///   1. strip the `[1m]` session modifier, which is zcode's own syntax and not
+///      part of any model id the API or a `modelOverrides` map knows;
+///   2. apply `modelOverrides`, whose keys are Anthropic model ids -- so the
+///      lookup has to see the stripped id, or `/model sonnet[1m]` would miss
+///      an entry that names the same model without the suffix.
+/// The 1M beta decision stays on the ORIGINAL id (`wireModel(...).one_m`),
+/// because a mapped provider id says nothing about which context window the
+/// operator asked for.
+fn wireModelId(request: types.ModelRequest) []const u8 {
+    return model_overrides.apply(request.model_overrides, wireModel(request.model).id);
 }
 
 const AnthropicAdapter = struct {
@@ -153,7 +170,13 @@ fn appendBetaTokens(buf: *std_io.StringBuilder, wrote: *bool, raw: []const u8) !
 /// active (caller must skip the header entirely in that case -- an
 /// empty string is rejected by the API). Kept in one place so the 3
 /// request-emitting entrypoints (send/stream/streamLive) cannot drift.
-fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_thinking: bool, want_1m: bool) !?[]u8 {
+fn buildAnthropicBetaValue(
+    allocator: std.mem.Allocator,
+    want_cache: bool,
+    want_thinking: bool,
+    want_1m: bool,
+    want_extended_cache_ttl: bool,
+) !?[]u8 {
     // Default unset -> no change, so an unsupported beta string can't break
     // requests unless the operator enables it deliberately.
     const env_mod = @import("../core/env.zig");
@@ -167,6 +190,16 @@ fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_
     var wrote = false;
     if (want_cache) {
         try buf.writer().writeAll("prompt-caching-2024-07-31");
+        wrote = true;
+    }
+    if (want_extended_cache_ttl) {
+        // A `cache_control.ttl` other than the default five minutes is gated
+        // behind its own beta; sending the field without the token is a 400,
+        // so this flag and the field come from the SAME resolved lifetime
+        // (`betaValueForRequest` / `writeRequestBody` both read
+        // `request.prompt_cache_ttl`) and cannot drift apart.
+        if (wrote) try buf.writer().writeAll(",");
+        try buf.writer().writeAll(prompt_cache_ttl.EXTENDED_TTL_BETA);
         wrote = true;
     }
     if (want_thinking) {
@@ -208,6 +241,10 @@ fn betaValueForRequest(allocator: std.mem.Allocator, request: types.ModelRequest
         want_cache,
         planThinking(request).interleaved,
         wireModel(request.model).one_m,
+        // Only when a breakpoint will actually be written: the token
+        // advertises a lifetime for cache entries, and a request that creates
+        // none has no lifetime to extend.
+        want_cache and request.prompt_cache_ttl.len > 0,
     );
 }
 
@@ -687,9 +724,35 @@ fn usableCacheSplit(system_prompt: []const u8) ?system_prompt_mod.CacheSplit {
     return split;
 }
 
+/// One prompt-cache breakpoint, with the lifetime the run asked for.
+///
+/// Every `cache_control` block in a body goes through here so the lifetime
+/// cannot be on some breakpoints and missing from others -- a request whose
+/// system block asks for the hour while its tools block takes the default
+/// would quietly create two entries with different expiries, and the shorter
+/// one decides when the prefix stops being readable.
+///
+/// `ttl` is `""` for the API's own five-minute default, which writes the
+/// block exactly as it was written before this knob existed. See
+/// `core/prompt_cache_ttl.zig`.
+fn writeCacheControl(writer: anytype, ttl: []const u8) !void {
+    try writer.writeAll("\"cache_control\":{\"type\":\"ephemeral\"");
+    if (ttl.len > 0) {
+        try writer.writeAll(",\"ttl\":");
+        try writer.print("{f}", .{std.json.fmt(ttl, .{})});
+    }
+    try writer.writeAll("}");
+}
+
 fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: types.ModelRequest, use_cache_directive: bool) !void {
     const split = splitPromptForCache(request.prompt);
     const can_cache = use_cache_directive and split.stable_prefix.len > 0 and split.volatile_suffix.len > 0;
+
+    // The lifetime every breakpoint in this body asks for, already resolved
+    // upstream (`core/prompt_cache_ttl.zig` owns the precedence chain, applied
+    // where `Config` is in scope). `""` = omit the field and take the API's
+    // five-minute default, which is also the default-path shape.
+    const cache_ttl = request.prompt_cache_ttl;
 
     // The operator's three documented wire knobs
     // (CLAUDE_CODE_MAX_OUTPUT_TOKENS, MAX_THINKING_TOKENS,
@@ -720,10 +783,12 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     const has_reprompt = reprompt_buf.items().len > 0;
 
     try writer.writeAll("{\"model\":");
-    // The stripped id: `[1m]` is a zcode session modifier, and emitting
-    // `claude-sonnet-4-6[1m]` here made the API reject the request outright.
-    // The suffix becomes the `context-1m` beta token on the header instead.
-    try writer.print("{f}", .{std.json.fmt(wireModel(request.model).id, .{})});
+    // The stripped, then mapped, id: `[1m]` is a zcode session modifier, and
+    // emitting `claude-sonnet-4-6[1m]` here made the API reject the request
+    // outright (the suffix becomes the `context-1m` beta token on the header
+    // instead); `modelOverrides` then substitutes the provider-specific id an
+    // administrator routes this model version to. See `wireModelId`.
+    try writer.print("{f}", .{std.json.fmt(wireModelId(request), .{})});
     try writer.print(",\"max_tokens\":{d}", .{wire_max_tokens});
     // Extended thinking demands temperature=1.0 or the API errors with
     // `temperature must be 1.0 when thinking is enabled`. When thinking
@@ -768,19 +833,25 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
             if (sp_split) |sys| {
                 try writer.writeAll(",\"system\":[{\"type\":\"text\",\"text\":");
                 try writer.print("{f}", .{std.json.fmt(sys.head, .{})});
-                try writer.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":");
+                try writer.writeAll(",");
+                try writeCacheControl(writer, cache_ttl);
+                try writer.writeAll("},{\"type\":\"text\",\"text\":");
                 try writer.print("{f}", .{std.json.fmt(sys.tail, .{})});
                 try writer.writeAll("}]");
             } else {
                 try writer.writeAll(",\"system\":[{\"type\":\"text\",\"text\":");
                 try common.writeSystemPromptJsonString(writer, request.system_prompt);
-                try writer.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]");
+                try writer.writeAll(",");
+                try writeCacheControl(writer, cache_ttl);
+                try writer.writeAll("}]");
             }
         } else if (can_cache and has_reprompt) {
             // Two blocks: stable base (cached) + dynamic reprompt (not cached).
             try writer.writeAll(",\"system\":[{\"type\":\"text\",\"text\":");
             try common.writeSystemPromptJsonString(writer, request.system_prompt);
-            try writer.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":");
+            try writer.writeAll(",");
+            try writeCacheControl(writer, cache_ttl);
+            try writer.writeAll("},{\"type\":\"text\",\"text\":");
             try writer.print("{f}", .{std.json.fmt(reprompt_buf.items()[2..], .{})});
             try writer.writeAll("}]");
         } else {
@@ -804,10 +875,10 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         // `wire_messages` already is the rendered user packet, and sending
         // both would replay every tool call as flattened text beside its
         // structured form.
-        try writeWireMessages(writer, request.wire_messages, can_cache);
+        try writeWireMessages(writer, request.wire_messages, can_cache, cache_ttl);
     } else {
         try writer.writeAll("[{\"role\":\"user\",\"content\":[");
-        try writeUserTextContent(writer, request.prompt, split, can_cache);
+        try writeUserTextContent(writer, request.prompt, split, can_cache, cache_ttl);
         try writer.writeAll("]}]");
     }
 
@@ -856,7 +927,8 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
             // user-content breakpoints already in place; Anthropic
             // allows up to 4 total per request.
             if (use_cache_directive and idx == request.tool_schemas.len - 1) {
-                try writer.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}");
+                try writer.writeAll(",");
+                try writeCacheControl(writer, cache_ttl);
             }
             try writer.writeAll("}");
         }
@@ -899,13 +971,21 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
 /// image-bearing content here: cache splitting operates on a single contiguous
 /// text buffer, so if images are present we fall through to the plain
 /// image/text emission and skip the 2-block cache split.
-fn writeUserTextContent(writer: anytype, text: []const u8, split: PromptSplit, can_cache: bool) !void {
+fn writeUserTextContent(
+    writer: anytype,
+    text: []const u8,
+    split: PromptSplit,
+    can_cache: bool,
+    cache_ttl: []const u8,
+) !void {
     if (common.hasImageSegment(text)) {
         try common.writeContentWithImagesAnthropic(writer, text);
     } else if (can_cache) {
         try writer.writeAll("{\"type\":\"text\",\"text\":");
         try writer.print("{f}", .{std.json.fmt(split.stable_prefix, .{})});
-        try writer.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}},");
+        try writer.writeAll(",");
+        try writeCacheControl(writer, cache_ttl);
+        try writer.writeAll("},");
 
         try writer.writeAll("{\"type\":\"text\",\"text\":");
         try writer.print("{f}", .{std.json.fmt(split.volatile_suffix, .{})});
@@ -931,7 +1011,12 @@ fn writeUserTextContent(writer: anytype, text: []const u8, split: PromptSplit, c
 ///     API wants as an array of content blocks with a real `image` block
 ///     rather than base64 buried in a string. A Read of a PNG is the normal
 ///     way this happens.
-fn writeWireMessages(writer: anytype, msgs: []const wire_protocol.Message, can_cache: bool) !void {
+fn writeWireMessages(
+    writer: anytype,
+    msgs: []const wire_protocol.Message,
+    can_cache: bool,
+    cache_ttl: []const u8,
+) !void {
     try writer.writeAll("[");
     for (msgs, 0..) |msg, msg_index| {
         if (msg_index > 0) try writer.writeByte(',');
@@ -949,6 +1034,7 @@ fn writeWireMessages(writer: anytype, msgs: []const wire_protocol.Message, can_c
                             t.text,
                             s,
                             s.stable_prefix.len > 0 and s.volatile_suffix.len > 0,
+                            cache_ttl,
                         );
                     } else {
                         try block.toJson(writer);
@@ -1136,13 +1222,13 @@ test "buildAnthropicBetaValue asks for the 1M context beta when [1m] is set" {
     try testing.expectEqualStrings("claude-sonnet-4-6", wire.id);
     try testing.expect(wire.one_m);
 
-    const value = try buildAnthropicBetaValue(allocator, false, false, true);
+    const value = try buildAnthropicBetaValue(allocator, false, false, true, false);
     try testing.expect(value != null);
     defer allocator.free(value.?);
     try testing.expectEqualStrings(context_1m_beta, value.?);
 
     // Composes with the other betas rather than replacing them.
-    const combined = try buildAnthropicBetaValue(allocator, true, false, true);
+    const combined = try buildAnthropicBetaValue(allocator, true, false, true, false);
     try testing.expect(combined != null);
     defer allocator.free(combined.?);
     try testing.expect(std.mem.indexOf(u8, combined.?, "prompt-caching-2024-07-31") != null);
@@ -1153,7 +1239,7 @@ test "buildAnthropicBetaValue asks for the 1M context beta when [1m] is set" {
     const plain = wireModel("claude-sonnet-4-6");
     try testing.expectEqualStrings("claude-sonnet-4-6", plain.id);
     try testing.expect(!plain.one_m);
-    try testing.expect(try buildAnthropicBetaValue(allocator, false, false, false) == null);
+    try testing.expect(try buildAnthropicBetaValue(allocator, false, false, false, false) == null);
 
     // A family with no 1M variant keeps the id clean but must NOT request the
     // beta -- the API would reject it.
@@ -1173,7 +1259,7 @@ test "buildAnthropicBetaValue appends the ANTHROPIC_BETAS tokens" {
     defer env_mod.clearOverrides();
     try env_mod.setOverride(betas_env, "fleet-beta-2026-01-01");
 
-    const value = try buildAnthropicBetaValue(allocator, true, false, false);
+    const value = try buildAnthropicBetaValue(allocator, true, false, false, false);
     try testing.expect(value != null);
     defer allocator.free(value.?);
     // Appended to the built-in tokens with the same comma discipline, never
@@ -1189,7 +1275,7 @@ test "buildAnthropicBetaValue reads both spellings and sends a token once" {
     try env_mod.setOverride(zcode_betas_env, "zcode-token,shared-token");
     try env_mod.setOverride(betas_env, "shared-token, documented-token ");
 
-    const value = try buildAnthropicBetaValue(allocator, false, false, false);
+    const value = try buildAnthropicBetaValue(allocator, false, false, false, false);
     try testing.expect(value != null);
     defer allocator.free(value.?);
     // Each token trimmed, the one both spellings list sent once, and no
@@ -1207,16 +1293,16 @@ test "buildAnthropicBetaValue keeps the null-when-empty contract" {
     // `anthropic-beta`, which the Messages API rejects with a 400 -- and must
     // not produce a stray comma when it sits beside a built-in token either.
     try env_mod.setOverride(betas_env, "  ,, ");
-    try testing.expect(try buildAnthropicBetaValue(allocator, false, false, false) == null);
+    try testing.expect(try buildAnthropicBetaValue(allocator, false, false, false, false) == null);
 
-    const with_cache = try buildAnthropicBetaValue(allocator, true, false, false);
+    const with_cache = try buildAnthropicBetaValue(allocator, true, false, false, false);
     try testing.expect(with_cache != null);
     defer allocator.free(with_cache.?);
     try testing.expectEqualStrings("prompt-caching-2024-07-31", with_cache.?);
 
     // An exported-but-empty value is the same "no opinion".
     try env_mod.setOverride(betas_env, "");
-    try testing.expect(try buildAnthropicBetaValue(allocator, false, false, false) == null);
+    try testing.expect(try buildAnthropicBetaValue(allocator, false, false, false, false) == null);
 }
 
 test "writeRequestBody emits the real message array when wire_messages is set" {
@@ -1348,6 +1434,171 @@ test "writeRequestBody puts the cache breakpoint on the opening user packet" {
     // shared with the system prompt and the tools array.
     const last = messages[2].object.get("content").?.array.items;
     try testing.expect(last[0].object.get("cache_control") == null);
+}
+
+test "writeRequestBody puts the resolved ttl on every breakpoint it writes" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    // A prompt with a real static boundary and a big enough stable head, plus
+    // a system prompt and a tool, so all three breakpoint sites fire at once.
+    const boundary = prompt_engine.user_packet_static_boundary;
+    const prompt = "[PROMPT_GUIDE]\n" ++ comptime_str.repeat("tool schema line\n", 400) ++
+        boundary ++ "\n\n[USER]\nhello\n";
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .system_prompt = "policy",
+        .prompt = prompt,
+        .max_output_tokens = 256,
+        .cache_hints = &.{.{ .key = "prefix", .ttl_seconds = 300 }},
+        .tool_schemas = &.{
+            .{ .name = "read", .description = "read a file", .json_schema = "{\"type\":\"object\"}" },
+        },
+        .prompt_cache_ttl = "1h",
+    };
+
+    try writeRequestBody(buf.writer(), testing.allocator, req, true);
+
+    // Every cache_control block carries the hour. A body where only some do
+    // would create entries with different expiries over the same prefix, and
+    // the shortest one decides when the cache stops being readable.
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    defer parsed.deinit();
+
+    var breakpoints: usize = 0;
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, buf.items(), start, "\"cache_control\"")) |at| {
+        breakpoints += 1;
+        start = at + 1;
+    }
+    try testing.expect(breakpoints >= 3);
+
+    var with_ttl: usize = 0;
+    start = 0;
+    while (std.mem.indexOfPos(u8, buf.items(), start, "\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}")) |at| {
+        with_ttl += 1;
+        start = at + 1;
+    }
+    try testing.expectEqual(breakpoints, with_ttl);
+}
+
+test "writeRequestBody omits the ttl field entirely for the default lifetime" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    // Five minutes is the API's own default, so the field is left off and the
+    // default path's body stays exactly what it was before the knob existed.
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .system_prompt = "policy",
+        .prompt = "[SYSTEM]\npolicy\n\n[USER]\nhello",
+        .max_output_tokens = 256,
+        .cache_hints = &.{.{ .key = "prefix", .ttl_seconds = 300 }},
+    };
+
+    try writeRequestBody(buf.writer(), testing.allocator, req, true);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"cache_control\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"ttl\"") == null);
+}
+
+test "writeRequestBody applies modelOverrides after stripping the [1m] modifier" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    // The map is keyed by Anthropic model ids, which never carry zcode's
+    // session modifier -- so the strip has to happen first or the entry is
+    // missed and the unmapped id reaches the provider.
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-6[1m]",
+        .prompt = "[SYSTEM]\nsys\n\n[USER]\nhello",
+        .max_output_tokens = 256,
+        .model_overrides = &.{
+            .{ .model_id = "claude-sonnet-4-6", .provider_model_id = "bedrock-profile-7" },
+        },
+    };
+
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"model\":\"bedrock-profile-7\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "claude-sonnet-4-6") == null);
+}
+
+test "writeRequestBody maps a request that carries no map of its own" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    // The shape every inline helper builds -- `llmCompact`, the preprocessor,
+    // the tool-use summary, a prompt/agent hook -- is a `ModelRequest` with
+    // `model_overrides` left at its default, because none of them has `cfg` to
+    // fill it from. They must still honour the fleet map, or auto-compaction
+    // (on by default, and routed to the active model when no small-fast model
+    // is configured) bills to the unmapped id while the turn bills to the
+    // profile.
+    const fleet = [_]types.ModelOverride{
+        .{ .model_id = "claude-sonnet-4-5-20250929", .provider_model_id = "arn:fleet:sonnet" },
+    };
+    model_overrides.configureRuntimeMap(&fleet);
+    defer model_overrides.resetRuntimeMapForTesting();
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[SYSTEM]\nsys\n\n[USER]\nsummarise",
+        .max_output_tokens = 4096,
+    };
+
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"model\":\"arn:fleet:sonnet\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "claude-sonnet-4-5-20250929") == null);
+}
+
+test "writeRequestBody sends an unmapped model id verbatim" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const req = types.ModelRequest{
+        .model = "claude-opus-4-1",
+        .prompt = "[SYSTEM]\nsys\n\n[USER]\nhello",
+        .max_output_tokens = 256,
+        .model_overrides = &.{
+            .{ .model_id = "claude-sonnet-4-5", .provider_model_id = "bedrock-profile-7" },
+        },
+    };
+
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"model\":\"claude-opus-4-1\"") != null);
+}
+
+test "the extended-cache-ttl beta rides along with a one-hour request and nothing else" {
+    const allocator = testing.allocator;
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const hour = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "[SYSTEM]\nsys\n\n[USER]\nhello",
+        .max_output_tokens = 256,
+        .prompt_cache_ttl = "1h",
+    };
+
+    // A `ttl` other than the default is gated behind this beta; without it
+    // the Messages API answers 400, so the two decisions share one input.
+    const with_cache = (try betaValueForRequest(allocator, hour, true)).?;
+    defer allocator.free(with_cache);
+    try testing.expect(std.mem.indexOf(u8, with_cache, prompt_cache_ttl.EXTENDED_TTL_BETA) != null);
+
+    // No breakpoints means no cache entry and so no lifetime to extend.
+    try testing.expect(try betaValueForRequest(allocator, hour, false) == null);
+
+    // And the default lifetime needs no beta at all.
+    const default_ttl = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "[SYSTEM]\nsys\n\n[USER]\nhello",
+        .max_output_tokens = 256,
+    };
+    const plain = (try betaValueForRequest(allocator, default_ttl, true)).?;
+    defer allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, prompt_cache_ttl.EXTENDED_TTL_BETA) == null);
 }
 
 test "writeRequestBody includes cache_control when enabled" {
