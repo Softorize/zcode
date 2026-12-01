@@ -204,6 +204,56 @@ test "glob keeps a single-star directory prefix one level deep" {
     try testing.expect(std.mem.indexOf(u8, result, "tier_gold.py") == null);
 }
 
+test "glob answers a directory-prefixed pattern under an ABSOLUTE search path" {
+    // The other frame of reference. `rg` matches `-g` against the candidate
+    // relative to the directory it was invoked in, so it strips the cwd prefix
+    // off an absolute candidate before matching. The builtin walker spells its
+    // candidates with the search path verbatim, so an absolute `path` made
+    // every candidate absolute and a segment-anchored pattern could never line
+    // up with one.
+    //
+    // Probed against rg 15.1 on this tree, from cwd:
+    //   rg --files -g 'src/*.js'     "$PWD/src" -> $PWD/src/deep.js
+    //   rg --files -g 'pricing/*.py' "$PWD"     -> $PWD/pricing/top.py
+    //   rg --files -g '*/*.js'       "$PWD"     -> $PWD/src/deep.js
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "src");
+    try tmp.dir.createDirPath(rt.io, "pricing");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "src/deep.js", .data = "let a = 1;\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/top.py", .data = "TOP = 1\n" });
+
+    const abs_src = try std.fs.path.join(testing.allocator, &.{ cwd, "src" });
+    defer testing.allocator.free(abs_src);
+
+    // The pattern's prefix names the last segment of the absolute root, which
+    // is how a model spells "the .js files in this directory I just listed".
+    const in_src = try glob(testing.allocator, cwd, "src/*.js", abs_src, 50);
+    defer testing.allocator.free(in_src);
+    errdefer std.debug.print("\nglob(\"src/*.js\", \"{s}\") returned:\n[{s}]\n", .{ abs_src, in_src });
+    try testing.expect(std.mem.indexOf(u8, in_src, "deep.js") != null);
+
+    // Absolute root equal to cwd: the prefix is a real subdirectory of it.
+    const in_cwd = try glob(testing.allocator, cwd, "pricing/*.py", cwd, 50);
+    defer testing.allocator.free(in_cwd);
+    errdefer std.debug.print("\nglob(\"pricing/*.py\", \"{s}\") returned:\n[{s}]\n", .{ cwd, in_cwd });
+    try testing.expect(std.mem.indexOf(u8, in_cwd, "top.py") != null);
+
+    // `*` is one segment, but the candidate still has to be relativized for
+    // that one segment to be `src` rather than the empty leading segment of an
+    // absolute path. This shape used to work by accident, when `*` crossed `/`.
+    const one_deep = try glob(testing.allocator, cwd, "*/*.js", cwd, 50);
+    defer testing.allocator.free(one_deep);
+    errdefer std.debug.print("\nglob(\"*/*.js\", \"{s}\") returned:\n[{s}]\n", .{ cwd, one_deep });
+    try testing.expect(std.mem.indexOf(u8, one_deep, "deep.js") != null);
+    try testing.expect(std.mem.indexOf(u8, one_deep, "top.py") == null);
+}
+
 test "glob splits a tilde pattern that is absolute only after expansion" {
     // `~/sub/**/*.py` is absolute once expanded, and an absolute pattern must
     // be split into a search root plus a relative glob before it reaches
@@ -638,8 +688,9 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     // the walk would answer a different question than rg answers -- and it
     // would also turn the prefix into an explicitly-named search root, which
     // `search_fallback.ignoredAbsPaths` exempts from .gitignore. The prefix is
-    // handled where it belongs, in the matcher: see
-    // `search_fallback.pathGlobMatch`.
+    // handled where it belongs, in the matcher, which re-spells each candidate
+    // relative to `cwd` exactly as rg does: see
+    // `search_fallback.relativizeToMatchRoot`.
     if (std.fs.path.isAbsolute(expanded_pattern)) {
         const split = extractGlobBaseDirectory(expanded_pattern);
         if (split.base_dir.len > 0) {
@@ -859,6 +910,11 @@ fn globWithoutRipgrep(
         .display_root = effective_search_path,
         .pattern = effective_pattern,
         .max_results = @max(@as(usize, 1), max_results),
+        // ripgrep roots its `--glob` matcher at the directory it was invoked
+        // in, so a candidate under an absolute search path is matched with
+        // that prefix stripped. Without this, `Glob("src/*.js", "/abs/src")`
+        // answered "no matches found" while rg answered the file.
+        .match_cwd = cwd,
         .respect_gitignore = respect_gitignore,
         // The session cwd, not the walk root: `.gitignore` lives at the repo
         // root, and a model-supplied `search_path` is often below it.

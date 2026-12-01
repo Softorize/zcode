@@ -227,6 +227,26 @@ change unless its bullet names a benchmark or documentation file.
   and a host without answer one Glob call the same way. The ripgrep rule that
   an *explicitly named* search root is searched whatever the ignore rules say
   about it applies to both tools, because it now lives in that one helper.
+- **A path glob is now matched in ripgrep's frame of reference.** The builtin
+  Glob/Grep engine matched a `--glob`/`pattern` against the spelling its walker
+  emitted, so a pattern carrying a directory prefix never lined up: against the
+  default root the candidate reads `./pricing/top.py` and the pattern's literal
+  `p` lost to the leading `.`, and under an **absolute** `path` every candidate
+  is absolute, so the pattern's first segment lost to an empty one. Either way
+  `Glob("pricing/**/*.py")` and `Grep(glob: "src/*.js", path: "/abs/repo")`
+  answered "no matches found" on every host without ripgrep for files that were
+  plainly there. Candidates are now re-spelled the way rg's matcher sees them --
+  leading `./` gone, then the invocation cwd stripped off an absolute path --
+  and the matcher itself is segment-aware like rg's: `**` is zero or more whole
+  segments, `*`/`?` never cross a `/`, a pattern containing a `/` is anchored at
+  the search root, and one with no `/` matches the basename at any depth. Each
+  rule was probed against rg 15.1 so a host with ripgrep and a host without
+  cannot disagree about one pattern. (`core/skill_visibility.globMatch` keeps
+  its looser semantics for skill path gating; the search engine no longer shares
+  it.) Also: the absolute-pattern base-directory split now gates on the
+  *expanded* pattern, so `~/sub/**/*.py` -- absolute only after tilde
+  expansion -- is split instead of reaching `rg -g` unsplit and matching
+  nothing.
 - **`--disable-slash-commands` now applies to the headless path.** The flag
   parsed and folded into config but had exactly one production reader, the
   REPL's custom-command fallthrough; the `--print` path called
