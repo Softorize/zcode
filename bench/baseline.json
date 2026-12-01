@@ -72,6 +72,7 @@
     "disable-all-hooks-setting-stops-a-blocking-hook",
     "disable-bypass-permissions-mode-refuses-the-mode",
     "disable-claude-mds-env-skips-the-memory-files",
+    "disable-slash-commands-does-not-expand-a-command",
     "disable-thinking-env-omits-the-thinking-parameter",
     "disable-web-fetch-env-removes-the-tool",
     "disabled-mcpjson-servers-rejects-the-named-server",
@@ -95,6 +96,7 @@
     "forward-subagent-text-tags-messages-with-parent-tool-use-id",
     "glob-brace-alternation",
     "glob-ignores-gitignore",
+    "glob-no-ignore-false-respects-gitignore",
     "glob-recursive-double-star",
     "glob-sorted-by-modification-time",
     "grep-case-insensitive-flag",
@@ -203,6 +205,7 @@
     "read-image-as-visual-content",
     "read-missing-file-is-error",
     "read-offset-limit-window",
+    "read-refuses-a-file-over-256-kb",
     "replay-user-messages-echoes-the-input-message",
     "restricted-flag-removes-the-command-running-tools",
     "resume-missing-transcript-path-errors-cleanly",
@@ -270,5 +273,5 @@
     "write-overwrites-whole-file",
     "write-unread-file-refused"
   ],
-  "updated_at": "2026-12-01T10:30:00Z"
+  "updated_at": "2026-12-01"
 }

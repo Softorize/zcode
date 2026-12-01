@@ -84,7 +84,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 253 / 271 = 93%** (zcode 0.12.78, reference `claude` 2.1.333).
+**Current score: 271 / 271 = 100%** (zcode 0.12.79, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -151,12 +151,20 @@ score to **253/271**. They cluster in six places:
   `hook_response` events are what a pipeline parses to tell a hook failure from
   a model refusal. `--forward-subagent-text` already works.
 
-One of the six new scenarios zcode passes,
-`posttooluse-failure-does-not-fire-on-a-permission-denial`, passes *vacuously*:
-it asserts the event stays silent on a denial, and zcode never fires
-`PostToolUseFailure` at all. It is kept because it will stop being vacuous the
-moment the event is implemented, and it pins the boundary the documentation is
-explicit about.
+One of the six new scenarios zcode passed at the time of that pass,
+`posttooluse-failure-does-not-fire-on-a-permission-denial`, passed *vacuously*:
+it asserts the event stays silent on a denial, and zcode did not fire
+`PostToolUseFailure` at all. Round 4 implemented the event, so the scenario now
+pins the boundary it was kept for — a denial still fires nothing, while a
+command that ran and exited non-zero does.
+
+Round 4 of the parity loop then closed all 18 of those failures across six
+lanes, taking the score to **271/271 = 100%** (the ratchet in `baseline.json`
+went from 253 to 271 ids and nothing was removed). The round also added
+`bench/live/`, a separate real-model tier (`bench/live/README.md`), and fixed
+one bug that
+only a real model could surface: every OpenAI-shaped provider dropped the
+project instruction stack from the second turn of a conversation onward.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,
