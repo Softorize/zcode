@@ -46,6 +46,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "anthropic-betas-env-adds-the-beta-header": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "api-error-becomes-error-result": {
       "category": "headless-output",
       "status": "pass"
@@ -60,6 +64,14 @@
     },
     "apikeyhelper-command-supplies-the-credential": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "append-subagent-system-prompt-reaches-the-subagent": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "append-system-prompt-file-flag": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "append-system-prompt-flag": {
@@ -226,6 +238,10 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "dangerously-skip-permissions-flag-runs-bash": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "debug-file-flag-writes-the-log-and-keeps-stdout-machine-readable": {
       "category": "settings-config",
       "status": "pass"
@@ -268,6 +284,10 @@
     },
     "disable-claude-mds-env-skips-the-memory-files": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "disable-slash-commands-does-not-expand-a-command": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "disable-thinking-env-omits-the-thinking-parameter": {
@@ -338,6 +358,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "extra-body-env-merges-into-the-request-body": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "fallback-model-flag-switches-after-an-overload": {
       "category": "api-protocol",
       "status": "pass"
@@ -346,11 +370,19 @@
       "category": "sessions",
       "status": "pass"
     },
+    "forward-subagent-text-tags-messages-with-parent-tool-use-id": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "glob-brace-alternation": {
       "category": "search-tools",
       "status": "pass"
     },
     "glob-ignores-gitignore": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "glob-no-ignore-false-respects-gitignore": {
       "category": "search-tools",
       "status": "pass"
     },
@@ -434,12 +466,20 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "include-hook-events-emits-hook-lifecycle-events": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "include-partial-messages-stream-events": {
       "category": "headless-output",
       "status": "pass"
     },
     "input-format-stream-json-stdin": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "instructionsloaded-hook-fires-for-the-project-claude-md": {
+      "category": "hooks",
       "status": "pass"
     },
     "invalid-json-user-settings-does-not-stop-the-run": {
@@ -478,8 +518,16 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "max-budget-usd-stops-the-run": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "max-output-tokens-env-sets-the-request-max-tokens": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "max-retries-env-bounds-the-retry-count": {
+      "category": "resilience",
       "status": "pass"
     },
     "max-thinking-tokens-env-sets-the-thinking-budget": {
@@ -487,6 +535,10 @@
       "status": "pass"
     },
     "max-turns-caps-model-requests": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "max-turns-env-caps-model-requests": {
       "category": "headless-output",
       "status": "pass"
     },
@@ -650,6 +702,10 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "posttoolbatch-hook-fires-once-for-a-parallel-batch": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "posttooluse-additional-context": {
       "category": "hooks",
       "status": "pass"
@@ -659,6 +715,18 @@
       "status": "pass"
     },
     "posttooluse-exit2-feeds-stderr": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "posttooluse-failure-additional-context-reaches-the-model": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "posttooluse-failure-does-not-fire-on-a-permission-denial": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "posttooluse-failure-hook-fires-on-a-failed-bash": {
       "category": "hooks",
       "status": "pass"
     },
@@ -750,6 +818,10 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "read-refuses-a-file-over-256-kb": {
+      "category": "file-tools",
+      "status": "pass"
+    },
     "replay-user-messages-echoes-the-input-message": {
       "category": "headless-output",
       "status": "pass"
@@ -784,6 +856,10 @@
     },
     "rules-plain-loads-at-launch": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "safe-mode-skips-claude-md-and-user-hooks": {
+      "category": "settings-config",
       "status": "pass"
     },
     "server-error-500-retried": {
@@ -828,6 +904,10 @@
     },
     "settings-flag-inline-json-beats-local-settings": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "setup-hook-fires-with-init-only": {
+      "category": "hooks",
       "status": "pass"
     },
     "should-retry-header-false-stops": {
@@ -884,6 +964,22 @@
     },
     "stream-json-tool-events": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "subagent-model-env-sets-the-subagent-model": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "subagent-spawn-depth-one-refuses-nesting": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "subagentstart-additional-context-reaches-the-subagent": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "subagentstart-hook-fires-when-a-subagent-starts": {
+      "category": "hooks",
       "status": "pass"
     },
     "subagentstop-hook-fires-when-a-subagent-finishes": {

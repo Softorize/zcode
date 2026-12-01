@@ -1,0 +1,70 @@
+{
+  "id": "dangerously-skip-permissions-flag-runs-bash",
+  "category": "permissions",
+  "title": "--dangerously-skip-permissions runs a Bash call with no allow rule",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "Documented: '--dangerously-skip-permissions | Skip permission prompts. Equivalent to --permission-mode bypassPermissions.' bypass-permissions-mode-runs-bash covers the mode spelling; this covers the flag spelling, which is the one that appears in nearly every CI snippet. There is no allow rule anywhere, so the default-headless deny would refuse the call and leave no file behind.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the marker file.",
+    "args": [
+      "--dangerously-skip-permissions"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_dsp_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch skipped-permissions.txt",
+              "description": "Create the marker file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "file_exists",
+      "path": "skipped-permissions.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_dsp_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

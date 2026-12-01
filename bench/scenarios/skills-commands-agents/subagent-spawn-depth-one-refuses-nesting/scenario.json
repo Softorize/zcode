@@ -1,0 +1,88 @@
+{
+  "id": "subagent-spawn-depth-one-refuses-nesting",
+  "category": "skills-commands-agents",
+  "title": "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1 refuses a subagent's own subagent",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH | Number of subagent layers allowed below the main conversation (default: 3). At the default, subagents can spawn their own subagents ... set 1 to turn nesting off.' The first layer must still run, and the nested Agent call from inside it must come back as an error result, so the scenario pins the boundary rather than a blanket refusal. Nesting depth is the control an operator uses to bound an unattended run's fan-out.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-depth.md": "---\nname: bench-depth\ndescription: A subagent that tries to spawn its own subagent.\nbackground: false\n---\n\nYou are the bench depth subagent. Delegate once more, then stop.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench depth agent.",
+    "env": {
+      "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_depth_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-depth",
+              "description": "Run the bench depth agent",
+              "prompt": "Delegate once more, then stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_depth_2",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-depth",
+              "description": "Nest one layer deeper",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Could not nest any deeper.",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "min": 3,
+      "max": 4
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_depth_2",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

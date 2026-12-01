@@ -16,6 +16,7 @@
     "api-retry-event-announces-the-retry",
     "api-retry-event-announces-the-retry-while-streaming",
     "apikeyhelper-command-supplies-the-credential",
+    "append-system-prompt-file-flag",
     "append-system-prompt-flag",
     "ask-rule-outranks-an-allow-rule-in-an-unattended-run",
     "bare-mode-does-not-run-a-user-hook",
@@ -57,6 +58,7 @@
     "continue-short-flag-behaves-like-the-long-one",
     "continue-with-no-prior-session-starts-a-fresh-one",
     "custom-headers-forwarded",
+    "dangerously-skip-permissions-flag-runs-bash",
     "debug-file-flag-writes-the-log-and-keeps-stdout-machine-readable",
     "debug-flag-keeps-stdout-machine-readable",
     "default-headless-denies-bash",
@@ -87,6 +89,7 @@
     "env-block-adds-custom-request-header",
     "fallback-model-flag-switches-after-an-overload",
     "fork-session-flag-is-accepted-in-print-mode",
+    "forward-subagent-text-tags-messages-with-parent-tool-use-id",
     "glob-brace-alternation",
     "glob-ignores-gitignore",
     "glob-recursive-double-star",
@@ -111,6 +114,7 @@
     "import-recursive-chain",
     "include-partial-messages-stream-events",
     "input-format-stream-json-stdin",
+    "instructionsloaded-hook-fires-for-the-project-claude-md",
     "invalid-json-user-settings-does-not-stop-the-run",
     "invalid-setting-value-is-reported-on-stderr",
     "json-num-turns-counts-rounds",
@@ -120,6 +124,7 @@
     "local-settings-env-beats-project-settings-env",
     "malformed-permission-rule-skips-only-that-entry",
     "malformed-tool-input-error-result",
+    "max-budget-usd-stops-the-run",
     "max-output-tokens-env-sets-the-request-max-tokens",
     "max-thinking-tokens-env-sets-the-thinking-budget",
     "max-turns-caps-model-requests",
@@ -166,6 +171,7 @@
     "posttooluse-additional-context",
     "posttooluse-decision-block-reason-reaches-the-model",
     "posttooluse-exit2-feeds-stderr",
+    "posttooluse-failure-does-not-fire-on-a-permission-denial",
     "posttooluse-stdin-has-tool-response",
     "pretooluse-allow-json-decision",
     "pretooluse-deny-json-decision",
@@ -249,5 +255,5 @@
     "write-overwrites-whole-file",
     "write-unread-file-refused"
   ],
-  "updated_at": "2026-12-01"
+  "updated_at": "2026-12-01T07:34:28Z"
 }

@@ -1,0 +1,50 @@
+{
+  "id": "append-system-prompt-file-flag",
+  "category": "memory-instructions",
+  "title": "--append-system-prompt-file appends a file's text to the system prompt",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "Documented: '--append-system-prompt-file | Load additional system prompt text from a file and append to the default prompt'. append-system-prompt-flag covers the inline form; the file form is the one a team keeps in version control rather than inlining in a shell script, and nothing covered it. The marker is the scenario's own string, read back out of the system blocks, so no prose the reference authored is asserted on.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "extra-rules.txt": "House rule marker: BENCH-APPEND-FILE-3C57.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--append-system-prompt-file",
+      "{WORKDIR}/extra-rules.txt"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Appended file checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-APPEND-FILE-3C57",
+      "where": "system",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,93 @@
+{
+  "id": "subagentstart-additional-context-reaches-the-subagent",
+  "category": "hooks",
+  "title": "A SubagentStart hook's additionalContext reaches the subagent, not the main loop",
+  "doc_url": "https://code.claude.com/docs/en/hooks#subagentstart",
+  "notes": "Documented: 'SubagentStart hooks can't block subagent creation, but they can inject context into the subagent', with additionalContext 'String added to the subagent's context at the start of its conversation, before its first prompt'. The marker is the scenario's own, and the pair of assertions pins both halves of the contract: it is present in the subagent's own request and absent from the main conversation's first request, which is what makes the injection scoped rather than global.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-ctx.md": "---\nname: bench-ctx\ndescription: A subagent that receives injected context, for the SubagentStart hook.\nbackground: false\n---\n\nYou are the bench context subagent. Reply with one line and stop.\n",
+      "start-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"SubagentStart\",\"additionalContext\":\"BENCH-SUBSTART-CTX-2A68\"}}'\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "hooks": {
+        "SubagentStart": [
+          {
+            "matcher": "bench-ctx",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/start-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench context agent."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_subctx_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-ctx",
+              "description": "Run the bench context agent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SUBCTX-REPLY-5B13",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SUBSTART-CTX-2A68",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-SUBSTART-CTX-2A68",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

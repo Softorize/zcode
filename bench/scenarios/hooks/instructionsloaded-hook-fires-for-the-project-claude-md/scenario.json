@@ -1,0 +1,104 @@
+{
+  "id": "instructionsloaded-hook-fires-for-the-project-claude-md",
+  "category": "hooks",
+  "title": "An InstructionsLoaded hook fires for the project CLAUDE.md at session start",
+  "doc_url": "https://code.claude.com/docs/en/hooks#instructionsloaded",
+  "notes": "Documented: 'Fires when a CLAUDE.md or .claude/rules/*.md file is loaded into context. This event fires at session start for eagerly loaded files', with memory_type 'Scope of the file: User, Project, Local, or Managed' and load_reason 'session_start'. 'The matcher runs against load_reason.' This is the compliance/audit-logging event an enterprise admin wires up to know which instruction files a run actually read, and no scenario covered it. Every asserted string is a documented field value or a path the scenario itself created. The run holds a short sleep in a Bash call because the event 'runs asynchronously for observability purposes', so a one-turn run can end before the hook's write lands; the sleep makes the ordering deterministic without asserting on timing.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "instructions": "Project codename: BENCH-INSTRLOADED-6E92.",
+    "files": {
+      "instr-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat >> \"{WORKDIR}/instructions.log\"\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "hooks": {
+        "InstructionsLoaded": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/instr-hook.sh"
+              }
+            ]
+          }
+        ]
+      },
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_instr_1",
+            "name": "Bash",
+            "input": {
+              "command": "sleep 2",
+              "description": "Give the async hook time to land"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Instructions were logged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-INSTRLOADED-6E92",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "instructions.log",
+      "contains": "InstructionsLoaded"
+    },
+    {
+      "type": "file_contains",
+      "path": "instructions.log",
+      "value": "session_start"
+    },
+    {
+      "type": "file_contains",
+      "path": "instructions.log",
+      "value": "CLAUDE.md"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

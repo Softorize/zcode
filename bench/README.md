@@ -73,7 +73,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 247 / 247 = 100%** (zcode 0.12.77, reference `claude` 2.1.333).
+**Current score: 253 / 271 = 93%** (zcode 0.12.77, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -113,6 +113,39 @@ requires `zcode trust allow`, and four documented switches
 (`ZCODE_WORKSPACE_TRUST`, a `workspaceTrust` settings key, `--bare`,
 `--setting-sources user`) turn the default grant off. See the 0.12.75 section of
 `CHANGELOG.md`.
+
+A third completeness pass then added 24 more scenarios, all of which the
+reference passes and 18 of which fail on zcode, taking the suite to 271 and the
+score to **253/271**. They cluster in six places:
+
+- **Hook events nothing covered.** `Setup` (with `--init-only`, which must run
+  Setup and `SessionStart` and then exit with *no* model request),
+  `PostToolUseFailure` (both that it fires on a failed Bash call and that its
+  `additionalContext` reaches the next request), `PostToolBatch`'s `tool_calls`
+  array, and `SubagentStart` (both arms). `InstructionsLoaded` is the one new
+  hook event zcode already fires.
+- **Subagent-scoped configuration.** `--append-subagent-system-prompt`,
+  `CLAUDE_CODE_SUBAGENT_MODEL` and `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`: each
+  one has to apply to the nested loop and not to the main conversation, which is
+  what the paired present/absent assertions pin.
+- **Wire knobs an operator sets from the environment.**
+  `CLAUDE_CODE_EXTRA_BODY`, `ANTHROPIC_BETAS`, `CLAUDE_CODE_MAX_RETRIES` and
+  `CLAUDE_CODE_MAX_TURNS`.
+- **Troubleshooting and lockdown switches.** `--safe-mode` (which must load no
+  `CLAUDE.md` and run no configured hook while permissions keep working) and
+  `--disable-slash-commands`.
+- **Documented tool limits.** Read's 256 KB whole-file refusal, and
+  `CLAUDE_CODE_GLOB_NO_IGNORE=false`.
+- **Stream observability.** `--include-hook-events`, whose `hook_started` /
+  `hook_response` events are what a pipeline parses to tell a hook failure from
+  a model refusal. `--forward-subagent-text` already works.
+
+One of the six new scenarios zcode passes,
+`posttooluse-failure-does-not-fire-on-a-permission-denial`, passes *vacuously*:
+it asserts the event stays silent on a denial, and zcode never fires
+`PostToolUseFailure` at all. It is kept because it will stop being vacuous the
+moment the event is implemented, and it pins the boundary the documentation is
+explicit about.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,

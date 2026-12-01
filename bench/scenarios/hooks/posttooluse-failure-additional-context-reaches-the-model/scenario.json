@@ -1,0 +1,95 @@
+{
+  "id": "posttooluse-failure-additional-context-reaches-the-model",
+  "category": "hooks",
+  "title": "A PostToolUseFailure hook's additionalContext reaches the next model request",
+  "doc_url": "https://code.claude.com/docs/en/hooks#posttoolusefailure-decision-control",
+  "notes": "Documented decision control: 'PostToolUseFailure hooks can provide context to Claude after a tool failure' through hookSpecificOutput.additionalContext, 'String added to Claude's context alongside the error'. The marker string is planted by the scenario itself, so the assertion proves the hook's output was delivered without reading anything the reference authored. The sibling scenario pins that the event fires; this one pins that its output is honoured.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "fail-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUseFailure\",\"additionalContext\":\"BENCH-PTUF-CTX-4D71\"}}'\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "hooks": {
+        "PostToolUseFailure": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/fail-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the failing check."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ptufc_1",
+            "name": "Bash",
+            "input": {
+              "command": "false",
+              "description": "Run a command that exits 1"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Noted the extra context.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-PTUF-CTX-4D71",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-PTUF-CTX-4D71",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

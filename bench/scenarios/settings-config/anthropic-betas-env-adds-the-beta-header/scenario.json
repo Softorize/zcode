@@ -1,0 +1,46 @@
+{
+  "id": "anthropic-betas-env-adds-the-beta-header",
+  "category": "settings-config",
+  "title": "ANTHROPIC_BETAS adds its value to the anthropic-beta request header",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'ANTHROPIC_BETAS | Comma-separated list of additional anthropic-beta header values to include in API requests ... use this to opt into an Anthropic API beta before Claude Code adds native support.' The value asserted on is a string the scenario invented, so nothing the reference authored is read. The existing custom-headers scenarios cover arbitrary headers; this one covers the one header with its own documented variable, which is how an operator opts a fleet into a platform beta.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "ANTHROPIC_BETAS": "bench-beta-7f21"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Beta header checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_header",
+      "name": "anthropic-beta",
+      "contains": "bench-beta-7f21",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

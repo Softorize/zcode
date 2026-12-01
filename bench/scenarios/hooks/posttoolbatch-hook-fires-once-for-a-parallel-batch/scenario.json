@@ -1,0 +1,105 @@
+{
+  "id": "posttoolbatch-hook-fires-once-for-a-parallel-batch",
+  "category": "hooks",
+  "title": "A PostToolBatch hook fires exactly once for a parallel tool batch",
+  "doc_url": "https://code.claude.com/docs/en/hooks#posttoolbatch",
+  "notes": "Documented: 'Runs once after every tool call in a batch has resolved, before Claude Code sends the next request to the model. PostToolUse fires once per tool ... PostToolBatch fires exactly once with the full batch', with a tool_calls array 'describing every tool call in the batch'. The hook appends one byte per invocation, so file_equals pins 'exactly once' rather than 'at least once', and the payload must name both tool_use ids the scenario planted.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "a.txt": "alpha\n",
+      "b.txt": "beta\n",
+      "batch-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat >> \"{WORKDIR}/batch.log\"\nprintf 'B' >> \"{WORKDIR}/count.log\"\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "hooks": {
+        "PostToolBatch": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/batch-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read both files."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_batch_a",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/a.txt"
+            }
+          },
+          {
+            "id": "toolu_batch_b",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/b.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Read both.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "hook_fired",
+      "path": "batch.log",
+      "contains": "PostToolBatch"
+    },
+    {
+      "type": "file_contains",
+      "path": "batch.log",
+      "value": "toolu_batch_a"
+    },
+    {
+      "type": "file_contains",
+      "path": "batch.log",
+      "value": "toolu_batch_b"
+    },
+    {
+      "type": "file_equals",
+      "path": "count.log",
+      "value": "B"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

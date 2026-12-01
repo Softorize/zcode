@@ -1,0 +1,71 @@
+{
+  "id": "max-turns-env-caps-model-requests",
+  "category": "headless-output",
+  "title": "CLAUDE_CODE_MAX_TURNS caps the agentic turns when no flag is passed",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_MAX_TURNS | Cap the number of agentic turns when no explicit limit is passed. Equivalent to passing --max-turns, which takes precedence when both are set.' The mock would loop forever, so only the cap can stop it. The flag form is already covered by max-turns-caps-model-requests; this is the environment form an operator sets once for a CI image, and its sibling scenario pins the documented precedence.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Keep echoing until I say stop.",
+    "env": {
+      "CLAUDE_CODE_MAX_TURNS": "2"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_envcap_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo env-turn-cap",
+              "description": "Echo once more"
+            }
+          }
+        ],
+        "stop_reason": "tool_use",
+        "repeat": 8
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "error_max_turns"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

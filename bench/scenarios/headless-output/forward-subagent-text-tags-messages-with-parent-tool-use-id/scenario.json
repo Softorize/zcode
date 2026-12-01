@@ -1,0 +1,80 @@
+{
+  "id": "forward-subagent-text-tags-messages-with-parent-tool-use-id",
+  "category": "headless-output",
+  "title": "--forward-subagent-text emits subagent text tagged with its parent tool_use id",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "Documented: '--forward-subagent-text | Emit subagent text and thinking blocks in the output stream as assistant and user messages with parent_tool_use_id set, so you can reconstruct each subagent's transcript. Without this flag, Claude Code omits the text and thinking blocks of a subagent that runs in the foreground.' The scenario asserts on the field name and on the tool_use id it planted itself, both output structure. Nothing covered subagent output forwarding, which is what an orchestrator needs to attribute nested work.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-forward.md": "---\nname: bench-forward\ndescription: A subagent whose text is forwarded to the stream.\nbackground: false\n---\n\nYou are the bench forward subagent. Reply with one line and stop.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Delegate this to the bench forward agent.",
+    "args": [
+      "--forward-subagent-text"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fwd_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-forward",
+              "description": "Run the bench forward agent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-FORWARD-TEXT-6A72",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "stdout_contains",
+      "value": "BENCH-FORWARD-TEXT-6A72"
+    },
+    {
+      "type": "stdout_contains",
+      "value": "toolu_fwd_1"
+    },
+    {
+      "type": "stdout_contains",
+      "value": "parent_tool_use_id"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

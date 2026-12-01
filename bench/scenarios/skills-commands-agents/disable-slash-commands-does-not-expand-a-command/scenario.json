@@ -1,0 +1,56 @@
+{
+  "id": "disable-slash-commands-does-not-expand-a-command",
+  "category": "skills-commands-agents",
+  "title": "--disable-slash-commands leaves a slash command unexpanded",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "Documented: '--disable-slash-commands | Disable all skills and commands for this session'. command-project-file-expands pins that a project command's body reaches the model; this is the switch that turns that off, which is how an operator stops a shared checkout's commands from running in an unattended job. The command body's marker must be absent while the literal prompt the scenario typed still reaches the model, so the scenario distinguishes 'not expanded' from 'dropped the prompt'.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/commands/bench-disabled.md": "Command body marker: BENCH-SLASHOFF-2B46.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-disabled",
+    "args": [
+      "--disable-slash-commands"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Nothing expanded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SLASHOFF-2B46",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "/bench-disabled",
+      "where": "messages",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}
