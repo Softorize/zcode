@@ -1565,7 +1565,15 @@ pub fn main(init: std.process.Init) !void {
         if (it.next()) |first| {
             const trimmed = std.mem.trim(u8, first, " \t");
             if (trimmed.len > 0) {
-                try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.fallback_model, trimmed);
+                // "Each entry accepts a model name or alias", so `haiku` has
+                // to become a model id. config_parse.resolveModelAliases does
+                // this for the `fallbackModel` setting, but it ran during
+                // load() -- before this flag was applied -- so a bare alias on
+                // the flag would reach the wire as the model id `haiku`, which
+                // no provider serves. Resolve it here, at the flag's own seam.
+                const resolved = try @import("core/model_alias.zig").resolve(allocator, trimmed);
+                defer resolved.deinit(allocator);
+                try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.fallback_model, resolved.model);
             }
         }
     }

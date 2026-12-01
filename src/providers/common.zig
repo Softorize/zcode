@@ -198,6 +198,20 @@ pub fn setLastErrorStatusForTest(status: u16) void {
     setLastErrorStatus(status);
 }
 
+/// Test-only seam: plant the error-response header stash the curl transport
+/// normally fills, so the retry paths that read `x-should-retry` /
+/// `retry-after` can be driven by a fake adapter. `headers` is BORROWED (a
+/// static array in the test); the owning allocator is cleared so
+/// `clearLastResponseHeaders` -- which `beginNewRequest` calls -- drops the
+/// pointer without trying to free memory it never allocated.
+pub fn setLastResponseHeadersForTest(headers: []const HeaderPair) void {
+    if (last_response_headers_alloc) |a| {
+        extractors.freeHeaderDump(a, last_response_headers);
+    }
+    last_response_headers = headers;
+    last_response_headers_alloc = null;
+}
+
 /// Test-only seam: stash an error body as if a real HTTP error had set it, so
 /// fake-adapter tests in agent_history.zig can exercise the body-driven retry
 /// paths (reactive compaction sizing, max_tokens overflow parse) without a live

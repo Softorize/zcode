@@ -40,6 +40,7 @@ const messages_mod = @import("core/messages.zig");
 const cancel_reason_mod = @import("core/cancel_reason.zig");
 const synthetic_tool_result_mod = @import("core/synthetic_tool_result.zig");
 const max_output_escalation = @import("core/max_output_escalation.zig");
+const wire_limits = @import("core/wire_limits.zig");
 const at_file_refs = @import("core/at_file_refs.zig");
 const mcp_prompt_command = @import("core/mcp_prompt_command.zig");
 const lsp_registry = @import("core/lsp/registry.zig");
@@ -3589,7 +3590,16 @@ pub const AgentRuntime = struct {
                         // above u32-max is far past the escalation floor, so it maps
                         // to maxInt and nextCap returns null (no escalation).
                         const cap_u32: u32 = std.math.cast(u32, effective_output_cap) orelse std.math.maxInt(u32);
-                        if (max_output_escalation.nextCap(cap_u32, output_escalated)) |new_cap| {
+                        // An operator who pinned CLAUDE_CODE_MAX_OUTPUT_TOKENS
+                        // set a ceiling the request builder applies to whatever
+                        // cap we escalate to, so the escalation is announced
+                        // only when the ceiling leaves room above the cap this
+                        // truncated request went out with. The ceiling is read
+                        // PER PROVIDER: only the Anthropic body writer carries
+                        // the pin, so an openai / gemini / local user who
+                        // exported the variable keeps the escalation their
+                        // request body was never pinned by.
+                        if (max_output_escalation.nextCapUnderCeiling(cap_u32, output_escalated, wire_limits.maxOutputOverrideFor(self.active_provider))) |new_cap| {
                             output_cap_override = new_cap;
                             output_escalated = true;
                             emitProgressFmt(reporter, "response hit the output cap; retrying once at {d} tokens", .{new_cap});
@@ -6850,7 +6860,18 @@ pub const AgentRuntime = struct {
                     // self.active_model with its staged-dupe discipline; the
                     // borrowed `fb` (config-owned) is not retained past this call.
                     try self.applyModelOverride(fb);
-                    const retried = agent_history.callModel(self.allocator, self.cfg, self.active_provider, self.active_model, self.interactive, self.current_reporter, request, null, &self.last_call_reactive_compacted) catch |retry_err| {
+                    // `request.model` BORROWS the old self.active_model buffer
+                    // (the loop builds the request with `.model =
+                    // self.active_model`), and applyModelOverride has just
+                    // freed it. Retrying with the request untouched put freed
+                    // memory on the wire as the model id -- the swap looked
+                    // like it worked and the request carried 26 bytes of
+                    // recycled heap where `claude-sonnet-4-5-20250929` had
+                    // been. Repoint it at the fallback, which is also the
+                    // model this retry is actually for.
+                    var retry_request = request;
+                    retry_request.model = self.active_model;
+                    const retried = agent_history.callModel(self.allocator, self.cfg, self.active_provider, self.active_model, self.interactive, self.current_reporter, retry_request, null, &self.last_call_reactive_compacted) catch |retry_err| {
                         if (retry_err == error.CircuitBreakerOpen) self.last_circuit_state_tag.store(2, .release);
                         return retry_err;
                     };
