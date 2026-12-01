@@ -1030,7 +1030,76 @@ pub fn isBypassModeName(name: []const u8) bool {
 pub fn bypassPermissionsDisabled(allocator: std.mem.Allocator, cwd: []const u8) bool {
     var parsed = (settings_sources.readSource(allocator, cwd, .policy, null) catch return true) orelse return false;
     defer parsed.deinit();
-    const perms = settings_sources.getObject(parsed.value, "permissions") orelse return false;
+    return disableBypassValue(parsed.value);
+}
+
+/// The same key read from the ORDINARY settings chain -- `--settings`, user,
+/// project, local -- i.e. every scope `bypassPermissionsDisabled` leaves out.
+///
+/// Documented (permissions, "Managed settings"):
+/// "`disableBypassPermissionsMode` is typically placed in managed settings to
+/// enforce organizational policy, but it works from any scope. A user can set
+/// it in their own settings to lock themselves out of bypass mode." The
+/// settings reference lists the key's scope as "Any file". Honoring the
+/// policy scope alone meant the documented self-lockout did nothing: a user
+/// settings.json carrying `"disableBypassPermissionsMode": "disable"` left
+/// `--permission-mode bypassPermissions` fully in force.
+///
+/// Split from the policy reader rather than folded into it because the TWO
+/// scopes earn different consequences, and only the administrator-owned one
+/// earns the harsh ones:
+///
+///   - A policy source that cannot be READ answers "disabled" (see above), so
+///     a broken MDM push cannot re-arm the bypass. Here a malformed or
+///     unreadable user-writable file is SKIPPED, not read as a lockout -- a
+///     typo in a file the user edits themselves must not brick their own
+///     escape hatch, and the administrator's kill switch is unaffected either
+///     way because it is read separately.
+///   - A policy hit is a hard refusal of the invocation; a hit here only
+///     downgrades the requested mode (see `main.zig`), because the mode is
+///     then the user's own choice to revoke, not a machine policy they are
+///     violating.
+///
+/// Value shapes and the "only ever RESTRICTS" argument are as above.
+pub fn bypassPermissionsDisabledInSettings(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    flag_path: ?[]const u8,
+) bool {
+    for (settings_sources.sourceOrder()) |source| {
+        if (source == .policy) continue; // `bypassPermissionsDisabled` owns it
+        var parsed = (settings_sources.readSource(allocator, cwd, source, flag_path) catch null) orelse continue;
+        defer parsed.deinit();
+        if (disableBypassValue(parsed.value)) return true;
+    }
+    return false;
+}
+
+/// `permissions.disableBypassPermissionsMode` from EITHER kind of scope:
+/// machine policy or the ordinary settings chain.
+///
+/// This is the predicate for the IN-SESSION routes into a bypass posture
+/// (`/yolo`, the auto-mode dialog, `/permissions mode bypassPermissions`).
+/// The key is documented as "Prevent anyone from entering bypassPermissions
+/// mode", so a user who set it in their own settings must not be able to type
+/// their way back in -- and `/permissions mode` PERSISTS the mode, so a hole
+/// here would outlive the session. Startup keeps the two scopes apart because
+/// only there do they differ in consequence (refuse the invocation vs.
+/// downgrade the requested mode); once a session is running, both answers are
+/// the same refusal.
+pub fn bypassPermissionsDisabledAnyScope(allocator: std.mem.Allocator, cwd: []const u8) bool {
+    return bypassPermissionsDisabled(allocator, cwd) or
+        bypassPermissionsDisabledInSettings(allocator, cwd, null);
+}
+
+/// Is `permissions.disableBypassPermissionsMode` set to a disabling value in
+/// one already-parsed settings document? The documented value is the string
+/// `"disable"`; a boolean `true` is accepted too, since that is the shape
+/// operators reach for first. Anything else (absent, misspelled, `false`)
+/// leaves bypass available, so a typo never silently locks a fleet out of its
+/// own escape hatch.
+fn disableBypassValue(doc: std.json.Value) bool {
+    const perms = settings_sources.getObject(doc, "permissions") orelse return false;
     const value = perms.object.get("disableBypassPermissionsMode") orelse return false;
     return switch (value) {
         .string => |s| std.ascii.eqlIgnoreCase(std.mem.trim(u8, s, " \t"), "disable"),
@@ -1565,6 +1634,11 @@ fn pathContentMatches(
 /// containment (`Read(/etc)` and `Read(/etc/**)` both cover `/etc/passwd`),
 /// a bare basename pattern (`Read(.env)` covers any `.env`), and a relative
 /// pattern resolved against the workspace root (`Read(./.env)`).
+///
+/// Rule-type independent: every branch here matches at the same depth for
+/// allow, deny and ask alike. The documented allow/deny depth asymmetry on
+/// single-segment relative patterns is resolved before this point, where the
+/// pattern is anchored.
 fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8) bool {
     if (pathGlob(pattern, path)) return true;
     if (dirPatternCovers(pattern, path)) return true;
@@ -1582,7 +1656,35 @@ fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8) bo
 }
 
 /// A wildcard-free directory pattern (optionally written `dir/`, `dir/*` or
-/// `dir/**`) covers every path beneath it.
+/// `dir/**`) covers every path beneath it -- and the DIRECTORY ITSELF, in
+/// every rule type.
+///
+/// The directory itself matters because it is the argument the
+/// directory-taking read tools pass: `Grep`/`Glob` are handed
+/// `path = <work>/secret-dir`, not a file under it. `dir/**` has no trailing
+/// separator to spare, so the whole-path glob branch cannot match that
+/// argument; before this covered it, a `deny: ["Read(./secret-dir/**)"]` rule
+/// reached neither branch and `Grep` ran, putting the matched line in front
+/// of the model.
+///
+/// Documented (permissions, "How deep a pattern matches"): "**Allow rules**:
+/// `Edit(src/**)` matches only `<cwd>/src` and the files under it" -- which
+/// names `<cwd>/src`, the bare directory, on the ALLOW side -- and the
+/// `!`-negation note confirms the directory is a match in its own right for
+/// the other side too: "With `Read(secrets/**)` and
+/// `Read(!secrets/public/**)`, Claude Code still blocks `secrets/public`
+/// along with the rest of `secrets`".
+///
+/// So no rule type is left out. The allow/deny asymmetry that same section
+/// documents is about matching DEPTH -- for deny and ask, a single-segment
+/// `src/**` also reaches a nested `src` at any depth -- not about whether the
+/// anchored directory itself is covered, and the asymmetry `ruleToolCovers`
+/// carries is about which TOOLS a `Read`/`Edit` rule reaches. Neither is a
+/// reason to narrow this one. Excluding allow was not even fail-closed in
+/// effect: it made `allow: ["Read(src/**)"]` plus `Grep path=src` fall
+/// through to the prompt, which in a `--print` run is a refusal of a search
+/// the rule approves. Widening the allow side cannot reopen a denied path,
+/// because a matching deny rule still outranks it (`decide`).
 fn dirPatternCovers(pattern: []const u8, path: []const u8) bool {
     var base = pattern;
     if (std.mem.endsWith(u8, base, "/**")) {
@@ -1594,8 +1696,15 @@ fn dirPatternCovers(pattern: []const u8, path: []const u8) bool {
     }
     if (base.len == 0) return false;
     if (std.mem.indexOfAny(u8, base, "*?") != null) return false;
-    if (std.mem.eql(u8, base, path)) return false; // the glob branch owns this
+    if (pathEqlCase(base, path)) return true;
     return pathWithin(path, base);
+}
+
+/// Path equality under the platform's own case rules, so a case-folded
+/// spelling of a directory cannot walk around a deny rule on macOS or
+/// Windows the way `std.mem.eql` would let it.
+fn pathEqlCase(a: []const u8, b: []const u8) bool {
+    return if (path_case_insensitive) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
 }
 
 /// macOS and Windows resolve paths case-insensitively, so a case-folded
@@ -3564,4 +3673,150 @@ test "bench-r1: --allowedTools/--disallowedTools become real permission rules" {
     defer none.deinit();
     try none.loadFromCliToolFlags("", "");
     try testing.expectEqual(@as(usize, 0), none.rules.items.len);
+}
+
+test "bench-r2: a dir/** rule covers the DIRECTORY itself, in every rule type" {
+    // `Grep`/`Glob` are handed a DIRECTORY as their path argument, so a
+    // `deny: ["Read(./secret-dir/**)"]` rule that only covered paths BELOW
+    // the directory reached neither the whole-path glob branch (`/**` needs a
+    // separator the bare directory does not have) nor the containment branch
+    // (which bailed on an exact base/path equality), and Grep ran: the
+    // matched line went to the model with nothing to deny it.
+    const alloc = testing.allocator;
+    const dir = "/ws/secret-dir";
+    const under = "/ws/secret-dir/hit.txt";
+
+    // Every documented spelling of a directory pattern covers the directory.
+    inline for (.{ "./secret-dir/**", "./secret-dir/*", "./secret-dir/", "./secret-dir" }) |pattern| {
+        var store = Store.init(alloc);
+        defer store.deinit();
+        try store.addRule(.deny, .global, "Read", pattern, "settings.json", 0, "user");
+
+        inline for (.{ "Grep", "Glob", "Read", "NotebookRead" }) |tool| {
+            const decided = store.decide("/ws", tool, "path=" ++ dir) orelse return error.TestExpectedDeny;
+            try testing.expectEqual(Action.deny, decided.action);
+        }
+        // Still covers what is under it, and a relative argument too.
+        try testing.expectEqual(Action.deny, store.decide("/ws", "Grep", "path=" ++ under).?.action);
+        try testing.expectEqual(Action.deny, store.decide("/ws", "Grep", "path=secret-dir").?.action);
+        // A sibling whose name merely starts the same is NOT covered --
+        // containment stays segment-aligned.
+        try testing.expect(store.decide("/ws", "Grep", "path=/ws/secret-dir-2") == null);
+    }
+
+    // An ASK rule covers the directory for the same reason a deny rule does:
+    // the call has to reach the prompt, not slip past it.
+    var ask = Store.init(alloc);
+    defer ask.deinit();
+    try ask.addRule(.ask, .global, "Read", "./secret-dir/**", "settings.json", 0, "user");
+    try testing.expectEqual(Action.ask, (ask.decide("/ws", "Grep", "path=" ++ dir) orelse
+        return error.TestExpectedAsk).action);
+
+    // And so does an ALLOW rule. Documented (permissions, "How deep a pattern
+    // matches"): "**Allow rules**: `Edit(src/**)` matches only `<cwd>/src`
+    // and the files under it" -- `<cwd>/src`, the bare directory, is named on
+    // the allow side in as many words. The allow/deny asymmetry that same
+    // section documents is about matching DEPTH (for deny and ask, `src/**`
+    // also reaches a nested `src` at any depth), not about whether the
+    // anchored directory itself is a match. Leaving allow out meant
+    // `allow: ["Read(secret-dir/**)"]` plus `Grep path=secret-dir` fell
+    // through to the prompt -- a refusal in a `--print` run -- for a search
+    // the rule approves.
+    inline for (.{ "./secret-dir/**", "./secret-dir/*", "./secret-dir/", "./secret-dir" }) |pattern| {
+        var allow = Store.init(alloc);
+        defer allow.deinit();
+        try allow.addRule(.allow, .global, "Read", pattern, "settings.json", 0, "user");
+        try testing.expectEqual(Action.allow, (allow.decide("/ws", "Grep", "path=" ++ dir) orelse
+            return error.TestExpectedAllow).action);
+        // A file under it is still approved, which is what the rule was written for.
+        try testing.expectEqual(Action.allow, allow.decide("/ws", "Grep", "path=" ++ under).?.action);
+        // Covering the directory does not reach a sibling that merely shares
+        // its prefix: containment stays segment-aligned on this side too.
+        try testing.expect(allow.decide("/ws", "Grep", "path=/ws/secret-dir-2") == null);
+    }
+
+    // A DENY rule still outranks an allow rule on the same directory, so
+    // widening the allow side cannot reopen a denied path.
+    var both = Store.init(alloc);
+    defer both.deinit();
+    try both.addRule(.allow, .global, "Read", "./secret-dir/**", "settings.json", 0, "user");
+    try both.addRule(.deny, .global, "Read", "./secret-dir/**", "settings.json", 1, "user");
+    try testing.expectEqual(Action.deny, both.decide("/ws", "Grep", "path=" ++ dir).?.action);
+
+    // The context assembler's no-tool-call surface sees the same coverage.
+    var ctx = Store.init(alloc);
+    defer ctx.deinit();
+    try ctx.addRule(.deny, .global, "Read", "./secret-dir/**", "settings.json", 0, "user");
+    try testing.expect(ctx.readDeniesPath("/ws", dir));
+    try testing.expect(ctx.readDeniesPath("/ws", under));
+    try testing.expect(!ctx.readDeniesPath("/ws", "/ws/secret-dir-2"));
+}
+
+test "bench-r2: disableBypassPermissionsMode is honoured from the ordinary settings chain" {
+    // Documented: the key "works from any scope. A user can set it in their
+    // own settings to lock themselves out of bypass mode." Reading it from
+    // the policy scope alone made that documented self-lockout a no-op --
+    // `--permission-mode bypassPermissions` stayed fully in force.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("test_helpers.zig");
+    const home = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(home);
+
+    var override = try TestHomeOverride.install(home);
+    defer override.deinit();
+
+    // A cwd BELOW home, so the user scope (`~/.claude/settings.json`) and the
+    // project scope (`<cwd>/.claude/settings.json`) are different files.
+    try tmp.dir.createDirPath(rt.io, "work");
+    const cwd = try std.fs.path.join(alloc, &.{ home, "work" });
+    defer alloc.free(cwd);
+
+    // Nothing configured anywhere: bypass stays available.
+    try testing.expect(!bypassPermissionsDisabledInSettings(alloc, cwd, null));
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}",
+    });
+    try testing.expect(bypassPermissionsDisabledInSettings(alloc, cwd, null));
+    // The administrator-owned reader is a SEPARATE question and still answers
+    // "not disabled" -- nothing about this widening lets a user settings file
+    // speak for machine policy, in either direction.
+    try testing.expect(!bypassPermissionsDisabled(alloc, cwd));
+
+    // The boolean form operators reach for first.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":true}}",
+    });
+    try testing.expect(bypassPermissionsDisabledInSettings(alloc, cwd, null));
+
+    // A typo is not a lockout: the key only ever RESTRICTS, so a misspelled
+    // value must not silently take the escape hatch away.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disabled-ish\"}}",
+    });
+    try testing.expect(!bypassPermissionsDisabledInSettings(alloc, cwd, null));
+
+    // Nor is an unreadable user-writable file -- unlike the policy source,
+    // which answers "disabled" when it cannot be read, a file the user edits
+    // themselves must not brick their own escape hatch on a trailing comma.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\",}}",
+    });
+    try testing.expect(!bypassPermissionsDisabledInSettings(alloc, cwd, null));
+
+    // The project scope counts too ("any file").
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{}" });
+    try tmp.dir.createDirPath(rt.io, "work/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "work/.claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}",
+    });
+    try testing.expect(bypassPermissionsDisabledInSettings(alloc, cwd, null));
 }

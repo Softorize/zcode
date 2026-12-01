@@ -125,12 +125,17 @@ fn normalizeCommandSynonyms(buf: *[128]u8, command: []const u8) []const u8 {
 }
 
 /// permissions-settings-006: what every in-session route into a
-/// permission-bypass posture answers with when managed settings forbid it.
+/// permission-bypass posture answers with when a settings file forbids it.
 /// Shared so the refusal reads the same whether it came from `/yolo`, the
 /// auto-mode dialog or `/permissions mode bypassPermissions`.
-pub const BYPASS_DISABLED_BY_MANAGED_SETTINGS =
-    "permission bypass is disabled on this machine by managed settings " ++
-    "(permissions.disableBypassPermissionsMode). Approvals stay on.";
+///
+/// It no longer names the managed scope, because the key is documented as
+/// working from any settings file -- a user who set it in their own
+/// settings.json gets this same refusal, and blaming "managed settings"
+/// would send them hunting for a policy file that does not exist.
+pub const BYPASS_DISABLED_BY_SETTINGS =
+    "permission bypass is disabled by permissions.disableBypassPermissionsMode " ++
+    "in this machine's settings. Approvals stay on.";
 
 /// True when `arg` looks like a request for help: `help`, `-h`,
 /// `--help`. Ported from COMMON_HELP_ARGS in
@@ -255,13 +260,16 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // fullscreen auto-mode dialog, and the command-palette/runtime-panel
         // entries that dispatch `/yolo`. Yolo mode auto-approves every tool,
         // which IS the posture `permissions.disableBypassPermissionsMode`
-        // exists to forbid, so the managed kill switch has to hold here too.
-        // Gating the chokepoint rather than each caller means a new UI
-        // affordance cannot reintroduce the hole.
-        if (permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd)) {
+        // exists to forbid, so the kill switch has to hold here too -- from
+        // EITHER scope (`...AnyScope`), since the key is documented to work
+        // from any settings file and a user-scope lockout that `/yolo` could
+        // undo would not be a lockout at all. Gating the chokepoint rather
+        // than each caller means a new UI affordance cannot reintroduce the
+        // hole.
+        if (permission_rules_mod.bypassPermissionsDisabledAnyScope(allocator, runtime.shell_cwd)) {
             runtime.yolo_mode = false;
             runtime.auto_approve_high = runtime.original_auto_approve_high;
-            return @as(?[]u8, try allocator.dupe(u8, BYPASS_DISABLED_BY_MANAGED_SETTINGS));
+            return @as(?[]u8, try allocator.dupe(u8, BYPASS_DISABLED_BY_SETTINGS));
         }
         runtime.yolo_mode = true;
         runtime.auto_approve_high = true;
@@ -3449,18 +3457,19 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
         );
     }
 
-    // permissions-settings-006: the managed bypass kill switch has to hold
-    // here too. Startup refuses `-y` / `--permission-mode bypassPermissions`
-    // when managed settings disable bypass; without this, a session could
+    // permissions-settings-006: the bypass kill switch has to hold here too,
+    // from EITHER scope. Startup refuses `-y` / `--permission-mode
+    // bypassPermissions` when policy disables bypass and downgrades the mode
+    // when the ordinary settings chain does; without this, a session could
     // simply switch into it afterwards -- and `/permissions mode` PERSISTS the
     // mode, so the next startup would inherit it.
     if (permission_rules_mod.isBypassModeName(requested) and
-        permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd))
+        permission_rules_mod.bypassPermissionsDisabledAnyScope(allocator, runtime.shell_cwd))
     {
         return allocator.dupe(
             u8,
-            "permission bypass is disabled on this machine by managed settings " ++
-                "(permissions.disableBypassPermissionsMode). The permission mode is unchanged.",
+            "permission bypass is disabled by permissions.disableBypassPermissionsMode " ++
+                "in this machine's settings. The permission mode is unchanged.",
         );
     }
 
@@ -9923,9 +9932,11 @@ test "permissions-settings-006: __yolo_on is refused when managed settings disab
     try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", "/nonexistent/no-managed-settings.json");
 
     // Baseline: with nothing managed, `/yolo` still turns auto-approval on.
-    // (Skipped on a machine whose own policy file really does set the key --
-    // the point of the key is that a test cannot talk it out of applying.)
-    if (!permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd)) {
+    // (Skipped on a machine whose own policy OR settings file really does set
+    // the key -- the point of the key is that a test cannot talk it out of
+    // applying, so this guard has to ask the same question the chokepoint
+    // asks, in the same scopes.)
+    if (!permission_rules_mod.bypassPermissionsDisabledAnyScope(allocator, runtime.shell_cwd)) {
         try testing.expect((try replCommandCallback(runtime, allocator, "__yolo_on")) == null);
         try testing.expect(runtime.yolo_mode);
         try testing.expect(runtime.auto_approve_high);
