@@ -67,11 +67,30 @@ pub fn ignoredPathSet(
     var set = std.StringHashMap(void).init(allocator);
     if (candidates.len == 0) return set;
 
-    // Index the caller's slices by value so the set ends up holding THEIR
-    // pointers, not ones into git's stdout (freed before we return).
+    // Index the caller's slices by their canonical form so the set ends up
+    // holding THEIR pointers, not ones into git's stdout (freed before we
+    // return). The key is normalized rather than raw because git does not
+    // echo the pathspec spelling back unchanged -- see `normalizeKeyAlloc`.
     var by_value = std.StringHashMap([]const u8).init(allocator);
-    defer by_value.deinit();
-    for (candidates) |p| by_value.put(p, p) catch return set;
+    defer {
+        var kit = by_value.keyIterator();
+        while (kit.next()) |k| allocator.free(k.*);
+        by_value.deinit();
+    }
+    for (candidates) |p| {
+        const key = normalizeKeyAlloc(allocator, cwd, p) catch continue;
+        // A duplicate candidate spelling maps to one key; keep the first and
+        // free the loser so the key set stays leak-free.
+        const gop = by_value.getOrPut(key) catch {
+            allocator.free(key);
+            return set;
+        };
+        if (gop.found_existing) {
+            allocator.free(key);
+        } else {
+            gop.value_ptr.* = p;
+        }
+    }
 
     var argv = std.array_list.Managed([]const u8).init(allocator);
     defer argv.deinit();
@@ -117,10 +136,30 @@ pub fn ignoredPathSet(
         while (it.next()) |raw| {
             const line = std.mem.trimEnd(u8, raw, "\r");
             if (line.len == 0) continue;
-            if (by_value.get(line)) |owned| set.put(owned, {}) catch return set;
+            const key = normalizeKeyAlloc(allocator, cwd, line) catch continue;
+            defer allocator.free(key);
+            if (by_value.get(key)) |owned| set.put(owned, {}) catch return set;
         }
     }
     return set;
+}
+
+/// The key both sides of the echo are matched on.
+///
+/// `git check-ignore` answers by echoing the pathspec back, but it does not
+/// promise to echo the SPELLING it was handed: git 2.39 prints
+/// `/repo/./a.txt` verbatim while newer git normalizes the `/./` away. Matching
+/// git's output against the caller's raw slices therefore filtered nothing at
+/// all on a host with a newer git -- silently, because this layer fails open,
+/// so `.gitignore` simply stopped being respected (Grep's documented default,
+/// and Glob's `CLAUDE_CODE_GLOB_NO_IGNORE=false`). Both sides now go through
+/// one canonical form instead, so neither git's version nor the caller's path
+/// spelling can decide the answer. A relative answer is resolved against the
+/// repo `cwd` the question was asked in, which is what git prints it relative
+/// to.
+fn normalizeKeyAlloc(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolve(allocator, &.{path});
+    return std.fs.path.resolve(allocator, &.{ cwd, path });
 }
 
 /// The conventional global gitignore path: `$HOME/.config/git/ignore`.
@@ -284,6 +323,78 @@ test "ignoredPathSet is empty for an empty candidate list" {
     var set = ignoredPathSet(testing.allocator, ".", &.{});
     defer set.deinit();
     try testing.expectEqual(@as(u32, 0), set.count());
+}
+
+test "normalizeKeyAlloc gives one key for every spelling of a path" {
+    // The invariant the echo match depends on. git answers by echoing the
+    // pathspec back and is free to tidy it up on the way -- 2.39 prints
+    // `/repo/./a.txt` verbatim, newer git prints `/repo/a.txt` -- so the
+    // caller's spelling and git's answer have to meet on a canonical form or
+    // the match silently misses and nothing is filtered.
+    const alloc = testing.allocator;
+    const spellings = [_][]const u8{
+        "/repo/a.txt",
+        "/repo/./a.txt",
+        "/repo//a.txt",
+        "/repo/sub/../a.txt",
+        "/repo/./sub/.././a.txt",
+    };
+    const want = try normalizeKeyAlloc(alloc, "/repo", spellings[0]);
+    defer alloc.free(want);
+    for (spellings) |s| {
+        const got = try normalizeKeyAlloc(alloc, "/repo", s);
+        defer alloc.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
+
+    // A relative answer is resolved against the repo the question was asked
+    // in, which is what git prints it relative to.
+    const rel = try normalizeKeyAlloc(alloc, "/repo", "a.txt");
+    defer alloc.free(rel);
+    try testing.expectEqualStrings(want, rel);
+}
+
+test "ignoredPathSet answers the same whichever way the caller spells a path" {
+    // The regression this pins is invisible on a host whose git echoes the
+    // pathspec verbatim, so it is written as an EQUIVALENCE rather than as a
+    // single expectation: however the caller spells the path, the answer is
+    // the same. `tools/glob.zig` and `tools/search_fallback.zig` both reach
+    // here with `<cwd>/./<name>` spellings, because their search root is the
+    // model's default `"."`.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    runGit(cwd, &.{ "git", "init" }) catch return; // skip if git unavailable
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "generated.txt\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "generated.txt", .data = "built\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "source.txt", .data = "written\n" });
+
+    const plain_ignored = try std.fs.path.join(testing.allocator, &.{ cwd, "generated.txt" });
+    defer testing.allocator.free(plain_ignored);
+    const plain_kept = try std.fs.path.join(testing.allocator, &.{ cwd, "source.txt" });
+    defer testing.allocator.free(plain_kept);
+    const dotted_ignored = try std.fs.path.join(testing.allocator, &.{ cwd, "./generated.txt" });
+    defer testing.allocator.free(dotted_ignored);
+    const dotted_kept = try std.fs.path.join(testing.allocator, &.{ cwd, "./source.txt" });
+    defer testing.allocator.free(dotted_kept);
+
+    var plain = ignoredPathSet(testing.allocator, cwd, &.{ plain_ignored, plain_kept });
+    defer plain.deinit();
+    var dotted = ignoredPathSet(testing.allocator, cwd, &.{ dotted_ignored, dotted_kept });
+    defer dotted.deinit();
+
+    // Skip rather than fail if this host's git cannot answer at all: the
+    // layer fails open by design, and that is not what this test is about.
+    if (plain.count() == 0 and dotted.count() == 0) return error.SkipZigTest;
+
+    try testing.expect(plain.contains(plain_ignored));
+    try testing.expect(!plain.contains(plain_kept));
+    try testing.expect(dotted.contains(dotted_ignored));
+    try testing.expect(!dotted.contains(dotted_kept));
+    try testing.expectEqual(plain.count(), dotted.count());
 }
 
 // Note: a "fails open outside a repo" test is intentionally omitted. The

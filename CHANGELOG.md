@@ -194,6 +194,32 @@ change unless its bullet names a benchmark or documentation file.
   which is what a monorepo team sets so build output stops crowding source
   files out of a capped result set. Note the polarity: the variable names the
   default, so only a falsy value changes anything.
+- **`git check-ignore`'s answer is no longer matched by path spelling.** The
+  batched ignore probe (`core/gitignore.ignoredPathSet`) identifies which
+  candidate git answered about by matching git's echoed pathspec against the
+  caller's slices byte-for-byte. git does not promise to echo the spelling it
+  was handed -- 2.39 prints `/repo/./a.txt` verbatim, a newer git normalizes
+  the `/./` away -- and both search tools reach this layer with
+  `<cwd>/./<name>` paths, because their search root is the model's default
+  `"."`. On a host with the normalizing git the match therefore missed every
+  time and, because the layer fails open, `.gitignore` silently stopped being
+  respected: Grep's documented default and Glob's new switch both degraded to
+  "filter nothing", with no error anywhere. Both sides now meet on one
+  canonical form, so neither git's version nor the caller's spelling decides
+  the answer.
+- **`CLAUDE_CODE_GLOB_NO_IGNORE=false` now also holds on the ripgrep path.**
+  Dropping `--no-ignore-vcs` is not enough: a `--glob` whitelist takes
+  precedence over ignore files in ripgrep, so `rg --files -g '*.txt' .` lists
+  a gitignored `generated.txt` with or without the flag. A file-level ignore
+  rule was therefore unenforced on any host with rg, while a
+  directory-level one happened to work because rg prunes the directory. The
+  knob now post-filters rg's listing through the same
+  `search_fallback.ignoredAbsPaths` predicate the builtin walker uses, which
+  is what makes the two engines agree by construction rather than by
+  coincidence. (The unit tests cannot reach the rg branch -- the test runner's
+  environment gives `std.process.run` no PATH to search, so rg is always
+  "not found" there -- so that branch is covered by driving the filter
+  directly.)
 - **The two Glob engines can no longer disagree about a `.gitignore`.** The
   ripgrep path drops `--no-ignore-vcs` when the knob is set, and the builtin
   walker filters through the same `ignoredAmong` predicate Grep already used --

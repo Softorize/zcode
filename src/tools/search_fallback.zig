@@ -528,6 +528,33 @@ fn ignoredAmong(
     const none = std.StringHashMap(void).init(allocator);
     if (found.len == 0) return none;
 
+    const candidates = try allocator.alloc([]const u8, found.len);
+    defer allocator.free(candidates);
+    for (found, 0..) |f, i| candidates[i] = f.abs;
+    return ignoredAbsPaths(allocator, candidates, root_abs, gitignore_cwd);
+}
+
+/// `ignoredAmong` over a bare list of absolute paths, as a set of the caller's
+/// own slices.
+///
+/// This is the single predicate every ignore-respecting caller goes through,
+/// whichever engine produced the candidates: the builtin walker above, and
+/// ripgrep's own `--files` output (see `tools/glob.zig`). ripgrep cannot be
+/// asked this question through its flags, because a `--glob` whitelist takes
+/// PRECEDENCE over ignore files -- `rg --files -g '*.txt' .` lists a
+/// gitignored `generated.txt` even with the vcs-ignore flag gone -- so merely
+/// dropping `--no-ignore-vcs` leaves the knob a no-op on a host that has rg.
+/// Post-filtering rg's answer here is what keeps a host with rg and a host
+/// without from disagreeing about one `.gitignore`.
+pub fn ignoredAbsPaths(
+    allocator: std.mem.Allocator,
+    abs_paths: []const []const u8,
+    root_abs: []const u8,
+    gitignore_cwd: []const u8,
+) !std.StringHashMap(void) {
+    const none = std.StringHashMap(void).init(allocator);
+    if (abs_paths.len == 0) return none;
+
     const probe_cwd = if (gitignore_cwd.len > 0) gitignore_cwd else root_abs;
     {
         var root_probe = gitignore.ignoredPathSet(allocator, probe_cwd, &.{root_abs});
@@ -535,10 +562,7 @@ fn ignoredAmong(
         if (root_probe.count() > 0) return none;
     }
 
-    const candidates = try allocator.alloc([]const u8, found.len);
-    defer allocator.free(candidates);
-    for (found, 0..) |f, i| candidates[i] = f.abs;
-    return gitignore.ignoredPathSet(allocator, probe_cwd, candidates);
+    return gitignore.ignoredPathSet(allocator, probe_cwd, abs_paths);
 }
 
 pub const GlobRequest = struct {
