@@ -153,6 +153,38 @@ pub fn installEnabledSources(selection: ?EnabledSources) void {
     enabled_sources = selection orelse .{};
 }
 
+/// The selection to install, given the two switches that narrow it.
+///
+/// Two flags reach the same decision and they have to be resolved in one
+/// place or they disagree:
+///
+///   - `--setting-sources user,project,local` names the file scopes to load.
+///   - `--restricted` "loads only [managed settings] and `--settings`"
+///     (cli-reference), which is the same statement with all three file
+///     scopes off. `sourceEnabled` hard-codes `.policy` and `.flag` to true,
+///     so "all three off" IS that sentence -- there is no second mechanism to
+///     keep in step, and the `--settings` a launcher passes keeps working.
+///
+/// `--restricted` wins, and it wins by SUBTRACTION: it can only ever remove
+/// scopes, never restore one, so `--restricted --setting-sources user` does
+/// not re-open the user scope. That direction is deliberate -- restricted
+/// mode exists so an evaluation harness can trust the sandbox it launched,
+/// and a flag combination it did not think about must narrow the sandbox
+/// rather than widen it.
+///
+/// A removed scope is removed WHOLE: its `permissions.deny` goes with its
+/// `permissions.allow`, and its hooks go with both. That looks fail-open in the
+/// deny dimension and has been filed as such; it is the documented sentence and
+/// the reference's behaviour, and `permission_rules.loadSourceRules` records
+/// the black-box calibration. Every consumer therefore reads through
+/// `readSource`, and the single exception
+/// (`readSourceIgnoringSelection`/`workspaceTrust`) is justified on its own
+/// docstring rather than by a general "safety pins survive" rule.
+pub fn selectionFor(restricted: bool, flag_selection: ?EnabledSources) ?EnabledSources {
+    if (restricted) return .{ .user = false, .project = false, .local = false };
+    return flag_selection;
+}
+
 /// Is this scope enabled for this session? Policy and flag always are.
 pub fn sourceEnabled(source: Source) bool {
     return switch (source) {
@@ -258,14 +290,25 @@ pub fn readSource(
 ///
 /// For the one class of key that the source selection must not be able to
 /// drop: a SAFETY PIN, i.e. a setting whose whole point is to withhold
-/// authority (`workspaceTrust`, read by `core/workspace_trust.zig`). The
-/// selection says which sources *configure* the session; silently discarding an
-/// operator's `"workspaceTrust": "never"` because they also passed
-/// `--setting-sources project` would fail open in exactly the direction that
-/// executes repository-supplied commands.
+/// authority. The selection says which sources *configure* the session;
+/// silently discarding an operator's `"workspaceTrust": "never"` because they
+/// also passed `--setting-sources project` would fail open in exactly the
+/// direction that executes repository-supplied commands.
 ///
-/// Every other caller wants `readSource`. A key that GRANTS something must stay
-/// behind the gate, or `--setting-sources` would stop meaning anything.
+/// `workspaceTrust` is the only member of that class, and the reason it is one
+/// is narrower than "the key restricts": the selection ITSELF is a documented
+/// trust signal, since `--setting-sources user` is one of the listed ways to
+/// run an untrusted repository. Reading the key past the gate is what lets the
+/// flag turn the default grant off, rather than a case of one scope's opinion
+/// outliving the scope.
+///
+/// Every other caller wants `readSource`, INCLUDING the ones whose key looks
+/// like a safety pin. `permissions.deny`/`ask` do not come through here: a
+/// settings file the selection excluded is not read at all, so it has no half
+/// that still applies, which is both the documented reading and what the
+/// reference does -- see `permission_rules.loadSourceRules` for the
+/// calibration. A key that GRANTS something must stay behind the gate too, or
+/// `--setting-sources` would stop meaning anything.
 pub fn readSourceIgnoringSelection(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -1122,4 +1165,49 @@ test "mergedScalarBool lets later sources win" {
     // A key no source defines -> null.
     const absent = mergedScalarBool(alloc, cwd, null, "neverDefined");
     try testing.expect(absent == null);
+}
+
+test "bench-r5 restricted: --restricted disables the three file scopes and keeps policy and flag" {
+    // Documented (cli-reference, `--restricted`): the flag "loads only
+    // managed settings and `--settings`". Nothing but the tool-set filter in
+    // `agent_tools.zig` used to consult the flag, so an `allow` rule in
+    // `~/.claude/settings.json` or in the checked-out repository's
+    // `.claude/settings.json` still approved tool calls inside a restricted
+    // session -- the one scope an evaluation harness must not be able to
+    // widen for the process it is evaluating.
+    defer installEnabledSources(null);
+
+    installEnabledSources(selectionFor(true, null));
+    try testing.expect(!sourceEnabled(.user));
+    try testing.expect(!sourceEnabled(.project));
+    try testing.expect(!sourceEnabled(.local));
+    // The other half of the same sentence: these two are how a launcher
+    // grants what it does want, so they survive.
+    try testing.expect(sourceEnabled(.policy));
+    try testing.expect(sourceEnabled(.flag));
+}
+
+test "bench-r5 restricted: --restricted only ever subtracts scopes, never restores one" {
+    // Fail closed on a combination nobody designed for: `--restricted
+    // --setting-sources user` must not re-open the user scope, because
+    // restricted mode is a promise about the sandbox and a flag pair it did
+    // not anticipate has to narrow it rather than widen it.
+    defer installEnabledSources(null);
+
+    installEnabledSources(selectionFor(true, .{ .user = true, .project = true, .local = true }));
+    try testing.expect(!sourceEnabled(.user));
+    try testing.expect(!sourceEnabled(.project));
+    try testing.expect(!sourceEnabled(.local));
+
+    // Without `--restricted`, `--setting-sources` is honoured as given...
+    installEnabledSources(selectionFor(false, .{ .user = true, .project = false, .local = false }));
+    try testing.expect(sourceEnabled(.user));
+    try testing.expect(!sourceEnabled(.project));
+    try testing.expect(!sourceEnabled(.local));
+
+    // ...and with neither flag, every scope loads.
+    installEnabledSources(selectionFor(false, null));
+    try testing.expect(sourceEnabled(.user));
+    try testing.expect(sourceEnabled(.project));
+    try testing.expect(sourceEnabled(.local));
 }

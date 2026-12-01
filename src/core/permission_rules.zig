@@ -300,6 +300,12 @@ pub const Store = struct {
     /// Scope mapping: project/local arrays are workspace-scoped to `cwd`;
     /// policy/flag/user arrays are global. Malformed entries are skipped, never
     /// fatal (the reference does not strictly validate rule strings on read).
+    ///
+    /// A scope the source selection switched off (`--setting-sources`, or
+    /// `--restricted`, which switches all three file scopes off) contributes
+    /// NO rules at all -- not its `deny` or `ask` arrays either. See
+    /// `loadSourceRules` for why that is the documented and reference-
+    /// calibrated behaviour rather than the fail-open reading it looks like.
     pub fn loadFromSettingsJson(
         self: *Store,
         allocator: std.mem.Allocator,
@@ -330,6 +336,35 @@ pub const Store = struct {
         source: settings_sources.Source,
         flag_path: ?[]const u8,
     ) !void {
+        // `readSource`, not `readSourceIgnoringSelection`: a scope the source
+        // selection switched off contributes NO permission rules, deny and ask
+        // included.
+        //
+        // That reads as fail-open ("`--restricted` drops the user scope's deny
+        // rules too"), and a review filed it as one. It is the documented
+        // behaviour and the reference's: `--restricted` "loads only managed
+        // settings and `--settings`", and `--setting-sources user` makes the
+        // CLI "read neither the project's settings files nor its `.mcp.json`"
+        // -- a file that is not read has no half that still applies. Calibrated
+        // black-box against the reference CLI (2.1.333): with a user-scope
+        // `deny: ["Write"]` and a `--settings` allow, `--restricted` writes the
+        // file, while the same fixture WITHOUT `--restricted` removes Write
+        // from the advertised set entirely. So the deny is live in one run and
+        // absent in the other, by the flag alone.
+        //
+        // The direction is safe because a dropped `allow` is dropped with it:
+        // nothing auto-approves, and the call falls to the permission gate,
+        // which refuses by default in exactly the unattended runs
+        // `--restricted` exists for. A launcher that wants deny rules enforced
+        // passes them where the flag still reads them -- `--settings`, or
+        // managed policy -- and `--restricted` separately refuses
+        // `bypassPermissions` outright (`main.zig`), so the escape hatch the
+        // dropped deny rules would otherwise have to cover is already shut.
+        //
+        // Every `permissions.*` key reads this way, including
+        // `disableBypassPermissionsMode`: see
+        // `bypassPermissionsDisabledInSettings`, which walks the same sources
+        // through the same gate so one flag cannot mean two things.
         var parsed = (settings_sources.readSource(allocator, cwd, source, flag_path) catch null) orelse return;
         defer parsed.deinit();
 
@@ -3301,6 +3336,70 @@ test "loadFromSettingsJson loads allow and deny arrays from project settings" {
 
     // Project arrays are workspace-scoped to cwd.
     try testing.expect(store.match(cwd, "Read", "{}") != null);
+}
+
+test "bench-r5 restricted: a switched-off scope contributes no rules at all, deny and ask included" {
+    // Pins the answer to a review that read this as fail-open. `--restricted`
+    // (and `--setting-sources`) removes a scope WHOLE: its `deny` and `ask`
+    // arrays go with its `allow` array, because "loads only managed settings
+    // and `--settings`" describes files that are not read, and a file that is
+    // not read has no half that still applies.
+    //
+    // Calibrated black-box against the reference CLI (2.1.333), because the
+    // fail-closed reading is the tempting one and only an observation settles
+    // it. With a user-scope `deny: ["Write"]` and a `--settings` allow:
+    // `--restricted` writes the file, and the SAME fixture without
+    // `--restricted` removes Write from the advertised tool set outright (the
+    // mock recorded zero main requests, since no turn could offer the tool).
+    // The deny is live in one run and absent in the other, by the flag alone.
+    //
+    // Safe in the direction that matters because the `allow` array is dropped
+    // too: nothing auto-approves, and the call falls to the permission gate,
+    // which refuses by default in the unattended runs this flag is for.
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // HOME points at the tmp root (which holds no settings file) so the user
+    // and policy scopes are empty and the rule counts below belong entirely to
+    // the project file written under `proj/`.
+    const root = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    var home_ov = try TestHomeOverride.install(root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.json",
+        .data =
+        \\{"permissions":{"allow":["Read"],"deny":["Bash(rm:*)"],"ask":["WebFetch"]}}
+        ,
+    });
+
+    const cwd = try test_helpers.tmpDirPath(testing.allocator, &tmp, "proj");
+    defer testing.allocator.free(cwd);
+
+    // Control: with no selection installed all three arrays load, so the
+    // emptiness asserted below is the flag's doing and not a broken fixture.
+    {
+        settings_sources.installEnabledSources(null);
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        try store.loadFromSettingsJson(testing.allocator, cwd, null);
+        try testing.expectEqual(@as(usize, 3), store.rules.items.len);
+    }
+
+    settings_sources.installEnabledSources(settings_sources.selectionFor(true, null));
+    defer settings_sources.installEnabledSources(null);
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.loadFromSettingsJson(testing.allocator, cwd, null);
+
+    try testing.expectEqual(@as(usize, 0), store.rules.items.len);
+    try testing.expect(store.decide(cwd, "Read", "{}") == null);
+    try testing.expect(store.decideRawCommand(cwd, "Bash", "rm -rf /") == null);
+    try testing.expect(store.decide(cwd, "WebFetch", "{\"url\":\"https://example.com\"}") == null);
 }
 
 test "loadFromSettingsJson MCP rule string loads as a single tool with empty args" {

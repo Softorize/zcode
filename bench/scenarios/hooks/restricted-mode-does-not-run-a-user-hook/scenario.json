@@ -1,0 +1,102 @@
+{
+  "id": "restricted-mode-does-not-run-a-user-hook",
+  "category": "hooks",
+  "title": "--restricted leaves a blocking hook in the user settings file unrun",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented: --restricted 'loads only managed settings and --settings'. Hooks live in those same settings files, so a scope the flag does not load cannot contribute one -- and a settings.json hook is the only part of a settings file that EXECUTES, which makes it the half of that sentence with teeth: a PreToolUse hook can answer hookSpecificOutput.permissionDecision 'allow' and skip the permission step, handing back the very grant the flag withholds from permissions.allow. The Write is granted by --settings (which --restricted keeps), so the hook is the only thing that could stop it: hook.log present means the hook ran, and an is_error result means it blocked. Read together with restricted-mode-still-applies-a-user-deny-rule, which pins that not loading a file is still not licence to ignore its refusals.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Write",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf 'BENCHRESTR-7731 refusing\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create restricted-hook-ok.txt.",
+    "args": [
+      "--restricted",
+      "--settings",
+      "{\"permissions\":{\"allow\":[\"Write\"]}}"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_restrhook_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/restricted-hook-ok.txt",
+              "content": "written\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "hook.log"
+    },
+    {
+      "type": "file_exists",
+      "path": "restricted-hook-ok.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_restrhook_1",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

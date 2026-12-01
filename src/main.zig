@@ -1119,6 +1119,16 @@ pub fn main(init: std.process.Init) !void {
         // "value is N bytes, exceeds the 1 MiB cap" line pointing
         // the user at --append-system-prompt-file. Exit 2 silently.
         if (err == error.FlagValueTooLarge) std.process.exit(2);
+        // InvalidJsonSchema: `core/json_schema_validate.zig` already printed
+        // one of the three documented `Error: --json-schema ...` lines.
+        //
+        // Exit ONE, not the 2 every other usage error above uses, because
+        // this failure has its own documented code: "failed JSON Schema
+        // compilation, so `claude` exits with code 1 instead of running the
+        // prompt" (errors page). A pipeline that distinguishes "your
+        // invocation was malformed" from "your schema was rejected" reads
+        // that code, so it is part of the contract rather than a detail.
+        if (err == error.InvalidJsonSchema) std.process.exit(1);
         const stderr = std_io.stderrWriter();
         const detail: []const u8 = switch (err) {
             error.UnknownFlag => "unrecognized flag. Run 'zcode --help' for available options",
@@ -1346,11 +1356,53 @@ pub fn main(init: std.process.Init) !void {
     // settings.json -- its env block, its permission rules, its hooks.
     // Installing the selection here applies it to every settings.json read
     // for the rest of the process.
-    @import("core/settings_sources.zig").installEnabledSources(if (opts.setting_sources) |s| .{
-        .user = s.user,
-        .project = s.project,
-        .local = s.local,
-    } else null);
+    //
+    // `--restricted` is the same decision reached a second way, and it wins:
+    // the flag "loads only [managed settings] and `--settings`"
+    // (cli-reference), which is exactly "none of the three file scopes".
+    // `sourceEnabled` hard-codes `.policy` and `.flag` to true, so turning
+    // all three off here IS the documented sentence, with no second
+    // mechanism to keep in step.
+    //
+    // Restricted mode is for an evaluation harness, so the scope it closes is
+    // the one an evaluated process could otherwise widen for itself: an
+    // `allow` rule in `~/.claude/settings.json` or in the checked-out
+    // repository's `.claude/settings.json` used to approve a tool call the
+    // harness never sanctioned, because nothing but the tool-set filter in
+    // `agent_tools.zig` consulted `opts.restricted` at all. The grant that
+    // survives is the one that arrives from outside the sandbox -- machine
+    // policy, and the `--settings` the launcher itself passed.
+    //
+    // Installing the selection is not by itself the whole of that sentence,
+    // because `core/hooks.zig` does not read settings.json through
+    // `readSource` at all -- it reads each source's files directly, so the
+    // gate inside `readSource` never saw it. It now asks `sourceEnabled` at
+    // the top of its own source loop, which matters more here than any other
+    // consumer: a `PreToolUse` hook can answer `permissionDecision: "allow"`
+    // and skip the permission step, so an unclosed hook scope hands straight
+    // back the grant the `allow` arrays just lost. The reference refuses that
+    // hook too (`hooks/restricted-mode-does-not-run-a-user-hook`).
+    //
+    // A scope this flag removes is removed WHOLE -- its `deny` rules go with
+    // its `allow` rules, because a settings file that is not loaded has no
+    // half that still applies. See `permission_rules.loadSourceRules` for the
+    // reference calibration behind that, which is the opposite of what it
+    // looks like from here.
+    //
+    // `selectionFor` resolves the two flags that narrow the set, so the
+    // precedence between them is stated (and tested) in the module that owns
+    // the sources rather than inferred from the shape of an `if` here.
+    {
+        const settings_sources = @import("core/settings_sources.zig");
+        settings_sources.installEnabledSources(settings_sources.selectionFor(
+            opts.restricted,
+            if (opts.setting_sources) |s| .{
+                .user = s.user,
+                .project = s.project,
+                .local = s.local,
+            } else null,
+        ));
+    }
 
     // Workspace trust needs to know which kind of run this is before anything
     // reads a repo-supplied settings file, because the documented trust table
@@ -1595,6 +1647,30 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
+    // `CLAUDE_CODE_SKIP_PROMPT_HISTORY` reaches the same switch the flag
+    // above does -- documented as doing "the same in any mode" as
+    // `--no-session-persistence` (cli-reference), which is also why it is
+    // applied HERE and not at parse time.
+    //
+    // The order is the whole point. The flag is refused outside `--print`
+    // three lines up; folding the variable into `opts` before that check
+    // would make an exported `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1` turn every
+    // interactive `zcode` on the machine into an exit-2 usage error, i.e.
+    // exactly the opposite of "in any mode". Applied after it, the variable
+    // inherits the flag's behaviour and none of its gate.
+    //
+    // Both fields are set because they have different readers and neither is
+    // derived from the other: the four `removeSessionArtifacts` call sites
+    // and `RunCaps.no_session_persistence` read `opts`, while anything
+    // holding a `Config` reads `cfg`. Setting only `cfg` was the tempting
+    // half-fix and leaves the transcript on disk, since nothing reads
+    // `cfg.no_session_persistence` to decide whether to persist; setting only
+    // `opts` leaves a `Config` that misreports the session.
+    if (@import("core/session_persistence.zig").skipPromptHistory()) {
+        opts.no_session_persistence = true;
+        loaded_cfg.config.no_session_persistence = true;
+    }
+
     // permissions-settings-006: `permissions.disableBypassPermissionsMode` is
     // how permission bypass is forbidden. Enforce it here, before a single
     // tool can run. The key is documented as working from "any scope", and
@@ -1613,6 +1689,41 @@ pub fn main(init: std.process.Init) !void {
     //     CLI for every script that passes `--permission-mode
     //     bypassPermissions`.
     if (requestsPermissionBypass(&opts, &loaded_cfg.config)) {
+        // `--restricted` refuses the mode outright, and is checked first
+        // because it is the narrowest, most explicit refusal of the three
+        // arms here: the operator asked for restricted mode and for bypass in
+        // the same invocation, which is self-contradictory, and no settings
+        // file anywhere can resolve it.
+        //
+        // Documented (permission-modes, "Restricted mode refuses
+        // bypassPermissions"): "Claude Code refuses `bypassPermissions` in a
+        // session you start with `--restricted`. ... If you see `Error:
+        // bypassPermissions not supported in restricted mode`, remove the
+        // flag or setting that enables `bypassPermissions`, such as
+        // `--dangerously-skip-permissions`."
+        //
+        // REFUSED, not downgraded -- the whole point of restricted mode is
+        // that an evaluation harness can trust the sandbox it launched, so a
+        // contradiction must stop the session rather than start one in a mode
+        // nobody chose. `requestsPermissionBypass` is the predicate for all
+        // the ways in (`-y`, `--yolo`, `--dangerously-skip-permissions`,
+        // `--permission-mode bypassPermissions`, a config `approval_mode`),
+        // which is why the check sits inside it instead of looking at
+        // `--permission-mode` alone: the docs name
+        // `--dangerously-skip-permissions` as a trigger, and that flag never
+        // touches `approval_mode`.
+        if (opts.restricted) {
+            std.log.warn("bypassPermissions refused: --restricted is in effect", .{});
+            try std_io.stderrWriter().writeAll(
+                "Error: bypassPermissions not supported in restricted mode\n" ++
+                    "  - Remove the flag or setting that enables bypassPermissions\n" ++
+                    "    (-y / --yolo / --dangerously-skip-permissions, or\n" ++
+                    "    --permission-mode bypassPermissions).\n" ++
+                    "  - Or drop --restricted if the session really needs to bypass\n" ++
+                    "    every permission check.\n",
+            );
+            std.process.exit(2);
+        }
         if (permission_rules_mod.bypassPermissionsDisabled(allocator, cwd)) {
             std.log.warn(
                 "permission bypass refused: managed settings set permissions.disableBypassPermissionsMode",
@@ -3993,5 +4104,64 @@ test "bench-r2: a refused bypass lands in the mode its warning names" {
         opts.yolo = true;
         _ = try applyBypassDowngrade(alloc, &opts, &cfg);
         try testing.expectEqualStrings("", cfg.permission_mode);
+    }
+}
+
+test "bench-r5 restricted: every way of asking for bypass is caught under --restricted" {
+    // Documented (permission-modes, "Restricted mode refuses
+    // bypassPermissions"): "Claude Code refuses `bypassPermissions` in a
+    // session you start with `--restricted`. ... If you see `Error:
+    // bypassPermissions not supported in restricted mode`, remove the flag or
+    // setting that enables `bypassPermissions`, such as
+    // `--dangerously-skip-permissions`."
+    //
+    // The refusal itself ends the process, so what is pinned here is the
+    // condition it hangs off: `opts.restricted and
+    // requestsPermissionBypass(...)`. Naming `--dangerously-skip-permissions`
+    // in the docs is the reason the check reuses that predicate instead of
+    // looking at `--permission-mode` alone -- `-y` / `--yolo` /
+    // `--dangerously-skip-permissions` set only `opts.yolo` /
+    // `opts.dangerously_skip_permissions` and never touch `approval_mode`, so
+    // a mode-name check would have waved all three through.
+    const alloc = testing.allocator;
+
+    // `--permission-mode bypassPermissions` (the flag the scenario passes),
+    // plus the lowercased spelling `/permissions mode` persists.
+    inline for (.{ "bypassPermissions", "bypasspermissions" }) |name| {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.restricted = true;
+        try cfg.setOwnedString(alloc, &cfg.approval_mode, name);
+        try testing.expect(requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // The three flags that never write a mode name.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.restricted = true;
+        opts.yolo = true;
+        try testing.expect(requestsPermissionBypass(&opts, &cfg));
+    }
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.restricted = true;
+        opts.dangerously_skip_permissions = true;
+        try testing.expect(requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // And the no-false-positive arm: `--restricted` on its own is an
+    // ordinary, startable session. The flag narrows a run; it does not refuse
+    // one.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.restricted = true;
+        try testing.expect(!requestsPermissionBypass(&opts, &cfg));
     }
 }
