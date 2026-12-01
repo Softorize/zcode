@@ -29,6 +29,7 @@ const permission_rules_mod = @import("core/permission_rules.zig");
 const session_store = @import("session/store.zig");
 const mcp_client = @import("mcp/client.zig");
 const mcp_config = @import("core/mcp_config.zig");
+const env_budgets = @import("core/env_budgets.zig");
 const browser_bridge_mod = @import("mcp/browser_bridge.zig");
 
 const session_mgmt = @import("session_mgmt.zig");
@@ -3004,7 +3005,14 @@ fn runHeadlessDispatch(
         .initial_agent = opts.agent,
         .resume_session_id = resume_session_id,
         .caps = .{
-            .max_turns = opts.max_turns,
+            // CLAUDE_CODE_MAX_TURNS, resolved at the one seam that reads the
+            // flag into the run's caps so the two spellings land on exactly
+            // the same cap (and the same `error_max_turns` terminal reason).
+            // `--max-turns` wins when both are set; see core/env_budgets.zig.
+            // Deliberately NOT resolved in cli/args.zig: `--max-turns` also
+            // implies `--print`, and an exported variable must not turn an
+            // interactive session headless.
+            .max_turns = env_budgets.maxTurns(opts.max_turns),
             .max_budget_usd = opts.max_budget_usd,
             .json_schema = opts.json_schema,
             .max_thinking_tokens = opts.max_thinking_tokens,
