@@ -149,10 +149,20 @@ const DispatchEntry = struct {
     /// Deliberately FALSE where a `path_arg_keys` name means something else:
     /// `SendMessage(from=, to=)` are agent names, not paths.
     reads_path: bool = false,
+    /// How this handler reports "the tool ran and failed", for the handlers
+    /// that run a child process and therefore have a failure channel the
+    /// output text alone cannot express. Null for every other handler, which
+    /// reports nothing and is judged, as before, by the permission/execution
+    /// state the caller already tracks.
+    ///
+    /// `DispatchOutcome.run_failed` is what the documented
+    /// `PostToolUseFailure` event keys on; `exit_code` is what its `error`
+    /// string's documented `Exit code N` first line is built from.
+    run_status: ?*const fn (std.mem.Allocator, []const u8) shell_tool.RunStatus = null,
 };
 
 const dispatch_table = [_]DispatchEntry{
-    .{ .names = &.{ "shell", "Bash", "bash" }, .handler = handleShell },
+    .{ .names = &.{ "shell", "Bash", "bash" }, .handler = handleShell, .run_status = shell_tool.statusFromOutput },
     .{ .names = &.{ "file_read", "Read", "read" }, .handler = handleFileRead, .reads_path = true },
     .{ .names = &.{ "file_write", "Write", "write" }, .handler = handleFileWrite, .reads_path = true },
     .{ .names = &.{ "file_edit", "Edit", "edit" }, .handler = handleFileEdit, .reads_path = true },
@@ -259,6 +269,17 @@ const dispatch_table = [_]DispatchEntry{
 pub const DispatchOutcome = struct {
     text: []u8,
     is_error: bool = false,
+    /// True when the tool STARTED EXECUTING and then failed -- the documented
+    /// `PostToolUseFailure` trigger. Deliberately separate from `is_error`:
+    /// `is_error` is the tool-protocol error flag that marks the model-facing
+    /// `tool_result` block, and a non-zero shell exit is an ordinary result
+    /// the model reads and reasons about, not a protocol-level error result.
+    /// Conflating the two would relabel every failing command's `tool_result`.
+    run_failed: bool = false,
+    /// The child process's exit status, for a tool that ran one and reached a
+    /// normal exit. Null for every tool with no process of its own, and for a
+    /// run that ended some other way (timeout, signal, cancellation).
+    exit_code: ?i32 = null,
 };
 
 pub fn dispatch(
@@ -280,7 +301,9 @@ pub fn dispatchDetailed(
 ) !DispatchOutcome {
     for (dispatch_table) |entry| {
         if (matchesName(req.name, entry.names)) {
-            return .{ .text = try entry.handler(allocator, mcp, req) };
+            const text = try entry.handler(allocator, mcp, req);
+            const status = if (entry.run_status) |read| read(allocator, text) else shell_tool.RunStatus{};
+            return .{ .text = text, .run_failed = status.failed, .exit_code = status.exit_code };
         }
     }
 
@@ -289,9 +312,16 @@ pub fn dispatchDetailed(
     // working) both route to the dynamic MCP handler.
     if (std.mem.startsWith(u8, req.name, "mcp__") or std.mem.startsWith(u8, req.name, "mcp::")) {
         const outcome = try invokeMcpDynamic(allocator, mcp, req);
-        return .{ .text = outcome.text, .is_error = outcome.is_error };
+        // "or an MCP tool returned an error result" is the second half of the
+        // documented PostToolUseFailure trigger, so an `isError: true` result
+        // is a ran-and-failed call as well as a protocol error result.
+        return .{ .text = outcome.text, .is_error = outcome.is_error, .run_failed = outcome.is_error };
     }
 
+    // An unknown tool name never started executing, and the docs are explicit
+    // that such a rejection "fire[s] neither PreToolUse nor
+    // PostToolUseFailure" -- so `is_error` (the model-facing result flag) but
+    // not `run_failed`.
     return .{
         .text = try std.fmt.allocPrint(allocator, "error: unknown tool '{s}'. Use a known tool name.", .{req.name}),
         .is_error = true,

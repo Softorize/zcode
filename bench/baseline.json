@@ -112,6 +112,7 @@
     "hook-stdin-payload-fields",
     "import-missing-file-tolerated",
     "import-recursive-chain",
+    "include-hook-events-emits-hook-lifecycle-events",
     "include-partial-messages-stream-events",
     "input-format-stream-json-stdin",
     "instructionsloaded-hook-fires-for-the-project-claude-md",
@@ -168,10 +169,13 @@
     "plan-mode-blocks-file-write",
     "plugin-dir-missing-path-reported-not-fatal",
     "plugin-dir-skill-namespaced",
+    "posttoolbatch-hook-fires-once-for-a-parallel-batch",
     "posttooluse-additional-context",
     "posttooluse-decision-block-reason-reaches-the-model",
     "posttooluse-exit2-feeds-stderr",
+    "posttooluse-failure-additional-context-reaches-the-model",
     "posttooluse-failure-does-not-fire-on-a-permission-denial",
+    "posttooluse-failure-hook-fires-on-a-failed-bash",
     "posttooluse-stdin-has-tool-response",
     "pretooluse-allow-json-decision",
     "pretooluse-deny-json-decision",
@@ -203,6 +207,7 @@
     "rules-nested-directory-loads",
     "rules-paths-scoped-on-demand",
     "rules-plain-loads-at-launch",
+    "safe-mode-skips-claude-md-and-user-hooks",
     "server-error-500-retried",
     "session-id-echoed-in-stream-json-events",
     "session-id-flag-sets-reported-session-id",
@@ -214,6 +219,7 @@
     "sessionstart-resume-matcher-stays-quiet-at-startup",
     "setting-sources-user-skips-project-settings",
     "settings-flag-inline-json-beats-local-settings",
+    "setup-hook-fires-with-init-only",
     "should-retry-header-false-stops",
     "should-retry-header-true-retries",
     "skill-allowed-tools-grant",
@@ -255,5 +261,5 @@
     "write-overwrites-whole-file",
     "write-unread-file-refused"
   ],
-  "updated_at": "2026-12-01T07:34:28Z"
+  "updated_at": "2026-12-01T10:30:00Z"
 }

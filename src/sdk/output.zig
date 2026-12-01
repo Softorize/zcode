@@ -889,6 +889,80 @@ pub fn serializeHookEventSystem(
     return finalizeNdjson(allocator, out.items());
 }
 
+/// The data behind one hook-lifecycle stream event. Three subtypes share this
+/// shape, which is what `--include-hook-events` promises to put on the wire:
+/// `hook_started` ("Emitted when a hook begins executing"), `hook_progress`
+/// ("Emitted while a hook is running, with stdout/stderr output") and
+/// `hook_response` ("Emitted when a hook finishes executing"). The pair is
+/// what lets a pipeline tell a hook failure from a model refusal, which a
+/// single aggregate line per hook cannot.
+pub const HookLifecycleInfo = struct {
+    /// `hook_started` / `hook_progress` / `hook_response`.
+    subtype: []const u8,
+    /// Correlates one hook run's started/progress/response events.
+    hook_id: []const u8,
+    /// The hook's own name -- its command/url/prompt body.
+    hook_name: []const u8,
+    /// The canonical lifecycle event name, e.g. "PreToolUse".
+    hook_event: []const u8,
+    stdout: []const u8 = "",
+    stderr: []const u8 = "",
+    output: []const u8 = "",
+    /// Present on `hook_response` when the hook was a process that exited.
+    exit_code: ?u8 = null,
+    /// `success` | `error` | `cancelled`. Emitted on `hook_response` only.
+    outcome: []const u8 = "",
+    uuid: []const u8 = "",
+    session_id: []const u8 = "",
+};
+
+/// Serialize one hook-lifecycle event to a single newline-terminated NDJSON
+/// line. `stdout`/`stderr`/`output` are always emitted for the two phases that
+/// carry them (empty string, not omitted, so a consumer can read the fields
+/// unconditionally) and omitted entirely for `hook_started`, which has no
+/// output yet. Caller owns the returned slice.
+pub fn serializeHookLifecycle(allocator: std.mem.Allocator, info: HookLifecycleInfo) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"type\":\"system\",\"subtype\":");
+    try writeJsonString(w, info.subtype);
+    try w.writeAll(",\"hook_id\":");
+    try writeJsonString(w, info.hook_id);
+    try w.writeAll(",\"hook_name\":");
+    try writeJsonString(w, info.hook_name);
+    try w.writeAll(",\"hook_event\":");
+    try writeJsonString(w, info.hook_event);
+
+    const carries_output = !std.mem.eql(u8, info.subtype, "hook_started");
+    if (carries_output) {
+        try w.writeAll(",\"stdout\":");
+        try writeJsonString(w, info.stdout);
+        try w.writeAll(",\"stderr\":");
+        try writeJsonString(w, info.stderr);
+        try w.writeAll(",\"output\":");
+        try writeJsonString(w, info.output);
+    }
+    if (info.exit_code) |code| try w.print(",\"exit_code\":{d}", .{code});
+    if (info.outcome.len > 0) {
+        try w.writeAll(",\"outcome\":");
+        try writeJsonString(w, info.outcome);
+    }
+    if (info.uuid.len > 0) {
+        try w.writeAll(",\"uuid\":");
+        try writeJsonString(w, info.uuid);
+    }
+    if (info.session_id.len > 0) {
+        try w.writeAll(",\"session_id\":");
+        try writeJsonString(w, info.session_id);
+    }
+    try w.writeAll("}");
+
+    try out.append('\n');
+    return finalizeNdjson(allocator, out.items());
+}
+
 /// The data behind one `system`/`api_retry` event: "When an API request fails
 /// with a retryable error, Claude Code emits a `system/api_retry` event before
 /// retrying ... You can use the event to show retry progress in your own
@@ -1497,6 +1571,58 @@ test "serializeHookEventSystem: emits a hook_event system message" {
     try testing.expectEqualStrings("Bash", obj.get("tool_name").?.string);
     try testing.expectEqualStrings("tu-2", obj.get("tool_use_id").?.string);
     try testing.expectEqualStrings("sess-2", obj.get("session_id").?.string);
+}
+
+test "serializeHookLifecycle: started carries no output fields, response carries all of them" {
+    const allocator = testing.allocator;
+
+    const started = try serializeHookLifecycle(allocator, .{
+        .subtype = "hook_started",
+        .hook_id = "h1",
+        .hook_name = "/tmp/guard.sh",
+        .hook_event = "PreToolUse",
+        .session_id = "sess-1",
+    });
+    defer allocator.free(started);
+    var p1 = try std.json.parseFromSlice(std.json.Value, allocator, started, .{});
+    defer p1.deinit();
+    const o1 = p1.value.object;
+    try testing.expectEqualStrings("system", o1.get("type").?.string);
+    try testing.expectEqualStrings("hook_started", o1.get("subtype").?.string);
+    try testing.expectEqualStrings("h1", o1.get("hook_id").?.string);
+    try testing.expectEqualStrings("/tmp/guard.sh", o1.get("hook_name").?.string);
+    try testing.expectEqualStrings("PreToolUse", o1.get("hook_event").?.string);
+    try testing.expectEqualStrings("sess-1", o1.get("session_id").?.string);
+    // "Emitted when a hook begins executing" -- there is no output yet.
+    try testing.expect(o1.get("stdout") == null);
+    try testing.expect(o1.get("exit_code") == null);
+    try testing.expect(o1.get("outcome") == null);
+
+    const response = try serializeHookLifecycle(allocator, .{
+        .subtype = "hook_response",
+        .hook_id = "h1",
+        .hook_name = "/tmp/guard.sh",
+        .hook_event = "PreToolUse",
+        .stdout = "ok\n",
+        .stderr = "",
+        .output = "ok",
+        .exit_code = 0,
+        .outcome = "success",
+        .uuid = "u-1",
+        .session_id = "sess-1",
+    });
+    defer allocator.free(response);
+    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer p2.deinit();
+    const o2 = p2.value.object;
+    try testing.expectEqualStrings("hook_response", o2.get("subtype").?.string);
+    try testing.expectEqualStrings("ok\n", o2.get("stdout").?.string);
+    // Emitted empty rather than omitted, so a consumer reads it unconditionally.
+    try testing.expectEqualStrings("", o2.get("stderr").?.string);
+    try testing.expectEqualStrings("ok", o2.get("output").?.string);
+    try testing.expectEqual(@as(i64, 0), o2.get("exit_code").?.integer);
+    try testing.expectEqualStrings("success", o2.get("outcome").?.string);
+    try testing.expectEqualStrings("u-1", o2.get("uuid").?.string);
 }
 
 test "serializeHookEventSystem: omits optional context when empty" {

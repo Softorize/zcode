@@ -790,6 +790,109 @@ fn appendShellResultContract(out: *std_io.StringBuilder, result: ShellResultCont
     );
 }
 
+/// What a finished shell-tool result says about the run, read back out of the
+/// `[shell_result]` contract line this module itself writes.
+///
+/// It exists because the one thing the tool protocol cannot express in the
+/// output text alone is "this tool ran and failed", which is the whole trigger
+/// condition for the documented `PostToolUseFailure` hook event ("Runs when a
+/// tool that started executing fails"), and the source of the `Exit code N`
+/// first line that event's `error` string is documented to carry for Bash. The
+/// parse lives next to the producer so the two cannot drift; callers get a
+/// struct, never a substring search.
+pub const RunStatus = struct {
+    /// True when the command started and did not finish successfully. False
+    /// for a clean exit, for a user cancellation (documented: "Cancelling a
+    /// running tool does not fire this hook"), for a command moved to the
+    /// background (still running, nothing has failed yet) and for every
+    /// never-executed rejection (`invalid_input` / `interactive_reroute` /
+    /// `redirect_tool`), which the docs place before hooks run.
+    ///
+    /// Deliberately NOT "the exit code was non-zero": for a command that
+    /// reached a normal exit, the verdict comes from the contract line's own
+    /// `return_code_interpretation` (see `failedFromInterpretation`), which
+    /// `core/command_semantics.zig` fills precisely to record that some
+    /// non-zero exits are not errors -- `grep`/`rg` exit 1, `diff` exit 1,
+    /// `test` exit 1. Reading the raw code instead would report every
+    /// ordinary search and conditional as a failed tool run.
+    failed: bool = false,
+    /// The process exit status when the run reached a normal exit. Null when
+    /// it did not (timeout, signal, cancellation, never started). Reported
+    /// faithfully even when `failed` is false: it is the code the command
+    /// really returned, not a restatement of the verdict.
+    exit_code: ?i32 = null,
+};
+
+/// What the producer's own `return_code_interpretation` verdict says about
+/// whether a finished run failed, or null for a verdict this reader does not
+/// know -- where the caller falls back to the raw exit status, so a verdict
+/// added to the producer later cannot silently read as success.
+///
+/// The non-error verdicts are the documented informational outcomes:
+/// `returnCodeInterpretation` emits them for exactly the cases
+/// `command_semantics.interpret` declines to call an error.
+fn failedFromInterpretation(interpretation: []const u8) ?bool {
+    const non_error = [_][]const u8{
+        "success",
+        "non_error",
+        "no_matches_found",
+        "files_differ",
+        "condition_false",
+        "partial_success",
+    };
+    for (non_error) |verdict| {
+        if (std.mem.eql(u8, interpretation, verdict)) return false;
+    }
+    if (std.mem.eql(u8, interpretation, "error")) return true;
+    return null;
+}
+
+/// Read the `[shell_result]` line out of a shell-tool result. A result with no
+/// such line (not produced by this module, or truncated past it) reports the
+/// neutral `.{}` -- "nothing known", which is the same answer every tool
+/// without a process of its own gives.
+pub fn statusFromOutput(allocator: std.mem.Allocator, text: []const u8) RunStatus {
+    const marker = "[shell_result] ";
+    // The contract line is the last thing appended for every terminal state,
+    // so scan from the end: a command whose own stdout happened to contain the
+    // marker cannot outrank zcode's own trailer.
+    const idx = std.mem.lastIndexOf(u8, text, marker) orelse return .{};
+    const rest = text[idx + marker.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, rest[0..end], .{}) catch return .{};
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{};
+    const obj = parsed.value.object;
+
+    const termination = if (obj.get("termination")) |t|
+        (if (t == .string) t.string else "")
+    else
+        "";
+    const interpretation = if (obj.get("return_code_interpretation")) |v|
+        (if (v == .string) v.string else "")
+    else
+        "";
+    const exit_code: ?i32 = blk: {
+        const v = obj.get("exit_code") orelse break :blk null;
+        if (v != .integer) break :blk null;
+        break :blk std.math.cast(i32, v.integer) orelse null;
+    };
+
+    if (std.mem.eql(u8, termination, "exited")) {
+        // The producer already classified this exit one function away, in the
+        // same contract object. Use its answer; fall back to the raw code only
+        // when the verdict is missing or unrecognised.
+        const failed = failedFromInterpretation(interpretation) orelse ((exit_code orelse 0) != 0);
+        return .{ .failed = failed, .exit_code = exit_code };
+    }
+    // A timeout and a signal death both mean the command ran and did not
+    // succeed; neither carries an exit status.
+    if (std.mem.eql(u8, termination, "timeout") or std.mem.eql(u8, termination, "nonstandard")) {
+        return .{ .failed = true, .exit_code = null };
+    }
+    return .{ .exit_code = exit_code };
+}
+
 fn sandboxStatus(sandbox_profile: []const u8) []const u8 {
     if (std.mem.eql(u8, sandbox_profile, "danger-full-access")) return "disabled";
     if (!sandbox_mod.requiresEnforcedShellSandbox(sandbox_profile)) return "not_required";
@@ -2058,6 +2161,90 @@ test "shell result contract classifies grep no matches as non error" {
     defer testing.allocator.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "[exit_code=1]") != null);
     try testing.expect(std.mem.indexOf(u8, result, "\"return_code_interpretation\":\"no_matches_found\"") != null);
+}
+
+test "statusFromOutput reads the ran-and-failed state out of a real shell result" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+
+    // Driven through the real producer, so the reader cannot drift from the
+    // contract line the tool actually writes.
+    const ok = try run(alloc, ".", "true", 5, "danger-full-access");
+    defer alloc.free(ok);
+    const ok_status = statusFromOutput(alloc, ok);
+    try testing.expect(!ok_status.failed);
+    try testing.expectEqual(@as(?i32, 0), ok_status.exit_code);
+
+    const bad = try run(alloc, ".", "exit 3", 5, "danger-full-access");
+    defer alloc.free(bad);
+    const bad_status = statusFromOutput(alloc, bad);
+    // This is the whole point: a command that ran and exited non-zero is a
+    // tool that started executing and failed, which is the documented
+    // PostToolUseFailure trigger. It used to be indistinguishable from
+    // success at the dispatch boundary.
+    try testing.expect(bad_status.failed);
+    try testing.expectEqual(@as(?i32, 3), bad_status.exit_code);
+
+    // A result that never executed is not a failure: the docs put those
+    // rejections before hooks run.
+    const rejected = try formatInvalidCommand(alloc, "rm -rf /", "refused");
+    defer alloc.free(rejected);
+    const rejected_status = statusFromOutput(alloc, rejected);
+    try testing.expect(!rejected_status.failed);
+
+    // Nothing to read reports nothing known, not a failure.
+    try testing.expect(!statusFromOutput(alloc, "plain tool output").failed);
+    try testing.expect(statusFromOutput(alloc, "plain tool output").exit_code == null);
+}
+
+test "statusFromOutput honours the producer's documented-non-error verdicts" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+
+    // `returnCodeInterpretation` exists precisely to record that some
+    // non-zero exits are not errors, and it writes that verdict into the same
+    // `[shell_result]` line this reader parses. Reading the exit code alone
+    // would make every ordinary `grep` with no match a "tool that ran and
+    // failed": PostToolUse would stop firing for it, PostToolUseFailure would
+    // fire instead, and the hook payload would be prefixed `Exit code 1` for
+    // a command that did exactly what it was asked to.
+    const no_match = try run(alloc, ".", "grep unlikely-zcode-match /dev/null", 5, "danger-full-access");
+    defer alloc.free(no_match);
+    try testing.expect(std.mem.indexOf(u8, no_match, "\"return_code_interpretation\":\"no_matches_found\"") != null);
+    const no_match_status = statusFromOutput(alloc, no_match);
+    try testing.expect(!no_match_status.failed);
+    // The exit status is still reported faithfully; only the verdict changes.
+    try testing.expectEqual(@as(?i32, 1), no_match_status.exit_code);
+
+    // `test`/`[` exit 1 is "condition is false" -- the whole point of `test`.
+    const condition = try run(alloc, ".", "test -f /nonexistent-zcode-path", 5, "danger-full-access");
+    defer alloc.free(condition);
+    try testing.expect(std.mem.indexOf(u8, condition, "\"return_code_interpretation\":\"condition_false\"") != null);
+    try testing.expect(!statusFromOutput(alloc, condition).failed);
+
+    // grep's exit 2 means a real failure (bad flag, unreadable file), which
+    // `command_semantics` classifies as `error`; only exit 1 is the
+    // informational one. So the deference is to the classification, not to
+    // "a non-zero exit from grep is always fine".
+    const real_error = try run(alloc, ".", "grep --no-such-zcode-flag x /dev/null", 5, "danger-full-access");
+    defer alloc.free(real_error);
+    try testing.expect(std.mem.indexOf(u8, real_error, "\"return_code_interpretation\":\"error\"") != null);
+    const real_error_status = statusFromOutput(alloc, real_error);
+    try testing.expect(real_error_status.failed);
+    try testing.expectEqual(@as(?i32, 2), real_error_status.exit_code);
+
+    // A contract line with no verdict at all (truncated JSON, a producer
+    // older than this reader) falls back to the raw exit status rather than
+    // quietly reporting every failure as a success.
+    const no_verdict = "$ false\n[shell_result] {\"termination\":\"exited\",\"exit_code\":1}\n";
+    const no_verdict_status = statusFromOutput(alloc, no_verdict);
+    try testing.expect(no_verdict_status.failed);
+    try testing.expectEqual(@as(?i32, 1), no_verdict_status.exit_code);
+
+    // An unknown verdict is likewise judged by the exit status, so adding a
+    // new failure verdict to the producer cannot silently read as success.
+    const unknown = "$ x\n[shell_result] {\"termination\":\"exited\",\"exit_code\":4,\"return_code_interpretation\":\"something_new\"}\n";
+    try testing.expect(statusFromOutput(alloc, unknown).failed);
 }
 
 test "runBackground reports failure when the command exits immediately" {

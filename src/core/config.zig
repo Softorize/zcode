@@ -468,8 +468,14 @@ pub const Config = struct {
     /// `core/prompt_engine.zig`'s `build()` (drops CLAUDE.md/AGENTS.md/etc
     /// instruction-file content and the skills listing, and forces the
     /// default output style) and by `main.zig` (skips enabling MCP scoped
-    /// config). Plugins, hooks, custom commands/agents, and keybindings are
-    /// not yet gated -- a follow-on for whichever package owns each one.
+    /// config).
+    ///
+    /// Hooks are gated on the env-var side instead, through
+    /// `core/safe_mode.zig`, for the same reason bare mode is: the hook engine
+    /// is a leaf module that does not depend on this file. See that module and
+    /// `core/hooks_snapshot.zig`'s `computeGate`. Plugins, custom
+    /// commands/agents, and keybindings are still ungated -- a follow-on for
+    /// whichever package owns each one.
     safe_mode: bool,
     /// `--bare` / `--simple`: headless bare mode. Per the public docs
     /// ("Start faster with bare mode"), it skips auto-discovery of hooks,

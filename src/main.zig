@@ -825,7 +825,15 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
     cfg.allow_dangerously_skip_permissions = cfg.allow_dangerously_skip_permissions or opts.allow_dangerously_skip_permissions;
     cfg.verbose = cfg.verbose or opts.verbose;
     cfg.disable_slash_commands = cfg.disable_slash_commands or opts.disable_slash_commands;
-    cfg.safe_mode = cfg.safe_mode or opts.safe_mode;
+    // `Config.safe_mode` and `core/safe_mode.zig` agree for the same reason
+    // `Config.bare` and `core/bare_mode.zig` do (see the note just below):
+    // the flag sets `opts.safe_mode` AND mirrors itself into
+    // `ZCODE_SAFE_MODE`, while `safe_mode.enabled()` also honours an
+    // operator's own `ZCODE_SAFE_MODE=1` / `CLAUDE_CODE_SAFE_MODE=1` export.
+    // Without the `or` an env-only safe-mode run skipped hook dispatch (which
+    // reads the module) while CLAUDE.md was still injected and MCP scoped
+    // config still enabled, because those read this field.
+    cfg.safe_mode = cfg.safe_mode or opts.safe_mode or @import("core/safe_mode.zig").enabled();
     // `Config.bare` and `core/bare_mode.zig` are documented to agree, and
     // neither is derived from the other: the flag sets `opts.bare` AND mirrors
     // itself into `ZCODE_SIMPLE`, while `bare_mode.enabled()` also honours an
@@ -1882,6 +1890,45 @@ pub fn main(init: std.process.Init) !void {
 
     const browser_ptr: ?*browser_bridge_mod.BrowserBridge = if (browser_bridge_started) &browser_bridge else null;
 
+    // `Setup` fires here, and only here: "Fires only when you launch Claude
+    // Code with --init-only, or with --init or --maintenance in
+    // non-interactive mode", with the matcher value naming the flag that
+    // triggered it. Deliberately ahead of `dispatch` -- the documented
+    // ordering for `--init`/`--maintenance` is "before the session" -- and
+    // deliberately NOT inside the agent runtime's first turn, where it used to
+    // fire on every single session regardless of flags.
+    const setup_trigger: ?[]const u8 = if (opts.init_only)
+        "init"
+    else if (opts.print)
+        opts.setup_trigger
+    else
+        null;
+    if (setup_trigger != null or opts.init_only) {
+        // One id for both events: they are two hooks of the SAME session, and
+        // a consumer correlating them by `session_id` must not be handed two
+        // different ones.
+        const session_id = preSessionHookSessionId(allocator, &loaded_cfg.config) catch "";
+        defer if (session_id.len > 0) allocator.free(session_id);
+        if (setup_trigger) |trigger| firePreSessionHook(allocator, session_id, .{
+            .event = .setup,
+            .cwd = cwd,
+            .trigger = trigger,
+        });
+        // "When you run `claude --init-only`, Claude Code runs Setup hooks and
+        // SessionStart hooks with the `startup` matcher, then exits without
+        // starting a conversation."
+        if (opts.init_only) firePreSessionHook(allocator, session_id, .{
+            .event = .session_start,
+            .cwd = cwd,
+            .source = "startup",
+        });
+    }
+    // The zero model requests are part of the `--init-only` contract, so this
+    // returns before `dispatch` -- any prompt on the command line is parsed
+    // and then ignored. Exit status stays 0 ("On success, `--init-only` prints
+    // nothing to the terminal").
+    if (opts.init_only) return;
+
     dispatch(
         allocator,
         &opts,
@@ -1926,6 +1973,33 @@ pub fn main(init: std.process.Init) !void {
         requestExitCode(1);
         return;
     };
+}
+
+/// The session id the pre-session lifecycle hooks report. `--session-id` pins
+/// it when given; otherwise a fresh v4 uuid, so a `Setup` hook always receives
+/// the documented `session_id` field rather than an empty string. Caller frees.
+fn preSessionHookSessionId(allocator: std.mem.Allocator, cfg: *const config_mod.Config) ![]u8 {
+    if (cfg.session_id.len > 0) return allocator.dupe(u8, cfg.session_id);
+    return @import("core/uuid.zig").allocV4(allocator);
+}
+
+/// Fire one pre-session lifecycle hook (`Setup`, or `--init-only`'s
+/// `SessionStart`). Best-effort and non-blocking by construction: "Setup hooks
+/// can't block; execution continues on any exit code", and "On every exit
+/// code, Claude Code discards a Setup hook's JSON output fields" -- while for
+/// `--init-only` there is no conversation for a `SessionStart`'s
+/// `additionalContext` to be folded into either. So the outcome is dropped in
+/// both cases, and a broken hook can never stop the run.
+fn firePreSessionHook(
+    allocator: std.mem.Allocator,
+    session_id: []const u8,
+    ctx: @import("core/hooks.zig").HookContext,
+) void {
+    const hooks_mod = @import("core/hooks.zig");
+    var filled = ctx;
+    filled.session_id = session_id;
+    var result = hooks_mod.runEvent(allocator, filled) catch return;
+    result.deinit(allocator);
 }
 
 fn dispatch(
@@ -3139,6 +3213,7 @@ comptime {
     _ = @import("core/memory_messages.zig");
     _ = @import("core/memory_gate.zig");
     _ = @import("core/bare_mode.zig");
+    _ = @import("core/safe_mode.zig");
     _ = @import("core/effort_level.zig");
     _ = @import("core/memory_prompt.zig");
     _ = @import("core/memory_relevance.zig");
@@ -3523,6 +3598,42 @@ test "an env-only bare run agrees with --bare: Config.bare carries the env decis
     try applyCliFlagCarrierFields(allocator, &off_cfg, &opts);
     try testing.expectEqual(bare_mode.enabled(), off_cfg.bare);
     try testing.expect(!off_cfg.bare);
+}
+
+test "an env-only safe-mode run agrees with --safe-mode: Config.safe_mode carries the env decision too" {
+    // The same invariant as the bare-mode test above, for the flag's own
+    // env-equivalent. `core/safe_mode.zig` is what the hook gate reads and
+    // `Config.safe_mode` is what prompt_engine and the MCP scoped-config
+    // switch read; an exported `ZCODE_SAFE_MODE=1` with no flag must not
+    // produce a half-safe run.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const safe_mode = @import("core/safe_mode.zig");
+    defer env_mod.clearOverrides();
+
+    const opts = cli.CliOptions{};
+    try testing.expect(!opts.safe_mode);
+
+    for ([_][]const u8{ "ZCODE_SAFE_MODE", "CLAUDE_CODE_SAFE_MODE" }) |name| {
+        env_mod.clearOverrides();
+        try env_mod.setOverride(name, "1");
+
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+        try testing.expectEqual(safe_mode.enabled(), cfg.safe_mode);
+        try testing.expect(cfg.safe_mode);
+    }
+
+    // ...and `ZCODE_SAFE_MODE=0` turns it back off for a child, rather than
+    // reading as "set, therefore safe mode".
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_SAFE_MODE", "0");
+    var off_cfg = try config_mod.Config.init(allocator);
+    defer off_cfg.deinit(allocator);
+    try applyCliFlagCarrierFields(allocator, &off_cfg, &opts);
+    try testing.expectEqual(safe_mode.enabled(), off_cfg.safe_mode);
+    try testing.expect(!off_cfg.safe_mode);
 }
 
 test "an env-only bare run drops the project CLAUDE.md, exactly as --bare does" {
