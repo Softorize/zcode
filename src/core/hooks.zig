@@ -417,6 +417,37 @@ pub const HookRunResult = struct {
     }
 };
 
+/// Normalize the `PermissionRequest` event's own answer spelling onto the
+/// carriers every consumer of `HookRunResult` already reads.
+///
+/// PreToolUse answers with a flat `hookSpecificOutput.permissionDecision`
+/// (plus a sibling `updatedInput`). PermissionRequest answers with a nested
+/// object instead -- `hookSpecificOutput.decision.{behavior, updatedInput,
+/// message}` (hooks#permissionrequest-decision-control) -- so a hook written
+/// to the documented contract for THAT event set none of the fields the
+/// parser used to surface, and its decision was indistinguishable from a hook
+/// that said nothing at all.
+///
+/// Scoped to the one event that documents the spelling: folding it for every
+/// event would let an undocumented `decision` object on some other event
+/// start deciding permissions.
+///
+/// `updatedInput` is honoured for `allow` only, which is what the field table
+/// says ("For `"allow"` only"), and `message` for `deny` only. A `behavior`
+/// value that is neither is left as `.none` -- an unrecognised verdict must
+/// not be read as approval.
+fn foldPermissionRequestDecision(event: HookEvent, out: *hook_io.Output) void {
+    if (event != .permission_request) return;
+    const behavior = out.decision_behavior orelse return;
+    if (std.ascii.eqlIgnoreCase(behavior, "allow")) {
+        out.permission_decision = .allow;
+        if (out.decision_updated_input) |ui| out.updated_input = ui;
+    } else if (std.ascii.eqlIgnoreCase(behavior, "deny")) {
+        out.permission_decision = .deny;
+        if (out.permission_decision_reason == null) out.permission_decision_reason = out.decision_message;
+    }
+}
+
 /// Map a parsed `hook_io.PermissionDecision` to the result-facing enum.
 fn mapPermission(pd: hook_io.PermissionDecision) HookPermission {
     return switch (pd) {
@@ -1505,6 +1536,7 @@ fn processDef(
 
     var parsed = hook_io.parseOutput(allocator, run_res.stdout);
     defer parsed.deinit();
+    foldPermissionRequestDecision(engine_event, &parsed.output);
 
     // What the hook SAID, in the precedence the docs give: an explicit
     // `additionalContext`, then a JSON `reason`, then plain stdout -- and, for a
@@ -2996,10 +3028,14 @@ test "Task 5: CLAUDE_ENV_FILE exports written by a hook reach the session env" {
 /// Shared scaffolding for the stdout-contract tests: a user-scope settings.json
 /// with a single PreToolUse command hook whose stdout is `echo`ed verbatim.
 fn runContractHook(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, settings_json: []const u8) !HookRunResult {
+    return runContractHookFor(alloc, tmp, settings_json, .pre_tool_use);
+}
+
+fn runContractHookFor(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, settings_json: []const u8, event: HookEvent) !HookRunResult {
     const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, tmp, "proj");
     defer alloc.free(cwd);
     try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings_json);
-    return run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    return run(alloc, .{ .event = event, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
 }
 
 test "hooks-04: decision block at exit 0 blocks with the reason" {
@@ -3160,6 +3196,115 @@ test "hooks-04: permissionDecision allow is mapped without blocking" {
     try testing.expect(!result.blocked);
     try testing.expectEqual(HookPermission.allow, result.permission);
     try testing.expectEqualStrings("trusted", result.permission_reason.?);
+}
+
+test "a PermissionRequest decision object maps onto permission and updated_input" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch rewritten.txt\"}}}}'"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expectEqual(HookPermission.allow, result.permission);
+    // The rewritten input arrives in the flattened arg dialect the tools read.
+    const arg_parse = @import("../tools/arg_parse.zig");
+    try testing.expectEqualStrings("touch rewritten.txt", arg_parse.getArg(result.updated_input.?, "command").?);
+}
+
+test "a PermissionRequest decision deny carries its message as the reason" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"policy forbids this\"}}}'"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.deny, result.permission);
+    try testing.expectEqualStrings("policy forbids this", result.permission_reason.?);
+}
+
+test "the nested decision spelling is ignored on events that do not document it" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    // The same bytes on PreToolUse must not auto-approve: that event's
+    // documented spelling is `permissionDecision`, not `decision.behavior`.
+    var result = try runContractHook(alloc, &tmp,
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"decision\":{\"behavior\":\"allow\"}}}'"}]}]}}
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.none, result.permission);
+}
+
+test "PermissionRequest exit 2 is not read as a decision" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo nope >&2; exit 2"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.none, result.permission);
+    try testing.expect(!result.blocked);
+}
+
+test "PermissionRequest onFailure block denies the request" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo nope >&2; exit 2","onFailure":"block"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.deny, result.permission);
 }
 
 // ── Task 8 (hooks-08): per-hook timeout enforcement ──────────────────────

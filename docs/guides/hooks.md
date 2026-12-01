@@ -60,7 +60,7 @@ operation continues.
 | `PostToolUse` | yes |
 | `PostToolUseFailure` | no |
 | `PostToolBatch` | no |
-| `PermissionRequest` | yes |
+| `PermissionRequest` | no (see below) |
 | `PermissionDenied` | no |
 | `SessionStart` | no |
 | `SessionEnd` | no |
@@ -91,6 +91,37 @@ operation continues.
 | `PostModelSwitch` | no |
 
 An unrecognised event key is ignored, not an error.
+
+### `PermissionRequest` decides with an object, not an exit code
+
+`PermissionRequest` fires when a tool call needs a permission decision -
+including in an unattended `zcode -p` run, where there is nobody to prompt and
+the call would otherwise be denied for want of an approver. A hook answers it
+by printing a `decision` object; exit code 2 is **not** read as a decision on
+this event.
+
+```json
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PermissionRequest",
+    "decision": {
+      "behavior": "allow",
+      "updatedInput": { "command": "npm run lint" }
+    }
+  }
+}
+```
+
+| Field | Effect |
+| --- | --- |
+| `behavior` | `"allow"` grants the permission, `"deny"` refuses it |
+| `updatedInput` | allow only: replaces the **entire** tool input before execution, so include unchanged fields too |
+| `message` | deny only: the reason reported for the refusal |
+
+An `allow` cannot approve what a `deny` rule refuses: an `updatedInput` rewrite
+is re-evaluated against the rule store, and a rewrite that lands on a deny rule
+is refused rather than run. A hook configured with `"onFailure": "block"` that
+fails denies the request.
 
 `TeammateIdle` is parsed and dispatchable but nothing fires it yet: it needs a
 live in-process teammate run loop, which does not exist in production code
