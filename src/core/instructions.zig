@@ -203,9 +203,16 @@ const local_candidates = [_]Candidate{
 /// ships `AGENTS.md` instead, which is the opposite of what the switch is for.
 /// So this gate fails closed over the whole table.
 ///
-/// What it deliberately does NOT cover: the auto-memory directory, which has
-/// its own documented switch (`CLAUDE_CODE_DISABLE_AUTO_MEMORY`) and its own
-/// gate in `core/memory_gate.zig`. That chain is left untouched here.
+/// **The third documented scope -- the auto-memory directory -- is covered
+/// too, from the other side.** This function is the single switch; the
+/// auto-memory half of the sentence is enforced by
+/// `core/memory_gate.zig`'s `isAutoMemoryEnabled`, which calls this and
+/// returns false when it is true. That is what keeps the memory taxonomy
+/// block, the always-loaded `MEMORY.md` index and the relevance-recalled
+/// entries out of the request as well -- suppressing only discovery would
+/// leave the whole memory section in context while looking fixed. The
+/// narrower `CLAUDE_CODE_DISABLE_AUTO_MEMORY` still exists for the case where
+/// only auto-memory should go and instruction files should stay.
 pub fn instructionFilesDisabled() bool {
     // 1. Explicit disable (zcode-native primary, claude-code alias).
     if (env.isEnvTruthy("ZCODE_DISABLE_INSTRUCTION_FILES") or

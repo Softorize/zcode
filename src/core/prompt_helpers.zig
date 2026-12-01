@@ -1576,6 +1576,69 @@ test "renderDynamicSystemPolicy omits the memory taxonomy while /pause-memory is
     }
 }
 
+// The documented CLAUDE_CODE_DISABLE_CLAUDE_MDS switch covers three scopes:
+// "user, project, and auto memory files". instructions.discover() handles the
+// first two; this is the third. Prove at the RENDER level that none of the
+// auto-memory surfaces (the taxonomy block, the always-loaded MEMORY.md index,
+// and therefore the recalled entries that follow it) reach the system prompt
+// while the switch is set -- a gate that only covered instruction discovery
+// would leave the whole memory section in the request.
+test "renderDynamicSystemPolicy omits every auto-memory surface under CLAUDE_CODE_DISABLE_CLAUDE_MDS" {
+    const allocator = testing.allocator;
+    defer _ = unsetenv("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // Baseline: both surfaces are present, so the assertions below are not
+    // vacuous. The MEMORY.md index is rendered even when the file is missing
+    // (as the "currently empty" placeholder), which is exactly the always-on
+    // surface the switch has to remove.
+    {
+        const rendered = try renderDynamicSystemPolicy(
+            allocator,
+            &cfg,
+            &policy,
+            "/tmp/zcode-test",
+            "hello",
+            "default",
+            "",
+            "",
+            .execution,
+            false,
+            &.{},
+        );
+        defer allocator.free(rendered);
+
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Types of memory") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## MEMORY.md") != null);
+    }
+
+    _ = setenv("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1", 1);
+    {
+        const rendered = try renderDynamicSystemPolicy(
+            allocator,
+            &cfg,
+            &policy,
+            "/tmp/zcode-test",
+            "hello",
+            "default",
+            "",
+            "",
+            .execution,
+            false,
+            &.{},
+        );
+        defer allocator.free(rendered);
+
+        try testing.expect(std.mem.indexOf(u8, rendered, "## Types of memory") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "Saving a memory is a two-step process") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "## MEMORY.md") == null);
+    }
+}
+
 test "renderDynamicSystemPolicy injects planning-mode contract only when mode is planning" {
     const allocator = testing.allocator;
     var cfg = try config_mod.Config.init(allocator);
