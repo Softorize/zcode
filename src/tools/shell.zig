@@ -1134,17 +1134,44 @@ pub fn buildBackgroundCommandStringWithSnapshot(
     sandbox_profile: []const u8,
     snapshot_path: ?[]const u8,
 ) ![]u8 {
-    // The background path builds a shell command STRING from the plan argv
-    // (it does not spawn via std.process.run with an env_map), so nothing
-    // `ChildEnv` carries can reach the child here; pass `.{}` to keep
-    // behavior identical. The seams that live in the command string itself --
-    // the sourced snapshot/CLAUDE_ENV_FILE and the CLAUDE_CODE_SHELL_PREFIX
-    // wrapper -- do apply, because `buildExecutionPlan` bakes them into argv.
+    // The background path builds a shell command STRING from the plan argv and
+    // hands it to `task.taskRun`, which spawns `/bin/sh -lc <script>` with NO
+    // `environ_map` -- so the child inherits zcode's full environment and
+    // nothing that lives in `plan.env_map` can reach it.
+    //
+    // Which seams do and do not survive that, exactly:
+    //
+    //   * The sourced snapshot and CLAUDE_ENV_FILE, and the
+    //     CLAUDE_CODE_SHELL_PREFIX wrapper, DO apply: `buildExecutionPlan`
+    //     bakes them into argv, and argv is what becomes the string.
+    //   * The settings `[env]` table, `/env set` values, the tmux socket
+    //     redirect and CLAUDE_CODE_SESSION_ID do NOT reach a background child.
+    //     They live only in `plan.env_map`, hence the `.{}` here: passing a
+    //     real `ChildEnv` would build a map nobody reads and change nothing.
+    //   * CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is a security control, not a
+    //     convenience like the four above, so it may not be quietly dropped
+    //     the way they are: `run_in_background` is a field the MODEL chooses,
+    //     and a scrub the model can opt out of by flipping it is not a scrub.
+    //     It is reapplied below as an `env -u ...` prefix, which is the one
+    //     form of environment control that travels inside a command string.
+    //
+    // The sandbox env map is the remaining gap: a backgrounded command under
+    // an enforced profile still inherits the parent environment, because
+    // reproducing an allowlist in string form means writing every value into
+    // the task script on disk. That is pre-existing and tracked separately;
+    // the scrub prefix below at least strips the credentials from it.
     var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, .{});
     defer plan.deinit(allocator);
 
     var cmd_buf = std_io.StringBuilder.init(allocator);
     defer cmd_buf.deinit();
+
+    if (subprocessEnvScrubEnabled()) {
+        const prefix = try scrubEnvUnsetPrefix(allocator);
+        defer if (prefix) |p| allocator.free(p);
+        if (prefix) |p| try cmd_buf.appendSlice(p);
+    }
+
     for (plan.argv, 0..) |arg, i| {
         if (i > 0) try cmd_buf.append(' ');
         const quoted = try tool_helpers.shellQuoteAlloc(allocator, arg);
@@ -1152,6 +1179,85 @@ pub fn buildBackgroundCommandStringWithSnapshot(
         try cmd_buf.appendSlice(quoted);
     }
     return cmd_buf.toOwnedSlice();
+}
+
+/// Render the `/usr/bin/env -u NAME ... ` prefix that reproduces the
+/// subprocess env scrub for a child we can only reach through a command
+/// STRING -- the `run_in_background` and `Monitor` paths, whose spawn goes
+/// through `task.taskRun` and takes no env map.
+///
+/// `env -u` rather than `env -i K=V ...`: unsetting the credential names is
+/// exactly parent-env-minus-credentials, the same semantics
+/// `buildScrubbedParentEnvMap` gives a foreground command, and it keeps every
+/// VALUE out of the task script that gets written to disk. `-u` is not in
+/// POSIX's `env` (which specifies only `-i`), but GNU coreutils, BSD/macOS and
+/// busybox all have it, which covers every platform zcode builds for. The
+/// absolute path keeps a PATH entry from deciding what `env` means.
+///
+/// Returns null when the parent environment holds no scrubbable name, so the
+/// common case adds no wrapper at all. Names are sorted for a stable,
+/// reviewable command string, and any name that is not a plain shell word is
+/// quoted, because the parent environment is not ours to trust.
+///
+/// Scope note: the names come from ZCODE's environment, which is what the
+/// scrub is defined over. `taskRun` launches through `/bin/sh -lc`, so a login
+/// profile could export a credential zcode never had; because `env -u` runs
+/// last, inside the script, it still removes any such name we know of, but a
+/// name only the profile introduces is outside what this can see.
+fn scrubEnvUnsetPrefix(allocator: std.mem.Allocator) !?[]u8 {
+    var parent = try env_mod.parentEnvMap(allocator);
+    defer parent.deinit();
+
+    var names = std.array_list.Managed([]const u8).init(allocator);
+    defer names.deinit();
+    var it = parent.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (subprocessEnvScrubRemoves(key)) try names.append(key);
+    }
+    if (names.items.len == 0) return null;
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    return try renderEnvUnsetPrefix(allocator, names.items);
+}
+
+/// String half of `scrubEnvUnsetPrefix`, split out so the rendering is
+/// testable without touching the process environment.
+fn renderEnvUnsetPrefix(allocator: std.mem.Allocator, names: []const []const u8) ![]u8 {
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    try buf.appendSlice("/usr/bin/env");
+    for (names) |name| {
+        try buf.appendSlice(" -u ");
+        // A normal environment-variable name is already a single shell word,
+        // and leaving it bare keeps the generated line readable in the
+        // transcript and in the task script. Anything else -- the parent
+        // environment can hold names a shell would read as syntax -- is
+        // single-quoted.
+        if (envNameIsShellWord(name)) {
+            try buf.appendSlice(name);
+        } else {
+            const quoted = try tool_helpers.shellQuoteAlloc(allocator, name);
+            defer allocator.free(quoted);
+            try buf.appendSlice(quoted);
+        }
+    }
+    try buf.append(' ');
+    return buf.toOwnedSlice();
+}
+
+/// True when `name` is a plain `[A-Za-z0-9_]+` environment-variable name, i.e.
+/// one that needs no shell quoting to survive as a single word.
+fn envNameIsShellWord(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return true;
 }
 
 fn persistShellOutput(allocator: std.mem.Allocator, output: []const u8, command: []const u8) ![]u8 {
@@ -1397,11 +1503,13 @@ fn buildDirectPlan(
     // inherited the raw parent environment -- every provider key, every CI
     // token -- unless something unrelated (a `/env set`, a `[env]` entry,
     // merely having tmux installed) happened to trigger the custom-env plan.
-    // An operator who sets the variable gets the same allowlisted,
-    // credential-scrubbed environment here that an enforced profile gets,
-    // minus the TMPDIR/HOME redirection, which belongs to the sandbox and not
-    // to the scrub.
-    if (subprocessEnvScrubEnabled()) plan.env_map = try buildSandboxedEnvMap(allocator, null);
+    //
+    // What the operator gets here is the parent environment MINUS the
+    // credential names, which is what the variable documents. Not the sandbox
+    // allowlist: see `buildScrubbedParentEnvMap` for why an 18-name allowlist
+    // on an otherwise-unconfined command breaks `git push`, proxies and every
+    // activated toolchain while buying no isolation.
+    if (subprocessEnvScrubEnabled()) plan.env_map = try buildScrubbedParentEnvMap(allocator);
     try applySessionEnvToPlan(allocator, &plan, child_env);
     return plan;
 }
@@ -1432,7 +1540,7 @@ fn buildMacosSeatbeltPlan(
     if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
         temp_dir = try createScopedTempDir(allocator);
     }
-    env_map = try buildSandboxedEnvMap(allocator, temp_dir);
+    env_map = try buildSandboxedEnvMap(allocator, temp_dir, sandboxHonoursScrubException(sandbox_profile));
 
     const profile_text = try buildMacosProfile(allocator, cwd, resolved_cwd, sandbox_profile, temp_dir);
     defer allocator.free(profile_text);
@@ -1474,7 +1582,7 @@ fn buildLinuxBwrapPlan(
     if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
         temp_dir = try createScopedTempDir(allocator);
     }
-    env_map = try buildSandboxedEnvMap(allocator, temp_dir);
+    env_map = try buildSandboxedEnvMap(allocator, temp_dir, sandboxHonoursScrubException(sandbox_profile));
 
     var argv = std.array_list.Managed([]const u8).init(allocator);
     defer {
@@ -1696,7 +1804,15 @@ fn sbplQuote(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 /// which meant `std.process.spawn` inherited the FULL parent environment and
 /// `env | grep TOKEN` inside the most restrictive profile printed every
 /// provider key on the box.
-fn buildSandboxedEnvMap(allocator: std.mem.Allocator, temp_dir: ?[]const u8) !std.process.Environ.Map {
+///
+/// `scrub_exception` is decided by the CALLER, never read from the environment
+/// here -- see `sandboxHonoursScrubException` for which profile gets it and
+/// why. It adds the documented `GITHUB_TOKEN` exception and nothing else.
+fn buildSandboxedEnvMap(
+    allocator: std.mem.Allocator,
+    temp_dir: ?[]const u8,
+    scrub_exception: bool,
+) !std.process.Environ.Map {
     // ALLOWLIST, not parent-env-minus-denylist.
     //
     // `environ_map` REPLACES the child's environment, so a map built from
@@ -1715,18 +1831,24 @@ fn buildSandboxedEnvMap(allocator: std.mem.Allocator, temp_dir: ?[]const u8) !st
     // inside the command itself, which is explicit and visible in the
     // transcript.
     //
-    // `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` adds exactly one documented
-    // exception to that (see `subprocess_env_scrub_keep`); it is read once
-    // here and threaded down rather than re-read per environment key.
-    const scrub_exception = subprocessEnvScrubEnabled();
-
+    // `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` does not reach the ALLOWLIST itself.
+    // `sandboxEnvAllowed` takes no exception parameter, so there is no
+    // argument any caller could pass to widen the allowlist, and the scrub
+    // pass runs with the exception off. The documented exception is instead a
+    // separate, explicit, profile-scoped step below -- which is what keeps a
+    // control about REMOVING credentials from quietly becoming the thing that
+    // puts one into `read-only` or `no-network`.
     var env_map = std.process.Environ.Map.init(allocator);
     errdefer env_map.deinit();
-    try copyAllowlistedParentEnv(&env_map, scrub_exception);
+    try copyAllowlistedParentEnv(&env_map);
 
     // Second pass. No allowlisted name matches the heuristic today, so this
     // is belt-and-braces: it only matters when the allowlist grows.
-    scrubSecretEnvVars(&env_map, scrub_exception);
+    scrubSecretEnvVars(&env_map, false);
+
+    // Applied AFTER the scrub pass, so the exception is visible as its own
+    // step rather than as a hole in either predicate.
+    if (scrub_exception) try copyScrubExceptionNames(&env_map);
 
     const dir = temp_dir orelse return env_map;
 
@@ -1764,29 +1886,34 @@ const sandbox_env_allowlist = [_][]const u8{
 /// The published table for `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` removes an
 /// Anthropic key and a credential-looking name such as `NPM_TOKEN`, and leaves
 /// `GITHUB_TOKEN` in place "so that `gh` and scripts that call the GitHub API
-/// keep working". `GH_TOKEN` is the same credential under the name the `gh`
-/// CLI prefers, so either both spellings get the exception or the exception
-/// does not do its job.
+/// keep working". That one name is the whole list.
 ///
-/// A NAMED exception, deliberately, rather than either of the two tempting
-/// alternatives:
+/// `GH_TOKEN` is the same credential under the name the `gh` CLI prefers, and
+/// an earlier pass excepted it too -- but it is not in the published table, so
+/// excepting it widened a credential surface on nothing but a guess about what
+/// the operator meant. For a security control the default has to be the
+/// documented one: `GH_TOKEN` is scrubbed like any other `GH_*` name, and an
+/// operator who wants `gh` to work under the scrub exports the documented
+/// spelling (or re-exports inside the command, which is visible in the
+/// transcript).
 ///
-///   * Not a widened heuristic. `envKeyLooksSensitive` catching fewer names
-///     would let every unrelated `*_TOKEN` through as collateral.
-///   * Not a switch to parent-env-minus-denylist. See the long comment in
-///     `buildSandboxedEnvMap`: that direction fails open on every
-///     secret-bearing name no heuristic knows (DATABASE_URL, SENTRY_DSN, ...).
+/// A NAMED exception, deliberately, rather than a widened heuristic:
+/// `envKeyLooksSensitive` catching fewer names would let every unrelated
+/// `*_TOKEN` through as collateral.
 ///
-/// `GITHUB_TOKEN` is excluded twice today -- absent from
-/// `sandbox_env_allowlist`, and caught by the `GH_` prefix and the `TOKEN`
-/// substring -- so it takes an exception in BOTH seams to pass through, and
-/// nothing but these two names moves.
-const subprocess_env_scrub_keep = [_][]const u8{ "GITHUB_TOKEN", "GH_TOKEN" };
+/// Two consumers, and `sandboxEnvAllowed` is not one of them: the scrub
+/// predicate (`envScrubRemoves`, for the unsandboxed path) and
+/// `copyScrubExceptionNames`, the explicit step that adds these names to a
+/// sandbox env map for the one profile `sandboxHonoursScrubException` allows.
+/// Keeping the allowlist predicate out of it is what stops the exception from
+/// quietly widening `read-only` and `no-network` as well.
+const subprocess_env_scrub_keep = [_][]const u8{"GITHUB_TOKEN"};
 
 /// True when `name` is the documented scrub exception. Callers pass
-/// `scrub_exception = subprocessEnvScrubEnabled()`, so with the variable unset
-/// this is always false and zcode keeps its stricter default posture: no
-/// token reaches the child at all.
+/// `scrub_exception = subprocessEnvScrubEnabled()` on the unsandboxed scrub
+/// path and `false` everywhere else, so with the variable unset this is always
+/// false and zcode keeps its stricter default posture: no token reaches the
+/// child at all.
 fn keptBySubprocessEnvScrub(name: []const u8, scrub_exception: bool) bool {
     if (!scrub_exception) return false;
     for (subprocess_env_scrub_keep) |keep| {
@@ -1796,27 +1923,117 @@ fn keptBySubprocessEnvScrub(name: []const u8, scrub_exception: bool) bool {
 }
 
 /// True when `name` is allowlisted for the sandboxed child: an exact match in
-/// `sandbox_env_allowlist`, an `LC_` locale variable, or the documented
-/// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` exception.
-fn sandboxEnvAllowed(name: []const u8, scrub_exception: bool) bool {
+/// `sandbox_env_allowlist` or an `LC_` locale variable.
+///
+/// A pure function of the name, with no exception parameter, so no environment
+/// variable can widen what an enforced sandbox profile hands its child.
+fn sandboxEnvAllowed(name: []const u8) bool {
     if (name.len > 3 and std.mem.startsWith(u8, name, "LC_")) return true;
-    if (keptBySubprocessEnvScrub(name, scrub_exception)) return true;
     for (sandbox_env_allowlist) |allowed| {
         if (std.mem.eql(u8, name, allowed)) return true;
     }
     return false;
 }
 
+/// Does this enforced sandbox profile honour the documented scrub exception?
+///
+/// Only `workspace-write`, and only when the operator asked for the scrub.
+///
+/// The reasoning, because this is the one place a credential can enter a
+/// sandboxed child:
+///
+///   * `workspace-write` is zcode's DEFAULT profile (`core/config.zig`), so
+///     it is the profile the documented sentence is about: GITHUB_TOKEN is
+///     left in place "so that `gh` and scripts that call the GitHub API keep
+///     working", and under the default profile there is no other route for
+///     that to be true. Refusing it here would not make zcode stricter in any
+///     interesting sense -- it would make the documented behaviour
+///     unreachable in the configuration almost every user runs.
+///   * `no-network` cannot talk to the GitHub API at all, so the exception
+///     buys that profile nothing and only adds a credential to a child whose
+///     one remaining capability is writing files.
+///   * `read-only` is the profile whose whole purpose is handing an untrusted
+///     command the narrowest environment zcode can build. It got NO credential
+///     before this seam existed and it gets none now.
+///
+/// So the flag can relax the default working profile to exactly what the
+/// documentation describes, and cannot touch the two hardened ones.
+fn sandboxHonoursScrubException(sandbox_profile: []const u8) bool {
+    if (!subprocessEnvScrubEnabled()) return false;
+    return std.mem.eql(u8, sandbox_profile, "workspace-write");
+}
+
+/// Copy the documented scrub exception (`subprocess_env_scrub_keep`) from the
+/// parent environment into an already-built sandbox env map. A name the parent
+/// does not have is simply absent -- never an empty value, which would make
+/// `${GITHUB_TOKEN:-}` answer differently from "unset".
+fn copyScrubExceptionNames(env_map: *std.process.Environ.Map) !void {
+    for (subprocess_env_scrub_keep) |name| {
+        const value = env_mod.getenv(name) orelse continue;
+        if (value.len == 0) continue;
+        try env_map.put(name, value);
+    }
+}
+
 /// Copy the allowlisted subset of the parent environment into `env_map`.
-fn copyAllowlistedParentEnv(env_map: *std.process.Environ.Map, scrub_exception: bool) !void {
+fn copyAllowlistedParentEnv(env_map: *std.process.Environ.Map) !void {
     var parent = try env_mod.parentEnvMap(env_map.allocator);
     defer parent.deinit();
     var it = parent.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!sandboxEnvAllowed(key, scrub_exception)) continue;
+        if (!sandboxEnvAllowed(key)) continue;
         try env_map.put(key, entry.value_ptr.*);
     }
+}
+
+/// True when the subprocess env scrub removes `name` from a child's
+/// environment: the credential heuristic, minus the one documented exception.
+///
+/// The single predicate behind both scrub shapes -- the env map
+/// `buildScrubbedParentEnvMap` hands `std.process.run`, and the `env -u ...`
+/// prefix `scrubEnvUnsetPrefix` renders for a child we can only reach through
+/// a command string -- so the two can never drift into scrubbing different
+/// names.
+fn subprocessEnvScrubRemoves(name: []const u8) bool {
+    return envScrubRemoves(name, true);
+}
+
+/// The credential heuristic with the scrub exception applied on top. The
+/// heuristic itself never changes: a name the exception spares still LOOKS
+/// sensitive, it just survives because it was named.
+fn envScrubRemoves(name: []const u8, scrub_exception: bool) bool {
+    return envKeyLooksSensitive(name) and !keptBySubprocessEnvScrub(name, scrub_exception);
+}
+
+/// Build the environment for an UNSANDBOXED child when
+/// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is on: the parent environment minus the
+/// names the credential heuristic catches.
+///
+/// Parent-env-minus-credentials, NOT the sandbox allowlist. The documented
+/// behaviour of this variable is about removing credentials, and an 18-name
+/// allowlist removes vastly more than that: it takes
+/// http_proxy/HTTPS_PROXY/NO_PROXY (so every network command behind a
+/// corporate proxy stops working), VIRTUAL_ENV, NVM_DIR, CARGO_HOME, GOPATH,
+/// JAVA_HOME, GPG_TTY and every XDG_*/GIT_* name an operator has set.
+///
+/// An allowlist is the right posture where the isolation justifies it -- an
+/// enforced sandbox profile, whose child is untrusted by construction and
+/// whose comment in `buildSandboxedEnvMap` explains why minus-denylist fails
+/// open there. For a command that is otherwise running unconfined with the
+/// user's full filesystem and network, the allowlist buys nothing an attacker
+/// could not get anyway, and costs the operator a working toolchain.
+///
+/// The credential heuristic does still take SSH_AUTH_SOCK, on its `AUTH`
+/// substring, so `git push` over a forwarded agent stops working under the
+/// scrub. That is the heuristic's call -- use of a forwarded agent IS use of
+/// the user's keys -- and it is the same in both shapes; narrowing it is a
+/// separate decision from this one, and not one to make by accident.
+fn buildScrubbedParentEnvMap(allocator: std.mem.Allocator) !std.process.Environ.Map {
+    var env_map = try env_mod.parentEnvMap(allocator);
+    errdefer env_map.deinit();
+    scrubSecretEnvVars(&env_map, true);
+    return env_map;
 }
 
 fn scrubSecretEnvVars(env_map: *std.process.Environ.Map, scrub_exception: bool) void {
@@ -1829,7 +2046,7 @@ fn scrubSecretEnvVars(env_map: *std.process.Environ.Map, scrub_exception: bool) 
         // The heuristic stays exactly as wide as it was; the exception is
         // applied on top of it, so `GITHUB_TOKEN` survives only because it was
         // named and only when the operator asked for the documented scrub.
-        if (envKeyLooksSensitive(key) and !keptBySubprocessEnvScrub(key, scrub_exception)) {
+        if (envScrubRemoves(key, scrub_exception)) {
             victims.append(key) catch continue;
         }
     }
@@ -2884,7 +3101,7 @@ test "buildSandboxedEnvMap inherits the parent env and strips secrets" {
     const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(dir);
 
-    var env_map = try buildSandboxedEnvMap(testing.allocator, dir);
+    var env_map = try buildSandboxedEnvMap(testing.allocator, dir, false);
     defer env_map.deinit();
 
     // Inherited: the sandboxed shell needs a real PATH to find any binary.
@@ -2922,7 +3139,7 @@ test "buildSandboxedEnvMap forwards only allowlisted names, not parent-env-minus
     // Both shapes: with a scratch dir (workspace-write / no-network) and
     // without one (read-only). Neither may widen the child environment.
     for ([_]?[]const u8{ dir, null }) |maybe_dir| {
-        var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir);
+        var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir, false);
         defer env_map.deinit();
 
         try testing.expect(env_map.get("DATABASE_URL") == null);
@@ -2936,21 +3153,21 @@ test "buildSandboxedEnvMap forwards only allowlisted names, not parent-env-minus
 }
 
 test "sandboxEnvAllowed admits the toolchain names and refuses the rest" {
-    try testing.expect(sandboxEnvAllowed("PATH", false));
-    try testing.expect(sandboxEnvAllowed("HOME", false));
-    try testing.expect(sandboxEnvAllowed("TERM", false));
-    try testing.expect(sandboxEnvAllowed("LANG", false));
-    try testing.expect(sandboxEnvAllowed("LC_ALL", false));
-    try testing.expect(sandboxEnvAllowed("LC_CTYPE", false));
+    try testing.expect(sandboxEnvAllowed("PATH"));
+    try testing.expect(sandboxEnvAllowed("HOME"));
+    try testing.expect(sandboxEnvAllowed("TERM"));
+    try testing.expect(sandboxEnvAllowed("LANG"));
+    try testing.expect(sandboxEnvAllowed("LC_ALL"));
+    try testing.expect(sandboxEnvAllowed("LC_CTYPE"));
 
-    try testing.expect(!sandboxEnvAllowed("LC_", false));
-    try testing.expect(!sandboxEnvAllowed("DATABASE_URL", false));
-    try testing.expect(!sandboxEnvAllowed("SENTRY_DSN", false));
-    try testing.expect(!sandboxEnvAllowed("ANTHROPIC_API_KEY", false));
-    try testing.expect(!sandboxEnvAllowed("SSH_AUTH_SOCK", false));
+    try testing.expect(!sandboxEnvAllowed("LC_"));
+    try testing.expect(!sandboxEnvAllowed("DATABASE_URL"));
+    try testing.expect(!sandboxEnvAllowed("SENTRY_DSN"));
+    try testing.expect(!sandboxEnvAllowed("ANTHROPIC_API_KEY"));
+    try testing.expect(!sandboxEnvAllowed("SSH_AUTH_SOCK"));
     // Prefix-adjacent names must not sneak in on a startsWith match.
-    try testing.expect(!sandboxEnvAllowed("PATHEXT", false));
-    try testing.expect(!sandboxEnvAllowed("HOMEBREW_PREFIX", false));
+    try testing.expect(!sandboxEnvAllowed("PATHEXT"));
+    try testing.expect(!sandboxEnvAllowed("HOMEBREW_PREFIX"));
 }
 
 test "the read-only profile also gets a scrubbed env map, not the raw parent env" {
@@ -2962,7 +3179,7 @@ test "the read-only profile also gets a scrubbed env map, not the raw parent env
     _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
     defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
 
-    var env_map = try buildSandboxedEnvMap(testing.allocator, null);
+    var env_map = try buildSandboxedEnvMap(testing.allocator, null, false);
     defer env_map.deinit();
 
     try testing.expect(env_map.get("ZCODE_SHELL_ENV_FAKE_TOKEN") == null);
@@ -3230,7 +3447,7 @@ test "the session id survives the sandbox allowlist without widening it" {
     // The allowlist does NOT contain CLAUDE_CODE_SESSION_ID: it gets there by
     // being layered on after `buildSandboxedEnvMap` has already filtered and
     // scrubbed, which is why the seam needs no allowlist entry.
-    try testing.expect(!sandboxEnvAllowed("CLAUDE_CODE_SESSION_ID", false));
+    try testing.expect(!sandboxEnvAllowed("CLAUDE_CODE_SESSION_ID"));
     try testing.expectEqualStrings("sess-sandboxed", plan.env_map.?.get("CLAUDE_CODE_SESSION_ID").?);
 }
 
@@ -3238,30 +3455,182 @@ test "the subprocess env scrub keeps a GitHub token and nothing else" {
     // The exception is inert until the operator asks for the documented scrub,
     // so zcode's stricter default -- no token at all -- is unchanged.
     try testing.expect(!keptBySubprocessEnvScrub("GITHUB_TOKEN", false));
-    try testing.expect(!sandboxEnvAllowed("GITHUB_TOKEN", false));
-    try testing.expect(!sandboxEnvAllowed("GH_TOKEN", false));
+    try testing.expect(subprocessEnvScrubRemoves("NPM_TOKEN"));
 
-    // With it on: exactly the two documented spellings of the GitHub token.
+    // With it on: exactly the one name the published table names.
     try testing.expect(keptBySubprocessEnvScrub("GITHUB_TOKEN", true));
-    try testing.expect(keptBySubprocessEnvScrub("GH_TOKEN", true));
-    try testing.expect(sandboxEnvAllowed("GITHUB_TOKEN", true));
-    try testing.expect(sandboxEnvAllowed("GH_TOKEN", true));
+    try testing.expect(!subprocessEnvScrubRemoves("GITHUB_TOKEN"));
+
+    // GH_TOKEN is NOT in the published table. An earlier pass excepted it as
+    // "the same credential under the other spelling", which widened a
+    // credential surface on a guess; a security control gets the documented
+    // default, so it is scrubbed like any other GH_* name.
+    try testing.expect(!keptBySubprocessEnvScrub("GH_TOKEN", true));
+    try testing.expect(subprocessEnvScrubRemoves("GH_TOKEN"));
 
     // And nothing else moves. These are the names the documented table says
     // are removed, plus the near misses a sloppier rule would let through.
     for ([_][]const u8{
         "ANTHROPIC_API_KEY", "NPM_TOKEN",           "GITHUB_TOKEN_2",
         "MY_GITHUB_TOKEN",   "GH_ENTERPRISE_TOKEN", "AWS_SECRET_ACCESS_KEY",
-        "DATABASE_URL",      "SENTRY_DSN",
     }) |name| {
         try testing.expect(!keptBySubprocessEnvScrub(name, true));
-        try testing.expect(!sandboxEnvAllowed(name, true));
+        try testing.expect(subprocessEnvScrubRemoves(name));
     }
 
     // The heuristic itself is untouched: GITHUB_TOKEN still LOOKS sensitive.
     // It survives only because it was named, not because the rule got looser.
     try testing.expect(envKeyLooksSensitive("GITHUB_TOKEN"));
     try testing.expect(envKeyLooksSensitive("GH_TOKEN"));
+}
+
+test "the scrub exception reaches the default profile only, never a hardened one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The regression: the scrub exception used to be consulted inside
+    // `sandboxEnvAllowed`, which every enforced profile's env map is built
+    // through. So a variable whose documented job is REMOVING credentials from
+    // a subprocess environment was also the one thing gating a GitHub token
+    // INTO `read-only` and `no-network` -- the two profiles that exist to hand
+    // an untrusted command the narrowest environment zcode can build, and that
+    // got no credential at all before the seam existed.
+    _ = setenv("GITHUB_TOKEN", "gh-bench", 1);
+    defer _ = unsetenv("GITHUB_TOKEN");
+    _ = setenv("GH_TOKEN", "gh-bench-alt", 1);
+    defer _ = unsetenv("GH_TOKEN");
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+
+    // The allowlist predicate takes no exception parameter at all, so there is
+    // no argument any caller could pass to widen it. The exception is a
+    // separate, explicit step that only the profiles below get.
+    try testing.expect(!sandboxEnvAllowed("GITHUB_TOKEN"));
+    try testing.expect(!sandboxEnvAllowed("GH_TOKEN"));
+
+    try testing.expect(!sandboxHonoursScrubException("read-only"));
+    try testing.expect(!sandboxHonoursScrubException("no-network"));
+    // `workspace-write` is zcode's default profile, so it is the one the
+    // documented sentence about `gh` is about; refusing it there would make
+    // the documented behaviour unreachable in the default configuration.
+    try testing.expect(sandboxHonoursScrubException("workspace-write"));
+
+    _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+    // And with the operator's flag off, not even the default profile moves.
+    try testing.expect(!sandboxHonoursScrubException("workspace-write"));
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+
+    // Both sandbox shapes: with a scratch dir (workspace-write / no-network)
+    // and without one (read-only).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    for ([_]?[]const u8{ dir, null }) |maybe_dir| {
+        var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir, false);
+        defer env_map.deinit();
+        try testing.expect(env_map.get("GITHUB_TOKEN") == null);
+        try testing.expect(env_map.get("GH_TOKEN") == null);
+        try testing.expect(env_map.get("PATH") != null);
+    }
+
+    // The exception, where it does apply: the one documented name, and the
+    // undocumented second spelling still does not ride along.
+    var allowed = try buildSandboxedEnvMap(testing.allocator, dir, true);
+    defer allowed.deinit();
+    try testing.expectEqualStrings("gh-bench", allowed.get("GITHUB_TOKEN").?);
+    try testing.expect(allowed.get("GH_TOKEN") == null);
+}
+
+test "a hardened sandbox profile's plan carries no credential even with the scrub on" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!sandbox_mod.hasShellSandboxBackend("read-only")) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    _ = setenv("GITHUB_TOKEN", "gh-bench", 1);
+    defer _ = unsetenv("GITHUB_TOKEN");
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // End to end through the plan builder, not just the predicate: this is the
+    // assertion the old code could not make.
+    for ([_][]const u8{ "read-only", "no-network" }) |profile| {
+        if (!sandbox_mod.hasShellSandboxBackend(profile)) continue;
+        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{});
+        defer plan.deinit(testing.allocator);
+        try testing.expect(plan.env_map.?.get("GITHUB_TOKEN") == null);
+        try testing.expect(plan.env_map.?.get("PATH") != null);
+    }
+
+    // The default profile does get it, which is the documented behaviour the
+    // scenario exercises.
+    var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", "workspace-write", .{});
+    defer plan.deinit(testing.allocator);
+    try testing.expectEqualStrings("gh-bench", plan.env_map.?.get("GITHUB_TOKEN").?);
+}
+
+test "the unsandboxed scrub removes credentials instead of replacing the environment" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    // The regression: the unsandboxed scrub was implemented as "replace the
+    // child environment with the 18-name sandbox allowlist", so enabling a
+    // documented credential scrub also took the proxy variables (nothing works
+    // behind a corporate proxy), the activated virtualenv, and every toolchain
+    // and GIT_* name an operator had set. None of those is a credential, and
+    // the documented behaviour of the variable is removal, not replacement.
+    _ = setenv("HTTPS_PROXY", "http://proxy.bench:3128", 1);
+    defer _ = unsetenv("HTTPS_PROXY");
+    _ = setenv("NO_PROXY", "localhost", 1);
+    defer _ = unsetenv("NO_PROXY");
+    _ = setenv("VIRTUAL_ENV", "/bench/venv", 1);
+    defer _ = unsetenv("VIRTUAL_ENV");
+    _ = setenv("CARGO_HOME", "/bench/cargo", 1);
+    defer _ = unsetenv("CARGO_HOME");
+    _ = setenv("JAVA_HOME", "/bench/jdk", 1);
+    defer _ = unsetenv("JAVA_HOME");
+    _ = setenv("GPG_TTY", "/dev/ttys999", 1);
+    defer _ = unsetenv("GPG_TTY");
+    _ = setenv("GIT_CONFIG_GLOBAL", "/bench/gitconfig", 1);
+    defer _ = unsetenv("GIT_CONFIG_GLOBAL");
+    _ = setenv("NPM_TOKEN", "npm-bench", 1);
+    defer _ = unsetenv("NPM_TOKEN");
+    _ = setenv("SSH_AUTH_SOCK", "/bench/agent.sock", 1);
+    defer _ = unsetenv("SSH_AUTH_SOCK");
+
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+
+    var plan = try buildDirectPlan(testing.allocator, ".", "true", .{});
+    defer plan.deinit(testing.allocator);
+    try testing.expect(plan.env_map != null);
+    const map = &plan.env_map.?;
+
+    // Removed: the credential.
+    try testing.expect(map.get("NPM_TOKEN") == null);
+    // Kept: everything that is not one.
+    try testing.expectEqualStrings("http://proxy.bench:3128", map.get("HTTPS_PROXY").?);
+    try testing.expectEqualStrings("localhost", map.get("NO_PROXY").?);
+    try testing.expectEqualStrings("/bench/venv", map.get("VIRTUAL_ENV").?);
+    try testing.expectEqualStrings("/bench/cargo", map.get("CARGO_HOME").?);
+    try testing.expectEqualStrings("/bench/jdk", map.get("JAVA_HOME").?);
+    try testing.expectEqualStrings("/dev/ttys999", map.get("GPG_TTY").?);
+    try testing.expectEqualStrings("/bench/gitconfig", map.get("GIT_CONFIG_GLOBAL").?);
+
+    // SSH_AUTH_SOCK is the one name on the boundary, and the credential
+    // heuristic keeps it: `AUTH` is one of its substrings, and a forwarded
+    // agent socket is use of the user's keys. Pinned here so the removal is a
+    // decision and not a surprise -- it is the heuristic's call, unchanged by
+    // this fix, not the allowlist replacing the environment.
+    try testing.expect(map.get("SSH_AUTH_SOCK") == null);
 }
 
 test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB keeps the GitHub token but removes the rest" {
@@ -3274,23 +3643,25 @@ test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB keeps the GitHub token but removes the re
     _ = setenv("GITHUB_TOKEN", "gh-bench", 1);
     defer _ = unsetenv("GITHUB_TOKEN");
 
-    // Off: zcode's stricter posture. Every one of the three is gone, which is
-    // what the default has always done and what this change must not relax.
-    {
-        var env_map = try buildSandboxedEnvMap(testing.allocator, null);
+    // With the exception off -- every enforced profile but the default one,
+    // whatever the variable says -- a sandboxed child gets all three removed.
+    // That is zcode's stricter posture and the scrub does not relax it.
+    for ([_]bool{ false, true }) |scrub_on| {
+        if (scrub_on) _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+        var env_map = try buildSandboxedEnvMap(testing.allocator, null, false);
         defer env_map.deinit();
         try testing.expect(env_map.get("ANTHROPIC_API_KEY") == null);
         try testing.expect(env_map.get("NPM_TOKEN") == null);
         try testing.expect(env_map.get("GITHUB_TOKEN") == null);
+        try testing.expect(env_map.get("PATH") != null);
     }
-
-    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
     defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
 
-    // On: the documented table. The key and the generic token go; the GitHub
-    // token stays so `gh` and scripts that call the GitHub API keep working.
+    // The documented table lives on the scrub path, which is what the variable
+    // actually governs: the key and the generic token go; the GitHub token
+    // stays so `gh` and scripts that call the GitHub API keep working.
     {
-        var env_map = try buildSandboxedEnvMap(testing.allocator, null);
+        var env_map = try buildScrubbedParentEnvMap(testing.allocator);
         defer env_map.deinit();
         try testing.expect(env_map.get("ANTHROPIC_API_KEY") == null);
         try testing.expect(env_map.get("NPM_TOKEN") == null);
@@ -3332,9 +3703,111 @@ test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB scrubs an unsandboxed command too" {
         try testing.expect(plan.env_map != null);
         try testing.expect(plan.env_map.?.get("NPM_TOKEN") == null);
         try testing.expectEqualStrings("gh-bench", plan.env_map.?.get("GITHUB_TOKEN").?);
-        // An allowlisted environment is still a usable one, and the session-id
+        // A scrubbed environment is still a working one, and the session-id
         // seam still runs on top of it.
         try testing.expect(plan.env_map.?.get("PATH") != null);
         try testing.expectEqualStrings("sess-1", plan.env_map.?.get("CLAUDE_CODE_SESSION_ID").?);
     }
+}
+
+test "renderEnvUnsetPrefix names each variable once, quoted, with an absolute env" {
+    const prefix = try renderEnvUnsetPrefix(testing.allocator, &.{ "ANTHROPIC_API_KEY", "NPM_TOKEN" });
+    defer testing.allocator.free(prefix);
+    // Absolute path so a PATH entry cannot decide what `env` means, and a
+    // trailing space so the argv that follows is a separate word.
+    try testing.expectEqualStrings("/usr/bin/env -u ANTHROPIC_API_KEY -u NPM_TOKEN ", prefix);
+
+    // A plain name stays bare so the line is readable, but the parent
+    // environment is not ours to trust: a name with shell metacharacters must
+    // not become shell syntax.
+    const nasty = try renderEnvUnsetPrefix(testing.allocator, &.{"A'; rm -rf /; '"});
+    defer testing.allocator.free(nasty);
+    // Unquoted, the name would appear verbatim and its `;` would end the
+    // `env` command; quoted, the literal never survives as typed.
+    try testing.expect(std.mem.indexOf(u8, nasty, "A'; rm") == null);
+    try testing.expect(std.mem.startsWith(u8, nasty, "/usr/bin/env -u '"));
+}
+
+test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB reaches a backgrounded Bash command" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    // The hole this closes: `Bash(run_in_background: true)` and `Monitor`
+    // build only a command STRING and hand it to `task.taskRun`, which spawns
+    // `/bin/sh -lc ...` with no environ_map -- so the child inherited zcode's
+    // entire environment, ANTHROPIC_API_KEY included, no matter what
+    // CLAUDE_CODE_SUBPROCESS_ENV_SCRUB said. `run_in_background` is a field
+    // the MODEL chooses, so that made the scrub model-defeatable.
+    _ = setenv("ANTHROPIC_API_KEY", "sk-bench-key", 1);
+    defer _ = unsetenv("ANTHROPIC_API_KEY");
+    _ = setenv("NPM_TOKEN", "npm-bench", 1);
+    defer _ = unsetenv("NPM_TOKEN");
+    _ = setenv("GITHUB_TOKEN", "gh-bench", 1);
+    defer _ = unsetenv("GITHUB_TOKEN");
+
+    {
+        // Unset: byte-for-byte the old string, so the default is untouched.
+        const cmd = try buildBackgroundCommandString(testing.allocator, ".", "echo hi", "");
+        defer testing.allocator.free(cmd);
+        try testing.expect(std.mem.indexOf(u8, cmd, "/usr/bin/env") == null);
+        try testing.expect(std.mem.indexOf(u8, cmd, "echo hi") != null);
+    }
+
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+
+    {
+        const cmd = try buildBackgroundCommandString(testing.allocator, ".", "echo hi", "");
+        defer testing.allocator.free(cmd);
+        // The scrub travels as an `env -u ...` prefix, which is the one form
+        // of environment control that survives into a command string.
+        try testing.expect(std.mem.startsWith(u8, cmd, "/usr/bin/env -u "));
+        try testing.expect(std.mem.indexOf(u8, cmd, " -u ANTHROPIC_API_KEY ") != null);
+        try testing.expect(std.mem.indexOf(u8, cmd, " -u NPM_TOKEN ") != null);
+        // Same exception as the foreground path, and no wider.
+        try testing.expect(std.mem.indexOf(u8, cmd, " -u GITHUB_TOKEN ") == null);
+        // And it wraps the real command rather than replacing it.
+        try testing.expect(std.mem.indexOf(u8, cmd, "echo hi") != null);
+        try testing.expect(std.mem.indexOf(u8, cmd, "/bin/sh") != null);
+        // Values never enter the string: the task script lands on disk.
+        try testing.expect(std.mem.indexOf(u8, cmd, "sk-bench-key") == null);
+        try testing.expect(std.mem.indexOf(u8, cmd, "npm-bench") == null);
+    }
+}
+
+test "the background scrub prefix unsets exactly what the foreground scrub removes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
+    _ = setenv("GITHUB_TOKEN", "gh-bench", 1);
+    defer _ = unsetenv("GITHUB_TOKEN");
+
+    const prefix = (try scrubEnvUnsetPrefix(testing.allocator)).?;
+    defer testing.allocator.free(prefix);
+
+    // One predicate behind both shapes, so the two can never drift into
+    // scrubbing different names: everything the foreground env map drops is
+    // unset here, and everything it keeps is left alone.
+    var scrubbed = try buildScrubbedParentEnvMap(testing.allocator);
+    defer scrubbed.deinit();
+    var parent = try env_mod.parentEnvMap(testing.allocator);
+    defer parent.deinit();
+
+    var it = parent.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        // A name that needs shell quoting appears in the prefix in quoted
+        // form, so the plain-substring check below would not find it. Those
+        // are `renderEnvUnsetPrefix`'s business and are tested there.
+        if (!envNameIsShellWord(name)) continue;
+        const unset_arg = try std.fmt.allocPrint(testing.allocator, " -u {s} ", .{name});
+        defer testing.allocator.free(unset_arg);
+        const in_prefix = std.mem.indexOf(u8, prefix, unset_arg) != null;
+        const kept_in_map = scrubbed.get(name) != null;
+        try testing.expect(in_prefix != kept_in_map);
+    }
+    try testing.expect(std.mem.indexOf(u8, prefix, " -u ZCODE_SHELL_ENV_FAKE_TOKEN ") != null);
+    try testing.expect(std.mem.indexOf(u8, prefix, " -u GITHUB_TOKEN ") == null);
 }
