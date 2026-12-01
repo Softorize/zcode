@@ -2245,9 +2245,11 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // never shown -- `shell` for `Bash`, `web_fetch` for `WebFetch` -- or
     // through a `tool_use` replayed from resumed history. The rule-store arm
     // needs no gate here: a bare `deny` rule denies the same call in the rule
-    // engine below on its own, under the same glob
-    // `denyRulesRemoveTool` removed the schema with
-    // (`permission_rules.toolMatches`).
+    // engine below on its own, under the same glob `denyRulesRemoveTool`
+    // removed the schema with (`permission_rules.toolMatches`). The answer
+    // channel's approval exemption sits BELOW that engine for exactly this
+    // reason -- hoisted above it, the delegation documented here stops
+    // holding for `StructuredOutput`.
     //
     // `removesCall`, not `removes`: the gate judges the CALL, so
     // `Task{action:"run"}` -- the advertised CRUD tool's route into the
@@ -2425,33 +2427,16 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         .none => {}, // fall through to the normal approval flow below
     }
 
-    // zcode's own answer-delivery channel is not a permission question.
-    //
-    // A `--json-schema` run REQUIRES exactly one `StructuredOutput` call, and
-    // that call's arguments ARE the final answer; the handler only validates
-    // them against the active schema. With no rule matching it, the generic
-    // tail below asked the permission mode, got `.ask`, and an unattended
-    // `--print` run has nobody to ask -- so the one tool the run demanded was
-    // refused as "permission mode requires interactive approval", the
-    // validator's corrective message never reached the model, and the run
-    // reported zcode's own answer tool in `permission_denials`.
-    //
-    // Placed HERE, not at the top of the gate: every hard, operator-owned
-    // control above still runs first (policy `blocked_tools`, an agent's
-    // `disallowedTools`, the CLI tool flags, `--restricted` removal, the
-    // sandbox and path-safety floors, and a `PreToolUse` hook's deny). What
-    // this skips is the approval decision alone -- the mode veto, the rule
-    // engine's ask class and the interactive prompt.
-    if (approval_mod.isAnswerChannelTool(effective_name)) {
-        return runApprovedToolTrace(ctx, effective_name, args, risk, .auto_approved, start, &pre_hook, tool_use_id, null);
-    }
-
     // The permission MODE's own veto. It runs ahead of EVERY path below that
     // can authorize a call without reaching `approval.evaluate`: the
     // per-segment Bash evaluator, the rule engine's allow/ask classes, the
-    // acceptEdits bash shortcut and the session-approval shortcut. A deny
-    // RULE is not weakened by running second -- it also denies, so the
-    // outcome is the same either way.
+    // answer-channel exemption, the acceptEdits bash shortcut and the
+    // session-approval shortcut. A deny RULE is not weakened by running
+    // second -- it also denies, so the outcome is the same either way.
+    //
+    // Keep that list exhaustive. A new authorizing path added ABOVE this
+    // point is the mode veto quietly ceasing to exist for whatever it
+    // authorizes, which is not visible at the new path's own call site.
     if (modeVetoesCall(ctx, effective_name, risk)) {
         return modeVetoTrace(ctx, effective_name, args, risk, start);
     }
@@ -2471,6 +2456,56 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         .no_rule => {},
         .authorized => |a| return runApprovedToolTrace(ctx, effective_name, args, risk, a.state, start, &pre_hook, tool_use_id, a.updated_args),
         .refused => |trace| return trace,
+    }
+
+    // zcode's own answer-delivery channel is not an INTERACTIVE permission
+    // question.
+    //
+    // A `--json-schema` run REQUIRES exactly one `StructuredOutput` call, and
+    // that call's arguments ARE the final answer; the handler only validates
+    // them against the active schema. With no rule matching it, the generic
+    // tail below asked the permission mode, got `.ask`, and an unattended
+    // `--print` run has nobody to ask -- so the one tool the run demanded was
+    // refused as "permission mode requires interactive approval", the
+    // validator's corrective message never reached the model, and the run
+    // reported zcode's own answer tool in `permission_denials`.
+    //
+    // Placed HERE -- BELOW the rule gate, not above it. The exemption's whole
+    // justification is "there is nobody to prompt", so it may skip the prompt
+    // and nothing else. Every operator control still decides this call:
+    //
+    //   * the hard gates above -- policy `blocked_tools`, an active agent's
+    //     `disallowedTools`, `--allowedTools`/`--disallowedTools`/`--tools`,
+    //     `--restricted` removal, the sandbox and path-safety floors, and a
+    //     `PreToolUse` hook's deny;
+    //   * `modeVetoesCall`, so the veto keeps the invariant its own comment
+    //     claims: no path below it authorizes a call;
+    //   * `permissionRuleGate` just above, whose `.refused` arm is the ONLY
+    //     enforcement point for a settings.json `permissions.deny` entry.
+    //     The `--restricted` gate delegates its rule-store arm to that same
+    //     engine ("a bare `deny` rule denies the same call in the rule engine
+    //     below on its own"), so an exemption above it broke that delegation
+    //     too. An `allow` rule returns `.authorized` there; an `ask` rule is
+    //     an operator asking for a prompt by name, and gets one;
+    //   * `PermissionRequest` / `--permission-prompt-tool`, fired right here.
+    //     An operator wires that up PRECISELY so an unattended run has a
+    //     programmatic approver -- skipping it because nobody can be asked
+    //     inverts its purpose.
+    //
+    // What this skips is the generic tail alone: `approval.evaluate` and the
+    // interactive prompt it would reach for (plus the acceptEdits-bash and
+    // session-grant shortcuts, neither of which can apply to this tool).
+    if (approval_mod.isAnswerChannelTool(effective_name)) {
+        var answer_desc_buf: [4096]u8 = undefined;
+        const answer_reason = buildApprovalDescription(ctx.allocator, &answer_desc_buf, effective_name, args, risk);
+        var permreq = firePermissionRequestHook(ctx, effective_name, args, answer_reason);
+        defer if (permreq) |*r| r.deinit(ctx.allocator);
+        switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
+            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
+            .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
+            .proceed => {},
+        }
+        return runApprovedToolTrace(ctx, effective_name, args, risk, .auto_approved, start, &pre_hook, tool_use_id, null);
     }
 
     // bash-shell-09: acceptEdits mode auto-allows a fixed set of filesystem bash
@@ -10029,6 +10064,12 @@ test "bench-r6 headless-structured-output: the answer channel runs unattended an
     const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(cwd);
 
+    // The gate runs real settings-file hooks (`PreToolUse` above the exemption,
+    // `PermissionRequest` below it), so HOME goes into the tmp dir: whatever
+    // the developer running the suite has configured must not decide this.
+    var env_ov = try PreToolHookTestEnv.install(alloc, cwd);
+    defer env_ov.deinit();
+
     const config_mod = @import("core/config.zig");
     const policy_mod = @import("policy/policy.zig");
     const logger_mod = @import("core/logger.zig");
@@ -10108,6 +10149,159 @@ test "bench-r6 headless-structured-output: the answer channel runs unattended an
     var still_gated = try executeToolCall(ctx, "Bash", "command=echo nope");
     defer still_gated.deinit(alloc);
     try testing.expect(!still_gated.executed);
+}
+
+/// One unattended-`--print` answer-channel call, with the two operator
+/// controls the exemption must NOT outrank switchable per case.
+const AnswerChannelGateCase = struct {
+    /// A `deny` permission rule on the answer channel -- what a settings.json
+    /// `permissions.deny: ["StructuredOutput"]` entry loads as.
+    deny_rule: bool = false,
+    /// Verbatim user-scope settings.json (HOME/.zcode), or null for none.
+    /// Used to wire a `PermissionRequest` hook -- the
+    /// `--permission-prompt-tool` seam.
+    settings_json: ?[]const u8 = null,
+    tool_name: []const u8 = "StructuredOutput",
+    tool_args: []const u8 = "functions=[\"alpha\"]",
+};
+
+/// Run one answer-channel call through the real `executeToolCall` in the
+/// context a flagless `--print --json-schema` run installs: permission mode
+/// `default`, non-interactive, no approval handler, no yolo. Hermetic -- the
+/// caller redirects HOME into the tmp dir, so no real user settings or hooks
+/// participate.
+fn runAnswerChannelGateCase(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    case: AnswerChannelGateCase,
+) !ToolTrace {
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+    const test_helpers = @import("core/test_helpers.zig");
+    const rt = @import("zcode_runtime");
+
+    const cwd = try test_helpers.tmpDirCwd(allocator, tmp);
+    defer allocator.free(cwd);
+
+    if (case.settings_json) |json| {
+        tmp.dir.createDirPath(rt.io, ".zcode") catch {};
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = json });
+    }
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    allocator.free(cfg.approval_mode);
+    cfg.approval_mode = try allocator.dupe(u8, "default");
+    cfg.mcp_tool_bridge_enabled = false; // ctx.mcp stays undefined and unused
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    var audit = try logger_mod.AuditLogger.init(allocator, cwd);
+    defer audit.deinit();
+
+    var session_tools = std.StringHashMap(void).init(allocator);
+    defer session_tools.deinit();
+
+    var rules = permission_rules_mod.Store.init(allocator);
+    defer rules.deinit();
+    if (case.deny_rule) {
+        try rules.addRule(.deny, .global, "StructuredOutput", "", "settings.json", 1, "user");
+    }
+
+    const schema = "{\"type\":\"object\",\"properties\":{\"functions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"functions\"]}";
+    const ctx = ToolExecContext{
+        .allocator = allocator,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = &rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = true,
+        .response_schema = schema,
+    };
+
+    return executeToolCall(ctx, case.tool_name, case.tool_args);
+}
+
+test "bench-r6 headless-structured-output: the answer-channel exemption does not outrank a deny rule or the permission-prompt tool" {
+    // The exemption skips ONE thing -- the interactive approval prompt an
+    // unattended run has nobody to answer. Placed above the rule engine it
+    // silently switched off two operator controls that have nothing to do
+    // with prompting:
+    //
+    //   * a settings.json `permissions.deny` entry, whose only enforcement
+    //     point in the gate is `permissionRuleGate`'s `.refused` arm. The
+    //     `--restricted` gate above explicitly delegates its rule-store arm
+    //     to that same engine ("a bare `deny` rule denies the same call in
+    //     the rule engine below on its own"), so the delegation broke too.
+    //
+    //   * `--permission-prompt-tool` / a `PermissionRequest` hook, which an
+    //     operator wires up PRECISELY so an unattended run has a programmatic
+    //     approver. Skipping it because "nobody can be asked" inverts its
+    //     purpose.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, root);
+    defer env_ov.deinit();
+
+    // Control: nothing configured, so the lane's fix still holds -- the call
+    // runs and comes back with the handler's schema verdict, not a refusal.
+    var baseline = try runAnswerChannelGateCase(alloc, &tmp, .{});
+    defer baseline.deinit(alloc);
+    try testing.expect(baseline.executed);
+    try testing.expect(std.mem.indexOf(u8, baseline.output, "alpha") != null);
+
+    // A deny rule wins. Fail-closed: `!executed` is the load-bearing half --
+    // the handler echoes the model's own answer, so an executed call IS the
+    // answer being delivered past the operator's deny.
+    var rule_denied = try runAnswerChannelGateCase(alloc, &tmp, .{ .deny_rule = true });
+    defer rule_denied.deinit(alloc);
+    try testing.expect(!rule_denied.executed);
+    try testing.expectEqual(types.ApprovalState.denied, rule_denied.approval_state);
+    try testing.expect(std.mem.indexOf(u8, rule_denied.output, "denied by permission rule") != null);
+
+    // A `PermissionRequest` hook's `behavior: "deny"` wins too.
+    var hook_denied = try runAnswerChannelGateCase(alloc, &tmp, .{
+        .settings_json =
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"prompt tool refused the answer channel\"}}}'"}]}]}}
+        ,
+    });
+    defer hook_denied.deinit(alloc);
+    try testing.expect(!hook_denied.executed);
+    try testing.expectEqual(types.ApprovalState.denied, hook_denied.approval_state);
+    try testing.expect(std.mem.indexOf(u8, hook_denied.output, "denied by PermissionRequest hook") != null);
+    try testing.expect(std.mem.indexOf(u8, hook_denied.output, "prompt tool refused the answer channel") != null);
+
+    // ...and the same hook answering `allow` runs the call, so the seam is a
+    // real decision point for the answer channel, not a one-way veto.
+    var hook_allowed = try runAnswerChannelGateCase(alloc, &tmp, .{
+        .settings_json =
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}'"}]}]}}
+        ,
+    });
+    defer hook_allowed.deinit(alloc);
+    try testing.expect(hook_allowed.executed);
+    try testing.expect(std.mem.indexOf(u8, hook_allowed.output, "alpha") != null);
 }
 
 test "approving the path-safety prompt actually completes the Delete" {

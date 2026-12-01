@@ -76,12 +76,22 @@ pub fn isPathSafetyTool(name: []const u8) bool {
 /// Both spellings the dispatch table answers to, so this agrees with
 /// `tools/tool_dispatch.zig`'s name table rather than drifting from it.
 ///
-/// Deliberately NOT a blanket bypass: this predicate exempts the call from the
-/// APPROVAL decision only. The hard gates above it in the tool gate -- the
-/// enterprise policy's `blocked_tools`, an active agent's `disallowedTools`,
-/// `--allowedTools`/`--disallowedTools`, `--restricted` removal and a
-/// `PreToolUse` hook's deny -- still apply, so an operator who switched the
-/// tool off still has it off.
+/// Deliberately NOT a blanket bypass: the justification is "there is nobody to
+/// prompt", so the exemption skips the INTERACTIVE prompt and nothing else.
+/// `agent_tools.executeToolCall` consults it below every operator control, and
+/// each of these still decides the call: the enterprise policy's
+/// `blocked_tools`, an active agent's `disallowedTools`,
+/// `--allowedTools`/`--disallowedTools`/`--tools`, `--restricted` removal, the
+/// sandbox and path-safety floors, a `PreToolUse` hook's deny, the permission
+/// mode's veto, a settings.json `permissions.deny`/`allow`/`ask` rule, and a
+/// `PermissionRequest` hook / `--permission-prompt-tool`. So an operator who
+/// switched the tool off, or who answers for unattended runs programmatically,
+/// still does.
+///
+/// What it skips is the gate's generic tail: `evaluate` and the terminal prompt
+/// it would reach for. Keep it there -- hoisting it above the rule gate makes a
+/// `deny` rule and the permission-prompt tool silently stop biting, since the
+/// rule gate's `.refused` arm is a `deny` entry's only enforcement point.
 pub fn isAnswerChannelTool(name: []const u8) bool {
     return std.mem.eql(u8, name, "StructuredOutput") or
         std.mem.eql(u8, name, "structured_output");
