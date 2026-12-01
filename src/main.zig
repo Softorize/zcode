@@ -3242,6 +3242,7 @@ fn runHeadlessDispatch(
     // Paths 1+2: text input, single turn, SDK output. stream-json goes through
     // the stdout guard so any stray non-JSON write is diverted to stderr.
     var subtype: sdk_output.ResultSubtype = .success;
+    var diverted_lines: usize = 0;
     if (out_fmt == .stream_json) {
         var guard = sdk_stdout_guard.Guard(@TypeOf(stdout), @TypeOf(stderr)).init(allocator, stdout, stderr);
         defer guard.deinit();
@@ -3252,8 +3253,26 @@ fn runHeadlessDispatch(
             }
         };
         subtype = try sdk_headless.runOutput(rc, .stream_json, opts.prompt orelse "", GuardWriter{ .g = &guard });
+        // Drain the residual line here rather than leaving it to `deinit`, so
+        // the diversion count below covers the whole stream.
+        try guard.flush();
+        diverted_lines = guard.diverted_lines;
     } else {
         subtype = try sdk_headless.runOutput(rc, .json, opts.prompt orelse "", stdout);
+    }
+    // Everything written through the stdout guard came from zcode's own NDJSON
+    // serializers, so a line the guard had to divert is a line the host never
+    // received -- and the guard's success at keeping stdout parseable is
+    // precisely what used to hide that. A `"49\n"` tool argument once split a
+    // `tool_use` line in two, both halves went to stderr, and the host was
+    // left with a `tool_result` that paired with nothing while the run exited
+    // 0. The stream is incomplete, so the run failed: say so and fail.
+    if (diverted_lines > 0) {
+        stderr.print(
+            "error: --output-format stream-json: {d} line(s) were not valid NDJSON and were diverted to stderr (tagged {s}); the stream is incomplete. This is a zcode bug -- please report it.\n",
+            .{ diverted_lines, sdk_stdout_guard.marker },
+        ) catch {};
+        requestExitCode(1);
     }
     // cli-headless-01: the exit code now follows the result message. A run
     // that reported `is_error:true` (hard provider failure, max-turns,

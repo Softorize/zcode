@@ -669,7 +669,7 @@ pub fn serializeAssistant(allocator: std.mem.Allocator, msg: AssistantMessage) !
     try w.writeAll("\"role\":\"assistant\",\"content\":[");
     for (msg.content, 0..) |block, idx| {
         if (idx != 0) try w.writeAll(",");
-        try writeContentBlock(w, block);
+        try writeContentBlock(w, allocator, block);
     }
     try w.writeAll("]");
     try w.writeAll(",\"stop_reason\":");
@@ -708,7 +708,7 @@ pub fn serializeAssistant(allocator: std.mem.Allocator, msg: AssistantMessage) !
     return finalizeNdjson(allocator, out.items());
 }
 
-fn writeContentBlock(w: *std.Io.Writer, block: ContentBlock) !void {
+fn writeContentBlock(w: *std.Io.Writer, allocator: std.mem.Allocator, block: ContentBlock) !void {
     switch (block) {
         .text => |text| {
             try w.writeAll("{\"type\":\"text\",\"text\":");
@@ -726,10 +726,58 @@ fn writeContentBlock(w: *std.Io.Writer, block: ContentBlock) !void {
             try w.writeAll(",\"name\":");
             try writeJsonString(w, tu.name);
             try w.writeAll(",\"input\":");
-            try w.writeAll(if (tu.input_json.len > 0) tu.input_json else "{}");
+            try writeToolInput(w, allocator, tu.input_json);
             try w.writeAll("}");
         },
     }
+}
+
+/// Splice a tool call's already-JSON `input` into the line -- but never at the
+/// cost of the line itself.
+///
+/// `input_json` arrives from `core/args_json.toJsonObject`, i.e. from a
+/// conversion, and a conversion can be wrong. It once was: a `"49\n"` string
+/// argument came back as `49` followed by a raw newline, the NDJSON line split
+/// in two, and `sdk/stdout_guard.zig` diverted BOTH halves to stderr -- so a
+/// host saw the `tool_result` with no `tool_use` to pair it with, and the run
+/// still exited 0. The documented contract (the headless docs' "Follow
+/// subagent messages": the run's `tool_use` and `tool_result` blocks both go
+/// by) was broken silently.
+///
+/// So this is the last line of defence, not the primary fix. It guarantees
+/// exactly one thing, the thing the pairing depends on: whatever the input
+/// says, it cannot end the line. Bytes that carry no line terminator are
+/// spliced as before -- a tool input is legitimately large (a Write's whole
+/// file body) and must not pay for a reparse. Bytes that do carry one are
+/// re-serialized from a parse, since a newline between tokens is legal in a
+/// JSON document and fatal in a JSON line; if they will not parse, the raw
+/// text goes out as a JSON string, which keeps the evidence visible while
+/// leaving the envelope intact.
+///
+/// A line that is invalid for any OTHER reason is not this function's to fix,
+/// and is no longer silent either: `sdk/stdout_guard.zig` counts its
+/// diversions and `src/main.zig` fails the run on them.
+fn writeToolInput(w: *std.Io.Writer, allocator: std.mem.Allocator, input_json: []const u8) !void {
+    if (input_json.len == 0) {
+        try w.writeAll("{}");
+        return;
+    }
+    if (std.mem.indexOfAny(u8, input_json, "\n\r") == null) {
+        try w.writeAll(input_json);
+        return;
+    }
+    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, input_json) catch {
+        try writeJsonString(w, input_json);
+        return;
+    };
+    defer parsed.deinit();
+    const rendered = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(parsed.value, .{})});
+    defer allocator.free(rendered);
+    if (std.mem.indexOfAny(u8, rendered, "\n\r") != null) {
+        try writeJsonString(w, input_json);
+        return;
+    }
+    try w.writeAll(rendered);
 }
 
 /// Serialize an SDK `user` message carrying a `tool_result` content block
@@ -1517,6 +1565,82 @@ test "serializeResult: U+2028 in text is escaped so the line stays NDJSON-safe" 
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("result", parsed.value.object.get("type").?.string);
+}
+
+test "serializeAssistant: a tool_use whose argument is a scalar-looking string stays one line" {
+    const allocator = testing.allocator;
+    const args_json = @import("../core/args_json.zig");
+
+    // Walk the whole chain the real fault walked, with no hand-written kv
+    // text: a model sends `{"command":"echo hi","timeout":"49\n"}`, the native
+    // tool call is flattened to kv text, and the SDK converts it back for the
+    // wire. `"49\n"` is not plain, so the kv encoder takes the lossless
+    // length-prefixed form; the decoder then used to let JSON's tolerance of
+    // trailing whitespace retype it as the number 49 and echo the original
+    // bytes -- raw newline included. The NDJSON line split in two,
+    // `sdk/stdout_guard.zig` diverted both halves, and the host was left with
+    // a `tool_result` that paired with nothing.
+    var input: std.json.ObjectMap = .empty;
+    defer input.deinit(allocator);
+    try input.put(allocator, "command", .{ .string = "echo hi" });
+    try input.put(allocator, "timeout", .{ .string = "49\n" });
+
+    const kv = try parse_helpers.argsToKvText(allocator, .{ .object = input });
+    defer allocator.free(kv);
+    const input_json = try args_json.toJsonObject(allocator, kv);
+    defer allocator.free(input_json);
+
+    const line = try serializeAssistant(allocator, .{
+        .session_id = "s",
+        .uuid = "u",
+        .content = &.{.{ .tool_use = .{ .id = "toolu_1", .name = "Bash", .input_json = input_json } }},
+    });
+    defer allocator.free(line);
+
+    // Exactly one line: the trailing newline, and nothing before it.
+    try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0].object;
+    const got = block.get("input").?.object.get("timeout").?;
+    // And the string the model sent is still a string, byte for byte.
+    try testing.expect(got == .string);
+    try testing.expectEqualStrings("49\n", got.string);
+}
+
+test "serializeAssistant: a newline-bearing tool_use input cannot break the line" {
+    const allocator = testing.allocator;
+    // Last line of defence, independent of whatever `core/args_json.zig`
+    // does: however an `input_json` goes wrong, the envelope must stay
+    // parseable so a host's `tool_use`/`tool_result` pairing survives.
+    const cases = [_][]const u8{
+        // Valid JSON that a document reader accepts and a line reader does
+        // not: the newline is whitespace between tokens. Re-serializing drops
+        // it and keeps the structure.
+        "{\"timeout\":49,\n\"n\":1}",
+        // Not valid JSON at all (a raw control byte inside a string). Kept as
+        // a JSON string so the defect stays visible to whoever reads the
+        // stream, rather than dropped or splicing a broken line.
+        "{\"timeout\":\"49\n\"}",
+        // A bare newline-terminated scalar, the exact shape the old
+        // echo-the-bytes decoder produced.
+        "49\n",
+    };
+    for (cases) |input_json| {
+        const line = try serializeAssistant(allocator, .{
+            .session_id = "s",
+            .uuid = "u",
+            .content = &.{.{ .tool_use = .{ .id = "toolu_1", .name = "Bash", .input_json = input_json } }},
+        });
+        defer allocator.free(line);
+
+        try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0].object;
+        try testing.expectEqualStrings("toolu_1", block.get("id").?.string);
+    }
 }
 
 // ── sdk-headless-12: stream_event / hook system / user replay serializers ──
