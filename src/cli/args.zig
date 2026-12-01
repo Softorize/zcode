@@ -1112,8 +1112,7 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 // --bare turns off every auto-discovery subsystem (see the
                 // field's doc comment and core/bare_mode.zig). The gate reads
                 // ZCODE_SIMPLE, so mirror the flag into the env-equivalent --
-                // which also carries it to any child zcode spawns, the same
-                // way claude-code-main keys off CLAUDE_CODE_SIMPLE.
+                // which also carries it to any child zcode spawns.
                 options.bare = true;
                 _ = setenv("ZCODE_SIMPLE", "1", 1);
             } else if (std.mem.eql(u8, arg, "--no-memory")) {
