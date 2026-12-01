@@ -2152,6 +2152,12 @@ pub const AgentRuntime = struct {
         // the parent would never see it.
         if (self.depth == 0) {
             common.beginNewRequest();
+            // A hook's `continue: false` ends the run it fired in, not every
+            // later one: drop a stale latch so the next prompt is not stopped
+            // before it starts. Root-only, same ownership rule as the cancel
+            // flag -- a sub-agent must not erase a stop the parent has yet to
+            // observe at its own round boundary.
+            hooks_mod.clearStopRequest();
             // hooks-permissions-09: synthesize this turn's `prompt_id`
             // (mirrors `tool_use_id`'s per-call synthesis in agent_tools.zig)
             // so every hook fired anywhere during this turn -- including any
@@ -2339,6 +2345,12 @@ pub const AgentRuntime = struct {
 
         var compaction_applied_any = false;
         var strict_violation_any = false;
+        // A hook's `continue: false` ended the round loop. Not a terminal
+        // reason of its own (the stop is a success, not a failure), but the
+        // downstream stops must not re-label it: a turn the hook cut short
+        // after one tool round did not run out of rounds, and the Stop hook
+        // must not force-continue a run a hook just asked to end.
+        var hook_stop_requested = false;
         // Phase 22 (agent-loop-deep-11): machine-readable terminal reason. Set at
         // each terminal break (USD-cap / structured-output-cap / max-rounds);
         // normal completion leaves the default `.completed`. Returned on the
@@ -2558,6 +2570,30 @@ pub const AgentRuntime = struct {
                     try self.appendHistoryTurn(.assistant, "Interrupted by host.");
                     self.allocator.free(final_text);
                     final_text = try self.allocator.dupe(u8, "Interrupted by host.");
+                    break;
+                }
+                // A hook returned `continue: false`: "Claude stops processing
+                // entirely after the hook runs", with `stopReason` as the
+                // message the user sees. Honored HERE, at the round boundary,
+                // rather than inside one event's handler -- the field is
+                // universal across hook events, and the contract is "no
+                // further model request", not "undo the call that already
+                // ran" (a PostToolUse hook fires after its tool completed).
+                //
+                // Not an error: the hook got exactly what it asked for, so
+                // the turn reports `.completed` and the process exits 0. The
+                // `stopReason` becomes the turn's final text, which is what
+                // puts it in front of the user and in the `--print` envelope.
+                if (hooks_mod.stopRequested()) |stop| {
+                    hook_stop_requested = true;
+                    const message = if (stop.reason.len > 0)
+                        try self.allocator.dupe(u8, stop.reason)
+                    else
+                        try self.allocator.dupe(u8, "Stopped by a hook (continue: false).");
+                    try self.appendHistoryTurn(.assistant, message);
+                    self.allocator.free(final_text);
+                    final_text = message;
+                    emitProgress(reporter, "stopped by hook (continue: false)");
                     break;
                 }
                 // Check if user requested cancellation via Escape key
@@ -4145,7 +4181,18 @@ pub const AgentRuntime = struct {
                     // with no wire id cannot inherit this one's.
                     self.active_wire_call_id = call.id;
                     defer self.active_wire_call_id = "";
-                    var trace = if (agent_tools.isAskUserQuestionTool(effective_call_name))
+                    // permissions#agent-subagents: the four handlers below are
+                    // dispatched here rather than through
+                    // `executeToolCallDispatch`, so they never saw the
+                    // permission gate at all -- an `Agent(<name>)` deny rule,
+                    // a `--disallowedTools` entry and an active agent's own
+                    // policy were all skipped for them. One shared gate ahead
+                    // of the whole branch keeps that from recurring per tool.
+                    // `executeToolCallDispatch` runs the full gate itself, so
+                    // it is deliberately not double-gated.
+                    var trace = if (try self.preDispatchGateFor(effective_call_name, call.args)) |refusal|
+                        refusal
+                    else if (agent_tools.isAskUserQuestionTool(effective_call_name))
                         try self.handleAskUserQuestionToolDispatch(effective_call_name, call.args)
                     else if (agent_tools.isTodoTool(effective_call_name))
                         try self.handleTodoTool(effective_call_name, call.args)
@@ -4410,7 +4457,7 @@ pub const AgentRuntime = struct {
             // turn ended on a model/API error: forcing a continuation would only
             // re-hit the same error (reference query.ts:1267-1306).
             if (self.depth == 0 and self.pending_plan_markdown == null and
-                !api_error_break and
+                !api_error_break and !hook_stop_requested and
                 stop_hook_continuations < max_stop_hook_continuations)
             {
                 const stop_outcome = self.fireLifecycleHook(.{
@@ -4471,8 +4518,8 @@ pub const AgentRuntime = struct {
         // whole reason the cap is not re-derived from the reported round
         // count in the result builders (sdk/headless.mapTerminalReason,
         // `max_turns_is_not_re_derived`).
-        if (rounds >= round_budget or
-            (last_response_requested_tools and model_round_trips >= round_budget))
+        if (!hook_stop_requested and (rounds >= round_budget or
+            (last_response_requested_tools and model_round_trips >= round_budget)))
         {
             // Phase 22 (agent-loop-deep-11): promote the max-rounds stop from an
             // untyped text sentinel to the typed terminal reason. Only mark it
@@ -5303,6 +5350,24 @@ pub const AgentRuntime = struct {
             };
         }
         return null;
+    }
+
+    /// The shared permission gate for the tool calls the round loop
+    /// dispatches through one of its own handlers (`Agent`,
+    /// `AskUserQuestion`, `Todo*`, the mode-control pair) rather than through
+    /// `executeToolCallDispatch`. Returns a finished refusal trace when a
+    /// permission control says no, or null to let the handler run.
+    ///
+    /// A call that goes to `executeToolCallDispatch` is NOT routed here: that
+    /// path runs the whole gate (`agent_tools.executeToolCall`) itself, and
+    /// gating it twice would fire `PermissionRequest`/`PermissionDenied`
+    /// twice and double-prompt an `ask` rule.
+    fn preDispatchGateFor(self: *AgentRuntime, name: []const u8, args: []const u8) !?ToolTrace {
+        if (!agent_tools.isAskUserQuestionTool(name) and
+            !agent_tools.isTodoTool(name) and
+            !agent_tools.isModeControlTool(name) and
+            !agent_tools.isAgentRunTool(name)) return null;
+        return agent_tools.preDispatchPermissionGate(self.buildToolExecContext(), name, args);
     }
 
     fn handleAskUserQuestionToolDispatch(self: *AgentRuntime, name: []const u8, args: []const u8) !ToolTrace {
@@ -9618,6 +9683,79 @@ test "bundled-skills-03/17: an active skill's allowed-tools/disallowed-tools res
         defer write_trace.deinit(alloc);
         try testing.expect(write_trace.executed);
     }
+}
+
+// permissions#agent-subactions: the four tools the round loop dispatches
+// through its own handlers used to skip the permission gate entirely. These
+// tests drive `preDispatchGateFor` -- the exact function the round loop calls
+// ahead of that branch -- so they exercise the production seam, not a
+// classifier.
+test "permissions: an Agent(<name>) deny rule refuses that subagent and only that one" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    try h.runtime.permission_rules.addRule(.deny, .global, "Agent", "bench-blocked", "settings.json", 1, "test");
+
+    // The denied subagent: a refusal trace, never executed, and the reason
+    // names the rule so the model can see WHY rather than guessing.
+    {
+        var refused = (try h.runtime.preDispatchGateFor("Agent", "subagent_type=bench-blocked;prompt=go")).?;
+        defer refused.deinit(alloc);
+        try testing.expect(!refused.executed);
+        try testing.expectEqual(types.ApprovalState.denied, refused.approval_state);
+        try testing.expect(std.mem.indexOf(u8, refused.output, "permission rule") != null);
+    }
+
+    // The other subagent is untouched: a blanket block would satisfy the
+    // denial half while destroying the point of a per-agent rule.
+    try testing.expect(try h.runtime.preDispatchGateFor("Agent", "subagent_type=bench-allowed;prompt=go") == null);
+
+    // Every tool the loop dispatches through its own handler passes the same
+    // gate, so a `deny` rule on one of the others bites too.
+    try h.runtime.permission_rules.addRule(.deny, .global, "TodoWrite", "*", "settings.json", 2, "test");
+    {
+        var todo = (try h.runtime.preDispatchGateFor("TodoWrite", "items=[]")).?;
+        defer todo.deinit(alloc);
+        try testing.expect(!todo.executed);
+    }
+
+    // A tool that goes through `executeToolCallDispatch` is NOT pre-gated
+    // here: that path runs the whole gate itself, and gating twice would
+    // double-fire the permission hooks and double-prompt an `ask` rule.
+    try testing.expect(try h.runtime.preDispatchGateFor("Bash", "command=echo hi") == null);
+}
+
+test "permissions: a bare --disallowedTools Agent refuses an Agent call at dispatch" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Documented as the equivalent of a deny rule: "use the --disallowedTools
+    // CLI flag to disable specific agents". The bare form removes the tool;
+    // the scoped `Agent(<name>)` form is loaded into the rule store instead
+    // and is covered by the test above.
+    alloc.free(h.cfg.disallowed_tools);
+    h.cfg.disallowed_tools = try alloc.dupe(u8, "Agent");
+
+    var refused = (try h.runtime.preDispatchGateFor("Agent", "subagent_type=bench-allowed;prompt=go")).?;
+    defer refused.deinit(alloc);
+    try testing.expect(!refused.executed);
+    try testing.expect(std.mem.indexOf(u8, refused.output, "disallowedTools") != null);
 }
 
 test "config-layout-missed-148: resolveInitialPermissionMode -- explicit CLI reference mode wins over settings.json" {

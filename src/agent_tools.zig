@@ -2043,49 +2043,10 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         return trace;
     }
 
-    if (ctx.permission_rules) |rules| {
-        // Behavior-class precedence (deny-wins, then ask, then allow), not the
-        // legacy latest-matching-rule-wins of match(). A deny rule anywhere beats
-        // an allow rule anywhere. `decided.match` borrows into rules.items.
-        if (decideWithMcpTarget(rules, ctx.cwd, effective_name, mcp_target, args)) |decided| {
-            const matched_rule = decided.match;
-            switch (decided.action) {
-                .deny => {
-                    const output = try formatPermissionRuleReason(ctx.allocator, "denied by permission rule", matched_rule);
-                    firePermissionDeniedHook(ctx, effective_name, args, output);
-                    const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .denied, false, 0, output);
-                    logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
-                    return trace;
-                },
-                .allow => {
-                    return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id);
-                },
-                .ask => {
-                    if (ctx.session_approved_tools.contains(effective_name)) {
-                        return runApprovedToolTrace(ctx, effective_name, args, risk, .session_approved, start, &pre_hook, tool_use_id);
-                    }
-                    {
-                        const req_reason = try formatPermissionRuleReason(ctx.allocator, "permission rule requires approval", matched_rule);
-                        defer ctx.allocator.free(req_reason);
-                        firePermissionRequestHook(ctx, effective_name, args, req_reason);
-                    }
-                    const approval = try promptForPermissionRule(ctx, matched_rule, effective_name, args, risk);
-                    if (approval.state == .session_approved) {
-                        const key = try ctx.allocator.dupe(u8, effective_name);
-                        errdefer ctx.allocator.free(key);
-                        try ctx.session_approved_tools.put(key, {});
-                    }
-                    if (!approval.approved) {
-                        const output = try formatPermissionRuleReason(ctx.allocator, "permission rule requires approval", matched_rule);
-                        firePermissionDeniedHook(ctx, effective_name, args, output);
-                        const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, approval.state, false, 0, output);
-                        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
-                        return trace;
-                    }
-                    return runApprovedToolTrace(ctx, effective_name, args, risk, approval.state, start, &pre_hook, tool_use_id);
-                },
-            }
-        }
+    switch (try permissionRuleGate(ctx, effective_name, args, mcp_target, risk, start)) {
+        .no_rule => {},
+        .authorized => |state| return runApprovedToolTrace(ctx, effective_name, args, risk, state, start, &pre_hook, tool_use_id),
+        .refused => |trace| return trace,
     }
 
     // bash-shell-09: acceptEdits mode auto-allows a fixed set of filesystem bash
@@ -2146,6 +2107,131 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     }
 
     return runApprovedToolTrace(ctx, effective_name, args, risk, approval.state, start, &pre_hook, tool_use_id);
+}
+
+/// What the rule store said about one tool call.
+///
+/// Extracted from `executeToolCall` so the main loop's own pre-dispatch gate
+/// (`preDispatchPermissionGate`) applies the SAME deny/ask/allow decision
+/// instead of a second copy of it that can drift.
+pub const RuleGateVerdict = union(enum) {
+    /// No rule matched -- the caller's normal approval flow decides.
+    no_rule,
+    /// A rule authorized the call; run it recording this approval state.
+    authorized: types.ApprovalState,
+    /// A rule refused the call (or the user declined the prompt an `ask`
+    /// rule forced). The trace is finished and already logged: return it.
+    refused: ToolTrace,
+};
+
+/// The rule-store half of the permission gate: behavior-class precedence
+/// (deny-wins, then ask, then allow), the `PermissionRequest`/
+/// `PermissionDenied` lifecycle hooks around an `ask`, the session-approval
+/// shortcut, and the audit record for a refusal.
+///
+/// `mcp_target` is the canonical `mcp__server__tool` an `mcp_invoke` wrapper
+/// really reaches, or null when there is none.
+fn permissionRuleGate(
+    ctx: ToolExecContext,
+    effective_name: []const u8,
+    args: []const u8,
+    mcp_target: ?[]const u8,
+    risk: types.RiskTier,
+    start: i64,
+) !RuleGateVerdict {
+    const rules = ctx.permission_rules orelse return .no_rule;
+    // `decided.match` borrows into rules.items.
+    const decided = decideWithMcpTarget(rules, ctx.cwd, effective_name, mcp_target, args) orelse return .no_rule;
+    const matched_rule = decided.match;
+    switch (decided.action) {
+        .deny => {
+            const output = try formatPermissionRuleReason(ctx.allocator, "denied by permission rule", matched_rule);
+            firePermissionDeniedHook(ctx, effective_name, args, output);
+            const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .denied, false, 0, output);
+            logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+            return .{ .refused = trace };
+        },
+        .allow => return .{ .authorized = .user_approved },
+        .ask => {
+            if (ctx.session_approved_tools.contains(effective_name)) {
+                return .{ .authorized = .session_approved };
+            }
+            {
+                const req_reason = try formatPermissionRuleReason(ctx.allocator, "permission rule requires approval", matched_rule);
+                defer ctx.allocator.free(req_reason);
+                firePermissionRequestHook(ctx, effective_name, args, req_reason);
+            }
+            const approval = try promptForPermissionRule(ctx, matched_rule, effective_name, args, risk);
+            if (approval.state == .session_approved) {
+                const key = try ctx.allocator.dupe(u8, effective_name);
+                errdefer ctx.allocator.free(key);
+                try ctx.session_approved_tools.put(key, {});
+            }
+            if (!approval.approved) {
+                const output = try formatPermissionRuleReason(ctx.allocator, "permission rule requires approval", matched_rule);
+                firePermissionDeniedHook(ctx, effective_name, args, output);
+                const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, approval.state, false, 0, output);
+                logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+                return .{ .refused = trace };
+            }
+            return .{ .authorized = approval.state };
+        },
+    }
+}
+
+/// The permission gate for a tool call the main loop dispatches through one of
+/// its OWN handlers instead of `executeToolCall`.
+///
+/// Four tools take that shortcut -- `Agent`, `AskUserQuestion`, the `Todo`
+/// pair and the mode-control pair -- because each needs runtime state the
+/// generic dispatcher cannot see (a child runtime, the REPL prompt, the
+/// session snapshot, the mode variable). Taking the shortcut also meant
+/// skipping every permission control at once: an `Agent(<name>)` deny rule,
+/// a `--disallowedTools` entry and an active agent's own `disallowedTools`
+/// were all simply never consulted for them, so a denied subagent spawned and
+/// reported success. Documented (permissions#agent-subagents): "Add these
+/// rules to the `deny` array in your settings or use the `--disallowedTools`
+/// CLI flag to disable specific agents."
+///
+/// Returns a finished, already-logged refusal trace the caller returns as the
+/// call's outcome, or null to proceed to the handler. The decision itself is
+/// `permissionRuleGate`, i.e. the very same code `executeToolCall` runs --
+/// there is no second copy to drift.
+///
+/// Deliberately NOT the whole of `executeToolCall`'s gate: the PreToolUse
+/// hook, the risk-tier prompt and the segmented-Bash evaluator all describe a
+/// call that is about to execute a command, which none of these four do. This
+/// is the seam to widen if that changes.
+pub fn preDispatchPermissionGate(ctx: ToolExecContext, name: []const u8, args: []const u8) !?ToolTrace {
+    const start = clock.nowSeconds();
+    const effective_name = canonicalToolNameForArgs(name, args);
+
+    if (ctx.active_agent) |agent| {
+        if (!agents_mod.allowsTool(&agent, effective_name)) {
+            const output = try std.fmt.allocPrint(ctx.allocator, "tool blocked by active agent policy: {s}", .{agent.name});
+            const trace = try buildToolTrace(ctx.allocator, effective_name, args, .BLOCKED, .blocked, false, 0, output);
+            logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+            return trace;
+        }
+    }
+
+    // A BARE `--disallowedTools Agent` / `--tools` narrowing. A SCOPED entry
+    // (`--disallowedTools "Agent(bench-blocked)"`) is loaded into the rule
+    // store as a real deny rule instead, so the rule gate below answers it.
+    if (isToolBlockedByCliFlags(ctx.cfg, effective_name)) {
+        const output = try ctx.allocator.dupe(u8, "tool blocked for this session by --allowedTools/--disallowedTools/--tools");
+        const trace = try buildToolTrace(ctx.allocator, effective_name, args, .BLOCKED, .blocked, false, 0, output);
+        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+        return trace;
+    }
+
+    const risk = ctx.policy.classifyTool(effective_name, args);
+    switch (try permissionRuleGate(ctx, effective_name, args, null, risk, start)) {
+        // `.authorized` is not "run it here": these handlers are the executor.
+        // A rule that allows the call just means nothing stands in its way.
+        .no_rule, .authorized => return null,
+        .refused => |trace| return trace,
+    }
 }
 
 /// hooks-20: the approval action a PreToolUse hook's stdout JSON dictates.

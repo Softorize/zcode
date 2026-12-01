@@ -558,6 +558,73 @@ pub fn eventObserver() ?EventObserver {
     return event_observer;
 }
 
+// ── the universal `continue: false` stop latch ────────────────────────────
+//
+// `continue` is a hook output field that belongs to EVERY hook event, not to
+// one handler: "If false, Claude stops processing entirely after the hook
+// runs", with "`stopReason` -- message shown to the user when `continue` is
+// false". The field was parsed (`hook_io`), carried on `HookRunResult`, and
+// then read by nobody: a tree-wide grep for `continue_run` outside this file
+// and `hook_io.zig` found zero consumers, so a CI-guard hook could nag but
+// never actually stop the agent.
+//
+// A latch here rather than a check in each event's caller, because `run` is
+// the ONE funnel every hook event of every source passes through. Any loop
+// that is about to ask the model for more work asks `stopRequested()` at its
+// own round boundary; nothing has to be threaded through the dozens of
+// lifecycle call sites, and a new hook event gets the behaviour for free.
+//
+// Statically-backed storage and a mutex, matching
+// `untrusted_hook_warned_*` above: the reason is at most one line of text,
+// background sub-agents fire hooks from their own threads, and a never-freed
+// heap allocation would be indistinguishable from a leak to the debug
+// allocator's leak check.
+const stop_reason_cap = 1024;
+var stop_requested: bool = false;
+var stop_reason_buf: [stop_reason_cap]u8 = undefined;
+var stop_reason_len: usize = 0;
+var stop_lock: std.Io.Mutex = .init;
+
+/// A hook asked for the run to stop. `reason` is the hook's `stopReason`
+/// (or, lacking one, whatever it wrote on stdout), borrowed from static
+/// storage and valid until the next `clearStopRequest`.
+pub const StopRequest = struct { reason: []const u8 };
+
+/// Record `continue: false` from a hook result, whatever event produced it.
+/// First writer wins: the reason the user is shown is the one that actually
+/// stopped the run, not a later hook's.
+fn noteStopRequest(result: HookRunResult) void {
+    if ((result.continue_run orelse true) != false) return;
+    const reason = result.stop_reason orelse result.output;
+    stop_lock.lock(rt.io) catch {};
+    defer stop_lock.unlock(rt.io);
+    if (stop_requested) return;
+    stop_requested = true;
+    const trimmed = std.mem.trim(u8, reason, " \t\r\n");
+    const len = @min(trimmed.len, stop_reason_cap);
+    @memcpy(stop_reason_buf[0..len], trimmed[0..len]);
+    stop_reason_len = len;
+}
+
+/// Has any hook asked the run to stop? Read at a loop's round boundary,
+/// BEFORE the next model request -- `continue: false` is "no further model
+/// request", not "undo the tool call that already ran".
+pub fn stopRequested() ?StopRequest {
+    stop_lock.lock(rt.io) catch {};
+    defer stop_lock.unlock(rt.io);
+    if (!stop_requested) return null;
+    return .{ .reason = stop_reason_buf[0..stop_reason_len] };
+}
+
+/// Drop a recorded stop so the next turn starts clean. Called at the start of
+/// every turn (and by tests), never instead of honoring one.
+pub fn clearStopRequest() void {
+    stop_lock.lock(rt.io) catch {};
+    defer stop_lock.unlock(rt.io);
+    stop_requested = false;
+    stop_reason_len = 0;
+}
+
 /// Outcome of a `TaskCreated` hook gate (swarm-tasks-15). `blocked` is true when
 /// a configured TaskCreated hook returned a blocking error (exit 2 or a
 /// `decision:"block"` stdout); `message` is the owned block reason (empty when
@@ -633,6 +700,9 @@ pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
         .ran = result.ran,
         .blocked = result.blocked,
     });
+    // The one funnel every hook event passes through, hence the one place the
+    // universal `continue: false` contract can be observed for all of them.
+    noteStopRequest(result);
     return result;
 }
 
@@ -2867,6 +2937,63 @@ test "hooks-04: continue false with stopReason is surfaced" {
     try testing.expect(result.ran);
     try testing.expectEqual(@as(?bool, false), result.continue_run);
     try testing.expectEqualStrings("halt", result.stop_reason.?);
+}
+
+test "hooks: continue:false latches a stop request every event funnels into" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    clearStopRequest();
+    defer clearStopRequest();
+    try testing.expect(stopRequested() == null);
+
+    // A plain hook (no `continue` field) latches nothing.
+    {
+        var ok = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"systemMessage\":\"fyi\"}'"}]}]}}
+        );
+        defer ok.deinit(alloc);
+        try testing.expect(stopRequested() == null);
+    }
+
+    // `continue:false` does, with `stopReason` as the message the user sees.
+    {
+        var stopper = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"continue\":false,\"stopReason\":\"LATCH-HALT\"}'"}]}]}}
+        );
+        defer stopper.deinit(alloc);
+        const stop = stopRequested() orelse return error.StopNotLatched;
+        try testing.expectEqualStrings("LATCH-HALT", stop.reason);
+    }
+
+    // First writer wins: the reason shown is the one that stopped the run.
+    {
+        var later = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"continue\":false,\"stopReason\":\"LATCH-LATER\"}'"}]}]}}
+        );
+        defer later.deinit(alloc);
+        try testing.expectEqualStrings("LATCH-HALT", stopRequested().?.reason);
+    }
+
+    clearStopRequest();
+    try testing.expect(stopRequested() == null);
+}
+
+test "hooks: a continue:false hook with no stopReason falls back to its stdout" {
+    clearStopRequest();
+    defer clearStopRequest();
+
+    // Driven through the private recorder rather than a spawned hook: the
+    // point under test is the reason-selection rule, not the dispatch.
+    var out = [_]u8{ 'S', 'T', 'D', 'O', 'U', 'T', '-', 'W', 'H', 'Y', '\n' };
+    noteStopRequest(.{ .ran = true, .blocked = false, .output = &out, .continue_run = false });
+    try testing.expectEqualStrings("STDOUT-WHY", stopRequested().?.reason);
 }
 
 test "hooks-04: additionalContext is carried into the result" {

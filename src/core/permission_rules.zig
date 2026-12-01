@@ -1308,6 +1308,64 @@ fn isBashTool(tool: []const u8) bool {
     return false;
 }
 
+/// Tool names the agent-run gate answers to. `decideForm` folds the CALL name
+/// through `canonicalCallName` before matching, so `AgentRun`/`agent_run`
+/// normally arrive as `Agent`; the aliases are listed anyway because
+/// `contentMatches` is also reachable from `match()` and from callers that
+/// hand over the name the model actually spelled.
+const AGENT_TOOL_NAMES = [_][]const u8{ "Agent", "AgentRun", "agent_run" };
+
+fn isAgentTool(tool: []const u8) bool {
+    for (AGENT_TOOL_NAMES) |name| {
+        if (std.mem.eql(u8, name, tool)) return true;
+    }
+    return false;
+}
+
+/// The subagent type an `Agent` call targets: its `subagent_type` argument,
+/// or the accepted `agent` synonym (`tools/agent.parseArgs` reads exactly
+/// these two, in this order, so the gate and the spawner always judge the
+/// same name).
+fn agentTypeFromArgs(args: []const u8, form: ArgsForm) ?[]const u8 {
+    if (primaryArg(args, "subagent_type", form)) |t| {
+        if (t.len > 0) return t;
+    }
+    if (primaryArg(args, "agent", form)) |t| {
+        if (t.len > 0) return t;
+    }
+    return null;
+}
+
+/// `Agent(<type>)` content, matched against the call's subagent type rather
+/// than against the whole args blob. Documented: "`Agent(my-custom-agent)`
+/// matches a custom subagent named `my-custom-agent`" -- an identity, which
+/// is the same exact-equality rule `Store.isAgentDenied` already applies to
+/// the activation path. The standard `*`/`?` glob is honored too so
+/// `Agent(bench-*)` can cover a family.
+///
+/// Asymmetric in the same direction as the Bash and path branches: a
+/// `deny`/`ask` rule that the identity match does not cover still falls back
+/// to the historical blob match, so no rule that denied something before
+/// stops denying it (`Agent(bench)` keeps covering `bench-allowed`, as a
+/// substring of the payload, which is the fail-closed direction). An `allow`
+/// rule gets NO fallback: it matches the anchored identity and nothing else,
+/// because a widened allow is the one direction a permission gate may never
+/// drift. Before this branch the blob match was the only behaviour in both
+/// directions, so `allow: ["Agent(bench)"]` authorized `bench-allowed` and a
+/// prompt that merely mentioned an agent's name authorized spawning it.
+fn agentContentMatches(action: Action, content: []const u8, args: []const u8, form: ArgsForm) bool {
+    if (agentTypeFromArgs(args, form)) |agent_type| {
+        if (std.mem.eql(u8, content, agent_type)) return true;
+        if (std.mem.indexOfScalar(u8, content, '*') != null or
+            std.mem.indexOfScalar(u8, content, '?') != null)
+        {
+            if (globMatch(content, agent_type)) return true;
+        }
+    }
+    if (action == .allow) return false;
+    return argsMatch(content, args);
+}
+
 /// `WebFetch(domain:...)` -- the only content form `permission_rule_validation`
 /// accepts for WebFetch, and therefore the only one worth interpreting.
 fn isDomainRule(tool: []const u8, content: []const u8) bool {
@@ -1332,6 +1390,7 @@ fn contentMatches(
     }
     if (isFilePatternTool(tool)) return pathContentMatches(action, content, cwd, args, form);
     if (isBashTool(tool)) return bashContentMatches(action, content, args, form);
+    if (isAgentTool(tool)) return agentContentMatches(action, content, args, form);
     // Every other tool keeps the historical text match: its content is free
     // text (`WebSearch(claude ai)`) or an identity (`Task(Explore)`), with no
     // single argument to anchor to.
@@ -2846,6 +2905,72 @@ test "isAgentDenied: global deny Agent(Explore) blocks Explore only" {
     // Exact match only: a prefix/substring of the denied type does not match.
     try testing.expect(!store.isAgentDenied("/repo", "Expl"));
     try testing.expect(!store.isAgentDenied("/repo", "Explorer"));
+}
+
+test "decide: Agent(<type>) matches the call's subagent_type, exactly" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    try store.addRule(.deny, .global, "Agent", "bench-blocked", "settings.json", 1, "test");
+
+    // The denied type is denied.
+    const blocked = store.decide("/repo", "Agent", "subagent_type=bench-blocked;description=x;prompt=go");
+    try testing.expect(blocked != null);
+    try testing.expectEqual(Action.deny, blocked.?.action);
+
+    // A DIFFERENT subagent is untouched -- the whole point of an
+    // `Agent(<name>)` rule is that it discriminates between subagents.
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=bench-allowed;description=x;prompt=go") == null);
+
+    // The legacy call spellings fold onto the same rule.
+    try testing.expect(store.decide("/repo", "AgentRun", "subagent_type=bench-blocked;prompt=go") != null);
+    try testing.expect(store.decide("/repo", "agent_run", "agent=bench-blocked;prompt=go") != null);
+}
+
+test "decide: an Agent deny rule keeps its fail-closed blob fallback" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    // `bench` is not the identity of `bench-allowed`, but it IS a substring of
+    // the payload, and a deny rule must never match less than it used to.
+    try store.addRule(.deny, .global, "Agent", "bench", "settings.json", 1, "test");
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=bench-allowed;prompt=go") != null);
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=bench;prompt=go") != null);
+    // A type that shares nothing with the rule is still untouched.
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=reviewer;prompt=go") == null);
+
+    // An explicit glob covers a family by identity.
+    var globbed = Store.init(testing.allocator);
+    defer globbed.deinit();
+    try globbed.addRule(.deny, .global, "Agent", "bench-*", "settings.json", 1, "test");
+    try testing.expect(globbed.decide("/repo", "Agent", "subagent_type=bench-allowed;prompt=go") != null);
+    try testing.expect(globbed.decide("/repo", "Agent", "subagent_type=other;prompt=go") == null);
+}
+
+test "decide: an Agent allow rule does not cover a different subagent type" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    // The direction that matters for safety: the blob match used to make
+    // `allow: ["Agent(bench)"]` authorize `bench-allowed` too.
+    try store.addRule(.allow, .global, "Agent", "bench", "settings.json", 1, "test");
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=bench-allowed;prompt=go") == null);
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=bench;prompt=go") != null);
+}
+
+test "decide: an Agent allow rule never widens past the exact subagent type" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    try store.addRule(.allow, .global, "Agent", "bench-allowed", "settings.json", 1, "test");
+
+    const allowed = store.decide("/repo", "Agent", "subagent_type=bench-allowed;prompt=go");
+    try testing.expect(allowed != null);
+    try testing.expectEqual(Action.allow, allowed.?.action);
+
+    // No subagent type to anchor to: an allow rule gets no blob fallback, so a
+    // prompt that merely mentions the agent's name cannot authorize the call.
+    try testing.expect(store.decide("/repo", "Agent", "prompt=please run bench-allowed") == null);
 }
 
 test "isAgentDenied: workspace-scoped deny only applies inside the workspace" {
