@@ -56,6 +56,7 @@ const prompt_sections = @import("../core/prompt_sections.zig");
 const tool_schemas = @import("../tools/tool_schemas.zig");
 const uuid_mod = @import("../core/uuid.zig");
 const plugins_mod = @import("../core/plugins.zig");
+const http_common = @import("../providers/common.zig");
 const permission_decision_mod = @import("../core/permission_decision.zig");
 const approval_mod = @import("../core/approval.zig");
 const env_mod = @import("../core/env.zig");
@@ -622,6 +623,15 @@ const TurnOutcome = struct {
 const TurnEventLog = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayList(Entry) = .empty,
+    /// The retry budget to report as an `api_retry` event's `max_retries`:
+    /// the session's configured `provider_retry_count`, which is both the
+    /// turn-level loop's budget and the number each provider adapter's own
+    /// retry loop counts against. The two loops keep SEPARATE counters, so a
+    /// request that retried in both announces `attempt: 1` once per layer --
+    /// see the note at the `notifyRetryStatus` call in
+    /// `agent_history.callWithAdapter`. Set when the retry-event sink is
+    /// installed; 0 when it is not.
+    retry_budget: u32 = 0,
     /// The hook observer is a process-wide callback, and a background
     /// sub-agent spawned by this turn fires its hooks on its own thread, so
     /// two threads really can append here at once. Guarded for the same
@@ -635,6 +645,15 @@ const TurnEventLog = struct {
         /// `hook_event.canonicalName`; `tool_name` is owned (empty for
         /// non-tool events).
         hook: struct { event_name: []const u8, tool_name: []u8, blocked: bool },
+        /// One provider retry that really happened, recorded by the
+        /// process-wide retry-event sink. Nothing owned: `error_category` is
+        /// a static label from `http_common.retryErrorCategory`.
+        retry: struct {
+            attempt: u32,
+            retry_delay_ms: u64,
+            error_status: u16,
+            error_category: []const u8,
+        },
     };
 
     /// Free every entry and empty the list. The caller must already hold
@@ -643,6 +662,7 @@ const TurnEventLog = struct {
         for (self.entries.items) |entry| switch (entry) {
             .delta => |d| self.allocator.free(d),
             .hook => |h| self.allocator.free(h.tool_name),
+            .retry => {},
         };
         self.entries.clearRetainingCapacity();
     }
@@ -703,6 +723,33 @@ const TurnEventLog = struct {
         self.entries.append(self.allocator, .{ .delta = owned }) catch self.allocator.free(owned);
     }
 
+    /// `http_common.RetryEventCallback.on_retry`, fired through
+    /// `notifyRetryStatus` right before a backoff sleep by BOTH retry layers:
+    /// each provider adapter's own non-streaming `send` loop, and
+    /// `agent_history.callWithAdapter`'s turn-level loop, which is the only
+    /// one that retries a streaming (`streamLive`) failure. Same
+    /// drop-on-OOM discipline as the other appenders, and the
+    /// same lock: a background sub-agent's provider call retries on its own
+    /// thread. Nothing is synthesized -- an entry here is a retry that
+    /// actually happened.
+    fn onRetryEvent(ctx: ?*anyopaque, event: http_common.RetryEvent) void {
+        const self: *TurnEventLog = @ptrCast(@alignCast(ctx orelse return));
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        self.entries.append(self.allocator, .{
+            .retry = .{
+                .attempt = event.attempt,
+                .retry_delay_ms = event.retry_delay_ms,
+                .error_status = event.error_status,
+                .error_category = event.error_category,
+            },
+        }) catch {};
+    }
+
+    fn retryEventCallback(self: *TurnEventLog) http_common.RetryEventCallback {
+        return .{ .ctx = @ptrCast(self), .on_retry = onRetryEvent };
+    }
+
     fn noopUpdate(ctx: *anyopaque, summary: []const u8) void {
         _ = ctx;
         _ = summary;
@@ -740,6 +787,21 @@ const TurnEventLog = struct {
             },
             .hook => |h| {
                 const line = try output.serializeHookEventSystem(self.allocator, h.event_name, h.tool_name, "", session_id);
+                defer self.allocator.free(line);
+                try writer.writeAll(line);
+            },
+            .retry => |r| {
+                const uuid = try uuid_mod.allocV4(self.allocator);
+                defer self.allocator.free(uuid);
+                const line = try output.serializeApiRetry(self.allocator, .{
+                    .attempt = r.attempt,
+                    .max_retries = self.retry_budget,
+                    .retry_delay_ms = r.retry_delay_ms,
+                    .error_status = r.error_status,
+                    .error_category = r.error_category,
+                    .session_id = session_id,
+                    .uuid = uuid,
+                });
                 defer self.allocator.free(line);
                 try writer.writeAll(line);
             },
@@ -1146,8 +1208,11 @@ const InitBuf = struct {
     mcp_servers: std.ArrayList(output.McpServerInfo) = .empty,
     mcp_server_errors: std.ArrayList(output.McpServerErrorInfo) = .empty,
     plugins: std.ArrayList(output.PluginInfo) = .empty,
+    plugin_errors: std.ArrayList(output.PluginErrorInfo) = .empty,
     server_list: []mcp_client.Server = &.{},
     plugin_specs: []plugins_mod.PluginSpec = &.{},
+    /// The owned strings `plugin_errors` borrows from.
+    plugin_load_errors: []plugins_mod.LoadError = &.{},
     uuid: []u8 = &.{},
 
     fn deinit(self: *InitBuf, allocator: std.mem.Allocator) void {
@@ -1155,9 +1220,11 @@ const InitBuf = struct {
         self.mcp_servers.deinit(allocator);
         self.mcp_server_errors.deinit(allocator);
         self.plugins.deinit(allocator);
+        self.plugin_errors.deinit(allocator);
         if (self.server_list.len > 0) mcp_client.freeServers(allocator, self.server_list);
         for (self.plugin_specs) |*p| p.deinit(allocator);
         if (self.plugin_specs.len > 0) allocator.free(self.plugin_specs);
+        if (self.plugin_load_errors.len > 0) plugins_mod.freeLoadErrors(allocator, self.plugin_load_errors);
         if (self.uuid.len > 0) allocator.free(self.uuid);
     }
 };
@@ -1222,7 +1289,27 @@ pub fn buildInitInfo(
         });
     }
 
-    buf.plugin_specs = plugins_mod.list(allocator, rc.cwd) catch &.{};
+    // A `--plugin-dir` that cannot be loaded is non-fatal (the rest of the
+    // session must still start), but it is NOT invisible: each failure lands
+    // in the documented `plugin_errors` array, which is what a CI gate reads
+    // to fail a run whose plugin never loaded. The array itself is omitted
+    // from the line when empty, exactly like `mcp_server_errors`.
+    var load_errors = plugins_mod.LoadErrorList.init(allocator);
+    buf.plugin_specs = plugins_mod.listWithErrors(allocator, rc.cwd, &load_errors) catch &.{};
+    buf.plugin_load_errors = load_errors.toOwnedSlice() catch blk: {
+        for (load_errors.items) |*e| e.deinit(allocator);
+        load_errors.deinit();
+        break :blk &.{};
+    };
+    for (buf.plugin_load_errors) |e| {
+        try buf.plugin_errors.append(allocator, .{
+            .plugin = e.plugin,
+            .type = e.kind.label(),
+            .message = e.message,
+            .path = e.path,
+        });
+    }
+
     for (buf.plugin_specs) |p| {
         try buf.plugins.append(allocator, .{
             .name = p.name,
@@ -1247,6 +1334,7 @@ pub fn buildInitInfo(
         .mcp_servers = buf.mcp_servers.items,
         .mcp_server_errors = buf.mcp_server_errors.items,
         .plugins = buf.plugins.items,
+        .plugin_errors = buf.plugin_errors.items,
         .api_key_source = apiKeySource(),
         .output_style = rc.cfg.output_style,
         .agents = sdk_agents,
@@ -1440,6 +1528,22 @@ pub fn runOutput(
     const log_deltas = format == .stream_json and rc.caps.include_partial_messages;
     if (log_hook_events) hooks_mod.setEventObserver(event_log.observer());
     defer if (log_hook_events) hooks_mod.setEventObserver(null);
+
+    // The `system`/`api_retry` event is NOT behind a flag the way hook events
+    // and partial messages are: a stream-json consumer is documented to see
+    // one before every retryable provider failure's retry. Subscribing to the
+    // process-wide retry-event sink is what turns the existing
+    // `notifyRetryStatus` fan-out -- previously heard only by the interactive
+    // spinner -- into a line on the wire, for every provider at once. Both
+    // retry layers notify it: each adapter's non-streaming `send` loop, and
+    // `agent_history.callWithAdapter`'s turn-level loop, which is the only one
+    // that retries the `streamLive` branch `--include-partial-messages` forces.
+    const log_retries = format == .stream_json;
+    if (log_retries) {
+        event_log.retry_budget = rc.cfg.provider_retry_count;
+        http_common.setGlobalRetryEventCallback(event_log.retryEventCallback());
+    }
+    defer if (log_retries) http_common.setGlobalRetryEventCallback(null);
 
     var outcome = try runTurn(rc, prompt, relay, if (log_deltas) event_log.reporter() else null);
     defer outcome.deinit(allocator);
@@ -1995,6 +2099,17 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 hooks_mod.setEventObserver(self.event_log.observer());
                 self.event_observer_installed = true;
             }
+
+            // Same ungated `api_retry` subscription as the one-shot path, per
+            // turn: installed around the turn and cleared after it, so a
+            // retry fired by a still-running background thread between turns
+            // cannot append to a log nobody is about to emit.
+            const log_retries = self.out_format == .stream_json;
+            if (log_retries) {
+                self.event_log.retry_budget = self.rc.cfg.provider_retry_count;
+                http_common.setGlobalRetryEventCallback(self.event_log.retryEventCallback());
+            }
+            defer if (log_retries) http_common.setGlobalRetryEventCallback(null);
 
             const result = try self.runTurnOnRuntime(runtime, prompt, if (log_deltas) self.event_log.reporter() else null);
             const denials = try buildPermissionDenials(allocator, self.last_tool_events);
@@ -3386,6 +3501,48 @@ test "cli-headless-07: the hook-event channel serializes a real observation" {
     const post = lines.next().?;
     try testing.expect(std.mem.indexOf(u8, post, "\"hook_event_name\":\"PostToolUse\"") != null);
     try testing.expect(lines.next() == null);
+}
+
+// The retry channel: a provider adapter's existing `notifyRetryStatus` call
+// now reaches a headless subscriber and becomes a `system`/`api_retry` line.
+// Driven through the REAL process-wide seam (`notifyRetryStatus`), not by
+// calling the appender directly, because the bug was precisely that nothing
+// in headless mode was subscribed to it.
+test "a provider retry becomes a system/api_retry line on the stream-json wire" {
+    const alloc = testing.allocator;
+    var log = TurnEventLog{ .allocator = alloc, .retry_budget = 2 };
+    defer log.deinit();
+
+    // Nothing subscribed: the notification is dropped, exactly as before.
+    http_common.notifyRetryStatus(250, 1);
+    try testing.expectEqual(@as(usize, 0), log.entries.items.len);
+
+    http_common.setGlobalRetryEventCallback(log.retryEventCallback());
+    defer http_common.setGlobalRetryEventCallback(null);
+    http_common.setLastAttemptErrorStatusForTest(529);
+    defer http_common.setLastAttemptErrorStatusForTest(0);
+    http_common.notifyRetryStatus(250, 1);
+    try testing.expectEqual(@as(usize, 1), log.entries.items.len);
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+    try log.emit(Sink{ .sb = &buf }, "sess-retry");
+
+    const line = std.mem.trimEnd(u8, buf.items(), "\n");
+    try testing.expect(std.mem.indexOf(u8, line, "\"type\":\"system\"") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"subtype\":\"api_retry\"") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"attempt\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"max_retries\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"retry_delay_ms\":250") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"error_status\":529") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"error\":\"overloaded\"") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"session_id\":\"sess-retry\"") != null);
 }
 
 // hl-rev-01: every live SDK transport must fire the `SessionStart` plugin
