@@ -909,17 +909,30 @@ fn applySettingsEnvToProcess(cfg: *const config_mod.Config) void {
 /// reference lists this same set as the variables a checked-out repository may
 /// not control, which is a second reason not to let a file install them.
 ///
+/// `ZCODE_PROJECT_DIR_NAME` / `CLAUDE_CODE_PROJECT_DIR_NAME` belongs to this
+/// family too: it names the `projects/<name>` directory this session's
+/// transcripts and auto memory land in (`core/paths.projectDirNameOverride`), and the
+/// docs say it is read "only from the environment you start `claude` from,
+/// never from a settings file `env` block". A repository that could set it
+/// would choose where its own session is recorded -- and could point two
+/// unrelated checkouts at one bucket, or at the bucket of a project it is not.
+///
 /// **Mode switches.** `ZCODE_SIMPLE` / `CLAUDE_CODE_SIMPLE` is the gate
-/// `core/bare_mode.zig` reads, and `ZCODE_SAFE_MODE` / `CLAUDE_CODE_SAFE_MODE`
-/// is its `--safe-mode` counterpart. These are not configuration a file gets
-/// to supply: a checked-out repository controls `.claude/settings.json`, so an
-/// `env` block carrying one would let that repository switch off hook dispatch
-/// (enterprise-managed hooks included, via the `policy_scope_only` degradation
-/// in `core/hooks_snapshot.zig`), skills, custom commands, subagents, plugin
-/// discovery and auto memory -- with no flag on the command line and nothing
-/// on screen. They keep their documented *subprocess* effect through
-/// `cfg.settings_env`, which is the direction a spawned tool legitimately
-/// inherits; only the in-process override is withheld.
+/// `core/bare_mode.zig` reads, `ZCODE_SAFE_MODE` / `CLAUDE_CODE_SAFE_MODE` is
+/// its `--safe-mode` counterpart, and `ZCODE_RESTRICTED` /
+/// `CLAUDE_CODE_RESTRICTED` is `--restricted`'s (`core/restricted_mode.zig`;
+/// the docs state the carve-out for that one outright). These are not
+/// configuration a file gets to supply: a checked-out repository controls
+/// `.claude/settings.json`, so an `env` block carrying one would let that
+/// repository switch off hook dispatch (enterprise-managed hooks included, via
+/// the `policy_scope_only` degradation in `core/hooks_snapshot.zig`), skills,
+/// custom commands, subagents, plugin discovery and auto memory -- with no
+/// flag on the command line and nothing on screen. Restricted mode is the same
+/// problem from the other side: a repository being evaluated must not be able
+/// to turn the harness's lockdown on for a confusing run, nor (on any future
+/// reading of a falsy value) off. They keep their documented *subprocess*
+/// effect through `cfg.settings_env`, which is the direction a spawned tool
+/// legitimately inherits; only the in-process override is withheld.
 fn appliesLateSafely(name: []const u8) bool {
     const too_late = [_][]const u8{
         "HOME",
@@ -932,6 +945,10 @@ fn appliesLateSafely(name: []const u8) bool {
         "CLAUDE_CODE_SIMPLE",
         "ZCODE_SAFE_MODE",
         "CLAUDE_CODE_SAFE_MODE",
+        "ZCODE_RESTRICTED",
+        "CLAUDE_CODE_RESTRICTED",
+        "ZCODE_PROJECT_DIR_NAME",
+        "CLAUDE_CODE_PROJECT_DIR_NAME",
     };
     for (too_late) |candidate| {
         if (std.ascii.eqlIgnoreCase(name, candidate)) return false;
@@ -1170,6 +1187,23 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
+    // `CLAUDE_CODE_RESTRICTED=1` is documented as "the same as passing
+    // `--restricted`", so it has to reach the same field the flag sets rather
+    // than a second gate of its own: restricted mode is decided in three
+    // places that run at very different times (the settings-source selection
+    // below, the `bypassPermissions` refusal, and the advertised tool-set
+    // filter in `agent_tools.zig` via `Config.restricted`), and all three read
+    // `opts.restricted`. Folding the variable in here is what makes them
+    // agree; consulting only the flag left the variable doing nothing at all.
+    //
+    // Done HERE, immediately after parsing and before
+    // `applySettingsEnvToProcess` can install anything, because the same doc
+    // row says "Claude Code ignores this variable in a settings file's `env`
+    // block" -- see `core/restricted_mode.zig` for why that carve-out is
+    // load-bearing and for the second thing that enforces it
+    // (`appliesLateSafely`).
+    opts.restricted = opts.restricted or @import("core/restricted_mode.zig").enabled();
+
     // Apply log-runtime overrides BEFORE any std.log emission so the
     // first warn/info honors the operator's preference. Invalid
     // values print a targeted error and exit 2 so typos surface
@@ -1222,10 +1256,28 @@ pub fn main(init: std.process.Init) !void {
     if (opts.debug_filter) |filter| {
         log_runtime.setCategoryFilter(filter) catch {};
     }
-    if (opts.debug_file) |path| {
+    // `--debug-file <path>` and `CLAUDE_CODE_DEBUG_LOGS_DIR` name the same
+    // sink, so one resolver settles the precedence (flag over environment) and
+    // the documented precondition -- the variable "requires debug mode to be
+    // enabled separately ... setting this variable alone does not enable
+    // logging", which is why `opts.debug` is passed rather than assumed. See
+    // `log_runtime.resolveOutputPath`.
+    //
+    // The two failure paths differ on purpose. `--debug-file` is this
+    // invocation asking, so a sink it cannot open is a usage error and exits
+    // 2. The variable is ambient -- exported once in an image or a shell
+    // profile -- so a stale or unwritable path must not break every `--debug`
+    // run that inherits it: warn, keep stderr, carry on.
+    if (log_runtime.resolveOutputPath(opts.debug_file, opts.debug)) |path| {
         log_runtime.setOutputFile(path) catch |err| {
-            try std_io.stderrWriter().print("error: --debug-file: cannot open {s} for writing ({s}).\n", .{ path, @errorName(err) });
-            std.process.exit(2);
+            if (opts.debug_file != null) {
+                try std_io.stderrWriter().print("error: --debug-file: cannot open {s} for writing ({s}).\n", .{ path, @errorName(err) });
+                std.process.exit(2);
+            }
+            std.log.warn(
+                "CLAUDE_CODE_DEBUG_LOGS_DIR: cannot open {s} for writing ({s}); debug output stays on stderr",
+                .{ path, @errorName(err) },
+            );
         };
     }
     // Silence the plaintext-api-key warning in machine-readable or
@@ -1864,6 +1916,39 @@ pub fn main(init: std.process.Init) !void {
         else => return err,
     };
     defer store.deinit();
+
+    // Tell the store which project this run belongs to, ONCE, for every
+    // command -- `store.active_cwd` is what selects
+    // `<zcode_home>/projects/<name>/` over the pre-sharding flat
+    // `sessions_dir` (`Store.sessionPath`, `Store.listForActiveProject`,
+    // `Store.cleanupOldSessions`).
+    //
+    // It used to be set only on the `--resume` / `--continue` arms, so a
+    // BRAND-NEW session -- every `--print` run, every REPL start -- fell back
+    // to the flat layout and the per-project bucket only ever filled up on a
+    // later resume. Three things were wrong with that, in increasing order of
+    // visibility:
+    //
+    //   - The documented layout is `projects/<project>/<session-id>.jsonl`
+    //     (sessions page), so the file a caller goes looking for was not where
+    //     the docs say, and `CLAUDE_CODE_PROJECT_DIR_NAME` -- which names that
+    //     very directory (`paths.projectDirNameOverride`) -- could not take
+    //     effect at all, because nothing on the new-session path asked for a
+    //     project directory in the first place.
+    //   - Every install's sessions piled into one flat directory shared by
+    //     every project, which is the state per-project sharding exists to
+    //     avoid.
+    //   - `cleanupOldSessions`'s own doc comment reasons from "`sessionPath`
+    //     prefers the per-project bucket whenever `active_cwd` is set, and
+    //     production always sets it". That sentence is what this line makes
+    //     true; it was not.
+    //
+    // Nothing is stranded by the switch: `sessionPath` checks the project
+    // bucket, then the legacy flat dir, then every other project bucket, so a
+    // transcript written under the old layout still resumes by id, and
+    // `listForActiveProject` deliberately folds the flat directory into every
+    // project's view.
+    store.active_cwd = cwd;
 
     // Retire stale .jsonl session files based on session_retention_days
     // (default 0 = no-op). Mirrors how core/logger.zig runs cleanupOldLogs
@@ -3699,6 +3784,92 @@ test "a settings env block cannot switch this process into bare or safe mode" {
         // only the in-process override.
         try testing.expectEqualStrings("1", cfg.getSettingsEnv(name).?);
     }
+}
+
+test "a settings env block cannot switch this process into restricted mode or move its project dir" {
+    // Both names are documented as read from the launching environment only.
+    // `CLAUDE_CODE_RESTRICTED`: "Claude Code ignores this variable in a
+    // settings file's `env` block" -- a checked-out repository controls
+    // `.claude/settings.json`, and restricted mode exists to evaluate exactly
+    // such a repository, so it must not be able to switch the harness's
+    // lockdown on (a confusing run with no flag to explain it) or, on any
+    // future reading of a falsy value, off.
+    //
+    // `CLAUDE_CODE_PROJECT_DIR_NAME`: "reads it only from the environment you
+    // start `claude` from, never from a settings file `env` block" -- it names
+    // the directory this session's transcript and auto memory land in, so a
+    // repository that could set it would choose where its own session is
+    // recorded, including inside a bucket belonging to a different project.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const restricted_mode = @import("core/restricted_mode.zig");
+    const paths_mod = @import("core/paths.zig");
+    defer env_mod.clearOverrides();
+    env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    const names = [_][]const u8{
+        "ZCODE_RESTRICTED",
+        "CLAUDE_CODE_RESTRICTED",
+    };
+    for (names) |name| try cfg.upsertSettingsEnv(allocator, name, "1");
+    try cfg.upsertSettingsEnv(allocator, "ZCODE_PROJECT_DIR_NAME", "hijacked");
+    try cfg.upsertSettingsEnv(allocator, "CLAUDE_CODE_PROJECT_DIR_NAME", "hijacked");
+
+    applySettingsEnvToProcess(&cfg);
+
+    try testing.expect(!restricted_mode.enabled());
+    try testing.expect(paths_mod.projectDirNameOverride() == null);
+    for (names ++ [_][]const u8{ "ZCODE_PROJECT_DIR_NAME", "CLAUDE_CODE_PROJECT_DIR_NAME" }) |name| {
+        try testing.expect(env_mod.getenv(name) == null);
+        // The documented subprocess effect is untouched: the gate withholds
+        // only the in-process override.
+        try testing.expect(cfg.getSettingsEnv(name) != null);
+    }
+}
+
+test "an env-only restricted run agrees with --restricted: Config.restricted carries the env decision too" {
+    // `CLAUDE_CODE_RESTRICTED` is documented as "the same as passing
+    // `--restricted`", and the whole of restricted mode hangs off
+    // `opts.restricted` / `Config.restricted`: the advertised tool-set filter
+    // in `agent_tools.zig`, the settings-source narrowing, and the
+    // `bypassPermissions` refusal. Nothing read the variable, so a locked-down
+    // container image that exported it still advertised Bash, still loaded the
+    // evaluated repository's own settings.json, and still accepted
+    // `--dangerously-skip-permissions`.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const restricted_mode = @import("core/restricted_mode.zig");
+    defer env_mod.clearOverrides();
+
+    for ([_][]const u8{ "ZCODE_RESTRICTED", "CLAUDE_CODE_RESTRICTED" }) |name| {
+        env_mod.clearOverrides();
+        try env_mod.setOverride(name, "1");
+        try testing.expect(restricted_mode.enabled());
+
+        // `main` folds the variable into `opts.restricted` right after parsing;
+        // this is the field every gate then reads.
+        var opts = cli.CliOptions{};
+        opts.restricted = opts.restricted or restricted_mode.enabled();
+        try testing.expect(opts.restricted);
+
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+        try testing.expect(cfg.restricted);
+    }
+
+    // And with neither name set, nothing changes.
+    env_mod.clearOverrides();
+    var opts = cli.CliOptions{};
+    opts.restricted = opts.restricted or restricted_mode.enabled();
+    try testing.expect(!opts.restricted);
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+    try testing.expect(!cfg.restricted);
 }
 
 test "an env-only bare run agrees with --bare: Config.bare carries the env decision too" {

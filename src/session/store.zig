@@ -2175,6 +2175,15 @@ pub const Store = struct {
     /// about to write into it call `paths.ensureDir` on the result (or its
     /// dirname) themselves.
     fn projectDirForCwd(self: *Store, cwd: []const u8) ![]u8 {
+        // `CLAUDE_CODE_PROJECT_DIR_NAME` names this directory outright, so
+        // neither the path-derived slug nor the worktree-root resolution that
+        // feeds it is consulted: the whole point of the variable is that the
+        // launcher, not the checkout's location, decides where the run is
+        // recorded. See `paths.projectDirNameOverride`.
+        if (paths.projectDirNameOverride()) |name| {
+            return std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects", name });
+        }
+
         const resolved = self.resolveWorktreeRoot(cwd);
         defer if (resolved) |r| self.allocator.free(r);
         const effective = resolved orelse cwd;
@@ -4327,6 +4336,60 @@ test "appendTurn with active_cwd set lands under zcode_home/projects/<slug>" {
     const resolved = try store.sessionPath("sess-sharded");
     defer testing.allocator.free(resolved);
     try testing.expectEqualStrings(expected_path, resolved);
+}
+
+test "CLAUDE_CODE_PROJECT_DIR_NAME names the transcript's project directory" {
+    // The documented variable "choose[s] the projects/ directory name Claude
+    // Code stores that session's transcripts and auto memory under, in place
+    // of one derived from the working directory path". The regression: nothing
+    // read it, so the derived slug was used unconditionally and a per-job or
+    // per-tenant runner had to reconstruct the sanitisation from outside to
+    // find its own transcript.
+    const env = @import("../core/env.zig");
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try env.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", "bench-tenant");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+
+    try store.appendTurn("sess-named", .user, "hi", "");
+
+    const expected_path = try std.fs.path.join(
+        testing.allocator,
+        &.{ root, "projects", "bench-tenant", "sess-named.jsonl" },
+    );
+    defer testing.allocator.free(expected_path);
+    try std.Io.Dir.cwd().access(rt.io, expected_path, .{});
+
+    // The derived slug is not ALSO written -- the variable replaces it.
+    const slug = try paths.projectSlug(testing.allocator, root);
+    defer testing.allocator.free(slug);
+    const slug_path = try std.fs.path.join(testing.allocator, &.{ root, "projects", slug, "sess-named.jsonl" });
+    defer testing.allocator.free(slug_path);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, slug_path, .{}));
+
+    // And the name is where `sessionPath` resolves, so a resume finds it.
+    const resolved = try store.sessionPath("sess-named");
+    defer testing.allocator.free(resolved);
+    try testing.expectEqualStrings(expected_path, resolved);
+
+    // An unusable value falls back to the derived slug rather than escaping
+    // the projects/ tree -- see `paths.projectDirNameOverride`.
+    try env.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", "../escape");
+    const fallback = try store.projectDirForCwd(root);
+    defer testing.allocator.free(fallback);
+    const expected_fallback = try std.fs.path.join(testing.allocator, &.{ root, "projects", slug });
+    defer testing.allocator.free(expected_fallback);
+    try testing.expectEqualStrings(expected_fallback, fallback);
 }
 
 test "two different cwds shard into two distinct project directories" {

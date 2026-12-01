@@ -83,6 +83,38 @@ pub fn setOutputFile(path: []const u8) !void {
     output_fd = file.handle;
 }
 
+/// `CLAUDE_CODE_DEBUG_LOGS_DIR`: the environment's way of naming the same sink
+/// `--debug-file` names.
+///
+/// Documented as "override the debug log file path. Despite the name, this is
+/// a file path, not a directory. Requires debug mode to be enabled separately
+/// via `--debug`, `/debug`, or the `DEBUG` environment variable: setting this
+/// variable alone does not enable logging." Both halves are honoured here:
+/// `debug_enabled` is the precondition the caller passes, and a `null` result
+/// means "leave the sink alone" rather than "write nothing".
+///
+/// `flag_path` wins when both are given. The flag is one invocation speaking;
+/// the variable is ambient, typically exported once in a container image or a
+/// shell profile so a whole fleet collects debug output to a known path without
+/// its command lines changing. An explicit `--debug-file` on top of that is the
+/// operator overriding their own default for this run.
+///
+/// Returns a borrowed slice: either `flag_path` itself or a value owned by
+/// `core/env.zig`'s override map / the process environment, both of which
+/// outlive the process's logging. A whitespace-only value reads as unset, so
+/// `CLAUDE_CODE_DEBUG_LOGS_DIR=` in a profile does not try to create a file
+/// called "".
+pub fn resolveOutputPath(flag_path: ?[]const u8, debug_enabled: bool) ?[]const u8 {
+    if (flag_path) |p| return p;
+    if (!debug_enabled) return null;
+    const env = @import("env.zig");
+    const raw = env.getenv("ZCODE_DEBUG_LOGS_DIR") orelse
+        env.getenv("CLAUDE_CODE_DEBUG_LOGS_DIR") orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return trimmed;
+}
+
 /// Parse a user-supplied log level. Rejects unknown values explicitly
 /// so the operator sees the error at startup rather than silently
 /// getting default behavior.
@@ -294,6 +326,55 @@ test "cli-flags-14: exclude wins over include when a category appears in both" {
     // entry "api" means this is include-mode, so an unlisted category is
     // denied just like the plain include-filter test above.
     try testing.expect(!debugCategoryAllowed("api,!api", "hooks"));
+}
+
+test "CLAUDE_CODE_DEBUG_LOGS_DIR moves the sink only once debug mode is on" {
+    const env = @import("env.zig");
+    defer env.clearOverrides();
+
+    // The documented precondition, stated twice in the same row: the variable
+    // "requires debug mode to be enabled separately via --debug, /debug, or
+    // the DEBUG environment variable: setting this variable alone does not
+    // enable logging." So a bare run must leave the sink alone -- a null
+    // result, not a path.
+    env.clearOverrides();
+    try env.setOverride("CLAUDE_CODE_DEBUG_LOGS_DIR", "/tmp/zcode-debug-logs-test.log");
+    try testing.expect(resolveOutputPath(null, false) == null);
+
+    // With debug mode on it names the sink. The regression: nothing read the
+    // variable at all, so `--debug` wrote to stderr and the named path was
+    // never created.
+    try testing.expectEqualStrings(
+        "/tmp/zcode-debug-logs-test.log",
+        resolveOutputPath(null, true).?,
+    );
+
+    // The zcode-spelled alias works the same way and wins, per
+    // `core/env.zig`'s dual-name convention.
+    try env.setOverride("ZCODE_DEBUG_LOGS_DIR", "/tmp/zcode-own-name.log");
+    try testing.expectEqualStrings("/tmp/zcode-own-name.log", resolveOutputPath(null, true).?);
+}
+
+test "--debug-file outranks the environment, and an empty value is not a path" {
+    const env = @import("env.zig");
+    defer env.clearOverrides();
+
+    // The flag is this one invocation speaking; the variable is ambient,
+    // exported once in an image or a shell profile. An explicit --debug-file
+    // on top of it is the operator overriding their own default for this run.
+    env.clearOverrides();
+    try env.setOverride("CLAUDE_CODE_DEBUG_LOGS_DIR", "/tmp/zcode-from-env.log");
+    try testing.expectEqualStrings("/tmp/zcode-flag.log", resolveOutputPath("/tmp/zcode-flag.log", true).?);
+
+    // The flag also needs no debug-mode precondition: `--debug-file` implies
+    // `--debug` in the parser, and a caller that passes a path means it.
+    try testing.expectEqualStrings("/tmp/zcode-flag.log", resolveOutputPath("/tmp/zcode-flag.log", false).?);
+
+    // `CLAUDE_CODE_DEBUG_LOGS_DIR=` in a profile must not try to create a
+    // file called "".
+    env.clearOverrides();
+    try env.setOverride("CLAUDE_CODE_DEBUG_LOGS_DIR", "   ");
+    try testing.expect(resolveOutputPath(null, true) == null);
 }
 
 test "cli-flags-14: setCategoryFilter installs a filter that debugCategoryAllowed then honors" {
