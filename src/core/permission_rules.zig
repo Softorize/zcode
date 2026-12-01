@@ -381,6 +381,7 @@ pub const Store = struct {
         // MCP rule: keep the whole name as the tool, no args split. An MCP
         // tool id has no `Tool(content)` shape, so it bypasses the grammar.
         if (std.mem.startsWith(u8, trimmed, "mcp__")) {
+            noteDeadRule(action, trimmed, "", trimmed, source_label);
             try self.addRuleFlagged(action, scope, trimmed, "", source_path, 0, source_label, ephemeral);
             return;
         }
@@ -394,6 +395,7 @@ pub const Store = struct {
         // silently did nothing. It also skipped tool-alias canonicalization.
         var value = try permission_rule_string.parse(self.allocator, trimmed);
         defer value.deinit(self.allocator);
+        noteDeadRule(action, value.tool_name, value.rule_content orelse "", trimmed, source_label);
         try self.addRuleFlagged(
             action,
             scope,
@@ -861,7 +863,7 @@ pub const Store = struct {
             for (self.rules.items, 0..) |*rule, index| {
                 if (rule.action != want) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
-                if (!toolMatches(rule.tool, "Skill")) continue;
+                if (!toolMatches(rule.action, rule.tool, "Skill")) continue;
                 if (!skillContentMatches(rule.args_contains, skill_name)) continue;
                 return .{ .action = want, .match = .{ .index = index, .rule = rule } };
             }
@@ -1209,7 +1211,7 @@ fn inList(list: []const []const u8, tool: []const u8) bool {
 /// `deny: ["Read(secret/**)"]` plus `allow: ["Write"]` let `Write` create
 /// `secret/leak.txt`.
 fn ruleToolCovers(rule: *const Rule, tool: []const u8) bool {
-    if (toolMatches(rule.tool, tool)) return true;
+    if (toolMatches(rule.action, rule.tool, tool)) return true;
     if (rule.args_contains.len == 0) return false;
     if (std.mem.eql(u8, rule.tool, "Edit")) return inList(&EDIT_FAMILY_CALLS, tool);
     if (std.mem.eql(u8, rule.tool, "Read")) {
@@ -1243,23 +1245,127 @@ fn parseScope(raw: []const u8) !ScopeSpec {
     return error.InvalidPermissionRule;
 }
 
-fn toolMatches(pattern: []const u8, tool: []const u8) bool {
-    if (std.mem.eql(u8, pattern, "*") or std.mem.eql(u8, pattern, tool)) return true;
+/// True when `pattern`, in the TOOL position of an ALLOW rule, is the
+/// documented "unanchored glob" that is "skipped and doesn't auto-approve
+/// anything" -- `"*"`, `"B*"`, `"mcp__*"`.
+///
+/// Anchored means the one shape an allow rule may glob: a literal
+/// `mcp__<server>__` prefix with a glob-free server segment, "so the rule
+/// names a specific server you configured", and the wildcard confined to the
+/// tool segment (`mcp__puppeteer__*`, `mcp__github__get_*`). A pattern with no
+/// wildcard at all is not a glob and is never skipped, which is what keeps the
+/// documented server-level form `mcp__puppeteer` working as an allow rule.
+///
+/// Public so the loader can say in the log that it stored a rule the gate will
+/// never honour, rather than leaving an operator to infer it from a prompt.
+pub fn isUnanchoredAllowGlob(pattern: []const u8) bool {
+    if (std.mem.indexOfAny(u8, pattern, "*?") == null) return false;
+    const info = mcp_name.mcpInfoFromString(pattern) orelse return true;
+    if (info.tool == null) return true;
+    return std.mem.indexOfAny(u8, info.server, "*?") != null;
+}
 
-    // MCP server-level / glob matching: a rule whose tool is `mcp__server`
-    // (server-level, no tool component) or `mcp__server__*` matches every tool
-    // from that server. Guard behind "both parse as MCP" so a plain `Bash` rule
-    // never matches an `mcp__server__tool` tool. Mirrors the reference
-    // `toolMatchesRule` MCP branch (permissions.ts:238-269). zcode uses the
-    // canonical `mcp__server__tool` scheme (see core/mcp_name.zig), not `mcp::`.
-    const pattern_info = mcp_name.mcpInfoFromString(pattern) orelse return false;
-    const tool_info = mcp_name.mcpInfoFromString(tool) orelse return false;
-    if (!std.mem.eql(u8, pattern_info.server, tool_info.server)) return false;
-    // `mcp__server` parses to tool == null; `mcp__server__*` parses to tool == "*".
-    // Both forms match all of the server's tools.
-    if (pattern_info.tool) |pt| {
-        return std.mem.eql(u8, pt, "*");
+/// Log a rule the grammar stores but the gate will never honour.
+///
+/// The two documented cases: an unanchored allow glob in the tool position,
+/// and a parameter rule naming a tool's primary content field (documented as
+/// "Claude Code ignores it and emits a startup warning").
+///
+/// Such a rule is still STORED -- `/permissions` has to be able to show an
+/// operator the entry that is really in their settings file, and dropping it
+/// would make the two disagree. But it decides nothing, so say so at load time
+/// rather than leaving an operator to infer a dead rule from a prompt that
+/// keeps reappearing, or -- worse, for the deny case -- from the absence of
+/// one.
+fn noteDeadRule(
+    action: Action,
+    tool_pattern: []const u8,
+    content: []const u8,
+    rule_str: []const u8,
+    source_label: []const u8,
+) void {
+    if (action == .allow and isUnanchoredAllowGlob(tool_pattern)) {
+        std.log.debug(
+            "permission_rules: allow rule '{s}' ({s}) has an unanchored tool-name glob and auto-approves nothing",
+            .{ rule_str, source_label },
+        );
+        return;
     }
+    if (action != .allow and content.len > 0) {
+        if (std.mem.indexOfScalar(u8, content, ':')) |colon| {
+            const name = std.mem.trim(u8, content[0..colon], " \t");
+            if (isParamName(name) and isPrimaryContentParam(tool_pattern, name)) {
+                std.log.debug(
+                    "permission_rules: {s} rule '{s}' ({s}) names a primary content field, which a parameter rule cannot match; use the tool's own specifier instead",
+                    .{ action.toString(), rule_str, source_label },
+                );
+            }
+        }
+    }
+}
+
+/// Does a rule whose TOOL position holds `pattern` govern a call to `tool`?
+///
+/// The documented grammar is asymmetric by action (permissions, "Tool name
+/// wildcards"), so this takes the rule's action rather than guessing:
+///
+///   * "Deny and ask rules also accept glob patterns in the tool-name
+///     position. The pattern must match the full tool name: `"*"` matches
+///     every tool, and `"mcp__*"` matches every MCP tool across all servers."
+///   * "Allow rules accept tool-name globs only after a literal
+///     `mcp__<server>__` prefix. The server segment must be glob-free so the
+///     rule names a specific server you configured. `mcp__puppeteer__*`
+///     matches every tool from the `puppeteer` server, and
+///     `mcp__github__get_*` matches its `get_` tools. An unanchored allow
+///     glob such as `"*"`, `"B*"`, or `"mcp__*"` is skipped and doesn't
+///     auto-approve anything."
+///
+/// The asymmetry is the whole point of the function, and it is the FAIL-OPEN
+/// direction that forced it: `allow: ["*"]` used to be a blanket grant, so a
+/// typo or an over-broad entry in somebody's settings file silently approved
+/// every call in an unattended run. A glob in a deny/ask rule errs the other
+/// way, so those keep -- and only now actually get -- full glob matching.
+///
+/// Glob-free patterns are unchanged for every action: an exact tool name, and
+/// the documented MCP server-level form ("`mcp__puppeteer` matches any tool
+/// provided by the `puppeteer` server"), which carries no wildcard and so is
+/// not an unanchored glob.
+fn toolMatches(action: Action, pattern: []const u8, tool: []const u8) bool {
+    if (std.mem.eql(u8, pattern, tool)) return true;
+
+    const pattern_is_glob = std.mem.indexOfAny(u8, pattern, "*?") != null;
+
+    // MCP matching: a rule whose tool is `mcp__server` (server-level, no tool
+    // component) or `mcp__server__<glob>` matches that server's tools. Guard
+    // behind "both parse as MCP" so a plain `Bash` rule never matches an
+    // `mcp__server__tool` tool. zcode uses the canonical `mcp__server__tool`
+    // scheme (see core/mcp_name.zig), not `mcp::`.
+    const pattern_info = mcp_name.mcpInfoFromString(pattern);
+    const tool_info = mcp_name.mcpInfoFromString(tool);
+
+    if (action == .allow) {
+        if (isUnanchoredAllowGlob(pattern)) return false;
+        const p = pattern_info orelse return false;
+        const t = tool_info orelse return false;
+        if (!std.mem.eql(u8, p.server, t.server)) return false;
+        const pt = p.tool orelse return true; // `mcp__server`: all its tools.
+        if (!pattern_is_glob) return false; // exact name; already compared above.
+        return globMatch(pt, t.tool orelse return false);
+    }
+
+    // deny / ask: "the pattern must match the full tool name", which covers
+    // `*`, `B*` and `mcp__*` in one line.
+    if (pattern_is_glob and globMatch(pattern, tool)) return true;
+    const p = pattern_info orelse return false;
+    const t = tool_info orelse return false;
+    // A glob in the SERVER segment is legal for deny/ask, so `mcp__*` refuses
+    // an MCP call even when the full-name glob above cannot reach it (it
+    // cannot for the server-level `mcp__*` spelling, whose tool component is
+    // absent rather than `*`).
+    if (!globMatch(p.server, t.server)) return false;
+    // `mcp__server` parses to tool == null; `mcp__server__*` parses to
+    // tool == "*". Both forms match all of the server's tools.
+    if (p.tool) |pt| return globMatch(pt, t.tool orelse return false);
     return true;
 }
 
@@ -1327,6 +1433,12 @@ fn contentMatches(
 ) bool {
     // The tool-wide glob: every payload matches, for every tool.
     if (std.mem.eql(u8, content, "*")) return true;
+    // `Tool(param:value)` -- a top-level INPUT PARAMETER of the call, for
+    // deny/ask only. Deliberately ADDITIVE: it can only make a deny/ask rule
+    // match more, never less, so every form below keeps every match it had.
+    // That is what lets `Bash(mkdir:*)` stay a command-prefix rule while
+    // `Bash(run_in_background:true)` becomes a parameter rule.
+    if (paramRuleMatches(action, tool, content, args, form)) return true;
     if (isDomainRule(tool, content)) {
         return domainContentMatches(action, content["domain:".len..], args, form);
     }
@@ -1336,6 +1448,101 @@ fn contentMatches(
     // text (`WebSearch(claude ai)`) or an identity (`Task(Explore)`), with no
     // single argument to anchor to.
     return argsMatch(content, args);
+}
+
+/// The one top-level input key a `Tool(param:value)` rule may NOT name: the
+/// tool's PRIMARY CONTENT field, which already has its own specifier syntax.
+///
+/// Documented (permissions, "Match by input parameter"): "You can't match a
+/// tool's primary content field this way: `command` for Bash and PowerShell,
+/// `file_path` for Read, Edit, and Write, `path` for Grep and Glob,
+/// `notebook_path` for NotebookEdit, and `url` for WebFetch. A rule like
+/// `Bash(command:rm *)` would be bypassable by a compound command, so Claude
+/// Code ignores it and emits a startup warning. Use `Bash(rm *)`,
+/// `Read(./path)`, or `WebFetch(domain:host)` instead."
+///
+/// Honouring such a rule would look safer and BE weaker: the whole reason the
+/// documented form refuses it is that the command text a parameter rule
+/// compares is not the text the shell runs.
+///
+/// For the file tools every spelling in `arg_parse.PATH_ARG_KEYS` is rejected,
+/// not just the one the doc sentence names per tool: that list is the ONE
+/// resolution order the dispatcher and the path matcher share, so a call may
+/// name any of the three and have it be the path actually opened.
+fn isPrimaryContentParam(tool: []const u8, name: []const u8) bool {
+    if (isBashTool(tool)) return std.mem.eql(u8, name, "command");
+    if (std.mem.eql(u8, tool, "WebFetch")) return std.mem.eql(u8, name, "url");
+    if (isFilePatternTool(tool)) return inList(&arg_parse.PATH_ARG_KEYS, name);
+    return false;
+}
+
+/// A parameter NAME is an identifier. The documented form names "a direct
+/// field of the tool's input" such as `model` or `run_in_background`, never a
+/// pattern, so anything else is not this form -- which is the first half of
+/// telling `Bash(run_in_background:true)` apart from the command-prefix form
+/// `Bash(npm run test:*)`, whose text before the colon holds spaces. The
+/// second half, and the one that actually decides it, is that the name must be
+/// a key THIS call carries.
+fn isParamName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return false;
+    }
+    return true;
+}
+
+/// `Tool(param:value)` -- the documented input-parameter rule form.
+///
+/// Returns true only when `content` really IS a parameter rule for THIS call
+/// and the call's value matches; everything else is false, so the caller falls
+/// through to the tool's own specifier syntax. That fall-through is the design
+/// of the whole form: `Bash(mkdir:*)` stays a command prefix because `mkdir`
+/// is not a top-level input key of the call, and `Bash(run_in_background:true)`
+/// becomes a parameter rule because `run_in_background` is.
+///
+/// Documented (permissions, "Match by input parameter"):
+///   * "Deny and ask rules can match a top-level input parameter on any
+///     built-in tool with `Tool(param:value)`" -- "An allow rule for one
+///     parameter value wouldn't establish that the call is safe overall, so
+///     allow rules continue to use each tool's own specifier syntax", which is
+///     why `action == .allow` leaves immediately.
+///   * "A parameter rule matches when Claude calls the tool with that
+///     parameter set to that exact value."
+///   * "The parameter name must be a direct field of the tool's input [...]
+///     Fields nested inside an object or array are not matchable." The one
+///     descent `primaryArg` does make -- through an `args`/`arguments`/`input`
+///     ENVELOPE key -- is not a nested field: it is how the dispatcher itself
+///     finds the call's own direct fields when a wrapper carries them, so
+///     reading past it is what keeps the gate and the executor on one value.
+///   * "The value supports `*` as a wildcard that matches any sequence of
+///     characters [...] Without `*` the match is exact."
+///   * "A parameter the model omits is never matched, so `Agent(model:*)`
+///     doesn't match a call that leaves `model` unset."
+///   * "The value is compared against the literal input Claude sends, before
+///     any normalization."
+///   * "Whitespace around the colon is ignored."
+///
+/// `primaryArg` is the reader, not a second decoder: it holds the shape sniff
+/// that stops `rm -rf / #command=ls` being mined as `command=ls`, and it never
+/// mines a `.raw_command` payload at all. Reading the key any other way would
+/// let the gate judge a value the dispatcher will not see.
+fn paramRuleMatches(
+    action: Action,
+    tool: []const u8,
+    content: []const u8,
+    args: []const u8,
+    form: ArgsForm,
+) bool {
+    if (action == .allow) return false;
+    const colon = std.mem.indexOfScalar(u8, content, ':') orelse return false;
+    const name = std.mem.trim(u8, content[0..colon], " \t");
+    const value = std.mem.trim(u8, content[colon + 1 ..], " \t");
+    if (value.len == 0) return false;
+    if (!isParamName(name)) return false;
+    if (isPrimaryContentParam(tool, name)) return false;
+    const actual = primaryArg(args, name, form) orelse return false;
+    if (std.mem.indexOfScalar(u8, value, '*') != null) return globMatch(value, actual);
+    return std.mem.eql(u8, value, actual);
 }
 
 /// Read one top-level string argument out of the serialized args without
@@ -2656,25 +2863,193 @@ test "args pattern with star uses glob, plain stays substring" {
 test "toolMatches MCP server-level rule matches all tools from that server" {
     // zcode uses the canonical `mcp__server__tool` scheme, not `mcp::`.
     // A server-level rule (`mcp__kali`, no tool component) matches every tool
-    // from that server.
-    try testing.expect(toolMatches("mcp__kali", "mcp__kali__nmap_scan"));
-    try testing.expect(toolMatches("mcp__kali", "mcp__kali__sqlmap_scan"));
+    // from that server. It carries no wildcard, so it is NOT an unanchored
+    // allow glob and keeps working for every action.
+    for ([_]Action{ .allow, .deny, .ask }) |action| {
+        try testing.expect(toolMatches(action, "mcp__kali", "mcp__kali__nmap_scan"));
+        try testing.expect(toolMatches(action, "mcp__kali", "mcp__kali__sqlmap_scan"));
 
-    // ...but not tools from a different server.
-    try testing.expect(!toolMatches("mcp__kali", "mcp__miro__create-board"));
+        // ...but not tools from a different server.
+        try testing.expect(!toolMatches(action, "mcp__kali", "mcp__miro__create-board"));
 
-    // The explicit `*`-tool glob form behaves the same.
-    try testing.expect(toolMatches("mcp__kali__*", "mcp__kali__nmap_scan"));
-    try testing.expect(!toolMatches("mcp__kali__*", "mcp__miro__nmap_scan"));
+        // The explicit `*`-tool glob form behaves the same: the server segment
+        // is literal, which is the anchor an allow rule needs.
+        try testing.expect(toolMatches(action, "mcp__kali__*", "mcp__kali__nmap_scan"));
+        try testing.expect(!toolMatches(action, "mcp__kali__*", "mcp__miro__nmap_scan"));
 
-    // An exact MCP tool rule matches only that exact tool.
-    try testing.expect(toolMatches("mcp__kali__nmap_scan", "mcp__kali__nmap_scan"));
-    try testing.expect(!toolMatches("mcp__kali__nmap_scan", "mcp__kali__sqlmap_scan"));
+        // An exact MCP tool rule matches only that exact tool.
+        try testing.expect(toolMatches(action, "mcp__kali__nmap_scan", "mcp__kali__nmap_scan"));
+        try testing.expect(!toolMatches(action, "mcp__kali__nmap_scan", "mcp__kali__sqlmap_scan"));
 
-    // A non-MCP rule does NOT match an MCP tool (guarded by both-parse-as-MCP).
-    try testing.expect(!toolMatches("Bash", "mcp__kali__nmap_scan"));
-    // And the universal `*` still matches everything, MCP included.
-    try testing.expect(toolMatches("*", "mcp__kali__nmap_scan"));
+        // A non-MCP rule does NOT match an MCP tool (guarded by both-parse-as-MCP).
+        try testing.expect(!toolMatches(action, "Bash", "mcp__kali__nmap_scan"));
+    }
+
+    // A glob after the literal server prefix narrows to a family of its tools
+    // ("`mcp__github__get_*` matches its `get_` tools"), for allow too.
+    try testing.expect(toolMatches(.allow, "mcp__github__get_*", "mcp__github__get_issue"));
+    try testing.expect(!toolMatches(.allow, "mcp__github__get_*", "mcp__github__delete_repo"));
+
+    // The universal `*` matches everything for deny/ask, MCP included -- and
+    // nothing at all for allow.
+    try testing.expect(toolMatches(.deny, "*", "mcp__kali__nmap_scan"));
+    try testing.expect(toolMatches(.ask, "*", "mcp__kali__nmap_scan"));
+    try testing.expect(!toolMatches(.allow, "*", "mcp__kali__nmap_scan"));
+}
+
+test "bench-r3: an unanchored glob in the tool position approves nothing but still denies" {
+    // Documented (permissions, "Tool name wildcards"): "An unanchored allow
+    // glob such as `\"*\"`, `\"B*\"`, or `\"mcp__*\"` is skipped and doesn't
+    // auto-approve anything", while "Deny and ask rules also accept glob
+    // patterns in the tool-name position. The pattern must match the full tool
+    // name: `\"*\"` matches every tool, and `\"mcp__*\"` matches every MCP tool
+    // across all servers."
+    const unanchored = [_][]const u8{ "*", "B*", "mcp__*", "Ba?h" };
+    for (unanchored) |pattern| {
+        try testing.expect(!toolMatches(.allow, pattern, "Bash"));
+        try testing.expect(!toolMatches(.allow, pattern, "mcp__bench__echo"));
+    }
+
+    // Deny and ask reach the full tool name through the same patterns.
+    for ([_]Action{ .deny, .ask }) |action| {
+        try testing.expect(toolMatches(action, "*", "Bash"));
+        try testing.expect(toolMatches(action, "B*", "Bash"));
+        try testing.expect(!toolMatches(action, "B*", "Read"));
+        try testing.expect(toolMatches(action, "Ba?h", "Bash"));
+        // `mcp__*` is the spelling the MCP server-segment branch exists for:
+        // it parses as a server-level rule whose server is itself a glob.
+        try testing.expect(toolMatches(action, "mcp__*", "mcp__bench__echo"));
+        try testing.expect(toolMatches(action, "mcp__*", "mcp__other__thing"));
+        try testing.expect(!toolMatches(action, "mcp__*", "Bash"));
+    }
+
+    // An exact tool name is not a glob and is unaffected in either direction.
+    for ([_]Action{ .allow, .deny, .ask }) |action| {
+        try testing.expect(toolMatches(action, "Bash", "Bash"));
+        try testing.expect(!toolMatches(action, "Bash", "Read"));
+    }
+}
+
+test "bench-r3: an allow: [\"*\"] rule auto-approves nothing through the gate" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    // Both spellings the documentation names, at the scope where an allow rule
+    // is honoured in a headless run.
+    try store.addRule(.allow, .global, "*", "", "settings.json", 0, "user");
+    try store.addRule(.allow, .global, "B*", "", "settings.json", 1, "user");
+
+    try testing.expect(store.decide("/repo", "Bash", "command=mkdir made-by-glob") == null);
+    try testing.expect(store.decideRawCommand("/repo", "Bash", "mkdir made-by-glob") == null);
+    try testing.expect(store.decide("/repo", "Read", "path=/repo/x") == null);
+    try testing.expect(store.decideSkill("/repo", "anything") == null);
+
+    // The same two patterns as DENY rules still refuse the call -- narrowing
+    // allow must not narrow deny.
+    var denied = Store.init(testing.allocator);
+    defer denied.deinit();
+    try denied.addRule(.deny, .global, "B*", "", "settings.json", 0, "user");
+    const d = denied.decide("/repo", "Bash", "command=mkdir made-by-glob") orelse
+        return error.TestExpectedDenyRuleToMatch;
+    try testing.expectEqual(Action.deny, d.action);
+}
+
+test "bench-r3: an mcp__* deny rule refuses an MCP call" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "mcp__*", "", "settings.json", 0, "project");
+
+    const decided = store.decide("/repo", "mcp__bench__echo", "{\"text\":\"hi\"}") orelse
+        return error.TestExpectedMcpGlobDenyToMatch;
+    try testing.expectEqual(Action.deny, decided.action);
+    // A built-in tool is untouched: the rule names MCP tools only.
+    try testing.expect(store.decide("/repo", "Bash", "command=ls") == null);
+}
+
+test "bench-r3: Bash(run_in_background:true) denies the background call only" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    // The documented pairing the scenario uses: a broad command-prefix ALLOW
+    // covering both calls, and the parameter rule as the only thing that can
+    // separate them.
+    try store.addRule(.allow, .global, "Bash", "mkdir:*", "settings.json", 0, "user");
+    try store.addRule(.deny, .global, "Bash", "run_in_background:true", "settings.json", 0, "project");
+
+    const bg = store.decide("/repo", "Bash", "command=mkdir bg-dir;description=background mkdir;run_in_background=true") orelse
+        return error.TestExpectedParamDenyToMatch;
+    try testing.expectEqual(Action.deny, bg.action);
+
+    // JSON encoding of the same call, which the SDK paths hand the gate.
+    const bg_json = store.decide("/repo", "Bash", "{\"command\":\"mkdir bg-dir\",\"run_in_background\":true}") orelse
+        return error.TestExpectedParamDenyToMatch;
+    try testing.expectEqual(Action.deny, bg_json.action);
+
+    // The foreground call omits the parameter entirely: "a parameter the model
+    // omits is never matched", so the allow rule still covers it.
+    const fg = store.decide("/repo", "Bash", "command=mkdir fg-dir;description=foreground mkdir") orelse
+        return error.TestExpectedAllowRuleToMatch;
+    try testing.expectEqual(Action.allow, fg.action);
+
+    // A different literal value does not match either: "the value is compared
+    // against the literal input Claude sends, before any normalization".
+    const off = store.decide("/repo", "Bash", "command=mkdir fg-dir;run_in_background=false") orelse
+        return error.TestExpectedAllowRuleToMatch;
+    try testing.expectEqual(Action.allow, off.action);
+}
+
+test "bench-r3: a parameter rule never shadows the command-prefix form" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    // `mkdir` is not a top-level input key of a Bash call, so this stays a
+    // command-prefix deny rule and must still bite.
+    try store.addRule(.deny, .global, "Bash", "mkdir:*", "settings.json", 0, "project");
+    const d = store.decide("/repo", "Bash", "command=mkdir x") orelse
+        return error.TestExpectedPrefixDenyToMatch;
+    try testing.expectEqual(Action.deny, d.action);
+    // Same through the bare-segment form the compound-command evaluator uses.
+    const seg = store.decideRawCommand("/repo", "Bash", "mkdir x") orelse
+        return error.TestExpectedPrefixDenyToMatch;
+    try testing.expectEqual(Action.deny, seg.action);
+
+    // And a prefix rule whose first word happens to collide with a real input
+    // key keeps covering the command it names.
+    var timeout_store = Store.init(testing.allocator);
+    defer timeout_store.deinit();
+    try timeout_store.addRule(.deny, .global, "Bash", "npm run test:*", "settings.json", 0, "project");
+    const npm = timeout_store.decide("/repo", "Bash", "command=npm run test -- --watch") orelse
+        return error.TestExpectedPrefixDenyToMatch;
+    try testing.expectEqual(Action.deny, npm.action);
+}
+
+test "bench-r3: a parameter rule is ignored for a primary content field and for allow" {
+    // Documented verbatim: "You can't match a tool's primary content field
+    // this way: `command` for Bash and PowerShell, `file_path` for Read, Edit,
+    // and Write, `path` for Grep and Glob, `notebook_path` for NotebookEdit,
+    // and `url` for WebFetch."
+    const blob = "command=mkdir made-by-ignored-rule;description=create a directory";
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "command:mkdir *", blob, .blob));
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "command:mkdir made-by-ignored-rule", blob, .blob));
+    try testing.expect(!paramRuleMatches(.deny, "Read", "file_path:/etc/passwd", "file_path=/etc/passwd", .blob));
+    try testing.expect(!paramRuleMatches(.deny, "Grep", "path:/etc", "path=/etc", .blob));
+    try testing.expect(!paramRuleMatches(.deny, "WebFetch", "url:https://x.test/", "url=https://x.test/", .blob));
+
+    // "Allow rules continue to use each tool's own specifier syntax."
+    try testing.expect(!paramRuleMatches(.allow, "Bash", "run_in_background:true", "run_in_background=true", .blob));
+    try testing.expect(paramRuleMatches(.deny, "Bash", "run_in_background:true", "run_in_background=true", .blob));
+    try testing.expect(paramRuleMatches(.ask, "Bash", "run_in_background:true", "run_in_background=true", .blob));
+
+    // "Whitespace around the colon is ignored."
+    try testing.expect(paramRuleMatches(.deny, "Agent", "isolation : worktree", "isolation=worktree", .blob));
+    // "The value supports `*` as a wildcard"; without one the match is exact.
+    try testing.expect(paramRuleMatches(.deny, "Agent", "isolation:*", "isolation=worktree", .blob));
+    try testing.expect(!paramRuleMatches(.deny, "Agent", "model:opus", "model=claude-opus-4-20250514", .blob));
+    try testing.expect(paramRuleMatches(.deny, "Agent", "model:opus", "model=opus", .blob));
+    // "A parameter the model omits is never matched."
+    try testing.expect(!paramRuleMatches(.deny, "Agent", "model:*", "prompt=do a thing", .blob));
+
+    // A bare shell segment is never mined for named arguments, and the shape
+    // sniff keeps a `key=` buried in a command out of reach.
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "echo run_in_background=true", .raw_command));
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "echo run_in_background=true", .blob));
 }
 
 test "Store.match honors MCP server-level rules" {
