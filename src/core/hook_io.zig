@@ -31,6 +31,18 @@ pub const Output = struct {
     updated_mcp_tool_output: ?[]const u8 = null,
     watch_paths: ?[]const u8 = null,
     retry: ?bool = null,
+    // `hookSpecificOutput.decision`, the OBJECT spelling PermissionRequest
+    // answers with (hooks#permissionrequest-decision-control):
+    // `{behavior, updatedInput, updatedPermissions, message, interrupt}`.
+    // Deliberately separate from the flat `permissionDecision`/`updatedInput`
+    // pair above, which is PreToolUse's spelling, and from the top-level
+    // `decision` STRING ("block"), so no two spellings overwrite each other.
+    // Only `hooks.zig` folds these onto the shared carriers, and only for the
+    // one event that documents them.
+    decision_behavior: ?[]const u8 = null,
+    decision_updated_input: ?[]const u8 = null,
+    decision_message: ?[]const u8 = null,
+    decision_interrupt: ?bool = null,
 };
 
 pub const Result = struct {
@@ -483,7 +495,7 @@ fn captureRaw(result: *Result, allocator: std.mem.Allocator, v: std.json.Value) 
 /// the nested `hookSpecificOutput` object and the common top-level fields, and
 /// honors the full sync contract (continue/stopReason/systemMessage/decision +
 /// hookSpecificOutput.{permissionDecisionReason, updatedInput,
-/// updatedMCPToolOutput, additionalContext, watchPaths, retry}).
+/// updatedMCPToolOutput, additionalContext, watchPaths, retry, decision}).
 pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Result {
     const trimmed = std.mem.trim(u8, stdout_bytes, " \t\r\n");
     if (trimmed.len == 0) return .{};
@@ -517,6 +529,16 @@ pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Resul
         if (objGet(hso, "updatedInput")) |v| out.updated_input = captureRaw(&result, allocator, v);
         if (objGet(hso, "updatedMCPToolOutput")) |v| out.updated_mcp_tool_output = captureRaw(&result, allocator, v);
         if (objGet(hso, "watchPaths")) |v| out.watch_paths = captureRaw(&result, allocator, v);
+        // The PermissionRequest decision object. A non-object `decision` here
+        // is not this spelling and is ignored rather than coerced.
+        if (objGet(hso, "decision")) |dec| {
+            if (dec == .object) {
+                out.decision_behavior = asString(objGet(dec, "behavior"));
+                out.decision_message = asString(objGet(dec, "message"));
+                out.decision_interrupt = asBool(objGet(dec, "interrupt"));
+                if (objGet(dec, "updatedInput")) |v| out.decision_updated_input = captureRaw(&result, allocator, v);
+            }
+        }
     }
 
     result.output = out;
@@ -902,6 +924,43 @@ test "parseOutput reads hookSpecificOutput permissionDecisionReason and retry" {
     try testing.expectEqual(PermissionDecision.ask, r.output.permission_decision);
     try testing.expectEqualStrings("needs review", r.output.permission_decision_reason.?);
     try testing.expectEqual(@as(?bool, true), r.output.retry);
+}
+
+test "parseOutput reads the PermissionRequest decision object" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedInput":{"command":"npm run lint"}}}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("allow", r.output.decision_behavior.?);
+    var ui = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.output.decision_updated_input.?, .{});
+    defer ui.deinit();
+    try testing.expectEqualStrings("npm run lint", ui.value.object.get("command").?.string);
+    // The nested spelling must not leak into PreToolUse's flat carriers.
+    try testing.expectEqual(PermissionDecision.none, r.output.permission_decision);
+    try testing.expect(r.output.updated_input == null);
+}
+
+test "parseOutput reads a PermissionRequest deny decision's message and interrupt" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"policy forbids rm -rf","interrupt":true}}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("deny", r.output.decision_behavior.?);
+    try testing.expectEqualStrings("policy forbids rm -rf", r.output.decision_message.?);
+    try testing.expectEqual(@as(?bool, true), r.output.decision_interrupt);
+}
+
+test "parseOutput ignores a non-object hookSpecificOutput decision" {
+    const json =
+        \\{"decision":"block","hookSpecificOutput":{"decision":"block"}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expect(r.output.decision_behavior == null);
+    // The top-level string spelling is untouched.
+    try testing.expectEqualStrings("block", r.output.decision.?);
 }
 
 test "parseOutput re-serializes updatedInput and updatedMCPToolOutput objects" {

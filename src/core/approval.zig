@@ -112,6 +112,56 @@ pub fn pathSafetyVerdicts(
     return out[0..n];
 }
 
+/// Does this call reach the point where somebody has to answer for it?
+///
+/// True exactly when `evaluate`, given the same mode/tier/flags, would consult
+/// the approver callback -- and therefore also exactly when it would refuse for
+/// want of one in an unattended run. False when the mode has already decided
+/// (bypassPermissions allows, plan mode denies an edit, yolo approves, an
+/// unknown mode fails closed): nothing is pending, so nobody is being asked.
+///
+/// This is the predicate the `PermissionRequest` hook fires on. That event is
+/// documented as firing "when a tool call needs a permission decision", and the
+/// headless contract that depends on it -- "Anything that would prompt is
+/// denied unless a PermissionRequest hook allows it" -- is about this branch
+/// specifically. Without the predicate the gate would have to either fire the
+/// event on every call no rule matched (including the LOW-tier reads the mode
+/// silently auto-approves) or re-derive the branch structure and drift from it.
+///
+/// `interactive` is deliberately NOT a parameter: whether a prompt can be
+/// *answered* is a different question from whether one is *pending*, and the
+/// unattended run where no answer is possible is the case that most needs the
+/// hook to fire.
+pub fn needsApproverDecision(
+    approval_mode: []const u8,
+    tier: types.RiskTier,
+    is_edit: bool,
+    auto_approve_high: bool,
+    yolo_mode: bool,
+) bool {
+    if (tier == .BLOCKED) return false;
+    if (yolo_mode) return false;
+
+    if (permission_decision.isDecidableModeName(approval_mode)) {
+        const mode = permission_decision.modeFromString(approval_mode);
+        if (permission_decision.decide(mode, null, tier, is_edit, false) != .ask) return false;
+        return !(auto_approve_high and tier == .HIGH);
+    }
+    if (std.mem.eql(u8, approval_mode, "strict")) {
+        if (tier == .LOW) return false;
+        return !(auto_approve_high and tier == .HIGH);
+    }
+    if (std.mem.eql(u8, approval_mode, "manual")) {
+        return !auto_approve_high;
+    }
+    if (std.mem.eql(u8, approval_mode, "tiered-auto")) {
+        if (tier == .LOW or tier == .MEDIUM) return false;
+        return !(auto_approve_high and tier == .HIGH);
+    }
+    // Unknown mode: `evaluate` denies without consulting anybody.
+    return false;
+}
+
 pub fn evaluate(
     approval_mode: []const u8,
     tier: types.RiskTier,
@@ -387,4 +437,63 @@ test "the `default` baseline mode is evaluated, never treated as an unknown mode
     const bogus = try evaluate("no-such-mode", .LOW, false, false, false, false, null, null, null);
     try testing.expect(!bogus.approved);
     try testing.expectEqualStrings("unknown approval mode", bogus.reason);
+}
+
+// Exhaustive cross-product check that `needsApproverDecision` agrees with
+// `evaluate` on every combination the gate can hand either of them.
+//
+// The predicate necessarily restates `evaluate`'s branch structure, and a
+// hand-written sample of cases would let the two drift apart silently -- a
+// drift whose symptom is a `PermissionRequest` hook that stops firing on
+// exactly the calls it exists to rescue. So the agreement is asserted
+// directly: run `evaluate` with a recording approver and compare whether it
+// was consulted against what the predicate said.
+test "needsApproverDecision agrees with evaluate on every mode/tier/flag combination" {
+    const Recorder = struct {
+        called: bool = false,
+        fn cb(ctx: *anyopaque, _: []const u8) anyerror!types.ApprovalResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.called = true;
+            return .approve;
+        }
+    };
+
+    const modes = [_][]const u8{
+        "default",      "manual",            "acceptEdits", "accept-edits",
+        "plan",         "bypassPermissions", "bypass",      "dontAsk",
+        "dont-ask",     "auto",              "strict",      "tiered-auto",
+        "no-such-mode",
+    };
+    const tiers = [_]types.RiskTier{ .LOW, .MEDIUM, .HIGH, .BLOCKED };
+
+    for (modes) |mode| {
+        for (tiers) |tier| {
+            for ([_]bool{ false, true }) |is_edit| {
+                for ([_]bool{ false, true }) |auto_high| {
+                    for ([_]bool{ false, true }) |yolo| {
+                        var rec: Recorder = .{};
+                        _ = try evaluate(
+                            mode,
+                            tier,
+                            is_edit,
+                            true, // interactive, so the callback is reachable
+                            auto_high,
+                            yolo,
+                            @ptrCast(&rec),
+                            Recorder.cb,
+                            "desc",
+                        );
+                        const predicted = needsApproverDecision(mode, tier, is_edit, auto_high, yolo);
+                        if (predicted != rec.called) {
+                            std.debug.print(
+                                "mismatch: mode={s} tier={t} is_edit={} auto_high={} yolo={} predicted={} consulted={}\n",
+                                .{ mode, tier, is_edit, auto_high, yolo, predicted, rec.called },
+                            );
+                            return error.PredicateDisagreesWithEvaluate;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

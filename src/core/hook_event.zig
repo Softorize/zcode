@@ -123,11 +123,17 @@ pub fn fromName(name: []const u8) ?Event {
 /// True when exit code 2 from this event blocks the operation / continues the
 /// turn (the reference's "blocking error" events). Observability-only events
 /// (StopFailure, InstructionsLoaded, notifications) ignore exit code 2.
+///
+/// `PermissionRequest` is deliberately absent: the exit-code table says exit 2
+/// is "Not read as a decision" on that event, and that a hook grants or denies
+/// through the `decision` object instead. Treating exit 2 as a block there also
+/// swallowed `onFailure: "block"` -- the blocking path short-circuits ahead of
+/// the failure path, so the documented "a failure ... denies the request" never
+/// ran for the one exit code most likely to produce it.
 pub fn isBlockingCapable(e: Event) bool {
     return switch (e) {
         .pre_tool_use,
         .post_tool_use,
-        .permission_request,
         .pre_skill_shell_command,
         .user_prompt_submit,
         .stop,
@@ -201,6 +207,8 @@ test "exit-code disposition honors blocking capability" {
     try testing.expectEqual(Disposition.block, interpretExit(.pre_tool_use, 2));
     // StopFailure is observability-only: exit 2 is not a block
     try testing.expectEqual(Disposition.user_error, interpretExit(.stop_failure, 2));
+    // PermissionRequest: "Not read as a decision" -- the decision object is.
+    try testing.expectEqual(Disposition.user_error, interpretExit(.permission_request, 2));
     try testing.expectEqual(Disposition.user_error, interpretExit(.pre_tool_use, 1));
 }
 
