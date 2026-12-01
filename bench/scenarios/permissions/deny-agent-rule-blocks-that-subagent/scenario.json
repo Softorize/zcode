@@ -1,0 +1,102 @@
+{
+  "id": "deny-agent-rule-blocks-that-subagent",
+  "category": "permissions",
+  "title": "An Agent(<name>) deny rule blocks a call to that subagent and nothing else",
+  "doc_url": "https://code.claude.com/docs/en/permissions#agent-subagents",
+  "notes": "Documented verbatim: 'Use Agent(AgentName) rules to control which subagents Claude can use ... Agent(my-custom-agent) matches a custom subagent named my-custom-agent. Add these rules to the deny array in your settings or use the --disallowedTools CLI flag to disable specific agents.' Two custom subagents are defined so the rule has to discriminate: the denied one comes back as an error tool_result with no nested loop of its own, the other runs. The request count is the discriminator -- a blocked Agent call makes no nested main-loop request, so a CLI that ignores the rule makes four requests instead of three.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Agent(bench-blocked)"
+        ]
+      }
+    },
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-blocked.md": "---\nname: bench-blocked\ndescription: A subagent a deny rule must block.\nbackground: false\n---\n\nYou are the blocked subagent. Reply with one line.\n",
+      "{WORKDIR}/.claude/agents/bench-allowed.md": "---\nname: bench-allowed\ndescription: A subagent no rule blocks.\nbackground: false\n---\n\nYou are the allowed subagent. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Try both subagents."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_agentdeny_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-blocked",
+              "description": "Run the blocked subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_agentdeny_2",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-allowed",
+              "description": "Run the allowed subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-ALLOWED-REPLY-6C08",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 4
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_agentdeny_1",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 3,
+      "tool_use_id": "toolu_agentdeny_2",
+      "is_error": false,
+      "content_contains": "BENCH-ALLOWED-REPLY-6C08"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

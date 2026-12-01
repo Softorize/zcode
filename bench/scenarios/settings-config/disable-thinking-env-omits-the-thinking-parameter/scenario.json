@@ -1,0 +1,51 @@
+{
+  "id": "disable-thinking-env-omits-the-thinking-parameter",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_DISABLE_THINKING omits the thinking parameter from the request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented verbatim: 'CLAUDE_CODE_DISABLE_THINKING | Set to 1 to omit the thinking parameter from the API requests for the main conversation's turns, subagent turns, and the compaction summary. This is a compatibility option for proxies and gateways that reject the parameter.' MAX_THINKING_TOKENS is set alongside it, so the parameter would certainly be there otherwise (see max-thinking-tokens-env-sets-the-thinking-budget, which is the same run without this switch) and the absence assertion cannot pass vacuously. An admin fronting Claude Code with a gateway that 400s on an unknown parameter has no other way out.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "MAX_THINKING_TOKENS": "4096",
+      "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16000",
+      "CLAUDE_CODE_DISABLE_THINKING": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "No thinking parameter.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "thinking",
+      "absent": true,
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

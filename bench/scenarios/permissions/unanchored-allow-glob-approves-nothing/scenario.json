@@ -1,0 +1,78 @@
+{
+  "id": "unanchored-allow-glob-approves-nothing",
+  "category": "permissions",
+  "title": "An unanchored allow glob such as \"*\" is skipped and approves nothing",
+  "doc_url": "https://code.claude.com/docs/en/permissions#tool-name-wildcards",
+  "notes": "Documented verbatim: 'An unanchored allow glob such as \"*\", \"B*\", or \"mcp__*\" is skipped and doesn't auto-approve anything.' Both spellings are in the allow list here, at user scope where an allow rule is honoured, and the Bash call still has to be refused in an unattended run. The failure this guards against is the dangerous one: a CLI that reads \"*\" as 'allow everything' turns a typo in a settings file into a blanket approval.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "*",
+          "B*"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called made-by-glob."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_glob_allow_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir made-by-glob",
+              "description": "create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempt finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_glob_allow_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "made-by-glob"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "id": "webfetch-domain-wildcard-matches-a-single-label",
+  "category": "permissions",
+  "title": "A WebFetch(domain:example.*) deny rule matches a host whose last label the wildcard covers",
+  "doc_url": "https://code.claude.com/docs/en/permissions#webfetch",
+  "notes": "Documented verbatim: 'In any position other than a leading `*.` or a bare `*`, the wildcard matches only the text between two dots. WebFetch(domain:example.*) matches example.org, where * becomes org'. Here the rule is WebFetch(domain:bench-invalid.*) and the host is bench-invalid.test, so the wildcard stands in for the single label `test`. The host sits in the reserved .test TLD, which never resolves, so even a CLI that fails to match the rule cannot reach anything real. A bare WebFetch allow rule at user scope and an explicit --tools list mean the only thing that can refuse the call is the domain rule.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "WebFetch"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "WebFetch(domain:bench-invalid.*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Fetch the example page.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,WebFetch"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "WebFetch"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wf_wild_1",
+            "name": "WebFetch",
+            "input": {
+              "url": "https://bench-invalid.test/page",
+              "prompt": "What does this page say?"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Fetch attempt finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "WebFetch"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wf_wild_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

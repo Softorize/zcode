@@ -1,0 +1,66 @@
+{
+  "id": "fallback-model-flag-switches-after-an-overload",
+  "category": "api-protocol",
+  "title": "--fallback-model moves the turn to the fallback model when the primary stays overloaded",
+  "doc_url": "https://code.claude.com/docs/en/model-config#fallback-model-chains",
+  "notes": "Documented verbatim: 'When the primary model is overloaded, unavailable, or returns another non-retryable server error, Claude Code can switch to a fallback model instead of failing the request ... Set a chain for one session with the --fallback-model flag'. overloaded-then-success covers the plain retry; this covers what happens when retrying is not enough, which is the difference between a nightly job that finishes and one that pages someone. Every 529 carries retry-after 0 so the scenario stays fast. The assertion reads the model id on the last main-loop request, which the mock answers with the successful turn: it must be a haiku model, not the sonnet the run started on, and the alias on the flag has to have been resolved to an id.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say something once a model is available.",
+    "args": [
+      "--fallback-model",
+      "haiku"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded",
+        "retry_after": "0",
+        "repeat": 4
+      },
+      {
+        "type": "assistant",
+        "text": "Answered by the fallback model.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Answered by the fallback model."
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "contains": "sonnet"
+    },
+    {
+      "type": "request_model",
+      "request_index": -1,
+      "contains": "haiku"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 100
+    }
+  ]
+}

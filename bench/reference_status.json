@@ -82,6 +82,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "bare-webfetch-deny-removes-the-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "bash-background-does-not-block": {
       "category": "bash-tool",
       "status": "pass"
@@ -158,6 +162,10 @@
       "category": "bash-tool",
       "status": "pass"
     },
+    "bash-wildcard-in-the-program-position-allows-the-command": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "bypass-permissions-mode-runs-bash": {
       "category": "permissions",
       "status": "pass"
@@ -218,6 +226,10 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "debug-file-flag-writes-the-log-and-keeps-stdout-machine-readable": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "debug-flag-keeps-stdout-machine-readable": {
       "category": "settings-config",
       "status": "pass"
@@ -230,7 +242,19 @@
       "category": "permissions",
       "status": "pass"
     },
+    "deny-agent-rule-blocks-that-subagent": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "deny-bash-input-parameter-rule-blocks-a-background-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "deny-rule-blocks-bash": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "deny-rule-on-the-bash-command-parameter-is-ignored": {
       "category": "permissions",
       "status": "pass"
     },
@@ -240,6 +264,18 @@
     },
     "disable-bypass-permissions-mode-refuses-the-mode": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "disable-claude-mds-env-skips-the-memory-files": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "disable-thinking-env-omits-the-thinking-parameter": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-web-fetch-env-removes-the-tool": {
+      "category": "settings-config",
       "status": "pass"
     },
     "disabled-mcpjson-servers-rejects-the-named-server": {
@@ -294,8 +330,16 @@
       "category": "mcp",
       "status": "pass"
     },
+    "enable-tasks-zero-swaps-the-task-tools-for-todowrite": {
+      "category": "tools",
+      "status": "pass"
+    },
     "env-block-adds-custom-request-header": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "fallback-model-flag-switches-after-an-overload": {
+      "category": "api-protocol",
       "status": "pass"
     },
     "fork-session-flag-is-accepted-in-print-mode": {
@@ -370,6 +414,14 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "hook-command-receives-claude-project-dir": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "hook-continue-false-stops-the-run": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "hook-stdin-payload-fields": {
       "category": "hooks",
       "status": "pass"
@@ -426,6 +478,14 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "max-output-tokens-env-sets-the-request-max-tokens": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "max-thinking-tokens-env-sets-the-thinking-budget": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "max-turns-caps-model-requests": {
       "category": "headless-output",
       "status": "pass"
@@ -439,6 +499,10 @@
       "status": "pass"
     },
     "mcp-broken-command-no-hang": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-config-flag-accepts-inline-json": {
       "category": "mcp",
       "status": "pass"
     },
@@ -487,6 +551,10 @@
       "status": "pass"
     },
     "mcp-tool-iserror-propagates": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-tool-name-glob-deny-removes-every-mcp-tool": {
       "category": "mcp",
       "status": "pass"
     },
@@ -582,6 +650,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "posttooluse-decision-block-reason-reaches-the-model": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "posttooluse-exit2-feeds-stderr": {
       "category": "hooks",
       "status": "pass"
@@ -672,6 +744,14 @@
     },
     "read-offset-limit-window": {
       "category": "file-tools",
+      "status": "pass"
+    },
+    "replay-user-messages-echoes-the-input-message": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "restricted-flag-removes-the-command-running-tools": {
+      "category": "tools",
       "status": "pass"
     },
     "resume-missing-transcript-path-errors-cleanly": {
@@ -802,12 +882,20 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "subagentstop-hook-fires-when-a-subagent-finishes": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "system-prompt-file-replaces": {
       "category": "memory-instructions",
       "status": "pass"
     },
     "system-prompt-replaces-default": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "task-tracking-tools-advertised-by-default": {
+      "category": "tools",
       "status": "pass"
     },
     "text-mode-prints-plain-text": {
@@ -846,6 +934,10 @@
       "category": "sessions",
       "status": "pass"
     },
+    "unanchored-allow-glob-approves-nothing": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "unknown-tool-name-error-result": {
       "category": "api-protocol",
       "status": "pass"
@@ -874,6 +966,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "webfetch-domain-wildcard-matches-a-single-label": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "write-blocked-by-read-deny-rule": {
       "category": "file-tools",
       "status": "pass"
@@ -891,5 +987,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-11-30"
+  "updated_at": "2026-12-01"
 }

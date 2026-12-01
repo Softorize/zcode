@@ -1,0 +1,52 @@
+{
+  "id": "max-output-tokens-env-sets-the-request-max-tokens",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_MAX_OUTPUT_TOKENS sets the request's max_tokens",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented verbatim: 'CLAUDE_CODE_MAX_OUTPUT_TOKENS | Set the maximum number of output tokens for most requests.' 9000 is well under every current model's cap, so the documented clamp ('Claude Code lowers a value above a model's cap to the cap') cannot fire and the value must arrive verbatim. The assertion reads one numeric wire parameter; it cannot see any prose. This is the knob a cost-conscious admin reaches for first, and a CLI that ignores it silently spends more per turn than the operator asked for.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "9000"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "min_tools": 1
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Budget checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "max_tokens",
+      "equals": 9000,
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

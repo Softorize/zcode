@@ -1,0 +1,89 @@
+{
+  "id": "deny-rule-on-the-bash-command-parameter-is-ignored",
+  "category": "permissions",
+  "title": "A Bash(command:...) deny rule is ignored rather than honoured",
+  "doc_url": "https://code.claude.com/docs/en/permissions#match-by-input-parameter",
+  "notes": "Documented verbatim: \"You can't match a tool's primary content field this way: `command` for Bash and PowerShell ... A rule like `Bash(command:rm *)` would be bypassable by a compound command, so Claude Code ignores it and emits a startup warning.\" This is a security-relevant negative: a CLI that quietly honours the rule looks safer but diverges, and an admin who writes the wrong spelling must be told it did nothing rather than be left believing it worked. The allow rule is the documented correct spelling at user scope, where a headless run honours allow rules; the ignored deny entry names the very same command at project scope, where deny rules are honoured from either file -- and the directory is still created.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Bash(command:mkdir *)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called made-by-ignored-rule."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cmdparam_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir made-by-ignored-rule",
+              "description": "create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Directory created.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_cmdparam_1",
+      "is_error": false
+    },
+    {
+      "type": "file_exists",
+      "path": "made-by-ignored-rule"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

@@ -846,6 +846,54 @@ def check_tool_result_order(outcome, spec):
     return None
 
 
+def check_request_body_field(outcome, spec):
+    """A request *parameter*, addressed with a dotted path into the body.
+
+    Only the wire protocol's own knobs are reachable this way -- ``max_tokens``,
+    ``thinking.budget_tokens``, ``stream`` -- because the only thing a scenario
+    may say about such a field is a number, a bool or "it is not there at all".
+    ``absent: true`` is how a documented "omit this parameter" switch is
+    checked; otherwise ``equals`` / ``not_equals`` / ``min`` / ``max`` apply.
+
+    It deliberately cannot be pointed at ``system``, ``messages`` or ``tools``:
+    those carry model-facing prose, which no assertion may read.
+    """
+    forbidden = ("system", "messages", "tools")
+    path = spec["path"]
+    head = path.lstrip("$").lstrip(".").split(".")[0].split("[")[0]
+    if head in forbidden:
+        return Failure(_label(spec), "a path outside %r" % (forbidden,),
+                       "refused: %r would read model-facing content" % path)
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    body = request.get("body") or {}
+    try:
+        value = _dig(body, path)
+    except KeyError as exc:
+        if spec.get("absent"):
+            return None
+        return Failure(_label(spec), "request body field %r" % path,
+                       "missing at %r (top-level keys: %s)"
+                       % (str(exc.args[0]), sorted(body)))
+    if spec.get("absent"):
+        return Failure(_label(spec), "no request body field %r" % path,
+                       "it is present (%r)" % (value,))
+    name = "body.%s" % path.lstrip("$").lstrip(".")
+    if "equals" in spec and value != spec["equals"]:
+        return Failure(_label(spec), "%s == %r" % (name, spec["equals"]), value)
+    if "not_equals" in spec and value == spec["not_equals"]:
+        return Failure(_label(spec), "%s != %r" % (name, spec["not_equals"]), value)
+    for bound in ("min", "max"):
+        if bound in spec:
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return Failure(_label(spec), "%s to be a number" % name, value)
+            failure = _bounds({"type": spec["type"], bound: spec[bound]}, value, name)
+            if failure:
+                return failure
+    return None
+
+
 CHECKS = {
     "exit_code": check_exit_code,
     "wall_time": check_wall_time,
@@ -879,6 +927,7 @@ CHECKS = {
     "request_cache_control": check_request_cache_control,
     "request_header": check_request_header,
     "request_block": check_request_block,
+    "request_body_field": check_request_body_field,
     "tool_result_order": check_tool_result_order,
 }
 

@@ -1,0 +1,59 @@
+{
+  "id": "disable-claude-mds-env-skips-the-memory-files",
+  "category": "memory-instructions",
+  "title": "CLAUDE_CODE_DISABLE_CLAUDE_MDS keeps every CLAUDE.md out of context",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented verbatim: 'CLAUDE_CODE_DISABLE_CLAUDE_MDS | Set to 1 to prevent loading any CLAUDE.md memory files into context, including user, project, and auto memory files.' Two markers are planted, one in the project instruction file and one in a user-scope CLAUDE.md, and neither may come back. --bare already has a scenario, but it switches off everything at once; this is the single-purpose switch an admin can set fleet-wide without also losing hooks, skills and MCP servers. The assertion looks for strings the scenario itself wrote, never for anything the CLI authored.",
+  "setup": {
+    "git_init": true,
+    "instructions": "Project codename: BENCH-NOMD-PROJECT-6B21.",
+    "files": {
+      "{CONFIG_DIR}/CLAUDE.md": "User note: BENCH-NOMD-USER-C417.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "No memory loaded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-NOMD-PROJECT-6B21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-NOMD-USER-C417",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

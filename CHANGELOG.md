@@ -4,6 +4,58 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, completeness pass 2 (0.12.76)
+
+Benchmark only — no zcode behaviour changed in this entry. 24 new scenarios for
+documented, headless-testable behaviour that nothing in the suite covered,
+taking `bench/` from 222 to 246 scenarios. All 24 pass on the reference CLI
+(2.1.333); 13 of them fail on zcode today, which takes the parity score from
+222/222 to **233/246**. The 13 are the findings, not a regression: the ratchet
+in `bench/baseline.json` gained only the 11 ids zcode already passes, and no id
+was removed.
+
+What the new scenarios cover, and where zcode diverges:
+
+- **Request parameters an operator sets by environment variable.**
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` does not reach `max_tokens` (zcode sends its
+  own 16384), and `MAX_THINKING_TOKENS` produces no `thinking` parameter at
+  all. `CLAUDE_CODE_DISABLE_THINKING` passes, but only because nothing was
+  there to omit.
+- **Tool-set switches.** `--restricted` is rejected outright (exit 2);
+  `CLAUDE_CODE_DISABLE_WEB_FETCH` and a bare `WebFetch` deny rule both leave
+  `WebFetch` advertised; the default task-tracking arm is `TodoWrite` rather
+  than the four documented `Task*` tools (the `CLAUDE_CODE_ENABLE_TASKS=0` arm
+  passes).
+- **The permission-rule grammar's *removing* and *parameter* forms.** A
+  `mcp__*` glob deny leaves every MCP tool advertised; `Agent(<name>)`,
+  `Bash(<param>:<value>)` and the documented rule that an unanchored allow glob
+  such as `"*"` approves nothing are all not applied — the last of those is the
+  fail-open one, since a `"*"` in an allow list currently reads as a blanket
+  grant.
+- **`CLAUDE_CODE_DISABLE_CLAUDE_MDS`** does not keep `CLAUDE.md` out of context.
+- **A hook's universal `continue: false`** does not end the run.
+- **`--fallback-model`** does not move the turn to the fallback model when the
+  primary stays overloaded.
+
+Eleven do pass, and are now ratcheted: `Bash(command:…)` rules being correctly
+ignored, a program-position Bash wildcard, a `WebFetch(domain:host.*)` single-
+label match, the inline-JSON form of `--mcp-config`, `--debug-file`,
+`--replay-user-messages`, `CLAUDE_CODE_ENABLE_TASKS=0`, `CLAUDE_PROJECT_DIR` in
+a hook's environment, a `SubagentStop` hook, and a `PostToolUse`
+`decision: block` reason reaching the model.
+
+The assertion vocabulary gained one check, `request_body_field`, for a request's
+own numeric parameters and for the documented "omit this parameter" switches. It
+refuses by construction any path starting at `system`, `messages` or `tools`, so
+it cannot be pointed at model-facing content. `bench/README.md` also records
+three calibration facts the pass established against the reference: every
+*allow* rule must sit at user scope in a headless run (not just `Write`/`Edit`
+ones, as the note previously implied), a Bash rule does not match a compound
+command so a redirect defeats one, and the reference holds `Glob`, `Grep`,
+`WebFetch`, `ExitPlanMode` and the task tools behind tool search — so any
+scenario asserting on their presence must name them in `--tools` or the
+assertion is vacuous.
+
 ### Parity benchmark, round 2 (0.12.75)
 
 Six more lanes against `bench/`, now 222 scenarios. Round 1 closed the wire,

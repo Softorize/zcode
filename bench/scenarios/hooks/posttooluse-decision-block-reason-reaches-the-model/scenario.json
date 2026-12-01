@@ -1,0 +1,98 @@
+{
+  "id": "posttooluse-decision-block-reason-reaches-the-model",
+  "category": "hooks",
+  "title": "A PostToolUse hook's decision:block reason comes back to the model as feedback",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "The documented decision-pattern table lists PostToolUse under the top-level `decision` output with key fields 'decision: \"block\", reason'. The JSON route is not the same as the exit-2 route that posttooluse-exit2-feeds-stderr covers: a hook that wants to give structured feedback and keep a zero exit status has only this one, and an admin writing a lint-gate hook will reach for it. The reason string is invented by this scenario, so asserting that it came back says nothing about any prose the CLI authored.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      },
+      "hooks": {
+        "PostToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '{\"decision\": \"block\", \"reason\": \"BENCH-BLOCKREASON-3A77 put it under docs/ instead\"}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt with touch."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_blockdec_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch made.txt",
+              "description": "Create made.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Understood, I will move it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "PostToolUse"
+    },
+    {
+      "type": "request_count",
+      "min": 2,
+      "max": 3
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-BLOCKREASON-3A77",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

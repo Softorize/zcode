@@ -73,13 +73,25 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 222 / 222 = 100%** (zcode 0.12.75, reference `claude` 2.1.333).
+**Current score: 233 / 246 = 95%** (zcode 0.12.76, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
 a documented event missing on the one code path no scenario exercised). Round 2
 then closed all nine remaining failures: the seven open gaps, and both of the
-deliberate divergences.
+deliberate divergences, reaching 222/222.
+
+A second completeness pass then added 24 more scenarios, all of which the
+reference passes, and 13 of them fail on zcode today — which is what moved the
+score down from 222/222 and is the point of the exercise. They cluster in five
+places: documented request parameters an operator sets with an environment
+variable (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `MAX_THINKING_TOKENS`), tool-set
+switches (`--restricted`, `CLAUDE_CODE_DISABLE_WEB_FETCH`,
+`CLAUDE_CODE_ENABLE_TASKS`'s default arm, a bare `WebFetch` deny), the parts of
+the permission-rule grammar that *remove* rather than refuse (`mcp__*`,
+`Agent(<name>)`, `Bash(<param>:<value>)`, and the rule that an unanchored allow
+glob approves nothing), `CLAUDE_CODE_DISABLE_CLAUDE_MDS`, a hook's universal
+`continue: false`, and `--fallback-model`.
 
 The two divergences were retired by a product decision, not by loosening a
 check. `pretooluse-exit2-blocks-bash` and `mcp-project-config-loads` both failed
@@ -92,10 +104,10 @@ requires `zcode trust allow`, and four documented switches
 `--setting-sources user`) turn the default grant off. See the 0.12.75 section of
 `CHANGELOG.md`.
 
-A 100% score is a statement about *this* suite, not about parity in general. The
-way to move it is to add scenarios for documented behaviour nothing here covers
-yet, calibrate them against the reference, and fix whatever they find — not to
-protect the number.
+The score is a statement about *this* suite, not about parity in general. The way
+to move it is to add scenarios for documented behaviour nothing here covers yet,
+calibrate them against the reference, and fix whatever they find — not to protect
+the number. A completeness pass that drops the score has done its job.
 
 ### The ratchet
 
@@ -226,11 +238,25 @@ A `files` value is a string, or an object: `{"json": {...}}` serialises JSON,
 the scenario directory, and `{"mode": "0755"}` sets the mode (combine `copy` and
 `mode` for a hook script).
 
-> Calibration note: a file-writing tool allowed only by a **project**-scope
-> `settings.json` is still refused in a headless run — fail-closed behaviour for
-> an untrusted repo. Put allow rules for `Write`/`Edit` in `user_settings`. Deny
-> rules are honoured from either scope, and `Bash(<prefix>:*)` allow rules work
-> at project scope.
+> Calibration note: a tool allowed only by a **project**-scope `settings.json` is
+> still refused in a headless run — fail-closed behaviour for an untrusted repo.
+> That holds for `Bash` allow rules as much as for `Write`/`Edit` ones (checked
+> against the reference with `Bash(mkdir:*)` at each scope), so **put every allow
+> rule in `user_settings`**. Deny rules are honoured from either scope, which is
+> what lets a scenario put the deny under test at project scope and the allow
+> rule that makes the call reachable at user scope.
+>
+> Second calibration note: a Bash rule does not match a **compound** command, and
+> a redirect makes one — `Bash(echo:*)` does not cover `echo hi > out.txt`. Use a
+> single-word command such as `mkdir` or `touch` when the point of the scenario
+> is the rule and not the shell.
+>
+> Third calibration note: the reference holds a large part of its tool set behind
+> a tool-search mechanism, so `Glob`, `Grep`, `WebFetch`, `ExitPlanMode` and the
+> task-tracking tools are **not** advertised in a default run. A scenario that
+> asserts on their presence or absence must name them in `--tools` first, or the
+> assertion is vacuous. `--restricted` is the exception: naming a tool in
+> `--tools` is the documented way to keep it, so that scenario passes no list.
 
 ### `cli` fields
 
@@ -391,6 +417,34 @@ anything the model was told.
 `tool_result` is the structural tool-protocol check: does the N-th main-loop
 request carry a `tool_result` block for that `tool_use` id, with that error flag
 and that substring in its content?
+
+**Wire protocol** — the rest of the request's *structure*: which model id was
+asked for, how many cache breakpoints it carries, whether a header arrived, how
+many blocks of a type a role's messages hold, the order of `tool_result` blocks,
+and the request's own numeric parameters. See the `asserts.py` docstrings for the
+full argument lists.
+
+```json
+{"type": "request_model", "request_index": 0, "equals": "claude-sonnet-4-5-20250929"}
+{"type": "request_model", "request_index": -1, "contains": "haiku"}
+{"type": "request_cache_control", "where": "system", "min": 1, "max": 4}
+{"type": "request_header", "name": "anthropic-beta", "contains": "x"}
+{"type": "request_block", "role": "assistant", "block_type": "thinking", "equals": 1}
+{"type": "tool_result_order", "tool_use_ids": ["toolu_1", "toolu_2"], "same_message": true}
+{"type": "request_body_field", "path": "max_tokens", "equals": 9000}
+{"type": "request_body_field", "path": "thinking.budget_tokens", "min": 1024}
+{"type": "request_body_field", "path": "thinking", "absent": true}
+```
+
+A negative `request_index` counts from the end, so `-1` is the last request of
+that kind — which is how a scenario names "whatever request finally succeeded"
+without pinning a retry count.
+
+`request_body_field` reaches only the wire protocol's own knobs. A path that
+starts at `system`, `messages` or `tools` is **refused by the check itself**,
+because those carry model-facing prose; the only things a scenario may say about
+a reachable field are a number, a bool, or `absent: true` for a documented
+"omit this parameter" switch.
 
 ---
 

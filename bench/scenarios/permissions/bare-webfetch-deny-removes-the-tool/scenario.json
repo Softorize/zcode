@@ -1,0 +1,78 @@
+{
+  "id": "bare-webfetch-deny-removes-the-tool",
+  "category": "permissions",
+  "title": "A bare WebFetch deny rule removes the tool instead of refusing each fetch",
+  "doc_url": "https://code.claude.com/docs/en/permissions#allow-or-deny-every-fetch",
+  "notes": "Documented table row for a bare `WebFetch` rule in `deny`: 'Claude Code removes the WebFetch tool, so Claude can't fetch at all.' This is the complement of webfetch-domain-deny-keeps-tool, which pins the other half of the same table -- WebFetch(domain:*) keeps the tool and refuses each fetch. Together they say the two spellings are not interchangeable. The assertion is on the advertised tool set only, so no fetch is ever attempted and nothing leaves the machine. --tools names WebFetch explicitly, exactly as webfetch-domain-deny-keeps-tool does, so the tool would be advertised were it not for the deny rule -- otherwise the exclusion assertion could pass vacuously.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "WebFetch"
+        ]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "WebFetch"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,WebFetch"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "No fetching here.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "WebFetch"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

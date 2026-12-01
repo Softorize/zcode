@@ -1,0 +1,68 @@
+{
+  "id": "disable-web-fetch-env-removes-the-tool",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_DISABLE_WEB_FETCH removes WebFetch and leaves the rest of the tool set",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented verbatim: 'CLAUDE_CODE_DISABLE_WEB_FETCH | Set to 1 to turn off the WebFetch tool. The WebSearch tool stays available.' An env switch is what an admin can push through MDM or a container image, so it is the deployment-shaped way to stop a fleet fetching URLs; the permission-rule route has its own scenario. --tools names WebFetch, so without the variable it would be advertised and the exclusion cannot pass vacuously.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "WebFetch"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,WebFetch"
+    ],
+    "env": {
+      "CLAUDE_CODE_DISABLE_WEB_FETCH": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Fetching is off.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "WebFetch"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

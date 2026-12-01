@@ -1,0 +1,75 @@
+{
+  "id": "replay-user-messages-echoes-the-input-message",
+  "category": "headless-output",
+  "title": "--replay-user-messages re-emits the stdin user message on stdout",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented verbatim: '--replay-user-messages | Re-emit user messages from stdin back on stdout for acknowledgment. Requires --input-format stream-json and --output-format stream-json'. A host driving the CLI over pipes has no other way to know a queued message was taken off stdin, so the acknowledgement is the whole point. The marker is the scenario's own text, written on stdin, so finding it in a stdout user-role event asserts only that the CLI echoed what it was handed. input-format-stream-json-stdin already pins that the message reaches the request; this pins the echo. The mock's reply deliberately does NOT contain the marker: if it did, the result envelope alone would satisfy stdout_contains and the assertion would pass without any echo happening.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": null,
+    "stdin": "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Repeat the token BENCH-REPLAY-4F8C back to me.\"},\"parent_tool_use_id\":null}\n",
+    "args": [
+      "--input-format",
+      "stream-json",
+      "--replay-user-messages"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "stdout_contains",
+      "value": "BENCH-REPLAY-4F8C"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Acknowledged.",
+      "jsonl_line": -1
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-REPLAY-4F8C",
+      "where": "messages",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}
