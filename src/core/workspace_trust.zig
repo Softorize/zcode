@@ -71,8 +71,15 @@
 //!     read at all.
 //!
 //! And the grant is not silent: the first time it actually changes the outcome
-//! in a run, `warnImplicitGrant` prints one stderr line naming the directory
+//! in a run, `warnGrant` prints one stderr line naming the directory, the file
 //! and the way to switch it off.
+//!
+//! The same line covers the other way this module widened an existing grant: a
+//! `zcode trust allow` entry recorded before it existed was recorded when
+//! `isHookTrusted` ignored the store, i.e. when it did NOT authorise a project
+//! `settings.json` hook. It does now, so `warnGrant` reports a store-backed
+//! grant too -- see `GrantNotice.store` for why that is a diagnostic rather
+//! than a store version bump.
 
 const std = @import("std");
 const env = @import("env.zig");
@@ -167,6 +174,7 @@ pub fn runKind() RunKind {
 pub fn resetForTest() void {
     g_run_kind = .unknown;
     warned = false;
+    memo_valid = false;
 }
 
 // ── Policy resolution ─────────────────────────────────────────────────────
@@ -194,12 +202,21 @@ fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
 /// `workspaceTrust` as one settings source states it. `null` when the source is
 /// absent, unreadable, or carries no (or an unrecognised) value -- an
 /// unparseable value must not silently flip the policy in either direction.
+///
+/// Read through `readSourceIgnoringSelection`, NOT `readSource`: this key is a
+/// safety pin, and `readSource` returns null for a source `--setting-sources`
+/// left out before it reads anything. With the ordinary read, a user-scope
+/// `{"workspaceTrust": "never"}` plus `--setting-sources project` resolved to
+/// "absent" and fell through to the default implicit grant -- an operator's
+/// explicit opt-out failing open in exactly the direction that executes
+/// repository-supplied commands. The selection chooses which files configure
+/// the session; it does not get a vote on whether the brake works.
 fn settingPolicy(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     source: settings_sources.Source,
 ) ?Policy {
-    var parsed = (settings_sources.readSource(allocator, cwd, source, null) catch null) orelse return null;
+    var parsed = (settings_sources.readSourceIgnoringSelection(allocator, cwd, source, null) catch null) orelse return null;
     defer parsed.deinit();
     const raw = settings_sources.getString(parsed.value, SETTINGS_KEY) orelse return null;
     return parsePolicy(raw);
@@ -237,19 +254,85 @@ pub fn resolvePolicy(allocator: std.mem.Allocator, cwd: []const u8) ResolvedPoli
 
 // ── The verdict ───────────────────────────────────────────────────────────
 
+/// Memo for `verdict`. The verdict is asked for once per hook event PER
+/// settings file (`hooks.runConfiguredFromSources`' source loop) and once per
+/// scoped MCP config load, and computing it costs up to four settings-file
+/// reads with a JSON parse each plus, in a `.gated` run, a `git rev-parse` fork
+/// inside `trust.status`. Before this module existed the hook path did none of
+/// that -- `security.isHookTrusted` never consulted the store -- so leaving it
+/// uncached put a subprocess on a path that previously forked nothing.
+///
+/// The key is a hash of every input outside this module that can change the
+/// answer, so a cached `trusted = true` cannot outlive the thing that granted
+/// it:
+///   * `cwd` (the workspace being judged);
+///   * `HOME` / `XDG_CONFIG_HOME`, which is where `paths.resolve` finds the
+///     trust store and the user and policy settings files -- every hermetic
+///     test moves HOME;
+///   * the `ZCODE_WORKSPACE_TRUST` raw value, the `--bare` env mirrors and the
+///     test build's managed-settings relocation;
+///   * the installed `--settings` value (the `flag` policy source);
+///   * the run kind;
+///   * `trust.mutationEpoch()`, so a `trust allow`/`revoke` in this process
+///     invalidates the store bit.
+///
+/// What it does NOT notice is one of those settings files being edited on disk
+/// mid-process. That is deliberate: a run reads its settings once, and the
+/// alternative is re-reading four files per hook event.
+var memo_key: u64 = 0;
+var memo_valid: bool = false;
+var memo_verdict: Verdict = undefined;
+
+fn memoKey(cwd: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0);
+    // Length-prefix every string: otherwise ("/a", "/b") and ("/a/b", "")
+    // hash alike, and a cache hit across two different workspaces is exactly
+    // the stale-grant failure this key exists to prevent.
+    for ([_][]const u8{
+        cwd,
+        env.getenv("HOME") orelse "",
+        env.getenv("XDG_CONFIG_HOME") orelse "",
+        env.getenv(ENV_POLICY) orelse "",
+        env.getenv("ZCODE_SIMPLE") orelse "",
+        env.getenv("CLAUDE_CODE_SIMPLE") orelse "",
+        // Relocates the managed (policy) settings file in a test build, so it
+        // relocates the hard pin this module reads from it.
+        env.getenv("ZCODE_MANAGED_SETTINGS_JSON") orelse "",
+        settings_sources.installedFlagSource() orelse "",
+    }) |s| {
+        h.update(std.mem.asBytes(&@as(u64, s.len)));
+        h.update(s);
+    }
+    h.update(&[_]u8{@backingInt(g_run_kind)});
+    h.update(std.mem.asBytes(&trust.mutationEpoch()));
+    return h.final();
+}
+
 /// Whether repository-supplied *executable* content of the two covered kinds
 /// may run in this working tree, in this run.
 ///
-/// Deliberately uncached. The expensive input is the store lookup, which shells
-/// out to `git rev-parse`, and the ordering below means it is only reached in
-/// the case that already paid for it before this module existed: a `.gated` run
-/// with no `.never`/`.always` pin. The `.print` grant and both pins answer with
-/// no subprocess at all. A cache would have to be invalidated on HOME changes
-/// (every hermetic test moves HOME), and a stale `trusted = true` is the one
-/// failure mode this module must not have.
-///
 /// Every failure path resolves to untrusted.
 pub fn verdict(allocator: std.mem.Allocator, cwd: []const u8) Verdict {
+    const key = memoKey(cwd);
+    if (memo_valid and memo_key == key) return memo_verdict;
+    const computed = computeVerdict(allocator, cwd);
+    memo_key = key;
+    memo_valid = true;
+    memo_verdict = computed;
+    return computed;
+}
+
+/// How many times the full computation has run in this process. Only a test
+/// can tell a memo hit from a miss by its result, so this is how the memo and
+/// its invalidation are asserted on.
+var computations: usize = 0;
+
+pub fn verdictComputations() usize {
+    return computations;
+}
+
+fn computeVerdict(allocator: std.mem.Allocator, cwd: []const u8) Verdict {
+    computations += 1;
     const resolved = resolvePolicy(allocator, cwd);
     switch (resolved.policy) {
         .never => return .{ .trusted = false, .source = .policy_never, .policy = resolved.policy },
@@ -276,36 +359,120 @@ pub fn storeTrusted(allocator: std.mem.Allocator, cwd: []const u8) bool {
     return st.trusted;
 }
 
-/// True when this run is relying on the implicit grant rather than on anything
-/// a human recorded -- i.e. the case worth telling the operator about.
-pub fn isImplicitGrant(v: Verdict) bool {
-    return v.trusted and v.source == .print_implicit;
+/// What a trusted verdict is leaning on, when that is something the operator
+/// should be told about.
+pub const GrantNotice = enum {
+    /// Nothing to report: untrusted, or an explicit `always`/`never` policy the
+    /// operator set themselves.
+    none,
+    /// The documented `-p` implicit grant: nobody approved this directory.
+    print_implicit,
+    /// A `zcode trust allow` entry.
+    ///
+    /// Reported too, because the authority that entry carries is WIDER than the
+    /// authority it was recorded under. Before this module, `isHookTrusted`
+    /// ignored the store, so `zcode trust allow` did not enable a project
+    /// `settings.json` hook at all; an entry written by an older zcode now
+    /// authorises every command string in that repository's settings files on
+    /// the next `git pull`, with no fresh consent. The alternative -- versioning
+    /// the store so old entries grant nothing until re-approved -- would break
+    /// every operator who did approve their checkout, to tell them the same
+    /// thing this line tells them.
+    store,
+};
+
+pub fn grantNotice(v: Verdict) GrantNotice {
+    if (!v.trusted) return .none;
+    return switch (v.source) {
+        .print_implicit => .print_implicit,
+        .store => .store,
+        .policy_always, .policy_never, .untrusted => .none,
+    };
 }
+
+/// True when this run is relying on the implicit grant rather than on anything
+/// a human recorded.
+pub fn isImplicitGrant(v: Verdict) bool {
+    return grantNotice(v) == .print_implicit;
+}
+
+/// Which content kind the grant is about, so the diagnostic can name the right
+/// file and the right way to withdraw it.
+pub const ContentKind = enum { settings_hooks, mcp_servers };
 
 // ── Diagnostic ────────────────────────────────────────────────────────────
 
 var warned: bool = false;
 
-/// Say ONCE, on stderr, that this run executed repository-supplied content
-/// because it is headless, not because anybody approved this directory -- and
-/// name the switch that turns it off.
+/// Whether this run has already emitted its one workspace-trust line. Exposed
+/// so a test can assert that a grant was announced without capturing the
+/// process's stderr, and so a future `zcode security status` can report it.
+pub fn grantWarned() bool {
+    return warned;
+}
+
+/// Say ONCE, on stderr, that this run let repository-supplied content execute
+/// on the strength of something other than a decision taken about this content
+/// -- and name the way to withdraw it.
 ///
-/// A grant of authority to a checkout that the operator never approved must not
-/// be invisible; it also must not be repeated once per hook event, which is why
-/// this is latched. stdout stays clean for machine consumers.
-pub fn warnImplicitGrant(allocator: std.mem.Allocator, cwd: []const u8) void {
+/// A grant of authority to a checkout must not be invisible, and that is true
+/// of both notices: the headless grant, which nobody approved, and the store
+/// entry, which was approved when it meant less than it does now. It also must
+/// not be repeated once per hook event, which is why this is latched. stdout
+/// stays clean for machine consumers.
+pub fn warnGrant(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    v: Verdict,
+    kind: ContentKind,
+    subject: ?[]const u8,
+) void {
+    const notice = grantNotice(v);
+    if (notice == .none) return;
     if (warned) return;
     warned = true;
 
     const root = rootLabel(allocator, cwd);
     defer if (root) |r| allocator.free(r);
 
-    std_io.stderrWriter().print(
-        "warning: workspace trust: {s} is not in the trust store; this headless run is using its" ++
-            " project-scope settings.json hooks and .mcp.json servers (documented `-p` behaviour)." ++
-            " Set {s}=never, or run with --bare, to keep repository-supplied content out of the run.\n",
-        .{ root orelse "this workspace", ENV_POLICY },
-    ) catch {};
+    // A path is filesystem-derived, so a literal newline in it (legal at the
+    // filesystem layer) must not be able to fake a second warning line.
+    const safe_subject: ?[]u8 = if (subject) |s| (display_safe.sanitize(allocator, s) catch null) else null;
+    defer if (safe_subject) |s| allocator.free(s);
+
+    const what: []const u8 = switch (kind) {
+        .settings_hooks => "project-scope settings.json hooks",
+        .mcp_servers => "project .mcp.json servers",
+    };
+    const where: []const u8 = safe_subject orelse switch (kind) {
+        .settings_hooks => ".claude/settings.json",
+        .mcp_servers => ".mcp.json",
+    };
+
+    switch (notice) {
+        .none => unreachable,
+        .print_implicit => std_io.stderrWriter().print(
+            "warning: workspace trust: {s} is not in the trust store; this headless run is using its" ++
+                " {s} ({s}) -- documented `-p` behaviour." ++
+                " Set {s}=never, or run with --bare, to keep repository-supplied content out of the run.\n",
+            .{ root orelse "this workspace", what, where, ENV_POLICY },
+        ) catch {},
+        .store => std_io.stderrWriter().print(
+            "warning: workspace trust: {s} is in the trust store (`zcode trust allow`), so this run is" ++
+                " using its {s} ({s}) -- which a grant recorded by a zcode older than this one did not" ++
+                " cover. {s}, or set {s}=never, to withdraw it.\n",
+            .{
+                root orelse "this workspace",
+                what,
+                where,
+                switch (kind) {
+                    .settings_hooks => "Run `zcode trust hook-revoke <file>` to block just that file, or `zcode trust revoke`",
+                    .mcp_servers => "Run `zcode trust revoke`",
+                },
+                ENV_POLICY,
+            },
+        ) catch {},
+    }
 }
 
 /// The project root as a display-safe string, or null when it cannot be
@@ -379,6 +546,9 @@ const World = struct {
     repo: []u8,
 
     fn init(allocator: std.mem.Allocator) !World {
+        // Run kind, warning latch and verdict memo are process state: clear
+        // them on the way in as well as out.
+        resetForTest();
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         // Creating `{HOME}/.zcode` pins `paths.resolve` to the tmp tree
@@ -531,6 +701,57 @@ test "user settings pin the policy and the env var outranks them" {
         try testing.expect(v.trusted);
         try testing.expectEqual(Source.print_implicit, v.source);
     }
+}
+
+test "the verdict is computed once per run, and a trust-store write invalidates it" {
+    const a = testing.allocator;
+    var world = try World.init(a);
+    defer world.deinit(a);
+
+    // A `.gated` run is the expensive case: no pin and no implicit grant, so
+    // the computation reads the policy, flag and user settings files and then
+    // forks `git rev-parse` inside `trust.status`. `hooks.runConfiguredFromSources`
+    // asks for this once per settings file per hook EVENT, so paying for it
+    // every time puts a subprocess on a path that previously forked nothing.
+    installRunKind(.gated);
+    const before = verdictComputations();
+    for (0..8) |_| try testing.expect(!verdict(a, world.repo).trusted);
+    try testing.expectEqual(@as(usize, 1), verdictComputations() - before);
+
+    // ...and the memo must not outlive what it was keyed on. `zcode trust allow`
+    // in this process is the case a cached `trusted = false` would silently
+    // survive.
+    const msg = try trust.allow(a, world.repo, null);
+    a.free(msg);
+    try testing.expect(verdict(a, world.repo).trusted);
+    try testing.expectEqual(@as(usize, 2), verdictComputations() - before);
+
+    // A different working tree is a different question, so it does not read
+    // the first one's answer out of the memo.
+    _ = verdict(a, world.home);
+    try testing.expectEqual(@as(usize, 3), verdictComputations() - before);
+}
+
+test "a user-scope never pin survives --setting-sources project" {
+    const a = testing.allocator;
+    var world = try World.init(a);
+    defer world.deinit(a);
+    defer settings_sources.installEnabledSources(null);
+
+    try world.write(".zcode/settings.json", "{\"workspaceTrust\": \"never\"}");
+    installRunKind(.print);
+
+    // `--setting-sources project` says which files CONFIGURE the session. It
+    // must not be able to drop a safety pin: reading `workspaceTrust` through
+    // `readSource` returned null for the disabled user source before opening
+    // the file, so the operator's explicit `never` resolved to "absent" and
+    // fell through to the default implicit grant -- failing open in exactly
+    // the direction that executes repository-supplied commands.
+    settings_sources.installEnabledSources(.{ .user = false, .project = true, .local = true });
+    const v = verdict(a, world.repo);
+    try testing.expect(!v.trusted);
+    try testing.expectEqual(Policy.never, v.policy);
+    try testing.expectEqual(Source.policy_never, v.source);
 }
 
 test "a managed settings pin outranks the env var" {

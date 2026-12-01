@@ -251,7 +251,27 @@ pub fn readSource(
     // policy. Gating here rather than at each consumer is what makes the flag
     // mean the same thing everywhere.
     if (!sourceEnabled(source)) return null;
+    return readSourceIgnoringSelection(allocator, cwd, source, flag_path);
+}
 
+/// `readSource` without the `--setting-sources` gate.
+///
+/// For the one class of key that the source selection must not be able to
+/// drop: a SAFETY PIN, i.e. a setting whose whole point is to withhold
+/// authority (`workspaceTrust`, read by `core/workspace_trust.zig`). The
+/// selection says which sources *configure* the session; silently discarding an
+/// operator's `"workspaceTrust": "never"` because they also passed
+/// `--setting-sources project` would fail open in exactly the direction that
+/// executes repository-supplied commands.
+///
+/// Every other caller wants `readSource`. A key that GRANTS something must stay
+/// behind the gate, or `--setting-sources` would stop meaning anything.
+pub fn readSourceIgnoringSelection(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    source: Source,
+    flag_path: ?[]const u8,
+) !?std.json.Parsed(std.json.Value) {
     // config-layout-01: the user scope reads BOTH `~/.claude/settings.json`
     // (the reference location) and zcode's own `{zcode_home}/settings.json`,
     // merged with zcode winning on a shared key. Every other scope is a

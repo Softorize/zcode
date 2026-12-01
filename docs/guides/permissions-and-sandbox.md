@@ -189,7 +189,7 @@ Everything else stays on the trust store in every kind of run: the project's
 project subagent or `SKILL.md`, the legacy `.zcode/hooks/*.sh` files, and a
 `headersHelper` on a `.mcp.json` server.
 
-Four ways to switch the headless grant off, from blunt to surgical:
+Five ways to switch the headless grant off, from blunt to surgical:
 
 | Switch | Effect |
 | --- | --- |
@@ -197,11 +197,23 @@ Four ways to switch the headless grant off, from blunt to surgical:
 | `"workspaceTrust": "never"` or `"store"` in user, `--settings` or managed settings | Same, as policy. A managed value cannot be lifted by the env var |
 | `--bare` | Reads no project hooks, skills, commands, subagents, plugins or `.mcp.json` |
 | `--setting-sources user` | Reads neither the project's settings files nor its `.mcp.json` |
+| `zcode trust hook-revoke <file>` | Blocks that one hook-declaring file, under any policy and in any run |
 
 `ZCODE_WORKSPACE_TRUST=always` goes the other way, for an automation host that
 owns its checkout: every run treats the working tree's content as the
 operator's own. The `workspaceTrust` key is deliberately **not** read from a
-repository settings file, so a checkout cannot vote on its own trust.
+repository settings file, so a checkout cannot vote on its own trust — and it
+*is* read regardless of `--setting-sources`, because a selection of which files
+configure a session should not be able to drop a safety pin.
 
-When the headless grant is what actually let repository content run, zcode
-prints one line to stderr naming the directory and the way to turn it off.
+A decision you recorded about one file outranks any grant made about the
+directory: `zcode trust hook-allow <file>` covers exactly the version of the
+file you looked at, so editing the file withdraws the grant, and
+`zcode trust hook-revoke <file>` keeps blocking it even in a headless run or a
+workspace in the trust store. `hook-allow` again is how you re-approve it.
+
+When something other than a decision about the file itself is what let
+repository content run, zcode prints one line to stderr naming the directory,
+the file and the way to withdraw it. That covers both the headless grant and a
+`zcode trust allow` recorded by an earlier zcode, which did not authorise a
+project `settings.json` hook at the time it was written.

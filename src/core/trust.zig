@@ -21,6 +21,17 @@ pub const TrustStatus = struct {
     }
 };
 
+/// Bumped by every in-process mutation of the store. `status()` costs a
+/// `git rev-parse` fork plus a file read, so `core/workspace_trust.zig` caches
+/// its answer for the process; this counter is the token that tells a cached
+/// answer apart from one taken before an `allow`/`revoke` in the same run.
+/// Nothing else may depend on its value, only on the fact that it changes.
+var mutation_epoch: u64 = 0;
+
+pub fn mutationEpoch() u64 {
+    return mutation_epoch;
+}
+
 pub fn status(allocator: std.mem.Allocator, cwd: []const u8) !TrustStatus {
     const root = try projectRoot(allocator, cwd);
     errdefer allocator.free(root);
@@ -89,6 +100,7 @@ pub fn allow(allocator: std.mem.Allocator, cwd: []const u8, target: ?[]const u8)
     }
 
     try writeEntries(allocator, store_path, updated.items);
+    mutation_epoch +%= 1;
     try writeWorkspaceMarker(allocator, root);
 
     return std.fmt.allocPrint(allocator, "trusted repo: {s}", .{root});
@@ -133,6 +145,7 @@ pub fn revoke(allocator: std.mem.Allocator, cwd: []const u8, target: ?[]const u8
     }
 
     try writeEntries(allocator, store_path, updated.items);
+    mutation_epoch +%= 1;
     deleteWorkspaceMarker(allocator, root) catch {};
 
     return std.fmt.allocPrint(allocator, "revoked repo trust: {s}", .{root});
