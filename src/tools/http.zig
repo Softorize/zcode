@@ -213,7 +213,10 @@ fn writeToolRequestFiles(
     body: ?[]const u8,
     curl_method: http_common.HttpMethod,
 ) !http_common.CurlRequestFiles {
-    return http_common.writeCurlRequestFiles(allocator, method_name, url, headers, body, curl_method, .withhold);
+    // No address pin: WebFetch connects to the URL as resolved at
+    // connect time. Pinning is only for the private-LAN plaintext grant
+    // (see `core/private_net.zig`), which this path does not hold.
+    return http_common.writeCurlRequestFiles(allocator, method_name, url, headers, body, curl_method, .withhold, .{});
 }
 
 const CurlResponseWithStatus = struct {

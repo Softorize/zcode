@@ -7,30 +7,140 @@ const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const extractors = @import("extractors.zig");
+const egress = @import("../core/egress.zig");
+
+/// Which endpoint this adapter is pointed at. Both speak
+/// `/v1/chat/completions`, which is why they share every request
+/// builder below; what differs is what may be assumed about the peer.
+///
+///   `.cloud`      -- OpenAI itself, or any provider reached over the
+///                    internet. HTTPS is mandatory and an API key is
+///                    mandatory.
+///   `.compatible` -- a server the operator named: vLLM, llama.cpp,
+///                    LM Studio, a gateway. Plaintext http:// is
+///                    permitted when the host turns out to be on the
+///                    operator's own machine or network (see
+///                    `core/private_net.zig`), and no API key is
+///                    required, because these servers overwhelmingly
+///                    ship without one.
+pub const Flavor = enum {
+    cloud,
+    compatible,
+
+    fn providerName(self: Flavor) []const u8 {
+        return switch (self) {
+            .cloud => "openai",
+            .compatible => "openai-compatible",
+        };
+    }
+
+    /// The egress policy requests from this flavor are checked against.
+    /// Only `.compatible` carries the private-LAN plaintext grant, so
+    /// pointing OPENAI_BASE_URL at http:// still refuses -- an operator
+    /// has to say which endpoint is the on-prem one.
+    fn egressPolicy(self: Flavor) egress.Policy {
+        return switch (self) {
+            .cloud => .{},
+            .compatible => .{ .allow_private_network_plaintext = true },
+        };
+    }
+};
+
+/// What an OpenAI-compatible server gets in its Authorization header
+/// when no key is configured. vLLM, llama.cpp and LM Studio ignore the
+/// header entirely unless started with `--api-key`; sending a fixed
+/// placeholder keeps one code path instead of a conditional header, and
+/// it is the same string the OpenAI SDK users of these servers pass as
+/// their key.
+pub const no_key_placeholder = "none";
 
 const OpenAIAdapter = struct {
+    flavor: Flavor,
     api_key: ?[]u8,
     base_url: []u8,
     timeout_ms: u32,
     retry_count: u8,
     cb: circuit_breaker.CircuitBreaker,
+
+    /// The credential for the Authorization header, or
+    /// `error.MissingApiKey` when this flavor requires one and has none.
+    fn credential(self: *const OpenAIAdapter) error{MissingApiKey}![]const u8 {
+        if (self.api_key) |key| return key;
+        return switch (self.flavor) {
+            .cloud => error.MissingApiKey,
+            .compatible => no_key_placeholder,
+        };
+    }
 };
 
 pub fn create(allocator: std.mem.Allocator, cfg: types.ProviderConfig) !types.ProviderAdapter {
+    return createWithFlavor(allocator, cfg, .cloud);
+}
+
+/// The `openai-compatible` provider: same wire protocol, different
+/// assumptions about the peer. See `Flavor`.
+pub fn createCompatible(allocator: std.mem.Allocator, cfg: types.ProviderConfig) !types.ProviderAdapter {
+    return createWithFlavor(allocator, cfg, .compatible);
+}
+
+pub fn createWithFlavor(allocator: std.mem.Allocator, cfg: types.ProviderConfig, flavor: Flavor) !types.ProviderAdapter {
     const adapter = try allocator.create(OpenAIAdapter);
+    errdefer allocator.destroy(adapter);
+
+    const base_url = if (cfg.base_url) |v|
+        try normalizeBaseUrl(allocator, v)
+    else switch (flavor) {
+        .cloud => try allocator.dupe(u8, "https://api.openai.com"),
+        // No sensible default exists for "some server on your network";
+        // the operator names it with OPENAI_COMPAT_BASE_URL or
+        // provider_base_url. Loopback is the one guess worth making,
+        // since every one of these servers binds it by default.
+        .compatible => try allocator.dupe(u8, "http://127.0.0.1:8000"),
+    };
+    errdefer allocator.free(base_url);
+
     adapter.* = .{
+        .flavor = flavor,
         .api_key = if (cfg.api_key) |key| try allocator.dupe(u8, key) else null,
-        .base_url = if (cfg.base_url) |v| try allocator.dupe(u8, v) else try allocator.dupe(u8, "https://api.openai.com"),
-        .timeout_ms = cfg.timeout_ms,
+        .base_url = base_url,
+        .timeout_ms = switch (flavor) {
+            .cloud => cfg.timeout_ms,
+            // A self-hosted model loads weights on the first request and
+            // generates on hardware nobody sized for latency. Same
+            // floor the `local` provider uses, for the same reason.
+            .compatible => @max(cfg.timeout_ms, 600_000),
+        },
         .retry_count = cfg.retry_count,
         .cb = circuit_breaker.CircuitBreaker.init(5, 30),
     };
 
     return .{
-        .name = "openai",
+        .name = flavor.providerName(),
         .ctx = adapter,
         .vtable = &vtable,
     };
+}
+
+/// Reduce a configured base URL to the form the endpoint builders below
+/// expect: an origin (plus any gateway path prefix) with no trailing
+/// slash and no trailing `/v1`.
+///
+/// Every published example of these servers writes the base URL WITH the
+/// version segment -- `http://host:8080/v1` is what vLLM prints, what
+/// the OpenAI SDK wants, and what `OPENAI_BASE_URL` means to most other
+/// tools -- while zcode appends `/v1/chat/completions` itself. Taking
+/// the value literally produced `/v1/v1/chat/completions` and a 404 that
+/// looked like a broken server, so both spellings have to mean the same
+/// thing. A gateway prefix survives: `https://gw/openai/v1` becomes
+/// `https://gw/openai`, and the endpoint is `https://gw/openai/v1/...`.
+fn normalizeBaseUrl(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    while (std.mem.endsWith(u8, trimmed, "/")) trimmed = trimmed[0 .. trimmed.len - 1];
+    if (std.mem.endsWith(u8, trimmed, "/v1")) {
+        trimmed = trimmed[0 .. trimmed.len - "/v1".len];
+        while (std.mem.endsWith(u8, trimmed, "/")) trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    return allocator.dupe(u8, trimmed);
 }
 
 const vtable = types.ProviderAdapter.VTable{
@@ -52,32 +162,36 @@ fn deinit(ctx: *anyopaque, allocator: std.mem.Allocator) void {
 fn listModels(ctx: *anyopaque, allocator: std.mem.Allocator) ![]types.ModelInfo {
     const self: *OpenAIAdapter = @ptrCast(@alignCast(ctx));
 
-    if (self.api_key) |key| {
-        const auth = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{key});
-        defer allocator.free(auth);
+    // `.cloud` with no key cannot discover anything, so it does not try.
+    // `.compatible` always tries: these servers answer /v1/models
+    // unauthenticated, and it is the only way to learn the model id and
+    // the context window the operator actually loaded.
+    const key = self.credential() catch return staticModels(allocator, self.flavor);
 
-        const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/models", .{self.base_url});
-        defer allocator.free(endpoint);
+    const auth = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{key});
+    defer allocator.free(auth);
 
-        const raw = common.callHttp(allocator, .GET, endpoint, &.{auth}, null, self.timeout_ms) catch |err| {
-            std.log.warn("openai: model discovery failed: {s}", .{@errorName(err)});
-            return staticModels(allocator);
-        };
-        {
-            defer allocator.free(raw);
-            if (parseDiscoveredModels(allocator, raw)) |models| return models else |err| {
-                std.log.warn("openai: model discovery parse failed ({s}); falling back to built-in list", .{@errorName(err)});
-            }
+    const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/models", .{self.base_url});
+    defer allocator.free(endpoint);
+
+    const raw = common.callHttpWithPolicy(allocator, .GET, endpoint, &.{auth}, null, self.timeout_ms, self.flavor.egressPolicy()) catch |err| {
+        std.log.warn("{s}: model discovery failed: {s}", .{ self.flavor.providerName(), @errorName(err) });
+        return staticModels(allocator, self.flavor);
+    };
+    {
+        defer allocator.free(raw);
+        if (parseDiscoveredModels(allocator, raw, self.flavor)) |models| return models else |err| {
+            std.log.warn("{s}: model discovery parse failed ({s}); falling back to built-in list", .{ self.flavor.providerName(), @errorName(err) });
         }
     }
 
-    return staticModels(allocator);
+    return staticModels(allocator, self.flavor);
 }
 
 fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) !types.ModelResponse {
     const self: *OpenAIAdapter = @ptrCast(@alignCast(ctx));
 
-    const key = self.api_key orelse return error.MissingApiKey;
+    const key = try self.credential();
     const auth = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{key});
     defer allocator.free(auth);
 
@@ -118,7 +232,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         if (retries > 0) try common.checkCancelled();
         if (!self.cb.allowRequest()) return error.CircuitBreakerOpen;
 
-        const raw = common.callHttpJson(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms) catch |err| {
+        const raw = common.callHttpJsonWithPolicy(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms, self.flavor.egressPolicy()) catch |err| {
             self.cb.recordFailure();
             if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
             const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
@@ -127,7 +241,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
             // headless/background calls).
             common.notifyRetryStatus(delay_ms, retries + 1);
             clock.sleepNanos(delay_ms * std.time.ns_per_ms);
-            std.log.warn("openai: request failed ({s}), retry {d}/{d}", .{ @errorName(err), retries + 1, self.retry_count });
+            std.log.warn("{s}: request failed ({s}), retry {d}/{d}", .{ self.flavor.providerName(), @errorName(err), retries + 1, self.retry_count });
             retries += 1;
             continue;
         };
@@ -151,8 +265,8 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
             // headless/background calls).
             common.notifyRetryStatus(delay_ms, retries + 1);
             std.log.warn(
-                "openai: provider returned retryable error body, retry {d}/{d} after {d}ms",
-                .{ retries + 1, self.retry_count, delay_ms },
+                "{s}: provider returned retryable error body, retry {d}/{d} after {d}ms",
+                .{ self.flavor.providerName(), retries + 1, self.retry_count, delay_ms },
             );
             allocator.free(raw);
             clock.sleepNanos(delay_ms * std.time.ns_per_ms);
@@ -191,7 +305,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
 fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) ![]const u8 {
     const self: *OpenAIAdapter = @ptrCast(@alignCast(ctx));
 
-    const key = self.api_key orelse return error.MissingApiKey;
+    const key = try self.credential();
     const auth = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{key});
     defer allocator.free(auth);
 
@@ -218,13 +332,13 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{self.base_url});
     defer allocator.free(endpoint);
 
-    return common.callHttpJsonStream(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms);
+    return common.callHttpJsonStreamWithPolicy(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms, self.flavor.egressPolicy());
 }
 
 fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest, chunk_cb: ?common.StreamChunkCallback) ![]const u8 {
     const self: *OpenAIAdapter = @ptrCast(@alignCast(ctx));
 
-    const key = self.api_key orelse return error.MissingApiKey;
+    const key = try self.credential();
     const auth = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{key});
     defer allocator.free(auth);
 
@@ -251,27 +365,36 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{self.base_url});
     defer allocator.free(endpoint);
 
-    return common.callHttpJsonStreamWithCallback(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms, chunk_cb);
+    return common.callHttpJsonStreamWithCallbackAndPolicy(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms, chunk_cb, self.flavor.egressPolicy());
 }
 
 fn healthcheck(ctx: *anyopaque, allocator: std.mem.Allocator) !void {
     const self: *OpenAIAdapter = @ptrCast(@alignCast(ctx));
-    if (self.api_key == null) return error.MissingApiKey;
+    _ = try self.credential();
     const models = try listModels(ctx, allocator);
     defer freeModelInfos(allocator, models);
 }
 
 const freeModelInfos = common.freeModelInfos;
 
-fn staticModels(allocator: std.mem.Allocator) ![]types.ModelInfo {
+/// What the cloud provider's own models carry when nothing was
+/// discovered.
+const default_context_window: usize = 128_000;
+
+fn staticModels(allocator: std.mem.Allocator, flavor: Flavor) ![]types.ModelInfo {
     var out = std.array_list.Managed(types.ModelInfo).init(allocator);
     errdefer common.freeAndDeinitModelList(&out, allocator);
-    try common.appendModelInfoOwned(allocator, &out, "gpt-4.1", "openai", 128_000);
-    try common.appendModelInfoOwned(allocator, &out, "gpt-4.1-mini", "openai", 128_000);
+    // A compatible endpoint serves whatever the operator loaded, so
+    // there is no honest built-in list: guessing `gpt-4.1` would offer a
+    // model that cannot exist there. An empty list leaves `/model` and
+    // `zcode models` saying nothing was discovered, which is true.
+    if (flavor == .compatible) return out.toOwnedSlice();
+    try common.appendModelInfoOwned(allocator, &out, "gpt-4.1", "openai", default_context_window);
+    try common.appendModelInfoOwned(allocator, &out, "gpt-4.1-mini", "openai", default_context_window);
     return out.toOwnedSlice();
 }
 
-fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8) ![]types.ModelInfo {
+fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8, flavor: Flavor) ![]types.ModelInfo {
     var parsed = try parse_helpers.parseJsonBounded(std.json.Value, allocator, json);
     defer parsed.deinit();
 
@@ -286,14 +409,46 @@ fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8) ![]type
         if (item != .object) continue;
         const id = item.object.get("id") orelse continue;
         if (id != .string) continue;
-        if (!isLikelyChatModel(id.string)) continue;
+        // A compatible endpoint's model id is whatever the operator
+        // named their weights, so the chat-model heuristic -- which
+        // exists to filter OpenAI's embedding and audio models out of a
+        // long catalog -- cannot be applied to it. These servers serve
+        // one or two models and they are the ones to use.
+        if (flavor == .cloud and !isLikelyChatModel(id.string)) continue;
 
-        try common.appendModelInfoOwned(allocator, &out, id.string, "openai", 128_000);
+        try common.appendModelInfoOwned(
+            allocator,
+            &out,
+            id.string,
+            flavor.providerName(),
+            discoveredContextWindow(item.object) orelse default_context_window,
+        );
         if (out.items.len >= 64) break;
     }
 
     if (out.items.len == 0) return error.NoModels;
     return out.toOwnedSlice();
+}
+
+/// The context window a `/v1/models` entry advertises.
+///
+/// vLLM reports `max_model_len`, which is the authoritative number: it is
+/// the window the server was actually started with, not the model
+/// family's nominal one, and it is routinely smaller (a 262144-token
+/// model served with `--max-model-len 32768`). llama.cpp and LM Studio
+/// report `context_length`, and a few gateways copy OpenRouter's
+/// `context_window`. Without this every discovered model inherited the
+/// 128k OpenAI default, so an operator serving a 262144-token model was
+/// silently held to 128k and one serving 8k would have overflowed.
+fn discoveredContextWindow(entry: std.json.ObjectMap) ?usize {
+    const keys = [_][]const u8{ "max_model_len", "context_length", "context_window" };
+    for (keys) |key| {
+        const value = entry.get(key) orelse continue;
+        if (value != .integer) continue;
+        if (value.integer <= 0) continue;
+        return @intCast(value.integer);
+    }
+    return null;
 }
 
 fn isLikelyChatModel(id: []const u8) bool {
@@ -378,6 +533,201 @@ fn openaiModelAcceptsReasoningEffort(model: []const u8) bool {
 }
 
 const testing = std.testing;
+
+// --- The openai-compatible flavor -------------------------------------
+
+test "normalizeBaseUrl accepts a base URL with or without the version segment" {
+    const cases = [_]struct { in: []const u8, want: []const u8 }{
+        // The two spellings that must mean the same endpoint.
+        .{ .in = "http://vllm.local:8080/v1", .want = "http://vllm.local:8080" },
+        .{ .in = "http://vllm.local:8080", .want = "http://vllm.local:8080" },
+        // Trailing slashes, with and without the version segment.
+        .{ .in = "http://vllm.local:8080/v1/", .want = "http://vllm.local:8080" },
+        .{ .in = "http://vllm.local:8080/", .want = "http://vllm.local:8080" },
+        .{ .in = "http://vllm.local:8080/v1///", .want = "http://vllm.local:8080" },
+        // Surrounding whitespace, as a shell export or a TOML value can carry.
+        .{ .in = "  http://vllm.local:8080/v1\n", .want = "http://vllm.local:8080" },
+        // A gateway path prefix survives; only the version segment goes.
+        .{ .in = "https://gw.example.com/openai/v1", .want = "https://gw.example.com/openai" },
+        .{ .in = "https://api.openai.com/v1", .want = "https://api.openai.com" },
+        // `/v1` is stripped only as a whole final segment.
+        .{ .in = "http://host:8080/v1beta", .want = "http://host:8080/v1beta" },
+        .{ .in = "http://host:8080/myv1", .want = "http://host:8080/myv1" },
+    };
+    for (cases) |c| {
+        const got = try normalizeBaseUrl(testing.allocator, c.in);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(c.want, got);
+    }
+}
+
+test "both base URL spellings build the same chat endpoint" {
+    for ([_][]const u8{ "http://vllm.local:8080/v1", "http://vllm.local:8080" }) |configured| {
+        var adapter = try createCompatible(testing.allocator, .{
+            .name = "openai-compatible",
+            .api_key = null,
+            .base_url = configured,
+            .timeout_ms = 60_000,
+            .retry_count = 2,
+        });
+        defer adapter.deinit(testing.allocator);
+        const self: *OpenAIAdapter = @ptrCast(@alignCast(adapter.ctx));
+
+        const endpoint = try std.fmt.allocPrint(testing.allocator, "{s}/v1/chat/completions", .{self.base_url});
+        defer testing.allocator.free(endpoint);
+        try testing.expectEqualStrings("http://vllm.local:8080/v1/chat/completions", endpoint);
+    }
+}
+
+test "openai-compatible needs no API key and openai still does" {
+    var compatible = try createCompatible(testing.allocator, .{
+        .name = "openai-compatible",
+        .api_key = null,
+        .base_url = "http://127.0.0.1:8000/v1",
+        .timeout_ms = 60_000,
+        .retry_count = 2,
+    });
+    defer compatible.deinit(testing.allocator);
+    const compatible_self: *OpenAIAdapter = @ptrCast(@alignCast(compatible.ctx));
+    try testing.expectEqualStrings(no_key_placeholder, try compatible_self.credential());
+    try testing.expectEqualStrings("openai-compatible", compatible.name);
+
+    var cloud = try create(testing.allocator, .{
+        .name = "openai",
+        .api_key = null,
+        .base_url = null,
+        .timeout_ms = 60_000,
+        .retry_count = 2,
+    });
+    defer cloud.deinit(testing.allocator);
+    const cloud_self: *OpenAIAdapter = @ptrCast(@alignCast(cloud.ctx));
+    try testing.expectError(error.MissingApiKey, cloud_self.credential());
+    try testing.expectEqualStrings("openai", cloud.name);
+}
+
+test "a configured key still wins on the compatible flavor" {
+    var adapter = try createCompatible(testing.allocator, .{
+        .name = "openai-compatible",
+        .api_key = "gateway-token", // sast: allow -- test fixture, not a real key
+        .base_url = "https://gw.example.com/v1",
+        .timeout_ms = 60_000,
+        .retry_count = 2,
+    });
+    defer adapter.deinit(testing.allocator);
+    const self: *OpenAIAdapter = @ptrCast(@alignCast(adapter.ctx));
+    try testing.expectEqualStrings("gateway-token", try self.credential());
+}
+
+test "only the compatible flavor carries the private-LAN plaintext grant" {
+    // The grant is what lets an on-prem endpoint be reached over plain
+    // HTTP. It must not leak onto `openai`, or OPENAI_BASE_URL=http://...
+    // would silently start working and put the key on the wire.
+    try testing.expect(Flavor.compatible.egressPolicy().allow_private_network_plaintext);
+    try testing.expect(!Flavor.cloud.egressPolicy().allow_private_network_plaintext);
+
+    const lan = "http://192.168.1.50:8080/v1/chat/completions";
+    try testing.expectEqual(egress.Decision.allow, egress.checkUrl(testing.allocator, lan, Flavor.compatible.egressPolicy()));
+    try testing.expectEqual(egress.Decision.deny_scheme, egress.checkUrl(testing.allocator, lan, Flavor.cloud.egressPolicy()));
+
+    // Neither flavor reaches a public host in clear.
+    const public = "http://api.example.com/v1/chat/completions";
+    try testing.expectEqual(egress.Decision.deny_scheme, egress.checkUrl(testing.allocator, public, Flavor.compatible.egressPolicy()));
+    try testing.expectEqual(egress.Decision.deny_scheme, egress.checkUrl(testing.allocator, public, Flavor.cloud.egressPolicy()));
+
+    // And HTTPS is unaffected on both.
+    const tls = "https://api.openai.com/v1/chat/completions";
+    try testing.expectEqual(egress.Decision.allow, egress.checkUrl(testing.allocator, tls, Flavor.compatible.egressPolicy()));
+    try testing.expectEqual(egress.Decision.allow, egress.checkUrl(testing.allocator, tls, Flavor.cloud.egressPolicy()));
+}
+
+test "discoverContextWindow reads vLLM's max_model_len and its equivalents" {
+    const cases = [_]struct { entry: []const u8, want: ?usize }{
+        // vLLM: the window the server was started with.
+        .{ .entry = "{\"id\":\"glm\",\"max_model_len\":262144}", .want = 262144 },
+        // Served smaller than the model's nominal window, which is the
+        // case that makes reading this field matter.
+        .{ .entry = "{\"id\":\"glm\",\"max_model_len\":32768}", .want = 32768 },
+        // llama.cpp / LM Studio.
+        .{ .entry = "{\"id\":\"q\",\"context_length\":8192}", .want = 8192 },
+        // OpenRouter-style gateways.
+        .{ .entry = "{\"id\":\"q\",\"context_window\":16384}", .want = 16384 },
+        // Nothing usable -> the caller's default.
+        .{ .entry = "{\"id\":\"gpt-4.1\"}", .want = null },
+        .{ .entry = "{\"id\":\"q\",\"max_model_len\":null}", .want = null },
+        .{ .entry = "{\"id\":\"q\",\"max_model_len\":0}", .want = null },
+        .{ .entry = "{\"id\":\"q\",\"max_model_len\":-1}", .want = null },
+        .{ .entry = "{\"id\":\"q\",\"max_model_len\":\"262144\"}", .want = null },
+    };
+    for (cases) |c| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.entry, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(c.want, discoveredContextWindow(parsed.value.object));
+    }
+}
+
+test "model discovery carries the compatible endpoint's own id and window" {
+    // Shaped like a real vLLM /v1/models body. The id is not an OpenAI
+    // model name and must survive anyway, and the window has to come
+    // from the server rather than the 128k cloud default.
+    const body =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"my-org/local-model-32b\",\"object\":\"model\"," ++
+        "\"owned_by\":\"vllm\",\"max_model_len\":262144}]}";
+
+    const models = try parseDiscoveredModels(testing.allocator, body, .compatible);
+    defer common.freeModelInfos(testing.allocator, models);
+
+    try testing.expectEqual(@as(usize, 1), models.len);
+    try testing.expectEqualStrings("my-org/local-model-32b", models[0].id);
+    try testing.expectEqualStrings("openai-compatible", models[0].provider);
+    try testing.expectEqual(@as(usize, 262144), models[0].context_window);
+}
+
+test "model discovery keeps filtering OpenAI's catalog on the cloud flavor" {
+    const body =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4.1\"}," ++
+        // `local-model-32b` is deliberately not an OpenAI-shaped name
+        // and carries no `org/model` slash, so the cloud filter rejects
+        // it; see `isLikelyChatModel`.
+        "{\"id\":\"text-embedding-3-large\"},{\"id\":\"local-model-32b\"}]}";
+
+    const cloud = try parseDiscoveredModels(testing.allocator, body, .cloud);
+    defer common.freeModelInfos(testing.allocator, cloud);
+    try testing.expectEqual(@as(usize, 1), cloud.len);
+    try testing.expectEqualStrings("gpt-4.1", cloud[0].id);
+    try testing.expectEqual(@as(usize, default_context_window), cloud[0].context_window);
+
+    // The compatible flavor takes the list as given: the operator's
+    // model ids are not OpenAI's and cannot be pattern-matched.
+    const compatible = try parseDiscoveredModels(testing.allocator, body, .compatible);
+    defer common.freeModelInfos(testing.allocator, compatible);
+    try testing.expectEqual(@as(usize, 3), compatible.len);
+}
+
+test "staticModels offers no invented models for a compatible endpoint" {
+    const compatible = try staticModels(testing.allocator, .compatible);
+    defer common.freeModelInfos(testing.allocator, compatible);
+    try testing.expectEqual(@as(usize, 0), compatible.len);
+
+    const cloud = try staticModels(testing.allocator, .cloud);
+    defer common.freeModelInfos(testing.allocator, cloud);
+    try testing.expect(cloud.len > 0);
+}
+
+test "the compatible flavor's timeout floor survives a short configured timeout" {
+    // A self-hosted model loads weights on the first request; a 60s
+    // ceiling turns that into a transport error on every cold start.
+    var adapter = try createCompatible(testing.allocator, .{
+        .name = "openai-compatible",
+        .api_key = null,
+        .base_url = "http://127.0.0.1:8000",
+        .timeout_ms = 5_000,
+        .retry_count = 2,
+    });
+    defer adapter.deinit(testing.allocator);
+    const self: *OpenAIAdapter = @ptrCast(@alignCast(adapter.ctx));
+    try testing.expect(self.timeout_ms >= 600_000);
+}
+
 test "isLikelyChatModel accepts gpt" {
     try testing.expect(isLikelyChatModel("gpt-4.1"));
 }

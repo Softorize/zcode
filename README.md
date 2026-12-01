@@ -253,6 +253,20 @@ export GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta
 export OLLAMA_BASE_URL=http://127.0.0.1:11434
 ```
 
+Running your own OpenAI-compatible server (vLLM, llama.cpp, LM Studio) on your
+network? `openai-compatible` needs no API key, takes the base URL with or
+without a trailing `/v1`, and permits plain HTTP when the host resolves to
+loopback or a private LAN address:
+
+```bash
+export OPENAI_COMPAT_BASE_URL=http://vllm.your-lan.local:8080/v1
+zcode --provider openai-compatible --model your-model-id
+```
+
+A public address, or a name that resolves to one, is still refused. See
+[docs/reference/providers.md](docs/reference/providers.md); `zcode doctor`
+explains the verdict on your exact base URL.
+
 `zcode --list-env` prints every environment variable zcode reads, with the
 current value, secrets redacted.
 

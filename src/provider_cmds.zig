@@ -261,7 +261,22 @@ fn providerAuthSource(allocator: std.mem.Allocator, cfg: *const config_mod.Confi
     } else |_| {}
     if (std.mem.eql(u8, cfg.default_provider, provider_name) and cfg.provider_api_key.len > 0) return "config";
     if (std.mem.eql(u8, cfg.fallback_provider, provider_name) and cfg.fallback_provider_api_key.len > 0) return "config";
+
+    // `openai-compatible` requires no key -- a self-hosted vLLM /
+    // llama.cpp / LM Studio server ignores the Authorization header
+    // unless it was started with one (see `providers/openai.zig`). What
+    // makes it usable is a base URL, so reporting configured=false for a
+    // fully working endpoint would be wrong. Every other provider keeps
+    // meaning "a credential is resolvable".
+    if (std.mem.eql(u8, provider_name, "openai-compatible") and compatEndpointConfigured(cfg)) return "base_url";
     return "none";
+}
+
+fn compatEndpointConfigured(cfg: *const config_mod.Config) bool {
+    if (@import("core/env.zig").getenv("OPENAI_COMPAT_BASE_URL") != null) return true;
+    if (std.mem.eql(u8, cfg.default_provider, "openai-compatible") and cfg.provider_base_url.len > 0) return true;
+    if (std.mem.eql(u8, cfg.fallback_provider, "openai-compatible") and cfg.fallback_provider_base_url.len > 0) return true;
+    return false;
 }
 
 fn providerEnvConfigured(provider_name: []const u8) bool {
@@ -279,6 +294,25 @@ fn providerEnvConfigured(provider_name: []const u8) bool {
 }
 
 const testing = std.testing;
+
+test "openai-compatible reads as configured from a base URL alone" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+
+    // No key anywhere and no endpoint: nothing is configured.
+    try testing.expectEqualStrings("none", providerAuthSource(alloc, &cfg, "openai-compatible"));
+
+    // A base URL is what makes this provider usable, so it counts.
+    alloc.free(cfg.default_provider);
+    cfg.default_provider = try alloc.dupe(u8, "openai-compatible");
+    alloc.free(cfg.provider_base_url);
+    cfg.provider_base_url = try alloc.dupe(u8, "http://127.0.0.1:8000/v1");
+    try testing.expectEqualStrings("base_url", providerAuthSource(alloc, &cfg, "openai-compatible"));
+
+    // The same base URL does NOT make a key-requiring provider configured.
+    try testing.expectEqualStrings("none", providerAuthSource(alloc, &cfg, "openai"));
+}
 
 test "providerEnv returns correct env var names" {
     try testing.expectEqualStrings("OPENAI_API_KEY", providerEnv("openai").?);

@@ -4534,16 +4534,37 @@ fn updateContextWindowForModel(_: std.mem.Allocator, runtime: *AgentRuntime, cat
     );
 }
 
+/// Where a catalog entry's context window came from, which is what
+/// decides who wins when the same model id arrives twice.
+const CatalogSource = enum {
+    /// `model_context_window` from config: one global number attached to
+    /// every id the configuration happens to name.
+    configured,
+    /// The provider's own `/v1/models` (or `/api/tags`) answer: the
+    /// window that model is actually served with. vLLM's `max_model_len`
+    /// is routinely smaller than the model family's nominal window, and
+    /// a self-hosted 262144-token model is routinely larger than the
+    /// config default, so this is the better number in both directions.
+    discovered,
+};
+
 fn appendCatalogModel(
     allocator: std.mem.Allocator,
     list: *std.array_list.Managed(ModelCatalogItem),
     model_id_raw: []const u8,
     context_window: usize,
+    source: CatalogSource,
 ) !void {
     const model_id = std.mem.trim(u8, model_id_raw, " \t\r\n");
     if (model_id.len == 0) return;
-    for (list.items) |existing| {
-        if (std.mem.eql(u8, existing.id, model_id)) return;
+    for (list.items) |*existing| {
+        if (!std.mem.eql(u8, existing.id, model_id)) continue;
+        // The active model is seeded from config before discovery runs,
+        // so without this the server's own window was always dropped as
+        // a duplicate and every discovered model reported the config
+        // default instead.
+        if (source == .discovered and context_window > 0) existing.context_window = context_window;
+        return;
     }
     try list.ensureUnusedCapacity(1);
     const dup_id = try allocator.dupe(u8, model_id);
@@ -4628,7 +4649,7 @@ fn appendConfiguredCatalogFromString(
             }
         }
 
-        try appendCatalogModel(allocator, list, model_id, context_window);
+        try appendCatalogModel(allocator, list, model_id, context_window, .configured);
     }
 }
 
@@ -4641,17 +4662,17 @@ fn appendConfiguredCatalogModels(
 ) !void {
     const ctx = cfg.model_context_window;
 
-    try appendCatalogModel(allocator, list, active_model, ctx);
+    try appendCatalogModel(allocator, list, active_model, ctx, .configured);
     try appendConfiguredCatalogFromString(allocator, list, cfg.available_models, ctx);
 
     if (std.mem.eql(u8, cfg.default_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.default_model, ctx);
+        try appendCatalogModel(allocator, list, cfg.default_model, ctx, .configured);
     }
     if (cfg.fallback_model.len > 0 and std.mem.eql(u8, cfg.fallback_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.fallback_model, ctx);
+        try appendCatalogModel(allocator, list, cfg.fallback_model, ctx, .configured);
     }
     if (cfg.preprocessor_enabled and cfg.preprocessor_model.len > 0 and std.mem.eql(u8, cfg.preprocessor_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx);
+        try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx, .configured);
     }
 }
 
@@ -4723,7 +4744,7 @@ pub fn resolveModelCatalogForProvider(
             const ignore_placeholders = has_configured_models and looksLikeStaticPlaceholderCatalog(provider_name, discovered);
             if (!ignore_placeholders) {
                 for (discovered) |model| {
-                    try appendCatalogModel(allocator, &catalog, model.id, model.context_window);
+                    try appendCatalogModel(allocator, &catalog, model.id, model.context_window, .discovered);
                 }
             }
         } else |_| {}
@@ -4740,7 +4761,7 @@ pub fn resolveModelCatalogForProvider(
     }
 
     if (catalog.items.len == 0) {
-        try appendCatalogModel(allocator, &catalog, active_model, cfg.model_context_window);
+        try appendCatalogModel(allocator, &catalog, active_model, cfg.model_context_window, .configured);
     }
 
     return catalog.toOwnedSlice();
@@ -8598,6 +8619,41 @@ test "switchReplModel allowlist gate refuses a disallowed model" {
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "a discovered context window replaces the config default for the same model" {
+    // The regression this pins: the active model is seeded into the
+    // catalog from config before discovery runs, so a server that
+    // reports max_model_len for that exact id had its number dropped as
+    // a duplicate. An operator serving a 262144-token model saw the
+    // 200k config default in `zcode models list` and adopted it on
+    // `/model`.
+    const alloc = testing.allocator;
+    var catalog = std.array_list.Managed(ModelCatalogItem).init(alloc);
+    defer {
+        for (catalog.items) |item| alloc.free(item.id);
+        catalog.deinit();
+    }
+
+    try appendCatalogModel(alloc, &catalog, "served-model", 200_000, .configured);
+    try testing.expectEqual(@as(usize, 1), catalog.items.len);
+    try testing.expectEqual(@as(usize, 200_000), catalog.items[0].context_window);
+
+    try appendCatalogModel(alloc, &catalog, "served-model", 262_144, .discovered);
+    try testing.expectEqual(@as(usize, 1), catalog.items.len);
+    try testing.expectEqual(@as(usize, 262_144), catalog.items[0].context_window);
+
+    // Smaller is just as important: a model served with
+    // --max-model-len 8192 must not be treated as a 200k one.
+    try appendCatalogModel(alloc, &catalog, "served-model", 8_192, .discovered);
+    try testing.expectEqual(@as(usize, 8_192), catalog.items[0].context_window);
+
+    // A second configured mention does not overwrite what was
+    // discovered, and a discovery with no window is ignored.
+    try appendCatalogModel(alloc, &catalog, "served-model", 200_000, .configured);
+    try testing.expectEqual(@as(usize, 8_192), catalog.items[0].context_window);
+    try appendCatalogModel(alloc, &catalog, "served-model", 0, .discovered);
+    try testing.expectEqual(@as(usize, 8_192), catalog.items[0].context_window);
+}
 
 test "resolveContextWindowForModel: [1m] suffix yields 1,000,000" {
     const catalog = [_]ModelCatalogItem{

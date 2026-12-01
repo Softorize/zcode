@@ -50,7 +50,11 @@ pub fn createAdapterWithOverrides(
         return local.create(allocator, cfg.toTypes());
     }
     if (std.mem.eql(u8, provider_name, "openai-compatible")) {
-        return openai.create(allocator, cfg.toTypes());
+        // Same wire protocol as `openai`, different assumptions about
+        // the peer: no API key required, and plaintext http:// allowed
+        // when the host resolves onto the operator's own network. See
+        // `providers/openai.zig`'s `Flavor`.
+        return openai.createCompatible(allocator, cfg.toTypes());
     }
     if (std.mem.eql(u8, provider_name, "deepseek")) {
         return deepseek.create(allocator, cfg.toTypes());
@@ -78,6 +82,22 @@ pub fn listModelsCached(allocator: std.mem.Allocator, adapter: *types.ProviderAd
     const models = try adapter.listModels(allocator);
     model_cache.saveCache(allocator, provider_name, models);
     return models;
+}
+
+/// The environment variable that overrides a provider's base URL, or
+/// null for a provider that has none. One table, read both by
+/// `makeProviderConfig` when building an adapter and by `zcode doctor`
+/// when explaining which URL a run would actually use.
+pub fn baseUrlEnvName(provider_name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, provider_name, "openai")) return "OPENAI_BASE_URL";
+    if (std.mem.eql(u8, provider_name, "openai-compatible")) return "OPENAI_COMPAT_BASE_URL";
+    if (std.mem.eql(u8, provider_name, "deepseek")) return "DEEPSEEK_BASE_URL";
+    if (std.mem.eql(u8, provider_name, "anthropic")) return "ANTHROPIC_BASE_URL";
+    if (std.mem.eql(u8, provider_name, "gemini")) return "GEMINI_BASE_URL";
+    if (std.mem.eql(u8, provider_name, "local") or std.mem.eql(u8, provider_name, "ollama")) return "OLLAMA_BASE_URL";
+    if (std.mem.eql(u8, provider_name, "groq")) return "GROQ_BASE_URL";
+    if (std.mem.eql(u8, provider_name, "openrouter")) return "OPENROUTER_BASE_URL";
+    return null;
 }
 
 pub fn freeModelInfos(allocator: std.mem.Allocator, models: []types.ModelInfo) void {
@@ -192,22 +212,8 @@ fn makeProviderConfig(allocator: std.mem.Allocator, provider_name: []const u8, o
         } else |_| {}
     }
 
-    var env_base_url = if (std.mem.eql(u8, provider_name, "openai"))
-        @import("../core/env.zig").getOwned(allocator, "OPENAI_BASE_URL") catch null
-    else if (std.mem.eql(u8, provider_name, "openai-compatible"))
-        @import("../core/env.zig").getOwned(allocator, "OPENAI_COMPAT_BASE_URL") catch null
-    else if (std.mem.eql(u8, provider_name, "deepseek"))
-        @import("../core/env.zig").getOwned(allocator, "DEEPSEEK_BASE_URL") catch null
-    else if (std.mem.eql(u8, provider_name, "anthropic"))
-        @import("../core/env.zig").getOwned(allocator, "ANTHROPIC_BASE_URL") catch null
-    else if (std.mem.eql(u8, provider_name, "gemini"))
-        @import("../core/env.zig").getOwned(allocator, "GEMINI_BASE_URL") catch null
-    else if (std.mem.eql(u8, provider_name, "local") or std.mem.eql(u8, provider_name, "ollama"))
-        @import("../core/env.zig").getOwned(allocator, "OLLAMA_BASE_URL") catch null
-    else if (std.mem.eql(u8, provider_name, "groq"))
-        @import("../core/env.zig").getOwned(allocator, "GROQ_BASE_URL") catch null
-    else if (std.mem.eql(u8, provider_name, "openrouter"))
-        @import("../core/env.zig").getOwned(allocator, "OPENROUTER_BASE_URL") catch null
+    var env_base_url = if (baseUrlEnvName(provider_name)) |env_name|
+        @import("../core/env.zig").getOwned(allocator, env_name) catch null
     else
         null;
 
@@ -248,4 +254,28 @@ fn makeProviderConfig(allocator: std.mem.Allocator, provider_name: []const u8, o
 const testing = std.testing;
 test "createAdapter rejects unknown" {
     try testing.expectError(error.UnsupportedProvider, createAdapter(testing.allocator, "nope", null));
+}
+
+test "baseUrlEnvName covers every provider that has an override" {
+    try testing.expectEqualStrings("OPENAI_BASE_URL", baseUrlEnvName("openai").?);
+    try testing.expectEqualStrings("OPENAI_COMPAT_BASE_URL", baseUrlEnvName("openai-compatible").?);
+    try testing.expectEqualStrings("ANTHROPIC_BASE_URL", baseUrlEnvName("anthropic").?);
+    try testing.expectEqualStrings("DEEPSEEK_BASE_URL", baseUrlEnvName("deepseek").?);
+    try testing.expectEqualStrings("GEMINI_BASE_URL", baseUrlEnvName("gemini").?);
+    try testing.expectEqualStrings("OLLAMA_BASE_URL", baseUrlEnvName("local").?);
+    try testing.expectEqualStrings("OLLAMA_BASE_URL", baseUrlEnvName("ollama").?);
+    try testing.expectEqualStrings("GROQ_BASE_URL", baseUrlEnvName("groq").?);
+    try testing.expectEqualStrings("OPENROUTER_BASE_URL", baseUrlEnvName("openrouter").?);
+    try testing.expect(baseUrlEnvName("azure") == null);
+    try testing.expect(baseUrlEnvName("mock") == null);
+}
+
+test "openai-compatible builds the compatible flavor, not the cloud one" {
+    var adapter = try createAdapter(testing.allocator, "openai-compatible", "http://127.0.0.1:8000/v1");
+    defer adapter.deinit(testing.allocator);
+    try testing.expectEqualStrings("openai-compatible", adapter.name);
+
+    var cloud = try createAdapter(testing.allocator, "openai", null);
+    defer cloud.deinit(testing.allocator);
+    try testing.expectEqualStrings("openai", cloud.name);
 }

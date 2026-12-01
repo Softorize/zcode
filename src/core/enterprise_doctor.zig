@@ -4,11 +4,16 @@ const rt = @import("zcode_runtime");
 const builtin = @import("builtin");
 const config_mod = @import("config.zig");
 const config_parse = @import("config_parse.zig");
+const egress = @import("egress.zig");
+const env = @import("env.zig");
 const file_integrity = @import("file_integrity.zig");
 const jwks_cache = @import("jwks_cache.zig");
 const keychain = @import("keychain.zig");
 const paths = @import("paths.zig");
+const private_net = @import("private_net.zig");
+const providers = @import("../providers/mod.zig");
 const sandbox = @import("sandbox.zig");
+const ssrf_guard = @import("ssrf_guard.zig");
 
 const Status = enum {
     pass,
@@ -118,6 +123,7 @@ pub fn runGeneral(
     try checkPlatform(allocator, &checks);
     try checkConfigValidity(allocator, cfg, &checks);
     try checkProviderConfigured(allocator, cfg, &checks);
+    try checkProviderBaseUrl(allocator, cfg, &checks);
     try checkKeychain(allocator, &checks);
     try checkWorkspaceSettingsFiles(allocator, cwd, &checks);
 
@@ -155,8 +161,15 @@ fn checkConfigValidity(allocator: std.mem.Allocator, cfg: *const config_mod.Conf
 }
 
 fn checkProviderConfigured(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
-    // Providers that don't require an API key to reach a local/mock server.
-    const no_key_needed = [_][]const u8{ "local", "ollama", "mock" };
+    // Providers that don't require an API key to reach a local/mock
+    // server. `openai-compatible` is here because a self-hosted vLLM /
+    // llama.cpp / LM Studio server ignores the Authorization header
+    // unless it was started with one, so zcode sends a placeholder (see
+    // `providers/openai.zig`). Warning about a missing key for a working
+    // endpoint would send people hunting a credential that does not
+    // exist; what that provider actually needs is a base URL, and
+    // `checkProviderBaseUrl` is the check for that.
+    const no_key_needed = [_][]const u8{ "local", "ollama", "mock", "openai-compatible" };
     for (no_key_needed) |p| {
         if (std.ascii.eqlIgnoreCase(cfg.default_provider, p)) {
             try add(checks, allocator, "provider_configured", .pass, "default provider '{s}' does not require an API key", .{cfg.default_provider});
@@ -175,6 +188,105 @@ fn checkProviderConfigured(allocator: std.mem.Allocator, cfg: *const config_mod.
         "no API key configured for '{s}' -- run `zcode keychain set {s} <key>` or set the provider's *_API_KEY env var",
         .{ cfg.default_provider, cfg.default_provider },
     );
+}
+
+/// Say what the egress policy will make of the provider base URL this
+/// run would use, and -- when it is plain HTTP -- what its host actually
+/// resolves to.
+///
+/// This is the check `error.UrlPolicyDenied` points at. A refusal from
+/// deep inside the transport can only say "refused"; by the time anyone
+/// reads it they want to know whether their `.local` name resolves to
+/// the LAN address they think it does, whether a public AAAA record is
+/// the reason, and whether `openai-compatible` would have been accepted
+/// where `openai` was not. All three are answerable here, before a
+/// request is made.
+fn checkProviderBaseUrl(
+    allocator: std.mem.Allocator,
+    cfg: *const config_mod.Config,
+    checks: *std.array_list.Managed(Check),
+) !void {
+    const configured = try effectiveProviderBaseUrl(allocator, cfg);
+    defer if (configured) |owned| allocator.free(owned.url);
+    const target = configured orelse {
+        try add(checks, allocator, "provider_base_url", .pass, "no provider base URL override; '{s}' uses its default endpoint over HTTPS", .{cfg.default_provider});
+        return;
+    };
+
+    const policy: egress.Policy = .{
+        // The question is what THIS provider would be allowed, so the
+        // check has to ask with the same grant the adapter carries.
+        .allow_private_network_plaintext = providerAllowsPrivatePlaintext(cfg.default_provider),
+    };
+    const decision = egress.checkUrl(allocator, target.url, policy);
+    const host = ssrf_guard.extractHost(target.url) orelse {
+        try add(checks, allocator, "provider_base_url", .fail, "{s} is not a URL with a host: {s}", .{ target.source, target.url });
+        return;
+    };
+
+    if (decision == .allow) {
+        if (std.ascii.startsWithIgnoreCase(target.url, "https://")) {
+            try add(checks, allocator, "provider_base_url", .pass, "{s} is HTTPS and permitted: {s}", .{ target.source, target.url });
+        } else {
+            const class = private_net.classifyHost(host);
+            try add(checks, allocator, "provider_base_url", .pass, "{s} is plain HTTP and permitted because '{s}' is {s}: {s}", .{ target.source, host, class.describe(), target.url });
+        }
+        return;
+    }
+
+    const class = private_net.classifyHost(host);
+    switch (decision) {
+        .deny_allowlist => try add(checks, allocator, "provider_base_url", .fail, "{s} host '{s}' is not on egress_allowlist: {s}", .{ target.source, host, target.url }),
+        .deny_denylist => try add(checks, allocator, "provider_base_url", .fail, "{s} host '{s}' is on the egress deny list: {s}", .{ target.source, host, target.url }),
+        .deny_ssrf => try add(checks, allocator, "provider_base_url", .fail, "{s} host '{s}' resolves to {s}, which no provider endpoint may be: {s}", .{ target.source, host, class.describe(), target.url }),
+        .deny_scheme => {
+            if (std.ascii.startsWithIgnoreCase(target.url, "http://") or std.ascii.startsWithIgnoreCase(target.url, "ws://")) {
+                if (class == .public) {
+                    try add(checks, allocator, "provider_base_url", .fail, "{s} is plain HTTP to '{s}', which is {s} -- the API key and prompt body would cross it in clear; put TLS in front of it or use an https:// URL: {s}", .{ target.source, host, class.describe(), target.url });
+                } else if (class == .unresolved) {
+                    try add(checks, allocator, "provider_base_url", .fail, "{s} is plain HTTP to '{s}', and that name does not resolve on this machine, so zcode cannot tell it is local; check DNS/mDNS or use the host's address: {s}", .{ target.source, host, target.url });
+                } else if (!providerAllowsPrivatePlaintext(cfg.default_provider)) {
+                    try add(checks, allocator, "provider_base_url", .fail, "{s} is plain HTTP to '{s}' ({s}), which provider '{s}' does not permit -- use the `openai-compatible` provider for an on-prem OpenAI server: {s}", .{ target.source, host, class.describe(), cfg.default_provider, target.url });
+                } else {
+                    try add(checks, allocator, "provider_base_url", .fail, "{s} is plain HTTP to '{s}' ({s}) and was refused: {s}", .{ target.source, host, class.describe(), target.url });
+                }
+            } else {
+                try add(checks, allocator, "provider_base_url", .fail, "{s} uses a scheme zcode will not speak to a provider: {s}", .{ target.source, target.url });
+            }
+        },
+        .allow => unreachable,
+    }
+}
+
+/// True for the providers whose adapter carries the private-LAN
+/// plaintext grant. Kept beside the doctor check so its verdict matches
+/// what the adapter would actually do; the grant itself lives with each
+/// adapter (`providers/openai.zig`'s `Flavor`, `providers/local.zig`).
+fn providerAllowsPrivatePlaintext(provider: []const u8) bool {
+    return std.mem.eql(u8, provider, "openai-compatible") or
+        std.mem.eql(u8, provider, "local") or
+        std.mem.eql(u8, provider, "ollama");
+}
+
+const BaseUrlSource = struct {
+    url: []u8,
+    source: []const u8,
+};
+
+/// The base URL a run would use, and where it came from: the provider's
+/// environment override wins over `provider_base_url` in config, which
+/// is the order `providers/mod.makeProviderConfig` applies.
+fn effectiveProviderBaseUrl(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !?BaseUrlSource {
+    if (providers.baseUrlEnvName(cfg.default_provider)) |name| {
+        if (env.getOwned(allocator, name)) |value| {
+            if (std.mem.trim(u8, value, " \t\r\n").len > 0) return .{ .url = value, .source = name };
+            allocator.free(value);
+        } else |_| {}
+    }
+    if (std.mem.trim(u8, cfg.provider_base_url, " \t\r\n").len > 0) {
+        return .{ .url = try allocator.dupe(u8, cfg.provider_base_url), .source = "provider_base_url" };
+    }
+    return null;
 }
 
 /// Reads (does not validate/trust-prompt) `.claude/settings.json` and
@@ -216,7 +328,6 @@ fn checkPlatform(allocator: std.mem.Allocator, checks: *std.array_list.Managed(C
 /// deployed, but an auditor still needs to see that the session was started
 /// with it set -- on a machine with no managed policy it IS the managed tier.
 fn checkManagedPathOverrides(allocator: std.mem.Allocator, checks: *std.array_list.Managed(Check)) !void {
-    const env = @import("env.zig");
     const vars = [_][]const u8{ "ZCODE_MANAGED_CONFIG", "ZCODE_MANAGED_SETTINGS_JSON" };
     const defaults = [_]?[]const u8{ config_parse.defaultManagedConfigPath(), paths.defaultManagedSettingsJsonPath() };
     const ids = [_][]const u8{ "managed_config_override", "managed_settings_override" };
@@ -832,6 +943,143 @@ test "runGeneral passes on a default config with a local provider" {
     try testing.expect(ok);
     try testing.expect(std.mem.indexOf(u8, out.items(), "zcode doctor") != null);
     try testing.expect(std.mem.indexOf(u8, out.items(), "does not require an API key") != null);
+}
+
+/// Run `runGeneral` with `default_provider` and `provider_base_url` set,
+/// and hand back everything it printed. The base-URL check is the one
+/// `error.UrlPolicyDenied` tells people to run, so what it SAYS is the
+/// behaviour under test, not just its status.
+fn doctorOutputFor(
+    alloc: std.mem.Allocator,
+    provider: []const u8,
+    base_url: []const u8,
+    out: *std_io.StringBuilder,
+) !bool {
+    // The provider's base-URL environment variable wins over config, by
+    // design (see `effectiveProviderBaseUrl`), and a developer with a
+    // local Ollama has OLLAMA_BASE_URL exported -- which made the "no
+    // base URL configured" case report that variable's loopback URL
+    // instead. Neutralise it so `base_url` is what these tests measure;
+    // an empty value reads as absent everywhere. The precedence itself
+    // is pinned by its own test below.
+    env.clearOverrides();
+    defer env.clearOverrides();
+    if (providers.baseUrlEnvName(provider)) |env_name| try env.setOverride(env_name, "");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    allocator_free_and_set(alloc, &cfg.default_provider, provider);
+    allocator_free_and_set(alloc, &cfg.provider_base_url, base_url);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    return runGeneral(alloc, cwd, &cfg, false, out.writer());
+}
+
+test "doctor explains a plain-HTTP LAN base URL the openai-compatible provider accepts" {
+    const alloc = testing.allocator;
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    const ok = try doctorOutputFor(alloc, "openai-compatible", "http://192.168.1.50:8080/v1", &out);
+    try testing.expect(ok);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "plain HTTP and permitted") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "a private network address") != null);
+}
+
+test "doctor fails a plain-HTTP base URL on a public host and says why" {
+    const alloc = testing.allocator;
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    const ok = try doctorOutputFor(alloc, "openai-compatible", "http://8.8.8.8:8080/v1", &out);
+    try testing.expect(!ok);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "FAIL provider_base_url") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "in clear") != null);
+}
+
+test "doctor points a plain-HTTP LAN base URL on the cloud provider at openai-compatible" {
+    // The exact confusion this check exists for: the URL is fine, the
+    // provider is not, and the refusal alone cannot say so.
+    const alloc = testing.allocator;
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    const ok = try doctorOutputFor(alloc, "openai", "http://192.168.1.50:8080/v1", &out);
+    try testing.expect(!ok);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "does not permit") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "openai-compatible") != null);
+}
+
+test "doctor says so when a plain-HTTP host does not resolve" {
+    const alloc = testing.allocator;
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    const ok = try doctorOutputFor(alloc, "openai-compatible", "http://vllm.no-such-tld.invalid:8080/v1", &out);
+    try testing.expect(!ok);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "does not resolve on this machine") != null);
+}
+
+test "doctor passes an HTTPS base URL and the absence of one" {
+    const alloc = testing.allocator;
+    {
+        var out = std_io.StringBuilder.init(alloc);
+        defer out.deinit();
+        try testing.expect(try doctorOutputFor(alloc, "openai-compatible", "https://gw.example.com/v1", &out));
+        try testing.expect(std.mem.indexOf(u8, out.items(), "is HTTPS and permitted") != null);
+    }
+    {
+        var out = std_io.StringBuilder.init(alloc);
+        defer out.deinit();
+        try testing.expect(try doctorOutputFor(alloc, "local", "", &out));
+        try testing.expect(std.mem.indexOf(u8, out.items(), "no provider base URL override") != null);
+    }
+}
+
+test "doctor reports the base URL a run would really use, env over config" {
+    // `providers.makeProviderConfig` lets the environment override
+    // `provider_base_url`, so a check that read config alone would
+    // explain a URL no request will ever go to.
+    const alloc = testing.allocator;
+    env.clearOverrides();
+    defer env.clearOverrides();
+    try env.setOverride("OPENAI_COMPAT_BASE_URL", "http://192.168.1.50:8080/v1");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    allocator_free_and_set(alloc, &cfg.default_provider, "openai-compatible");
+    allocator_free_and_set(alloc, &cfg.provider_base_url, "https://ignored.example.com/v1");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try testing.expect(try runGeneral(alloc, cwd, &cfg, false, out.writer()));
+    try testing.expect(std.mem.indexOf(u8, out.items(), "OPENAI_COMPAT_BASE_URL") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "192.168.1.50") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "ignored.example.com") == null);
+}
+
+test "doctor refuses a metadata base URL even on a provider with the LAN grant" {
+    const alloc = testing.allocator;
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    const ok = try doctorOutputFor(alloc, "openai-compatible", "http://169.254.169.254/v1", &out);
+    try testing.expect(!ok);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "FAIL provider_base_url") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "reserved/cloud-metadata") != null);
+}
+
+test "providerAllowsPrivatePlaintext matches the adapters that carry the grant" {
+    try testing.expect(providerAllowsPrivatePlaintext("openai-compatible"));
+    try testing.expect(providerAllowsPrivatePlaintext("local"));
+    try testing.expect(providerAllowsPrivatePlaintext("ollama"));
+    try testing.expect(!providerAllowsPrivatePlaintext("openai"));
+    try testing.expect(!providerAllowsPrivatePlaintext("anthropic"));
+    try testing.expect(!providerAllowsPrivatePlaintext("azure"));
 }
 
 test "runGeneral warns when the default provider has no configured API key" {

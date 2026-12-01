@@ -24,6 +24,9 @@ Hand-written:
 - [Configuration](reference/configuration.md) - the config files, the
   precedence between them, `settings.json` interop, and the keys an operator
   actually has to set.
+- [Providers](reference/providers.md) - every provider, its key and base-URL
+  environment variables, and `openai-compatible` for an on-prem vLLM /
+  llama.cpp / LM Studio server over plain HTTP on a private network.
 - `man zcode` - [docs/man/zcode.1](man/zcode.1).
 
 ## Guides

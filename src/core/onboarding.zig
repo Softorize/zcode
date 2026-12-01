@@ -117,12 +117,26 @@ pub fn providerApiKeyEnvVar(provider_raw: []const u8) ?[]const u8 {
     return null;
 }
 
+/// True for the providers that reach their endpoint without a
+/// credential, so the onboarding checklist must not keep asking for one.
+///
+/// `openai-compatible` belongs here: a self-hosted vLLM / llama.cpp /
+/// LM Studio server ignores the Authorization header unless it was
+/// started with `--api-key`, and zcode sends a placeholder (see
+/// `providers/openai.zig`). A key is still honoured when
+/// `OPENAI_COMPAT_API_KEY` is set for a gateway that does check one --
+/// it is optional, not ignored.
+pub fn providerNeedsApiKey(provider: []const u8) bool {
+    return !(std.mem.eql(u8, provider, "local") or
+        std.mem.eql(u8, provider, "ollama") or
+        std.mem.eql(u8, provider, "mock") or
+        std.mem.eql(u8, provider, "openai-compatible"));
+}
+
 pub fn hasActiveProviderAccess(provider_raw: []const u8) bool {
     const provider = std.mem.trim(u8, provider_raw, " \t\r\n");
     if (provider.len == 0 or std.mem.eql(u8, provider, "unknown")) return false;
-    if (std.mem.eql(u8, provider, "local") or std.mem.eql(u8, provider, "ollama") or std.mem.eql(u8, provider, "mock")) {
-        return true;
-    }
+    if (!providerNeedsApiKey(provider)) return true;
     const env_name = providerApiKeyEnvVar(provider) orelse return false;
     if (@import("env.zig").getenv(env_name)) |value| {
         return value.len > 0;
@@ -281,7 +295,7 @@ fn checklistStepText(step: Step, runtime: RuntimeContext, out: []u8) []const u8 
         if (!hasConfiguredProvider(provider, model)) {
             return "After choosing a provider/model, set that provider's credentials if required.";
         }
-        if (std.mem.eql(u8, provider, "local") or std.mem.eql(u8, provider, "ollama") or std.mem.eql(u8, provider, "mock")) {
+        if (!providerNeedsApiKey(provider)) {
             return std.fmt.bufPrint(out, "Active provider {s}/{s} is ready; no API key is required.", .{ provider, model }) catch step.text;
         }
         if (providerApiKeyEnvVar(provider)) |env_name| {
@@ -328,6 +342,19 @@ fn isDirEmpty(cwd: []const u8) bool {
 }
 
 const testing = std.testing;
+
+test "providerNeedsApiKey exempts the providers that reach their endpoint without one" {
+    try std.testing.expect(!providerNeedsApiKey("local"));
+    try std.testing.expect(!providerNeedsApiKey("ollama"));
+    try std.testing.expect(!providerNeedsApiKey("mock"));
+    // A self-hosted OpenAI-compatible server needs a base URL, not a key.
+    try std.testing.expect(!providerNeedsApiKey("openai-compatible"));
+    try std.testing.expect(hasActiveProviderAccess("openai-compatible"));
+
+    try std.testing.expect(providerNeedsApiKey("openai"));
+    try std.testing.expect(providerNeedsApiKey("anthropic"));
+    try std.testing.expect(providerNeedsApiKey("azure"));
+}
 
 test "getSteps shows ZCODE.md as incomplete when missing" {
     var tmp = testing.tmpDir(.{});
