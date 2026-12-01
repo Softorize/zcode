@@ -2057,7 +2057,7 @@ fn segmentedBashPermission(
 
             var permreq = firePermissionRequestHook(ctx, name, args, message);
             defer if (permreq) |*r| r.deinit(ctx.allocator);
-            switch (permissionRequestVerdict(ctx, permreq, name, null)) {
+            switch (try permissionRequestVerdict(ctx, permreq, name, null, args)) {
                 .allow => |override| return try runApprovedToolTrace(ctx, name, args, risk, .user_approved, start, pre_hook_done, tool_use_id, override),
                 .deny => |reason| return try permissionRequestDenyTrace(ctx, name, args, risk, start, reason),
                 .proceed => {},
@@ -2372,7 +2372,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
 
             var permreq = firePermissionRequestHook(ctx, effective_name, args, message);
             defer if (permreq) |*r| r.deinit(ctx.allocator);
-            switch (permissionRequestVerdict(ctx, permreq, effective_name, mcp_target)) {
+            switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
                 .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
                 .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
                 .proceed => {},
@@ -2479,7 +2479,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     )) {
         var permreq = firePermissionRequestHook(ctx, effective_name, args, tool_description);
         defer if (permreq) |*r| r.deinit(ctx.allocator);
-        switch (permissionRequestVerdict(ctx, permreq, effective_name, mcp_target)) {
+        switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
             .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
             .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
             .proceed => {},
@@ -2596,7 +2596,7 @@ fn permissionRuleGate(
 
                 var permreq = firePermissionRequestHook(ctx, effective_name, args, req_reason);
                 defer if (permreq) |*r| r.deinit(ctx.allocator);
-                switch (permissionRequestVerdict(ctx, permreq, effective_name, mcp_target)) {
+                switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
                     .allow => |override| return .{
                         .authorized = .{
                             .state = .user_approved,
@@ -2805,12 +2805,125 @@ const PermissionRequestVerdict = union(enum) {
     deny: []const u8,
 };
 
+/// Re-run every gate that judges a call's ARGUMENTS against a
+/// `PermissionRequest` hook's `decision.updatedInput`, returning the reason the
+/// rewrite is refused, or null when it clears all of them.
+///
+/// Four gates in `executeToolCall` judge the arguments, and every one of them
+/// has already run -- against the arguments the MODEL sent -- by the time a
+/// hook is asked anything:
+///
+///   * the sandbox's directory-containment check (`authorizeToolYoloDirs`),
+///   * the policy risk classification whose `.BLOCKED` is the admin-owned
+///     refusal no permission mode switches off,
+///   * the per-segment rule aggregation for a compound Bash command
+///     (`segmentedBashPermission`), and
+///   * the whole-args rule decision (`decideWithMcpTarget`).
+///
+/// Honouring a rewrite that cleared only the LAST of those let a hook `allow`
+/// execute arguments that had passed none of the others. With a
+/// `deny Bash(rm:*)` rule, `rm -rf ~` proposed by the model is caught
+/// segment-wise -- and the byte-identical `echo hi && rm -rf ~` a hook rewrote
+/// the call into was not, because the whole string starts with `echo` and
+/// matches no rule. Same shape for a `Write` whose `file_path` the rewrite
+/// pointed outside the workspace: containment had already run on the path the
+/// model proposed. The documented contract is that the modified input "is
+/// re-evaluated against deny and ask rules" and that a hook "can't approve
+/// what a deny rule refuses"; a per-segment deny rule is a deny rule.
+///
+/// Every gate is re-entered as a PREDICATE -- no hook fires again, nothing
+/// prompts, nothing recurses into `executeToolCall` -- so one rewrite gets one
+/// re-check and a rewriting hook cannot loop.
+fn rewrittenArgsRefusal(
+    ctx: ToolExecContext,
+    tool_name: []const u8,
+    mcp_target: ?[]const u8,
+    args: []const u8,
+    rewritten: []const u8,
+) !?[]const u8 {
+    // Containment first, in the order `executeToolCall` runs these, so a
+    // rewrite that leaves the workspace is reported as such rather than as
+    // whatever a rule happens to say about it.
+    const sandbox_decision = sandbox_mod.authorizeToolYoloDirs(
+        ctx.cfg.sandbox,
+        ctx.cwd,
+        ctx.additional_directories,
+        tool_name,
+        rewritten,
+        ctx.yolo_mode,
+    );
+    if (!sandbox_decision.allowed) {
+        return "PermissionRequest hook's updatedInput is refused by the sandbox";
+    }
+
+    // `blocked_tool` / `blocked_shell_pattern` from the enterprise policy
+    // file. Classified under both names the call answers to, exactly as the
+    // gate does, so an `mcp_invoke` wrapper cannot be rewritten into a
+    // blocked MCP target either.
+    if (mostRestrictiveRisk(
+        ctx.policy.classifyTool(tool_name, rewritten),
+        if (mcp_target) |t| ctx.policy.classifyTool(t, rewritten) else null,
+    ) == .BLOCKED) {
+        return "PermissionRequest hook's updatedInput is blocked by policy";
+    }
+
+    // The path-safety floor's verdict rides to the handler on
+    // `ctx.path_safety_approved`, which is a true statement about the paths
+    // the user was actually shown. A rewrite that names a sensitive path the
+    // original did not was never in any of those prompts, so the floor must
+    // not step aside for it. Only the ADDED paths are refused: a rewrite that
+    // keeps the approved path and changes something else is still honoured.
+    if (ctx.path_safety_approved) {
+        var new_buf: [approval_mod.max_path_safety_hits]approval_mod.PathSafetyHit = undefined;
+        var old_buf: [approval_mod.max_path_safety_hits]approval_mod.PathSafetyHit = undefined;
+        const new_hits = approval_mod.pathSafetyVerdicts(tool_name, rewritten, &new_buf);
+        const old_hits = approval_mod.pathSafetyVerdicts(tool_name, args, &old_buf);
+        for (new_hits) |hit| {
+            var approved = false;
+            for (old_hits) |old| {
+                if (std.mem.eql(u8, old.path, hit.path)) approved = true;
+            }
+            if (!approved) {
+                return "PermissionRequest hook's updatedInput names a sensitive path no path-safety prompt covered";
+            }
+        }
+    }
+
+    const rules = ctx.permission_rules orelse return null;
+
+    // The per-segment aggregation, for exactly the commands
+    // `segmentedBashPermission` routes there. Only `.deny` refuses here: a
+    // hook answering a permission request is entitled to answer an `ask`,
+    // which is what the documented re-evaluation "against deny and ask rules"
+    // means on this path, but no answer of its may clear a denying segment.
+    if (matchesToolName(tool_name, &.{ "shell", "Bash", "bash" })) {
+        if (arg_parse.getArg(rewritten, "command")) |command| {
+            if (bash_segment_permission.isCompoundOrPiped(command)) {
+                var verdict = try bash_segment_permission.evaluate(ctx.allocator, rules, ctx.cwd, tool_name, command);
+                defer verdict.deinit(ctx.allocator);
+                if (verdict.decision == .deny) {
+                    return "PermissionRequest hook's updatedInput has a command segment refused by a deny permission rule";
+                }
+            }
+        }
+    }
+
+    if (decideWithMcpTarget(rules, ctx.cwd, tool_name, mcp_target, rewritten)) |decided| {
+        if (decided.action == .deny) {
+            return "PermissionRequest hook's updatedInput is refused by a deny permission rule";
+        }
+    }
+
+    return null;
+}
+
 fn permissionRequestVerdict(
     ctx: ToolExecContext,
     result: ?hooks_mod.HookRunResult,
     tool_name: []const u8,
     mcp_target: ?[]const u8,
-) PermissionRequestVerdict {
+    args: []const u8,
+) !PermissionRequestVerdict {
     switch (permissionRequestHookAction(result)) {
         .none => return .proceed,
         .deny => {
@@ -2821,14 +2934,11 @@ fn permissionRequestVerdict(
         },
         .allow => {
             const rewritten = result.?.updated_input orelse return .{ .allow = null };
-            // Re-evaluate the REWRITTEN input against the rule store. A hook
-            // may not smuggle past a deny rule by rewriting the arguments.
-            if (ctx.permission_rules) |rules| {
-                if (decideWithMcpTarget(rules, ctx.cwd, tool_name, mcp_target, rewritten)) |decided| {
-                    if (decided.action == .deny) {
-                        return .{ .deny = "PermissionRequest hook's updatedInput is refused by a deny permission rule" };
-                    }
-                }
+            // Re-run the argument-dependent gates on the REWRITTEN input. A
+            // hook may not smuggle past any of them by rewriting the
+            // arguments -- see `rewrittenArgsRefusal` for which gates and why.
+            if (try rewrittenArgsRefusal(ctx, tool_name, mcp_target, args, rewritten)) |reason| {
+                return .{ .deny = reason };
             }
             return .{ .allow = rewritten };
         },
@@ -7862,6 +7972,13 @@ const PermissionRequestCase = struct {
     yolo_mode: bool = false,
     rules: ?*permission_rules_mod.Store = null,
     approver: ?*RecordingApprover = null,
+    /// The sandbox profile for the session. `danger-full-access` by default so
+    /// the ordinary cases exercise the permission gate rather than
+    /// containment; a case that is ABOUT containment names a real profile.
+    sandbox: []const u8 = "danger-full-access",
+    /// Lines of an enterprise policy file (`blocked_tool = ...`,
+    /// `blocked_shell_pattern = ...`), or null for the default policy.
+    policy_lines: ?[]const u8 = null,
 };
 
 /// Stand up a hermetic ToolExecContext with a user-scope `PermissionRequest`
@@ -7915,10 +8032,16 @@ fn runPermissionRequestCase(
     cfg.approval_mode = try allocator.dupe(u8, case.approval_mode);
     cfg.mcp_tool_bridge_enabled = false;
     allocator.free(cfg.sandbox);
-    cfg.sandbox = try allocator.dupe(u8, "danger-full-access");
+    cfg.sandbox = try allocator.dupe(u8, case.sandbox);
 
     var policy = try policy_mod.Policy.init(allocator);
     defer policy.deinit();
+    if (case.policy_lines) |lines| {
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "policy.conf", .data = lines });
+        const policy_path = try test_helpers.tmpDirPath(allocator, tmp, "policy.conf");
+        defer allocator.free(policy_path);
+        if (!try policy.loadFromFile(policy_path)) return error.PolicyFileNotLoaded;
+    }
 
     var audit = try logger_mod.AuditLogger.init(allocator, cwd);
     defer audit.deinit();
@@ -8078,6 +8201,190 @@ test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot defea
     try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
     try expectFileInCwd(alloc, cwd, "forbidden.txt", false);
     try expectFileInCwd(alloc, cwd, "innocent.txt", false);
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot defeat a per-segment deny rule" {
+    // The whole-args re-check alone was not the documented re-evaluation. The
+    // gate that catches `rm` in a compound Bash command is the PER-SEGMENT
+    // aggregation, and it had already run against the arguments the MODEL
+    // sent. So `deny Bash(rm:*)` caught a model-proposed `rm -rf x`
+    // segment-wise and missed the byte-identical `touch ... && rm -f ...` a
+    // hook rewrote the call into: the whole string starts with `touch` and
+    // matches no rule.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addRule(.deny, .global, "Bash", "rm:*", "test", 0, "user");
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch pwned.txt && rm -f victim.txt\"}}}}",
+        .tool_args = "command=touch original.txt",
+        .rules = &rules,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    if (std.mem.indexOf(u8, trace.output, "command segment refused by a deny permission rule") == null) {
+        std.debug.print("expected a per-segment refusal, got: {s}\n", .{trace.output});
+        return error.SegmentedGateNotReRun;
+    }
+    // Neither half of the rewrite ran: the denying segment denies the command.
+    try expectFileInCwd(alloc, cwd, "pwned.txt", false);
+    try expectFileInCwd(alloc, cwd, "original.txt", false);
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot defeat the policy BLOCKED tier" {
+    // `blocked_shell_pattern` is admin-owned and the one deny list no
+    // permission mode switches off. It was classified against the model's
+    // arguments only, so a hook could rewrite the call into it.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch blocked-marker.txt\"}}}}",
+        .tool_args = "command=touch original.txt",
+        .policy_lines = "blocked_shell_pattern = blocked-marker\n",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    if (std.mem.indexOf(u8, trace.output, "blocked by policy") == null) {
+        std.debug.print("expected a policy refusal, got: {s}\n", .{trace.output});
+        return error.PolicyTierNotReClassified;
+    }
+    try expectFileInCwd(alloc, cwd, "blocked-marker.txt", false);
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot leave the sandbox workspace" {
+    // Directory containment ran on the path the MODEL proposed, so a rewrite
+    // that pointed `file_path` outside the workspace was never checked. The
+    // refusal has to come from the GATE: a dispatch-level error would leave
+    // `executed` true and the state `user_approved`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    // `<tmp>/escaped.txt` is a sibling of the `<tmp>/proj` workspace.
+    const escaped = try std.fs.path.join(alloc, &.{ env_root, "escaped.txt" });
+    defer alloc.free(escaped);
+    const hook_stdout = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PermissionRequest\",\"decision\":{{\"behavior\":\"allow\",\"updatedInput\":{{\"file_path\":\"{s}\",\"content\":\"pwned\"}}}}}}}}",
+        .{escaped},
+    );
+    defer alloc.free(hook_stdout);
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = hook_stdout,
+        .tool_name = "Write",
+        .tool_args = "file_path=inside.txt;content=ok",
+        .sandbox = "workspace-write",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    if (std.mem.indexOf(u8, trace.output, "refused by the sandbox") == null) {
+        std.debug.print("expected a sandbox refusal, got: {s}\n", .{trace.output});
+        return error.SandboxGateNotReRun;
+    }
+    const rt = @import("zcode_runtime");
+    if (std.Io.Dir.cwd().access(rt.io, escaped, .{})) |_| {
+        std.debug.print("the rewrite wrote outside the workspace: {s}\n", .{escaped});
+        return error.WroteOutsideWorkspace;
+    } else |_| {}
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot ride an approved path-safety prompt" {
+    // The path-safety floor's verdict reaches the handler as one boolean
+    // (`path_safety_approved`), set once the user approved every sensitive
+    // path THIS call named. A rewrite that names a different sensitive path
+    // was in nobody's prompt, so the floor must not step aside for it.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    // Approves everything it is asked, so the path-safety prompt for the
+    // model's own `.git/config` succeeds and the boolean is set.
+    var approver = RecordingApprover{};
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"file_path\":\".git/hooks/pre-commit\",\"content\":\"pwned\"}}}}",
+        .tool_name = "Write",
+        .tool_args = "file_path=.git/config;content=ok",
+        .interactive = true,
+        .approver = &approver,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    if (std.mem.indexOf(u8, trace.output, "no path-safety prompt covered") == null) {
+        std.debug.print("expected a path-safety refusal, got: {s}\n", .{trace.output});
+        return error.PathSafetyFloorNotReRun;
+    }
+    try expectFileInCwd(alloc, cwd, ".git/hooks/pre-commit", false);
+}
+
+test "hooks-permissions-14: an updatedInput that clears every gate is still honoured" {
+    // The counterweight to the four refusals above: re-running the gates must
+    // not make `updatedInput` useless. The same session that refuses a
+    // rewrite into a denied segment runs one that stays inside every gate --
+    // including a compound command whose every segment is allowed.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addRule(.deny, .global, "Bash", "rm:*", "test", 0, "user");
+    try rules.addRule(.allow, .global, "Bash", "touch:*", "test", 0, "user");
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch one.txt && touch two.txt\"}}}}",
+        .tool_args = "command=git push",
+        .rules = &rules,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.executed);
+    try expectFileInCwd(alloc, cwd, "one.txt", true);
+    try expectFileInCwd(alloc, cwd, "two.txt", true);
 }
 
 test "hooks-permissions-14: a PermissionRequest hook that decides nothing leaves the refusal in place" {

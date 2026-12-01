@@ -118,10 +118,25 @@ this event.
 | `updatedInput` | allow only: replaces the **entire** tool input before execution, so include unchanged fields too |
 | `message` | deny only: the reason reported for the refusal |
 
-An `allow` cannot approve what a `deny` rule refuses: an `updatedInput` rewrite
-is re-evaluated against the rule store, and a rewrite that lands on a deny rule
-is refused rather than run. A hook configured with `"onFailure": "block"` that
-fails denies the request.
+An `allow` cannot approve what a `deny` rule refuses. Every gate that judges a
+call's *arguments* had already run against the arguments the model proposed by
+the time the hook was asked, so `updatedInput` is re-checked against all of
+them before the rewrite is honoured:
+
+- the whole-command rule decision;
+- the **per-segment** rule decision for a compound Bash command, so
+  `deny: ["Bash(rm:*)"]` catches `echo hi && rm -rf ~` in a rewrite exactly as
+  it does in a call the model made;
+- the sandbox's workspace-containment check, so a rewritten `file_path` cannot
+  point outside the workspace;
+- the policy file's `blocked_tool` / `blocked_shell_pattern` tier; and
+- the path-safety floor, which steps aside only for the sensitive paths a
+  prompt actually named -- a rewrite may keep one of those, not add another.
+
+A rewrite that any of them refuses is denied rather than run. The re-check is a
+single pass over those gates: nothing re-fires the hook, so a rewriting hook
+cannot loop. A hook configured with `"onFailure": "block"` that fails denies
+the request.
 
 `TeammateIdle` is parsed and dispatchable but nothing fires it yet: it needs a
 live in-process teammate run loop, which does not exist in production code
