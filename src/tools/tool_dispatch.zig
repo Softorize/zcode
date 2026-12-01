@@ -435,7 +435,13 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
     // Accept both names to make the tool forgiving. The canonical
     // name stays `run_in_background` in the schema so trained
     // Claude Code models keep working; the alias rescues the rest.
-    const bg_raw = getArg(req.args, "run_in_background") orelse getArg(req.args, "background") orelse "false";
+    //
+    // The pair lives in `arg_parse.ARG_ALIAS_GROUPS` and is resolved through
+    // it, because `core/permission_rules` gates this field by name: while the
+    // two sides kept their own lists, a `Bash(run_in_background:true)` deny
+    // rule read nothing on a `background: true` call and the backgrounded
+    // command ran. One list, both ends.
+    const bg_raw = args.primaryAliasArg(req.args, "run_in_background") orelse "false";
     const bg = parseBool(bg_raw);
     if (bg) {
         const title_owned = backgroundShellTitle(allocator, cmd) catch null;
@@ -948,10 +954,10 @@ fn applyDependencyEdges(
 fn taskStop(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
     // `shell_id`/`bash_id` are the reference's field names for the
     // background shell to kill; they name the same thing as zcode's `id`.
-    const id = getArg(req.args, "taskId") orelse
-        getArg(req.args, "id") orelse
-        getArg(req.args, "shell_id") orelse
-        getArg(req.args, "bash_id") orelse
+    // The group lives in `arg_parse.ARG_ALIAS_GROUPS` so a `BashOutput(id:...)`
+    // permission rule covers every spelling this resolves (see
+    // `permission_rules.paramRuleMatches`).
+    const id = args.primaryAliasArg(req.args, "taskId") orelse
         return missingArg(allocator, "taskId");
     return ext_tool.taskStop(allocator, req.cwd, id);
 }
@@ -964,11 +970,10 @@ fn isBashOutputAlias(name: []const u8) bool {
 }
 
 fn taskOutput(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
-    // `bash_id` is the reference's field name for the background shell to
-    // poll; it names the same thing as zcode's `id`.
-    const id = getArg(req.args, "taskId") orelse
-        getArg(req.args, "id") orelse
-        getArg(req.args, "bash_id") orelse
+    // `bash_id`/`shell_id` are the reference's field names for the background
+    // shell to poll; they name the same thing as zcode's `id`, and the group
+    // is resolved through `arg_parse` for the reason `taskStop` gives.
+    const id = args.primaryAliasArg(req.args, "taskId") orelse
         return missingArg(allocator, "taskId");
     const new_output = getArg(req.args, "output");
     if (new_output != null and isBashOutputAlias(req.name)) {

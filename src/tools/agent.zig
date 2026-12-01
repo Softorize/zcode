@@ -59,7 +59,10 @@ pub fn parseArgs(args: []const u8) !AgentRunConfig {
         // stays an accepted synonym. `agent` (specialist type) and `name`
         // (team-addressable registry key) are distinct fields per the
         // reference; do not conflate them (tools-14).
-        .agent = arg_parse.getArg(args, "subagent_type") orelse arg_parse.getArg(args, "agent"),
+        // Resolved through `arg_parse.ARG_ALIAS_GROUPS`, which is also what
+        // `core/permission_rules` matches an `Agent(subagent_type:X)` rule
+        // over -- otherwise the rule misses a call that says `agent: X`.
+        .agent = arg_parse.primaryAliasArg(args, "subagent_type"),
         .model = arg_parse.getArg(args, "model"),
         .max_rounds = if (arg_parse.getArg(args, "max_rounds")) |v|
             std.fmt.parseInt(usize, v, 10) catch null

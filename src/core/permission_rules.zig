@@ -1526,6 +1526,13 @@ fn isParamName(name: []const u8) bool {
 /// that stops `rm -rf / #command=ls` being mined as `command=ls`, and it never
 /// mines a `.raw_command` payload at all. Reading the key any other way would
 /// let the gate judge a value the dispatcher will not see.
+///
+/// For the same reason the name is resolved across its whole
+/// `arg_parse.ARG_ALIAS_GROUPS` group rather than literally: several fields
+/// answer to more than one spelling, the dispatcher takes whichever the call
+/// carries, and a rule that covered only its own wording would be evaded by
+/// the model choosing the other one. A match on any spelling in the group is
+/// also the fail-closed direction for the two actions this form has.
 fn paramRuleMatches(
     action: Action,
     tool: []const u8,
@@ -1540,9 +1547,22 @@ fn paramRuleMatches(
     if (value.len == 0) return false;
     if (!isParamName(name)) return false;
     if (isPrimaryContentParam(tool, name)) return false;
-    const actual = primaryArg(args, name, form) orelse return false;
-    if (std.mem.indexOfScalar(u8, value, '*') != null) return globMatch(value, actual);
-    return std.mem.eql(u8, value, actual);
+    // Every NAME the dispatcher would resolve this field from, not just the
+    // one the rule spells. A single-key lookup here was a hole wide enough to
+    // walk through: `Bash(run_in_background:true)` read nothing on a call
+    // carrying `background: true`, which `handleShell` resolves the flag from
+    // and documents as the spelling models "consistently emit", so the denied
+    // call went to the background anyway. Same shape for `Agent(subagent_type:)`
+    // vs `agent`, `Bash(timeout:)` vs `timeout_ms`/`timeout_seconds` and
+    // `BashOutput(id:)` vs `bash_id`/`shell_id`.
+    const spellings: []const []const u8 = arg_parse.aliasGroup(name) orelse &.{name};
+    for (spellings) |key| {
+        const actual = primaryArg(args, key, form) orelse continue;
+        if (std.mem.indexOfScalar(u8, value, '*') != null) {
+            if (globMatch(value, actual)) return true;
+        } else if (std.mem.eql(u8, value, actual)) return true;
+    }
+    return false;
 }
 
 /// Read one top-level string argument out of the serialized args without
@@ -3050,6 +3070,70 @@ test "bench-r3: a parameter rule is ignored for a primary content field and for 
     // sniff keeps a `key=` buried in a command out of reach.
     try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "echo run_in_background=true", .raw_command));
     try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "echo run_in_background=true", .blob));
+}
+
+test "bench-r3: a parameter rule covers every spelling the dispatcher reads" {
+    // The product honours several names for one input field, and the
+    // dispatcher picks whichever the call carries: `background` for
+    // `run_in_background` (`tool_dispatch.handleShell`, which records that
+    // models "consistently emit" it), `agent` for `subagent_type`
+    // (`tools/agent.zig`), `bash_id`/`shell_id` for a background shell's `id`,
+    // `timeout_ms`/`timeout_seconds` for `timeout`. A gate that read only the
+    // name the rule spells would be evaded by the model spelling the field the
+    // other way, so the rule covers the whole alias group either direction.
+    try testing.expect(paramRuleMatches(.deny, "Bash", "run_in_background:true", "command=mkdir bg-dir;background=true", .blob));
+    try testing.expect(paramRuleMatches(.deny, "Bash", "background:true", "command=mkdir bg-dir;run_in_background=true", .blob));
+    try testing.expect(paramRuleMatches(.deny, "Agent", "subagent_type:code-reviewer", "prompt=review;agent=code-reviewer", .blob));
+    try testing.expect(paramRuleMatches(.ask, "BashOutput", "id:shell-7", "bash_id=shell-7", .blob));
+    try testing.expect(paramRuleMatches(.deny, "Bash", "timeout:600000", "command=sleep 999;timeout_ms=600000", .blob));
+    // A glob value works through an alias the same way.
+    try testing.expect(paramRuleMatches(.deny, "Agent", "subagent_type:code-*", "agent=code-reviewer", .blob));
+
+    // The group only widens WHICH key may carry the value -- it never invents
+    // one, and it never relaxes the value match.
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "command=mkdir fg-dir", .blob));
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "command=mkdir fg-dir;background=false", .blob));
+    // Allow still never reads a parameter rule, by any spelling.
+    try testing.expect(!paramRuleMatches(.allow, "Bash", "run_in_background:true", "command=mkdir bg-dir;background=true", .blob));
+    // Nor is a bare shell segment mined for one.
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "echo background=true", .raw_command));
+}
+
+test "bench-r3: a background deny rule bites the alias spelling end to end" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Bash", "run_in_background:true", "settings.json", 0, "project");
+
+    // The spelling `handleShell` actually resolves the background flag from.
+    const aliased = store.decide("/repo", "Bash", "command=mkdir bg-dir;background=true") orelse
+        return error.TestExpectedParamDenyToMatch;
+    try testing.expectEqual(Action.deny, aliased.action);
+
+    // Foreground calls are untouched, so the rule still costs nothing.
+    try testing.expect(store.decide("/repo", "Bash", "command=mkdir fg-dir") == null);
+}
+
+test "bench-r3: the gate and the dispatcher share one alias list" {
+    // Not a style point: the gate judges a field the dispatcher resolves, so a
+    // spelling only one of them knows is a hole. `primaryAliasArg` is the
+    // handlers' reader and `aliasGroup` is the gate's, over the same table.
+    const group = arg_parse.aliasGroup("background") orelse
+        return error.TestExpectedAliasGroup;
+    try testing.expectEqualStrings("run_in_background", group[0]);
+    try testing.expect(inList(group, "background"));
+    try testing.expectEqualStrings(
+        "true",
+        arg_parse.primaryAliasArg("command=mkdir bg-dir;background=true", "run_in_background").?,
+    );
+    // Canonical spelling wins when a call carries both, which is the order
+    // `handleShell` had before it read through the table.
+    try testing.expectEqualStrings(
+        "false",
+        arg_parse.primaryAliasArg("run_in_background=false;background=true", "run_in_background").?,
+    );
+    // A field with one spelling resolves to a plain lookup.
+    try testing.expect(arg_parse.aliasGroup("prompt") == null);
+    try testing.expectEqualStrings("hi", arg_parse.primaryAliasArg("prompt=hi", "prompt").?);
 }
 
 test "Store.match honors MCP server-level rules" {
