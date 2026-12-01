@@ -676,6 +676,17 @@ fn planThinking(request: types.ModelRequest) ThinkingPlan {
     };
 }
 
+/// The system prompt's cache split, but only when both halves can be sent as
+/// their own `text` block -- i.e. both hold something other than whitespace.
+/// Null otherwise, which the caller reads as "one block".
+fn usableCacheSplit(system_prompt: []const u8) ?system_prompt_mod.CacheSplit {
+    const split = system_prompt_mod.splitAtCacheBoundary(system_prompt) orelse return null;
+    const blank = " \t\r\n";
+    if (std.mem.trim(u8, split.head, blank).len == 0) return null;
+    if (std.mem.trim(u8, split.tail, blank).len == 0) return null;
+    return split;
+}
+
 fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: types.ModelRequest, use_cache_directive: bool) !void {
     const split = splitPromptForCache(request.prompt);
     const can_cache = use_cache_directive and split.stable_prefix.len > 0 and split.volatile_suffix.len > 0;
@@ -735,7 +746,17 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         // The branch that can act on it splits there and drops it; every other
         // branch goes through `common.writeSystemPromptJsonString`, which drops
         // it too -- so no shape of request carries it out to the model.
-        const sp_split = system_prompt_mod.splitAtCacheBoundary(request.system_prompt);
+        //
+        // A split is only usable when there is text on both sides of it. The
+        // sentinel belongs to neither half, so a boundary on the prompt's
+        // first or last line leaves a half that is empty or nothing but the
+        // newline around it, and the Messages API rejects a content block with
+        // no text in it. Nothing upstream rules that out -- the cacheability
+        // gate measures the USER packet, not this one -- so an operator who
+        // opens `--system-prompt` with the documented boundary line would
+        // otherwise get a 400 on every request. An unusable split is treated
+        // as no split at all: the whole prompt becomes one block below.
+        const sp_split = usableCacheSplit(request.system_prompt);
 
         if (can_cache and !has_reprompt) {
             // PRD #533: cache the STATIC system prefix only. Split at the
@@ -1432,6 +1453,52 @@ test "no shape of request carries a boundary marker out as prompt text" {
             try testing.expect(std.mem.indexOf(u8, body, "HEAD TEXT") != null);
             try testing.expect(std.mem.indexOf(u8, body, "TAIL TEXT") != null);
         }
+    }
+}
+
+test "a boundary at the edge of the system prompt does not emit an empty text block" {
+    // `splitAtCacheBoundary` keeps the sentinel out of both halves, so a
+    // boundary on the prompt's first or last line leaves one half empty (or
+    // holding nothing but the newline the fold wrote after the sentinel).
+    // The Messages API rejects a `text` block with no text in it, so such a
+    // split is not usable: the request has to fall back to the single-block
+    // shape. The cacheability gate upstream measures the USER packet, which a
+    // session with tool schemas clears every turn, so nothing else stands
+    // between an operator writing `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` as the
+    // first line of `--system-prompt` and a 400 on every request.
+    const sentinel = system_prompt_mod.CACHE_BOUNDARY_SENTINEL;
+    const long_user = "[SYSTEM]\nsys\n\n" ++ comptime_str.repeat("x", 6000) ++ "\n[USER]\nhello";
+
+    const cases = [_]struct { system_prompt: []const u8, keep: []const u8 }{
+        // Boundary opens the prompt: empty head.
+        .{ .system_prompt = sentinel ++ "\nall dynamic", .keep = "all dynamic" },
+        // Boundary closes it: the tail is only the fold's newline.
+        .{ .system_prompt = "all static\n" ++ sentinel ++ "\n", .keep = "all static" },
+    };
+
+    for (cases, 0..) |case, i| {
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, .{
+            .model = "claude-sonnet-4-5",
+            .prompt = long_user,
+            .system_prompt = case.system_prompt,
+            .max_output_tokens = 256,
+            .cache_hints = &.{.{ .key = "prefix", .ttl_seconds = 300 }},
+        }, true);
+        const body = buf.items();
+
+        if (std.mem.indexOf(u8, body, "\"text\":\"\"") != null) {
+            std.debug.print("case {d}: emitted an empty system text block\n", .{i});
+            return error.EmptySystemTextBlock;
+        }
+        if (std.mem.indexOf(u8, body, "\"text\":\"\\n\"") != null) {
+            std.debug.print("case {d}: emitted a whitespace-only system text block\n", .{i});
+            return error.BlankSystemTextBlock;
+        }
+        // The prompt itself still arrives, and the marker still does not.
+        try testing.expect(std.mem.indexOf(u8, body, case.keep) != null);
+        try testing.expect(std.mem.indexOf(u8, body, sentinel) == null);
     }
 }
 
