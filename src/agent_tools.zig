@@ -3427,7 +3427,18 @@ fn optionLabels(allocator: std.mem.Allocator, options: []const ask_question.Opti
 
 pub const SpawnAgentFn = *const fn (opaque_self: *anyopaque, config: agent_tool.AgentRunConfig) anyerror![]u8;
 
-pub fn handleAgentRunTool(allocator: std.mem.Allocator, audit: *@import("core/logger.zig").AuditLogger, cloud_telemetry_opt_in: bool, control_plane_url: []const u8, control_plane_token: []const u8, name: []const u8, args: []const u8, depth: u8, reporter: ?@import("cli/repl.zig").ProgressReporter, spawn_fn: SpawnAgentFn, spawn_ctx: *anyopaque) !ToolTrace {
+/// Parse an AgentRun call's arguments and hand them to `spawn_fn`.
+///
+/// This layer deliberately holds NO nesting limit of its own. The ceiling is
+/// `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`, enforced once at the spawn site
+/// (`agent_runtime.spawnChildAgent`) so that every route into a child -- an
+/// AgentRun call, a background spawn, a fork, `/subtask` -- is bounded by the
+/// same number. There used to be a second, hard-coded cap of 2 here, ahead of
+/// `spawn_fn`: it made the documented default of three layers unreachable,
+/// made every value of the variable at or above 2 behave identically, and
+/// refused in plain prose with no `tools/tool_error.marker`, so the refusal
+/// reached the model as an ordinary answer with `is_error` unset.
+pub fn handleAgentRunTool(allocator: std.mem.Allocator, audit: *@import("core/logger.zig").AuditLogger, cloud_telemetry_opt_in: bool, control_plane_url: []const u8, control_plane_token: []const u8, name: []const u8, args: []const u8, reporter: ?@import("cli/repl.zig").ProgressReporter, spawn_fn: SpawnAgentFn, spawn_ctx: *anyopaque) !ToolTrace {
     const start = clock.nowSeconds();
     const emitProgressLocal = @import("agent_history.zig").emitProgress;
 
@@ -3443,19 +3454,6 @@ pub fn handleAgentRunTool(allocator: std.mem.Allocator, audit: *@import("core/lo
             .output = allocator.dupe(u8, "Error: missing required 'prompt' argument for AgentRun") catch return error.OutOfMemory,
         };
     };
-
-    if (depth >= agent_tool.MAX_DEPTH) {
-        const end = clock.nowSeconds();
-        return ToolTrace{
-            .name = try allocator.dupe(u8, name),
-            .args = try allocator.dupe(u8, args),
-            .risk = .MEDIUM,
-            .approval_state = .auto_approved,
-            .executed = true,
-            .duration_ms = (end - start) * 1000,
-            .output = try allocator.dupe(u8, "Error: maximum sub-agent nesting depth reached. Cannot spawn further sub-agents."),
-        };
-    }
 
     emitProgressLocal(reporter, "spawning sub-agent");
 

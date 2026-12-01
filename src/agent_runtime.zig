@@ -79,6 +79,7 @@ const session_memory_mod = @import("core/session_memory.zig");
 const memory_mod = @import("core/memory.zig");
 const memory_prompt_mod = @import("core/memory_prompt.zig");
 const subagent_scope = @import("core/subagent_scope.zig");
+const workspace_trust_mod = @import("core/workspace_trust.zig");
 const model_alias_mod = @import("core/model_alias.zig");
 const tool_error_mod = @import("tools/tool_error.zig");
 
@@ -5543,7 +5544,7 @@ pub const AgentRuntime = struct {
     }
 
     fn handleAgentRunTool(self: *AgentRuntime, name: []const u8, args: []const u8) !ToolTrace {
-        return agent_tools.handleAgentRunTool(self.allocator, self.audit, self.cfg.cloud_telemetry_opt_in, self.cfg.control_plane_url, self.cfg.control_plane_token, name, args, self.depth, self.current_reporter, spawnChildAgent, @ptrCast(self));
+        return agent_tools.handleAgentRunTool(self.allocator, self.audit, self.cfg.cloud_telemetry_opt_in, self.cfg.control_plane_url, self.cfg.control_plane_token, name, args, self.current_reporter, spawnChildAgent, @ptrCast(self));
     }
 
     /// commands-25 (`/subtask`): spawn a background sub-agent from a slash
@@ -5756,9 +5757,30 @@ pub const AgentRuntime = struct {
         //     different value: "For subagents, the subagent's type takes
         //     precedence over the session's `--agent` value."
         //
-        // `prompt_id` still comes from the parent: same user prompt, same
-        // correlator (it was copied onto the child above, so this is only
-        // explicit for readability).
+        // Everything about the event that is NOT the child's own identity
+        // still comes from the parent, explicitly, because
+        // `withSessionFields` fills an unset field from whichever runtime
+        // fired and the child is a different session with a different
+        // workspace:
+        //
+        //   * `session_id` / `transcript_path`. The child mints its own
+        //     session id at `init`, so leaving these unset made the two
+        //     halves of one subagent -- SubagentStart here, SubagentStop on
+        //     the parent below -- report different sessions, for the one pair
+        //     of fields the hooks contract documents as always present and as
+        //     what a hook correlates its log lines on.
+        //   * `cwd`. It is not only the payload's working directory: it is
+        //     what enumerates the settings files hooks are discovered in and
+        //     what the project/local trust gate is resolved against. The
+        //     child's cwd is the `worktree`/`cwd` isolation target that the
+        //     Agent tool call chose, so reading discovery off it both hid a
+        //     configured project-scope SubagentStart hook (while
+        //     SubagentStop, fired on the parent, still ran) and widened
+        //     discovery into a directory the model picked. The hook belongs
+        //     to the conversation's workspace.
+        //   * `prompt_id`: same user prompt, same correlator (it was copied
+        //     onto the child above, so this is only explicit for
+        //     readability).
         //
         // With no agent spec resolved the child IS the default agent, and
         // `general-purpose` is the documented matcher value for it, so that
@@ -5770,7 +5792,9 @@ pub const AgentRuntime = struct {
         {
             const sub_start = child.fireLifecycleHook(.{
                 .event = .subagent_start,
-                .cwd = child.cwd,
+                .cwd = self.cwd,
+                .session_id = self.session_id,
+                .transcript_path = self.transcript_path,
                 .prompt_id = self.promptId(),
                 .agent_id = child.agentId(),
                 .agent_type = child_agent_type,
@@ -8776,6 +8800,86 @@ test "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH refuses the spawn that would cross th
     try testing.expect(!tool_error_mod.isError(allowed));
 }
 
+test "bench-r4 subagent-scope: the documented default permits three layers and refuses the fourth" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background threads this test spawns
+
+    // No operator opinion: "(default: 3). At the default, subagents can spawn
+    // their own subagents, and a subagent at the third layer can't spawn
+    // further."
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try testing.expectEqual(@as(u8, 3), subagent_scope.maxSpawnDepthFromEnv());
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "delegate one layer deeper",
+        .agent = "general-purpose",
+        // Background, so the spawn returns without a model round trip: these
+        // assertions are about the ceiling, not about a provider.
+        .run_in_background = true,
+    };
+
+    // Layers 1, 2 and 3 are all reachable. This is what the hard-coded cap of
+    // 2 in the AgentRun dispatch layer made impossible: it refused at depth 2,
+    // so the third layer could never be created and every ceiling >= 2
+    // behaved identically to 2.
+    for ([_]u8{ 0, 1, 2 }) |parent_depth| {
+        h.runtime.depth = parent_depth;
+        const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+        defer alloc.free(allowed);
+        try testing.expect(!tool_error_mod.isError(allowed));
+    }
+
+    // The subagent at the third layer cannot spawn a fourth.
+    h.runtime.depth = 3;
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.MAX_SPAWN_DEPTH_ENV) != null);
+}
+
+test "bench-r4 subagent-scope: the AgentRun dispatch layer adds no depth cap of its own" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background thread this test spawns
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // The whole tool-call path, not just the spawn helper: a model-invoked
+    // AgentRun from a subagent already two layers down. The ceiling is
+    // `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`, enforced once at the spawn site
+    // for every route into it (AgentRun, a background spawn, a fork,
+    // `/subtask`), so this layer must not refuse on a cap of its own -- and
+    // the one it did have refused in prose, with no `tool_error.marker`, so
+    // the refusal reached the model with `is_error` unset.
+    h.runtime.depth = 2;
+    var trace = try AgentRuntime.handleAgentRunTool(
+        &h.runtime,
+        "AgentRun",
+        "prompt=delegate one layer deeper,run_in_background=true",
+    );
+    defer trace.deinit(alloc);
+    try testing.expect(!tool_error_mod.isError(trace.output));
+    try testing.expect(std.mem.indexOf(u8, trace.output, "nesting depth") == null);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "background_agent_id=") != null);
+}
+
 test "applySubagentScope appends the subagent prompt and defers to every model source above the env" {
     const test_helpers = @import("core/test_helpers.zig");
     const alloc = testing.allocator;
@@ -10257,7 +10361,7 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
     // on if the file held two concatenated JSON objects).
 }
 
-test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent_id and the parent's prompt_id" {
+test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent_id and the parent's prompt_id and session identity" {
     const test_helpers = @import("core/test_helpers.zig");
     const alloc = testing.allocator;
 
@@ -10340,6 +10444,117 @@ test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent
     try testing.expectEqualStrings("prompt_parent-1", stop_parsed.value.object.get("prompt_id").?.string);
     // Same sub-agent spawn -> same agent_id on both hooks.
     try testing.expectEqualStrings(agent_id, stop_parsed.value.object.get("agent_id").?.string);
+
+    // ...and the same `session_id`/`transcript_path`, which is the pair the
+    // hooks contract documents as always present and as what a hook keys its
+    // log lines on. SubagentStart fires on the CHILD (so `additionalContext`
+    // lands in the child's history) while SubagentStop fires on the parent,
+    // and the child mints its own session id at init -- so the start event
+    // has to carry the parent's identity explicitly or the two halves of one
+    // subagent report different sessions and nothing correlates them.
+    try testing.expectEqualStrings(h.runtime.session_id, start_parsed.value.object.get("session_id").?.string);
+    try testing.expectEqualStrings(
+        start_parsed.value.object.get("session_id").?.string,
+        stop_parsed.value.object.get("session_id").?.string,
+    );
+    try testing.expectEqualStrings(h.runtime.transcript_path, start_parsed.value.object.get("transcript_path").?.string);
+    try testing.expectEqualStrings(
+        start_parsed.value.object.get("transcript_path").?.string,
+        stop_parsed.value.object.get("transcript_path").?.string,
+    );
+}
+
+test "bench-r4 subagent-scope: a project-scope SubagentStart hook still fires for a cwd-isolated child" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |h| {
+            if (alloc.dupeSentinel(u8, h, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(h);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    // The conversation's workspace is a directory of its own, NOT the pinned
+    // HOME: `<HOME>/.claude/settings.json` is a user-scope file, which is
+    // discovered from HOME and trusted unconditionally, so a hook written
+    // there would say nothing about cwd resolution.
+    try tmp.dir.createDirPath(core_rt.io, "proj");
+    const proj = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(proj);
+
+    // A hook configured in the CONVERSATION's workspace, at project scope --
+    // `<cwd>/.claude/settings.json`, which is found by resolving `ctx.cwd`,
+    // and gated by that same `ctx.cwd`'s workspace trust.
+    const start_sentinel = try std.fs.path.join(alloc, &.{ root, "subagent_start.json" });
+    defer alloc.free(start_sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"SubagentStart\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'\"}}]}}]}}}}",
+        .{start_sentinel},
+    );
+    defer alloc.free(settings);
+    try skillGuardWriteFile(tmp.dir, "proj/.claude/settings.json", settings);
+
+    // The child runs somewhere else entirely: an absolute `cwd` override is
+    // the same `resolveChildCwd` branch a `"worktree"` isolation takes, minus
+    // the git plumbing. Nothing about that directory should move hook
+    // discovery or the trust gate off the conversation's workspace.
+    try tmp.dir.createDirPath(core_rt.io, "elsewhere");
+    const elsewhere = try test_helpers.tmpDirPath(alloc, &tmp, "elsewhere");
+    defer alloc.free(elsewhere);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    // Project-scope settings hooks are trust-gated; grant the workspace so
+    // this test is about cwd resolution and not about trust.
+    try env_mod.setOverride(workspace_trust_mod.ENV_POLICY, "always");
+
+    var h = try SkillGuardHarness.init(alloc, root, proj);
+    defer h.deinit();
+    hooks_test_override = true;
+    defer hooks_test_override = false;
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "say hi",
+        .model = "mock/mock-agent",
+        .cwd_override = elsewhere,
+        .max_rounds = 1,
+    };
+    const result = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "cwd override does not exist") == null);
+
+    const start_bytes = std.Io.Dir.cwd().readFileAlloc(core_rt.io, start_sentinel, alloc, .limited(64 * 1024)) catch |err| {
+        std.debug.print(
+            "project-scope SubagentStart hook did not fire for a child at {s}: {s} ({any})\n",
+            .{ elsewhere, start_sentinel, err },
+        );
+        return error.SubagentStartHookDidNotRun;
+    };
+    defer alloc.free(start_bytes);
+    var start_parsed = try std.json.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
+    defer start_parsed.deinit();
+    try testing.expectEqualStrings("SubagentStart", start_parsed.value.object.get("hook_event_name").?.string);
+    // And the payload reports the conversation's cwd, matching the
+    // SubagentStop event fired on the parent.
+    try testing.expectEqualStrings(h.runtime.cwd, start_parsed.value.object.get("cwd").?.string);
 }
 
 fn hooksPermissions03DummyAskUser(ctx: *anyopaque, allocator: std.mem.Allocator, question: []const u8, choices: []const []const u8) anyerror![]u8 {
