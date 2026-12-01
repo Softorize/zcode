@@ -144,6 +144,7 @@
     "max-budget-usd-stops-the-run",
     "max-output-tokens-env-sets-the-request-max-tokens",
     "max-retries-env-bounds-the-retry-count",
+    "max-structured-output-retries-env-bounds-the-attempts",
     "max-thinking-tokens-env-sets-the-thinking-budget",
     "max-turns-caps-model-requests",
     "max-turns-env-caps-model-requests",

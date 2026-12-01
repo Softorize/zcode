@@ -1296,6 +1296,24 @@ pub const ToolExecContext = struct {
     /// without model-call plumbing (tests, headless paths); WebFetch then
     /// returns raw stripped content as before. Borrowed -- the runtime owns it.
     web_fetch_ctx: ?web_summarize.SummarizeContext = null,
+    /// The run's active response schema (`--json-schema`, the runtime's
+    /// `pending_response_schema`), threaded into the tool request so the
+    /// `StructuredOutput` handler validates the model's payload against the
+    /// schema the run actually demanded.
+    ///
+    /// Left null and the handler validates against nothing: it accepted every
+    /// payload and echoed it straight back as a successful `tool_result`, so
+    /// the documented corrective message -- the one thing that tells the model
+    /// WHAT the validator rejected -- could not be produced on any code path.
+    /// The agent loop re-checks the payload itself and ends the turn on a
+    /// valid one, so the visible symptom was a schema-invalid answer looping
+    /// against an approving tool until a budget stopped it, with the model
+    /// never told why.
+    ///
+    /// Borrowed -- the runtime owns the lifetime. Null at call sites with no
+    /// schema plumbing, where `StructuredOutput` keeps its passthrough
+    /// behaviour.
+    response_schema: ?[]const u8 = null,
     /// Phase 10 Task 5 (memory-01): when set, this context belongs to the
     /// turn-end memory-extraction fork. Tool execution is then constrained to
     /// the auto-memory allowlist at dispatch time: Edit/Write/MultiEdit are
@@ -2407,6 +2425,27 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         .none => {}, // fall through to the normal approval flow below
     }
 
+    // zcode's own answer-delivery channel is not a permission question.
+    //
+    // A `--json-schema` run REQUIRES exactly one `StructuredOutput` call, and
+    // that call's arguments ARE the final answer; the handler only validates
+    // them against the active schema. With no rule matching it, the generic
+    // tail below asked the permission mode, got `.ask`, and an unattended
+    // `--print` run has nobody to ask -- so the one tool the run demanded was
+    // refused as "permission mode requires interactive approval", the
+    // validator's corrective message never reached the model, and the run
+    // reported zcode's own answer tool in `permission_denials`.
+    //
+    // Placed HERE, not at the top of the gate: every hard, operator-owned
+    // control above still runs first (policy `blocked_tools`, an agent's
+    // `disallowedTools`, the CLI tool flags, `--restricted` removal, the
+    // sandbox and path-safety floors, and a `PreToolUse` hook's deny). What
+    // this skips is the approval decision alone -- the mode veto, the rule
+    // engine's ask class and the interactive prompt.
+    if (approval_mod.isAnswerChannelTool(effective_name)) {
+        return runApprovedToolTrace(ctx, effective_name, args, risk, .auto_approved, start, &pre_hook, tool_use_id, null);
+    }
+
     // The permission MODE's own veto. It runs ahead of EVERY path below that
     // can authorize a call without reaching `approval.evaluate`: the
     // per-segment Bash evaluator, the rule engine's allow/ask classes, the
@@ -3250,6 +3289,11 @@ fn runApprovedToolTrace(
         // reports, so a script and the transcript agree on which session ran.
         .session_id = ctx.session_id,
         .web_fetch_ctx = ctx.web_fetch_ctx,
+        // Phase 9 Task 11: what `StructuredOutput` validates the model's final
+        // payload against. Without it the handler validated against nothing
+        // and answered every payload "accepted", so the corrective message
+        // the retry loop depends on never existed.
+        .response_schema = ctx.response_schema,
         // Phase 9 Task 8: the Config tool mutates the runtime config through the
         // same @constCast discipline the `/config` REPL path uses. ctx.cfg is a
         // *const Config; the Config handler only writes the tiny allowlisted
@@ -9958,6 +10002,112 @@ test "parallel eligibility excludes the tools the runtime intercepts and HttpReq
     // Plan mode's "no side effects" contract is the same set.
     try testing.expect(!isReadOnlyTool("HttpRequest"));
     try testing.expect(!isReadOnlyTool("http_request"));
+}
+
+test "bench-r6 headless-structured-output: the answer channel runs unattended and validates against the active schema" {
+    // Two links of the same failure, pinned together because each one alone
+    // looks harmless.
+    //
+    // (1) `StructuredOutput` reached the generic approval tail, `decide`
+    //     answered `.ask`, and an unattended `--print` run has nobody to ask
+    //     -- so the one tool a `--json-schema` run REQUIRES came back
+    //     "permission mode requires interactive approval", with zcode's own
+    //     answer channel listed in the result envelope's `permission_denials`.
+    //
+    // (2) `ToolExecContext` never carried the run's response schema, so even
+    //     a call that DID run was validated against nothing: the handler
+    //     echoed every payload back as a successful result, and the
+    //     corrective message the documented retry loop depends on could not
+    //     be produced on any code path.
+    //
+    // Unattended and in the baseline permission mode, exactly as `--print`
+    // runs: no yolo, no auto-approve-high, no approval handler, no rules.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    // The mode a flagless `--print` run installs
+    // (`config_parse.applyHeadlessManualDefault`), which is where the bug
+    // lived: it auto-approves a LOW-tier read and ASKS about everything else,
+    // and an unattended run has nobody to ask. The built-in default
+    // `tiered-auto` would auto-approve the call for an unrelated reason and
+    // the test would pass without the fix.
+    alloc.free(cfg.approval_mode);
+    cfg.approval_mode = try alloc.dupe(u8, "default");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    const schema = "{\"type\":\"object\",\"properties\":{\"functions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"functions\"]}";
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = &rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = true,
+        .response_schema = schema,
+    };
+
+    // A payload the schema rejects (a string where an array is required): the
+    // call must RUN and come back with the validator's complaint, not with a
+    // permission refusal.
+    var rejected = try executeToolCall(ctx, "StructuredOutput", "functions=not-an-array");
+    defer rejected.deinit(alloc);
+    try testing.expect(rejected.executed);
+    try testing.expect(std.mem.indexOf(u8, rejected.output, "permission") == null);
+    try testing.expect(std.mem.indexOf(u8, rejected.output, "does not match required schema") != null);
+    // Named, so a reader can tell WHAT to fix -- the whole point of the
+    // corrective message.
+    try testing.expect(std.mem.indexOf(u8, rejected.output, "functions") != null);
+
+    // A conforming payload runs just as freely, under the dispatch table's
+    // other spelling too.
+    var accepted = try executeToolCall(ctx, "structured_output", "functions=[\"alpha\",\"beta\"]");
+    defer accepted.deinit(alloc);
+    try testing.expect(accepted.executed);
+    try testing.expect(std.mem.indexOf(u8, accepted.output, "does not match required schema") == null);
+    try testing.expect(std.mem.indexOf(u8, accepted.output, "alpha") != null);
+
+    // The exemption is for the answer channel ALONE. An ordinary MEDIUM-tier
+    // tool in the identical unattended context is still refused, so this is
+    // not a blanket "unattended runs auto-approve" regression.
+    var still_gated = try executeToolCall(ctx, "Bash", "command=echo nope");
+    defer still_gated.deinit(alloc);
+    try testing.expect(!still_gated.executed);
 }
 
 test "approving the path-safety prompt actually completes the Delete" {

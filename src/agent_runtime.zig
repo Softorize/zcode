@@ -631,6 +631,71 @@ fn findStructuredOutputCall(calls: []const parse_helpers.ToolCall) ?parse_helper
     return null;
 }
 
+/// True when this round's output is the `--json-schema` answer channel rather
+/// than ordinary tool work: a response schema is active and the model called
+/// `StructuredOutput`.
+///
+/// The predicate exists so the no-progress stall guard can stand aside. That
+/// guard is for a model stuck re-running a REAL tool, where another round can
+/// only reproduce the same result, and it ends the turn as `.completed`. A
+/// repeated `StructuredOutput` call is a different animal: the round did make
+/// progress -- the model was told what the validator rejected -- and the
+/// repeat is already bounded by `MAX_STRUCTURED_OUTPUT_RETRIES`, which FAILS
+/// the run. Letting the generic guard claim the round reported a model that
+/// never answered as a success: exit 0, an empty `result`, and no
+/// `structured_output` field at all.
+fn isSchemaAnswerRound(schema: ?[]const u8, calls: []const parse_helpers.ToolCall) bool {
+    if (schema == null) return false;
+    return findStructuredOutputCall(calls) != null;
+}
+
+/// `MAX_STRUCTURED_OUTPUT_RETRIES`: how many model responses one
+/// `--json-schema` run may spend trying to satisfy the schema.
+pub const MAX_STRUCTURED_OUTPUT_RETRIES_ENV: []const u8 = "MAX_STRUCTURED_OUTPUT_RETRIES";
+
+/// The schema-attempt budget for this turn: the environment's pin when it set
+/// one, otherwise the configured value.
+///
+/// Documented (env-vars): "Number of attempts Claude Code allows when the
+/// model's response fails validation against the `--json-schema` in
+/// non-interactive mode with the `-p` flag; after that many failed attempts
+/// with no valid output, the run fails. ... Defaults to 5, a first attempt
+/// plus four retries."
+///
+/// So despite the variable's name the number counts ATTEMPTS, not retries on
+/// top of a first try, and this is the one place that says so: a budget of N
+/// costs N model requests, never N + 1. The caller charges an attempt per
+/// non-conforming response and stops once the count reaches the budget.
+///
+/// A pinned `0` or an unparseable value is dropped rather than honoured, the
+/// same way `env_budgets.resolveMaxTurns` drops a pinned `0`: "allow no
+/// attempt at all" is not a budget any documented form can express, and
+/// reading a typo that way would silently disable `--json-schema` instead of
+/// bounding it. A *configured* 0 is left alone -- that is the in-process knob
+/// a caller sets deliberately to stop on the first non-conforming answer.
+pub fn resolveStructuredOutputAttempts(configured: u32, pinned: ?u32) u32 {
+    const value = pinned orelse return configured;
+    if (value == 0) return configured;
+    return value;
+}
+
+/// `MAX_STRUCTURED_OUTPUT_RETRIES`'s raw value as a pin, or null when it names
+/// no usable number. Kept separate from the env read so the parse is pure.
+pub fn parseStructuredOutputPin(raw: ?[]const u8) ?u32 {
+    const text = raw orelse return null;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return std.fmt.parseInt(u32, trimmed, 10) catch null;
+}
+
+/// `resolveStructuredOutputAttempts` with the environment read for the pin.
+fn structuredOutputAttemptBudget(configured: u32) u32 {
+    return resolveStructuredOutputAttempts(
+        configured,
+        parseStructuredOutputPin(env_mod.getenv(MAX_STRUCTURED_OUTPUT_RETRIES_ENV)),
+    );
+}
+
 /// The human-readable part of an API error response body, or null when there
 /// is nothing usable.
 ///
@@ -2403,12 +2468,19 @@ pub const AgentRuntime = struct {
         // normal completion leaves the default `.completed`. Returned on the
         // TurnResult so a JSON consumer need not string-match `final_text`.
         var terminal_reason: TerminalReason = .completed;
-        // Phase 22 (agent-loop-deep-11): structured-output retry counter. Counts
-        // schema-invalid final responses seen this turn when a response schema is
-        // active. Bounded by cfg.max_structured_output_retries; kept independent
-        // of max_tool_rounds so a schema-retry loop does not silently burn the
-        // rounds budget. Per-turn loop-local (reset by re-entering runTurn).
+        // Phase 22 (agent-loop-deep-11): structured-output attempt counter.
+        // Counts schema-invalid responses seen this turn when a response schema
+        // is active -- a non-conforming final TEXT and a non-conforming
+        // `StructuredOutput` payload are the same failure and share one budget.
+        // Kept independent of max_tool_rounds so a schema-retry loop does not
+        // silently burn the rounds budget. Per-turn loop-local (reset by
+        // re-entering runTurn).
         var structured_output_attempts: u32 = 0;
+        // `MAX_STRUCTURED_OUTPUT_RETRIES`, falling back to the configured
+        // value. Resolved ONCE per turn so every arm that charges an attempt
+        // measures itself against the same ceiling, and so the environment is
+        // read where the counting happens rather than at config-parse time.
+        const structured_output_budget = structuredOutputAttemptBudget(self.cfg.max_structured_output_retries);
 
         var summary_text = try self.allocator.dupe(u8, "");
         defer self.allocator.free(summary_text);
@@ -3448,15 +3520,22 @@ pub const AgentRuntime = struct {
                         null;
                     try self.appendHistoryTurnWithThinking(.assistant, parsed.assistant_text, turn_thinking);
 
-                    // Phase 22 (agent-loop-deep-11): structured-output retry cap.
+                    // Phase 22 (agent-loop-deep-11): structured-output attempt cap.
                     // When a response schema is active and this turn produced a final
                     // answer (text, no tool calls), validate it against the schema.
                     // On a schema mismatch, append the validator's corrective message
-                    // and retry -- up to cfg.max_structured_output_retries. When the
-                    // cap is reached, stop with the typed terminal reason instead of
+                    // and retry -- within `structured_output_budget`. When the budget
+                    // is spent, stop with the typed terminal reason instead of
                     // looping forever. Kept independent of max_tool_rounds so a
                     // schema-retry loop does not silently burn the rounds budget.
                     // Mirrors QueryEngine.ts:1024-1047 error_max_structured_output_retries.
+                    //
+                    // The attempt is charged BEFORE the budget is tested, because
+                    // the documented number counts attempts and not retries on top
+                    // of a first try ("Defaults to 5, a first attempt plus four
+                    // retries"). Testing first spent a budget of N on N + 1 model
+                    // requests -- one more round of tokens than the operator asked
+                    // to pay for, every time. See `resolveStructuredOutputAttempts`.
                     if (self.pending_response_schema != null and parsed.tool_calls.len == 0) {
                         var vres = try structured_output_mod.validate(
                             self.allocator,
@@ -3465,9 +3544,9 @@ pub const AgentRuntime = struct {
                         );
                         defer vres.deinit(self.allocator);
                         if (!vres.ok) {
-                            if (structured_output_attempts < self.cfg.max_structured_output_retries) {
-                                structured_output_attempts += 1;
-                                emitProgressFmt(reporter, "structured output did not match schema; retrying ({d}/{d})", .{ structured_output_attempts, self.cfg.max_structured_output_retries });
+                            structured_output_attempts += 1;
+                            if (structured_output_attempts < structured_output_budget) {
+                                emitProgressFmt(reporter, "structured output did not match schema; retrying ({d}/{d})", .{ structured_output_attempts, structured_output_budget });
                                 const detail = vres.error_message orelse "Output does not match the required schema.";
                                 const nudge = try std.fmt.allocPrint(
                                     self.allocator,
@@ -3478,13 +3557,9 @@ pub const AgentRuntime = struct {
                                 try self.appendHistoryTurn(.system, nudge);
                                 continue;
                             }
-                            // Cap reached: stop with the typed terminal reason.
+                            // Budget spent: stop with the typed terminal reason.
                             terminal_reason = .max_structured_output_retries;
-                            const cap_msg = try std.fmt.allocPrint(
-                                self.allocator,
-                                "Stopped after {d} attempts to produce schema-valid structured output. The model could not satisfy the required schema.",
-                                .{self.cfg.max_structured_output_retries},
-                            );
+                            const cap_msg = try self.schemaAttemptCapMessage(structured_output_attempts);
                             {
                                 errdefer self.allocator.free(cap_msg);
                                 try self.appendHistoryTurn(.assistant, cap_msg);
@@ -3613,6 +3688,84 @@ pub const AgentRuntime = struct {
                     compaction_mod.promoteToMemory(self.allocator, &self.snapshot);
                 }
 
+                // A `StructuredOutput` call IS the turn's final answer, not a
+                // step on the way to one -- and when its payload does not
+                // validate, the round belongs to the schema-attempt budget,
+                // not to the stall guard below.
+                //
+                // Documented (headless, "Get structured output"):
+                // `--json-schema` is delivered to the model as a tool it must
+                // "call exactly once at the end of your response", and the
+                // payload lands in the envelope's `structured_output` field.
+                // Documented (env-vars): `MAX_STRUCTURED_OUTPUT_RETRIES` is
+                // the "number of attempts Claude Code allows when the model's
+                // response fails validation against the --json-schema ...
+                // after that many failed attempts with no valid output, the
+                // run fails".
+                //
+                // This sits ABOVE the no-progress stall guard deliberately.
+                // A model that cannot satisfy the schema re-sends a
+                // byte-identical call, so the guard matched the previous
+                // round's signature and ended the turn as `.completed` --
+                // exit 0, an empty `result`, no `structured_output`, and the
+                // attempt budget never consulted even once. The whole
+                // retry/ceiling block further up could not reach this case
+                // either: it is guarded on `tool_calls.len == 0`, i.e. a
+                // final TEXT answer, so with the schema delivered as a tool
+                // the typed `max_structured_output_retries` reason was dead
+                // code and a failed run reported success.
+                if (self.pending_response_schema) |schema_json| {
+                    if (findStructuredOutputCall(parsed.tool_calls)) |call| {
+                        const candidate = try args_json_mod.toJsonObject(self.allocator, call.args);
+                        var accepted = false;
+                        {
+                            errdefer self.allocator.free(candidate);
+                            var vres = try structured_output_mod.validate(self.allocator, schema_json, candidate);
+                            defer vres.deinit(self.allocator);
+                            accepted = vres.ok;
+                        }
+                        if (accepted) {
+                            errdefer self.allocator.free(candidate);
+                            try self.appendHistoryTurn(.assistant, candidate);
+                            self.allocator.free(final_text);
+                            final_text = candidate;
+                            emitProgress(reporter, "structured output accepted");
+                            break;
+                        }
+                        self.allocator.free(candidate);
+
+                        // Charge the attempt. Under the budget the round falls
+                        // through to the normal dispatch path below, where the
+                        // tool answers this `tool_use` with the validator's
+                        // corrective message -- which is the only thing that
+                        // tells the model WHAT to fix, and which never ran
+                        // while the call was being refused by the approval
+                        // gate (see `approval.isAnswerChannelTool`).
+                        //
+                        // At the budget the run FAILS: the typed reason maps
+                        // to the `error_max_structured_output_retries` subtype
+                        // and a non-zero exit, which is what stops a pipeline
+                        // reading an empty `result` as an answer. Falling out
+                        // of the loop here leaves this round's `tool_use`
+                        // unanswered, which is harmless precisely because no
+                        // further request goes out.
+                        structured_output_attempts += 1;
+                        if (structured_output_attempts >= structured_output_budget) {
+                            terminal_reason = .max_structured_output_retries;
+                            const cap_msg = try self.schemaAttemptCapMessage(structured_output_attempts);
+                            {
+                                errdefer self.allocator.free(cap_msg);
+                                try self.appendHistoryTurn(.assistant, cap_msg);
+                            }
+                            self.allocator.free(final_text);
+                            final_text = cap_msg;
+                            emitProgress(reporter, "structured output retry cap reached");
+                            break;
+                        }
+                        emitProgressFmt(reporter, "structured output did not match schema; retrying ({d}/{d})", .{ structured_output_attempts, structured_output_budget });
+                    }
+                }
+
                 // No-progress stall guard. Build a signature of this round's
                 // output (trimmed assistant text + each tool call's name/args)
                 // and compare it to the previous round's. An identical, non-empty
@@ -3630,7 +3783,14 @@ pub const AgentRuntime = struct {
                     // A pure-text repeat (no tool calls) is deliberately NOT
                     // caught here: the bounded nudge branches below turn that
                     // into a forced tool call, which is a legitimate recovery.
+                    //
+                    // `isSchemaAnswerRound` is excluded for the reason that
+                    // predicate documents: a repeated `StructuredOutput` call
+                    // is the one repeat that HAS a documented ceiling of its
+                    // own, charged just above, and whose ceiling fails the run
+                    // where this guard would complete it.
                     if (parsed.tool_calls.len > 0 and round_sig.len > 0 and
+                        !isSchemaAnswerRound(self.pending_response_schema, parsed.tool_calls) and
                         last_round_sig.len > 0 and std.mem.eql(u8, last_round_sig, round_sig))
                     {
                         self.allocator.free(round_sig);
@@ -3924,46 +4084,13 @@ pub const AgentRuntime = struct {
                     break;
                 }
 
-                // A `StructuredOutput` call IS the turn's final answer, not a
-                // step on the way to one.
-                //
-                // Documented (headless, "Get structured output"):
-                // `--json-schema` is delivered to the model as a tool and
-                // "the structured output [goes] in the structured_output
-                // field" -- the model is told to "call this tool exactly once
-                // at the end of your response". Running it as an ordinary tool
-                // and looping for more left the turn with nowhere to end: the
-                // model had already given its final answer, the loop asked
-                // for another, and the run exhausted its budget. The payload
-                // becomes `final_text`, which is where
-                // `sdk/headless.structuredOutputFor` reads the envelope's
-                // `structured_output` from.
-                //
-                // A payload that does NOT validate falls through to the
-                // normal dispatch path below, where the tool returns the
-                // validator's corrective message and the existing
-                // schema-retry accounting gets its chance to nudge the model.
-                if (self.pending_response_schema) |schema_json| {
-                    if (findStructuredOutputCall(parsed.tool_calls)) |call| {
-                        const candidate = try args_json_mod.toJsonObject(self.allocator, call.args);
-                        var accepted = false;
-                        {
-                            errdefer self.allocator.free(candidate);
-                            var vres = try structured_output_mod.validate(self.allocator, schema_json, candidate);
-                            defer vres.deinit(self.allocator);
-                            accepted = vres.ok;
-                        }
-                        if (accepted) {
-                            errdefer self.allocator.free(candidate);
-                            try self.appendHistoryTurn(.assistant, candidate);
-                            self.allocator.free(final_text);
-                            final_text = candidate;
-                            emitProgress(reporter, "structured output accepted");
-                            break;
-                        }
-                        self.allocator.free(candidate);
-                    }
-                }
+                // (The `StructuredOutput` answer channel was judged earlier in
+                // this round, above the no-progress stall guard: a valid
+                // payload ended the turn there, and a non-conforming one
+                // charged an attempt against `MAX_STRUCTURED_OUTPUT_RETRIES`
+                // and reaches dispatch below for the validator's corrective
+                // message. Do NOT re-add an acceptance arm here -- the guard
+                // sits between the two points and would pre-empt it.)
 
                 emitProgressFmt(reporter, "executing {d} tool call(s)", .{parsed.tool_calls.len});
                 var any_executed = false;
@@ -7089,6 +7216,12 @@ pub const AgentRuntime = struct {
             .permission_mode_override = self.permission_mode_override,
             .shell_snapshot_path = self.shell_snapshot_path,
             .web_fetch_ctx = self.buildWebFetchContext(),
+            // What the `StructuredOutput` handler validates the model's final
+            // payload against. The loop re-validates it too, to decide whether
+            // the turn is over; this is what lets the TOOL answer a rejected
+            // payload with the validator's corrective message instead of
+            // accepting it.
+            .response_schema = self.pending_response_schema,
             .auto_mem_dir = self.auto_mem_dir_restriction,
             .session_mem_file = self.session_mem_file_restriction,
             .session_id = self.session_id,
@@ -7291,6 +7424,23 @@ pub const AgentRuntime = struct {
             if (std.mem.eql(u8, name, provider)) return true;
         }
         return false;
+    }
+
+    /// The answer text for a `--json-schema` turn that spent its whole attempt
+    /// budget without a conforming payload. Owned by the caller.
+    ///
+    /// Shared by both arms that can spend the budget -- a non-conforming final
+    /// TEXT and a non-conforming `StructuredOutput` payload -- so a pipeline
+    /// reads one message for one failure however the model chose to answer.
+    /// It reports the attempts actually MADE, not the ceiling: a run whose
+    /// budget was never reached (an in-process caller that configured 0) would
+    /// otherwise claim a number of attempts that never happened.
+    fn schemaAttemptCapMessage(self: *AgentRuntime, attempts: u32) ![]u8 {
+        return std.fmt.allocPrint(
+            self.allocator,
+            "Stopped after {d} attempt(s) to produce schema-valid structured output. The model could not satisfy the required schema.",
+            .{attempts},
+        );
     }
 
     fn appendHistoryTurn(self: *AgentRuntime, role: types.HistoryRole, content: []const u8) !void {
@@ -10868,6 +11018,47 @@ test "an allowed-tools grant is scoped to the invoking turn and to the workspace
     // nothing) must not drop anything else.
     h.runtime.revokeTurnAllowedTools(&grant);
     try testing.expect(h.runtime.session_approved_tools.contains("Read"));
+}
+
+test "bench-r6: the structured-output attempt budget prefers the pin and drops an unusable one" {
+    // Documented: "Number of attempts Claude Code allows when the model's
+    // response fails validation against the --json-schema ... Defaults to 5, a
+    // first attempt plus four retries." The precedence and the fallbacks,
+    // pinned without a process environment.
+
+    // No pin: the configured value stands.
+    try std.testing.expectEqual(@as(u32, 5), resolveStructuredOutputAttempts(5, null));
+    try std.testing.expectEqual(@as(u32, 0), resolveStructuredOutputAttempts(0, null));
+
+    // A pin replaces it, in both directions -- an operator may tighten a
+    // generous config as well as loosen a tight one.
+    try std.testing.expectEqual(@as(u32, 2), resolveStructuredOutputAttempts(9, 2));
+    try std.testing.expectEqual(@as(u32, 12), resolveStructuredOutputAttempts(5, 12));
+    try std.testing.expectEqual(@as(u32, 1), resolveStructuredOutputAttempts(5, 1));
+
+    // A pinned 0 is dropped rather than honoured: "allow no attempt at all" is
+    // not a budget any documented form can express, so reading a typo that way
+    // would silently disable `--json-schema` instead of bounding it. The same
+    // rule `env_budgets.resolveMaxTurns` applies to a pinned 0 turn cap.
+    try std.testing.expectEqual(@as(u32, 5), resolveStructuredOutputAttempts(5, 0));
+
+    // A *configured* 0 is left alone -- that is the in-process knob a caller
+    // sets deliberately to stop on the first non-conforming answer, and the
+    // output-contract test depends on it.
+    try std.testing.expectEqual(@as(u32, 0), resolveStructuredOutputAttempts(0, 0));
+
+    // The parse half: whitespace is tolerated, and anything that is not a
+    // plain count is no pin at all, so a fat-fingered value falls back to the
+    // configured budget instead of becoming one.
+    try std.testing.expectEqual(@as(?u32, 3), parseStructuredOutputPin("3"));
+    try std.testing.expectEqual(@as(?u32, 3), parseStructuredOutputPin("  3\n"));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin(null));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin(""));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin("   "));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin("many"));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin("-1"));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin("2.5"));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin("99999999999999999999"));
 }
 
 test "clearSessionApprovedTools drops allowed-tools grants too" {
