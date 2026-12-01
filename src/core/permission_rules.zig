@@ -861,7 +861,7 @@ pub const Store = struct {
             for (self.rules.items, 0..) |*rule, index| {
                 if (rule.action != want) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
-                if (!toolMatches(rule.tool, "Skill")) continue;
+                if (!toolMatches(rule.tool, "Skill", rule.action)) continue;
                 if (!skillContentMatches(rule.args_contains, skill_name)) continue;
                 return .{ .action = want, .match = .{ .index = index, .rule = rule } };
             }
@@ -1209,7 +1209,7 @@ fn inList(list: []const []const u8, tool: []const u8) bool {
 /// `deny: ["Read(secret/**)"]` plus `allow: ["Write"]` let `Write` create
 /// `secret/leak.txt`.
 fn ruleToolCovers(rule: *const Rule, tool: []const u8) bool {
-    if (toolMatches(rule.tool, tool)) return true;
+    if (toolMatches(rule.tool, tool, rule.action)) return true;
     if (rule.args_contains.len == 0) return false;
     if (std.mem.eql(u8, rule.tool, "Edit")) return inList(&EDIT_FAMILY_CALLS, tool);
     if (std.mem.eql(u8, rule.tool, "Read")) {
@@ -1243,18 +1243,52 @@ fn parseScope(raw: []const u8) !ScopeSpec {
     return error.InvalidPermissionRule;
 }
 
-fn toolMatches(pattern: []const u8, tool: []const u8) bool {
-    if (std.mem.eql(u8, pattern, "*") or std.mem.eql(u8, pattern, tool)) return true;
+/// Does a rule whose tool position is `pattern` govern a call to `tool`?
+///
+/// `action` is the rule's own, because the tool position is a GLOB for a
+/// deny/ask rule and a literal for an allow rule. Documented (permissions,
+/// tool-name wildcards): "Deny and ask rules also accept glob patterns in the
+/// tool-name position. The pattern must match the full tool name: `*` matches
+/// every tool, and `mcp__*` matches every MCP tool across all servers."
+///
+/// The glob is the same one -- same implementation, same case-insensitivity --
+/// that `agent_tools.denyRulesRemoveTool` applies when it drops a bare-deny
+/// matched tool from the advertised set, and that is the point: one spelling
+/// has to mean one thing in both places. When it did not, `deny: ["mcp__*"]`
+/// removed every MCP tool from the request (the removal pass globbed) while
+/// denying no call at all (this gate matched only a literal `*` or an MCP
+/// SERVER-level form, and `mcp__*` parses to server `*`, which failed the
+/// server equality check) -- so the tools stayed invokable by name while the
+/// admin watched them vanish from context.
+///
+/// An ALLOW rule keeps the literal compare: the documentation grants the
+/// wildcard to deny and ask rules only, the removal pass consults nothing but
+/// deny rules, and widening an allow rule is the one direction a permission
+/// gate may never drift (the same asymmetry `argsMatch` and `ruleToolCovers`
+/// already argue for).
+fn toolMatches(pattern: []const u8, tool: []const u8, action: Action) bool {
+    const glob = action != .allow;
+    if (glob) {
+        if (globMatchCase(pattern, tool, true)) return true;
+    } else if (std.mem.eql(u8, pattern, "*") or std.mem.eql(u8, pattern, tool)) {
+        return true;
+    }
 
-    // MCP server-level / glob matching: a rule whose tool is `mcp__server`
+    // MCP server-level matching: a rule whose tool is `mcp__server`
     // (server-level, no tool component) or `mcp__server__*` matches every tool
-    // from that server. Guard behind "both parse as MCP" so a plain `Bash` rule
-    // never matches an `mcp__server__tool` tool. Mirrors the reference
-    // `toolMatchesRule` MCP branch (permissions.ts:238-269). zcode uses the
-    // canonical `mcp__server__tool` scheme (see core/mcp_name.zig), not `mcp::`.
+    // from that server. Still needed beside the glob above, which cannot match
+    // `mcp__kali` against `mcp__kali__nmap_scan`. Guard behind "both parse as
+    // MCP" so a plain `Bash` rule never matches an `mcp__server__tool` tool.
+    // Mirrors the reference `toolMatchesRule` MCP branch
+    // (permissions.ts:238-269). zcode uses the canonical `mcp__server__tool`
+    // scheme (see core/mcp_name.zig), not `mcp::`.
     const pattern_info = mcp_name.mcpInfoFromString(pattern) orelse return false;
     const tool_info = mcp_name.mcpInfoFromString(tool) orelse return false;
-    if (!std.mem.eql(u8, pattern_info.server, tool_info.server)) return false;
+    const server_matches = if (glob)
+        globMatchCase(pattern_info.server, tool_info.server, true)
+    else
+        std.mem.eql(u8, pattern_info.server, tool_info.server);
+    if (!server_matches) return false;
     // `mcp__server` parses to tool == null; `mcp__server__*` parses to tool == "*".
     // Both forms match all of the server's tools.
     if (pattern_info.tool) |pt| {
@@ -2657,24 +2691,101 @@ test "toolMatches MCP server-level rule matches all tools from that server" {
     // zcode uses the canonical `mcp__server__tool` scheme, not `mcp::`.
     // A server-level rule (`mcp__kali`, no tool component) matches every tool
     // from that server.
-    try testing.expect(toolMatches("mcp__kali", "mcp__kali__nmap_scan"));
-    try testing.expect(toolMatches("mcp__kali", "mcp__kali__sqlmap_scan"));
+    // Asserted for both rule actions: the server-level form is the one shape
+    // the tool-position glob cannot express, so it has to hold even where the
+    // pattern is matched literally (an `allow` rule).
+    for ([_]Action{ .deny, .allow }) |action| {
+        try testing.expect(toolMatches("mcp__kali", "mcp__kali__nmap_scan", action));
+        try testing.expect(toolMatches("mcp__kali", "mcp__kali__sqlmap_scan", action));
 
-    // ...but not tools from a different server.
-    try testing.expect(!toolMatches("mcp__kali", "mcp__miro__create-board"));
+        // ...but not tools from a different server.
+        try testing.expect(!toolMatches("mcp__kali", "mcp__miro__create-board", action));
 
-    // The explicit `*`-tool glob form behaves the same.
-    try testing.expect(toolMatches("mcp__kali__*", "mcp__kali__nmap_scan"));
-    try testing.expect(!toolMatches("mcp__kali__*", "mcp__miro__nmap_scan"));
+        // The explicit `*`-tool glob form behaves the same.
+        try testing.expect(toolMatches("mcp__kali__*", "mcp__kali__nmap_scan", action));
+        try testing.expect(!toolMatches("mcp__kali__*", "mcp__miro__nmap_scan", action));
 
-    // An exact MCP tool rule matches only that exact tool.
-    try testing.expect(toolMatches("mcp__kali__nmap_scan", "mcp__kali__nmap_scan"));
-    try testing.expect(!toolMatches("mcp__kali__nmap_scan", "mcp__kali__sqlmap_scan"));
+        // An exact MCP tool rule matches only that exact tool.
+        try testing.expect(toolMatches("mcp__kali__nmap_scan", "mcp__kali__nmap_scan", action));
+        try testing.expect(!toolMatches("mcp__kali__nmap_scan", "mcp__kali__sqlmap_scan", action));
 
-    // A non-MCP rule does NOT match an MCP tool (guarded by both-parse-as-MCP).
-    try testing.expect(!toolMatches("Bash", "mcp__kali__nmap_scan"));
-    // And the universal `*` still matches everything, MCP included.
-    try testing.expect(toolMatches("*", "mcp__kali__nmap_scan"));
+        // A non-MCP rule does NOT match an MCP tool (guarded by
+        // both-parse-as-MCP).
+        try testing.expect(!toolMatches("Bash", "mcp__kali__nmap_scan", action));
+        // And the universal `*` still matches everything, MCP included.
+        try testing.expect(toolMatches("*", "mcp__kali__nmap_scan", action));
+    }
+}
+
+test "bench-r3 tool-set-visibility: a deny glob in the tool position DENIES the call, not just the schema" {
+    // Documented (permissions, tool-name wildcards): "Deny and ask rules also
+    // accept glob patterns in the tool-name position. The pattern must match
+    // the full tool name: `*` matches every tool, and `mcp__*` matches every
+    // MCP tool across all servers."
+    //
+    // The regression this pins: `agent_tools.denyRulesRemoveTool` globs the
+    // tool position to drop the matched schemas from the request, so one
+    // `deny: ["mcp__*"]` entry made every MCP tool vanish from Claude's
+    // context -- while this gate still matched only a literal `*` or an MCP
+    // SERVER-level form, so `mcp__*` (which parses to server `*`) failed the
+    // server equality check and denied nothing. An admin wrote one rule, saw
+    // the tools disappear, and the calls kept succeeding by name.
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    try store.addRule(.deny, .global, "mcp__*", "", "settings.json", 1, "project");
+    const decided = store.decide("/repo", "mcp__bench__echo", "{}") orelse
+        return error.TestExpectedDenyDecision;
+    try testing.expectEqual(Action.deny, decided.action);
+    try testing.expectEqual(
+        Action.deny,
+        (store.decide("/repo", "mcp__other__write", "{}") orelse
+            return error.TestExpectedDenyDecision).action,
+    );
+    // A built-in is not an MCP tool, so `mcp__*` must leave it alone.
+    try testing.expect(store.decide("/repo", "Read", "{}") == null);
+    try testing.expect(store.decide("/repo", "Bash", "ls") == null);
+
+    // An `ask` rule globs the same way -- the documentation names both.
+    store.clear();
+    try store.addRule(.ask, .global, "mcp__bench__*", "", "settings.json", 1, "project");
+    try testing.expectEqual(
+        Action.ask,
+        (store.decide("/repo", "mcp__bench__echo", "{}") orelse
+            return error.TestExpectedAskDecision).action,
+    );
+    try testing.expect(store.decide("/repo", "mcp__other__echo", "{}") == null);
+
+    // A non-MCP glob too: the pattern must match the FULL name, so `Web*`
+    // covers both web tools and `Web` on its own covers neither.
+    store.clear();
+    try store.addRule(.deny, .global, "Web*", "", "settings.json", 1, "project");
+    try testing.expectEqual(
+        Action.deny,
+        (store.decide("/repo", "WebFetch", "{}") orelse
+            return error.TestExpectedDenyDecision).action,
+    );
+    try testing.expectEqual(
+        Action.deny,
+        (store.decide("/repo", "WebSearch", "{}") orelse
+            return error.TestExpectedDenyDecision).action,
+    );
+    try testing.expect(store.decide("/repo", "Read", "{}") == null);
+
+    // The ALLOW position is deliberately NOT a glob: the documentation grants
+    // the wildcard to "deny and ask rules", and widening an allow rule is the
+    // one direction a permission gate may never drift. `*` keeps working
+    // because it is matched literally, as it always was.
+    store.clear();
+    try store.addRule(.allow, .global, "mcp__*", "", "settings.json", 1, "user");
+    try testing.expect(store.decide("/repo", "mcp__bench__echo", "{}") == null);
+    store.clear();
+    try store.addRule(.allow, .global, "*", "", "settings.json", 1, "user");
+    try testing.expectEqual(
+        Action.allow,
+        (store.decide("/repo", "mcp__bench__echo", "{}") orelse
+            return error.TestExpectedAllowDecision).action,
+    );
 }
 
 test "Store.match honors MCP server-level rules" {

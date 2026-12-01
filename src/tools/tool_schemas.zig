@@ -6,6 +6,7 @@ const mcp_client = @import("../mcp/client.zig");
 const browser_bridge = @import("../mcp/browser_bridge.zig");
 const desc = @import("tool_descriptions.zig");
 const mcp_name = @import("../core/mcp_name.zig");
+const env_mod = @import("../core/env.zig");
 
 pub const builtin_schemas = [_]types.ToolSchema{
     // tools-02: the snake_case primaries for shell/file_read/file_write/
@@ -616,22 +617,61 @@ pub const ALWAYS_LOADED_TOOL_NAMES = [_][]const u8{
     "GitLog",          "GitCommit",
     // Web (commonly needed, cheap)
     "WebFetch",        "WebSearch",
-    // Mode control + clarification + tracking
+    // Mode control + clarification
     "EnterPlanMode",   "ExitPlanMode",
-    "AskUserQuestion", "TodoWrite",
+    "AskUserQuestion",
     // tools-25: the reference's observed 2.1.261 always-loaded set includes
     // Agent, ListAgents, ReportFindings, ScheduleWakeup, and Skill alongside
     // Bash/Edit/Read/Write/AskUserQuestion/ToolSearch (cc_system_prompt_2.1.261.md
     // header) -- the previous list omitted Skill and Agent entirely (deferring
     // both by default), the reverse of the reference's split.
-    "Agent",           "Skill",
-    "ListAgents",      "ReportFindings",
-    "ScheduleWakeup",
+    "Agent",
+    "Skill",           "ListAgents",
+    "ReportFindings",  "ScheduleWakeup",
     // The deferral gate itself MUST always load
-     "ToolSearch",
+    "ToolSearch",
 };
 
+/// Env switch for the task-tracking arm: "Selects which task-tracking tools
+/// Claude Code provides in sessions that have them. By default, Claude Code
+/// provides the Task tools TaskCreate, TaskUpdate, TaskGet, and TaskList. Set
+/// to 0 to get the legacy TodoWrite tool instead." (env-vars reference.)
+pub const ENABLE_TASKS_ENV = "CLAUDE_CODE_ENABLE_TASKS";
+
+/// The four structured task-tracking tools that are the DEFAULT arm. Kept out
+/// of `ALWAYS_LOADED_TOOL_NAMES` because which arm is loaded is a runtime
+/// decision (`taskToolsEnabled`), not a fixed list -- the two arms are
+/// mutually exclusive, so a plain list cannot express either one.
+pub const TASK_TRACKING_TOOL_NAMES = [_][]const u8{ "TaskCreate", "TaskUpdate", "TaskGet", "TaskList" };
+
+/// The legacy arm, provided INSTEAD of the four above when
+/// `CLAUDE_CODE_ENABLE_TASKS` is explicitly falsy. TodoWrite's own row in the
+/// tools reference: "Disabled by default in favor of TaskCreate, TaskGet,
+/// TaskList, and TaskUpdate."
+pub const LEGACY_TASK_TRACKING_TOOL_NAME = "TodoWrite";
+
+pub fn isTaskTrackingToolName(name: []const u8) bool {
+    for (TASK_TRACKING_TOOL_NAMES) |n| {
+        if (std.mem.eql(u8, n, name)) return true;
+    }
+    return false;
+}
+
+/// Which task-tracking arm this session gets. Default on; only an explicitly
+/// falsy `CLAUDE_CODE_ENABLE_TASKS` (0/false/no/off) turns it off, so an
+/// unset or unrecognised value keeps the documented default. Read per call
+/// rather than cached: `core/env.zig`'s in-process override map is how the
+/// SDK's `update_environment_variables` changes a variable mid-run, and a
+/// cache would pin the tool set to whatever the first turn happened to see.
+pub fn taskToolsEnabled() bool {
+    return !env_mod.isDefinedFalsy(env_mod.getenv(ENABLE_TASKS_ENV));
+}
+
 pub fn isAlwaysLoadedToolName(name: []const u8) bool {
+    // The task-tracking arms, decided at runtime and mutually exclusive: one
+    // of the five names is always loaded and the other four are deferred.
+    if (isTaskTrackingToolName(name)) return taskToolsEnabled();
+    if (std.mem.eql(u8, name, LEGACY_TASK_TRACKING_TOOL_NAME)) return !taskToolsEnabled();
     for (ALWAYS_LOADED_TOOL_NAMES) |n| {
         if (std.mem.eql(u8, n, name)) return true;
     }
@@ -1096,6 +1136,90 @@ test "collectSchemas round-trips search_hint without leak" {
     // WebFetch is always-loaded (not deferred) and has a search_hint, so at
     // least one collected schema must carry a non-empty one.
     try testing.expect(saw_nonempty_search_hint);
+}
+
+test "bench-r3 tool-set-visibility: the four Task tools are the default task-tracking arm" {
+    // Documented (tools-reference, task tool availability): "wherever the
+    // tools are available, you get the four Task tools, or TodoWrite instead
+    // when you set CLAUDE_CODE_ENABLE_TASKS=0", and TodoWrite's own row:
+    // "disabled by default in favor of TaskCreate, TaskGet, TaskList, and
+    // TaskUpdate". The two arms are mutually exclusive in BOTH directions,
+    // which is what makes either assertion meaningful.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    try testing.expect(taskToolsEnabled());
+    for (TASK_TRACKING_TOOL_NAMES) |name| {
+        try testing.expect(isAlwaysLoadedToolName(name));
+    }
+    try testing.expect(!isAlwaysLoadedToolName(LEGACY_TASK_TRACKING_TOOL_NAME));
+
+    // The legacy arm: only an explicitly falsy value flips it.
+    try env_mod.setOverride(ENABLE_TASKS_ENV, "0");
+    try testing.expect(!taskToolsEnabled());
+    for (TASK_TRACKING_TOOL_NAMES) |name| {
+        try testing.expect(!isAlwaysLoadedToolName(name));
+    }
+    try testing.expect(isAlwaysLoadedToolName(LEGACY_TASK_TRACKING_TOOL_NAME));
+
+    // An explicitly truthy value, and an unrecognised one, both keep the
+    // documented default rather than falling through to the legacy arm.
+    try env_mod.setOverride(ENABLE_TASKS_ENV, "1");
+    try testing.expect(taskToolsEnabled());
+    try env_mod.setOverride(ENABLE_TASKS_ENV, "maybe");
+    try testing.expect(taskToolsEnabled());
+}
+
+test "bench-r3 tool-set-visibility: collectSchemas advertises the arm the env var selects" {
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    {
+        const schemas = try collectSchemas(testing.allocator, null, null);
+        defer freeSchemas(testing.allocator, schemas);
+        var task_tools: usize = 0;
+        var saw_todo_write = false;
+        for (schemas) |schema| {
+            if (isTaskTrackingToolName(schema.name)) task_tools += 1;
+            if (std.mem.eql(u8, schema.name, LEGACY_TASK_TRACKING_TOOL_NAME)) saw_todo_write = true;
+        }
+        try testing.expectEqual(TASK_TRACKING_TOOL_NAMES.len, task_tools);
+        try testing.expect(!saw_todo_write);
+    }
+
+    try env_mod.setOverride(ENABLE_TASKS_ENV, "0");
+    {
+        const schemas = try collectSchemas(testing.allocator, null, null);
+        defer freeSchemas(testing.allocator, schemas);
+        var task_tools: usize = 0;
+        var saw_todo_write = false;
+        for (schemas) |schema| {
+            if (isTaskTrackingToolName(schema.name)) task_tools += 1;
+            if (std.mem.eql(u8, schema.name, LEGACY_TASK_TRACKING_TOOL_NAME)) saw_todo_write = true;
+        }
+        try testing.expectEqual(@as(usize, 0), task_tools);
+        try testing.expect(saw_todo_write);
+    }
+}
+
+test "bench-r3 tool-set-visibility: the arm that is not loaded stays reachable via ToolSearch" {
+    // Whichever arm is deferred must still be NAMED in the deferred-tool
+    // advisory, or a model trained on the other spelling has no way to find
+    // it -- and the advisory must never name a tool whose schema the same
+    // request already carries.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const schemas = try collectSchemas(testing.allocator, null, null);
+    defer freeSchemas(testing.allocator, schemas);
+
+    const names = try renderDeferredToolNamesListFor(testing.allocator, true, false, schemas);
+    defer testing.allocator.free(names);
+
+    try testing.expect(std.mem.indexOf(u8, names, LEGACY_TASK_TRACKING_TOOL_NAME) != null);
+    for (TASK_TRACKING_TOOL_NAMES) |name| {
+        try testing.expect(std.mem.indexOf(u8, names, name) == null);
+    }
 }
 
 test "WebFetch output_schema is non-empty and parses as valid JSON" {

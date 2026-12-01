@@ -554,6 +554,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-tool-name-glob-deny-refuses-the-call": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-tool-name-glob-deny-removes-every-mcp-tool": {
       "category": "mcp",
       "status": "pass"

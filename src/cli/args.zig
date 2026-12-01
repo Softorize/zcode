@@ -555,6 +555,10 @@ pub const CliOptions = struct {
     /// can gate that tool's registration on it; zcode's pre-existing
     /// "Brief" tool (file-attach-as-context) is unrelated and unaffected.
     brief: bool = false,
+    /// `--restricted`: restricted mode for evaluation harnesses -- removes
+    /// WebFetch and the built-in tools that run commands or code from the
+    /// advertised tool set. See `Config.restricted`.
+    restricted: bool = false,
     /// `--dry-run`: for `zcode project purge`, list what would be deleted
     /// without deleting anything.
     dry_run: bool = false,
@@ -1440,6 +1444,8 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 options.permission_prompts = raw;
             } else if (std.mem.eql(u8, arg, "--brief")) {
                 options.brief = true;
+            } else if (std.mem.eql(u8, arg, "--restricted")) {
+                options.restricted = true;
             } else if (std.mem.eql(u8, arg, "--dry-run")) {
                 options.dry_run = true;
             } else if (std.mem.eql(u8, arg, "--yes")) {
@@ -2989,6 +2995,7 @@ pub fn printUsage(writer: anytype) !void {
         \\      --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
         \\      --disallowedTools, --disallowed-tools <tools...>  Comma/repeatable deny-list of tool names
         \\      --tools <tools...>          Restrict the available tool set; "" disables all, "default" is unrestricted
+        \\      --restricted                Restricted mode for evaluation harnesses: removes WebFetch and the built-in tools that run commands or code (name one in --tools to keep it)
         \\      --mcp-config <json-or-path> Load MCP servers from a JSON file or inline JSON string (repeatable)
         \\      --strict-mcp-config         Only use --mcp-config servers, ignoring .mcp.json/managed config
         \\      --plugin-dir <path>         Load a plugin from a directory for this session only (repeatable)
@@ -4692,6 +4699,23 @@ test "cli-flags-missed-113: --brief parses" {
     var opts = try parse(allocator, argv[0..]);
     defer opts.deinit(allocator);
     try testing.expect(opts.brief);
+}
+
+test "bench-r3 tool-set-visibility: --restricted parses and defaults off" {
+    // The flag was unrecognised, so an evaluation harness invoking
+    // `zcode --restricted --print ...` exited 2 with empty stdout and made
+    // no request at all -- a worse failure than advertising the tools.
+    const allocator = testing.allocator;
+    {
+        var opts = try parse(allocator, &[_][]const u8{ "--restricted", "--print", "run", "x" });
+        defer opts.deinit(allocator);
+        try testing.expect(opts.restricted);
+    }
+    {
+        var opts = try parse(allocator, &[_][]const u8{ "--print", "run", "x" });
+        defer opts.deinit(allocator);
+        try testing.expect(!opts.restricted);
+    }
 }
 
 test "cli-flags-26: printUsage documents the five previously-undocumented flags" {
