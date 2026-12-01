@@ -11,6 +11,7 @@ const prompt_engine = @import("../core/prompt_engine.zig");
 const comptime_str = @import("../core/comptime_str.zig");
 const wire_protocol = @import("../core/wire_protocol.zig");
 const retry_after = @import("../core/retry_after.zig");
+const wire_limits = @import("../core/wire_limits.zig");
 
 /// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
 /// modifier that both widens the local context budget AND has to be asked for
@@ -288,6 +289,21 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
                 try_cache_directive = false;
                 continue;
             }
+            // An overload (529, or a 503 that maps to the same class) is the
+            // one retryable error this loop hands straight up instead of
+            // absorbing. The RUN of consecutive overloads is counted one layer
+            // above, in agent_history.callWithAdapter, against
+            // backoff.MAX_CONSECUTIVE_529 -- and that counter is what arms the
+            // configured `--fallback-model` / `fallbackModel` swap. Retrying
+            // the run down here kept `consecutive_529` at 0 no matter how long
+            // the primary model stayed overloaded, so the documented swap was
+            // reachable only after this adapter had first burned its own
+            // budget on the same model. Surfacing the typed error on the first
+            // overload hands the decision to the layer that owns the count;
+            // that layer retries with the same `retry-after` handling (and the
+            // unattended-retry path, and the fallback gate) so nothing is lost
+            // but the double counting.
+            if (err == error.ServerOverloaded) return err;
             // The documented HTTP retry contract, not a guess: the response's
             // own `x-should-retry` decides whether to come back at all, and
             // `retry-after` / `anthropic-ratelimit-unified-reset` decide when.
@@ -534,8 +550,9 @@ fn modelSupportsExtendedThinking(model: []const u8) bool {
 /// Translate a ReasoningEffort level to a concrete Anthropic
 /// `budget_tokens` value. Numbers chosen to match Claude Code's
 /// effort defaults for opus-4.6 (low: 2048, medium: 8192,
-/// high: 16000, max: 32000). `.auto` never reaches here -- the
-/// caller checks and bails before calling.
+/// high: 16000, max: 32000). `.auto` maps to 0, which
+/// `wire_limits.resolveThinkingBudget` reads as "this band asks for no
+/// budget" -- the operator's MAX_THINKING_TOKENS may still supply one.
 fn budgetForEffort(effort: types.ReasoningEffort) u32 {
     return switch (effort) {
         .auto => 0,
@@ -550,11 +567,32 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     const split = splitPromptForCache(request.prompt);
     const can_cache = use_cache_directive and split.stable_prefix.len > 0 and split.volatile_suffix.len > 0;
 
+    // The operator's three documented wire knobs
+    // (CLAUDE_CODE_MAX_OUTPUT_TOKENS, MAX_THINKING_TOKENS,
+    // CLAUDE_CODE_DISABLE_THINKING) are all named for a parameter of THIS
+    // body, so they are resolved here rather than at config load -- which also
+    // means subagent turns and the compaction summary get them, not just the
+    // main loop. See core/wire_limits.zig for the precedence and the clamps.
+    const wire_max_tokens: u32 = wire_limits.wireMaxOutputTokens(request.max_output_tokens);
+
     // Figure out thinking mode before we write temperature -- extended
     // thinking requires temperature=1.0, and if we committed to some
     // other temperature up front we would have to go back and patch it.
-    const use_thinking = request.reasoning_effort != .auto and modelSupportsExtendedThinking(request.model);
-    const thinking_budget: u32 = if (use_thinking) budgetForEffort(request.reasoning_effort) else 0;
+    //
+    // `/effort` is no longer the only way in: an operator-set
+    // MAX_THINKING_TOKENS is a budget on its own, so the parameter appears at
+    // the default `.auto` effort too. null means "omit the parameter", which
+    // is what CLAUDE_CODE_DISABLE_THINKING and MAX_THINKING_TOKENS=0 produce.
+    const thinking_budget: ?u32 = if (!modelSupportsExtendedThinking(request.model))
+        null
+    else
+        wire_limits.resolveThinkingBudget(
+            wire_limits.thinkingDisabled(),
+            wire_limits.thinkingBudgetOverride(),
+            budgetForEffort(request.reasoning_effort),
+            wire_max_tokens,
+        );
+    const use_thinking = thinking_budget != null;
 
     // Collect .system history turns and elevate them into the Anthropic
     // system field. These are reprompt directives injected by zcode's
@@ -575,7 +613,7 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     // `claude-sonnet-4-6[1m]` here made the API reject the request outright.
     // The suffix becomes the `context-1m` beta token on the header instead.
     try writer.print("{f}", .{std.json.fmt(wireModel(request.model).id, .{})});
-    try writer.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
+    try writer.print(",\"max_tokens\":{d}", .{wire_max_tokens});
     // Extended thinking demands temperature=1.0 or the API errors with
     // `temperature must be 1.0 when thinking is enabled`. When thinking
     // is on we force 1.0 regardless of the caller's setting -- the
@@ -589,8 +627,8 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         const clamped_temp: f32 = if (request.temperature < 0) 0 else if (request.temperature > 1) 1 else request.temperature;
         try writer.print(",\"temperature\":{d:.3}", .{clamped_temp});
     }
-    if (use_thinking) {
-        try writer.print(",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}", .{thinking_budget});
+    if (thinking_budget) |budget| {
+        try writer.print(",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}", .{budget});
     }
     if (request.system_prompt.len > 0 or has_reprompt) {
         if (can_cache and !has_reprompt) {
@@ -1326,6 +1364,154 @@ test "writeRequestBody emits thinking block on Claude 4 with /effort high" {
     // Thinking forces temperature=1.0 regardless of caller's 0.3.
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":1.000") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":0.300") == null);
+}
+
+// ── Operator wire knobs (core/wire_limits.zig) at the body seam ──────────
+//
+// Each case drives the real env reader through core/env.zig's in-process
+// override map, so these cover the wiring (which env name feeds which
+// parameter) while wire_limits.zig's own tests cover the arithmetic.
+
+test "writeRequestBody puts CLAUDE_CODE_MAX_OUTPUT_TOKENS on max_tokens" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.MAX_OUTPUT_ENV, "9000");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"max_tokens\":9000") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"max_tokens\":16384") == null);
+}
+
+test "writeRequestBody keeps the caller's max_tokens when the operator set none" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"max_tokens\":16384") != null);
+}
+
+test "writeRequestBody emits MAX_THINKING_TOKENS at the default effort" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "4096");
+    try env_mod.setOverride(wire_limits.MAX_OUTPUT_ENV, "16000");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        // The point of the case: no /effort, and the parameter still appears.
+        .reasoning_effort = .auto,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4096}") != null);
+    // Extended thinking is a hard temperature=1.0 request, budget or band.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":1.000") != null);
+}
+
+test "writeRequestBody caps MAX_THINKING_TOKENS one token below max_tokens" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "40000");
+    try env_mod.setOverride(wire_limits.MAX_OUTPUT_ENV, "8000");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"max_tokens\":8000") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"budget_tokens\":7999") != null);
+}
+
+test "writeRequestBody omits thinking when CLAUDE_CODE_DISABLE_THINKING is set" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    // Both a budget and an effort band are in play, so the absence is the
+    // switch doing its job and not a vacuous pass.
+    try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "4096");
+    try env_mod.setOverride(wire_limits.DISABLE_THINKING_ENV, "1");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        .reasoning_effort = .high,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+    // With no thinking there is no temperature=1.0 rule to obey either.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":0.300") != null);
+}
+
+test "writeRequestBody omits thinking when MAX_THINKING_TOKENS is zero" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "0");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        .reasoning_effort = .high,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+}
+
+test "writeRequestBody leaves MAX_THINKING_TOKENS off a model that rejects it" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "4096");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-3-5-sonnet-latest",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.5,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    // Claude 3.5 400s on the parameter; an env var must not change that.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":0.500") != null);
 }
 
 test "writeRequestBody leaves thinking off on Claude 3.5 even with /effort max" {

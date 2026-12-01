@@ -114,6 +114,9 @@ pub const entries = [_]EnvEntry{
     .{ .name = "USE_API_CLEAR_TOOL_USES", .category = .zcode_config, .description = "Truthy: opt in to native Anthropic context-management clearing of tool uses (excluding write tools); requires the matching anthropic-beta token", .sensitive = false },
     .{ .name = "API_MAX_INPUT_TOKENS", .category = .zcode_config, .description = "Trigger threshold (input tokens) for native API context-management clearing; default 180000", .sensitive = false },
     .{ .name = "API_TARGET_INPUT_TOKENS", .category = .zcode_config, .description = "Keep target (input tokens) after native API context-management clearing; default 40000", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_MAX_OUTPUT_TOKENS", .category = .zcode_config, .description = "Maximum output tokens for every request (the request's max_tokens); overrides reserved_output_tokens and caps the truncation escalation, lowered to 128000 if higher", .sensitive = false },
+    .{ .name = "MAX_THINKING_TOKENS", .category = .zcode_config, .description = "Fixed extended-thinking budget (budget_tokens), applied even at the default effort; capped one token below max output tokens and never below 1024, and 0 turns thinking off", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_DISABLE_THINKING", .category = .zcode_config, .description = "Truthy: omit the thinking parameter from every request; compatibility option for proxies and gateways that reject it", .sensitive = false },
 
     // ── XDG base dirs ─────────────────────────────────────────────
     .{ .name = "XDG_CONFIG_HOME", .category = .xdg, .description = "Config directory root (default: ~/.config)", .sensitive = false },

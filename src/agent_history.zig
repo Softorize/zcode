@@ -6,6 +6,7 @@ const uuid = @import("core/uuid.zig");
 const retry_after = @import("core/retry_after.zig");
 const backoff = @import("core/backoff.zig");
 const fallback_model = @import("core/fallback_model.zig");
+const wire_limits = @import("core/wire_limits.zig");
 const reactive_compaction = @import("core/reactive_compaction.zig");
 const max_tokens_overflow = @import("core/max_tokens_overflow.zig");
 const env_mod = @import("core/env.zig");
@@ -782,6 +783,14 @@ fn callWithAdapter(
             if (err == error.MaxTokensOverflow) {
                 // Cap so a model that keeps over-reporting cannot loop forever.
                 if (max_tokens_retries >= MAX_OVERFLOW_RETRIES) return err;
+
+                // An operator who pinned CLAUDE_CODE_MAX_OUTPUT_TOKENS decided
+                // what `max_tokens` every request carries, so the request
+                // builder writes that value and ignores the field this
+                // recovery lowers. The correction cannot reach the wire, and
+                // retrying would resend a byte-identical request; surface the
+                // error instead of spending the budget proving it.
+                if (wire_limits.maxOutputOverride() != null) return err;
 
                 const parsed = max_tokens_overflow.parseMaxTokensContextOverflow(common.lastErrorBody()) orelse return err;
                 // zcode threads no per-request extended-thinking token budget on

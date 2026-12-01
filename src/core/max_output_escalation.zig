@@ -37,6 +37,21 @@ pub fn nextCap(current_cap: u32, already_escalated: bool) ?u32 {
     return null;
 }
 
+/// `nextCap` for a session where the operator pinned the request's output cap
+/// with `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`core/wire_limits.zig` reads it).
+///
+/// A pinned cap is a ceiling, and the request builder already writes it as
+/// `max_tokens`, so there is nothing to escalate to: a larger cap would be
+/// clamped straight back down and the "retry at 64k" would go out as a
+/// byte-identical request, announced to the user as an escalation that never
+/// happened. So a pinned cap means no escalation at all, and the turn falls
+/// through to the resume-nudge recovery -- which is the honest outcome when the
+/// operator has said this is as much output as they will pay for.
+pub fn nextCapUnderCeiling(current_cap: u32, already_escalated: bool, operator_ceiling: ?u32) ?u32 {
+    if (operator_ceiling != null) return null;
+    return nextCap(current_cap, already_escalated);
+}
+
 /// Resolve the output-token cap for the next request build: a pending
 /// per-turn escalation override wins over the configured default. The
 /// loop consumes its override flag separately (it is a one-shot side
@@ -70,6 +85,19 @@ test "nextCap returns null when already at escalated cap" {
 test "nextCap returns null when already escalated this turn" {
     try testing.expectEqual(@as(?u32, null), nextCap(DEFAULT_CAP, true));
     try testing.expectEqual(@as(?u32, null), nextCap(4096, true));
+}
+
+test "nextCapUnderCeiling escalates normally when no cap is pinned" {
+    try testing.expectEqual(@as(?u32, ESCALATED_CAP), nextCapUnderCeiling(DEFAULT_CAP, false, null));
+    try testing.expectEqual(@as(?u32, null), nextCapUnderCeiling(ESCALATED_CAP, false, null));
+}
+
+test "nextCapUnderCeiling declines to escalate past an operator-pinned cap" {
+    // Below the escalation floor but pinned: the wire body carries the pinned
+    // value, so escalating would resend an identical request.
+    try testing.expectEqual(@as(?u32, null), nextCapUnderCeiling(4096, false, 4096));
+    // Pinned above the floor too -- still no escalation.
+    try testing.expectEqual(@as(?u32, null), nextCapUnderCeiling(DEFAULT_CAP, false, 100_000));
 }
 
 test "MAX_OUTPUT_RECOVERY_LIMIT matches the reference's tightened cap" {
