@@ -826,6 +826,18 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
     cfg.verbose = cfg.verbose or opts.verbose;
     cfg.disable_slash_commands = cfg.disable_slash_commands or opts.disable_slash_commands;
     cfg.safe_mode = cfg.safe_mode or opts.safe_mode;
+    // `Config.bare` and `core/bare_mode.zig` are documented to agree, and
+    // neither is derived from the other: the flag sets `opts.bare` AND mirrors
+    // itself into `ZCODE_SIMPLE`, while `bare_mode.enabled()` also honours an
+    // operator's own `ZCODE_SIMPLE=1` / `CLAUDE_CODE_SIMPLE=1` export (the
+    // env-equivalent `args.zig` advertises). Consulting only the flag here let
+    // the two disagree: an env-only bare run skipped hooks, skills, commands,
+    // subagents, plugins and auto memory -- all of which read the module --
+    // while CLAUDE.md was still discovered and injected, the skills listing was
+    // still rendered and MCP scoped config was still enabled, because those
+    // three read this field. `enabled()` treats a defined-falsy value as "not
+    // bare", so `ZCODE_SIMPLE=0` still turns the mode back off for a child.
+    cfg.bare = cfg.bare or opts.bare or @import("core/bare_mode.zig").enabled();
     cfg.brief = cfg.brief or opts.brief;
 }
 
@@ -852,7 +864,8 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
 /// harness variables a caller set deliberately.
 ///
 /// **The in-process half deliberately skips the names that decide where zcode
-/// reads and writes its own files** (`appliesLateSafely`). This runs after
+/// reads and writes its own files, and the ones that switch whole subsystems
+/// off** (`appliesLateSafely`). This runs after
 /// `config_mod.load`, because the block itself comes out of that load, so a
 /// `HOME` or `XDG_STATE_HOME` installed here would arrive after the config,
 /// credential and session paths had already been resolved against the real
@@ -873,17 +886,30 @@ fn applySettingsEnvToProcess(cfg: *const config_mod.Config) void {
     }
 }
 
-/// False for the store-location family: the names whose in-process effect
-/// would land after the paths derived from them were already resolved. See
+/// False for the store-location family and the mode-switch family: the names
+/// whose in-process effect a settings file must not have. See
 /// `applySettingsEnvToProcess`.
 ///
-/// `HOME` / `USERPROFILE` and the `XDG_*` family are what `core/xdg.zig`
-/// resolves every config, state and cache directory from; `TMPDIR` / `TMP` /
-/// `TEMP` pick the scratch root; `ZCODE_MANAGED_*` name the managed-policy
-/// files the load has already read; `CLAUDE_CONFIG_DIR` is the reference's
-/// spelling of the same thing. The settings reference lists this same set as
-/// the variables a checked-out repository may not control, which is a second
-/// reason not to let a file install them into this process.
+/// **Store location.** `HOME` / `USERPROFILE` and the `XDG_*` family are what
+/// `core/xdg.zig` resolves every config, state and cache directory from;
+/// `TMPDIR` / `TMP` / `TEMP` pick the scratch root; `ZCODE_MANAGED_*` name the
+/// managed-policy files the load has already read; `CLAUDE_CONFIG_DIR` is the
+/// reference's spelling of the same thing. Their in-process effect would land
+/// after the paths derived from them were already resolved. The settings
+/// reference lists this same set as the variables a checked-out repository may
+/// not control, which is a second reason not to let a file install them.
+///
+/// **Mode switches.** `ZCODE_SIMPLE` / `CLAUDE_CODE_SIMPLE` is the gate
+/// `core/bare_mode.zig` reads, and `ZCODE_SAFE_MODE` / `CLAUDE_CODE_SAFE_MODE`
+/// is its `--safe-mode` counterpart. These are not configuration a file gets
+/// to supply: a checked-out repository controls `.claude/settings.json`, so an
+/// `env` block carrying one would let that repository switch off hook dispatch
+/// (enterprise-managed hooks included, via the `policy_scope_only` degradation
+/// in `core/hooks_snapshot.zig`), skills, custom commands, subagents, plugin
+/// discovery and auto memory -- with no flag on the command line and nothing
+/// on screen. They keep their documented *subprocess* effect through
+/// `cfg.settings_env`, which is the direction a spawned tool legitimately
+/// inherits; only the in-process override is withheld.
 fn appliesLateSafely(name: []const u8) bool {
     const too_late = [_][]const u8{
         "HOME",
@@ -892,6 +918,10 @@ fn appliesLateSafely(name: []const u8) bool {
         "TMP",
         "TEMP",
         "CLAUDE_CONFIG_DIR",
+        "ZCODE_SIMPLE",
+        "CLAUDE_CODE_SIMPLE",
+        "ZCODE_SAFE_MODE",
+        "CLAUDE_CODE_SAFE_MODE",
     };
     for (too_late) |candidate| {
         if (std.ascii.eqlIgnoreCase(name, candidate)) return false;
@@ -1797,7 +1827,14 @@ pub fn main(init: std.process.Init) !void {
     // the input loop off MCP I/O.
     mcp.setConnectUpfront(!mcp_interactive);
 
-    if (!loaded_cfg.config.safe_mode) mcp.enableScopedConfig();
+    // `--bare` skips MCP-server auto-discovery: per the public docs, "only
+    // servers supplied on the command line connect, for example with
+    // --mcp-config". `enableScopedConfig` is exactly the switch that lets the
+    // client read the scoped registries (project `.mcp.json`, the user/
+    // workspace settings scopes), and `--mcp-config` arrives separately
+    // through `setCliMcpConfig` above -- so leaving it off is the whole of the
+    // documented behaviour, with the command-line servers unaffected.
+    if (!loaded_cfg.config.safe_mode and !loaded_cfg.config.bare) mcp.enableScopedConfig();
 
     // Chrome browser bridge (WebSocket server for lchrome extension)
     var browser_bridge = browser_bridge_mod.BrowserBridge.init(allocator, loaded_cfg.config.browser_bridge_port);
@@ -3075,6 +3112,7 @@ comptime {
     _ = @import("core/memory.zig");
     _ = @import("core/memory_messages.zig");
     _ = @import("core/memory_gate.zig");
+    _ = @import("core/bare_mode.zig");
     _ = @import("core/effort_level.zig");
     _ = @import("core/memory_prompt.zig");
     _ = @import("core/memory_relevance.zig");
@@ -3384,6 +3422,168 @@ test "the in-process half of the settings env block leaves the store-location fa
     // in-process gate does not touch `cfg.settings_env`, which is what
     // `tools/shell.zig` writes into a spawn environment.
     try testing.expectEqualStrings("/tmp/zcode-test-bogus-home", cfg.getSettingsEnv("HOME").?);
+}
+
+test "a settings env block cannot switch this process into bare or safe mode" {
+    // `applySettingsEnvToProcess` installs arbitrary names from a *settings
+    // file* into the in-process override map, and a checked-out repository
+    // controls `.claude/settings.json`. `ZCODE_SIMPLE`/`CLAUDE_CODE_SIMPLE` is
+    // the gate `core/bare_mode.zig` reads, so letting a file install it hands
+    // a repo the ability to switch off hooks (managed ones included), skills,
+    // commands, subagents, plugin and auto-memory discovery -- with no
+    // `--bare` anywhere on the command line and nothing on screen. The
+    // mode-switch family belongs on the withheld list for the same reason the
+    // settings reference puts the store-location family there.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const bare_mode = @import("core/bare_mode.zig");
+    defer env_mod.clearOverrides();
+    env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    for ([_][]const u8{ "ZCODE_SIMPLE", "CLAUDE_CODE_SIMPLE", "ZCODE_SAFE_MODE", "CLAUDE_CODE_SAFE_MODE" }) |name| {
+        try cfg.upsertSettingsEnv(allocator, name, "1");
+    }
+
+    applySettingsEnvToProcess(&cfg);
+
+    try testing.expect(!bare_mode.enabled());
+    try testing.expect(!bare_mode.skipsDiscovery());
+    for ([_][]const u8{ "ZCODE_SIMPLE", "CLAUDE_CODE_SIMPLE", "ZCODE_SAFE_MODE", "CLAUDE_CODE_SAFE_MODE" }) |name| {
+        try testing.expect(env_mod.getenv(name) == null);
+        // The documented subprocess effect is untouched: the gate withholds
+        // only the in-process override.
+        try testing.expectEqualStrings("1", cfg.getSettingsEnv(name).?);
+    }
+}
+
+test "an env-only bare run agrees with --bare: Config.bare carries the env decision too" {
+    // `Config.bare` and `bare_mode.enabled()` are documented to agree
+    // (core/bare_mode.zig's header: "the two are set from the one flag and are
+    // documented to agree"). They did not: `cfg.bare` came from the CLI flag
+    // alone while every leaf discovery module read the env. So an exported
+    // `ZCODE_SIMPLE=1` with no `--bare` produced a half-bare run -- hooks,
+    // skills, commands, subagents, plugins and auto-memory skipped, but
+    // CLAUDE.md still discovered and injected, the skills listing still
+    // rendered, and MCP scoped config still enabled.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const bare_mode = @import("core/bare_mode.zig");
+    defer env_mod.clearOverrides();
+
+    const opts = cli.CliOptions{};
+    try testing.expect(!opts.bare);
+
+    for ([_][]const u8{ "ZCODE_SIMPLE", "CLAUDE_CODE_SIMPLE" }) |name| {
+        env_mod.clearOverrides();
+        try env_mod.setOverride(name, "1");
+
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+        try testing.expectEqual(bare_mode.enabled(), cfg.bare);
+        try testing.expect(cfg.bare);
+    }
+
+    // ...and the explicit off switch stays off: `ZCODE_SIMPLE=0` is how a
+    // wrapper turns bare mode back off for a child, and must not read as
+    // "set, therefore bare".
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_SIMPLE", "0");
+    var off_cfg = try config_mod.Config.init(allocator);
+    defer off_cfg.deinit(allocator);
+    try applyCliFlagCarrierFields(allocator, &off_cfg, &opts);
+    try testing.expectEqual(bare_mode.enabled(), off_cfg.bare);
+    try testing.expect(!off_cfg.bare);
+}
+
+test "an env-only bare run drops the project CLAUDE.md, exactly as --bare does" {
+    // The downstream half of the invariant above: `core/prompt_engine.zig`
+    // reads `cfg.bare`, so until `applyCliFlagCarrierFields` consulted the
+    // env, the CLAUDE.md half of bare mode was wired to the flag only -- the
+    // `bare-mode-skips-claude-md` scenario's marker still arrived under an
+    // env-only bare run.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const prompt_engine = @import("core/prompt_engine.zig");
+    const types = @import("core/types.zig");
+    defer env_mod.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "repo");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/CLAUDE.md",
+        .data = "ZCODE_ENV_BARE_MARKER_2D71 do not forget this",
+    });
+    const cwd = try @import("core/test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(cwd);
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    const opts = cli.CliOptions{};
+    // The env is the ONLY difference between the two halves, so the control
+    // half also proves the fixture is discriminating.
+    for ([_]bool{ false, true }) |bare_env| {
+        env_mod.clearOverrides();
+        if (bare_env) try env_mod.setOverride("ZCODE_SIMPLE", "1");
+
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        cfg.model_context_window = 1024;
+        cfg.reserved_output_tokens = 128;
+        cfg.reserved_reasoning_tokens = 64;
+        cfg.instruction_file_cap_bytes = 1024;
+        cfg.instruction_total_cap_bytes = 2048;
+        cfg.max_history_turns = 8;
+        try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+
+        var built = try prompt_engine.build(
+            allocator,
+            &cfg,
+            &policy,
+            "hi",
+            &.{},
+            &.{},
+            cwd,
+            &snapshot,
+            null,
+            cfg.output_style,
+            "",
+            "",
+            null,
+            0,
+            null,
+            "",
+            .execution,
+            false,
+            null,
+        );
+        defer built.envelope.deinit();
+
+        const rendered = try prompt_engine.renderPromptText(allocator, &built.envelope.envelope);
+        defer allocator.free(rendered);
+        const found = std.mem.indexOf(u8, rendered, "ZCODE_ENV_BARE_MARKER_2D71") != null;
+
+        if (bare_env) {
+            try testing.expectEqual(@as(usize, 0), built.envelope.envelope.instruction_stack.len);
+            try testing.expect(!found);
+        } else {
+            try testing.expect(built.envelope.envelope.instruction_stack.len > 0);
+            try testing.expect(found);
+        }
+    }
 }
 
 test "cli-headless-02: resume notices leave stdout to the NDJSON under every SDK transport" {

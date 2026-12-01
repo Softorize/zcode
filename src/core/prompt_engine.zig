@@ -241,6 +241,14 @@ pub fn build(
     // discovery altogether rather than discover-then-filter, so a broken or
     // malicious instruction file can't even be stat'd/read while
     // troubleshooting under --safe-mode.
+    //
+    // `--bare` (headless bare mode) skips the same discovery, for a different
+    // reason: the public docs list CLAUDE.md among the things bare mode does
+    // not auto-discover, and the point of the flag is startup time, so
+    // "discover then drop" would defeat it. Both flags want the identical
+    // "never look at an instruction file this run" behaviour, so they share
+    // one gate -- see `skip_instruction_discovery` below.
+    const skip_instruction_discovery = cfg.safe_mode or cfg.bare;
     // sessions-memory-08: the paths a conditional `.claude/rules/*.md` file's
     // `paths:`/`globs:` frontmatter is matched against. Production used to
     // pass none at all, and with an empty set `ruleMatchesTargets` matches the
@@ -264,12 +272,12 @@ pub fn build(
     // the arena allocator, alongside the discovery call it feeds, because it
     // is part of the same "what instruction files load" decision -- and
     // because a mid-session settings reload must be able to change it.
-    const md_excludes = if (cfg.safe_mode)
+    const md_excludes = if (skip_instruction_discovery)
         &.{}
     else
         instructions.loadClaudeMdExcludes(a, cwd) catch &.{};
 
-    const instruction_stack = if (cfg.safe_mode)
+    const instruction_stack = if (skip_instruction_discovery)
         try a.alloc(types.InstructionEntry, 0)
     else
         try instructions.discover(
@@ -489,7 +497,10 @@ pub fn build(
     // cli-flags-15: --disable-slash-commands -- Claude's own help text
     // describes this flag as "Disable all skills" (despite its
     // slash-command-shaped name), so it shares the exact same suppression.
-    const skills_listing = if (@import("builtin").is_test or cfg.safe_mode or cfg.disable_slash_commands)
+    // `--bare`: the docs list skills among what bare mode does not
+    // auto-discover, and say the model "doesn't get the list of available
+    // skills" in bare mode -- which is this listing.
+    const skills_listing = if (@import("builtin").is_test or cfg.safe_mode or cfg.bare or cfg.disable_slash_commands)
         try a.dupe(u8, "")
     else
         skills_mod.renderModelListing(a, cwd, snapshot.file_focus, snapshot.activated_conditional_skills, skill_listing_budget) catch try a.dupe(u8, "");
@@ -2338,6 +2349,89 @@ test "cli-flags-12: --safe-mode drops CLAUDE.md/instruction-file content from th
     try testing.expect(std.mem.indexOf(u8, rendered, "ZCODE_UNIQUE_MARKER_XYZ123") == null);
     // The custom "investigative" output style did not leak through either.
     try testing.expect(std.mem.indexOf(u8, rendered, "output_style=investigative") == null);
+}
+
+test "--bare drops CLAUDE.md/instruction-file content from the rendered prompt" {
+    // Bare mode's documented contract ("Start faster with bare mode" on the
+    // headless docs page) lists CLAUDE.md among the things it does not
+    // auto-discover. Regression guard for the parity-bench scenario
+    // `memory-instructions/bare-mode-skips-claude-md`, where the project
+    // CLAUDE.md marker used to arrive in the first request's system prompt
+    // because only `--safe-mode` gated instruction discovery.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/CLAUDE.md",
+        .data = "ZCODE_BARE_MARKER_7F3A do not forget this",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(cwd);
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    // `bare` is the ONLY difference between the two halves of this test, so
+    // the control half also proves the fixture is discriminating: without the
+    // flag the marker really does reach the prompt.
+    for ([_]bool{ false, true }) |bare| {
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        cfg.model_context_window = 1024;
+        cfg.reserved_output_tokens = 128;
+        cfg.reserved_reasoning_tokens = 64;
+        cfg.instruction_file_cap_bytes = 1024;
+        cfg.instruction_total_cap_bytes = 2048;
+        cfg.max_history_turns = 8;
+        cfg.bare = bare;
+
+        var built = try build(
+            allocator,
+            &cfg,
+            &policy,
+            "hi",
+            &.{},
+            &.{},
+            cwd,
+            &snapshot,
+            null,
+            cfg.output_style,
+            "",
+            "",
+            null,
+            0,
+            null,
+            "",
+            .execution,
+            false,
+            null,
+        );
+        defer built.envelope.deinit();
+
+        const rendered = try renderPromptText(allocator, &built.envelope.envelope);
+        defer allocator.free(rendered);
+        const found = std.mem.indexOf(u8, rendered, "ZCODE_BARE_MARKER_7F3A") != null;
+
+        if (bare) {
+            try testing.expectEqual(@as(usize, 0), built.envelope.envelope.instruction_stack.len);
+            try testing.expect(!found);
+        } else {
+            try testing.expect(built.envelope.envelope.instruction_stack.len > 0);
+            try testing.expect(found);
+        }
+    }
 }
 
 test "prompt build includes configured output style and orchestration reminder" {

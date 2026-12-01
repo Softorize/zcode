@@ -11,6 +11,7 @@ const plugin_deps = @import("plugin_deps.zig");
 const plugin_policy = @import("plugin_policy.zig");
 const plugin_version = @import("plugin_version.zig");
 const lsp_config = @import("lsp/config.zig");
+const bare_mode = @import("bare_mode.zig");
 
 pub const PluginScope = enum {
     user,
@@ -257,24 +258,41 @@ pub fn listWithErrors(
         out.deinit();
     }
 
-    if (userPluginsRoot(allocator)) |root| {
-        defer allocator.free(root);
-        try appendPluginsFromRoot(allocator, &out, root, .user, cwd, true);
-    } else |_| {}
+    // `--bare` skips auto-discovery of *installed* plugins (public docs,
+    // "Start faster with bare mode"). The three roots below are the installed
+    // ones; `--plugin-dir` further down is NOT skipped, because the same page
+    // names `--plugin-dir`/`--plugin-url` as the way to load a plugin in bare
+    // mode.
+    //
+    // That carve-out only means something if the *consumers* of this list keep
+    // calling it in bare mode, so `skills.appendPluginSkills` and
+    // `agents.appendPluginAgents` both still run under their own bare gates and
+    // inherit the narrowed list from here -- otherwise a
+    // `--bare --plugin-dir foo` run loaded a plugin that could contribute
+    // nothing. Hooks are the one documented exception ("Hooks still don't run
+    // in bare mode [...] in the hooks/hooks.json of a plugin you load with a
+    // flag"), and that is the hook engine's gate in hooks_snapshot.zig -- which
+    // clears `plugin_hooks_allowed` in bare mode -- not this one.
+    if (!bare_mode.skipsDiscovery()) {
+        if (userPluginsRoot(allocator)) |root| {
+            defer allocator.free(root);
+            try appendPluginsFromRoot(allocator, &out, root, .user, cwd, true);
+        } else |_| {}
 
-    const workspace_root = try paths.workspacePathAlloc(allocator, cwd, "plugins");
-    defer allocator.free(workspace_root);
-    try appendPluginsFromRoot(allocator, &out, workspace_root, .workspace, cwd, trust_status.trusted);
+        const workspace_root = try paths.workspacePathAlloc(allocator, cwd, "plugins");
+        defer allocator.free(workspace_root);
+        try appendPluginsFromRoot(allocator, &out, workspace_root, .workspace, cwd, trust_status.trusted);
 
-    // config-layout-07: also read `~/.claude/plugins`, so plugins already
-    // installed for Claude Code (each a directory carrying its own
-    // `plugin.json`) are discovered by zcode too. Appended last, after both
-    // zcode-native roots, so consumers that pick the first same-named match
-    // out of this list keep favoring a zcode-native install on conflict.
-    if (paths.claudeHomePathAlloc(allocator, "plugins")) |claude_root| {
-        defer allocator.free(claude_root);
-        try appendPluginsFromRoot(allocator, &out, claude_root, .user, cwd, true);
-    } else |_| {}
+        // config-layout-07: also read `~/.claude/plugins`, so plugins already
+        // installed for Claude Code (each a directory carrying its own
+        // `plugin.json`) are discovered by zcode too. Appended last, after both
+        // zcode-native roots, so consumers that pick the first same-named match
+        // out of this list keep favoring a zcode-native install on conflict.
+        if (paths.claudeHomePathAlloc(allocator, "plugins")) |claude_root| {
+            defer allocator.free(claude_root);
+            try appendPluginsFromRoot(allocator, &out, claude_root, .user, cwd, true);
+        } else |_| {}
+    }
 
     // `--plugin-dir <path>`: a plugin loaded straight from its own folder for
     // this session only. Appended last so an installed plugin of the same name
