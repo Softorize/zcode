@@ -633,6 +633,12 @@ pub fn callModel(
     return callWithAdapter(allocator, cfg, active_provider, active_model, interactive, current_reporter, &adapter, request, fallback_out, reactive_applied_out);
 }
 
+/// Ceiling on a single normal-mode retry wait, so a hostile or buggy
+/// `retry-after` / reset header cannot stall a turn unboundedly. Shared by the
+/// overload branch and the generic one; only the env-gated persistent /
+/// unattended mode lifts it.
+const NORMAL_MODE_MAX_DELAY_MS: u64 = 60 * 1000;
+
 fn callWithAdapter(
     allocator: std.mem.Allocator,
     cfg: *const config_mod.Config,
@@ -654,6 +660,12 @@ fn callWithAdapter(
     // count overloads for any active model, but only swap when `fallback_model`
     // is configured and distinct. Documented divergence (PRD #534, Phase 7.4).
     var consecutive_529: u32 = 0;
+
+    // Retries spent on overloads, counted separately from `attempt` because
+    // this loop is now the only layer that retries them (the adapter hands the
+    // first one up so `consecutive_529` can see it) and therefore owns the
+    // budget both layers used to share. See backoff.overloadRetryBudget.
+    var overload_retries: u32 = 0;
 
     // Reactive compaction state (Task 7.5). On a RequestTooLarge (HTTP 413 or a
     // 400 carrying "prompt is too long: N > M"), reduce the request's history
@@ -784,14 +796,6 @@ fn callWithAdapter(
                 // Cap so a model that keeps over-reporting cannot loop forever.
                 if (max_tokens_retries >= MAX_OVERFLOW_RETRIES) return err;
 
-                // An operator who pinned CLAUDE_CODE_MAX_OUTPUT_TOKENS decided
-                // what `max_tokens` every request carries, so the request
-                // builder writes that value and ignores the field this
-                // recovery lowers. The correction cannot reach the wire, and
-                // retrying would resend a byte-identical request; surface the
-                // error instead of spending the budget proving it.
-                if (wire_limits.maxOutputOverride() != null) return err;
-
                 const parsed = max_tokens_overflow.parseMaxTokensContextOverflow(common.lastErrorBody()) orelse return err;
                 // zcode threads no per-request extended-thinking token budget on
                 // ModelRequest (reasoning is an enum effort band, not a number),
@@ -800,8 +804,19 @@ fn callWithAdapter(
                 const adjusted = max_tokens_overflow.adjustMaxTokens(parsed, 0) orelse return err;
                 const new_max = std.math.cast(usize, adjusted) orelse return err;
                 // If the adjustment would not actually lower the cap, retrying
-                // would re-send the identical request; surface the error instead.
-                if (new_max >= current_request.max_output_tokens) return err;
+                // would re-send the identical request; surface the error
+                // instead. Compared as the BODY will write them, not as the
+                // field holds them: an operator ceiling
+                // (CLAUDE_CODE_MAX_OUTPUT_TOKENS, applied by
+                // core/wire_limits.zig for the providers that honour it) can
+                // swallow a correction that looks like a reduction here, and a
+                // ceiling that swallows nothing must not cost any provider its
+                // recovery -- which a blanket "pinned, so give up" gate did,
+                // on openai / gemini / openrouter / local / ollama requests
+                // whose body never carried the pin at all.
+                const wire_ceiling = wire_limits.maxOutputOverrideFor(adapter.name);
+                const prev_wire = wire_limits.applyMaxOutputCeiling(current_request.max_output_tokens, wire_ceiling);
+                if (wire_limits.applyMaxOutputCeiling(new_max, wire_ceiling) >= prev_wire) return err;
 
                 const prev_max = current_request.max_output_tokens;
                 current_request.max_output_tokens = new_max;
@@ -851,9 +866,42 @@ fn callWithAdapter(
             // not retry this one" still spent the whole retry budget.
             const retry_header = common.retryHeaderVerdict(common.lastResponseHeaders());
             const retriable = retry_header orelse isRetriableProviderError(err);
-            if (!retriable or attempt >= cfg.provider_retry_count) {
-                return err;
+            if (!retriable) return err;
+
+            // Overload (529 / 503) retries are this loop's alone: the provider
+            // adapter hands the first one straight up so the
+            // consecutive-overload run above can arm the configured fallback
+            // swap. Arming that swap must not cost the DEFAULT configuration
+            // -- which has no fallback_model at all -- the resilience it had,
+            // so this layer carries the budget AND the schedule the two nested
+            // layers spent between them (backoff.overloadRetryBudget, and the
+            // adapter's own exponential 100ms->30s). Falling through to the
+            // generic path below would instead have ridden out a capacity
+            // burst on `attempt * 300` linear waits bounded by
+            // provider_retry_count: 3 attempts and under a second of waiting.
+            if (err == error.ServerOverloaded) {
+                const overload_budget = backoff.overloadRetryBudget(cfg.provider_retry_count);
+                if (overload_retries >= overload_budget) return err;
+                const headers = common.lastResponseHeaders();
+                const computed_ms = backoff.delayMs(
+                    overload_retries,
+                    backoff.OVERLOAD_BASE_DELAY_MS,
+                    backoff.OVERLOAD_MAX_DELAY_MS,
+                );
+                // Same precedence as every other class: the provider's own
+                // `retry-after` / reset header outranks the computed wait, and
+                // a hostile header is clamped.
+                const delay_ms = @min(
+                    retry_after.effectiveDelayMs(headers, clock.nowMillis(), computed_ms),
+                    NORMAL_MODE_MAX_DELAY_MS,
+                );
+                overload_retries += 1;
+                common.notifyRetryStatus(delay_ms, overload_retries);
+                try chunkedSleep(delay_ms, current_reporter);
+                continue;
             }
+
+            if (attempt >= cfg.provider_retry_count) return err;
 
             attempt += 1;
             // Honor a provider-supplied wait when present (the `retry-after`
@@ -868,7 +916,6 @@ fn callWithAdapter(
             // Clamp the wait in normal (non-persistent) mode so a hostile
             // header cannot stall the turn unboundedly. Persistent mode (above)
             // lifts this cap in the env-gated unattended retry mode.
-            const NORMAL_MODE_MAX_DELAY_MS: u64 = 60 * 1000;
             const delay_ms: u64 = @min(header_delay, NORMAL_MODE_MAX_DELAY_MS);
             // Announce the retry before sleeping, the same way every adapter's
             // own `send` retry loop does. This loop wraps BOTH branches of
@@ -2759,8 +2806,13 @@ test "callWithAdapter: 3 consecutive overloads with NO fallback configured surfa
     defer cfg.deinit(alloc);
     // fallback_model stays "" (default). Behavior must be unchanged: surface the
     // overload error after the retry budget is exhausted, never swap.
-    cfg.provider_retry_count = 2;
+    // provider_retry_count 1 -> backoff.overloadRetryBudget(1) == 3 retries,
+    // which the 4 scripted overloads exhaust exactly.
+    cfg.provider_retry_count = 1;
     cfg.interactive_streaming = false;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
 
     var fake = FallbackTestAdapter{ .script = &.{ error.ServerOverloaded, error.ServerOverloaded, error.ServerOverloaded, error.ServerOverloaded } };
     var adapter = fake.make();
@@ -2769,6 +2821,83 @@ test "callWithAdapter: 3 consecutive overloads with NO fallback configured surfa
     const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
     try testing.expectError(error.ServerOverloaded, result);
     try testing.expect(fb_out == null);
+    try testing.expectEqual(@as(usize, 4), fake.call_count);
+}
+
+test "callWithAdapter: an overload burst keeps both layers' retry budget" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    // The DEFAULT configuration: no fallback_model, provider_retry_count 2.
+    // The adapter now hands the first overload straight up so the
+    // consecutive-overload counter can arm a configured swap -- but with no
+    // swap configured, that must not turn a burst this session used to ride
+    // out (the adapter's 3 attempts inside this loop's 3) into a turn that
+    // fails after 3 requests and under a second of waiting.
+    cfg.interactive_streaming = false;
+    try testing.expectEqual(@as(u8, 2), cfg.provider_retry_count);
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+
+    // 8 overloads: the whole budget, then the recovery.
+    var fake = FallbackTestAdapter{ .script = &.{
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+    } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expect(fb_out == null); // nothing configured to swap to
+    try testing.expectEqualStrings("ok", response.text);
+    try testing.expectEqual(@as(usize, 9), fake.call_count); // 8 failures + success
+
+    // And the waits were the adapter's exponential schedule, not this loop's
+    // `attempt * 300` linear one: a collapsed budget must not also have been a
+    // collapsed backoff. HEARTBEAT_INTERVAL_MS chunking never splits these
+    // (all are well under 30s), so one chunk per retry.
+    try testing.expectEqual(@as(usize, 8), test_recorded_sleeps.items.len);
+    try testing.expectEqual(@as(u64, 100), test_recorded_sleeps.items[0]);
+    try testing.expectEqual(@as(u64, 200), test_recorded_sleeps.items[1]);
+    try testing.expectEqual(@as(u64, 400), test_recorded_sleeps.items[2]);
+    try testing.expectEqual(@as(u64, 12_800), test_recorded_sleeps.items[7]);
+}
+
+test "callWithAdapter: an overload the server said not to retry is surfaced at once" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+
+    // The overload branch must not outrank `x-should-retry: false`: the
+    // server's word stops a 529 the same way it stops a 500.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    const no_retry = [_]common.HeaderPair{.{ .name = "x-should-retry", .value = "false" }};
+    common.setLastResponseHeadersForTest(&no_retry);
+
+    var fake = FallbackTestAdapter{ .script = &.{ error.ServerOverloaded, error.ServerOverloaded } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    try testing.expectError(error.ServerOverloaded, result);
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+    try testing.expectEqual(@as(usize, 0), test_recorded_sleeps.items.len);
 }
 
 test "callWithAdapter: a single overload then success does NOT trigger fallback" {
@@ -2827,8 +2956,13 @@ test "callWithAdapter: fallback identical to active model does not swap" {
     defer cfg.deinit(alloc);
     // fallback == active model: pick() returns null, so no swap; surface overload.
     try setFallbackModel(alloc, &cfg, "opus");
-    cfg.provider_retry_count = 2;
+    // 1 -> overloadRetryBudget(1) == 3 retries, exhausted by the 4 scripted
+    // overloads below.
+    cfg.provider_retry_count = 1;
     cfg.interactive_streaming = false;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
 
     var fake = FallbackTestAdapter{ .script = &.{ error.ServerOverloaded, error.ServerOverloaded, error.ServerOverloaded, error.ServerOverloaded } };
     var adapter = fake.make();
@@ -3290,9 +3424,13 @@ const OverflowTestAdapter = struct {
     script: []const anyerror,
     call_count: usize = 0,
     seen_max_tokens: [8]usize = @splat(0),
+    /// The adapter's `name`, which is how the loop knows whether this
+    /// provider's request body honours `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
+    /// (`core/wire_limits.zig`). Defaults to a provider that does not.
+    provider_name: []const u8 = "fake",
 
     fn make(self: *OverflowTestAdapter) types.ProviderAdapter {
-        return .{ .name = "fake", .ctx = @ptrCast(self), .vtable = &vtable };
+        return .{ .name = self.provider_name, .ctx = @ptrCast(self), .vtable = &vtable };
     }
 
     const vtable = types.ProviderAdapter.VTable{
@@ -3364,6 +3502,76 @@ test "callWithAdapter: max_tokens overflow lowers max_output_tokens and retries"
     try testing.expectEqual(@as(usize, 2), fake.call_count);
     try testing.expectEqual(@as(usize, 20000), fake.seen_max_tokens[0]);
     try testing.expectEqual(@as(usize, 10941), fake.seen_max_tokens[1]);
+}
+
+test "callWithAdapter: max_tokens overflow recovery survives a pin the provider ignores" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    common.setLastErrorBodyForTest(alloc, "input length and `max_tokens` exceed context limit: 188059 + 20000 > 200000");
+
+    // CLAUDE_CODE_MAX_OUTPUT_TOKENS is read on the wire by the Anthropic body
+    // writer alone. An openai / gemini / openrouter / local / ollama user who
+    // exports it used to lose this recovery outright -- the gate fired on the
+    // variable being merely SET -- while their request body never carried the
+    // pin: strictly worse behaviour with no compensating effect.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.MAX_OUTPUT_ENV, "9000");
+
+    const request = types.ModelRequest{
+        .model = "gpt-4",
+        .prompt = "hi",
+        .max_output_tokens = 20000,
+    };
+
+    var fake = OverflowTestAdapter{ .script = &.{error.MaxTokensOverflow} };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "openai", "gpt-4", false, null, &adapter, request, &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expectEqualStrings("ok", response.text);
+    try testing.expectEqual(@as(usize, 2), fake.call_count);
+    try testing.expectEqual(@as(usize, 10941), fake.seen_max_tokens[1]);
+}
+
+test "callWithAdapter: max_tokens overflow stops when the ceiling swallows the correction" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    common.setLastErrorBodyForTest(alloc, "input length and `max_tokens` exceed context limit: 188059 + 20000 > 200000");
+
+    // On Anthropic the pin IS a ceiling the body writer applies, so a
+    // correction to 10941 under a 9000 pin leaves the wire's `max_tokens`
+    // exactly where it was. Retrying would resend a byte-identical request, so
+    // the error is surfaced instead of spending the budget proving it.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.MAX_OUTPUT_ENV, "9000");
+
+    const request = types.ModelRequest{
+        .model = "opus",
+        .prompt = "hi",
+        .max_output_tokens = 20000,
+    };
+
+    var fake = OverflowTestAdapter{ .script = &.{error.MaxTokensOverflow}, .provider_name = "anthropic" };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, request, &fb_out, null);
+    try testing.expectError(error.MaxTokensOverflow, result);
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
 }
 
 test "callWithAdapter: max_tokens overflow with unrecoverable input surfaces the error" {

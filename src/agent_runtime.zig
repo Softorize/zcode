@@ -3574,11 +3574,15 @@ pub const AgentRuntime = struct {
                         // to maxInt and nextCap returns null (no escalation).
                         const cap_u32: u32 = std.math.cast(u32, effective_output_cap) orelse std.math.maxInt(u32);
                         // An operator who pinned CLAUDE_CODE_MAX_OUTPUT_TOKENS
-                        // set a ceiling the request builder already enforces,
-                        // so there is no larger cap to retry at; skip straight
-                        // to the resume-nudge recovery instead of announcing an
-                        // escalation that the wire body would clamp away.
-                        if (max_output_escalation.nextCapUnderCeiling(cap_u32, output_escalated, wire_limits.maxOutputOverride())) |new_cap| {
+                        // set a ceiling the request builder applies to whatever
+                        // cap we escalate to, so the escalation is announced
+                        // only when the ceiling leaves room above the cap this
+                        // truncated request went out with. The ceiling is read
+                        // PER PROVIDER: only the Anthropic body writer carries
+                        // the pin, so an openai / gemini / local user who
+                        // exported the variable keeps the escalation their
+                        // request body was never pinned by.
+                        if (max_output_escalation.nextCapUnderCeiling(cap_u32, output_escalated, wire_limits.maxOutputOverrideFor(self.active_provider))) |new_cap| {
                             output_cap_override = new_cap;
                             output_escalated = true;
                             emitProgressFmt(reporter, "response hit the output cap; retrying once at {d} tokens", .{new_cap});

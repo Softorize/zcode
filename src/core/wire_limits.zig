@@ -96,24 +96,67 @@ pub fn clampMaxOutputTokens(parsed: ?u32) ?u32 {
     return @min(value, UNRESOLVED_MODEL_OUTPUT_CAP);
 }
 
-/// The operator's `max_tokens` for every request, or null when unset.
+/// The operator's `max_tokens` ceiling for every request, or null when unset.
 ///
 /// Also read by the max-output escalation path: a pinned cap is a ceiling the
 /// escalation must not raise past, so `max_output_escalation.nextCapUnderCeiling`
-/// takes this value and declines to escalate while it is set.
+/// takes this value and clamps the cap it escalates to.
 pub fn maxOutputOverride() ?u32 {
     const raw = env.getenv(MAX_OUTPUT_ENV) orelse return null;
     return clampMaxOutputTokens(parseTokenCount(raw));
 }
 
-/// The `max_tokens` to write for a request whose caller asked for `requested`.
-/// The operator's value wins outright -- that is what "set the maximum number
-/// of output tokens for most requests" means -- which is also what keeps the
-/// 8k->64k truncation escalation from putting a larger cap on the wire than
-/// the operator allowed.
+/// Whether `provider_name`'s request builder reads these knobs at all.
+///
+/// They name parameters of the Anthropic Messages body, and
+/// `providers/anthropic.zig` is the only builder that writes them (`git grep
+/// wire_limits -- src/providers/`). Every recovery path that changes its
+/// behaviour because a value was pinned has to ask this first: an openai /
+/// gemini / openrouter / local / ollama user who exports
+/// `CLAUDE_CODE_MAX_OUTPUT_TOKENS` must not lose a recovery over a pin their
+/// request body never carried.
+pub fn honouredByProvider(provider_name: []const u8) bool {
+    return std.mem.eql(u8, provider_name, "anthropic");
+}
+
+/// `maxOutputOverride` as it will actually reach `provider_name`'s wire: null
+/// for every provider whose body writer ignores the variable.
+pub fn maxOutputOverrideFor(provider_name: []const u8) ?u32 {
+    if (!honouredByProvider(provider_name)) return null;
+    return maxOutputOverride();
+}
+
+/// Pure half of `wireMaxOutputTokens`: the `max_tokens` a request whose caller
+/// asked for `requested` carries under an operator `ceiling` (null: unpinned).
+///
+/// The pin is a CEILING, never a floor. "Set the maximum number of output
+/// tokens" is a cap, and two things go wrong if it is read as the value
+/// instead:
+///
+///   - internal utility requests have deliberately tiny caps (a 64-token
+///     session title, a 300-token preprocessor pass). Handing them the
+///     operator's 32k pin raises what the turn may spend rather than lowering
+///     it, which is backwards for a cost knob.
+///   - the prompt window is sized by `Config.reserved_output_tokens` (see
+///     `core/benchmark.zig`'s `BudgetPlan`), which knows nothing about this
+///     variable. A pin above it would put a `max_tokens` on the wire that the
+///     history window never budgeted for, and "input length and `max_tokens`
+///     exceed context limit" is a 400 on every turn.
+///
+/// So the ceiling can only lower the cap a caller asked for, and raising the
+/// main loop's cap stays `reserved_output_tokens`' job -- that setting sizes
+/// the prompt window too, so the two cannot disagree.
+pub fn applyMaxOutputCeiling(requested: usize, ceiling: ?u32) u32 {
+    const want = std.math.cast(u32, requested) orelse std.math.maxInt(u32);
+    const pinned = ceiling orelse return want;
+    return @min(pinned, want);
+}
+
+/// The `max_tokens` to write for a request whose caller asked for `requested`,
+/// with the operator's ceiling applied. The env layer over
+/// `applyMaxOutputCeiling`.
 pub fn wireMaxOutputTokens(requested: usize) u32 {
-    if (maxOutputOverride()) |pinned| return pinned;
-    return std.math.cast(u32, requested) orelse std.math.maxInt(u32);
+    return applyMaxOutputCeiling(requested, maxOutputOverride());
 }
 
 /// Whether `CLAUDE_CODE_DISABLE_THINKING` asks for the `thinking` parameter to
@@ -220,6 +263,44 @@ test "wireMaxOutputTokens applies the operator's value over the caller's cap" {
     // The operator's value is a ceiling, not a floor: an escalated 64k cap
     // must not get past it.
     try testing.expectEqual(@as(u32, 9000), wireMaxOutputTokens(65536));
+}
+
+test "applyMaxOutputCeiling never raises a caller's smaller cap" {
+    // The regression: a 64-token session-title request, a 300-token
+    // preprocessor pass and a 4096-token compaction summary all asked for
+    // less than the operator's pin, and a pin that "wins outright" raised
+    // every one of them -- a cost ceiling that increased spend.
+    try testing.expectEqual(@as(u32, 64), applyMaxOutputCeiling(64, 32_000));
+    try testing.expectEqual(@as(u32, 300), applyMaxOutputCeiling(300, 32_000));
+    try testing.expectEqual(@as(u32, 4096), applyMaxOutputCeiling(4096, 32_000));
+    // And it still lowers a caller that asked for more than the pin.
+    try testing.expectEqual(@as(u32, 9000), applyMaxOutputCeiling(65536, 9000));
+    // Unpinned passes the caller's value through, saturating at u32.
+    try testing.expectEqual(@as(u32, 16384), applyMaxOutputCeiling(16384, null));
+    try testing.expectEqual(std.math.maxInt(u32), applyMaxOutputCeiling(std.math.maxInt(usize), null));
+}
+
+test "wireMaxOutputTokens keeps a tiny caller cap under a large pin" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+    try env.setOverride(MAX_OUTPUT_ENV, "32000");
+    try testing.expectEqual(@as(u32, 64), wireMaxOutputTokens(64));
+}
+
+test "maxOutputOverrideFor reports the pin only for the provider that writes it" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+    try env.setOverride(MAX_OUTPUT_ENV, "9000");
+    try testing.expectEqual(@as(?u32, 9000), maxOutputOverrideFor("anthropic"));
+    // Every other provider's body writer ignores the variable, so no recovery
+    // may change its behaviour on their behalf.
+    try testing.expectEqual(@as(?u32, null), maxOutputOverrideFor("openai"));
+    try testing.expectEqual(@as(?u32, null), maxOutputOverrideFor("gemini"));
+    try testing.expectEqual(@as(?u32, null), maxOutputOverrideFor("openrouter"));
+    try testing.expectEqual(@as(?u32, null), maxOutputOverrideFor("local"));
+    try testing.expectEqual(@as(?u32, null), maxOutputOverrideFor("ollama"));
+    try testing.expect(honouredByProvider("anthropic"));
+    try testing.expect(!honouredByProvider("azure"));
 }
 
 test "wireMaxOutputTokens ignores an unparseable operator value" {

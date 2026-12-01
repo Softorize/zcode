@@ -147,6 +147,25 @@ fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_
     return try buf.toOwnedSlice();
 }
 
+/// The `anthropic-beta` value for one request, or null when no betas apply
+/// (the caller must then skip the header: an empty value is rejected).
+///
+/// The single seam between a request and its beta tokens. All three
+/// request-emitting entrypoints (send/stream/streamLive) call this rather than
+/// deciding for themselves, because the thinking token here has to be the same
+/// decision `writeRequestBody` wrote -- advertising
+/// `interleaved-thinking-2025-05-14` on a request with no `thinking` parameter
+/// is a 400 from the Messages API, and omitting it from one that has a budget
+/// silently drops interleaved thinking.
+fn betaValueForRequest(allocator: std.mem.Allocator, request: types.ModelRequest, want_cache: bool) !?[]u8 {
+    return buildAnthropicBetaValue(
+        allocator,
+        want_cache,
+        planThinking(request).interleaved,
+        wireModel(request.model).one_m,
+    );
+}
+
 /// Build the per-request correlation / custom headers that ride alongside the
 /// fixed auth + version headers. Returns an owned list of `Name: Value` header
 /// lines (each string owned by the returned ArrayList's allocator). Caller
@@ -266,8 +285,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         defer body_buf.deinit();
         try writeRequestBody(body_buf.writer(), allocator, request, try_cache_directive);
 
-        const want_thinking = request.reasoning_effort != .auto and modelSupportsInterleavedThinking(request.model);
-        const beta_value = try buildAnthropicBetaValue(allocator, try_cache_directive, want_thinking, wireModel(request.model).one_m);
+        const beta_value = try betaValueForRequest(allocator, request, try_cache_directive);
         defer if (beta_value) |v| allocator.free(v);
         const beta_header = if (beta_value) |v| try std.fmt.allocPrint(allocator, "anthropic-beta: {s}", .{v}) else null;
         defer if (beta_header) |h| allocator.free(h);
@@ -299,10 +317,15 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
             // the primary model stayed overloaded, so the documented swap was
             // reachable only after this adapter had first burned its own
             // budget on the same model. Surfacing the typed error on the first
-            // overload hands the decision to the layer that owns the count;
-            // that layer retries with the same `retry-after` handling (and the
-            // unattended-retry path, and the fallback gate) so nothing is lost
-            // but the double counting.
+            // overload hands the decision to the layer that owns the count.
+            // That layer retries overloads on this loop's own exponential
+            // schedule and with the budget both layers used to spend between
+            // them (`backoff.overloadRetryBudget`, used by
+            // `agent_history.callWithAdapter`) -- without that, arming the
+            // documented fallback swap would have been paid for by every
+            // DEFAULT-configured session, which has no fallback model and just
+            // wants the burst ridden out. So what is lost is the double
+            // counting, and only that.
             if (err == error.ServerOverloaded) return err;
             // The documented HTTP retry contract, not a guess: the response's
             // own `x-should-retry` decides whether to come back at all, and
@@ -393,8 +416,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     // falls through to raw-JSON extraction, making streaming a no-op.
     try spliceStreamFlag(&body_buf);
 
-    const want_thinking = request.reasoning_effort != .auto and modelSupportsInterleavedThinking(request.model);
-    const beta_value = try buildAnthropicBetaValue(allocator, use_cache, want_thinking, wireModel(request.model).one_m);
+    const beta_value = try betaValueForRequest(allocator, request, use_cache);
     defer if (beta_value) |v| allocator.free(v);
     const beta_header = if (beta_value) |v| try std.fmt.allocPrint(allocator, "anthropic-beta: {s}", .{v}) else null;
     defer if (beta_header) |h| allocator.free(h);
@@ -426,8 +448,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     try writeRequestBody(body_buf.writer(), allocator, request, use_cache);
     try spliceStreamFlag(&body_buf);
 
-    const want_thinking = request.reasoning_effort != .auto and modelSupportsInterleavedThinking(request.model);
-    const beta_value = try buildAnthropicBetaValue(allocator, use_cache, want_thinking, wireModel(request.model).one_m);
+    const beta_value = try betaValueForRequest(allocator, request, use_cache);
     defer if (beta_value) |v| allocator.free(v);
     const beta_header = if (beta_value) |v| try std.fmt.allocPrint(allocator, "anthropic-beta: {s}", .{v}) else null;
     defer if (beta_header) |h| allocator.free(h);
@@ -563,6 +584,53 @@ fn budgetForEffort(effort: types.ReasoningEffort) u32 {
     };
 }
 
+/// One request's whole extended-thinking decision: what the body's `thinking`
+/// parameter says, and whether the `anthropic-beta` header may advertise
+/// interleaved thinking.
+///
+/// The two MUST come from the same decision. They did not: the body moved to
+/// `wire_limits.resolveThinkingBudget` while the three header sites kept their
+/// own `reasoning_effort != .auto` predicate, so each knob broke one half.
+/// `CLAUDE_CODE_DISABLE_THINKING` -- documented as "a compatibility option for
+/// proxies and gateways that reject the parameter" -- stripped the parameter
+/// and still advertised the beta, which a strict gateway still sees and which
+/// the Messages API itself rejects when thinking is not enabled: the knob
+/// turned a working run into a 400 instead of fixing one. Mirror image:
+/// `MAX_THINKING_TOKENS` at the default `.auto` effort put a `thinking` block
+/// on the wire with no beta token, so interleaved thinking never applied.
+const ThinkingPlan = struct {
+    /// `thinking.budget_tokens`, or null to omit the parameter entirely.
+    budget: ?u32,
+    /// Whether to ask for `interleaved-thinking-2025-05-14`.
+    interleaved: bool,
+};
+
+/// Resolve `ThinkingPlan` for a request. Reads the operator's env knobs via
+/// `core/wire_limits.zig`; every caller (the body writer and all three
+/// request-emitting entrypoints) goes through here so the parameter and the
+/// beta token cannot disagree.
+fn planThinking(request: types.ModelRequest) ThinkingPlan {
+    // `/effort` is no longer the only way in: an operator-set
+    // MAX_THINKING_TOKENS is a budget on its own, so the parameter appears at
+    // the default `.auto` effort too. null means "omit the parameter", which
+    // is what CLAUDE_CODE_DISABLE_THINKING and MAX_THINKING_TOKENS=0 produce.
+    const budget: ?u32 = if (!modelSupportsExtendedThinking(request.model))
+        null
+    else
+        wire_limits.resolveThinkingBudget(
+            wire_limits.thinkingDisabled(),
+            wire_limits.thinkingBudgetOverride(),
+            budgetForEffort(request.reasoning_effort),
+            wire_limits.wireMaxOutputTokens(request.max_output_tokens),
+        );
+    return .{
+        .budget = budget,
+        // The beta only advertises thinking that is actually enabled, and only
+        // on the 4.x family that accepts the token.
+        .interleaved = budget != null and modelSupportsInterleavedThinking(request.model),
+    };
+}
+
 fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: types.ModelRequest, use_cache_directive: bool) !void {
     const split = splitPromptForCache(request.prompt);
     const can_cache = use_cache_directive and split.stable_prefix.len > 0 and split.volatile_suffix.len > 0;
@@ -578,20 +646,7 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     // Figure out thinking mode before we write temperature -- extended
     // thinking requires temperature=1.0, and if we committed to some
     // other temperature up front we would have to go back and patch it.
-    //
-    // `/effort` is no longer the only way in: an operator-set
-    // MAX_THINKING_TOKENS is a budget on its own, so the parameter appears at
-    // the default `.auto` effort too. null means "omit the parameter", which
-    // is what CLAUDE_CODE_DISABLE_THINKING and MAX_THINKING_TOKENS=0 produce.
-    const thinking_budget: ?u32 = if (!modelSupportsExtendedThinking(request.model))
-        null
-    else
-        wire_limits.resolveThinkingBudget(
-            wire_limits.thinkingDisabled(),
-            wire_limits.thinkingBudgetOverride(),
-            budgetForEffort(request.reasoning_effort),
-            wire_max_tokens,
-        );
+    const thinking_budget: ?u32 = planThinking(request).budget;
     const use_thinking = thinking_budget != null;
 
     // Collect .system history turns and elevate them into the Anthropic
@@ -1473,6 +1528,86 @@ test "writeRequestBody omits thinking when CLAUDE_CODE_DISABLE_THINKING is set" 
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
     // With no thinking there is no temperature=1.0 rule to obey either.
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":0.300") != null);
+
+    // The body is only half of it. Asserting on the body alone passed while
+    // the request still advertised `interleaved-thinking-2025-05-14` on
+    // anthropic-beta -- which is exactly what the strict gateway this switch
+    // exists for still sees, and which the Messages API itself rejects when
+    // thinking is not enabled. So the switch turned a working run into a 400.
+    try testing.expect(planThinking(req).budget == null);
+    // Asserted through the seam the three request entrypoints actually use,
+    // so a site that goes back to deciding for itself fails here.
+    const beta = try betaValueForRequest(testing.allocator, req, false);
+    // Nothing else is on, so there must be no anthropic-beta header at all.
+    try testing.expect(beta == null);
+}
+
+test "planThinking advertises the interleaved beta for a MAX_THINKING_TOKENS budget" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "4096");
+
+    // The mirror-image gap: at the default `.auto` effort the body carried
+    // `thinking` while the old header predicate (`reasoning_effort != .auto`)
+    // was false, so interleaved thinking never got its beta token.
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .reasoning_effort = .auto,
+    };
+    try testing.expectEqual(@as(?u32, 4096), planThinking(req).budget);
+
+    const beta = try betaValueForRequest(testing.allocator, req, false);
+    try testing.expect(beta != null);
+    defer testing.allocator.free(beta.?);
+    try testing.expect(std.mem.indexOf(u8, beta.?, "interleaved-thinking-2025-05-14") != null);
+}
+
+test "planThinking keeps the interleaved beta off a model that cannot take it" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "4096");
+
+    // 3.7 takes the `thinking` parameter but is not in the 4.x family the
+    // interleaved beta is documented for, so the body gets a budget and the
+    // header stays clean.
+    const req = types.ModelRequest{
+        .model = "claude-3.7-sonnet",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .reasoning_effort = .high,
+    };
+    try testing.expect(planThinking(req).budget != null);
+    const beta = try betaValueForRequest(testing.allocator, req, false);
+    try testing.expect(beta == null);
+}
+
+test "planThinking omits thinking for a caller whose own cap is tiny" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "4096");
+    try env_mod.setOverride(wire_limits.MAX_OUTPUT_ENV, "32000");
+
+    // The 64-token session-title / tool-use-summary requests: the operator's
+    // pin is a ceiling, so their `max_tokens` stays 64, no valid thinking
+    // budget fits under it, and their `temperature: 0.0` determinism survives.
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 64,
+        .temperature = 0.0,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"max_tokens\":64") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":0.000") != null);
+    try testing.expect(try betaValueForRequest(testing.allocator, req, false) == null);
 }
 
 test "writeRequestBody omits thinking when MAX_THINKING_TOKENS is zero" {
