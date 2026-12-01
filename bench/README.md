@@ -84,7 +84,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 271 / 271 = 100%** (zcode 0.12.79, reference `claude` 2.1.333).
+**Current score: 296 / 296 = 100%** (zcode 0.12.80, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -165,6 +165,47 @@ went from 253 to 271 ids and nothing was removed). The round also added
 one bug that
 only a real model could surface: every OpenAI-shaped provider dropped the
 project instruction stack from the second turn of a conversation onward.
+
+A fourth completeness pass then added 24 more scenarios, all of which the
+reference passes and 14 of which failed on zcode, taking the suite to 295 and
+the score to 281/295. They cluster in seven places:
+
+- **Answering permission prompts from a hook.** `PermissionRequest` is the only
+  thing that can approve a call in an unattended run, and its `updatedInput`
+  can rewrite the call instead of refusing it. zcode fired neither arm.
+- **`--restricted` as a lockdown, not just a tool filter.** It has to refuse
+  `bypassPermissions` outright and ignore a user-scope allow rule while still
+  honouring one from `--settings`.
+- **Bash tool environment and limits.** `BASH_MAX_TIMEOUT_MS` as the ceiling
+  over a timeout the model asked for, `BASH_DEFAULT_TIMEOUT_MS` as the default
+  when it asks for none, `CLAUDE_ENV_FILE` sourced before *each* command,
+  `CLAUDE_CODE_SHELL_PREFIX` wrapping each command as one shell-quoted
+  argument, `CLAUDE_CODE_SESSION_ID` exported into the subprocess, and
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`.
+- **Operator knobs on the wire.** `DISABLE_PROMPT_CACHING` and
+  `DISABLE_INTERLEAVED_THINKING`.
+- **System prompt and memory composition.** The
+  `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` line, both halves of the
+  append-system-prompt flag pair,
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`,
+  `CLAUDE_CODE_SKIP_PROMPT_HISTORY`, and an invalid `--json-schema` refused
+  before the prompt runs.
+- **Setup hooks and the Stop block cap**, and the **workspace boundary as a
+  setting** rather than a mode — the two groups zcode already passed.
+
+Round 5 of the parity loop closed all 14 across six lanes and added a 296th
+scenario (`restricted-mode-does-not-run-a-user-hook`, which pins that the hook
+engine — which reads `settings.json` directly, bypassing the gate every other
+reader goes through — honours a scope `--restricted` switched off), taking the
+score to **296/296 = 100%**. The ratchet went from 274 to 296 ids and nothing
+was removed; 8 of the 22 added were scenarios zcode already passed but that no
+pass had locked in yet. Two findings outlived their lane: `bypassPermissions`
+was silently dropped for every compound or piped Bash command, because the
+per-segment evaluator pinned the approval mode to the literal `"manual"` — so
+`a && b` was denied while the byte-identical `bash -c 'a && b'` ran; and a turn
+could end on a tool call the model had typed out as message text, exiting 0 with
+raw `<tool_call>` markup as its answer. See the 0.12.80 section of
+`CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,
