@@ -12,6 +12,7 @@ const hook_event = @import("hook_event.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const settings_sources = @import("settings_sources.zig");
 const session_env = @import("session_env.zig");
+const env_mod = @import("env.zig");
 const hook_exec_prompt = @import("hook_exec_prompt.zig");
 const hook_exec_http = @import("hook_exec_http.zig");
 const hook_exec_mcp_tool = @import("hook_exec_mcp_tool.zig");
@@ -1957,6 +1958,12 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();
     try env_map.put("ZCODE_HOOK_EVENT", eventName(event));
+    // Hook commands are one of the spawn paths the documented env-var table
+    // names for CLAUDECODE, so the marker goes on here and at every other
+    // hook spawn site below. A hook script shared with a developer's shell
+    // profile branches on it, which is why it cannot be left to the Bash
+    // tool's path alone.
+    try env_mod.putSubprocessMarker(&env_map);
 
     // CLAUDE_* alias set (PRD #534, hooks-09). Additive alongside ZCODE_*.
     const project_dir = resolveProjectDir(allocator, cwd) catch try allocator.dupe(u8, cwd);
@@ -2038,6 +2045,9 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();
     try env_map.put("ZCODE_HOOK_EVENT", eventName(event));
+    // Async hooks are hook commands too: the marker does not get to depend on
+    // whether the hook happens to run on the fire-and-forget path.
+    try env_mod.putSubprocessMarker(&env_map);
 
     const project_dir = resolveProjectDir(allocator, cwd) catch try allocator.dupe(u8, cwd);
     defer allocator.free(project_dir);
@@ -2128,6 +2138,9 @@ fn runSingle(allocator: std.mem.Allocator, path: []const u8, ctx: HookContext) !
     defer env_map.deinit();
 
     try env_map.put("ZCODE_HOOK_EVENT", eventName(ctx.event));
+    // File hooks (`.claude/hooks/*.sh`) are hook commands as far as the
+    // documented table is concerned, so they carry the marker as well.
+    try env_mod.putSubprocessMarker(&env_map);
     try env_map.put("ZCODE_CWD", ctx.cwd);
     try env_map.put("ZCODE_TOOL_NAME", ctx.tool_name);
     try env_map.put("ZCODE_TOOL_ARGS", ctx.tool_args);
@@ -2957,6 +2970,46 @@ test "Task 5: command hook sees CLAUDE_PROJECT_DIR resolved to the repo root" {
     const expect_line = try std.fmt.allocPrint(alloc, "PROJECTDIR={s}", .{cwd});
     defer alloc.free(expect_line);
     try testing.expect(std.mem.indexOf(u8, result.output, expect_line) != null);
+}
+
+test "a command hook and a legacy file hook both see CLAUDECODE=1" {
+    const alloc = testing.allocator;
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Hook commands are one of the spawn paths the published env-var table
+    // names for CLAUDECODE, and the two hook flavours spawn through different
+    // functions -- `runCommandWithStdin` and `runSingle` -- so a marker put on
+    // one of them proves nothing about the other. The env map these children
+    // get is built from empty rather than inherited, so a `CLAUDECODE` in
+    // zcode's own environment cannot make this pass by accident.
+    // A file hook's stdout is not folded into `result.output`, so it reports
+    // through a file in its cwd instead.
+    try writeUserFileHookForTest(&tmp, "#!/bin/sh\necho FILE=$CLAUDECODE > marker.txt\n");
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo CMD=$CLAUDECODE"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(std.mem.indexOf(u8, result.output, "CMD=1") != null);
+
+    const marker = try tmp.dir.readFileAlloc(rt.io, "proj/marker.txt", alloc, .limited(64));
+    defer alloc.free(marker);
+    try testing.expectEqualStrings("FILE=1\n", marker);
 }
 
 test "cli-headless-07: setEventObserver is notified for every dispatched hook event" {

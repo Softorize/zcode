@@ -33,14 +33,6 @@ const which = @import("which.zig");
 
 const session_registry = @import("session_registry.zig");
 
-/// Cheap "is tmux on PATH" probe (a PATH walk, no subprocess). Callers use this
-/// to decide whether the more expensive `tmuxEnvValue` lazy-init is worth
-/// attempting at all -- when tmux is absent there is nothing to isolate and the
-/// child must keep the user's inherited env untouched.
-pub fn tmuxAvailable(allocator: std.mem.Allocator) bool {
-    return which.exists(allocator, "tmux");
-}
-
 /// The isolated socket name: `zcode-<pid>`. Caller owns the returned slice.
 /// Mirrors the reference `getClaudeSocketName` (`claude-<PID>`). Tied to the
 /// process pid so two concurrent zcode REPLs never share a private tmux server.
