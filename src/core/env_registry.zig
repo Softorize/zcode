@@ -114,6 +114,8 @@ pub const entries = [_]EnvEntry{
     .{ .name = "USE_API_CLEAR_TOOL_USES", .category = .zcode_config, .description = "Truthy: opt in to native Anthropic context-management clearing of tool uses (excluding write tools); requires the matching anthropic-beta token", .sensitive = false },
     .{ .name = "API_MAX_INPUT_TOKENS", .category = .zcode_config, .description = "Trigger threshold (input tokens) for native API context-management clearing; default 180000", .sensitive = false },
     .{ .name = "API_TARGET_INPUT_TOKENS", .category = .zcode_config, .description = "Keep target (input tokens) after native API context-management clearing; default 40000", .sensitive = false },
+    .{ .name = "ZCODE_DISABLE_INSTRUCTION_FILES", .category = .zcode_config, .description = "Truthy: load no instruction/memory files at all this run (project and user scope, ZCODE.md/CLAUDE.md/AGENTS.md/GEMINI.md and their .local variants); a defined-falsy value forces them back on", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_DISABLE_CLAUDE_MDS", .category = .zcode_config, .description = "Alias for ZCODE_DISABLE_INSTRUCTION_FILES: set to 1 to keep every CLAUDE.md memory file (user and project) out of context", .sensitive = false },
 
     // ── XDG base dirs ─────────────────────────────────────────────
     .{ .name = "XDG_CONFIG_HOME", .category = .xdg, .description = "Config directory root (default: ~/.config)", .sensitive = false },
@@ -290,6 +292,8 @@ test "registry documents every ZCODE_* / NO_* / proxy env var the code reads" {
         "USE_API_CLEAR_TOOL_USES",
         "API_MAX_INPUT_TOKENS",
         "API_TARGET_INPUT_TOKENS",
+        "ZCODE_DISABLE_INSTRUCTION_FILES",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
     };
 
     for (expected) |name| {
