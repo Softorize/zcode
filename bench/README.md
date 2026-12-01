@@ -73,7 +73,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 233 / 246 = 95%** (zcode 0.12.76, reference `claude` 2.1.333).
+**Current score: 247 / 247 = 100%** (zcode 0.12.77, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -82,16 +82,26 @@ then closed all nine remaining failures: the seven open gaps, and both of the
 deliberate divergences, reaching 222/222.
 
 A second completeness pass then added 24 more scenarios, all of which the
-reference passes, and 13 of them fail on zcode today — which is what moved the
-score down from 222/222 and is the point of the exercise. They cluster in five
-places: documented request parameters an operator sets with an environment
-variable (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `MAX_THINKING_TOKENS`), tool-set
-switches (`--restricted`, `CLAUDE_CODE_DISABLE_WEB_FETCH`,
-`CLAUDE_CODE_ENABLE_TASKS`'s default arm, a bare `WebFetch` deny), the parts of
-the permission-rule grammar that *remove* rather than refuse (`mcp__*`,
-`Agent(<name>)`, `Bash(<param>:<value>)`, and the rule that an unanchored allow
-glob approves nothing), `CLAUDE_CODE_DISABLE_CLAUDE_MDS`, a hook's universal
+reference passes, and 13 of them failed on zcode — which moved the score down to
+233/246 and is the point of the exercise. They clustered in five places:
+documented request parameters an operator sets with an environment variable
+(`CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `MAX_THINKING_TOKENS`), tool-set switches
+(`--restricted`, `CLAUDE_CODE_DISABLE_WEB_FETCH`, `CLAUDE_CODE_ENABLE_TASKS`'s
+default arm, a bare `WebFetch` deny), the parts of the permission-rule grammar
+that *remove* rather than refuse (`mcp__*`, `Agent(<name>)`,
+`Bash(<param>:<value>)`, and the rule that an unanchored allow glob approves
+nothing), `CLAUDE_CODE_DISABLE_CLAUDE_MDS`, a hook's universal
 `continue: false`, and `--fallback-model`.
+
+Round 3 closed all 13 and added a 247th scenario
+(`mcp-tool-name-glob-deny-refuses-the-call`, which pins the *refusal* half of a
+glob deny separately from the *removal* half its sibling asserts), reaching
+**247/247**. Two findings are worth recording because they outlived their lane:
+the deny tool-position glob has to be the same glob in both seams, or one rule
+removes a tool from the request while still permitting every call to it by name;
+and `allow: ["*"]` was a blanket grant, the one fail-open direction in the
+grammar, which the reference does not have. See the 0.12.77 section of
+`CHANGELOG.md`.
 
 The two divergences were retired by a product decision, not by loosening a
 check. `pretooluse-exit2-blocks-bash` and `mcp-project-config-loads` both failed

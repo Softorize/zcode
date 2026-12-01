@@ -540,10 +540,23 @@ test "isPushEnabled requires endpoint and opt-in" {
 // Capturing fake transport: records the last POST so exportOnce can be
 // asserted without a real network round-trip.
 const CaptureTransport = struct {
+    // Sized well clear of a real OTLP document rather than snugly, and the
+    // copy below CLAMPS rather than asserting. The old 4096 was a handful of
+    // bytes under the rendered body, so `zig build test` aborted with
+    // `index out of bounds: index 4108, len 4096` for anyone whose working
+    // tree was dirty: `computeVersionString` appends `.dirty`, and the
+    // resource block carries the version twice (`service.version` and
+    // `app.version`), so six uncommitted bytes became twelve on the wire and
+    // tipped the buffer over. The same edge waits for every counter added to
+    // the global registry, since the body renders all of them -- so the fix
+    // is a buffer the body cannot outgrow plus a clamp that truncates the
+    // capture instead of killing the test process.
     var last_url: [512]u8 = undefined;
     var last_url_len: usize = 0;
-    var last_body: [4096]u8 = undefined;
+    var last_body: [64 * 1024]u8 = undefined;
     var last_body_len: usize = 0;
+    /// The body's true length, which `last_body_len` is the captured prefix of.
+    var last_body_total: usize = 0;
     var header_count: usize = 0;
     var saw_content_type: bool = false;
     var saw_api_key: bool = false;
@@ -551,6 +564,7 @@ const CaptureTransport = struct {
     fn reset() void {
         last_url_len = 0;
         last_body_len = 0;
+        last_body_total = 0;
         header_count = 0;
         saw_content_type = false;
         saw_api_key = false;
@@ -564,10 +578,13 @@ const CaptureTransport = struct {
         timeout_ms: u32,
     ) anyerror![]u8 {
         _ = timeout_ms;
-        @memcpy(last_url[0..req_url.len], req_url);
-        last_url_len = req_url.len;
-        @memcpy(last_body[0..body.len], body);
-        last_body_len = body.len;
+        const url_n = @min(req_url.len, last_url.len);
+        @memcpy(last_url[0..url_n], req_url[0..url_n]);
+        last_url_len = url_n;
+        const body_n = @min(body.len, last_body.len);
+        @memcpy(last_body[0..body_n], body[0..body_n]);
+        last_body_len = body_n;
+        last_body_total = body.len;
         header_count = headers.len;
         for (headers) |h| {
             if (std.mem.startsWith(u8, h, "Content-Type:")) saw_content_type = true;
@@ -744,4 +761,39 @@ test "exportOnce posts OTLP body to the metrics endpoint with headers" {
     try testing.expectEqual(@as(usize, 2), CaptureTransport.header_count);
     try testing.expect(CaptureTransport.saw_content_type);
     try testing.expect(CaptureTransport.saw_api_key);
+    // The capture is the WHOLE body, not a truncated prefix -- if this ever
+    // trips, the buffer is too small again rather than the export being wrong.
+    try testing.expectEqual(CaptureTransport.last_body_total, CaptureTransport.bodyText().len);
+}
+
+test "the OTLP capture buffer survives a body the dirty-tree version string grew" {
+    // Regression: `zig build test` used to abort with
+    // `index out of bounds: index 4108, len 4096` whenever the working tree
+    // was dirty. `computeVersionString` appends `.dirty`, the resource block
+    // carries the version twice, and the capture buffer was sized a few bytes
+    // under the real document -- so six uncommitted bytes crashed the suite,
+    // and every counter added to the global registry pushed it closer anyway.
+    //
+    // The transport must clamp, never assert. Asserted with a body far larger
+    // than any OTLP document this process will render, so the check does not
+    // quietly become vacuous the way the buffer did.
+    CaptureTransport.reset();
+    const oversized = try testing.allocator.alloc(u8, CaptureTransport.last_body.len + 4096);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, 'x');
+
+    const resp = try CaptureTransport.post(testing.allocator, "https://c.example/v1/metrics", &.{}, oversized, 1);
+    testing.allocator.free(resp);
+
+    try testing.expectEqual(oversized.len, CaptureTransport.last_body_total);
+    try testing.expectEqual(CaptureTransport.last_body.len, CaptureTransport.bodyText().len);
+
+    // And an over-long URL clamps the same way, for the same reason.
+    CaptureTransport.reset();
+    const long_url = try testing.allocator.alloc(u8, CaptureTransport.last_url.len + 64);
+    defer testing.allocator.free(long_url);
+    @memset(long_url, 'u');
+    const resp2 = try CaptureTransport.post(testing.allocator, long_url, &.{}, "{}", 1);
+    testing.allocator.free(resp2);
+    try testing.expectEqual(CaptureTransport.last_url.len, CaptureTransport.url().len);
 }

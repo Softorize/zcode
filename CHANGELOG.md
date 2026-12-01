@@ -4,6 +4,219 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 3 (0.12.77)
+
+Round 3 of the parity loop closes all 13 failures completeness pass 2 found,
+across five lanes, taking the parity score from 233/246 to **247/247 = 100%**
+(one new scenario, 247 in total; the ratchet in `bench/baseline.json` went from
+241 to 247 ids and nothing was removed). Every item below except the last
+section is a zcode behaviour change, not a benchmark change.
+
+#### Tool-set switches: what the request advertises
+
+- **`--restricted` now exists.** The flag was unrecognised, so an evaluation
+  harness invoking `zcode --restricted --print ...` exited 2 with empty stdout
+  and never made a request. It removes `WebFetch` and the built-in tools whose
+  own job is to run a command or code the model wrote (`Bash`/shell, `Monitor`,
+  `REPL`, `RunTests`, `TaskRun`), with the documented escape hatch that naming a
+  removed tool in `--tools` keeps it.
+- **A bare `permissions.deny` entry now REMOVES the tool** from the request
+  instead of only failing the call at dispatch, so the model is no longer shown
+  a tool it will be refused for using. The tool position is a glob:
+  `deny: ["mcp__*"]` removes every MCP tool across every server — including
+  servers the admin who wrote the rule has never heard of — and `deny: ["*"]`
+  removes everything. Only the bare form removes; a scoped entry
+  (`WebFetch(domain:*)`, `Bash(rm:*)`, `*(rm:*)`) stays a rule about one call
+  shape and leaves the tool advertised.
+- **`CLAUDE_CODE_DISABLE_WEB_FETCH` is now read:** a truthy value removes the
+  `WebFetch` tool and leaves `WebSearch` available. It appeared nowhere in the
+  tree before.
+- **The task-tracking default arm is now `TaskCreate`/`TaskUpdate`/`TaskGet`/
+  `TaskList`**, with `CLAUDE_CODE_ENABLE_TASKS=0` providing the legacy
+  `TodoWrite` instead. All four `Task` tools already had schemas and dispatch
+  handlers; they were absent from the always-loaded set, which hardcoded
+  `TodoWrite`, so naming them in `--tools` could not reach them. Whichever arm
+  is not loaded stays reachable through the `ToolSearch` advisory.
+- **`--restricted` and `CLAUDE_CODE_DISABLE_WEB_FETCH` also close the dispatch
+  gate**, so a removed tool cannot be reached through a name the request never
+  advertised (`shell` for `Bash`, `web_fetch` for `WebFetch`) or through a
+  `tool_use` replayed from resumed history.
+- **`--restricted` gates the executing *capability*, not just the tool name.**
+  `Task{action:"run"}` shares its handler with `TaskRun`, so the flag would have
+  removed the named tool and left the same spawn reachable through the `Task`
+  tool's `run` action. `ToolRemoval.removesCall(name, args)` now answers the
+  dispatch gate, so that one action is refused while `Task`'s tracking actions
+  keep working — the flag does not cost a session its task list.
+
+#### Permission-rule grammar
+
+- **An unanchored glob in the TOOL position of an `allow` rule is now skipped
+  and auto-approves nothing.** `allow: ["*"]` was a blanket grant, so a typo or
+  an over-broad entry in a settings file silently approved every call in an
+  unattended run. Allow rules keep the one documented anchored glob — a literal
+  `mcp__<server>__` prefix with a glob-free server, which now also covers
+  `mcp__github__get_*` — and the glob-free server-level form `mcp__<server>` is
+  unchanged.
+- **Deny and ask rules now really do glob-match the full tool name**, so
+  `mcp__*` and `B*` refuse a call instead of quietly matching nothing. An
+  `mcp__*` deny previously compared the pattern's server literally and did not
+  even refuse, let alone remove; this closes the rule for the segmented-`Bash`
+  and `mcp_invoke` paths too. It is the same case-insensitive glob the tool
+  removal pass applies, so one spelling means one thing in both seams.
+- **The documented `Tool(param:value)` form matches a top-level input
+  parameter** on any built-in tool for deny and ask rules —
+  `Bash(run_in_background:true)`, `Agent(model:opus)`, `Agent(isolation:*)`. The
+  branch fires only when the name before the colon is an actual top-level input
+  key of the call, so it never shadows the `Bash(mkdir:*)` command-prefix form,
+  and it is additive: a deny/ask rule keeps every match it had. The rule covers
+  **every spelling the dispatcher reads**, not just the one key it spells —
+  `run_in_background`/`background`, `subagent_type`/`agent`,
+  `taskId`/`id`/`shell_id`/`bash_id` are one value each, resolved from one list
+  (`arg_parse.ARG_ALIAS_GROUPS`) that the gate and the dispatcher now share.
+- **A parameter rule naming a tool's primary content field** (`command`,
+  `file_path`, `path`, `notebook_path`, `url`) stays unmatchable as documented,
+  and both dead-rule shapes — that one and an unanchored allow glob — are now
+  logged when the rule loads instead of being silently stored.
+- **`Agent(<name>)` deny rules now actually block that subagent.** The round
+  loop dispatches `Agent`, `AskUserQuestion`, `TodoRead`/`TodoWrite` and the
+  plan-mode pair through its own handlers, which skipped the permission gate
+  entirely — so a deny rule, a `--disallowedTools` entry and an active agent's
+  own policy were never consulted for any of them, and a denied subagent spawned
+  and reported success. All four now pass one shared pre-dispatch gate that
+  reuses the same deny/ask/allow decision the generic dispatcher applies.
+- **An `Agent(<type>)` rule is matched against the call's `subagent_type`**
+  rather than as free text over the whole serialized arguments, so a rule
+  discriminates between subagents as documented. An `allow` rule matches the
+  exact identity (or an explicit glob) and nothing else; a `deny`/`ask` rule
+  keeps its fail-closed fallback, so no rule that denied something before stops
+  denying it.
+
+#### Hooks
+
+- **A hook returning `continue: false` now stops the run** instead of being
+  silently ignored. The field was parsed and carried on the hook result but read
+  by nothing, so a CI-guard hook could print a complaint and the agent would
+  carry on to the next model request. The stop is honored at the loop's round
+  boundary and works for every hook event, not just one. `stopReason` becomes
+  the message the user (and a `--print` envelope) sees, and the run still reports
+  success and exits 0 — the hook got exactly what it asked for. On a
+  `PostToolUse` hook the tool has already run, so the guarantee is "no further
+  model request", not that the call is undone.
+- **The stop is scoped to the run that fired it.** The latch was module-level,
+  and background sub-agents are real threads in the same process firing hooks
+  through the same funnel, so a background agent's stop broke the foreground
+  turn at its next round boundary, a foreground latch killed in-flight
+  background agents, and the depth-0 clear erased a background agent's stop.
+  The latch is now a value owned by the loop that honors it
+  (`hooks.StopLatch`), installed per turn and found through a thread-local;
+  install is first-one-wins per thread, so a foreground sub-agent shares its
+  caller's latch (one synchronous chain, one stop) while a background agent owns
+  one nothing else can see or erase.
+
+#### Anthropic wire parameters
+
+- **`CLAUDE_CODE_MAX_OUTPUT_TOKENS` now sets `max_tokens` on every Anthropic
+  request.** It was read nowhere, so the request always carried
+  `reserved_output_tokens` (16384 by default) however low the operator set the
+  cap. It is a **ceiling**: `@min(requested, ceiling)`, so it lowers a caller's
+  cap and never raises it, and the wire can only be at or under what the prompt
+  window budgeted. Values above 128000 are lowered to 128000, and the documented
+  number format (`64_000`, `2e3`) is accepted. Letting the pin win outright
+  would have handed the operator's cost knob to the 64-token session title, the
+  300-token preprocessor pass and the 4096-token compaction summary, and a pin
+  above `reserved_output_tokens` would have guaranteed the
+  `input length and max_tokens exceed context limit` 400.
+- **`MAX_THINKING_TOKENS` now puts a `thinking: {type: enabled, budget_tokens:
+  N}` parameter on the request**, including at the default `/effort auto` where
+  the parameter used to be omitted entirely. The budget is capped one token
+  below the request's max output tokens and never set below 1024;
+  `MAX_THINKING_TOKENS=0` turns thinking off.
+- **`CLAUDE_CODE_DISABLE_THINKING` omits the `thinking` parameter** from every
+  request, for proxies and gateways that reject it.
+- **One decision per request for the thinking parameter and its beta token.**
+  The three `anthropic-beta` sites judged thinking independently of the body, so
+  `CLAUDE_CODE_DISABLE_THINKING` stripped `thinking` yet still advertised
+  `interleaved-thinking-2025-05-14` — a 400 from the Messages API, i.e. the knob
+  broke working runs — and `MAX_THINKING_TOKENS` at `.auto` sent a budget with no
+  beta token. `planThinking(request)` now feeds the body writer and
+  `betaValueForRequest(...)` is the single seam `send`/`stream`/`streamLive` all
+  call.
+- **An operator-pinned ceiling is honoured by the recovery paths.** The 8k→64k
+  truncation escalation no longer announces a retry at a cap the request builder
+  would clamp away (it escalates to `@min(next, ceiling)` and declines only when
+  the ceiling swallows the whole increase, so the progress line matches the
+  wire), and the 400 `max_tokens`-overflow recovery no longer retries a request
+  whose correction cannot reach the wire.
+- **The ceiling is applied per provider.** Only the Anthropic adapter writes it,
+  so the overflow recovery no longer refuses itself for `openai`/`gemini`/
+  `openrouter`/`local`/`ollama` users over a pin their request body never
+  carried; it compares the caps as the body will write them, so a correction the
+  ceiling really would swallow still fails closed.
+- **`--fallback-model` / `fallbackModel` now actually switches models** when the
+  primary stays overloaded. The Anthropic adapter's own retry loop sat below the
+  consecutive-overload counter that arms the swap and absorbed every 529, so the
+  counter never moved and the swap was reachable only after the adapter had first
+  spent its own retry budget on the overloaded model.
+- **The request retried after a fallback swap no longer carries a freed model
+  id.** It kept borrowing the `active_model` buffer the swap had just released,
+  so the fallback request went out with recycled heap bytes where the model name
+  belonged.
+- **`--fallback-model haiku` now resolves the alias to a model id.** The config
+  loader resolves aliases in `fallbackModel`, but it runs before the flag is
+  applied, so a bare alias on the flag reached the wire as the model id `haiku`.
+- **Overload retries now live in one layer that carries both layers' budget.**
+  Returning `error.ServerOverloaded` on the first occurrence armed the fallback
+  counter but left overloads retried only by the turn loop's linear waits, so
+  with no `fallback_model` (the default) a burst that used to ride out 9 attempts
+  failed the turn after 3 and ~0.9s. The adapter now retries a 529 on its own
+  exponential 100ms→30s schedule with a budget of `(n+1)^2 - 1` for
+  `provider_retry_count = n`, placed after the `x-should-retry` verdict (a 529
+  the server waved off still stops at once) and after the unattended-retry
+  branch (persistent mode still wins). `retry-after`/reset-header precedence, the
+  60s hostile-header clamp and the `api_retry` event are unchanged.
+
+#### Instruction and memory files
+
+- **`CLAUDE_CODE_DISABLE_CLAUDE_MDS` now keeps every instruction file out of
+  context.** The documented switch appeared nowhere in the tree, so discovery ran
+  unconditionally and an admin who set it fleet-wide still had every `CLAUDE.md`
+  in the request. `instructions.instructionFilesDisabled()` is the new gate
+  (truthy `ZCODE_DISABLE_INSTRUCTION_FILES` or the `CLAUDE_CODE_DISABLE_CLAUDE_MDS`
+  alias ⇒ off, either name defined-falsy ⇒ forced on, default on), consulted at
+  the top of `discover()` and above its cross-turn cache.
+- **It suppresses both scopes and the whole instruction table**: the upward
+  cwd-to-repo-root walk, the on-demand subdirectory scan and the `$HOME` user
+  scope, and not only the file literally named `CLAUDE.md` — `ZCODE.md`,
+  `AGENTS.md`, `GEMINI.md` and the `.local.md` variants share that precedence
+  table and the same prompt section, so suppressing one spelling would let any
+  repository shipping `AGENTS.md` defeat the gate.
+- **The switch reaches auto memory too.** `memory_gate.isAutoMemoryEnabled`
+  never consulted it, so with the variable set the system prompt still carried
+  the memory taxonomy block, the `## MEMORY.md` index and the relevance-recalled
+  entries. It is now step 1 of that chain, above the narrower
+  `ZCODE_DISABLE_AUTO_MEMORY` env flag, so a fleet-wide switch is not punched
+  through by a narrow `=0` in a child environment; the escape hatch is the broad
+  switch's own defined-falsy value. Knock-on, stated rather than hidden: that
+  gate is the single one for the whole subsystem, so the switch also stops
+  turn-end memory extraction and auto-dream, the same way `--bare` already
+  behaves through it. `CLAUDE_CODE_DISABLE_AUTO_MEMORY` keeps its own narrower
+  meaning (auto memory off, instruction files kept).
+
+#### Benchmark and docs
+
+- One new scenario,
+  `bench/scenarios/mcp/mcp-tool-name-glob-deny-refuses-the-call`: a
+  `deny: ["mcp__*"]` plus a user-scope allow of one MCP tool, where the scripted
+  call writes a file. It passes on the reference and on fixed zcode and fails on
+  a pre-fix build, so it pins the *refusal* half of the glob deny separately from
+  the *removal* half the sibling scenario asserts.
+- `docs/guides/permissions-and-sandbox.md` documents the deny/ask tool-position
+  glob: full-name match, `mcp__*` covering servers added later, one rule both
+  removing the tool and refusing the call, and allow staying anchored.
+- `--list-env` and `/env` document `CLAUDE_CODE_MAX_OUTPUT_TOKENS`,
+  `MAX_THINKING_TOKENS`, `CLAUDE_CODE_DISABLE_THINKING`,
+  `ZCODE_DISABLE_INSTRUCTION_FILES` and `CLAUDE_CODE_DISABLE_CLAUDE_MDS`.
+
 ### Parity benchmark, completeness pass 2 (0.12.76)
 
 Benchmark only — no zcode behaviour changed in this entry. 24 new scenarios for
