@@ -40,6 +40,7 @@ const messages_mod = @import("core/messages.zig");
 const cancel_reason_mod = @import("core/cancel_reason.zig");
 const synthetic_tool_result_mod = @import("core/synthetic_tool_result.zig");
 const max_output_escalation = @import("core/max_output_escalation.zig");
+const textual_tool_call = @import("core/textual_tool_call.zig");
 const wire_limits = @import("core/wire_limits.zig");
 const at_file_refs = @import("core/at_file_refs.zig");
 const mcp_prompt_command = @import("core/mcp_prompt_command.zig");
@@ -271,6 +272,13 @@ pub const TerminalReason = enum {
     /// message report `is_error:true` and the process exit non-zero instead
     /// of telling CI the run succeeded.
     api_error,
+    /// The turn's final text was an UNEXECUTED tool call the model wrote as
+    /// plain text instead of emitting it through the provider's structured
+    /// tool-call channel (see `core/textual_tool_call.zig`). Nothing ran and
+    /// no answer was produced, so this must never be reported as a success:
+    /// before this reason existed such a turn exited 0 with raw
+    /// `<tool_call>...` markup standing in for the answer.
+    output_contract_violation,
 };
 
 pub const TurnResult = struct {
@@ -3756,9 +3764,23 @@ pub const AgentRuntime = struct {
                         {
                             action_reprompt_attempts += 1;
                             emitProgressFmt(reporter, "announced an action without a tool call; requesting it ({d}/{d})", .{ action_reprompt_attempts, maxActionRepromptAttemptsForProvider(self.active_provider) });
+                            // A model that TYPED its tool call into the
+                            // message body needs a different nudge from one
+                            // that merely narrated a plan: the generic "do it
+                            // now" invites it to retype the same markup. Tell
+                            // it what actually happened, and -- because this
+                            // fault shows up most when the model reaches for
+                            // a tool that does not exist -- that the advertised
+                            // set is the whole set, so "there is no such tool"
+                            // is an acceptable answer. Never synthesize the
+                            // call: inventing a dispatch for a tool nobody
+                            // offered is worse than refusing.
                             try self.appendHistoryTurn(
                                 .system,
-                                "You described what you would do but did not emit a tool call. Do it now: respond with the matching tool_call(s) -- e.g. WebFetch/WebSearch to research, Write/Edit to create or change files, Bash to run a command. Do not just restate the plan. If genuinely no action is appropriate, give your final answer plainly.",
+                                if (textual_tool_call.contains(parsed.assistant_text))
+                                    "Your last response contained tool-call markup written as ordinary message text, so it was NOT executed -- a tool call only runs when it is emitted through the tool-call channel, never when it is typed into your reply. Emit the call properly now, using only the tools listed for this session. If the tool you were reaching for is not in that list, it does not exist: say so plainly and either use a listed tool that achieves the same thing or give your final answer. If you only meant to SHOW that markup as part of an explanation, repeat your answer with the markup inside a fenced code block."
+                                else
+                                    "You described what you would do but did not emit a tool call. Do it now: respond with the matching tool_call(s) -- e.g. WebFetch/WebSearch to research, Write/Edit to create or change files, Bash to run a command. Do not just restate the plan. If genuinely no action is appropriate, give your final answer plainly.",
                             );
                             continue;
                         }
@@ -3855,9 +3877,16 @@ pub const AgentRuntime = struct {
                         action_tools_only_next_round = effective_mode == .execution and
                             (previous_round_had_tools or consecutive_read_only_stall_rounds > 0 or action_reprompt_attempts > 1);
                         emitProgressFmt(reporter, "requesting concrete tool calls (attempt {d}/{d})", .{ action_reprompt_attempts, max_action_reprompt_attempts });
+                        // Same split as the native branch above: markup typed
+                        // into the body is a different mistake from a bare
+                        // plan, and "no tool_calls were emitted" reads as
+                        // false to a model that can see the call it wrote.
                         try self.appendHistoryTurn(
                             .system,
-                            "TOOL CALL REQUIRED. Your last response contained only text -- no tool_calls were emitted. You must now respond with one or more concrete tool_calls. Do not write any explanation or plan. If you just announced an edit/write/update/test/commit, call the matching tool now. If genuinely no tools are needed, return FINAL_NO_ACTION with a brief reason.",
+                            if (textual_tool_call.contains(parsed.assistant_text))
+                                "TOOL CALL REQUIRED. Your last response contained tool-call markup written as ordinary message text, so nothing was executed -- a tool call only runs when it is emitted through the tool-call channel, never when it is typed into your reply. Emit it properly now, using only the tools listed for this session. If the tool you were reaching for is not in that list, it does not exist: say so plainly, or return FINAL_NO_ACTION with that reason. If you only meant to SHOW that markup as part of an explanation, repeat your answer with the markup inside a fenced code block."
+                            else
+                                "TOOL CALL REQUIRED. Your last response contained only text -- no tool_calls were emitted. You must now respond with one or more concrete tool_calls. Do not write any explanation or plan. If you just announced an edit/write/update/test/commit, call the matching tool now. If genuinely no tools are needed, return FINAL_NO_ACTION with a brief reason.",
                         );
                         continue;
                     }
@@ -4596,6 +4625,84 @@ pub const AgentRuntime = struct {
             self.allocator.free(final_text);
             final_text = next_final_text;
         }
+
+        // ── Output contract: a turn may not end on an unexecuted tool call ──
+        //
+        // Every path above that ends the turn leaves the model's last
+        // assistant text in `final_text`. If that text IS a tool call the
+        // model typed into the message body, then nothing ran, no answer was
+        // produced, and the "answer" the caller gets is raw markup. Live-seen
+        // on a local GLM model: a turn ended on
+        // "...I'll wait for the background task to exit using Monitor.
+        // <tool_call>Monitor<arg_key>command</arg_key>..." and the process
+        // exited 0 as though the work were done -- which is the worst
+        // possible failure for an automated caller, because exit 0 is the
+        // signal it trusts.
+        //
+        // The reprompt above is the recovery; this is the contract. It is
+        // deliberately a backstop rather than an alternative: it runs
+        // whatever the provider class and whatever the reprompt budget did,
+        // including when `intent_reprompt_enabled` is off and no reprompt was
+        // ever attempted, so NO configuration can produce an exit-0 turn
+        // whose answer is unexecuted markup. The diagnostic that replaces the
+        // markup carries no markup of its own, so the contract holds for its
+        // own output too.
+        //
+        // ── Scope: `final_text` is not always an answer ─────────────────────
+        //
+        // With a response schema in force (`--json-schema`), `final_text` is
+        // a MACHINE payload rather than prose: the structured-output paths
+        // above put the schema-validated JSON there -- the `StructuredOutput`
+        // tool's arguments, or a closing message that validated against the
+        // schema -- and `sdk/headless.structuredOutputFor` reads the result
+        // envelope's `structured_output` field straight off it. The guard's
+        // premise, "the answer is markup the model typed instead of calling a
+        // tool", is simply false of such a payload, and the detector's
+        // exemptions cannot rescue it: a fence and an inline code span are
+        // MARKDOWN notions, and a JSON document has neither, so every marker
+        // inside a JSON string value counted as plain text. A payload that
+        // merely REPORTED this failure mode -- the natural shape of a
+        // `--json-schema` call that asks a model about tool-call markup --
+        // was therefore freed, replaced with English prose and reported as
+        // `error_during_execution`, and because `structuredOutputFor` yields
+        // nothing for a final text that does not start with `{`/`[` the
+        // caller lost its `structured_output` field along with its exit code.
+        //
+        // Re-deciding it here, rather than carrying a flag down from the
+        // structured-output `break`, is what keeps the exemption from going
+        // stale: every later write to `final_text` (a stall message, the
+        // max-rounds stop, the answer a Stop-hook continuation produced) is
+        // judged on its own, and `isStructuredPayload` fails closed -- raw
+        // markup is not parseable JSON, so no schema can make it a payload.
+        const final_text_is_structured_payload = try structured_output_mod.isStructuredPayload(
+            self.allocator,
+            self.pending_response_schema,
+            final_text,
+        );
+        if (!final_text_is_structured_payload) if (textual_tool_call.find(final_text)) |typed_call| {
+            // Same precedence rule as the max-rounds stop above: an earlier
+            // terminal break (a hard provider failure, a host interrupt, a
+            // budget cap) already said something truer about why the turn
+            // ended, and both reasons report an error either way. The answer
+            // text is replaced regardless -- that part is the contract.
+            if (terminal_reason == .completed) terminal_reason = .output_contract_violation;
+            const contract_msg = if (typed_call.tool_name) |name|
+                try std.fmt.allocPrint(
+                    self.allocator,
+                    "Stopped: the model ended its turn by writing a tool call as message text instead of emitting one, so nothing ran and no answer was produced. It was reaching for a tool named \"{s}\". Retry, or switch to a model/provider that returns tool calls in the structured tool-call field.",
+                    .{name},
+                )
+            else
+                try self.allocator.dupe(
+                    u8,
+                    "Stopped: the model ended its turn by writing a tool call as message text instead of emitting one, so nothing ran and no answer was produced. Retry, or switch to a model/provider that returns tool calls in the structured tool-call field.",
+                );
+            errdefer self.allocator.free(contract_msg);
+            emitProgress(reporter, "model ended the turn on an unexecuted tool call written as text");
+            try self.appendHistoryTurn(.assistant, contract_msg);
+            self.allocator.free(final_text);
+            final_text = contract_msg;
+        };
 
         emitProgress(reporter, "saving session state");
         // Record the working directory as the session's origin breadcrumb
