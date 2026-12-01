@@ -9,6 +9,7 @@ const file_integrity = @import("file_integrity.zig");
 const managed_security = @import("managed_security.zig");
 const settings_sources = @import("settings_sources.zig");
 const model_alias = @import("model_alias.zig");
+const prompt_cache_ttl = @import("prompt_cache_ttl.zig");
 const trust_mod = @import("trust.zig");
 
 const Config = config_mod.Config;
@@ -67,8 +68,10 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
     errdefer allocator.free(ws_cfg_path);
 
     // config-layout-09/14/15/17: bridge settings.json's JSON keys (model,
-    // outputStyle, env, theme, cleanupPeriodDays) into Config BEFORE the TOML
+    // fallbackModel, promptCacheTtl, modelOverrides, outputStyle, env, theme,
+    // cleanupPeriodDays) into Config BEFORE the TOML
     // layers below, so an explicit zcode-native TOML key (default_model,
+    // fallback_model, prompt_cache_ttl,
     // output_style, [env], ui_theme, session_retention_days) always wins on
     // conflict -- matching the repo convention that zcode-native config wins
     // -- and so CLI flags (applied further below by applyCliOverrides) keep
@@ -275,7 +278,8 @@ const ControlPlaneSyncInputs = struct {
 };
 
 /// config-layout-09/14/15/17: bridge settings.json's top-level `model`,
-/// `outputStyle`, `env`, `theme`, and `cleanupPeriodDays` keys into `Config`.
+/// `fallbackModel`, `promptCacheTtl`, `modelOverrides`, `outputStyle`, `env`,
+/// `theme`, and `cleanupPeriodDays` keys into `Config`.
 /// zcode keeps its TOML config.toml as the primary source of truth for
 /// zcode-native keys; this reads the parallel settings.json layer
 /// (`.claude/settings.json` et al, via `settings_sources.zig`, which itself
@@ -418,6 +422,82 @@ fn applySettingsJsonBridge(
                 defer resolved.deinit(allocator);
                 try cfg.setOwnedString(allocator, &cfg.default_model, resolved.model);
             } else |_| {}
+        }
+
+        // bench `fallback-model-setting-switches-after-an-overload`:
+        // "fallbackModel" is the settings spelling of the TOML
+        // `fallback_model` key, documented as an "array of model aliases or
+        // IDs" that Claude Code tries "in order, when your primary model is
+        // overloaded or unavailable". A bare string is accepted too, because
+        // one backup model written without the brackets is the obvious
+        // single-entry form of an array and refusing it would only produce a
+        // silent no-op.
+        //
+        // Two documented narrowings, both inherited from the `--fallback-model`
+        // flag arm in `main.zig` rather than invented here:
+        //   * zcode's `fallback_model` is ONE model name, so the chain's first
+        //     usable entry drives the existing single-hop swap in
+        //     `agent_history.callModel`. The flag already narrows the same way.
+        //   * the value may be an alias (`haiku`), which `resolveModelAliases`
+        //     turns into a model id at the end of `load()` -- after this
+        //     bridge, which is exactly why the bridge stores the raw spelling.
+        // `--fallback-model` is applied after `load()` returns and so still
+        // outranks this key, as "takes precedence over this key for one
+        // session" requires.
+        //
+        // The key does not merge across files -- "the highest-precedence file
+        // that defines it supplies the whole chain" -- which is what the
+        // last-source-wins loop this sits in already does for a scalar.
+        if (settings_sources.getArray(parsed.value, "fallbackModel")) |chain| {
+            for (chain) |item| {
+                if (item != .string) continue;
+                const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+                if (trimmed.len == 0) continue;
+                try cfg.setOwnedString(allocator, &cfg.fallback_model, trimmed);
+                break;
+            }
+        } else if (settings_sources.getString(parsed.value, "fallbackModel")) |single| {
+            const trimmed = std.mem.trim(u8, single, " \t\r\n");
+            if (trimmed.len > 0) try cfg.setOwnedString(allocator, &cfg.fallback_model, trimmed);
+        }
+
+        // bench `prompt-cache-ttl-setting-asks-for-the-one-hour-cache`:
+        // "promptCacheTtl" -> prompt_cache_ttl. Validated here so an invalid
+        // spelling is dropped at the boundary and `Config` only ever holds
+        // `""`, `"5m"` or `"1h"`; the precedence against the three
+        // environment arms is `core/prompt_cache_ttl.zig`'s, applied per
+        // request. A value this key cannot have must not silently become a
+        // lifetime -- the API bills the two rates differently.
+        if (settings_sources.getString(parsed.value, "promptCacheTtl")) |raw| {
+            if (prompt_cache_ttl.parse(raw)) |ttl| {
+                try cfg.setOwnedString(allocator, &cfg.prompt_cache_ttl, switch (ttl) {
+                    .five_minutes => "5m",
+                    .one_hour => "1h",
+                });
+            }
+        }
+
+        // bench `model-overrides-setting-maps-the-model-id-on-the-wire`:
+        // "modelOverrides", an "object mapping model ID to provider model ID".
+        // Merged per key (see `Config.upsertModelOverride`) so a user-scope map
+        // and a project-scope one that name different models both apply, and a
+        // later scope only replaces the ids it actually mentions.
+        //
+        // Not gated on workspace trust: the key is documented at "Any file"
+        // scope, and a mapped id reaches exactly one place -- the `model` field
+        // of a request body. It names no program, path or credential, and a
+        // repo that mis-maps a model gets a 404 from the provider, not code
+        // execution. See the `repo_restricted` comment above for the keys that
+        // do need the guard.
+        if (settings_sources.getObject(parsed.value, "modelOverrides")) |map_val| {
+            var map_it = map_val.object.iterator();
+            while (map_it.next()) |entry| {
+                if (entry.value_ptr.* != .string) continue;
+                const model_id = std.mem.trim(u8, entry.key_ptr.*, " \t\r\n");
+                const target = std.mem.trim(u8, entry.value_ptr.string, " \t\r\n");
+                if (model_id.len == 0 or target.len == 0) continue;
+                try cfg.upsertModelOverride(allocator, model_id, target);
+            }
         }
 
         // config-layout-09: top-level "outputStyle".
@@ -1741,6 +1821,16 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         try cfg.setOwnedString(allocator, &cfg.fallback_model, value);
     } else if (std.mem.eql(u8, key, "small_fast_model")) {
         try cfg.setOwnedString(allocator, &cfg.small_fast_model, value);
+    } else if (std.mem.eql(u8, key, "prompt_cache_ttl")) {
+        // The TOML spelling of settings.json's `promptCacheTtl`, validated the
+        // same way: only the two documented lifetimes are stored, so every
+        // reader can trust the field without re-parsing it.
+        if (prompt_cache_ttl.parse(value)) |ttl| {
+            try cfg.setOwnedString(allocator, &cfg.prompt_cache_ttl, switch (ttl) {
+                .five_minutes => "5m",
+                .one_hour => "1h",
+            });
+        }
     } else if (std.mem.eql(u8, key, "provider_api_key")) {
         warnIfPlaintextSecret(key, value);
         try cfg.setOwnedString(allocator, &cfg.provider_api_key, value);
@@ -3911,6 +4001,169 @@ test "repl-ux-missed-128/130: .claude/settings.json autoCompactEnabled:false bri
     defer loaded.deinit(allocator);
 
     try testing.expect(!loaded.config.auto_compact_enabled);
+}
+
+test "settings.json promptCacheTtl/modelOverrides/fallbackModel bridge into Config" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data =
+        \\{"promptCacheTtl":"1h",
+        \\ "fallbackModel":["haiku","opus"],
+        \\ "modelOverrides":{"claude-sonnet-4-5-20250929":"arn:aws:bedrock:::inference-profile/x"}}
+        ,
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("1h", loaded.config.prompt_cache_ttl);
+
+    // The chain's FIRST entry drives zcode's single-hop fallback, and the
+    // alias it was written as has become a model id by the end of load().
+    try testing.expectEqualStrings(
+        model_alias.getDefaultHaikuModel(),
+        loaded.config.fallback_model,
+    );
+
+    try testing.expectEqual(@as(usize, 1), loaded.config.model_overrides.items.len);
+    try testing.expectEqualStrings(
+        "claude-sonnet-4-5-20250929",
+        loaded.config.model_overrides.items[0].model_id,
+    );
+    try testing.expectEqualStrings(
+        "arn:aws:bedrock:::inference-profile/x",
+        loaded.config.model_overrides.items[0].provider_model_id,
+    );
+}
+
+test "settings.json fallbackModel accepts a bare string as a one-entry chain" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"fallbackModel\":\"haiku\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings(
+        model_alias.getDefaultHaikuModel(),
+        loaded.config.fallback_model,
+    );
+}
+
+test "settings.json drops a promptCacheTtl value outside the two-item enum" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        // "30m" is not a lifetime Claude Code accepts, and guessing at it
+        // would change what the operator is billed. It stays unset.
+        .data = "{\"promptCacheTtl\":\"30m\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("", loaded.config.prompt_cache_ttl);
+}
+
+test "modelOverrides merges per model id across settings scopes" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    // User scope maps two models; the project file re-points one of them and
+    // leaves the other alone. Both entries have to survive -- a whole-map
+    // replacement would silently drop the opus route.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"modelOverrides\":{\"claude-sonnet-4-5\":\"project-sonnet\"}}",
+    });
+    settings_sources.installFlagSource(
+        "{\"modelOverrides\":{\"claude-opus-4-1\":\"flag-opus\"}}",
+    );
+    defer settings_sources.installFlagSource(null);
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    const map = loaded.config.model_overrides.items;
+    try testing.expectEqual(@as(usize, 2), map.len);
+    try testing.expectEqualStrings(
+        "project-sonnet",
+        @import("model_overrides.zig").apply(map, "claude-sonnet-4-5"),
+    );
+    try testing.expectEqualStrings(
+        "flag-opus",
+        @import("model_overrides.zig").apply(map, "claude-opus-4-1"),
+    );
+}
+
+test "the TOML prompt_cache_ttl key validates the same two lifetimes" {
+    const allocator = testing.allocator;
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    try applyKeyValue(allocator, &cfg, "prompt_cache_ttl", "1h");
+    try testing.expectEqualStrings("1h", cfg.prompt_cache_ttl);
+
+    try applyKeyValue(allocator, &cfg, "prompt_cache_ttl", "5m");
+    try testing.expectEqualStrings("5m", cfg.prompt_cache_ttl);
+
+    // An unacceptable value leaves the last good one in place rather than
+    // blanking it, which is how every other lenient key here behaves.
+    try applyKeyValue(allocator, &cfg, "prompt_cache_ttl", "forever");
+    try testing.expectEqualStrings("5m", cfg.prompt_cache_ttl);
 }
 
 test "auto_compact_enabled defaults to true when unset" {

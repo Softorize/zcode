@@ -3,6 +3,7 @@ const std_io = @import("std_io.zig");
 const cli = @import("../cli/args.zig");
 const paths = @import("paths.zig");
 const config_parse = @import("config_parse.zig");
+const types = @import("types.zig");
 const ui_theme = @import("ui_theme.zig");
 const managed_security = @import("managed_security.zig");
 const permission_decision = @import("permission_decision.zig");
@@ -24,6 +25,12 @@ pub const EnvPair = struct {
     name: []u8,
     value: []u8,
 };
+
+/// The `modelOverrides` map. `types.ModelOverride` is a borrowed view by
+/// contract, and the entries here are the one place the strings are owned:
+/// `Config.deinit` frees both halves of each, and `cfg.model_overrides.items`
+/// is handed to a request as-is, with no copy and no second lifetime to track.
+pub const ModelOverrideList = std.array_list.Managed(types.ModelOverride);
 
 pub const Config = struct {
     default_provider: []u8,
@@ -233,6 +240,18 @@ pub const Config = struct {
     /// Consumed by `tools/shell.zig`'s `maxOutputLength`, reached via
     /// `tool_dispatch`'s `config_ctx`.
     bash_output_max_chars: u32 = 0,
+    /// settings.json `promptCacheTtl` (TOML `prompt_cache_ttl`): how long the
+    /// prompt cache holds the main conversation, `"5m"` or `"1h"`. `""` (the
+    /// default) is "unset", which leaves the lifetime to the environment arms
+    /// and finally to the API's own five-minute default. Stored as the
+    /// operator wrote it and resolved per request by
+    /// `core/prompt_cache_ttl.zig`, which owns the four-step precedence chain
+    /// this key sits third in.
+    prompt_cache_ttl: []u8,
+    /// settings.json `modelOverrides`: Anthropic model id -> provider-specific
+    /// model id, applied to the `model` field of a request body and nowhere
+    /// else. Empty by default. See `core/model_overrides.zig`.
+    model_overrides: ModelOverrideList,
     max_tool_rounds: usize,
     /// Phase 22 (agent-loop-deep-11): per-turn USD budget ceiling. 0 (the
     /// default) disables the cap. When > 0, an agentic turn stops once its
@@ -684,6 +703,8 @@ pub const Config = struct {
             .brief = false,
             .restricted = false,
             .settings_env = std.array_list.Managed(EnvPair).init(allocator),
+            .prompt_cache_ttl = try allocator.dupe(u8, ""),
+            .model_overrides = ModelOverrideList.init(allocator),
         };
     }
 
@@ -744,11 +765,17 @@ pub const Config = struct {
         allocator.free(self.session_id);
         allocator.free(self.permission_prompts);
         allocator.free(self.system_prompt_override);
+        allocator.free(self.prompt_cache_ttl);
         for (self.settings_env.items) |pair| {
             allocator.free(pair.name);
             allocator.free(pair.value);
         }
         self.settings_env.deinit();
+        for (self.model_overrides.items) |entry| {
+            allocator.free(entry.model_id);
+            allocator.free(entry.provider_model_id);
+        }
+        self.model_overrides.deinit();
     }
 
     /// Upsert a settings-sourced env var (settings-02). A later config layer
@@ -771,6 +798,36 @@ pub const Config = struct {
         const value_copy = try allocator.dupe(u8, value);
         errdefer allocator.free(value_copy);
         try self.settings_env.append(.{ .name = name_copy, .value = value_copy });
+    }
+
+    /// Upsert one `modelOverrides` entry. A later (higher-precedence) settings
+    /// layer naming a model id already in the map replaces that id's target in
+    /// place, so the two layers merge per key the way every other object-valued
+    /// settings key does rather than one file's map hiding the other's. Both
+    /// slices are duped into `Config`'s allocator. OOM-safe ordering on
+    /// replace: the new value is duped before the old one is freed, so a
+    /// failure leaves the existing entry intact.
+    pub fn upsertModelOverride(
+        self: *Config,
+        allocator: std.mem.Allocator,
+        model_id: []const u8,
+        provider_model_id: []const u8,
+    ) !void {
+        for (self.model_overrides.items) |*entry| {
+            if (!std.mem.eql(u8, entry.model_id, model_id)) continue;
+            const next = try allocator.dupe(u8, provider_model_id);
+            allocator.free(entry.provider_model_id);
+            entry.provider_model_id = next;
+            return;
+        }
+        const id_copy = try allocator.dupe(u8, model_id);
+        errdefer allocator.free(id_copy);
+        const target_copy = try allocator.dupe(u8, provider_model_id);
+        errdefer allocator.free(target_copy);
+        try self.model_overrides.append(.{
+            .model_id = id_copy,
+            .provider_model_id = target_copy,
+        });
     }
 
     /// Look up a settings-sourced env var value by name. Returns null when
@@ -1118,6 +1175,22 @@ pub const Config = struct {
                         try buf.appendSlice(allocator, pair.name);
                         try buf.append(allocator, '=');
                         try buf.appendSlice(allocator, pair.value);
+                    }
+                    return try buf.toOwnedSlice(allocator);
+                } else if (ftype == ModelOverrideList) {
+                    // `modelOverrides`: render as a comma-joined
+                    // `<model id> -> <provider id>` list, or "(empty)" when
+                    // none, so `/config` shows which routing is in force
+                    // rather than a pointer.
+                    const list = @field(self, fname);
+                    if (list.items.len == 0) return try allocator.dupe(u8, "(empty)");
+                    var buf: std.ArrayListUnmanaged(u8) = .empty;
+                    defer buf.deinit(allocator);
+                    for (list.items, 0..) |entry, i| {
+                        if (i != 0) try buf.appendSlice(allocator, ", ");
+                        try buf.appendSlice(allocator, entry.model_id);
+                        try buf.appendSlice(allocator, " -> ");
+                        try buf.appendSlice(allocator, entry.provider_model_id);
                     }
                     return try buf.toOwnedSlice(allocator);
                 } else {

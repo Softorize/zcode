@@ -3507,6 +3507,16 @@ fn printResolvedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Conf
     try writer.print("local_base_url = \"{s}\"\n", .{cfg.local_base_url});
     try writer.print("provider_timeout_ms = {d}\n", .{cfg.provider_timeout_ms});
     try writer.print("provider_retry_count = {d}\n", .{cfg.provider_retry_count});
+    // The prompt-cache lifetime and the model map both decide what a request
+    // is BILLED as without changing anything the operator sees, so a resolved
+    // dump that omits them cannot answer "why is this charged here?".
+    try writer.print("prompt_cache_ttl = \"{s}\"\n", .{cfg.prompt_cache_ttl});
+    for (cfg.model_overrides.items) |entry| {
+        try writer.print(
+            "model_overrides.\"{s}\" = \"{s}\"\n",
+            .{ entry.model_id, entry.provider_model_id },
+        );
+    }
     try writer.print("approval_mode = \"{s}\"\n", .{cfg.approval_mode});
     try writer.print("sandbox = \"{s}\"\n", .{cfg.sandbox});
     try writer.print("model_context_window = {d}\n", .{cfg.model_context_window});
