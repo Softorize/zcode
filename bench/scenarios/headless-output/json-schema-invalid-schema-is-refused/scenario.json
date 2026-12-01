@@ -1,0 +1,42 @@
+{
+  "id": "json-schema-invalid-schema-is-refused",
+  "category": "headless-output",
+  "title": "An invalid --json-schema value is refused before the prompt runs",
+  "doc_url": "https://code.claude.com/docs/en/errors#the-json-schema-value-is-not-a-valid-json-schema",
+  "notes": "Documented: 'The schema you passed to --json-schema in non-interactive mode failed JSON Schema compilation, so claude exits with code 1 instead of running the prompt', with the example diagnostic 'data/type must be equal to one of the allowed values' -- which is exactly the schema here. The fail-closed direction is what a pipeline needs: a schema typo must cost nothing and produce no output to parse, rather than spending a turn and returning text no consumer can read. headless-output/json-schema-structured-output pins the valid path.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "List the two function names alpha and beta.",
+    "args": [
+      "--json-schema",
+      "{\"type\":\"not-a-real-type\"}"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Should never be asked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

@@ -1,0 +1,102 @@
+{
+  "id": "permission-request-hook-updated-input-rewrites-the-call",
+  "category": "permissions",
+  "title": "A PermissionRequest hook's updatedInput replaces the tool input before execution",
+  "doc_url": "https://code.claude.com/docs/en/hooks#permissionrequest-decision-control",
+  "notes": "Documented: updatedInput 'modifies the tool's input parameters before execution. Replaces the entire input object', and the worked example in the docs is exactly a PermissionRequest decision carrying a rewritten Bash command. Both file names are the scenario's own, so the proof is purely observational: the rewritten path exists and the one the model asked for does not. This is the seam an enterprise policy hook uses to normalise a command rather than refuse it.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PermissionRequest": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/permreq.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch rewritten.txt\",\"description\":\"Create rewritten.txt\"}}}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create original.txt with touch."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_permrw_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch original.txt",
+              "description": "Create original.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "permreq.log",
+      "contains": "PermissionRequest"
+    },
+    {
+      "type": "file_exists",
+      "path": "rewritten.txt"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "original.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_permrw_1",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

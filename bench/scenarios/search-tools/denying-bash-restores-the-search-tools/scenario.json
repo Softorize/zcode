@@ -1,0 +1,57 @@
+{
+  "id": "denying-bash-restores-the-search-tools",
+  "category": "search-tools",
+  "title": "Removing Bash with --disallowedTools brings back Glob and Grep",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#glob-tool-behavior",
+  "notes": "Documented: Glob and Grep come back when 'A permissions deny rule, the --disallowedTools flag, or --restricted removes Bash from the session.' The reason is the one an operator has to be able to rely on: with no shell there is no find or grep either, so a session that denies Bash and does not get the search tools back cannot look at the repository at all. Both directions are asserted in one request -- Bash gone, Glob and Grep present.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--disallowedTools",
+      "Bash"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "No shell here.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Glob",
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

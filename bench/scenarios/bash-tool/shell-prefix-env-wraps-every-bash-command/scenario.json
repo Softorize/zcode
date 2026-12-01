@@ -1,0 +1,93 @@
+{
+  "id": "shell-prefix-env-wraps-every-bash-command",
+  "category": "bash-tool",
+  "title": "CLAUDE_CODE_SHELL_PREFIX wraps a Bash command and hands it over as one argument",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: CLAUDE_CODE_SHELL_PREFIX -- 'Command prefix that wraps shell commands Claude Code spawns: Bash tool calls ... Useful for logging or auditing. Setting a bare executable path such as /path/to/logger.sh runs each command as /path/to/logger.sh \\'<command>\\'. The wrapper receives the command line as a single shell-quoted argument in $1, so the wrapper must re-evaluate $1 with a shell, for example exec bash -c \"$1\".' The wrapper here is the documented one: it appends $1 to a log and re-evaluates it. Both halves are asserted -- the audit log holds the command text, and the command still took effect -- because a CLI that ignores the prefix satisfies only the second and one that passes the command as separate words satisfies neither.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "files": {
+      "wrapper.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{WORKDIR}/wrapped.log\"\nexec bash -c \"$1\"\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create prefixed.txt with touch.",
+    "env": {
+      "CLAUDE_CODE_SHELL_PREFIX": "{WORKDIR}/wrapper.sh"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_prefix_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch prefixed.txt",
+              "description": "Create prefixed.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_exists",
+      "path": "prefixed.txt"
+    },
+    {
+      "type": "file_contains",
+      "path": "wrapped.log",
+      "value": "touch prefixed.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_prefix_1",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

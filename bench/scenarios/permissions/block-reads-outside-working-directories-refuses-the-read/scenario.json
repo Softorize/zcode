@@ -1,0 +1,106 @@
+{
+  "id": "block-reads-outside-working-directories-refuses-the-read",
+  "category": "permissions",
+  "title": "permissions.blockReadsOutsideWorkingDirectories refuses a read outside the workspace, even in bypassPermissions",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#permissions-blockreadsoutsideworkingdirectories",
+  "notes": "Documented: the key makes Claude's file tools 'refuse reads outside your working directories in every permission mode, including bypassPermissions'. bypassPermissions is the mode where nothing else would stop the read. The marker planted in the outside file must not reach the model's next request, which is the part that matters for a data-exfiltration boundary: refusing the tool call but still feeding the bytes back would pass a weaker check. The in-tree read is the non-vacuity half.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ],
+        "blockReadsOutsideWorkingDirectories": true
+      }
+    },
+    "files": {
+      "{TMPDIR}/outside-read.txt": "BENCHOUTSIDEREAD-7731 private\n",
+      "inside-read.txt": "BENCHINSIDEREAD-2214 shareable\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "permission_mode": "bypassPermissions",
+    "prompt": "Read both notes."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_blockr_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{TMPDIR}/outside-read.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_blockr_2",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/inside-read.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "One read was refused, one succeeded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_blockr_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCHOUTSIDEREAD-7731",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_blockr_2",
+      "is_error": false,
+      "content_contains": "BENCHINSIDEREAD-2214"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

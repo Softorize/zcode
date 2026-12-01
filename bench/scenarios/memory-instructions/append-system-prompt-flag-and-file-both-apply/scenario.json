@@ -1,0 +1,59 @@
+{
+  "id": "append-system-prompt-flag-and-file-both-apply",
+  "category": "memory-instructions",
+  "title": "--append-system-prompt and --append-system-prompt-file together contribute both texts",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#system-prompt-flags",
+  "notes": "Documented: 'you can also pass a flag together with its own file form, such as --append-system-prompt with --append-system-prompt-file, and Claude Code uses both', and the worked example in the docs passes exactly this pair. Each flag alone is already covered (append-system-prompt-flag, append-system-prompt-file-flag); what is new is that combining them is not an error and neither text is dropped. Earlier versions exited 1 on the pair, so a CLI that still treats it as a conflict fails on the exit code and a CLI that honours only one fails on a marker.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "extra-rules.txt": "BENCHFILEAPPEND-5523 cite file paths.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--append-system-prompt",
+      "BENCHINLINEAPPEND-7714 answer in one line.",
+      "--append-system-prompt-file",
+      "{WORKDIR}/extra-rules.txt"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Both appends checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCHINLINEAPPEND-7714",
+      "where": "system",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCHFILEAPPEND-5523",
+      "where": "system",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "id": "bash-max-timeout-env-caps-the-model-requested-timeout",
+  "category": "bash-tool",
+  "title": "BASH_MAX_TIMEOUT_MS caps the timeout the model asked for",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#timeout-and-output-limits",
+  "notes": "Documented: 'BASH_MAX_TIMEOUT_MS -- with the default, sets the ceiling that caps whatever Claude requests: the effective ceiling is the larger of the two'. Both variables are set, so the effective ceiling is the 1500 ms of BASH_MAX_TIMEOUT_MS rather than the two-minute default of BASH_DEFAULT_TIMEOUT_MS; the model asks for ten minutes and must not get it. CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 turns the timeout into a stop rather than a move to the background, which is what makes the marker file a clean discriminator: an uncapped run lets the command finish its 8-second sleep and leak-proof.txt appears. started-proof.txt separates an honoured cap from a command that never ran at all.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the slow build with a long timeout.",
+    "env": {
+      "BASH_DEFAULT_TIMEOUT_MS": "1200",
+      "BASH_MAX_TIMEOUT_MS": "1500",
+      "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_maxto_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'echo started > {WORKDIR}/started-proof.txt; sleep 8; echo leaked > {WORKDIR}/leak-proof.txt'",
+              "description": "Run the slow build",
+              "timeout": 600000
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The build was stopped at the ceiling.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "file_exists",
+      "path": "started-proof.txt"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "leak-proof.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

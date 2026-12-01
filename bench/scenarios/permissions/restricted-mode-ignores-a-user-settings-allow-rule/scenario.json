@@ -1,0 +1,77 @@
+{
+  "id": "restricted-mode-ignores-a-user-settings-allow-rule",
+  "category": "permissions",
+  "title": "--restricted loads no user settings, so a user-scope allow rule does not approve a write",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented: --restricted 'loads only managed settings and --settings'. A user-scope allow rule is exactly what an evaluation harness must not be able to smuggle in, so the fail-closed arm is that the Write stays refused although ~/.claude/settings.json allows it. tools/restricted-flag-removes-the-command-running-tools already pins that the file tools survive the flag, which is what makes this a permission result and not a missing tool. The sibling scenario restricted-mode-honours-an-allow-rule-from-the-settings-flag pins the other half, so neither can pass vacuously.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create user-allowed.txt.",
+    "args": [
+      "--restricted"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_restruser_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/user-allowed.txt",
+              "content": "allowed\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempt finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "file_not_exists",
+      "path": "user-allowed.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_restruser_1",
+      "is_error": true
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

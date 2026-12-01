@@ -756,6 +756,12 @@ def check_request_header(outcome, spec):
     if "contains" in spec and spec["contains"] not in str(value):
         return Failure(_label(spec),
                        "%s containing %r" % (spec["name"], spec["contains"]), value)
+    if "not_contains" in spec and spec["not_contains"] in str(value):
+        # The negative form a documented "stop sending this one" switch needs:
+        # the header itself still has to arrive -- the check above already
+        # failed if it did not -- while one named value must be gone from it.
+        return Failure(_label(spec),
+                       "%s NOT containing %r" % (spec["name"], spec["not_contains"]), value)
     return None
 
 

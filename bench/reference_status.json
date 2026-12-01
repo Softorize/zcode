@@ -14,6 +14,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "additional-directories-claude-md-env-loads-the-added-memory": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "additional-directories-setting-extends-file-access": {
       "category": "permissions",
       "status": "pass"
@@ -78,6 +82,10 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "append-system-prompt-flag-and-file-both-apply": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "ask-rule-outranks-an-allow-rule-in-an-unattended-run": {
       "category": "permissions",
       "status": "pass"
@@ -118,6 +126,10 @@
       "category": "bash-tool",
       "status": "pass"
     },
+    "bash-default-timeout-env-stops-a-command-with-no-timeout": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "bash-diff-exit1-is-not-an-error": {
       "category": "bash-tool",
       "status": "pass"
@@ -154,6 +166,10 @@
       "category": "bash-tool",
       "status": "pass"
     },
+    "bash-max-timeout-env-caps-the-model-requested-timeout": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "bash-nonzero-exit-is-error": {
       "category": "bash-tool",
       "status": "pass"
@@ -178,6 +194,14 @@
       "category": "permissions",
       "status": "pass"
     },
+    "block-reads-outside-working-directories-refuses-the-read": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "block-writes-outside-working-directories-refuses-the-write": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "bypass-permissions-mode-runs-bash": {
       "category": "permissions",
       "status": "pass"
@@ -188,6 +212,10 @@
     },
     "cache-control-on-message-history": {
       "category": "api-protocol",
+      "status": "pass"
+    },
+    "claude-env-file-exports-reach-every-bash-command": {
+      "category": "bash-tool",
       "status": "pass"
     },
     "claude-local-md-loads": {
@@ -274,6 +302,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "denying-bash-restores-the-search-tools": {
+      "category": "search-tools",
+      "status": "pass"
+    },
     "disable-all-hooks-setting-stops-a-blocking-hook": {
       "category": "settings-config",
       "status": "pass"
@@ -284,6 +316,14 @@
     },
     "disable-claude-mds-env-skips-the-memory-files": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "disable-interleaved-thinking-env-drops-the-beta-value": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-prompt-caching-env-removes-every-breakpoint": {
+      "category": "settings-config",
       "status": "pass"
     },
     "disable-slash-commands-does-not-expand-a-command": {
@@ -498,6 +538,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "json-schema-invalid-schema-is-refused": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "json-schema-structured-output": {
       "category": "headless-output",
       "status": "pass"
@@ -690,6 +734,14 @@
       "category": "permissions",
       "status": "pass"
     },
+    "permission-request-hook-allows-a-call-nobody-could-approve": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-request-hook-updated-input-rewrites-the-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "plan-mode-blocks-file-write": {
       "category": "permissions",
       "status": "pass"
@@ -830,6 +882,18 @@
       "category": "tools",
       "status": "pass"
     },
+    "restricted-mode-honours-an-allow-rule-from-the-settings-flag": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "restricted-mode-ignores-a-user-settings-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "restricted-mode-refuses-bypass-permissions": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "resume-missing-transcript-path-errors-cleanly": {
       "category": "sessions",
       "status": "pass"
@@ -868,6 +932,10 @@
     },
     "session-id-echoed-in-stream-json-events": {
       "category": "sessions",
+      "status": "pass"
+    },
+    "session-id-env-reaches-the-bash-subprocess": {
+      "category": "bash-tool",
       "status": "pass"
     },
     "session-id-flag-sets-reported-session-id": {
@@ -910,6 +978,18 @@
       "category": "hooks",
       "status": "pass"
     },
+    "setup-hook-json-output-is-discarded": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "setup-hook-maintenance-matcher-is-selected-by-the-flag": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "shell-prefix-env-wraps-every-bash-command": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "should-retry-header-false-stops": {
       "category": "api-protocol",
       "status": "pass"
@@ -938,12 +1018,20 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "skip-prompt-history-env-writes-no-transcript": {
+      "category": "sessions",
+      "status": "pass"
+    },
     "sonnet-alias-resolves-to-pinned-model-env": {
       "category": "settings-config",
       "status": "pass"
     },
     "stdin-piped-text-reaches-model": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "stop-hook-block-cap-ends-the-turn-anyway": {
+      "category": "hooks",
       "status": "pass"
     },
     "stop-hook-blocks-then-allows": {
@@ -984,6 +1072,14 @@
     },
     "subagentstop-hook-fires-when-a-subagent-finishes": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "subprocess-env-scrub-strips-credentials-from-a-bash-command": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "system-prompt-dynamic-boundary-line-is-removed": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "system-prompt-file-replaces": {

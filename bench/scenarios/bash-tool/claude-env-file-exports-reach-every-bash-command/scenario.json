@@ -1,0 +1,99 @@
+{
+  "id": "claude-env-file-exports-reach-every-bash-command",
+  "category": "bash-tool",
+  "title": "CLAUDE_ENV_FILE is sourced before each Bash command, so its exports are visible",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: CLAUDE_ENV_FILE -- 'Path to a shell script whose contents Claude Code runs before each Bash command in the same shell process, so exports in the file are visible to the command. Use to persist virtualenv or conda activation across commands.' Two commands run, and both must see the variable: 'before each' is the part a one-shot implementation would get wrong, and the tools-reference states plainly that an export in one command does not persist into the next, so only the env file can explain the second answer. The variable name and value are the scenario's own.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "files": {
+      "envfile.sh": "export BENCHENVVAR=BENCHENV-5521\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the activated variable twice.",
+    "env": {
+      "CLAUDE_ENV_FILE": "{WORKDIR}/envfile.sh"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_envfile_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf '%s' \"${BENCHENVVAR:-GONE}\" > first.txt",
+              "description": "Record the variable"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_envfile_2",
+            "name": "Bash",
+            "input": {
+              "command": "printf '%s' \"${BENCHENVVAR:-GONE}\" > second.txt",
+              "description": "Record the variable again"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded twice.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_equals",
+      "path": "first.txt",
+      "value": "BENCHENV-5521"
+    },
+    {
+      "type": "file_equals",
+      "path": "second.txt",
+      "value": "BENCHENV-5521"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

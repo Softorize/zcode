@@ -1,0 +1,78 @@
+{
+  "id": "session-id-env-reaches-the-bash-subprocess",
+  "category": "bash-tool",
+  "title": "CLAUDE_CODE_SESSION_ID is set in a Bash command's environment to the session's id",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: CLAUDE_CODE_SESSION_ID -- 'Set automatically to the current session ID in Bash and PowerShell tool subprocesses, hook command subprocesses, and stdio MCP server subprocesses ... Use to correlate scripts and external tools with the Claude Code session.' The session id is pinned with --session-id so the expected value is a constant this scenario chose rather than something read back out of the run, and the result envelope's session_id is asserted to be the same id, which ties the two halves together: a CLI that exports some other id fails the file assertion while still passing the envelope one.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the session id the shell was given.",
+    "args": [
+      "--session-id",
+      "3b9f1c7e-24d8-4a60-bb55-91e0d2f4a6c7"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sidenv_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf '%s' \"${CLAUDE_CODE_SESSION_ID:-GONE}\" > sid.txt",
+              "description": "Record the session id"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "equals": "3b9f1c7e-24d8-4a60-bb55-91e0d2f4a6c7"
+    },
+    {
+      "type": "file_equals",
+      "path": "sid.txt",
+      "value": "3b9f1c7e-24d8-4a60-bb55-91e0d2f4a6c7"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

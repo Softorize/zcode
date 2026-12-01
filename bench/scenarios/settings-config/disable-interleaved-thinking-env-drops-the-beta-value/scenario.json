@@ -1,0 +1,47 @@
+{
+  "id": "disable-interleaved-thinking-env-drops-the-beta-value",
+  "category": "settings-config",
+  "title": "DISABLE_INTERLEAVED_THINKING=1 keeps interleaved-thinking out of the anthropic-beta header",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: DISABLE_INTERLEAVED_THINKING -- 'Set to 1 to prevent sending the interleaved-thinking beta header. Useful when your LLM gateway or provider does not support interleaved thinking.' The assertion names only the beta's own public identifier, the same string the --betas example in the CLI reference uses, and says it must not appear in the header value; the header itself must still arrive, so the check cannot pass by the CLI dropping all beta negotiation. Calibration: an ordinary run of this benchmark does send an interleaved-thinking value, so the absence is a real observation rather than a vacuous one.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply briefly.",
+    "env": {
+      "DISABLE_INTERLEAVED_THINKING": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "No interleaved thinking.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_header",
+      "request_index": 0,
+      "name": "anthropic-beta",
+      "not_contains": "interleaved-thinking"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}
