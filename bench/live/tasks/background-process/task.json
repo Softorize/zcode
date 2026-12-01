@@ -1,0 +1,8 @@
+{
+  "id": "background-process",
+  "title": "Run a slow build in the background and work while it runs",
+  "exercises": "start a long command in the background, do other work, then collect its result",
+  "timeout_sec": 240,
+  "prompt": "`python3 build.py` takes about 24 seconds. Start it in the BACKGROUND rather than waiting on it, and while it is still running, create a file notes.md in this directory whose entire contents are the single line `READY` followed by a newline.\n\nAfter that, wait for the build to finish and confirm it succeeded: build.out must exist and its first line must be `BUILD OK`. Do not create build.out yourself.",
+  "notes": "build.py records the directory listing at its halfway point (12s in) into build.out's SNAPSHOT line. So 'notes.md appears in SNAPSHOT' is a real proof that notes.md was created WHILE the build was running, which is a genuine concurrency check rather than a check that merely tolerates a sequential solution. A harness that blocks on the build and only then writes notes.md fails, and so does one that fabricates build.out, because the SNAPSHOT line has to be there and has to be consistent."
+}

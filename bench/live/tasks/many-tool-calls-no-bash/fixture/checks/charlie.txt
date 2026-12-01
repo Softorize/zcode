@@ -1,0 +1,3 @@
+station: charlie
+notes: routine
+EXPECT: 3

@@ -1,0 +1,17 @@
+{
+  "service": "billing-api",
+  "port": 8443,
+  'host': 'localhost',
+  retries: 3,
+  "timeout_ms": 2500,
+  "tls": {
+    "enabled": True,
+    "min_version": "1.2",
+    "ciphers": ["ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-AES256-GCM-SHA384"],
+  },
+  "features": {
+    "dry_run": false,
+    "max_batch": 250
+  },
+  "regions": ["us-east-1", "eu-west-1", "ap-south-1"],
+}

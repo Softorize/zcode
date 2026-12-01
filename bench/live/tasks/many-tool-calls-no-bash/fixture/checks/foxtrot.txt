@@ -1,0 +1,3 @@
+station: foxtrot
+notes: routine
+EXPECT: 8

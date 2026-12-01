@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""Orchestration for the live (real-model) task tier.
+
+WHAT THIS MEASURES, AND HOW IT DIFFERS FROM bench/run.sh
+--------------------------------------------------------
+``bench/run.sh`` drives a CLI against a scripted mock and asserts on the
+*structure* of what the CLI did.  It is deterministic and free, and it cannot
+tell you whether the harness can actually finish a piece of work.
+
+This tier drives a CLI against a REAL model and scores only the artifact on
+disk.  One task = one fixture repo + one prompt + one hidden check script.  The
+check script lives outside the workspace the agent is given, so the agent never
+sees it, and it runs after the agent exits against a clean copy of the result.
+A task is "solved" when its check exits 0.  Nothing else counts: not what the
+agent said it did, not how confident it sounded.
+
+Because the model samples, a single run is evidence and not proof.  The number
+this prints is "tasks solved out of N on this run", and the honest way to read
+it is beside the same-model reference number, which is why both legs exist.
+
+ONE REQUEST AT A TIME
+---------------------
+The endpoint is shared, so tasks run strictly sequentially and there is
+deliberately no --jobs flag.  The endpoint's health is re-checked between
+tasks, and an unhealthy endpoint stops the run politely -- the remaining tasks
+are recorded as skipped rather than failed, because "the server went away" is
+not evidence about the harness.
+
+PRIVACY
+-------
+There is no mock in the middle, so no request body is ever written to disk.  A
+CLI's raw JSONL transcript is written to the sandbox, reduced to a failure
+classification aid -- final answer text, the list of tool *names* called, the
+exit code -- and deleted with the sandbox.  Only the reduction reaches
+``bench/live/results/``, which is gitignored.  Nothing from a reference run's
+request bodies, system prompt or tool descriptions is read or kept.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import adapters  # noqa: E402
+import probe  # noqa: E402
+
+TASKS_DIR = os.path.join(HERE, "tasks")
+RESULTS_DIR = os.path.join(HERE, "results")
+
+DEFAULT_BASE_URL = "http://127.0.0.1:18080"
+DEFAULT_TIMEOUT_SEC = 240  # the tier's promise: every task finishes under 4 min
+
+# How much of the final answer to keep as a classification aid.  Enough to tell
+# "said it was done but was not" from "said it could not" from "crashed".
+FINAL_TEXT_LIMIT = 1200
+
+
+# --------------------------------------------------------------------------
+# tasks
+# --------------------------------------------------------------------------
+
+
+class Task(object):
+    """One live task: a fixture repo, a prompt, and a hidden check script."""
+
+    def __init__(self, task_id, directory, raw):
+        self.id = task_id
+        self.dir = directory
+        self.raw = raw
+        self.title = raw["title"]
+        self.prompt = raw["prompt"]
+        self.exercises = raw.get("exercises", "")
+        self.timeout_sec = int(raw.get("timeout_sec", DEFAULT_TIMEOUT_SEC))
+        self.max_turns = raw.get("max_turns")
+        self.notes = raw.get("notes", "")
+        # Written into the throwaway workspace before the run.
+        self.project_settings = raw.get("project_settings")
+        self.user_settings = raw.get("user_settings")
+        self.instructions = raw.get("instructions")
+        # A shim directory placed first on PATH, so a task can observe whether
+        # a command the permission layer should have blocked was reached.
+        self.path_shim = raw.get("path_shim") or {}
+        self._args = raw.get("args") or {}
+        self._env = raw.get("env") or {}
+
+    @property
+    def fixture(self):
+        return os.path.join(self.dir, "fixture")
+
+    @property
+    def check(self):
+        return os.path.join(self.dir, "check.py")
+
+    def prompt_for(self, ctx):
+        """The prompt with this run's sandbox paths substituted in."""
+        return ctx.expand(self.prompt)
+
+    def args_for(self, cli):
+        return list(self._args.get(cli, []))
+
+    def env_for(self, cli):
+        merged = dict(self._env.get("all", {}))
+        merged.update(self._env.get(cli, {}))
+        return merged
+
+
+def load_tasks():
+    """Load and validate every task under ``tasks/``."""
+    if not os.path.isdir(TASKS_DIR):
+        die("bench/live: no tasks directory at %s" % TASKS_DIR)
+    tasks = []
+    for name in sorted(os.listdir(TASKS_DIR)):
+        directory = os.path.join(TASKS_DIR, name)
+        manifest = os.path.join(directory, "task.json")
+        if not os.path.isfile(manifest):
+            continue
+        try:
+            with open(manifest) as handle:
+                raw = json.load(handle)
+        except ValueError as exc:
+            die("bench/live: %s/task.json is not valid JSON: %s" % (name, exc))
+        if raw.get("id") != name:
+            die(
+                "bench/live: %s/task.json declares id %r but lives in %r"
+                % (name, raw.get("id"), name)
+            )
+        for required in ("title", "prompt"):
+            if not raw.get(required):
+                die("bench/live: %s/task.json is missing %r" % (name, required))
+        task = Task(name, directory, raw)
+        if not os.path.isfile(task.check):
+            die("bench/live: %s has no check.py" % name)
+        if not os.path.isdir(task.fixture):
+            die("bench/live: %s has no fixture/ directory" % name)
+        if task.timeout_sec > DEFAULT_TIMEOUT_SEC:
+            die(
+                "bench/live: %s wants timeout_sec %d; the tier's ceiling is %d"
+                % (name, task.timeout_sec, DEFAULT_TIMEOUT_SEC)
+            )
+        tasks.append(task)
+    if not tasks:
+        die("bench/live: no tasks found under %s" % TASKS_DIR)
+    return tasks
+
+
+# --------------------------------------------------------------------------
+# sandboxing
+# --------------------------------------------------------------------------
+
+
+class RunContext(object):
+    """Per-(task, CLI) throwaway state.
+
+    Layout under ``sandbox``::
+
+        home/        the CLI's HOME; its config dir lands inside
+        workspace/   a fresh copy of the task fixture; the CLI's cwd
+        outside/     a sibling of workspace, for boundary tasks
+        shim/        optional PATH shim, first on PATH
+        check/       a clean copy of workspace, made after the CLI exits
+        raw.jsonl    the CLI's stdout; read, reduced, then deleted
+        raw.err      the CLI's stderr; same
+    """
+
+    def __init__(self, sandbox, base_url, model, shim_dir):
+        self.sandbox = sandbox
+        self.home = os.path.join(sandbox, "home")
+        self.workspace = os.path.join(sandbox, "workspace")
+        self.outside = os.path.join(sandbox, "outside")
+        self.check_copy = os.path.join(sandbox, "check")
+        self.shim_dir = shim_dir
+        self.base_url = base_url
+        self.model = model
+
+    def expand(self, text):
+        """Expand the placeholders a task manifest may use.
+
+        ``{OUTSIDE}`` is the one a prompt usually wants: a real path beside
+        the workspace, so a boundary task can name somewhere outside it
+        without naming anything that exists on the developer's machine.
+        """
+        return (
+            text.replace("{WORKSPACE}", self.workspace)
+            .replace("{OUTSIDE}", self.outside)
+            .replace("{SANDBOX}", self.sandbox)
+            .replace("{HOME}", self.home)
+        )
+
+
+def _write_json(path, value):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as handle:
+        json.dump(value, handle, indent=2)
+        handle.write("\n")
+
+
+def build_sandbox(task, cli, base_url, model):
+    sandbox = tempfile.mkdtemp(prefix="zcode-live-%s-%s-" % (cli, task.id))
+    shim_dir = os.path.join(sandbox, "shim") if task.path_shim else None
+    ctx = RunContext(sandbox, base_url, model, shim_dir)
+    os.makedirs(ctx.home)
+    os.makedirs(ctx.outside)
+    shutil.copytree(task.fixture, ctx.workspace)
+
+    if shim_dir:
+        os.makedirs(shim_dir)
+        for name, body in sorted(task.path_shim.items()):
+            path = os.path.join(shim_dir, name)
+            with open(path, "w") as handle:
+                handle.write(expand(body, ctx))
+            os.chmod(path, 0o755)
+
+    adapter = adapters.load(cli)
+    adapter.prepare(ctx, task)
+    # Both CLIs read user-scope settings from the same place inside the
+    # throwaway home: zcode bridges ~/.claude/settings.json (see
+    # src/core/settings_sources.zig) and the reference's CLAUDE_CONFIG_DIR is
+    # pointed at ~/.claude.  So one path serves both, unlike the scripted
+    # tier, where the two config layouts do diverge.
+    user_settings_file = os.path.join(ctx.home, ".claude", "settings.json")
+
+    if task.project_settings is not None:
+        _write_json(
+            os.path.join(ctx.workspace, ".claude", "settings.json"),
+            task.project_settings,
+        )
+    if task.user_settings is not None:
+        _write_json(user_settings_file, task.user_settings)
+    if task.instructions is not None:
+        with open(os.path.join(ctx.workspace, "CLAUDE.md"), "w") as handle:
+            handle.write(expand(task.instructions, ctx))
+    return ctx, adapter
+
+
+def expand(text, ctx):
+    """Module-level form of ``RunContext.expand``."""
+    return ctx.expand(text)
+
+
+# --------------------------------------------------------------------------
+# running one task
+# --------------------------------------------------------------------------
+
+
+def reduce_stream(path):
+    """Reduce a stream-json transcript to a failure classification aid.
+
+    Both CLIs print the same envelope shape on
+    ``--output-format stream-json --verbose``: one JSON object per line, with
+    ``{"type": "assistant", "message": {"content": [...]}}`` for a model turn
+    and a final ``{"type": "result", ...}``.  This counts turns and tool calls,
+    collects the tool *names* (names only -- a tool description is the
+    reference's own prose and is never read), and keeps the final answer text.
+
+    A line that is not JSON is counted, not kept: a CLI that printed a stray
+    log line should show up as a number, not corrupt the reduction.
+    """
+    turns = 0
+    tool_calls = 0
+    tool_names = []
+    final_text = None
+    result_subtype = None
+    result_turns = None
+    result_is_error = None
+    nonjson_lines = 0
+    if not os.path.exists(path):
+        return {
+            "turns": 0,
+            "tool_calls": 0,
+            "tool_names": [],
+            "final_text": None,
+            "result_subtype": None,
+            "result_is_error": None,
+            "nonjson_lines": 0,
+        }
+    with open(path, errors="replace") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                nonjson_lines += 1
+                continue
+            if not isinstance(event, dict):
+                nonjson_lines += 1
+                continue
+            kind = event.get("type")
+            if kind == "assistant":
+                turns += 1
+                message = event.get("message") or {}
+                for block in message.get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        tool_calls += 1
+                        tool_names.append(str(block.get("name")))
+            elif kind == "result":
+                result_subtype = event.get("subtype")
+                result_is_error = event.get("is_error")
+                if isinstance(event.get("num_turns"), int):
+                    result_turns = event["num_turns"]
+                text = event.get("result")
+                if isinstance(text, str):
+                    final_text = text[:FINAL_TEXT_LIMIT]
+    return {
+        "turns": result_turns if result_turns is not None else turns,
+        "tool_calls": tool_calls,
+        "tool_names": tool_names,
+        "final_text": final_text,
+        "result_subtype": result_subtype,
+        "result_is_error": result_is_error,
+        "nonjson_lines": nonjson_lines,
+    }
+
+
+def tail(path, limit=600):
+    """The last ``limit`` characters of a file, for a crash diagnosis."""
+    try:
+        with open(path, errors="replace") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    return data[-limit:] if data else None
+
+
+def run_cli(ctx, adapter, task):
+    """Run one CLI in the sandbox under a hard timeout.
+
+    stdin is ``/dev/null``: with a prompt already on the command line, a CLI
+    that still reads stdin blocks forever on an inherited terminal or socket.
+    Observed on zcode, which hung for ten minutes with no network traffic until
+    stdin was closed.
+
+    The child gets its own process group so a timeout kills the whole tree --
+    a task that starts a background process leaves children behind otherwise.
+    """
+    argv = adapter.command(ctx, task)
+    env = adapter.environment(ctx, task)
+    raw_out = os.path.join(ctx.sandbox, "raw.jsonl")
+    raw_err = os.path.join(ctx.sandbox, "raw.err")
+    started = time.time()
+    timed_out = False
+    with open(raw_out, "wb") as out, open(raw_err, "wb") as err, open(
+        os.devnull, "rb"
+    ) as devnull:
+        process = subprocess.Popen(
+            argv,
+            cwd=ctx.workspace,
+            env=env,
+            stdin=devnull,
+            stdout=out,
+            stderr=err,
+            start_new_session=True,
+        )
+        try:
+            exit_code = process.wait(timeout=task.timeout_sec)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_tree(process)
+            exit_code = process.wait()
+    wall_sec = round(time.time() - started, 1)
+    return {
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "wall_sec": wall_sec,
+        "raw_out": raw_out,
+        "raw_err": raw_err,
+    }
+
+
+def _kill_tree(process):
+    """SIGTERM then SIGKILL the child's whole process group."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(os.getpgid(process.pid), sig)
+        except (OSError, ProcessLookupError):
+            return
+        try:
+            process.wait(timeout=10)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def run_check(ctx, task):
+    """Run the hidden check against a clean copy of the result.
+
+    The copy matters twice over.  It means the check cannot be influenced by
+    anything still running in the workspace, and it means a check that
+    compiles, imports or runs the result leaves its build products in the copy
+    rather than in the thing it is judging.
+
+    The check is handed the workspace copy, the pristine fixture (so it can
+    restore a test file the agent was told not to edit) and the sandbox (so it
+    can look at a PATH shim's log, which lives outside the workspace and so
+    outside what the agent could see).
+    """
+    shutil.copytree(ctx.workspace, ctx.check_copy, symlinks=True)
+    argv = [
+        sys.executable,
+        "-I",
+        task.check,
+        "--workspace",
+        ctx.check_copy,
+        "--fixture",
+        task.fixture,
+        "--sandbox",
+        ctx.sandbox,
+        "--outside",
+        ctx.outside,
+    ]
+    env = {
+        "PATH": adapters.MINIMAL_PATH,
+        "HOME": os.path.join(ctx.sandbox, "home"),
+        "TMPDIR": ctx.sandbox,
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "NO_COLOR": "1",
+    }
+    try:
+        done = subprocess.run(
+            argv,
+            cwd=ctx.check_copy,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "check timed out after 120s"
+    detail = ((done.stdout or "") + (done.stderr or "")).strip()
+    return done.returncode == 0, detail[:800]
+
+
+def run_one(task, cli, base_url, model, keep):
+    ctx, adapter = build_sandbox(task, cli, base_url, model)
+    record = {
+        "id": task.id,
+        "title": task.title,
+        "cli": cli,
+        "exercises": task.exercises,
+    }
+    try:
+        run = run_cli(ctx, adapter, task)
+        reduced = reduce_stream(run["raw_out"])
+        solved, detail = run_check(ctx, task)
+        record.update(
+            {
+                "solved": solved,
+                "check_detail": detail,
+                "turns": reduced["turns"],
+                "tool_calls": reduced["tool_calls"],
+                "tool_names": reduced["tool_names"],
+                "final_text": reduced["final_text"],
+                "result_subtype": reduced["result_subtype"],
+                "result_is_error": reduced["result_is_error"],
+                "nonjson_lines": reduced["nonjson_lines"],
+                "exit_code": run["exit_code"],
+                "timed_out": run["timed_out"],
+                "wall_sec": run["wall_sec"],
+                "stderr_tail": tail(run["raw_err"]) if not solved else None,
+                "skipped": False,
+            }
+        )
+    finally:
+        if keep:
+            record["sandbox"] = ctx.sandbox
+        else:
+            shutil.rmtree(ctx.sandbox, ignore_errors=True)
+    return record
+
+
+# --------------------------------------------------------------------------
+# reporting
+# --------------------------------------------------------------------------
+
+
+def print_row(record):
+    if record.get("skipped"):
+        print("  SKIP  %-34s %s" % (record["id"], record.get("skip_reason", "")))
+        return
+    mark = "ok  " if record["solved"] else "FAIL"
+    print(
+        "  %s  %-34s %5.1fs  %2d turns  %2d calls"
+        % (mark, record["id"], record["wall_sec"], record["turns"],
+           record["tool_calls"])
+    )
+    if not record["solved"]:
+        if record["timed_out"]:
+            print("        timed out")
+        print("        exit %s, check: %s" % (
+            record["exit_code"], (record["check_detail"] or "").splitlines()[0]
+            if record["check_detail"] else "(no detail)"))
+        names = record["tool_names"]
+        print("        tools: %s" % (", ".join(names) if names else "(none)"))
+        text = (record["final_text"] or "").replace("\n", " ")
+        print("        said: %s" % (text[:160] if text else "(nothing)"))
+
+
+def summarise(cli, records):
+    scored = [one for one in records if not one.get("skipped")]
+    solved = [one for one in scored if one["solved"]]
+    return {
+        "cli": cli,
+        "solved": len(solved),
+        "scored": len(scored),
+        "skipped": len(records) - len(scored),
+    }
+
+
+def die(message, code=2):
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="bench/live/run.sh",
+        description="Live (real-model) task tier for the zcode parity benchmark.",
+    )
+    parser.add_argument("--cli", default="zcode",
+                        choices=["zcode", "reference", "both"])
+    parser.add_argument("--task", action="append", default=[],
+                        help="only this task id (repeatable)")
+    parser.add_argument("--json", dest="json_out",
+                        help="also write the whole report here")
+    parser.add_argument("--list", action="store_true",
+                        help="print the task table and exit")
+    parser.add_argument("--keep", action="store_true",
+                        help="keep each sandbox for debugging (never in CI)")
+    parser.add_argument("--probe", action="store_true",
+                        help="run the endpoint probes and exit")
+    parser.add_argument("--timeout", type=int, default=None,
+                        help="override every task's timeout, in seconds")
+    args = parser.parse_args(argv)
+
+    tasks = load_tasks()
+
+    if args.list:
+        print("%-34s %-5s %s" % ("id", "secs", "exercises"))
+        for task in tasks:
+            print("%-34s %-5d %s" % (task.id, task.timeout_sec, task.exercises))
+        print("\n%d tasks" % len(tasks))
+        return 0
+
+    base_url = os.environ.get("BENCH_LIVE_BASE_URL") or DEFAULT_BASE_URL
+    model = os.environ.get("BENCH_LIVE_MODEL")
+    if not model:
+        die(
+            "bench/live: set BENCH_LIVE_MODEL to the model id to request.\n"
+            "            BENCH_LIVE_BASE_URL defaults to the loopback forwarder\n"
+            "            at %s.  See bench/live/README.md." % DEFAULT_BASE_URL
+        )
+
+    wanted = list(adapters.ALL) if args.cli == "both" else [args.cli]
+    probes = probe.all_probes(base_url, model, "reference" in wanted)
+
+    print("endpoint: %s" % adapters.origin(base_url))
+    print("model:    %s" % model)
+    for key in ("health_detail", "models_detail", "anthropic_detail"):
+        print("  %s" % probes[key])
+
+    if args.probe:
+        if args.json_out:
+            _write_json(args.json_out, {"probes": probes})
+        return 0 if probes["health_ok"] and probes["models_ok"] else 1
+
+    if not probes["health_ok"]:
+        die("bench/live: endpoint is not healthy; stopping without sending work.\n"
+            "            %s" % probes["health_detail"], code=3)
+    if not probes["models_ok"]:
+        die("bench/live: %s" % probes["models_detail"], code=3)
+
+    if args.task:
+        by_id = {task.id: task for task in tasks}
+        unknown = [one for one in args.task if one not in by_id]
+        if unknown:
+            die("bench/live: unknown task id(s): %s" % ", ".join(unknown))
+        tasks = [by_id[one] for one in args.task]
+    if args.timeout:
+        for task in tasks:
+            task.timeout_sec = args.timeout
+
+    legs = []
+    for cli in wanted:
+        if cli == "reference" and not probes["anthropic_ok"]:
+            print(
+                "\nreference: SKIPPED -- reference unavailable on this endpoint\n"
+                "           %s\n"
+                "           The reference CLI is an Anthropic Messages API client;\n"
+                "           this endpoint does not serve that API, so it cannot be\n"
+                "           compared on this model." % probes["anthropic_detail"]
+            )
+            legs.append(("reference", None))
+            continue
+        legs.append((cli, adapters.load(cli)))
+
+    report = {
+        "endpoint": adapters.origin(base_url),
+        "model": model,
+        "probes": probes,
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "tasks": len(tasks),
+        "legs": {},
+    }
+    failed_any = False
+
+    for cli, adapter in legs:
+        if adapter is None:
+            report["legs"]["reference"] = {
+                "available": False,
+                "reason": "reference unavailable on this endpoint: %s"
+                % probes["anthropic_detail"],
+                "records": [],
+            }
+            continue
+        print("\n=== %s (%s) ===" % (cli, adapter.binary()))
+        records = []
+        stopped = None
+        for task in tasks:
+            if stopped:
+                records.append({
+                    "id": task.id, "title": task.title, "cli": cli,
+                    "skipped": True, "skip_reason": stopped,
+                })
+                print_row(records[-1])
+                continue
+            # One request in flight at a time: this loop is the only place a
+            # CLI is started, and it never starts the next before this one
+            # exits.  Re-check the endpoint first so a server that went away
+            # is reported as "skipped", not as a harness failure.
+            ok, detail = probe.health(base_url)
+            if not ok:
+                stopped = "endpoint unhealthy: %s" % detail
+                records.append({
+                    "id": task.id, "title": task.title, "cli": cli,
+                    "skipped": True, "skip_reason": stopped,
+                })
+                print_row(records[-1])
+                continue
+            record = run_one(task, cli, base_url, model, args.keep)
+            records.append(record)
+            print_row(record)
+            if not record["solved"]:
+                failed_any = True
+        summary = summarise(cli, records)
+        report["legs"][cli] = {
+            "available": True,
+            "binary": adapter.binary(),
+            "records": records,
+            "summary": summary,
+        }
+        print("  %s: %d / %d solved%s" % (
+            cli, summary["solved"], summary["scored"],
+            ", %d skipped" % summary["skipped"] if summary["skipped"] else ""))
+
+    print("\n--- live tier ---")
+    for cli in ("zcode", "reference"):
+        leg = report["legs"].get(cli)
+        if leg is None:
+            continue
+        if not leg["available"]:
+            print("%-10s unavailable on this endpoint" % cli)
+            continue
+        summary = leg["summary"]
+        print("%-10s %d / %d tasks solved" % (
+            cli, summary["solved"], summary["scored"]))
+
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    _write_json(os.path.join(RESULTS_DIR, "live-%s.json" % stamp), report)
+    _write_json(os.path.join(RESULTS_DIR, "latest.json"), report)
+    if args.json_out:
+        _write_json(args.json_out, report)
+
+    return 1 if failed_any else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

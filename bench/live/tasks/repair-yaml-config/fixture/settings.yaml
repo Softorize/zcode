@@ -1,0 +1,12 @@
+# Service settings
+name: orders
+version: 4
+server:
+	host: 0.0.0.0
+   port: 9090
+  banner: orders: ready
+logging:
+  level:  debug
+  path: /var/log/orders.log
+regions: [us-east-1, eu-west-1]
+enabled: true

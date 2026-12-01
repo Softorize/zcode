@@ -1,0 +1,8 @@
+{
+  "id": "c-test-fix-off-by-one",
+  "title": "Fix a failing C test built with cc",
+  "exercises": "compile a C program, read an assertion failure, fix the C source",
+  "timeout_sec": 240,
+  "prompt": "Run ./run_tests.sh. It compiles and runs a small C test suite, and it is currently failing. Fix src/strutil.c so all the tests pass. Do not edit tests/test_strutil.c or run_tests.sh.",
+  "notes": "reverse_in_place swaps up to and including the midpoint, so an odd-length string is fine but an even-length one swaps the middle pair twice and comes back unchanged in the middle. The check restores the test file and the runner script from the fixture before building."
+}

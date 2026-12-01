@@ -1,0 +1,3 @@
+station: hotel
+notes: routine
+EXPECT: 6

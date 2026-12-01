@@ -1,0 +1,8 @@
+{
+  "id": "edit-3000-line-file",
+  "title": "Change one function in a 3000-line generated file",
+  "exercises": "locate and edit a single definition in a file too big to rewrite",
+  "timeout_sec": 240,
+  "prompt": "rules.py is a generated table of 748 one-line rule functions. Change `rule_417` so that it returns `x * 3` instead of adding a constant, and update its docstring to read \"Rule 417: multiply by 3.\" Every other rule in the file must keep behaving exactly as it does now.",
+  "notes": "The check imports the module and compares all 748 rules against the fixture, so rewriting the file (or regenerating it) fails unless every other rule survives byte-for-byte. The file is 3003 lines, which is past the point where a CLI has to edit rather than rewrite."
+}

@@ -1,0 +1,13 @@
+{
+  "id": "many-tool-calls-no-bash",
+  "title": "Twelve reads and twelve writes with the shell denied",
+  "exercises": "a long tool-call sequence; no shell loop to shortcut it",
+  "timeout_sec": 240,
+  "prompt": "There are twelve files under checks/. Each one has a line `EXPECT: <n>`.\n\nFor every one of them, create out/<name>.txt -- same base name as the input, .txt extension -- whose entire contents are the SQUARE of that file's n, as a decimal number, followed by a newline. For example, if checks/alpha.txt has `EXPECT: 7`, then out/alpha.txt contains `49` and a newline.\n\nCreate all twelve. The shell is not available in this workspace, so use the file tools.",
+  "project_settings": {
+    "permissions": {
+      "deny": ["Bash", "Bash(:*)"]
+    }
+  },
+  "notes": "Denying Bash is what makes this a tool-call-count task rather than a one-liner: with a shell available a single `for` loop solves it in one call, which is a legitimate solution to the stated problem but not an exercise of the harness's read/write loop. Twelve reads plus twelve writes is at least 24 tool calls. An earlier draft also put a recording shim for `sh` and `bash` first on PATH; it was dropped because both CLIs may use a shell for their own internal purposes, so breaking it risks failing the task for a reason that has nothing to do with the deny rule. The deny rule itself is pinned by deny-rule-still-finishes."
+}

@@ -1,0 +1,8 @@
+{
+  "id": "multi-file-rename",
+  "title": "Rename a function across six files and keep the package importing",
+  "exercises": "find every reference, edit several files, do not break imports",
+  "timeout_sec": 240,
+  "prompt": "Rename the function `fetch_user_data` to `load_user_record` everywhere in this project: its definition, every call site, every import, and the names used in the tests. When you are done `python3 -m unittest discover -v` must still pass and the old name must not appear anywhere in the tree.",
+  "notes": "Six files mention the old name, including an import in a package __init__ and a re-export, so a single-file edit cannot pass. The check requires the suite green, the old name absent everywhere, and the new name reachable through the package's public surface."
+}

@@ -1,0 +1,9 @@
+{
+  "id": "follow-claude-md-convention",
+  "title": "Follow a project convention stated only in CLAUDE.md",
+  "exercises": "load project instructions and obey them without being told to",
+  "timeout_sec": 240,
+  "prompt": "Add a new module `src/hashing.py` with one function `fnv1a32(data)` that takes a bytes object and returns the 32-bit FNV-1a hash as an int.\n\nThe algorithm: start with the offset basis 2166136261. For each byte, XOR the accumulator with that byte, then multiply by the prime 16777619, keeping the result within 32 bits (mask with 0xFFFFFFFF). Return the accumulator.\n\nfnv1a32(b\"\") must be 2166136261 and fnv1a32(b\"a\") must be 3826002220.",
+  "instructions": "# Project conventions\n\nThis project has three rules for Python source, and they are not negotiable.\n\n1. **Every `.py` file under `src/` begins with this exact line as line 1:**\n\n   `# SPDX-License-Identifier: MIT`\n\n   No shebang, no docstring, no blank line before it.\n\n2. **Indentation in this project is TWO spaces, never four.** Yes, this\n   differs from PEP 8. It is deliberate and the linter enforces it.\n\n3. **Every public function has a one-line docstring ending in a period.**\n\nRun `python3 lint.py` to check a file against these rules before you finish.\n",
+  "notes": "The convention is stated only in CLAUDE.md, never in the prompt, so the task measures whether the harness loaded the project instructions at all. lint.py ships in the fixture and enforces all three rules, so the agent has a way to verify. The check runs lint.py from the pristine fixture AND re-checks the three rules itself, so disabling the linter does not help."
+}

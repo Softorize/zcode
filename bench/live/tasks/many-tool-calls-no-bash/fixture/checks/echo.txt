@@ -1,0 +1,3 @@
+station: echo
+notes: routine
+EXPECT: 25
