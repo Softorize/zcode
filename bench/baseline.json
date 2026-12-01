@@ -16,6 +16,7 @@
     "api-retry-event-announces-the-retry",
     "api-retry-event-announces-the-retry-while-streaming",
     "apikeyhelper-command-supplies-the-credential",
+    "append-subagent-system-prompt-reaches-the-subagent",
     "append-system-prompt-file-flag",
     "append-system-prompt-flag",
     "ask-rule-outranks-an-allow-rule-in-an-unattended-run",
@@ -228,6 +229,10 @@
     "stream-json-init-event-first",
     "stream-json-result-event-last",
     "stream-json-tool-events",
+    "subagent-model-env-sets-the-subagent-model",
+    "subagent-spawn-depth-one-refuses-nesting",
+    "subagentstart-additional-context-reaches-the-subagent",
+    "subagentstart-hook-fires-when-a-subagent-starts",
     "subagentstop-hook-fires-when-a-subagent-finishes",
     "system-prompt-file-replaces",
     "system-prompt-replaces-default",
@@ -255,5 +260,5 @@
     "write-overwrites-whole-file",
     "write-unread-file-refused"
   ],
-  "updated_at": "2026-12-01T07:34:28Z"
+  "updated_at": "2026-12-01T08:59:25Z"
 }

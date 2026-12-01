@@ -121,6 +121,14 @@ pub const HookContext = struct {
     permission_mode: []const u8 = "",
     agent_id: []const u8 = "",
     prompt_id: []const u8 = "",
+    /// The agent's resolved frontmatter `name` -- "Agent name (for example,
+    /// `"Explore"` or `"security-reviewer"`). Present when the session uses
+    /// `--agent` or the hook fires inside a subagent." It is also the field a
+    /// `SubagentStart` matcher selects on, which the docs are explicit about:
+    /// "For custom subagents, this is the name field from the agent's
+    /// frontmatter, not the filename." Empty when no agent is active, which
+    /// `hook_io.writeBaseFields` treats as "omit the key".
+    agent_type: []const u8 = "",
     // hooks-permissions-09: per-event tool extensions. `tool_use_id` is
     // documented on every tool-shaped event (pre/post/post-failure/
     // permission-request/permission-denied); `duration_ms` on
@@ -232,6 +240,16 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         .file_changed => ctx.file_path,
         // hooks-permissions-02 (corrected): StopFailure matches `error`.
         .stop_failure => ctx.error_message,
+        // Both subagent lifecycle events match the agent TYPE: the
+        // documented matcher values are "`general-purpose`, `Explore`,
+        // `Plan`, custom agent names, or plugin-scoped names", and "For
+        // custom subagents, this is the name field from the agent's
+        // frontmatter, not the filename". With no arm here they fell to
+        // `else => ""`, which `matchesField` reads as "match unless the
+        // matcher is a concrete value" -- so every
+        // `"matcher": "<agent-name>"` subagent hook selected nothing and
+        // silently never ran.
+        .subagent_start, .subagent_stop => ctx.agent_type,
         else => "",
     };
 }
@@ -246,6 +264,7 @@ fn baseFieldsFor(ctx: HookContext) hook_io.HookBaseFields {
         .permission_mode = ctx.permission_mode,
         .agent_id = ctx.agent_id,
         .prompt_id = ctx.prompt_id,
+        .agent_type = ctx.agent_type,
     };
 }
 
@@ -3757,6 +3776,67 @@ test "hooks-permissions-03: TeammateIdle carries teammate_name/team_name" {
     defer parsed.deinit();
     try testing.expectEqualStrings("worker", parsed.value.object.get("teammate_name").?.string);
     try testing.expectEqualStrings("alpha", parsed.value.object.get("team_name").?.string);
+}
+
+test "SubagentStart/SubagentStop select on agent_type and carry it on the payload" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "subagent_start.json" });
+    defer alloc.free(sentinel);
+    // A concrete-value matcher: documented as "the name field from the
+    // agent's frontmatter, not the filename".
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"SubagentStart":[{{"matcher":"doc-writer","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}],"SubagentStop":[{{"matcher":"doc-writer","hooks":[{{"type":"command","command":"true"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    var result = try runEvent(alloc, .{
+        .event = .subagent_start,
+        .cwd = cwd,
+        .agent_id = "agent_7c",
+        .agent_type = "doc-writer",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("SubagentStart", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("doc-writer", parsed.value.object.get("agent_type").?.string);
+    try testing.expectEqualStrings("agent_7c", parsed.value.object.get("agent_id").?.string);
+
+    // A different agent type must NOT select it. Before `agent_type` existed
+    // the event had no discriminator, so a concrete matcher matched nothing
+    // at all -- and the inverse bug (matching everything) is just as wrong.
+    var other = try runEvent(alloc, .{
+        .event = .subagent_start,
+        .cwd = cwd,
+        .agent_id = "agent_7d",
+        .agent_type = "test-runner",
+    });
+    defer other.deinit(alloc);
+    try testing.expect(!other.ran);
+
+    // SubagentStop matches on the same field ("same values as
+    // SubagentStart").
+    var stop_hit = try runEvent(alloc, .{ .event = .subagent_stop, .cwd = cwd, .agent_type = "doc-writer" });
+    defer stop_hit.deinit(alloc);
+    try testing.expect(stop_hit.ran);
+    var stop_miss = try runEvent(alloc, .{ .event = .subagent_stop, .cwd = cwd, .agent_type = "test-runner" });
+    defer stop_miss.deinit(alloc);
+    try testing.expect(!stop_miss.ran);
 }
 
 test "hooks-permissions-02 (corrected): StopFailure carries error/error_details/last_assistant_message and matches on error" {

@@ -1047,6 +1047,7 @@ fn isRestrictedWorkspaceKey(key: []const u8) bool {
         "local_base_url",
         "default_provider",
         "append_system_prompt",
+        "append_subagent_system_prompt",
         "auto_memory_directory",
         "default_mode",
         "skip_dangerous_mode_permission_prompt",
@@ -1891,6 +1892,8 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         try cfg.setOwnedString(allocator, &cfg.output_style, value);
     } else if (std.mem.eql(u8, key, "append_system_prompt")) {
         try cfg.setOwnedString(allocator, &cfg.append_system_prompt, value);
+    } else if (std.mem.eql(u8, key, "append_subagent_system_prompt")) {
+        try cfg.setOwnedString(allocator, &cfg.append_subagent_system_prompt, value);
     } else if (std.mem.eql(u8, key, "max_history_turns")) {
         cfg.max_history_turns = try parseConfigInt(usize, key, value);
     } else if (std.mem.eql(u8, key, "max_tool_rounds")) {
@@ -2226,6 +2229,13 @@ fn applyCliOverrides(allocator: std.mem.Allocator, cfg: *Config, opts: *const cl
         //   zcode run --append-system-prompt "Follow TDD" "fix bug"
         //   zcode run --append-system-prompt-file style.md "refactor"
         try cfg.setOwnedString(allocator, &cfg.append_system_prompt, v);
+    }
+    if (opts.append_subagent_system_prompt) |v| {
+        // Subagent-scoped sibling of the pair above. It lands in its own
+        // field, never in `append_system_prompt`, because the documented
+        // scope is "every subagent's system prompt" and explicitly not the
+        // main conversation's.
+        try cfg.setOwnedString(allocator, &cfg.append_subagent_system_prompt, v);
     }
     if (opts.transcript_max_lines) |v| {
         cfg.ui_transcript_max_lines = v;

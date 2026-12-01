@@ -121,6 +121,8 @@ pub const entries = [_]EnvEntry{
     .{ .name = "CLAUDE_CODE_DISABLE_THINKING", .category = .zcode_config, .description = "Truthy: omit the thinking parameter from every request; compatibility option for proxies and gateways that reject it", .sensitive = false },
     .{ .name = "ZCODE_DISABLE_INSTRUCTION_FILES", .category = .zcode_config, .description = "Truthy: load no instruction/memory files at all this run (project and user scope, ZCODE.md/CLAUDE.md/AGENTS.md/GEMINI.md and their .local variants, plus the auto-memory taxonomy/MEMORY.md index/recalled entries); a defined-falsy value forces them back on", .sensitive = false },
     .{ .name = "CLAUDE_CODE_DISABLE_CLAUDE_MDS", .category = .zcode_config, .description = "Alias for ZCODE_DISABLE_INSTRUCTION_FILES: set to 1 to keep every CLAUDE.md memory file (user, project and auto memory) out of context", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_SUBAGENT_MODEL", .category = .zcode_config, .description = "Default model for subagents that are not assigned one another way (alias such as haiku, or a full model name); a model passed with the Agent call and the agent definition's own model field both outrank it, and 'inherit' is the same as unset", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", .category = .zcode_config, .description = "Number of subagent layers allowed below the main conversation (default 3); 1 turns nesting off, and a non-positive or non-digit value is ignored so the limit can be adjusted but not removed", .sensitive = false },
 
     // ── XDG base dirs ─────────────────────────────────────────────
     .{ .name = "XDG_CONFIG_HOME", .category = .xdg, .description = "Config directory root (default: ~/.config)", .sensitive = false },
