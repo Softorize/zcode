@@ -443,6 +443,17 @@ pub const ApprovalHandler = struct {
     /// message. Called once per dispatched tool call, before `prompt` may run.
     /// `null` for every non-relay handler (REPL, stdin) -- they are unaffected.
     setPending: ?*const fn (ctx: *anyopaque, tool_name: []const u8, input_json: []const u8, tool_use_id: []const u8) void = null,
+    /// The `updatedInput` object (raw JSON) this authorizer attached to the
+    /// approval it just gave, or null when it rewrote nothing. Borrowed from
+    /// the handler and only meaningful immediately after `prompt` returned an
+    /// approval for THIS call.
+    ///
+    /// `prompt` returns a bare yes/no, so a relay-shaped authorizer that can
+    /// rewrite a call ("To change the input, add `updatedInput` to the allow
+    /// object") has nowhere to put the rewrite; this is where the gate
+    /// collects it. `null` for every handler that cannot rewrite a call (the
+    /// REPL prompt, the stdin prompt) -- they are unaffected.
+    updatedInput: ?*const fn (ctx: *anyopaque) ?[]const u8 = null,
 };
 
 /// Minimum turn duration (seconds) at which we emit a terminal
@@ -4058,6 +4069,15 @@ pub const AgentRuntime = struct {
                         }
 
                         for (ro_calls.items, 0..) |ro_call, ro_i| {
+                            // Stamp the relay the same way `executeToolCallDispatch`
+                            // does: this loop reaches `executeToolCall` directly, so
+                            // without it a `can_use_tool` request raised from here
+                            // carried the PREVIOUS dispatched call's tool_name/input,
+                            // and the previous call's `updatedInput` verdict was still
+                            // sitting in the relay's rewrite slot.
+                            if (self.sdk_relay) |relay| {
+                                if (relay.setPending) |setFn| setFn(relay.ctx, ro_call.name, ro_call.args, "");
+                            }
                             var decision = try agent_tools.executeToolCall(decide_ctx, ro_call.name, ro_call.args);
                             if (agent_tools.isAuthorizedNotExecuted(decision)) {
                                 try decisions.append(decision);

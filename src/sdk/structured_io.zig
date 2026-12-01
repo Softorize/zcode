@@ -312,7 +312,36 @@ fn divertBadLine(writer: anytype, reason: []const u8) !void {
 /// to ApprovalResponse.approve and `.deny`/`.cancel` to ApprovalResponse.deny.
 /// (zcode has no separate "approve for the session" host decision today; the
 /// host can re-allow each call, so `.allow` maps to the single-shot approve.)
-pub const RelayDecision = enum { allow, deny, cancel };
+///
+/// `.allow` carries the authorizer's `updatedInput`: "To change the input, add
+/// `updatedInput` to the allow object." It is the rewritten input object as
+/// raw JSON, or null when the approval leaves the call as the model proposed
+/// it. Only an approval may rewrite a call, which is why a deny has no slot
+/// for one.
+///
+/// OWNERSHIP: the payload is allocated by the `Dispatcher` with the approver's
+/// allocator and is owned by whoever receives the decision --
+/// `RelayApprover.requestPermission` takes it over and frees it once the
+/// pending rewrite has been recorded. A dispatcher that returns a borrowed
+/// slice would dangle: the real ones build it out of a tool result they free
+/// as they return.
+pub const RelayDecision = union(enum) {
+    allow: ?[]u8,
+    deny,
+    cancel,
+
+    /// The payload-free spelling of an approval, for a dispatcher (or a test)
+    /// whose authorizer never rewrites the input.
+    pub const allow_unchanged: RelayDecision = .{ .allow = null };
+
+    /// Release what an `.allow` owns. Safe on every variant.
+    pub fn deinit(self: RelayDecision, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .allow => |updated| if (updated) |slice| allocator.free(slice),
+            .deny, .cancel => {},
+        }
+    }
+};
 
 /// A type-erased channel that sends a `can_use_tool` control_request to the
 /// host and returns the host's decision. `request_json` is the inner `request`
@@ -363,6 +392,23 @@ pub const RelayApprover = struct {
     /// Owns the `args_json.toJsonObject`-converted JSON, freed on the next
     /// `setPendingCb` call and on `deinit`. `pending_input_json` borrows it.
     pending_input_json_owned: ?[]u8 = null,
+    /// The `updatedInput` object (raw JSON) the authorizer attached to its
+    /// most recent `allow`, or null when the last decision rewrote nothing.
+    /// OWNED; replaced on every `requestPermission` and cleared by
+    /// `setPendingCb` so a rewrite can never be read against a LATER call
+    /// than the one it was issued for.
+    ///
+    /// SINGLE-USE: `updatedInputCb` moves it to `consumed_updated_input`, so
+    /// the second reader gets null. Clearing on the next request or stamp is
+    /// not enough on its own -- a caller that reaches an authorized call
+    /// without doing either (the parallel read-only batch talks straight to
+    /// `agent_tools.executeToolCall`) would read a verdict issued for an
+    /// earlier call and run with its arguments.
+    last_updated_input: ?[]u8 = null,
+    /// The rewrite `updatedInputCb` has already handed out, kept alive only so
+    /// the slice it returned stays valid for that one reader (which copies it
+    /// immediately). Freed on the next clear and on `deinit`.
+    consumed_updated_input: ?[]u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, dispatcher: Dispatcher) RelayApprover {
         return .{ .allocator = allocator, .dispatcher = dispatcher };
@@ -372,6 +418,41 @@ pub const RelayApprover = struct {
         for (self.resolved_ids.items) |id| self.allocator.free(id);
         self.resolved_ids.deinit(self.allocator);
         if (self.pending_input_json_owned) |owned| self.allocator.free(owned);
+        self.clearUpdatedInput();
+    }
+
+    /// Drop any recorded `updatedInput`, read or unread. Called before a new
+    /// decision is taken and whenever the gate stamps a new pending call, so
+    /// the only rewrite ever readable is the one belonging to the call just
+    /// decided.
+    fn clearUpdatedInput(self: *RelayApprover) void {
+        if (self.last_updated_input) |owned| self.allocator.free(owned);
+        self.last_updated_input = null;
+        if (self.consumed_updated_input) |owned| self.allocator.free(owned);
+        self.consumed_updated_input = null;
+    }
+
+    /// Take the `updatedInput` the authorizer attached to the approval it just
+    /// gave, as raw JSON, or null when nothing rewrote the call -- or when the
+    /// rewrite has already been handed to the call it belonged to.
+    ///
+    /// SINGLE-USE by construction: the slot is emptied by this read. A rewrite
+    /// is one authorizer's answer about one call, and the gate that prompted
+    /// collects it on the same thread, immediately. Anything that asks later is
+    /// asking about a different call and must get nothing. The returned slice
+    /// stays valid until the next decision or pending-call stamp, which is
+    /// long enough for the reader to copy it.
+    ///
+    /// Shaped as an `ApprovalHandler.updatedInput` callback so the tool gate
+    /// can ask the question through the handler it already holds, without
+    /// importing this module.
+    pub fn updatedInputCb(ctx: *anyopaque) ?[]const u8 {
+        const self: *RelayApprover = @ptrCast(@alignCast(ctx));
+        const taken = self.last_updated_input orelse return null;
+        if (self.consumed_updated_input) |old| self.allocator.free(old);
+        self.consumed_updated_input = taken;
+        self.last_updated_input = null;
+        return taken;
     }
 
     /// True when `tool_use_id` has already been resolved this session.
@@ -411,6 +492,12 @@ pub const RelayApprover = struct {
         decision_reason: []const u8,
         permission_suggestions: []const u8,
     ) !types.ApprovalResponse {
+        // A new decision supersedes whatever the previous one rewrote, so the
+        // slot is cleared before the dispatcher runs rather than after: an
+        // error path below must not leave the PREVIOUS call's rewrite
+        // readable as if it belonged to this one.
+        self.clearUpdatedInput();
+
         // Duplicate/late request for an already-resolved id: ignore (deny).
         if (self.alreadyResolved(tool_use_id)) return .deny;
 
@@ -431,12 +518,21 @@ pub const RelayApprover = struct {
         };
 
         // The host answered: record the id so a duplicate response is ignored.
-        try self.markResolved(tool_use_id);
-
-        return switch (decision) {
-            .allow => .approve,
-            .deny, .cancel => .deny,
+        self.markResolved(tool_use_id) catch |err| {
+            decision.deinit(self.allocator);
+            return err;
         };
+
+        switch (decision) {
+            .allow => |updated| {
+                // Take ownership of the rewrite (if any) so the gate can read
+                // it after `prompt` returns -- the ApprovalPromptFn signature
+                // has room for a yes/no and nothing else.
+                self.last_updated_input = updated;
+                return .approve;
+            },
+            .deny, .cancel => return .deny,
+        }
     }
 
     /// ApprovalPromptFn adapter so the relay slots into the runtime's
@@ -481,6 +577,11 @@ pub const RelayApprover = struct {
     /// or skip the upcoming approval gate).
     pub fn setPendingCb(ctx: *anyopaque, tool_name: []const u8, raw_args: []const u8, tool_use_id: []const u8) void {
         const self: *RelayApprover = @ptrCast(@alignCast(ctx));
+        // A new call is being gated: the previous call's rewrite is no longer
+        // about anything, and leaving it readable would let it be applied to
+        // THIS call if the gate never reaches the authorizer (a rule allowed
+        // it, say).
+        self.clearUpdatedInput();
         const converted = args_json.toJsonObject(self.allocator, raw_args) catch
             (self.allocator.dupe(u8, "{}") catch {
                 // Total allocation failure: leave the previous pending_* state
@@ -985,7 +1086,13 @@ test "runDispatchLoop: keep_alive is consumed as a no-op and control_request rou
 // pre-canned decision (or a forced error). Stands in for the real host channel.
 const StubDispatcher = struct {
     allocator: std.mem.Allocator,
-    decision: RelayDecision = .allow,
+    /// Which decision to answer with. The TAG only: an `.allow`'s payload is
+    /// owned by the receiver, so it has to be allocated fresh per call rather
+    /// than handed out of a field twice.
+    decision: std.meta.Tag(RelayDecision) = .allow,
+    /// What an `.allow` carries as `updatedInput`, duped on every call, or
+    /// null for "the input is unchanged".
+    updated_input: ?[]const u8 = null,
     fail: bool = false,
     calls: usize = 0,
     last_request: []u8 = "",
@@ -1000,7 +1107,13 @@ const StubDispatcher = struct {
         if (self.last_request.len > 0) self.allocator.free(self.last_request);
         self.last_request = try self.allocator.dupe(u8, request_json);
         if (self.fail) return error.RelayUnavailable;
-        return self.decision;
+        return switch (self.decision) {
+            .allow => RelayDecision{
+                .allow = if (self.updated_input) |u| try self.allocator.dupe(u8, u) else null,
+            },
+            .deny => .deny,
+            .cancel => .cancel,
+        };
     }
 
     fn dispatcher(self: *StubDispatcher) Dispatcher {

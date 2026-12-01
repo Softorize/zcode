@@ -1673,7 +1673,12 @@ fn processDef(
 /// A non-object or unparseable value is passed through unchanged rather than
 /// dropped, so a hook that emits something unexpected degrades to the old
 /// behaviour instead of silently clearing the tool's arguments.
-fn flattenUpdatedInput(allocator: std.mem.Allocator, raw: ?[]const u8) !?[]u8 {
+///
+/// Public because a hook is not the only authorizer that can rewrite a call:
+/// `--permission-prompt-tool` has the same documented `updatedInput`
+/// affordance, and it lands in the same place in `agent_tools` -- so it goes
+/// through this one conversion rather than a second copy of it that can drift.
+pub fn flattenUpdatedInput(allocator: std.mem.Allocator, raw: ?[]const u8) !?[]u8 {
     const json = raw orelse return null;
     var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, json) catch
         return try allocator.dupe(u8, json);

@@ -8,6 +8,16 @@ pub const Decision = struct {
     approved: bool,
     state: types.ApprovalState,
     reason: []const u8,
+    /// True only when `evaluate` actually invoked `prompt_cb` for THIS call.
+    ///
+    /// The approval STATE cannot answer that question: `yolo_mode` and
+    /// `auto_approve_high` both report `.user_approved` with nobody asked, and
+    /// a mode-driven allow reports `.auto_approved`. Callers that read
+    /// something off the authorizer after an approval -- the `updatedInput`
+    /// rewrite a `--permission-prompt-tool` or stream-json host attaches to
+    /// its verdict -- need the narrower fact, or they read a verdict that was
+    /// issued for a different call.
+    prompted: bool = false,
 };
 
 /// True for the file-mutation tools that `acceptEdits` mode auto-approves.
@@ -206,9 +216,9 @@ pub fn evaluate(
                 const msg = tool_description orelse "Approve action?";
                 const response = try prompt_cb.?(prompt_ctx.?, msg);
                 return switch (response) {
-                    .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user" },
-                    .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session" },
-                    .deny => .{ .approved = false, .state = .denied, .reason = "denied by user" },
+                    .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user", .prompted = true },
+                    .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session", .prompted = true },
+                    .deny => .{ .approved = false, .state = .denied, .reason = "denied by user", .prompted = true },
                 };
             },
         }
@@ -230,9 +240,9 @@ pub fn evaluate(
         const msg = tool_description orelse "Approve strict-mode action?";
         const response = try prompt_cb.?(prompt_ctx.?, msg);
         return switch (response) {
-            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user" },
-            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session" },
-            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user" },
+            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user", .prompted = true },
+            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session", .prompted = true },
+            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user", .prompted = true },
         };
     }
 
@@ -246,9 +256,9 @@ pub fn evaluate(
         const msg = tool_description orelse "Approve tool invocation?";
         const response = try prompt_cb.?(prompt_ctx.?, msg);
         return switch (response) {
-            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user" },
-            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session" },
-            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user" },
+            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user", .prompted = true },
+            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session", .prompted = true },
+            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user", .prompted = true },
         };
     }
 
@@ -268,9 +278,9 @@ pub fn evaluate(
         const msg = tool_description orelse "Approve high-risk action?";
         const response = try prompt_cb.?(prompt_ctx.?, msg);
         return switch (response) {
-            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user" },
-            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session" },
-            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user" },
+            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user", .prompted = true },
+            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session", .prompted = true },
+            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user", .prompted = true },
         };
     }
 
