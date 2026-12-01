@@ -20,6 +20,7 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const agent_runtime = @import("../agent_runtime.zig");
+const hooks = @import("hooks.zig");
 const config_mod = @import("config.zig");
 const policy_mod = @import("../policy/policy.zig");
 const logger_mod = @import("logger.zig");
@@ -750,6 +751,12 @@ test "hooks: a PostToolUse continue:false stops the run before the next model re
     // The hook got exactly what it asked for, so this is not a failure and
     // not a budget exhaustion: a `--print` caller must still exit 0.
     try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    // The stop was recorded on THIS runtime's own latch, not on a process-wide
+    // one: that is what keeps a background sub-agent's `continue: false` from
+    // truncating the foreground turn (and vice versa). The turn's guard has
+    // been released by now, so nothing outside the run can even see it.
+    try testing.expect(h.runtime.hook_stop_latch.get() != null);
+    try testing.expect(hooks.stopRequested() == null);
 }
 
 test "hooks: a hook that does not set continue:false leaves the loop alone" {

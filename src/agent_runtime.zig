@@ -989,6 +989,13 @@ pub const AgentRuntime = struct {
     additional_directories: [][]u8,
     original_auto_approve_high: bool,
     depth: u8 = 0,
+    /// This run's `continue: false` stop latch (see the block comment in
+    /// `core/hooks.zig`). Owned here rather than in the hooks module because
+    /// background sub-agents run their own round loop on their own thread in
+    /// this same process: a process-wide latch let any one of them truncate
+    /// the foreground turn, and let the foreground turn kill them. Installed
+    /// for the duration of each turn in `handlePromptDetailedWithModeAndReporter`.
+    hook_stop_latch: hooks_mod.StopLatch = .{},
     token_status: TokenStatus,
     token_status_lock: std.Io.Mutex,
     /// Per-model usage breakdown (cost-limits-01). Accumulated on each response
@@ -2144,6 +2151,21 @@ pub const AgentRuntime = struct {
         mode: repl.SessionMode,
     ) !TurnResult {
         const turn_start_ns: i128 = clock.nowNanos();
+        // Claim this turn's `continue: false` stop latch before ANY hook can
+        // fire, so every hook fired from this thread for the rest of the turn
+        // reports into the run that fired it. First-one-wins: a FOREGROUND
+        // sub-agent re-enters here on this same thread, finds the latch taken
+        // and shares the parent's -- "Claude stops processing entirely" covers
+        // the whole synchronous chain -- while a BACKGROUND agent runs on its
+        // own thread and so owns a latch nothing else can see or erase.
+        var stop_latch_guard = hooks_mod.installStopLatch(&self.hook_stop_latch);
+        defer stop_latch_guard.release();
+        // A hook's `continue: false` ends the run it fired in, not every later
+        // one: drop a stale latch so the next prompt is not stopped before it
+        // starts. Only the owner clears, and only its own latch, so this can
+        // never erase a stop another run has yet to observe at its own round
+        // boundary.
+        if (stop_latch_guard.installed) hooks_mod.clearStopRequest();
         // Clear any stale cancel flag from a previous turn so the new
         // request is not immediately aborted. Only the root runtime owns
         // the flag -- a sub-agent spawned via spawnChildAgent inherits
@@ -2152,12 +2174,6 @@ pub const AgentRuntime = struct {
         // the parent would never see it.
         if (self.depth == 0) {
             common.beginNewRequest();
-            // A hook's `continue: false` ends the run it fired in, not every
-            // later one: drop a stale latch so the next prompt is not stopped
-            // before it starts. Root-only, same ownership rule as the cancel
-            // flag -- a sub-agent must not erase a stop the parent has yet to
-            // observe at its own round boundary.
-            hooks_mod.clearStopRequest();
             // hooks-permissions-09: synthesize this turn's `prompt_id`
             // (mirrors `tool_use_id`'s per-call synthesis in agent_tools.zig)
             // so every hook fired anywhere during this turn -- including any
