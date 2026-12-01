@@ -584,9 +584,22 @@ pub const EgressTransport = struct {
     /// request, Authorization header included, to a host nothing
     /// classified.
     refuse_redirects: bool = false,
+    /// From `egress.Verdict.bypassProxy`: this request was permitted
+    /// because of WHERE its address is, and a proxy would make that
+    /// classification meaningless -- curl hands the proxy an
+    /// absolute-URI request and the proxy resolves the host itself, so
+    /// `resolve` is never consulted and the plaintext body crosses
+    /// whatever network the proxy sits on. The curl child inherits the
+    /// shell's `http_proxy` / `ALL_PROXY`, which on an on-prem
+    /// enterprise machine is normally set, so the config has to say no.
+    bypass_proxy: bool = false,
 
     fn fromVerdict(verdict: *const egress.Verdict) EgressTransport {
-        return .{ .address_pin = verdict.pin(), .refuse_redirects = verdict.refuseRedirects() };
+        return .{
+            .address_pin = verdict.pin(),
+            .refuse_redirects = verdict.refuseRedirects(),
+            .bypass_proxy = verdict.bypassProxy(),
+        };
     }
 };
 
@@ -645,6 +658,27 @@ pub fn writeCurlRequestFiles(
         // zero for this request alone. A redirect is the one way a
         // destination can leave the address the egress check approved.
         try writer.writeAll("max-redirs = 0\n");
+    }
+    if (transport.bypass_proxy) {
+        // The other way out of the classified address, and the one that
+        // needs no cooperation from the server: an inherited
+        // `http_proxy` / `https_proxy` / `ALL_PROXY` in the environment,
+        // or a `proxy =` line in `~/.curlrc`. With any of them curl
+        // stops resolving the host at all -- it opens a connection to
+        // the PROXY and sends `GET http://vllm.local:8080/... HTTP/1.1`
+        // as an absolute URI, so `resolve` above is never consulted and
+        // the Authorization header plus the whole prompt body travel in
+        // clear across whatever network the proxy sits on. Nothing
+        // classified the proxy host, and on the on-prem enterprise
+        // machines this grant exists for a proxy variable is the normal
+        // state of the shell.
+        //
+        // `*` is curl's documented "no proxy for any host", and it
+        // overrides both the environment and `~/.curlrc`. Only requests
+        // carrying the plaintext-by-address grant get this line; an
+        // https:// request is end-to-end confidential whoever forwards
+        // it, and keeps working through the operator's proxy.
+        try writer.writeAll("noproxy = \"*\"\n");
     }
 
     var has_content_type = false;
@@ -2221,12 +2255,29 @@ pub fn freeAndDeinitModelList(
 /// infallible, and uses an iteration-scoped errdefer so a mid-row OOM
 /// releases the in-hand dupe before the caller's outer errdefer takes
 /// over.
+/// Append a model whose context window is the adapter's own fallback --
+/// a reasonable number for the family, not one the server stated. See
+/// `types.ModelInfo.window_is_authoritative` for why the difference
+/// matters.
 pub fn appendModelInfoOwned(
     allocator: std.mem.Allocator,
     out: *std.array_list.Managed(types.ModelInfo),
     id: []const u8,
     provider: []const u8,
     context_window: usize,
+) !void {
+    return appendModelInfoOwnedWithWindowAuthority(allocator, out, id, provider, context_window, false);
+}
+
+/// Append a model, saying whether `context_window` is the server's own
+/// answer for it (`max_model_len` and friends) rather than a fallback.
+pub fn appendModelInfoOwnedWithWindowAuthority(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed(types.ModelInfo),
+    id: []const u8,
+    provider: []const u8,
+    context_window: usize,
+    window_is_authoritative: bool,
 ) !void {
     try out.ensureUnusedCapacity(1);
     const id_dupe = try allocator.dupe(u8, id);
@@ -2236,6 +2287,7 @@ pub fn appendModelInfoOwned(
         .id = id_dupe,
         .provider = provider_dupe,
         .context_window = context_window,
+        .window_is_authoritative = window_is_authoritative,
     });
 }
 
@@ -2801,6 +2853,62 @@ test "the curl config carries the egress decision's pin and redirect clamp" {
         defer allocator.free(conf);
         try testing.expect(std.mem.indexOf(u8, conf, "resolve = ") == null);
         try testing.expect(std.mem.indexOf(u8, conf, "max-redirs") == null);
+    }
+}
+
+test "a plaintext-by-address request is kept off the inherited proxy" {
+    // The regression: the curl child inherits the whole environment
+    // (`std.process.run` passes no env_map), and with `http_proxy` or
+    // `ALL_PROXY` set -- the normal state of an on-prem enterprise shell
+    // -- curl ignores `--resolve` entirely. It opens a connection to the
+    // PROXY and sends `GET http://vllm.local:8080/... HTTP/1.1` as an
+    // absolute URI, so the address the egress check classified is not
+    // the address connected to, and the Authorization header plus the
+    // whole prompt body cross whatever network the proxy sits on,
+    // including a public one. Nothing classifies the proxy host.
+    const allocator = testing.allocator;
+
+    // The decision and the transport directive have to agree, so take
+    // the directive from a real verdict rather than hand-building one.
+    const lan = "http://192.168.1.50:8080/v1/chat/completions";
+    const verdict = egress.checkUrlVerdict(allocator, lan, .{ .allow_private_network_plaintext = true });
+    try testing.expectEqual(egress.Decision.allow, verdict.decision);
+    const transport = EgressTransport.fromVerdict(&verdict);
+    try testing.expect(transport.bypass_proxy);
+
+    {
+        const secrets = try writeCurlRequestFiles(allocator, "POST", lan, &.{}, "{}", .POST, .present, transport);
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "noproxy = \"*\"") != null);
+    }
+
+    // Plaintext loopback is on the same footing: a proxy would carry the
+    // prompt off the machine a 127.0.0.1 URL promised to stay on.
+    {
+        const loopback = "http://127.0.0.1:11434/v1/chat/completions";
+        const lv = egress.checkUrlVerdict(allocator, loopback, .{});
+        try testing.expectEqual(egress.Decision.allow, lv.decision);
+        const secrets = try writeCurlRequestFiles(allocator, "POST", loopback, &.{}, "{}", .POST, .present, EgressTransport.fromVerdict(&lv));
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "noproxy = \"*\"") != null);
+    }
+
+    // An https:// request is confidential and authenticated end to end
+    // whoever forwards it, so the operator's proxy must keep working.
+    {
+        const tls = "https://api.openai.com/v1/chat/completions";
+        const tv = egress.checkUrlVerdict(allocator, tls, .{});
+        try testing.expectEqual(egress.Decision.allow, tv.decision);
+        try testing.expect(!tv.bypassProxy());
+        const secrets = try writeCurlRequestFiles(allocator, "POST", tls, &.{}, "{}", .POST, .present, EgressTransport.fromVerdict(&tv));
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "noproxy") == null);
     }
 }
 

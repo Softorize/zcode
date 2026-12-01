@@ -20,6 +20,20 @@
 //! other (`Verdict.pin`, curl `--resolve`). Call `checkUrl` when the
 //! transport connects to the URL as given; call `checkUrlVerdict` when
 //! it can be pinned. `core/private_net.zig` has the reasoning.
+//!
+//! That is not a style preference, it is what the two entry points MEAN,
+//! and the gate enforces it. Resolving a name and allowing plaintext on
+//! the strength of the answer is only sound if the connection then goes
+//! to that same answer: a caller who hands the URL to curl or
+//! `std.http.Client` unchanged makes a SECOND, independent lookup at
+//! connect time, which an attacker who controls the name can point
+//! wherever they like (classic DNS rebinding -- the first answer passes
+//! the check, the second one is where the Authorization header and the
+//! prompt body actually go). So `checkUrl`, the decision-only form, does
+//! not resolve names at all: a plaintext host must be an IP literal we
+//! classified ourselves, or `localhost`, whose meaning RFC 6761 fixes.
+//! Only `checkUrlVerdict` -- whose caller takes the pin with it -- gets
+//! the name-resolution grant.
 
 const std = @import("std");
 const ssrf_guard = @import("ssrf_guard.zig");
@@ -56,6 +70,9 @@ pub const Verdict = struct {
     /// operator's own LAN". A transport that follows redirects must stop
     /// following them for such a request: see `refuseRedirects`.
     refuse_redirects: bool = false,
+    /// Set when plaintext was permitted on the strength of WHERE the
+    /// destination address is -- see `bypassProxy`.
+    plaintext_by_address: bool = false,
 
     /// `<host>:<port>:<address>`, the argument shape curl's `--resolve`
     /// takes, or null when the connection needs no redirection.
@@ -83,6 +100,26 @@ pub const Verdict = struct {
     /// all already means running on this machine.
     pub fn refuseRedirects(self: *const Verdict) bool {
         return self.refuse_redirects;
+    }
+
+    /// True when the transport must keep this request off every proxy.
+    ///
+    /// The whole plaintext grant is "the address that was classified is
+    /// the address connected to", and a proxy throws that away: curl
+    /// hands an absolute-URI request to the proxy, which does its own
+    /// resolution, so `--resolve` is not even consulted. On an on-prem
+    /// enterprise machine -- exactly the environment this grant exists
+    /// for -- `http_proxy` / `ALL_PROXY` is the normal state of the
+    /// shell, and the child curl inherits it. The Authorization header
+    /// and the whole prompt body would then cross whatever network the
+    /// proxy sits on, which may be a public one, and nothing classified
+    /// the proxy host.
+    ///
+    /// Scoped to the plaintext-by-address grant: an https:// request is
+    /// confidential and authenticated end to end whoever forwards it, so
+    /// proxy support there is untouched.
+    pub fn bypassProxy(self: *const Verdict) bool {
+        return self.plaintext_by_address;
     }
 };
 
@@ -142,25 +179,59 @@ pub fn resetRuntimePolicyForTesting() void {
     runtime_allow_private_network_plaintext = false;
 }
 
+/// Can the CALLER hold the connection to the address that was
+/// classified? `checkUrlVerdict` carries a pin and a redirect clamp back
+/// to a transport that applies them (curl `--resolve` + `max-redirs`);
+/// `checkUrl` returns a bare decision to a transport that then connects
+/// to the URL as written. Only the first may trust a name's resolution,
+/// because only the first makes the connection go where the check
+/// looked. See the module comment.
+const Pinning = enum { cannot_pin, can_pin };
+
 /// The allow/deny half of `checkUrlVerdict`, for the many call sites
 /// whose transport connects to the URL as given.
+///
+/// Because such a transport resolves the host itself, a plaintext host
+/// here must be something this process classified without the resolver:
+/// an IP literal, or `localhost`.
 pub fn checkUrl(allocator: std.mem.Allocator, url: []const u8, policy: Policy) Decision {
-    return checkUrlVerdict(allocator, url, policy).decision;
+    return checkUrlInternal(allocator, url, policy, .cannot_pin).decision;
 }
 
+/// The full verdict, for a transport that applies `pin()` and
+/// `refuseRedirects()` / `bypassProxy()`.
+///
+/// A transport that reads only `.decision` from this and then connects
+/// to the URL as written has the bug the module comment describes: it
+/// should call `checkUrl`, which gates names accordingly. (A caller that
+/// makes no connection at all -- `enterprise_doctor`'s
+/// `provider_base_url` check, reporting what the provider transport will
+/// decide -- is the one legitimate `.decision`-only reader.)
 pub fn checkUrlVerdict(allocator: std.mem.Allocator, url: []const u8, policy: Policy) Verdict {
+    return checkUrlInternal(allocator, url, policy, .can_pin);
+}
+
+fn checkUrlInternal(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    policy: Policy,
+    pinning: Pinning,
+) Verdict {
     const allow_private_network_plaintext =
         policy.allow_private_network_plaintext or runtime_allow_private_network_plaintext;
 
-    const scheme = checkPlaintextScheme(url, allow_private_network_plaintext);
+    const scheme = checkPlaintextScheme(url, allow_private_network_plaintext, pinning);
     if (!scheme.ok) return .{ .decision = .deny_scheme };
 
     const decision = decideAfterScheme(allocator, url, policy, allow_private_network_plaintext);
     if (decision != .allow) return .{ .decision = decision };
 
     var verdict = Verdict{ .decision = .allow };
+    if (scheme.plaintext_class) |class| {
+        verdict.plaintext_by_address = true;
+        verdict.refuse_redirects = class == .private;
+    }
     if (scheme.target) |target| {
-        verdict.refuse_redirects = target.class == .private;
         if (target.pinnedAddress()) |address| {
             if (formatPin(&verdict.pin_buf, url, address)) |pin_len| verdict.pin_len = pin_len;
         }
@@ -216,6 +287,10 @@ fn isHttpOrWs(url: []const u8) bool {
 
 const SchemeCheck = struct {
     ok: bool,
+    /// For a permitted PLAINTEXT URL, the class its destination address
+    /// was judged to be. Null for https / wss, which carry no plaintext
+    /// grant to protect.
+    plaintext_class: ?private_net.Class = null,
     /// Set only for a permitted plaintext URL whose host is a NAME: it
     /// carries the address the connection has to use. See `Verdict.pin`.
     target: ?private_net.Target = null,
@@ -233,17 +308,53 @@ const SchemeCheck = struct {
 /// bytes never reach a wire. A private LAN address passes only with the
 /// opt-in, because sending an Authorization header and a prompt body in
 /// clear over someone's office network has to be a deliberate choice.
-fn checkPlaintextScheme(url: []const u8, allow_private_network_plaintext: bool) SchemeCheck {
+///
+/// `pinning` decides whether a host NAME may be resolved for this
+/// answer. A name's resolution is only evidence about the connection if
+/// the connection is pinned to it; otherwise the transport looks the
+/// name up again and the two answers need not agree. So an unpinnable
+/// caller gets the narrow grant -- literals, plus `localhost` -- and
+/// nothing that depends on a lookup it is going to repeat.
+fn checkPlaintextScheme(
+    url: []const u8,
+    allow_private_network_plaintext: bool,
+    pinning: Pinning,
+) SchemeCheck {
     if (startsWithIgnoreCase(url, "https://")) return .{ .ok = true };
     if (startsWithIgnoreCase(url, "wss://")) return .{ .ok = true };
     if (!isHttpOrWs(url)) return .{ .ok = false };
 
     const host = ssrf_guard.extractHost(url) orelse return .{ .ok = false };
+
+    // An IP literal needs neither the resolver nor a pin: the transport
+    // connects to exactly the address classified here.
+    if (private_net.classifyLiteral(host)) |class| {
+        return plaintextForClass(class, allow_private_network_plaintext, null);
+    }
+
+    if (pinning == .cannot_pin) {
+        // `localhost` is the one name whose meaning does not rest on a
+        // lookup this process would have to trust twice: RFC 6761
+        // reserves it for loopback. Every other name is refused here --
+        // not because it cannot be local, but because this caller cannot
+        // hold the connection to whatever address said it was.
+        if (private_net.isLocalhostName(host)) return .{ .ok = true, .plaintext_class = .loopback };
+        return .{ .ok = false };
+    }
+
     const target = private_net.resolveTarget(host);
-    return switch (target.class) {
-        .loopback => .{ .ok = true, .target = target },
+    return plaintextForClass(target.class, allow_private_network_plaintext, target);
+}
+
+fn plaintextForClass(
+    class: private_net.Class,
+    allow_private_network_plaintext: bool,
+    target: ?private_net.Target,
+) SchemeCheck {
+    return switch (class) {
+        .loopback => .{ .ok = true, .plaintext_class = .loopback, .target = target },
         .private => if (allow_private_network_plaintext)
-            .{ .ok = true, .target = target }
+            .{ .ok = true, .plaintext_class = .private, .target = target }
         else
             .{ .ok = false },
         .public, .blocked, .unresolved => .{ .ok = false },
@@ -361,6 +472,79 @@ test "http non-loopback denied" {
 test "loopback http allowed" {
     const d = checkUrl(testing.allocator, "http://127.0.0.1:8080/x", .{});
     try testing.expectEqual(Decision.allow, d);
+}
+
+test "the decision-only gate refuses a plaintext host NAME, whatever it resolves to" {
+    // `2130706433` and `127.1` are both 127.0.0.1 to libc's resolver,
+    // and neither is an IP literal `std.Io.net.IpAddress.parse` accepts,
+    // so they exercise the NAME path with no DNS and no network at all.
+    //
+    // The hole this pins: `checkUrl`'s caller connects to the URL as
+    // written, which means it resolves the host a SECOND time at connect
+    // time. Allowing plaintext on the strength of the first answer hands
+    // whoever controls the name the second one -- `mcp/ide_client.zig`
+    // carries the private-LAN grant on this very path and sends the IDE
+    // auth token over it, and `tools/http.zig` takes its URL from the
+    // model. So a name is refused here; only `checkUrlVerdict`, whose
+    // caller takes the pin with it, may resolve one.
+    const urls = [_][]const u8{
+        "http://2130706433:8080/v1",
+        "http://127.1:8080/v1",
+    };
+    const opt_in: Policy = .{ .allow_private_network_plaintext = true };
+    for (urls) |url| {
+        try testing.expectEqual(Decision.deny_scheme, checkUrl(testing.allocator, url, .{}));
+        try testing.expectEqual(Decision.deny_scheme, checkUrl(testing.allocator, url, opt_in));
+    }
+
+    // The pinnable form does take them, which is what makes the lines
+    // above a restriction rather than a tautology: same URL, same
+    // resolver answer, different caller contract. Guarded on the probe
+    // so a resolver that rejects the short spelling does not fail the
+    // half of the test that is not the security assertion.
+    for (urls) |url| {
+        const host = ssrf_guard.extractHost(url).?;
+        if (private_net.classifyLiteral(host) != null) return error.TestUnexpectedResult;
+        if (private_net.classifyHost(host) != .loopback) continue;
+        const verdict = checkUrlVerdict(testing.allocator, url, .{});
+        try testing.expectEqual(Decision.allow, verdict.decision);
+        try testing.expect(verdict.pin() != null);
+    }
+}
+
+test "localhost is the one plaintext name the decision-only gate still accepts" {
+    // RFC 6761 fixes its meaning, so it does not rest on a lookup that
+    // would have to be trusted twice. This is the pre-existing grant the
+    // loopback MCP transports and the zcode daemon rely on.
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "http://localhost:3000/mcp", .{}));
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "ws://LocalHost:17890/", .{}));
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "http://localhost.:3000/mcp", .{}));
+    // Literals keep working too: they need no resolver and no pin.
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "http://127.0.0.1:8080/x", .{}));
+    try testing.expectEqual(Decision.allow, checkUrl(testing.allocator, "http://[::1]:8080/x", .{}));
+    try testing.expectEqual(
+        Decision.allow,
+        checkUrl(testing.allocator, "http://192.168.1.50:8080/v1", .{ .allow_private_network_plaintext = true }),
+    );
+}
+
+test "a plaintext-by-address grant tells the transport to keep off every proxy" {
+    // The grant's whole content is "the address that was classified is
+    // the address connected to". A proxy ends that: curl sends the
+    // absolute URI to the proxy, which resolves the host itself, so the
+    // pin is never consulted and the Authorization header plus the
+    // prompt body cross whatever network the proxy sits on. Nothing
+    // classified the proxy host.
+    const opt_in: Policy = .{ .allow_private_network_plaintext = true };
+    try testing.expect(checkUrlVerdict(testing.allocator, "http://192.168.1.50:8080/v1", opt_in).bypassProxy());
+    try testing.expect(checkUrlVerdict(testing.allocator, "http://[fd12:3456::1]:8080/v1", opt_in).bypassProxy());
+    try testing.expect(checkUrlVerdict(testing.allocator, "http://127.0.0.1:11434/v1", .{}).bypassProxy());
+    try testing.expect(checkUrlVerdict(testing.allocator, "http://localhost:11434/v1", .{}).bypassProxy());
+
+    // https:// is confidential and authenticated end to end whoever
+    // forwards it, so the operator's proxy keeps working.
+    try testing.expect(!checkUrlVerdict(testing.allocator, "https://api.openai.com/v1", .{}).bypassProxy());
+    try testing.expect(!checkUrlVerdict(testing.allocator, "https://192.168.1.50:8443/v1", opt_in).bypassProxy());
 }
 
 test "loopback-looking hostnames are not treated as loopback" {

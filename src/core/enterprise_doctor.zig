@@ -218,7 +218,12 @@ fn checkProviderBaseUrl(
         // check has to ask with the same grant the adapter carries.
         .allow_private_network_plaintext = providerAllowsPrivatePlaintext(cfg.default_provider),
     };
-    const decision = egress.checkUrl(allocator, target.url, policy);
+    // `checkUrlVerdict`, not `checkUrl`: this check predicts what the
+    // PROVIDER TRANSPORT will decide, and that transport pins the
+    // connection (curl `--resolve`), so it is the form that may resolve
+    // a `.local` name. Asking the unpinnable form would report a
+    // deny_scheme the real request does not produce.
+    const decision = egress.checkUrlVerdict(allocator, target.url, policy).decision;
     const host = ssrf_guard.extractHost(target.url) orelse {
         try add(checks, allocator, "provider_base_url", .fail, "{s} is not a URL with a host: {s}", .{ target.source, target.url });
         return;

@@ -29,6 +29,15 @@
 //! passes `allow_private_network_plaintext = true`. This is safe: the
 //! token and target host are both derived from a local lockfile the user
 //! already trusts, and the gateway is the user's own Windows host.
+//!
+//! `checkUrl` is also the form that does NOT resolve host names, which
+//! is what this transport needs: it hands the URL to
+//! `std.http.Client.connectTcp`, so a name would be looked up a second
+//! time at connect time and could answer differently. Everything this
+//! path dials is an IP literal (`detectHostIp` returns `127.0.0.1` or a
+//! dotted-quad gateway) or `localhost`, so nothing is lost. Were a name
+//! ever permitted here on the strength of one lookup, the IDE auth token
+//! would be the thing sent to whatever the second lookup returned.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -71,6 +71,13 @@ first two are refused and the last two are treated as the loopback addresses
 they are. `.local` names go through the system resolver, so mDNS works the same
 way it does for `curl` and `ping`.
 
+The name rows above are specific to the provider transport, because resolving a
+name is only worth anything if the connection is then held to the answer. Where
+zcode cannot pin — `http_request`, the MCP WebSocket transports, the updater —
+plain HTTP still needs an IP literal or `localhost`, since those callers hand
+the URL to `curl` or `std.http.Client` and a second lookup could land somewhere
+else entirely.
+
 The last row is refused on purpose even though those ranges are not routable:
 `169.254.169.254` (AWS IMDS), `169.254.170.2` (ECS task roles),
 `100.100.100.200` (Alibaba Cloud) and `fd00:ec2::254` (AWS over IPv6) are the
@@ -87,6 +94,19 @@ send the next request, `Authorization` header included, to a host nothing
 classified. The chat-completions endpoints this grant exists for do not
 redirect. (Plaintext loopback is unchanged and still follows them, because
 local MCP servers rely on same-host redirects.)
+
+A plain-HTTP request also **ignores your proxy variables**. `http_proxy`,
+`https_proxy` and `ALL_PROXY` are normally set on an on-prem enterprise
+machine, and with any of them `curl` stops resolving the host at all: it
+connects to the proxy and asks it for the absolute URI, so the `--resolve` pin
+is never consulted and the `Authorization` header and prompt body cross
+whatever network the proxy sits on. zcode writes `noproxy = "*"` for these
+requests, which is right either way — a LAN or loopback endpoint is reachable
+directly by definition. **`https://` requests are untouched and still go
+through your proxy**, since they are confidential and authenticated end to end
+whoever forwards them. If your on-prem server is only reachable *through* a
+proxy, then it is not on a network you were granted plaintext for: put TLS in
+front of it and use an `https://` URL.
 
 HTTPS is unaffected and still works everywhere, for this provider and all the
 others. If your endpoint crosses anything you do not control, put TLS in front

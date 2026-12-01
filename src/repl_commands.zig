@@ -4540,12 +4540,21 @@ const CatalogSource = enum {
     /// `model_context_window` from config: one global number attached to
     /// every id the configuration happens to name.
     configured,
-    /// The provider's own `/v1/models` (or `/api/tags`) answer: the
-    /// window that model is actually served with. vLLM's `max_model_len`
-    /// is routinely smaller than the model family's nominal window, and
-    /// a self-hosted 262144-token model is routinely larger than the
-    /// config default, so this is the better number in both directions.
+    /// The provider's own `/v1/models` (or `/api/tags`) answer, but the
+    /// window on it is the ADAPTER's fallback: no server field carried
+    /// one. Every adapter has to write something (the Anthropic one
+    /// reports 200_000 for every model, the OpenAI one 128_000), and
+    /// that guess is not better information than the number the operator
+    /// configured, so it does not displace it.
     discovered,
+    /// Discovery, and the window came from a field the server reported
+    /// for that model: vLLM's `max_model_len`, llama.cpp's
+    /// `context_length`. This is the window the model is actually served
+    /// with -- routinely smaller than the family's nominal one (a
+    /// 262144-token model served with `--max-model-len 32768`) and
+    /// routinely larger than the config default (a self-hosted 262144).
+    /// It is the one case that outranks `.configured`.
+    discovered_authoritative,
 };
 
 fn appendCatalogModel(
@@ -4563,7 +4572,15 @@ fn appendCatalogModel(
         // so without this the server's own window was always dropped as
         // a duplicate and every discovered model reported the config
         // default instead.
-        if (source == .discovered and context_window > 0) existing.context_window = context_window;
+        //
+        // Only a window the server actually stated gets that privilege.
+        // `updateContextWindowForModel` writes whatever wins here
+        // straight back into `cfg.model_context_window`, which drives
+        // the compaction budget, so letting an adapter's hardcoded
+        // fallback win would silently shrink `model_context_window = …`
+        // to 200000 (anthropic) or 128000 (openai) for any configured id
+        // that also shows up in discovery.
+        if (source == .discovered_authoritative and context_window > 0) existing.context_window = context_window;
         return;
     }
     try list.ensureUnusedCapacity(1);
@@ -4744,7 +4761,13 @@ pub fn resolveModelCatalogForProvider(
             const ignore_placeholders = has_configured_models and looksLikeStaticPlaceholderCatalog(provider_name, discovered);
             if (!ignore_placeholders) {
                 for (discovered) |model| {
-                    try appendCatalogModel(allocator, &catalog, model.id, model.context_window, .discovered);
+                    try appendCatalogModel(
+                        allocator,
+                        &catalog,
+                        model.id,
+                        model.context_window,
+                        if (model.window_is_authoritative) .discovered_authoritative else .discovered,
+                    );
                 }
             }
         } else |_| {}
@@ -8638,21 +8661,69 @@ test "a discovered context window replaces the config default for the same model
     try testing.expectEqual(@as(usize, 1), catalog.items.len);
     try testing.expectEqual(@as(usize, 200_000), catalog.items[0].context_window);
 
-    try appendCatalogModel(alloc, &catalog, "served-model", 262_144, .discovered);
+    try appendCatalogModel(alloc, &catalog, "served-model", 262_144, .discovered_authoritative);
     try testing.expectEqual(@as(usize, 1), catalog.items.len);
     try testing.expectEqual(@as(usize, 262_144), catalog.items[0].context_window);
 
     // Smaller is just as important: a model served with
     // --max-model-len 8192 must not be treated as a 200k one.
-    try appendCatalogModel(alloc, &catalog, "served-model", 8_192, .discovered);
+    try appendCatalogModel(alloc, &catalog, "served-model", 8_192, .discovered_authoritative);
     try testing.expectEqual(@as(usize, 8_192), catalog.items[0].context_window);
 
     // A second configured mention does not overwrite what was
     // discovered, and a discovery with no window is ignored.
     try appendCatalogModel(alloc, &catalog, "served-model", 200_000, .configured);
     try testing.expectEqual(@as(usize, 8_192), catalog.items[0].context_window);
-    try appendCatalogModel(alloc, &catalog, "served-model", 0, .discovered);
+    try appendCatalogModel(alloc, &catalog, "served-model", 0, .discovered_authoritative);
     try testing.expectEqual(@as(usize, 8_192), catalog.items[0].context_window);
+}
+
+test "an adapter's hardcoded window never displaces the configured one" {
+    // The regression: `.discovered` beat `.configured` for EVERY
+    // provider, and every adapter hardcodes a window when it cannot
+    // discover a real one -- `providers/anthropic.zig` reports 200_000
+    // for every model it lists, `providers/openai.zig` falls back to
+    // 128_000. So an operator with
+    //
+    //   default_model = "claude-sonnet-4-6"
+    //   model_context_window = 1000000
+    //
+    // had the catalog seeded at 1000000 from config, overwritten with
+    // the adapter's 200_000 by discovery, and then
+    // `updateContextWindowForModel` wrote that back into
+    // `cfg.model_context_window` -- which is the compaction budget. A
+    // documented key silently lost three quarters of its value on the
+    // first `/model` switch. `looksLikeStaticPlaceholderCatalog` does
+    // not save it: the static anthropic list has four ids and
+    // `staticPlaceholderIds` expects two, so `ignore_placeholders` is
+    // false.
+    const alloc = testing.allocator;
+    var catalog = std.array_list.Managed(ModelCatalogItem).init(alloc);
+    defer {
+        for (catalog.items) |item| alloc.free(item.id);
+        catalog.deinit();
+    }
+
+    try appendCatalogModel(alloc, &catalog, "claude-sonnet-4-6", 1_000_000, .configured);
+    try appendCatalogModel(alloc, &catalog, "claude-sonnet-4-6", 200_000, .discovered);
+    try testing.expectEqual(@as(usize, 1), catalog.items.len);
+    try testing.expectEqual(@as(usize, 1_000_000), catalog.items[0].context_window);
+
+    // Same for the cloud OpenAI fallback.
+    try appendCatalogModel(alloc, &catalog, "gpt-4.1", 1_000_000, .configured);
+    try appendCatalogModel(alloc, &catalog, "gpt-4.1", 128_000, .discovered);
+    try testing.expectEqual(@as(usize, 1_000_000), catalog.items[1].context_window);
+
+    // The number the SERVER stated for that model still wins, in both
+    // directions -- that is the case the override was added for.
+    try appendCatalogModel(alloc, &catalog, "gpt-4.1", 262_144, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 262_144), catalog.items[1].context_window);
+
+    // A model only discovery knows about is still seeded from whatever
+    // window came with it, authoritative or not.
+    try appendCatalogModel(alloc, &catalog, "only-discovered", 32_768, .discovered);
+    try testing.expectEqual(@as(usize, 3), catalog.items.len);
+    try testing.expectEqual(@as(usize, 32_768), catalog.items[2].context_window);
 }
 
 test "resolveContextWindowForModel: [1m] suffix yields 1,000,000" {

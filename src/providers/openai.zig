@@ -416,12 +416,17 @@ fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8, flavor:
         // one or two models and they are the ones to use.
         if (flavor == .cloud and !isLikelyChatModel(id.string)) continue;
 
-        try common.appendModelInfoOwned(
+        // A window the server reported is authoritative; the 128k cloud
+        // fallback is a guess and must not displace a configured
+        // `model_context_window` (see `types.ModelInfo`).
+        const reported = discoveredContextWindow(item.object);
+        try common.appendModelInfoOwnedWithWindowAuthority(
             allocator,
             &out,
             id.string,
             flavor.providerName(),
-            discoveredContextWindow(item.object) orelse default_context_window,
+            reported orelse default_context_window,
+            reported != null,
         );
         if (out.items.len >= 64) break;
     }
@@ -680,6 +685,29 @@ test "model discovery carries the compatible endpoint's own id and window" {
     try testing.expectEqualStrings("my-org/local-model-32b", models[0].id);
     try testing.expectEqualStrings("openai-compatible", models[0].provider);
     try testing.expectEqual(@as(usize, 262144), models[0].context_window);
+    try testing.expect(models[0].window_is_authoritative);
+}
+
+test "a fallback window is not reported as the server's answer" {
+    // `window_is_authoritative` is what lets a discovered window
+    // overwrite a configured `model_context_window` (see
+    // `repl_commands.appendCatalogModel`). The 128k cloud default is a
+    // guess the adapter had to put somewhere, not something the server
+    // said, so it must not carry that privilege -- otherwise setting
+    // `model_context_window` higher for an id that also appears in
+    // discovery silently shrinks it back to 128000.
+    const body =
+        "{\"object\":\"list\",\"data\":[{\"id\":\"no-window-reported\",\"object\":\"model\"}," ++
+        "{\"id\":\"with-window\",\"context_length\":8192}]}";
+
+    const models = try parseDiscoveredModels(testing.allocator, body, .compatible);
+    defer common.freeModelInfos(testing.allocator, models);
+
+    try testing.expectEqual(@as(usize, 2), models.len);
+    try testing.expectEqual(@as(usize, default_context_window), models[0].context_window);
+    try testing.expect(!models[0].window_is_authoritative);
+    try testing.expectEqual(@as(usize, 8192), models[1].context_window);
+    try testing.expect(models[1].window_is_authoritative);
 }
 
 test "model discovery keeps filtering OpenAI's catalog on the cloud flavor" {

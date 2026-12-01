@@ -188,6 +188,14 @@ pub fn classifyLiteral(host: []const u8) ?Class {
     return null;
 }
 
+/// True for the one host NAME whose meaning does not come from the
+/// resolver: RFC 6761 reserves `localhost` (and its root-anchored
+/// spelling) for loopback, so a caller that must not trust a lookup can
+/// still accept it. Every other name needs `resolveTarget`.
+pub fn isLocalhostName(host: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(stripTrailingDot(host), "localhost");
+}
+
 fn stripTrailingDot(host: []const u8) []const u8 {
     if (host.len > 1 and host[host.len - 1] == '.') return host[0 .. host.len - 1];
     return host;
@@ -241,7 +249,7 @@ pub fn resolveTarget(host: []const u8) Target {
     // whatever the resolver says -- and calling it unresolved would
     // refuse plaintext to the most common local endpoint there is. Every
     // other name stays unresolved, which fails closed.
-    if (std.ascii.eqlIgnoreCase(stripTrailingDot(host), "localhost")) return .{ .class = .loopback };
+    if (isLocalhostName(host)) return .{ .class = .loopback };
     return .{ .class = .unresolved };
 }
 
