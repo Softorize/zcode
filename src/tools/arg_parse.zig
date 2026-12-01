@@ -32,6 +32,57 @@ pub fn primaryPathArg(input_args: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Input fields the product answers to under more than one NAME, each group
+/// listed canonical spelling first. `PATH_ARG_KEYS` is the path field's group;
+/// it keeps its own name because the handlers reach it through
+/// `primaryPathArg` and `core/permission_rules` rejects the whole group as a
+/// primary content field.
+///
+/// A gate that reads only the single name a permission rule spells is evaded
+/// by the model naming the field the other way: a `Bash(run_in_background:true)`
+/// deny rule never fired on `background: true`, the spelling
+/// `tool_dispatch.handleShell` records that models "consistently emit", so the
+/// call ran in the background the operator had denied. This is the same hazard
+/// `PATH_ARG_KEYS` exists to prevent, one field at a time.
+///
+/// So both ends read the same table: a handler that resolves a field in one
+/// ordered lookup goes through `primaryAliasArg`, and
+/// `permission_rules.paramRuleMatches` matches a `Tool(param:value)` rule when
+/// ANY spelling in the named field's group carries a matching value. The order
+/// inside a group is therefore the handlers' resolution order. The one group
+/// no handler can resolve this way is the shell timeout: `handleShell` reads
+/// `timeout_seconds` and `timeout_ms`/`timeout` as two differently-scaled
+/// quantities, not one value, which is precisely why the gate must not assume
+/// a single key either.
+pub const ARG_ALIAS_GROUPS = [_][]const []const u8{
+    &PATH_ARG_KEYS,
+    &.{ "run_in_background", "background" },
+    &.{ "subagent_type", "agent" },
+    &.{ "taskId", "id", "shell_id", "bash_id" },
+    &.{ "timeout", "timeout_ms", "timeout_seconds" },
+};
+
+/// The alias group `name` belongs to, or null when the field has exactly one
+/// spelling and a plain `getArg` is the whole resolution.
+pub fn aliasGroup(name: []const u8) ?[]const []const u8 {
+    for (ARG_ALIAS_GROUPS) |group| {
+        for (group) |alias| {
+            if (std.mem.eql(u8, alias, name)) return group;
+        }
+    }
+    return null;
+}
+
+/// The value of the field `name` names, resolved across its alias group in
+/// `ARG_ALIAS_GROUPS` order (canonical spelling first).
+pub fn primaryAliasArg(input_args: []const u8, name: []const u8) ?[]const u8 {
+    const group = aliasGroup(name) orelse return getArg(input_args, name);
+    for (group) |alias| {
+        if (getArg(input_args, alias)) |value| return value;
+    }
+    return null;
+}
+
 fn getArgDepth(input_args: []const u8, key: []const u8, depth: usize) ?[]const u8 {
     var it = PairIterator.init(input_args);
     while (it.next()) |pair| {
