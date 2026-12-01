@@ -15,9 +15,9 @@
 //! read into the headless run's caps.
 //!
 //! Both are resolved by pure functions (`splitRetryBudget`,
-//! `effectiveRetrySplit`, `resolveMaxTurns`) so the arithmetic and the
-//! precedence are unit-testable without a process environment; the `*Override`
-//! readers are the thin env layer on top.
+//! `effectiveRetrySplit`, `effectiveTurnBudget`, `resolveMaxTurns`) so the
+//! arithmetic and the precedence are unit-testable without a process
+//! environment; the `*Override` readers are the thin env layer on top.
 
 const std = @import("std");
 const env = @import("env.zig");
@@ -35,8 +35,11 @@ pub const MAX_TURNS_ENV: []const u8 = "CLAUDE_CODE_MAX_TURNS";
 ///
 ///   `adapter` -- each provider adapter's own `send` retry loop, fed through
 ///               `providers.AdapterOverrides.retry_count`.
-///   `turn`    -- `agent_history.callWithAdapter`'s turn-level loop, which
-///               wraps both the streaming and the non-streaming branch.
+///   `turn`    -- `agent_history.callWithAdapter`'s turn-level loop, on the
+///               NON-streaming branch, the one that nests the adapter's loop
+///               inside each of its attempts. The streaming branch nests
+///               nothing and gets the whole budget instead; `CallShape` and
+///               `effectiveTurnBudget` own that distinction.
 pub const RetrySplit = struct {
     adapter: u8,
     turn: u8,
@@ -64,9 +67,16 @@ fn isqrt(n: u32) u32 {
 /// `adapter + 1` is the largest factor at or below the square root of the
 /// attempt budget and `turn + 1` is what is left after it, which keeps both
 /// layers alive whenever the budget is big enough to split (`total >= 3`) and
-/// gives the whole of a smaller budget to the turn-level layer -- the one that
-/// covers BOTH adapter branches, since a streaming `streamLive` failure has no
-/// adapter-level retry loop to spend an inner budget on.
+/// gives the whole of a smaller budget to the turn-level layer.
+///
+/// This is the split for a call that NESTS -- `adapter.send`, the
+/// non-streaming branch. The streaming branch does not nest (`streamLive`, and
+/// the `stream` vtable fallback behind it, has no retry loop at all), so
+/// factorising its budget would just throw a square root of it away:
+/// `CallShape` and `effectiveTurnBudget` are where that distinction lives, and
+/// only the `adapter` field of this split is read shape-independently (the
+/// adapter is built once per session, before any one call's shape is known,
+/// and its budget is only ever SPENT on the nested branch).
 ///
 /// The guarantee is one-sided on purpose: the product is at or below the
 /// operator's number, never above it. A team metering a gateway asked for a
@@ -85,6 +95,11 @@ pub fn splitRetryBudget(total: u8) RetrySplit {
 /// across them, or -- when nothing is pinned -- `configured`
 /// (`Config.provider_retry_count`) for each layer, exactly as before this
 /// variable was read.
+///
+/// `.adapter` is what `agent_history.providerAdapterOverrides` hands the
+/// adapter's own `send` loop; `.turn` is the turn-level loop's share on the
+/// nested branch only, which is why the turn-level loop reads
+/// `effectiveTurnBudget` (shape-aware, and per error class) rather than this.
 pub fn effectiveRetrySplit(configured: u8, pinned: ?u8) RetrySplit {
     const total = pinned orelse return .{ .adapter = configured, .turn = configured };
     return splitRetryBudget(total);
@@ -107,25 +122,79 @@ pub fn retrySplit(configured: u8) RetrySplit {
     return effectiveRetrySplit(configured, maxRetriesOverride());
 }
 
-/// The turn-level loop's budget for OVERLOAD (529/503) retries.
+/// Which retry layers one model request will actually pass through, i.e.
+/// whether the turn-level loop's attempt wraps an adapter retry loop.
 ///
-/// Overloads are the one class the adapter hands straight up so the
-/// consecutive-overload run can arm the configured fallback swap, which leaves
-/// the turn-level loop as their only retry layer -- and therefore carrying
-/// what both layers used to spend between them
-/// (`backoff.overloadRetryBudget`). That escalation is a property of the
-/// DEFAULT configuration, which has no operator opinion to respect; once
-/// `CLAUDE_CODE_MAX_RETRIES` is pinned the operator's number is the bound on
-/// retrying a failing request whatever status it failed with, so the
-/// escalation gives way to it.
-pub fn effectiveOverloadBudget(configured: u8, pinned: ?u8) u32 {
-    const total = pinned orelse return backoff.overloadRetryBudget(configured);
-    return total;
+/// `agent_history.callWithAdapterOnce` picks its branch from the run's mode
+/// and this turn's reporter, both fixed for the whole turn, so the turn-level
+/// loop can decide the shape once before its first attempt.
+pub const CallShape = enum {
+    /// `adapter.send`: the adapter's own `send` retry loop runs INSIDE each of
+    /// the turn-level loop's attempts, so the two budgets multiply and the
+    /// turn-level layer may only spend its factor of the operator's number.
+    nested,
+    /// `adapter.streamLive`: no adapter-level retry loop exists on this path
+    /// (every in-tree adapter's streaming entrypoint goes straight to the
+    /// transport, and the `stream` vtable fallback does too), so the
+    /// turn-level loop is the only layer and spends the operator's number
+    /// whole.
+    streaming,
+};
+
+/// What the turn-level loop may spend on one request, per error class.
+pub const TurnBudget = struct {
+    /// Retries for the generic retriable classes
+    /// (`agent_history.isRetriableProviderError`).
+    generic: u8,
+    /// Retries for the OVERLOAD class (529 / 503 -> `error.ServerOverloaded`),
+    /// which the turn-level loop counts separately because it also arms the
+    /// configured fallback swap.
+    overload: u32,
+};
+
+/// The turn-level loop's budgets for a call of this shape.
+///
+/// Unpinned, both classes keep exactly what they had before this variable was
+/// read: `configured` (`Config.provider_retry_count`) for the generic classes
+/// and the escalated `backoff.overloadRetryBudget(configured)` for overloads.
+/// That escalation exists because `providers/anthropic.zig` hands the first
+/// overload straight up -- so the consecutive-overload run can arm the
+/// configured fallback swap -- and arming the swap must not cost the DEFAULT
+/// configuration, which has no fallback model, the resilience it had.
+///
+/// Pinned, the operator's number is the ceiling on retrying a failing request
+/// whatever status it failed with, so the escalation gives way to it -- but it
+/// gives way to the operator's number FACTORISED, not copied, because for
+/// every adapter but Anthropic's the overload class nests exactly like the
+/// generic one: `providers/common.zig`'s `shouldRetryHttpError` lists
+/// `error.ServerOverloaded` as retriable, so an openai / azure / gemini / groq
+/// / deepseek / local / openrouter `send` retries overloads in its own loop
+/// first. Handing the whole pin to this layer let the two multiply again on
+/// the one class the module claims to bound: pinned at 10, the adapter's share
+/// of 2 inside an overload budget of 10 was up to 33 requests for a single
+/// turn -- 32 retries against a declared ceiling of 10, failing open.
+///
+/// On the `.streaming` shape nothing nests, so both classes get the whole pin.
+/// That is the shape the larger factor existed for in the first place: a
+/// `--output-format stream-json --include-partial-messages` run has no adapter
+/// retry loop, and a factorised share of the documented default of 10 is 2 --
+/// byte-identical to the unpinned `provider_retry_count`, i.e. no change at
+/// all for the operator who raised the knob to get more resilience.
+pub fn effectiveTurnBudget(configured: u8, pinned: ?u8, shape: CallShape) TurnBudget {
+    const total = pinned orelse return .{
+        .generic = configured,
+        .overload = backoff.overloadRetryBudget(configured),
+    };
+    const share: u8 = switch (shape) {
+        .nested => splitRetryBudget(total).turn,
+        .streaming => total,
+    };
+    return .{ .generic = share, .overload = share };
 }
 
-/// `effectiveOverloadBudget` with the environment read for the pin.
-pub fn overloadBudget(configured: u8) u32 {
-    return effectiveOverloadBudget(configured, maxRetriesOverride());
+/// `effectiveTurnBudget` with the environment read for the pin.
+pub fn turnBudget(configured: u8, shape: CallShape) TurnBudget {
+    return effectiveTurnBudget(configured, maxRetriesOverride(), shape);
 }
 
 /// `CLAUDE_CODE_MAX_TURNS` as a turn cap, or null when unset or unparseable.
@@ -165,7 +234,9 @@ test "splitRetryBudget never lets the two layers cost more than the budget" {
         const split = splitRetryBudget(@intCast(total));
         const attempts = (@as(u32, split.adapter) + 1) * (@as(u32, split.turn) + 1);
         try testing.expect(attempts <= @as(u32, total) + 1);
-        // And the larger half goes to the layer that covers both branches.
+        // And the larger half goes to the turn-level layer, the one that also
+        // covers the streaming branch (where it spends the whole budget
+        // instead -- see effectiveTurnBudget).
         try testing.expect(split.turn >= split.adapter);
     }
 }
@@ -215,13 +286,79 @@ test "maxRetriesOverride reads the documented number format" {
     try testing.expectEqual(RetrySplit{ .adapter = 2, .turn = 2 }, retrySplit(2));
 }
 
-test "effectiveOverloadBudget keeps the escalated default and yields to a pin" {
-    // Unpinned: the 529 path keeps the budget both layers used to share.
-    try testing.expectEqual(backoff.overloadRetryBudget(2), effectiveOverloadBudget(2, null));
-    try testing.expectEqual(@as(u32, 8), effectiveOverloadBudget(2, null));
-    // Pinned: the operator's number bounds overloads too.
-    try testing.expectEqual(@as(u32, 1), effectiveOverloadBudget(2, 1));
-    try testing.expectEqual(@as(u32, 0), effectiveOverloadBudget(10, 0));
+test "effectiveTurnBudget keeps the escalated default when nothing is pinned" {
+    // Unpinned, in both shapes: the 529 path keeps the budget both layers used
+    // to share and the generic path keeps provider_retry_count, exactly as
+    // before this variable was read.
+    for ([_]CallShape{ .nested, .streaming }) |shape| {
+        const budget = effectiveTurnBudget(2, null, shape);
+        try testing.expectEqual(@as(u8, 2), budget.generic);
+        try testing.expectEqual(backoff.overloadRetryBudget(2), budget.overload);
+        try testing.expectEqual(@as(u32, 8), budget.overload);
+    }
+}
+
+test "a pin bounds the nested layers on the overload class too" {
+    // The invariant the module claims, now checked for BOTH error classes and
+    // for every value an operator can set. The overload class nests exactly
+    // like the generic one for every adapter but Anthropic's (common.zig's
+    // shouldRetryHttpError lists error.ServerOverloaded), so handing it the
+    // unfactorised pin let the two layers multiply again on the one class the
+    // module bounds: pinned at 10 that was 3 adapter attempts x 11 overload
+    // attempts = 33 requests for one turn, 32 retries against a ceiling of 10.
+    var total: u16 = 0;
+    while (total <= std.math.maxInt(u8)) : (total += 1) {
+        const pin: u8 = @intCast(total);
+        // What agent_history.providerAdapterOverrides hands the adapter's own
+        // send loop, which runs inside each nested turn-level attempt.
+        const adapter = effectiveRetrySplit(2, pin).adapter;
+        const budget = effectiveTurnBudget(2, pin, .nested);
+        const generic_attempts = (@as(u32, adapter) + 1) * (@as(u32, budget.generic) + 1);
+        const overload_attempts = (@as(u32, adapter) + 1) * (budget.overload + 1);
+        try testing.expect(generic_attempts <= @as(u32, pin) + 1);
+        try testing.expect(overload_attempts <= @as(u32, pin) + 1);
+    }
+    // A pin of 0 is an operator asking for exactly one request, whatever it
+    // fails with.
+    try testing.expectEqual(@as(u8, 0), effectiveTurnBudget(10, 0, .nested).generic);
+    try testing.expectEqual(@as(u32, 0), effectiveTurnBudget(10, 0, .nested).overload);
+}
+
+test "a pin reaches the streaming path in full" {
+    // streamLive has no retry loop of its own, so nothing multiplies under the
+    // turn-level loop and a factorised share would just throw a square root of
+    // the operator's number away. At the documented default of 10 the share is
+    // 2 -- byte-identical to the unpinned provider_retry_count, so an operator
+    // raising the knob for a `--include-partial-messages` run got no change at
+    // all; at 255 the streaming path got 15 of the 255 asked for.
+    const ten = effectiveTurnBudget(2, 10, .streaming);
+    try testing.expectEqual(@as(u8, 10), ten.generic);
+    try testing.expectEqual(@as(u32, 10), ten.overload);
+    const most = effectiveTurnBudget(2, 255, .streaming);
+    try testing.expectEqual(@as(u8, 255), most.generic);
+    try testing.expectEqual(@as(u32, 255), most.overload);
+    // Still a ceiling, not a floor: nothing nests under it, so the whole
+    // number is also the whole cost.
+    var total: u16 = 0;
+    while (total <= std.math.maxInt(u8)) : (total += 1) {
+        const pin: u8 = @intCast(total);
+        const budget = effectiveTurnBudget(2, pin, .streaming);
+        try testing.expect(@as(u32, budget.generic) + 1 <= @as(u32, pin) + 1);
+        try testing.expect(budget.overload + 1 <= @as(u32, pin) + 1);
+    }
+}
+
+test "turnBudget reads CLAUDE_CODE_MAX_RETRIES for both shapes" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+    // Unset: the configured budget and the escalated overload default.
+    try testing.expectEqual(@as(u8, 2), turnBudget(2, .nested).generic);
+    try testing.expectEqual(@as(u32, 8), turnBudget(2, .streaming).overload);
+    try env.setOverride(MAX_RETRIES_ENV, "10");
+    try testing.expectEqual(@as(u8, 2), turnBudget(2, .nested).generic);
+    try testing.expectEqual(@as(u32, 2), turnBudget(2, .nested).overload);
+    try testing.expectEqual(@as(u8, 10), turnBudget(2, .streaming).generic);
+    try testing.expectEqual(@as(u32, 10), turnBudget(2, .streaming).overload);
 }
 
 test "resolveMaxTurns lets the flag win over the environment" {
