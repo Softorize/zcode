@@ -91,6 +91,31 @@ test "grep accepts glob filter" {
     try testing.expect(result.len > 0);
 }
 
+test "grep keeps a directory-prefixed glob usable under an ABSOLUTE path" {
+    // Same frame-of-reference rule as Glob's: ripgrep matches `--glob` against
+    // the candidate relative to the directory it was invoked in, so a
+    // directory-prefixed `glob` has to keep working when `path` is absolute
+    // and every candidate therefore absolute too. Probed on rg 15.1 from cwd:
+    //   rg --files -g 'src/*.js' "$PWD/src" -> $PWD/src/deep.js
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "src");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "src/deep.js", .data = "const NEEDLE = 1;\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "src/other.py", .data = "NEEDLE = 1\n" });
+
+    const result = try grep(testing.allocator, cwd, "NEEDLE", cwd, 10, false, false, 0, "src/*.js", "", .files_with_matches, 0, 0, 0, 0);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\ngrep(glob=\"src/*.js\", path=\"{s}\") returned:\n[{s}]\n", .{ cwd, result });
+    try testing.expect(std.mem.indexOf(u8, result, "deep.js") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "other.py") == null);
+}
+
 test "grep accepts rg type filter" {
     // rg --type zig filters to just .zig files
     const result = try grep(testing.allocator, ".", "pub fn", "src", 5, false, false, 0, "", "zig", .content, 0, 0, 0, 0);
@@ -786,6 +811,11 @@ fn grepWithoutRipgrep(
         .case_insensitive = case_insensitive,
         .multiline = multiline,
         .glob = glob_filter,
+        // ripgrep roots its `--glob` matcher at the directory it was invoked
+        // in, so a candidate under an absolute `path` is matched with that
+        // prefix stripped. Without this, `glob: "src/*.js"` filtered
+        // everything out whenever `path` was absolute.
+        .match_cwd = cwd,
         .type_filter = type_filter,
         .before_lines = if (output_mode == .content) before else 0,
         .after_lines = if (output_mode == .content) after else 0,

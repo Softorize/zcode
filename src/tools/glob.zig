@@ -141,6 +141,146 @@ test "glob returns results or unavailable message" {
     try testing.expect(result.len > 0);
 }
 
+test "glob answers a relative pattern that carries a directory prefix" {
+    // The regression, end to end through the builtin engine: the custom test
+    // runner gives `std.process.run` no PATH, so rg is "not found" here and
+    // this is the walker answering. `pricing/**/*.py` used to return "no
+    // matches found" on every host without ripgrep, because the walker spells
+    // its candidates `./pricing/...` and the pattern was matched against that
+    // leading `.`.
+    //
+    // Documented: "src/**/*.ts matches all .ts files under src/"
+    // (tools-reference, "Glob tool behavior").
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "pricing/rules");
+    try tmp.dir.createDirPath(rt.io, "pricing/nested/deep");
+    try tmp.dir.createDirPath(rt.io, "other");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/rules/tier_gold.py", .data = "GOLD = 1\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/nested/deep/leaf.py", .data = "LEAF = 1\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/top.py", .data = "TOP = 1\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/rules/notes.txt", .data = "not python\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "other/outside.py", .data = "OUT = 1\n" });
+
+    const result = try glob(testing.allocator, cwd, "pricing/**/*.py", ".", 50);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"pricing/**/*.py\", \".\") returned:\n[{s}]\ncwd={s}\n", .{ result, cwd });
+    try testing.expect(std.mem.indexOf(u8, result, "pricing/rules/tier_gold.py") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "pricing/nested/deep/leaf.py") != null);
+    // `**` matches zero segments too, which is what rg does.
+    try testing.expect(std.mem.indexOf(u8, result, "pricing/top.py") != null);
+    // The prefix is a filter, not decoration: nothing outside it, and no
+    // other extension.
+    try testing.expect(std.mem.indexOf(u8, result, "outside.py") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "notes.txt") == null);
+}
+
+test "glob keeps a single-star directory prefix one level deep" {
+    // The other half of rg's segment rule: `*` never crosses a `/`, so
+    // `pricing/*.py` is the files directly in `pricing/` and nothing below
+    // it. Verified against rg 15.1 on this tree.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "pricing/rules");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/top.py", .data = "TOP = 1\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/rules/tier_gold.py", .data = "GOLD = 1\n" });
+
+    const result = try glob(testing.allocator, cwd, "pricing/*.py", ".", 50);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"pricing/*.py\", \".\") returned:\n[{s}]\ncwd={s}\n", .{ result, cwd });
+    try testing.expect(std.mem.indexOf(u8, result, "pricing/top.py") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "tier_gold.py") == null);
+}
+
+test "glob answers a directory-prefixed pattern under an ABSOLUTE search path" {
+    // The other frame of reference. `rg` matches `-g` against the candidate
+    // relative to the directory it was invoked in, so it strips the cwd prefix
+    // off an absolute candidate before matching. The builtin walker spells its
+    // candidates with the search path verbatim, so an absolute `path` made
+    // every candidate absolute and a segment-anchored pattern could never line
+    // up with one.
+    //
+    // Probed against rg 15.1 on this tree, from cwd:
+    //   rg --files -g 'src/*.js'     "$PWD/src" -> $PWD/src/deep.js
+    //   rg --files -g 'pricing/*.py' "$PWD"     -> $PWD/pricing/top.py
+    //   rg --files -g '*/*.js'       "$PWD"     -> $PWD/src/deep.js
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "src");
+    try tmp.dir.createDirPath(rt.io, "pricing");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "src/deep.js", .data = "let a = 1;\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pricing/top.py", .data = "TOP = 1\n" });
+
+    const abs_src = try std.fs.path.join(testing.allocator, &.{ cwd, "src" });
+    defer testing.allocator.free(abs_src);
+
+    // The pattern's prefix names the last segment of the absolute root, which
+    // is how a model spells "the .js files in this directory I just listed".
+    const in_src = try glob(testing.allocator, cwd, "src/*.js", abs_src, 50);
+    defer testing.allocator.free(in_src);
+    errdefer std.debug.print("\nglob(\"src/*.js\", \"{s}\") returned:\n[{s}]\n", .{ abs_src, in_src });
+    try testing.expect(std.mem.indexOf(u8, in_src, "deep.js") != null);
+
+    // Absolute root equal to cwd: the prefix is a real subdirectory of it.
+    const in_cwd = try glob(testing.allocator, cwd, "pricing/*.py", cwd, 50);
+    defer testing.allocator.free(in_cwd);
+    errdefer std.debug.print("\nglob(\"pricing/*.py\", \"{s}\") returned:\n[{s}]\n", .{ cwd, in_cwd });
+    try testing.expect(std.mem.indexOf(u8, in_cwd, "top.py") != null);
+
+    // `*` is one segment, but the candidate still has to be relativized for
+    // that one segment to be `src` rather than the empty leading segment of an
+    // absolute path. This shape used to work by accident, when `*` crossed `/`.
+    const one_deep = try glob(testing.allocator, cwd, "*/*.js", cwd, 50);
+    defer testing.allocator.free(one_deep);
+    errdefer std.debug.print("\nglob(\"*/*.js\", \"{s}\") returned:\n[{s}]\n", .{ cwd, one_deep });
+    try testing.expect(std.mem.indexOf(u8, one_deep, "deep.js") != null);
+    try testing.expect(std.mem.indexOf(u8, one_deep, "top.py") == null);
+}
+
+test "glob splits a tilde pattern that is absolute only after expansion" {
+    // `~/sub/**/*.py` is absolute once expanded, and an absolute pattern must
+    // be split into a search root plus a relative glob before it reaches
+    // `rg -g`, which treats its argument as relative and so silently matches
+    // nothing. The gate used to read the UN-expanded pattern, where the first
+    // byte is `~`, so the tilde form never got split.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(home);
+
+    try tmp.dir.createDirPath(rt.io, "sub/deep");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/deep/found.py", .data = "FOUND = 1\n" });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+
+    const result = try glob(testing.allocator, home, "~/sub/**/*.py", ".", 50);
+    defer testing.allocator.free(result);
+
+    errdefer std.debug.print("\nglob(\"~/sub/**/*.py\") returned:\n[{s}]\nhome={s}\n", .{ result, home });
+    try testing.expect(std.mem.indexOf(u8, result, "found.py") != null);
+}
+
 test "sortByMtimeAndClip orders newest file first" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -537,8 +677,22 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     var effective_pattern: []const u8 = expanded_pattern;
     var effective_search_path: []const u8 = expanded_search_path;
 
-    if (std.fs.path.isAbsolute(pattern)) {
-        const split = extractGlobBaseDirectory(pattern);
+    // Gate on the EXPANDED pattern: `~/Documents/**/*.zig` is absolute only
+    // after tilde expansion, and an absolute pattern that reaches `rg -g`
+    // unsplit silently matches nothing -- the exact failure this split exists
+    // to prevent.
+    //
+    // A RELATIVE pattern is deliberately NOT rebased. ripgrep matches `-g`
+    // against the path relative to the directory it was invoked in, prefix and
+    // all (`rg --files -g 'rules/*.py' pricing` returns nothing), so rebasing
+    // the walk would answer a different question than rg answers -- and it
+    // would also turn the prefix into an explicitly-named search root, which
+    // `search_fallback.ignoredAbsPaths` exempts from .gitignore. The prefix is
+    // handled where it belongs, in the matcher, which re-spells each candidate
+    // relative to `cwd` exactly as rg does: see
+    // `search_fallback.relativizeToMatchRoot`.
+    if (std.fs.path.isAbsolute(expanded_pattern)) {
+        const split = extractGlobBaseDirectory(expanded_pattern);
         if (split.base_dir.len > 0) {
             effective_search_path = split.base_dir;
             effective_pattern = split.relative_pattern;
@@ -756,6 +910,11 @@ fn globWithoutRipgrep(
         .display_root = effective_search_path,
         .pattern = effective_pattern,
         .max_results = @max(@as(usize, 1), max_results),
+        // ripgrep roots its `--glob` matcher at the directory it was invoked
+        // in, so a candidate under an absolute search path is matched with
+        // that prefix stripped. Without this, `Glob("src/*.js", "/abs/src")`
+        // answered "no matches found" while rg answered the file.
+        .match_cwd = cwd,
         .respect_gitignore = respect_gitignore,
         // The session cwd, not the walk root: `.gitignore` lives at the repo
         // root, and a model-supplied `search_path` is often below it.
