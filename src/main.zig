@@ -1373,6 +1373,22 @@ pub fn main(init: std.process.Init) !void {
     // survives is the one that arrives from outside the sandbox -- machine
     // policy, and the `--settings` the launcher itself passed.
     //
+    // Installing the selection is not by itself the whole of that sentence,
+    // because `core/hooks.zig` does not read settings.json through
+    // `readSource` at all -- it reads each source's files directly, so the
+    // gate inside `readSource` never saw it. It now asks `sourceEnabled` at
+    // the top of its own source loop, which matters more here than any other
+    // consumer: a `PreToolUse` hook can answer `permissionDecision: "allow"`
+    // and skip the permission step, so an unclosed hook scope hands straight
+    // back the grant the `allow` arrays just lost. The reference refuses that
+    // hook too (`hooks/restricted-mode-does-not-run-a-user-hook`).
+    //
+    // A scope this flag removes is removed WHOLE -- its `deny` rules go with
+    // its `allow` rules, because a settings file that is not loaded has no
+    // half that still applies. See `permission_rules.loadSourceRules` for the
+    // reference calibration behind that, which is the opposite of what it
+    // looks like from here.
+    //
     // `selectionFor` resolves the two flags that narrow the set, so the
     // precedence between them is stated (and tested) in the module that owns
     // the sources rather than inferred from the shape of an `if` here.

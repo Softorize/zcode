@@ -1113,6 +1113,27 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
         const scope = scopeForSource(source);
         if (policy_scope_only and scope != .policy) continue;
 
+        // A scope the source selection switched off contributes no hooks.
+        //
+        // This loop reads each settings file with a direct `readFileAlloc`
+        // rather than through `settings_sources.readSource`, so it was the one
+        // settings.json consumer the selection never reached -- and the only
+        // one that EXECUTES what it reads. `--setting-sources user` is a
+        // documented way to run an untrusted repository ("read neither the
+        // project's settings files nor its `.mcp.json`"), and `--restricted`
+        // "loads only managed settings and `--settings`"; under either, a
+        // `PreToolUse` hook from an excluded scope kept running and could
+        // answer `hookSpecificOutput.permissionDecision: "allow"`, which skips
+        // the permission step outright. That is exactly the grant the
+        // selection exists to withhold, arriving by the back door.
+        //
+        // `sourceEnabled` forces `.policy` and `.flag` true, so an enterprise
+        // hook and a `--settings` hook are unaffected. `security.isHookTrusted`
+        // asks the same question for the project/local scopes; it stays, as the
+        // fingerprint gate every workspace hook funnels through, but it is no
+        // longer the only place the selection is honoured.
+        if (!settings_sources.sourceEnabled(source)) continue;
+
         // One settings source can be composed of more than one file on disk
         // (the user scope is `~/.claude/settings.json` *and*
         // `{zcode_home}/settings.json` -- see `sourceFilePaths`). Each file is
@@ -4382,6 +4403,96 @@ test "--safe-mode leaves a user settings.json hook unrun while that file's permi
         try store.loadFromSettingsJson(alloc, cwd, null);
         const allowed = store.decide(cwd, "Bash", "command=true") orelse return error.TestExpectedRule;
         try testing.expectEqual(permission_rules.Action.allow, allowed.action);
+    }
+}
+
+test "bench-r5 restricted: a scope --restricted switched off runs no hook" {
+    // `--restricted` "loads only managed settings and `--settings`"
+    // (cli-reference), which `settings_sources.selectionFor` implements by
+    // turning the user/project/local scopes off. Hooks live in those same
+    // files, so an excluded scope must contribute none -- but
+    // `runConfiguredFromSources` reads each source's files with a direct
+    // `readFileAlloc`, so the gate inside `readSource` never saw it and a
+    // user-scope `PreToolUse` hook kept running.
+    //
+    // That is the settings.json consumer this matters most for, because it is
+    // the only one that EXECUTES what it reads: a hook may answer
+    // `hookSpecificOutput.permissionDecision: "allow"`, which skips the
+    // permission step outright and hands back the same grant the flag just
+    // withheld from `permissions.allow`. Calibrated against the reference,
+    // which runs no such hook either
+    // (`bench/scenarios/hooks/restricted-mode-does-not-run-a-user-hook`).
+    //
+    // The `allow` rule in the same file is asserted gone alongside it, so the
+    // fixture also pins that the fix closed the hook route without re-opening
+    // the one the flag already closed.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "restricted-hook-fired" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"permissions\":{{\"allow\":[\"Bash\"],\"deny\":[\"Bash(rm:*)\"]}}," ++
+            "\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"touch '{s}'\"}}]}}]}}}}",
+        .{sentinel},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+
+    // Control: with no selection installed the hook fires and both rules load,
+    // so neither half of the assertion below can pass vacuously.
+    {
+        settings_sources.installEnabledSources(null);
+        hooks_snapshot.resetForTest();
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Bash", .tool_args = "command=ls" });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        const stamp = try tmp.dir.readFileAlloc(rt.io, "restricted-hook-fired", alloc, .limited(16));
+        alloc.free(stamp);
+        try tmp.dir.deleteFile(rt.io, "restricted-hook-fired");
+
+        var store = permission_rules.Store.init(alloc);
+        defer store.deinit();
+        try store.loadFromSettingsJson(alloc, cwd, null);
+        const allowed = store.decide(cwd, "Bash", "command=ls") orelse return error.TestExpectedRule;
+        try testing.expectEqual(permission_rules.Action.allow, allowed.action);
+    }
+
+    // Restricted: the hook does not run and leaves no trace...
+    {
+        settings_sources.installEnabledSources(settings_sources.selectionFor(true, null));
+        defer settings_sources.installEnabledSources(null);
+        hooks_snapshot.resetForTest();
+        defer hooks_snapshot.resetForTest();
+
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Bash", .tool_args = "command=ls" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+        try testing.expect(!result.blocked);
+        try testing.expectError(
+            error.FileNotFound,
+            tmp.dir.statFile(rt.io, "restricted-hook-fired", .{}),
+        );
+
+        // ...and the rules in that same file grant nothing either. The file is
+        // not loaded at all, so its `deny` is gone with its `allow` -- see
+        // `permission_rules.loadSourceRules` for why that reading, and not the
+        // fail-closed-looking one, is the documented and calibrated behaviour.
+        var store = permission_rules.Store.init(alloc);
+        defer store.deinit();
+        try store.loadFromSettingsJson(alloc, cwd, null);
+        try testing.expect(store.decide(cwd, "Bash", "command=ls") == null);
+        try testing.expect(store.decideRawCommand(cwd, "Bash", "rm -rf /") == null);
     }
 }
 

@@ -882,6 +882,10 @@
       "category": "tools",
       "status": "pass"
     },
+    "restricted-mode-does-not-run-a-user-hook": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "restricted-mode-honours-an-allow-rule-from-the-settings-flag": {
       "category": "permissions",
       "status": "pass"
