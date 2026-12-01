@@ -271,6 +271,11 @@ const RecordingAdapter = struct {
     response: []const u8,
     last_prompt: ?[]u8 = null,
     last_system: ?[]u8 = null,
+    /// The id and map the last request would have put on the wire. Borrowed
+    /// from the request (the def's model and the process-wide map both outlive
+    /// the call), so unlike the two above these need no dupe or free.
+    last_model: []const u8 = "",
+    last_overrides: []const types.ModelOverride = &.{},
     allocator: std.mem.Allocator,
 
     fn deinit(self: *RecordingAdapter) void {
@@ -284,6 +289,8 @@ const RecordingAdapter = struct {
         if (self.last_system) |v| self.allocator.free(v);
         self.last_prompt = try self.allocator.dupe(u8, request.prompt);
         self.last_system = try self.allocator.dupe(u8, request.system_prompt);
+        self.last_model = request.model;
+        self.last_overrides = request.model_overrides;
         return .{
             .raw = try allocator.dupe(u8, self.response),
             .text = try allocator.dupe(u8, self.response),
@@ -322,6 +329,40 @@ const RecordingAdapter = struct {
         return .{ .name = "recording", .ctx = self, .vtable = &vtable };
     }
 };
+
+test "a prompt hook's model query honours the fleet modelOverrides map" {
+    const alloc = testing.allocator;
+    const model_overrides = @import("model_overrides.zig");
+
+    // This path is why the map is a process-wide floor rather than something
+    // threaded down from `cfg`: `core/hooks.zig` dispatches prompt/agent hooks
+    // and has no `Config` anywhere in its call chain, so there is nothing here
+    // to read a settings key from.
+    const fleet = [_]types.ModelOverride{
+        .{ .model_id = "claude-haiku-4-5", .provider_model_id = "arn:fleet:haiku" },
+    };
+    model_overrides.configureRuntimeMap(&fleet);
+    defer model_overrides.resetRuntimeMapForTesting();
+
+    var rec = RecordingAdapter{ .response = "{\"ok\":true}", .allocator = alloc };
+    defer rec.deinit();
+    var ad = rec.adapter();
+
+    const def = hook_config.HookDef{
+        .event = .pre_tool_use,
+        .hook_type = .prompt,
+        .body = "verify tests exist",
+        .model = "claude-haiku-4-5",
+    };
+    var outcome = try runPromptHookWithAdapter(alloc, &ad, def, "{}");
+    defer outcome.deinit(alloc);
+    try testing.expect(outcome.ran);
+
+    try testing.expectEqualStrings(
+        "arn:fleet:haiku",
+        model_overrides.apply(rec.last_overrides, rec.last_model),
+    );
+}
 
 test "prompt hook: ok:false blocks with the reason" {
     const alloc = testing.allocator;

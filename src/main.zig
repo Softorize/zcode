@@ -1767,6 +1767,18 @@ pub fn main(init: std.process.Init) !void {
         loaded_cfg.config.egress_allow_private_network_plaintext,
     );
 
+    // `modelOverrides` is fleet policy in the same sense the egress lists
+    // above are: it decides which account a request is billed to, so it has to
+    // hold for EVERY request this process sends, not only the ones built by
+    // the funnel that has `cfg` in scope. Auto-compaction's summarizer, the
+    // preprocessor, the tool-use summary and prompt/agent hooks each build
+    // their own `ModelRequest`, and the hook path has no `Config` anywhere in
+    // its call chain -- see `core/model_overrides.zig`. Installed here, after
+    // every settings layer has merged and before anything can send.
+    @import("core/model_overrides.zig").configureRuntimeMap(
+        loaded_cfg.config.model_overrides.items,
+    );
+
     if (loaded_cfg.config.control_plane_policy_sync) {
         _ = try control_plane.syncPolicyBundle(
             allocator,

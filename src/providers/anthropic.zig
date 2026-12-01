@@ -1523,6 +1523,34 @@ test "writeRequestBody applies modelOverrides after stripping the [1m] modifier"
     try testing.expect(std.mem.indexOf(u8, buf.items(), "claude-sonnet-4-6") == null);
 }
 
+test "writeRequestBody maps a request that carries no map of its own" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    // The shape every inline helper builds -- `llmCompact`, the preprocessor,
+    // the tool-use summary, a prompt/agent hook -- is a `ModelRequest` with
+    // `model_overrides` left at its default, because none of them has `cfg` to
+    // fill it from. They must still honour the fleet map, or auto-compaction
+    // (on by default, and routed to the active model when no small-fast model
+    // is configured) bills to the unmapped id while the turn bills to the
+    // profile.
+    const fleet = [_]types.ModelOverride{
+        .{ .model_id = "claude-sonnet-4-5-20250929", .provider_model_id = "arn:fleet:sonnet" },
+    };
+    model_overrides.configureRuntimeMap(&fleet);
+    defer model_overrides.resetRuntimeMapForTesting();
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[SYSTEM]\nsys\n\n[USER]\nsummarise",
+        .max_output_tokens = 4096,
+    };
+
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"model\":\"arn:fleet:sonnet\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "claude-sonnet-4-5-20250929") == null);
+}
+
 test "writeRequestBody sends an unmapped model id verbatim" {
     var buf = std_io.StringBuilder.init(testing.allocator);
     defer buf.deinit();
