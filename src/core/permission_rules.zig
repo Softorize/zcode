@@ -551,7 +551,7 @@ pub const Store = struct {
             // A bare `Read` (or `*`) deny rule denies reading anything.
             if (rule.args_contains.len == 0) return true;
             if (std.mem.eql(u8, rule.args_contains, "*")) return true;
-            if (pathPatternMatches(rule.args_contains, cwd, path, .deny)) return true;
+            if (pathPatternMatches(rule.args_contains, cwd, path)) return true;
         }
         return false;
     }
@@ -1618,15 +1618,15 @@ fn pathContentMatches(
     const canonical = if (abs) |a| canonicalizePath(&real_buf, a) else null;
 
     if (canonical orelse abs) |effective| {
-        if (pathPatternMatches(content, cwd, effective, action)) return true;
+        if (pathPatternMatches(content, cwd, effective)) return true;
     }
     // Fail closed: an allow rule that cannot resolve the path (or whose
     // resolved path is not covered) does not fire.
     if (action == .allow) return false;
     if (abs) |a| {
-        if (pathPatternMatches(content, cwd, a, action)) return true;
+        if (pathPatternMatches(content, cwd, a)) return true;
     }
-    if (pathPatternMatches(content, cwd, raw, action)) return true;
+    if (pathPatternMatches(content, cwd, raw)) return true;
     return argsMatch(content, args);
 }
 
@@ -1635,11 +1635,13 @@ fn pathContentMatches(
 /// a bare basename pattern (`Read(.env)` covers any `.env`), and a relative
 /// pattern resolved against the workspace root (`Read(./.env)`).
 ///
-/// `action` only reaches `dirPatternCovers`, for the one documented
-/// allow/deny asymmetry in these patterns -- see that function.
-fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8, action: Action) bool {
+/// Rule-type independent: every branch here matches at the same depth for
+/// allow, deny and ask alike. The documented allow/deny depth asymmetry on
+/// single-segment relative patterns is resolved before this point, where the
+/// pattern is anchored.
+fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8) bool {
     if (pathGlob(pattern, path)) return true;
-    if (dirPatternCovers(pattern, path, action)) return true;
+    if (dirPatternCovers(pattern, path)) return true;
     if (std.mem.indexOfAny(u8, pattern, "/\\") == null) {
         return pathGlob(pattern, std.fs.path.basename(path));
     }
@@ -1647,15 +1649,15 @@ fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8, ac
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         if (resolveLexical(&buf, cwd, pattern)) |resolved| {
             if (pathGlob(resolved, path)) return true;
-            if (dirPatternCovers(resolved, path, action)) return true;
+            if (dirPatternCovers(resolved, path)) return true;
         }
     }
     return false;
 }
 
 /// A wildcard-free directory pattern (optionally written `dir/`, `dir/*` or
-/// `dir/**`) covers every path beneath it -- and, for a deny or ask rule, the
-/// DIRECTORY ITSELF.
+/// `dir/**`) covers every path beneath it -- and the DIRECTORY ITSELF, in
+/// every rule type.
 ///
 /// The directory itself matters because it is the argument the
 /// directory-taking read tools pass: `Grep`/`Glob` are handed
@@ -1663,21 +1665,27 @@ fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8, ac
 /// separator to spare, so the whole-path glob branch cannot match that
 /// argument; before this covered it, a `deny: ["Read(./secret-dir/**)"]` rule
 /// reached neither branch and `Grep` ran, putting the matched line in front
-/// of the model. Documented (permissions, "How deep a pattern matches"):
-/// "`Edit(src/**)` matches only `<cwd>/src` and the files under it", and the
-/// `!`-negation note confirms the directory is a match in its own right --
-/// "With `Read(secrets/**)` and `Read(!secrets/public/**)`, Claude Code still
-/// blocks `secrets/public` along with the rest of `secrets`".
+/// of the model.
 ///
-/// An ALLOW rule is deliberately left out of that widening. The same section
-/// documents the allow/deny asymmetry for exactly these single-segment
-/// directory patterns, and this file's whole safety argument (see
-/// `ruleToolCovers`) is that deny coverage may grow where allow coverage may
-/// not: an allow rule that does not reach the bare directory merely sends the
-/// call to the normal prompt/deny path, which is the fail-closed outcome. A
-/// `dir` pattern with no suffix still covers `dir` for every action -- the
-/// whole-path glob branch above matches it.
-fn dirPatternCovers(pattern: []const u8, path: []const u8, action: Action) bool {
+/// Documented (permissions, "How deep a pattern matches"): "**Allow rules**:
+/// `Edit(src/**)` matches only `<cwd>/src` and the files under it" -- which
+/// names `<cwd>/src`, the bare directory, on the ALLOW side -- and the
+/// `!`-negation note confirms the directory is a match in its own right for
+/// the other side too: "With `Read(secrets/**)` and
+/// `Read(!secrets/public/**)`, Claude Code still blocks `secrets/public`
+/// along with the rest of `secrets`".
+///
+/// So no rule type is left out. The allow/deny asymmetry that same section
+/// documents is about matching DEPTH -- for deny and ask, a single-segment
+/// `src/**` also reaches a nested `src` at any depth -- not about whether the
+/// anchored directory itself is covered, and the asymmetry `ruleToolCovers`
+/// carries is about which TOOLS a `Read`/`Edit` rule reaches. Neither is a
+/// reason to narrow this one. Excluding allow was not even fail-closed in
+/// effect: it made `allow: ["Read(src/**)"]` plus `Grep path=src` fall
+/// through to the prompt, which in a `--print` run is a refusal of a search
+/// the rule approves. Widening the allow side cannot reopen a denied path,
+/// because a matching deny rule still outranks it (`decide`).
+fn dirPatternCovers(pattern: []const u8, path: []const u8) bool {
     var base = pattern;
     if (std.mem.endsWith(u8, base, "/**")) {
         base = base[0 .. base.len - "/**".len];
@@ -1688,7 +1696,7 @@ fn dirPatternCovers(pattern: []const u8, path: []const u8, action: Action) bool 
     }
     if (base.len == 0) return false;
     if (std.mem.indexOfAny(u8, base, "*?") != null) return false;
-    if (pathEqlCase(base, path)) return action != .allow;
+    if (pathEqlCase(base, path)) return true;
     return pathWithin(path, base);
 }
 
@@ -3667,7 +3675,7 @@ test "bench-r1: --allowedTools/--disallowedTools become real permission rules" {
     try testing.expectEqual(@as(usize, 0), none.rules.items.len);
 }
 
-test "bench-r2: a dir/** rule covers the DIRECTORY itself for deny, not for allow" {
+test "bench-r2: a dir/** rule covers the DIRECTORY itself, in every rule type" {
     // `Grep`/`Glob` are handed a DIRECTORY as their path argument, so a
     // `deny: ["Read(./secret-dir/**)"]` rule that only covered paths BELOW
     // the directory reached neither the whole-path glob branch (`/**` needs a
@@ -3696,15 +3704,44 @@ test "bench-r2: a dir/** rule covers the DIRECTORY itself for deny, not for allo
         try testing.expect(store.decide("/ws", "Grep", "path=/ws/secret-dir-2") == null);
     }
 
-    // The asymmetry this file is built on: widening DENY coverage is safe,
-    // widening ALLOW coverage is not. An allow rule that does not reach the
-    // bare directory merely sends the call to the normal prompt/deny path.
-    var allow = Store.init(alloc);
-    defer allow.deinit();
-    try allow.addRule(.allow, .global, "Read", "./secret-dir/**", "settings.json", 0, "user");
-    try testing.expect(allow.decide("/ws", "Grep", "path=" ++ dir) == null);
-    // A file under it is still approved, which is what the rule was written for.
-    try testing.expectEqual(Action.allow, allow.decide("/ws", "Grep", "path=" ++ under).?.action);
+    // An ASK rule covers the directory for the same reason a deny rule does:
+    // the call has to reach the prompt, not slip past it.
+    var ask = Store.init(alloc);
+    defer ask.deinit();
+    try ask.addRule(.ask, .global, "Read", "./secret-dir/**", "settings.json", 0, "user");
+    try testing.expectEqual(Action.ask, (ask.decide("/ws", "Grep", "path=" ++ dir) orelse
+        return error.TestExpectedAsk).action);
+
+    // And so does an ALLOW rule. Documented (permissions, "How deep a pattern
+    // matches"): "**Allow rules**: `Edit(src/**)` matches only `<cwd>/src`
+    // and the files under it" -- `<cwd>/src`, the bare directory, is named on
+    // the allow side in as many words. The allow/deny asymmetry that same
+    // section documents is about matching DEPTH (for deny and ask, `src/**`
+    // also reaches a nested `src` at any depth), not about whether the
+    // anchored directory itself is a match. Leaving allow out meant
+    // `allow: ["Read(secret-dir/**)"]` plus `Grep path=secret-dir` fell
+    // through to the prompt -- a refusal in a `--print` run -- for a search
+    // the rule approves.
+    inline for (.{ "./secret-dir/**", "./secret-dir/*", "./secret-dir/", "./secret-dir" }) |pattern| {
+        var allow = Store.init(alloc);
+        defer allow.deinit();
+        try allow.addRule(.allow, .global, "Read", pattern, "settings.json", 0, "user");
+        try testing.expectEqual(Action.allow, (allow.decide("/ws", "Grep", "path=" ++ dir) orelse
+            return error.TestExpectedAllow).action);
+        // A file under it is still approved, which is what the rule was written for.
+        try testing.expectEqual(Action.allow, allow.decide("/ws", "Grep", "path=" ++ under).?.action);
+        // Covering the directory does not reach a sibling that merely shares
+        // its prefix: containment stays segment-aligned on this side too.
+        try testing.expect(allow.decide("/ws", "Grep", "path=/ws/secret-dir-2") == null);
+    }
+
+    // A DENY rule still outranks an allow rule on the same directory, so
+    // widening the allow side cannot reopen a denied path.
+    var both = Store.init(alloc);
+    defer both.deinit();
+    try both.addRule(.allow, .global, "Read", "./secret-dir/**", "settings.json", 0, "user");
+    try both.addRule(.deny, .global, "Read", "./secret-dir/**", "settings.json", 1, "user");
+    try testing.expectEqual(Action.deny, both.decide("/ws", "Grep", "path=" ++ dir).?.action);
 
     // The context assembler's no-tool-call surface sees the same coverage.
     var ctx = Store.init(alloc);

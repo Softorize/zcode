@@ -717,23 +717,79 @@ fn requestsPermissionBypass(opts: *const cli.CliOptions, cfg: *const config_mod.
 /// once it returns.
 ///
 /// The landing mode is `default`, the baseline that asks about everything it
-/// is not told to allow. Not zcode's native `tiered-auto`: someone who asked
-/// for bypass asked for the widest mode there is, so the setting that refuses
-/// it should leave them at the narrowest, where each call faces the rules.
+/// is not told to allow. Someone who asked for bypass asked for the widest
+/// mode there is, so the setting that refuses it leaves them where each call
+/// faces the rules. Returns the mode `approval_mode` actually ends up in, so
+/// the caller's warning can only ever name the mode that is in effect.
+///
+/// Rewriting only a field that already held a bypass NAME was not enough:
+/// `-y` / `--yolo` / `--dangerously-skip-permissions` set only `opts.yolo`
+/// (cli/args.zig) and never touch `approval_mode`, so clearing the flag left
+/// the run in `Config.init`'s `tiered-auto` -- which auto-approves the whole
+/// LOW and MEDIUM tiers without asking (core/approval.zig) -- while stderr
+/// announced `default`.
+fn applyBypassDowngrade(
+    allocator: std.mem.Allocator,
+    opts: *cli.CliOptions,
+    cfg: *config_mod.Config,
+) ![]const u8 {
+    opts.yolo = false;
+    opts.dangerously_skip_permissions = false;
+    try cfg.setOwnedString(allocator, &cfg.approval_mode, bypassDowngradeLanding(cfg.approval_mode));
+    // An unset `permission_mode` stays unset: only `--permission-mode` fills
+    // it (see `applyCliFlagCarrierFields`), and writing a value here would
+    // make the field claim the flag was passed.
+    if (cfg.permission_mode.len > 0) {
+        try cfg.setOwnedString(allocator, &cfg.permission_mode, bypassDowngradeLanding(cfg.permission_mode));
+    }
+    return cfg.approval_mode;
+}
+
+/// The modes a refused bypass has to be moved OFF of: the bypass spellings
+/// themselves, `acceptEdits` (every edit, unasked), and zcode's native
+/// `tiered-auto` (the whole LOW and MEDIUM tiers, unasked) -- see
+/// `core/approval.zig`'s `evaluate` and `core/permission_decision.zig`'s
+/// `decide` for what each one approves.
+///
+/// Every other mode this tree resolves already refuses at least as much as
+/// `default` does, so the downgrade leaves it alone rather than risk WIDENING
+/// the run it was asked to narrow: `plan` blocks every edit, `dontAsk` denies
+/// what `default` would ask about, `manual`/`strict` ask at least as often,
+/// `auto` is `default`'s ask-on-tier behaviour, and an unrecognized string is
+/// refused outright as an unknown mode. Listing what must change, rather than
+/// what may stay, is what keeps a mode nobody thought of from being widened.
+fn modeOutranksDefaultGate(mode: []const u8) bool {
+    if (permission_rules_mod.isBypassModeName(mode)) return true;
+    for ([_][]const u8{ "acceptEdits", "accept-edits", "tiered-auto" }) |wide| {
+        if (std.ascii.eqlIgnoreCase(mode, wide)) return true;
+    }
+    return false;
+}
+
+/// Where `mode` lands once bypass is refused: `default` when it auto-approves
+/// more than `default` would, else `mode` itself.
+///
+/// An empty value also lands on `default`. It is not a configured posture --
+/// `Config.init` always installs one and `Config.validate` reads an empty
+/// string as "unset" -- so there is nothing to preserve, and a warning naming
+/// the empty mode would tell the user nothing.
+fn bypassDowngradeLanding(mode: []const u8) []const u8 {
+    if (mode.len == 0 or modeOutranksDefaultGate(mode)) {
+        return @import("core/permission_decision.zig").modeToString(.default);
+    }
+    return mode;
+}
+
+/// `applyBypassDowngrade` plus the warning that tells the user about it. The
+/// message is built from what that call RETURNS -- the mode now in effect --
+/// rather than from the mode this function hoped to install, so it cannot
+/// name a posture the run is not actually in.
 fn downgradeRequestedBypassMode(
     allocator: std.mem.Allocator,
     opts: *cli.CliOptions,
     cfg: *config_mod.Config,
 ) !void {
-    const landing = @import("core/permission_decision.zig").modeToString(.default);
-    opts.yolo = false;
-    opts.dangerously_skip_permissions = false;
-    if (permission_rules_mod.isBypassModeName(cfg.approval_mode)) {
-        try cfg.setOwnedString(allocator, &cfg.approval_mode, landing);
-    }
-    if (permission_rules_mod.isBypassModeName(cfg.permission_mode)) {
-        try cfg.setOwnedString(allocator, &cfg.permission_mode, landing);
-    }
+    const landing = try applyBypassDowngrade(allocator, opts, cfg);
     std.log.warn(
         "permission bypass refused: permissions.disableBypassPermissionsMode is set; running in '{s}' mode",
         .{landing},
@@ -3508,4 +3564,89 @@ test "cli-repl-sessions-02: a non-zero status is recorded, not exited on" {
     try testing.expect(sdk_headless.mapTerminalReason(.max_turns).subtype.isError());
     try testing.expect(sdk_headless.mapTerminalReason(.aborted).subtype.isError());
     try testing.expect(!sdk_headless.mapTerminalReason(.completed).subtype.isError());
+}
+
+test "bench-r2: a refused bypass lands in the mode its warning names" {
+    // `downgradeRequestedBypassMode` rewrote `approval_mode` only when that
+    // field already held a bypass name, but `-y` / `--yolo` /
+    // `--dangerously-skip-permissions` set only `opts.yolo` (cli/args.zig) --
+    // so clearing the flag left `approval_mode` at `Config.init`'s
+    // `tiered-auto`, which auto-approves the whole LOW and MEDIUM tiers
+    // without asking, while stderr announced `default`.
+    const alloc = testing.allocator;
+
+    // The `--yolo` spelling: nothing ever wrote a mode name, so the
+    // configured value is zcode's native default.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.yolo = true;
+        try testing.expectEqualStrings("tiered-auto", cfg.approval_mode);
+
+        const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings("default", landing);
+        try testing.expectEqualStrings("default", cfg.approval_mode);
+        try testing.expect(!requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // `--permission-mode bypassPermissions`: both fields carry the bypass and
+    // both have to come down.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        try cfg.setOwnedString(alloc, &cfg.approval_mode, "bypassPermissions");
+        try cfg.setOwnedString(alloc, &cfg.permission_mode, "bypassPermissions");
+
+        const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings("default", landing);
+        try testing.expectEqualStrings("default", cfg.approval_mode);
+        try testing.expectEqualStrings("default", cfg.permission_mode);
+        try testing.expect(!requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // `acceptEdits` auto-approves every edit, so it is a mode the downgrade
+    // must still take away.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.dangerously_skip_permissions = true;
+        try cfg.setOwnedString(alloc, &cfg.approval_mode, "acceptEdits");
+
+        const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings("default", landing);
+        try testing.expectEqualStrings("default", cfg.approval_mode);
+    }
+
+    // The downgrade narrows; it never widens. `plan` blocks every edit and
+    // `dontAsk` denies what `default` would ask about, so a run that named
+    // one of those AND asked for bypass keeps the narrower mode -- and the
+    // warning says so, because it reports what actually ended up in effect.
+    inline for (.{ "plan", "dontAsk" }) |narrow| {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.yolo = true;
+        try cfg.setOwnedString(alloc, &cfg.approval_mode, narrow);
+        try cfg.setOwnedString(alloc, &cfg.permission_mode, narrow);
+
+        const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings(narrow, landing);
+        try testing.expectEqualStrings(narrow, cfg.approval_mode);
+        try testing.expect(!requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // An unset `permission_mode` stays unset: only `--permission-mode` ever
+    // fills it, and inventing a value here would make the field claim the
+    // flag was passed.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.yolo = true;
+        _ = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings("", cfg.permission_mode);
+    }
 }
