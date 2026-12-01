@@ -2901,6 +2901,11 @@ fn runApprovedToolTrace(
         .path_safety_approved = ctx.path_safety_approved,
         .browser = ctx.browser,
         .shell_snapshot_path = ctx.shell_snapshot_path,
+        // Exported into a Bash command's subprocess as CLAUDE_CODE_SESSION_ID.
+        // `ctx.session_id` is the runtime's final id (after a `--session-id`
+        // override or a resume), which is the same id the result envelope
+        // reports, so a script and the transcript agree on which session ran.
+        .session_id = ctx.session_id,
         .web_fetch_ctx = ctx.web_fetch_ctx,
         // Phase 9 Task 8: the Config tool mutates the runtime config through the
         // same @constCast discipline the `/config` REPL path uses. ctx.cfg is a
