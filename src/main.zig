@@ -1216,6 +1216,22 @@ pub fn main(init: std.process.Init) !void {
         .local = s.local,
     } else null);
 
+    // Workspace trust needs to know which kind of run this is before anything
+    // reads a repo-supplied settings file, because the documented trust table
+    // is per run kind: a `-p`/SDK session "runs the hooks in a project's
+    // `.claude/settings.json` and connects the servers in its `.mcp.json`, even
+    // in a folder you've never trusted", and shows no trust dialog. Everything
+    // else -- the REPL, every `zcode <subcommand>` -- stays on the trust store,
+    // which is also what the reference does for `claude mcp list`.
+    //
+    // `opts.print or opts.headless` is the same predicate the SDK gates below
+    // use, so "headless" means exactly one thing in this process. Installed
+    // here, next to the other `install*` calls and before `config_mod.load`,
+    // so no consumer can read a settings file before the run kind is known.
+    @import("core/workspace_trust.zig").installRunKind(
+        if (opts.print or opts.headless) .print else .gated,
+    );
+
     var loaded_cfg = config_mod.load(allocator, cwd, &opts) catch |err| {
         // FileTooBig / StreamTooLong (0.16's readFileAlloc(.limited(N))
         // error for an over-limit read): config_parse already emitted a
@@ -2950,6 +2966,7 @@ comptime {
     _ = @import("core/plugin_autoupdate.zig");
     _ = @import("core/trust.zig");
     _ = @import("core/trust_capabilities.zig");
+    _ = @import("core/workspace_trust.zig");
     _ = @import("core/idle_return.zig");
     _ = @import("core/feedback_survey.zig");
     _ = @import("core/logger.zig");

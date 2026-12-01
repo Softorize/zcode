@@ -5,6 +5,8 @@ const std_io = @import("std_io.zig");
 const display_safe = @import("display_safe.zig");
 const paths = @import("paths.zig");
 const parse_helpers = @import("parse_helpers.zig");
+const settings_sources = @import("settings_sources.zig");
+const workspace_trust = @import("workspace_trust.zig");
 
 /// Shared JSON-parse wrapper for security/trust registries. A
 /// corrupt registry used to leak `error.SyntaxError (provider=...,
@@ -210,6 +212,45 @@ pub fn revokeHook(allocator: std.mem.Allocator, cwd: []const u8, raw_path: []con
     return std.fmt.allocPrint(allocator, "revoked hook fingerprint trust: {s}", .{path});
 }
 
+/// The hook scope names that name a project/local `settings.json` -- the one
+/// content kind the documented trust table marks as used in a never-trusted
+/// `-p` run ("Hooks in settings files ... Used"). See `isHookTrusted`.
+///
+/// Deliberately NOT `workspace`. That name is shared by the legacy
+/// `.zcode/hooks/*.sh` files, by a workspace `SKILL.md`/command shell
+/// reference (`core/command_shell_refs.zig`) and by subagent/skill frontmatter
+/// hooks (`agent_runtime.trustedFrontmatterDefs`) -- and the same table marks
+/// frontmatter hooks "Not used, and no dialog is offered". Those stay on the
+/// content-fingerprint gate alone.
+fn isSettingsFileScope(scope_name: []const u8) bool {
+    return std.mem.eql(u8, scope_name, "project") or std.mem.eql(u8, scope_name, "local");
+}
+
+/// The settings source a settings-file hook scope was read from, so the gate
+/// can see whether `--setting-sources` excluded it.
+fn settingsSourceForScope(scope_name: []const u8) ?settings_sources.Source {
+    if (std.mem.eql(u8, scope_name, "project")) return .project;
+    if (std.mem.eql(u8, scope_name, "local")) return .local;
+    return null;
+}
+
+/// Whether a hook declared by a file at `path` may execute.
+///
+/// Two independent grants, checked cheapest-first:
+///
+///  1. A per-file content fingerprint recorded by `zcode trust hook-allow`.
+///     This is the narrow grant: it names one version of one file, and editing
+///     the file revokes it.
+///  2. Workspace trust (`core/workspace_trust.zig`), for a project/local
+///     `settings.json` only. This is what makes `zcode trust allow` actually
+///     enable a project settings hook -- it previously did not, so the only
+///     way to run one was to fingerprint the file -- and it is what carries the
+///     documented `-p` behaviour, where a headless run uses the working tree's
+///     settings-file hooks whether or not the folder was ever trusted.
+///
+/// Order matters for cost as well as for correctness: grant 1 needs no
+/// subprocess, grant 2's store lookup shells out to `git rev-parse`. A
+/// fingerprinted hook therefore costs exactly what it did before.
 pub fn isHookTrusted(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, scope_name: []const u8) !bool {
     if (std.mem.eql(u8, scope_name, "user")) return true;
 
@@ -225,9 +266,38 @@ pub fn isHookTrusted(allocator: std.mem.Allocator, cwd: []const u8, path: []cons
 
     for (entries) |entry| {
         if (!std.mem.eql(u8, entry.path, normalized)) continue;
-        return std.mem.eql(u8, entry.fingerprint, fingerprint);
+        if (std.mem.eql(u8, entry.fingerprint, fingerprint)) return true;
+        // A recorded entry whose fingerprint no longer matches means the file
+        // changed since it was approved. Keep falling through to workspace
+        // trust rather than returning false outright: a trusted workspace's
+        // settings.json is the operator's own file, and a stale fingerprint
+        // must not be able to make it LESS trusted than one that was never
+        // fingerprinted at all.
+        break;
     }
-    return false;
+
+    if (!isSettingsFileScope(scope_name)) return false;
+
+    // `--setting-sources user` is one of the documented ways to run an
+    // untrusted repository: it makes Claude Code "read neither the project's
+    // settings files nor its `.mcp.json`". A scope the operator excluded must
+    // therefore not be trusted, whatever the store or the policy says.
+    //
+    // This belongs in the hook-source loop (`hooks.runConfiguredFromSources`
+    // reads each settings file through `settings_sources.sourcePath` plus a
+    // direct `readFileAlloc`, which bypasses `sourceEnabled`), and it should
+    // move there. It is here because the trust gate is the one place every
+    // settings-file hook already funnels through, and because leaving it out
+    // would make the implicit grant above reach a scope the operator had
+    // switched off -- a hole that was previously masked by this gate answering
+    // false for every untrusted workspace.
+    if (settingsSourceForScope(scope_name)) |source| {
+        if (!settings_sources.sourceEnabled(source)) return false;
+    }
+
+    const v = workspace_trust.verdict(allocator, cwd);
+    if (workspace_trust.isImplicitGrant(v)) workspace_trust.warnImplicitGrant(allocator, cwd);
+    return v.trusted;
 }
 
 pub fn untrustedHookMessage(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
@@ -235,9 +305,14 @@ pub fn untrustedHookMessage(allocator: std.mem.Allocator, cwd: []const u8, path:
     defer allocator.free(normalized);
     const fingerprint = try fingerprintFile(allocator, normalized);
     defer allocator.free(fingerprint);
+    // Both ways out are named, because they are not interchangeable: the
+    // fingerprint grant covers exactly this version of this file, and
+    // `trust allow` covers everything the working tree supplies. An operator
+    // reviewing one hook should be told about the narrow grant first.
     return std.fmt.allocPrint(
         allocator,
-        "blocked untrusted hook {s} fingerprint={s}; run `zcode trust hook-allow {s}` to trust this version",
+        "blocked untrusted hook {s} fingerprint={s}; run `zcode trust hook-allow {s}` to trust this version," ++
+            " or `zcode trust allow` to trust this workspace's project settings",
         .{ normalized, fingerprint, normalized },
     );
 }
@@ -898,4 +973,122 @@ test "scanContentSummary detects Slack tokens" {
     defer if (summary) |v| testing.allocator.free(v);
     try testing.expect(summary != null);
     try testing.expect(std.mem.indexOf(u8, summary.?, "Slack token") != null);
+}
+
+// ── Workspace trust and the hook gate ────────────────────────────────────
+
+const env_mod = @import("env.zig");
+const test_helpers = @import("test_helpers.zig");
+
+/// A tmp tree that is both HOME (so the hook-trust store and the user/policy
+/// settings sources resolve inside it) and, in a distinct `repo/` subdir, the
+/// workspace holding the `.claude/settings.json` under test.
+const HookTrustWorld = struct {
+    tmp: std.testing.TmpDir,
+    repo: []u8,
+    settings: []u8,
+
+    fn init(allocator: std.mem.Allocator) !HookTrustWorld {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(rt.io, ".zcode");
+        try tmp.dir.createDirPath(rt.io, "repo/.claude");
+        try tmp.dir.writeFile(rt.io, .{
+            .sub_path = "repo/.claude/settings.json",
+            .data = "{\"hooks\":{\"PreToolUse\":[]}}",
+        });
+        const home = try test_helpers.tmpDirPath(allocator, &tmp, ".");
+        defer allocator.free(home);
+        try env_mod.setOverride("HOME", home);
+        const repo = try test_helpers.tmpDirPath(allocator, &tmp, "repo");
+        errdefer allocator.free(repo);
+        const settings = try test_helpers.tmpDirPath(allocator, &tmp, "repo/.claude/settings.json");
+        return .{ .tmp = tmp, .repo = repo, .settings = settings };
+    }
+
+    fn deinit(self: *HookTrustWorld, allocator: std.mem.Allocator) void {
+        allocator.free(self.repo);
+        allocator.free(self.settings);
+        self.tmp.cleanup();
+        env_mod.clearOverrides();
+        workspace_trust.resetForTest();
+    }
+};
+
+test "a project settings.json hook is trusted in a print run and not in a gated one" {
+    const a = testing.allocator;
+    var world = try HookTrustWorld.init(a);
+    defer world.deinit(a);
+
+    workspace_trust.installRunKind(.gated);
+    try testing.expect(!try isHookTrusted(a, world.repo, world.settings, "project"));
+
+    // The documented `-p` row: "Hooks in settings files ... Used", in a folder
+    // that was never trusted.
+    workspace_trust.installRunKind(.print);
+    try testing.expect(try isHookTrusted(a, world.repo, world.settings, "project"));
+    try testing.expect(try isHookTrusted(a, world.repo, world.settings, "local"));
+}
+
+test "ZCODE_WORKSPACE_TRUST=never keeps a project settings.json hook blocked in a print run" {
+    const a = testing.allocator;
+    var world = try HookTrustWorld.init(a);
+    defer world.deinit(a);
+
+    try env_mod.setOverride(workspace_trust.ENV_POLICY, "never");
+    workspace_trust.installRunKind(.print);
+    try testing.expect(!try isHookTrusted(a, world.repo, world.settings, "project"));
+}
+
+test "the implicit print grant does not reach workspace-scope hook files" {
+    const a = testing.allocator;
+    var world = try HookTrustWorld.init(a);
+    defer world.deinit(a);
+
+    // `workspace` is the scope name used by the legacy `.zcode/hooks/*.sh`
+    // files, by command/skill shell references and by subagent/skill
+    // frontmatter hooks -- which the documented table marks "Not used, and no
+    // dialog is offered". Only the content fingerprint opens those.
+    workspace_trust.installRunKind(.print);
+    try testing.expect(!try isHookTrusted(a, world.repo, world.settings, "workspace"));
+
+    const msg = try allowHook(a, world.repo, world.settings);
+    a.free(msg);
+    try testing.expect(try isHookTrusted(a, world.repo, world.settings, "workspace"));
+}
+
+test "--setting-sources user withholds a project settings.json hook from a print run" {
+    const a = testing.allocator;
+    var world = try HookTrustWorld.init(a);
+    defer world.deinit(a);
+    defer settings_sources.installEnabledSources(null);
+
+    workspace_trust.installRunKind(.print);
+    try testing.expect(try isHookTrusted(a, world.repo, world.settings, "project"));
+
+    // The documented escape hatch: "Pass `--setting-sources user` ... so Claude
+    // Code reads neither the project's settings files nor its `.mcp.json`".
+    settings_sources.installEnabledSources(.{ .user = true, .project = false, .local = false });
+    try testing.expect(!try isHookTrusted(a, world.repo, world.settings, "project"));
+    try testing.expect(!try isHookTrusted(a, world.repo, world.settings, "local"));
+    // ...and the scopes it kept are unaffected.
+    try testing.expect(try isHookTrusted(a, world.repo, world.settings, "user"));
+
+    // A selection that keeps `local` keeps only `local`.
+    settings_sources.installEnabledSources(.{ .user = true, .project = false, .local = true });
+    try testing.expect(!try isHookTrusted(a, world.repo, world.settings, "project"));
+    try testing.expect(try isHookTrusted(a, world.repo, world.settings, "local"));
+}
+
+test "zcode trust allow enables a project settings.json hook in a gated run" {
+    const a = testing.allocator;
+    var world = try HookTrustWorld.init(a);
+    defer world.deinit(a);
+
+    workspace_trust.installRunKind(.gated);
+    try testing.expect(!try isHookTrusted(a, world.repo, world.settings, "project"));
+
+    const msg = try @import("trust.zig").allow(a, world.repo, null);
+    a.free(msg);
+    try testing.expect(try isHookTrusted(a, world.repo, world.settings, "project"));
 }

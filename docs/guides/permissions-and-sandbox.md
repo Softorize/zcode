@@ -174,3 +174,34 @@ zcode trust revoke [path]
 zcode trust hooks | hook-allow <path> | hook-revoke <path>
 zcode trust marketplace | marketplace-allow <prefix> | marketplace-block <prefix>
 ```
+
+### What a headless run trusts
+
+Two kinds of repository-supplied content are treated as approved in a
+`--print`/SDK run even when the workspace was never trusted: hooks declared in
+the project's `.claude/settings.json`, and MCP servers declared in its
+`.mcp.json`. This matches the documented reference behaviour and is what makes
+a project hook or a project MCP server work in CI without a prompt that nobody
+could answer. An interactive session still needs `zcode trust allow`.
+
+Everything else stays on the trust store in every kind of run: the project's
+`permissions.allow` rules and `additionalDirectories`, frontmatter hooks in a
+project subagent or `SKILL.md`, the legacy `.zcode/hooks/*.sh` files, and a
+`headersHelper` on a `.mcp.json` server.
+
+Four ways to switch the headless grant off, from blunt to surgical:
+
+| Switch | Effect |
+| --- | --- |
+| `ZCODE_WORKSPACE_TRUST=never` | Nothing repo-supplied executes, store entry or not |
+| `"workspaceTrust": "never"` or `"store"` in user, `--settings` or managed settings | Same, as policy. A managed value cannot be lifted by the env var |
+| `--bare` | Reads no project hooks, skills, commands, subagents, plugins or `.mcp.json` |
+| `--setting-sources user` | Reads neither the project's settings files nor its `.mcp.json` |
+
+`ZCODE_WORKSPACE_TRUST=always` goes the other way, for an automation host that
+owns its checkout: every run treats the working tree's content as the
+operator's own. The `workspaceTrust` key is deliberately **not** read from a
+repository settings file, so a checkout cannot vote on its own trust.
+
+When the headless grant is what actually let repository content run, zcode
+prints one line to stderr naming the directory and the way to turn it off.
