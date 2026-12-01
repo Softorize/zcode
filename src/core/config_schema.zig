@@ -276,6 +276,7 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "autoCompactEnabled", .shapes = &shape_boolean },
     .{ .name = "autoCompactWindow", .shapes = &shape_string_or_integer },
     .{ .name = "availableModels", .shapes = &shape_array },
+    .{ .name = "bashOutputMaxChars", .shapes = &shape_integer },
     .{ .name = "claudeMdExcludes", .shapes = &shape_array },
     .{ .name = "cleanupPeriodDays", .shapes = &shape_integer },
     .{ .name = "deniedModels", .shapes = &shape_array },

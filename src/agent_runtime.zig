@@ -800,9 +800,10 @@ pub fn applyModeTransitionToStore(
 ///
 /// `new_cwd` is the resolved directory the command cd'd into; `original_cwd` is
 /// the session's project root; `allowed_dirs` are the extra working roots the
-/// user opted into (e.g. via `/add-dir`). `maintain` mirrors the reference
-/// `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` flag (`ZCODE_MAINTAIN_PROJECT_CWD`
-/// here): when set, every cd snaps back to the project root.
+/// user opted into (e.g. via `/add-dir`). `maintain` mirrors the documented
+/// `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` flag (zcode also accepts the
+/// private spelling `ZCODE_MAINTAIN_PROJECT_CWD`; see `maintainProjectCwd`):
+/// when set, every cd snaps back to the project root.
 ///
 /// `reset` is true when shell_cwd should be forced back to `original_cwd`;
 /// `note` is true when a "Shell cwd was reset to ..." note should be surfaced to
@@ -813,6 +814,24 @@ pub const CwdResetDecision = struct {
     reset: bool,
     note: bool,
 };
+
+/// Is "return to the project root after every Bash command" switched on?
+///
+/// The documented name is `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`
+/// (code.claude.com/docs/en/env-vars#variables: "Returns to the original
+/// working directory after each Bash or PowerShell command in the main
+/// session"), which is also the spelling `core/managed_security.zig` already
+/// registers. `ZCODE_MAINTAIN_PROJECT_CWD` is zcode's own alias and stays
+/// accepted -- either name, truthy, turns the behaviour on, the same
+/// truthy-either pattern `core/memory_gate.zig` uses for
+/// ZCODE_SIMPLE/CLAUDE_CODE_SIMPLE.
+///
+/// Unset (the default) means the shell cwd persists across commands, which
+/// `bash-cwd-carries-over` pins.
+pub fn maintainProjectCwd() bool {
+    return env_mod.isEnvTruthy("ZCODE_MAINTAIN_PROJECT_CWD") or
+        env_mod.isEnvTruthy("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR");
+}
 
 pub fn shouldResetCwd(
     new_cwd: []const u8,
@@ -6073,8 +6092,10 @@ pub const AgentRuntime = struct {
                 // bash-shell-12: if the command cd'd outside the project (and any
                 // additional working dirs), snap back to the original root instead
                 // of letting shell_cwd wander. Record a one-shot note for the next
-                // bash output. ZCODE_MAINTAIN_PROJECT_CWD forces a reset on every cd.
-                const maintain = env_mod.isEnvTruthy("ZCODE_MAINTAIN_PROJECT_CWD");
+                // bash output. CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR (or the
+                // ZCODE_ alias) forces a reset on every cd -- see
+                // `maintainProjectCwd`.
+                const maintain = maintainProjectCwd();
                 const decision = shouldResetCwd(canonical, self.original_cwd, self.additional_directories, maintain);
                 if (decision.reset) {
                     const restored = self.allocator.dupe(u8, self.original_cwd) catch return;
@@ -8687,9 +8708,46 @@ test "ZCODE_MAINTAIN_PROJECT_CWD env flag drives maintain behavior" {
     _ = setenv("ZCODE_MAINTAIN_PROJECT_CWD", "1", 1);
     defer _ = unsetenv("ZCODE_MAINTAIN_PROJECT_CWD");
     try testing.expect(env_mod.isEnvTruthy("ZCODE_MAINTAIN_PROJECT_CWD"));
-    const decision = shouldResetCwd("/home/user/proj/src", "/home/user/proj", &.{}, env_mod.isEnvTruthy("ZCODE_MAINTAIN_PROJECT_CWD"));
+    const decision = shouldResetCwd("/home/user/proj/src", "/home/user/proj", &.{}, maintainProjectCwd());
     try testing.expect(decision.reset);
     try testing.expect(!decision.note);
+}
+
+// bench `bash-maintain-project-working-dir-env-resets-cwd`: the DOCUMENTED
+// name has to work, not just zcode's private alias. Before this, the env read
+// consulted only `ZCODE_MAINTAIN_PROJECT_CWD`, so a session started with
+// `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` let `cd sub/` stick and the
+// next command's relative redirect landed in the subdirectory.
+test "maintainProjectCwd honours the documented CLAUDE_ env name and the ZCODE_ alias" {
+    if (@import("builtin").os.tag == .windows) return;
+    _ = unsetenv("ZCODE_MAINTAIN_PROJECT_CWD");
+    _ = unsetenv("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR");
+    defer {
+        _ = unsetenv("ZCODE_MAINTAIN_PROJECT_CWD");
+        _ = unsetenv("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR");
+    }
+
+    // Default: unset means off, so the shell cwd persists across commands.
+    try testing.expect(!maintainProjectCwd());
+
+    // The documented name alone is enough.
+    _ = setenv("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1", 1);
+    try testing.expect(maintainProjectCwd());
+    const doc_decision = shouldResetCwd("/home/user/proj/sub", "/home/user/proj", &.{}, maintainProjectCwd());
+    try testing.expect(doc_decision.reset);
+    // No user-facing note on the maintain reset -- it is the configured norm.
+    try testing.expect(!doc_decision.note);
+    _ = unsetenv("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR");
+    try testing.expect(!maintainProjectCwd());
+
+    // The private alias alone is still enough.
+    _ = setenv("ZCODE_MAINTAIN_PROJECT_CWD", "true", 1);
+    try testing.expect(maintainProjectCwd());
+    _ = unsetenv("ZCODE_MAINTAIN_PROJECT_CWD");
+
+    // A falsy value on the documented name does not turn it on.
+    _ = setenv("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "0", 1);
+    try testing.expect(!maintainProjectCwd());
 }
 
 // skills-01 disable-model-invocation enforcement at the Skill run path.

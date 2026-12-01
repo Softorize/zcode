@@ -369,6 +369,10 @@ fn warnInvalidSettingsSource(
     @import("config_schema.zig").warnInvalidSettingsValues(label, value);
 }
 
+/// The documented ceiling on settings.json `bashOutputMaxChars`: "up to
+/// 128,000 characters". A larger value is capped to this, not rejected.
+const bash_output_max_chars_ceiling: u32 = 128_000;
+
 fn applySettingsJsonBridge(
     allocator: std.mem.Allocator,
     cfg: *Config,
@@ -436,6 +440,33 @@ fn applySettingsJsonBridge(
                 warnRestrictedSettingsJson(source, "cleanupPeriodDays", "the session retention window");
             } else if (days >= 0) {
                 cfg.session_retention_days = @min(@as(u32, @intCast(@min(days, std.math.maxInt(u32)))), 3650);
+            }
+        }
+
+        // bench `bash-output-max-chars-setting-ignores-the-env-var`:
+        // "bashOutputMaxChars" -> bash_output_max_chars. Documented as the
+        // setting to reach for "to change how much of a valid result Claude
+        // receives inline ... up to 128,000 characters. It sizes the inline
+        // ceiling and the read-back window together", and once set
+        // BASH_MAX_OUTPUT_LENGTH is ignored -- the outranking itself lives in
+        // `tools/shell.zig`'s `maxOutputLength`.
+        //
+        // Clamped here so the consumer can trust the value: <= 0 is treated
+        // as absent (0 == "unset", which is also what a literal 0 means --
+        // handing the model zero characters of every command is never what
+        // someone meant), and anything above the documented ceiling is capped
+        // rather than ignored, matching how `cleanupPeriodDays` above caps.
+        //
+        // Not gated on workspace trust: it is a context-size preference like
+        // `autoCompactWindow`, bounded by the ceiling, and cannot name a
+        // program, a path or a credential the way the privileged `env` block
+        // can.
+        if (settings_sources.getInt(parsed.value, "bashOutputMaxChars")) |chars| {
+            if (chars > 0) {
+                cfg.bash_output_max_chars = @min(
+                    @as(u32, @intCast(@min(chars, std.math.maxInt(u32)))),
+                    bash_output_max_chars_ceiling,
+                );
             }
         }
 
@@ -3770,6 +3801,52 @@ test "config-layout-17: .claude/settings.json theme and cleanupPeriodDays bridge
 
     try testing.expectEqualStrings("dark", loaded.config.ui_theme);
     try testing.expectEqual(@as(u32, 7), loaded.config.session_retention_days);
+}
+
+// bench `bash-output-max-chars-setting-ignores-the-env-var`: the setting has
+// to reach Config at all -- before this it existed nowhere in the tree, so
+// BASH_MAX_OUTPUT_LENGTH was applied unopposed.
+test "bashOutputMaxChars bridges into Config, clamped to the documented ceiling" {
+    const allocator = testing.allocator;
+
+    const Case = struct { json: []const u8, expect: u32 };
+    const cases = [_]Case{
+        // The documented shape: an in-range integer arrives verbatim.
+        .{ .json = "{\"bashOutputMaxChars\":60000}", .expect = 60_000 },
+        // Above "up to 128,000 characters" -> capped, not ignored.
+        .{ .json = "{\"bashOutputMaxChars\":500000}", .expect = 128_000 },
+        // Nonsense values degrade to "absent" (0) rather than muzzling every
+        // command to zero characters of output.
+        .{ .json = "{\"bashOutputMaxChars\":0}", .expect = 0 },
+        .{ .json = "{\"bashOutputMaxChars\":-5}", .expect = 0 },
+        // Wrong type: skipped by the lenient accessor (and reported by
+        // `config_schema.reportInvalidSettingsValues`).
+        .{ .json = "{\"bashOutputMaxChars\":\"lots\"}", .expect = 0 },
+        // Absent: the default.
+        .{ .json = "{}", .expect = 0 },
+    };
+
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(root);
+
+        const env_mod = @import("env.zig");
+        defer env_mod.clearOverrides();
+        try env_mod.setOverride("HOME", root);
+        try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+        try tmp.dir.createDirPath(rt.io, ".claude");
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = case.json });
+
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, root, &opts);
+        defer loaded.deinit(allocator);
+
+        try testing.expectEqual(case.expect, loaded.config.bash_output_max_chars);
+    }
 }
 
 test "config-layout-17: .claude/settings.json alwaysThinkingEnabled/autoCompactWindow/includeCoAuthoredBy bridge into Config" {
