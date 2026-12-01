@@ -4646,7 +4646,39 @@ pub const AgentRuntime = struct {
         // whose answer is unexecuted markup. The diagnostic that replaces the
         // markup carries no markup of its own, so the contract holds for its
         // own output too.
-        if (textual_tool_call.find(final_text)) |typed_call| {
+        //
+        // ── Scope: `final_text` is not always an answer ─────────────────────
+        //
+        // With a response schema in force (`--json-schema`), `final_text` is
+        // a MACHINE payload rather than prose: the structured-output paths
+        // above put the schema-validated JSON there -- the `StructuredOutput`
+        // tool's arguments, or a closing message that validated against the
+        // schema -- and `sdk/headless.structuredOutputFor` reads the result
+        // envelope's `structured_output` field straight off it. The guard's
+        // premise, "the answer is markup the model typed instead of calling a
+        // tool", is simply false of such a payload, and the detector's
+        // exemptions cannot rescue it: a fence and an inline code span are
+        // MARKDOWN notions, and a JSON document has neither, so every marker
+        // inside a JSON string value counted as plain text. A payload that
+        // merely REPORTED this failure mode -- the natural shape of a
+        // `--json-schema` call that asks a model about tool-call markup --
+        // was therefore freed, replaced with English prose and reported as
+        // `error_during_execution`, and because `structuredOutputFor` yields
+        // nothing for a final text that does not start with `{`/`[` the
+        // caller lost its `structured_output` field along with its exit code.
+        //
+        // Re-deciding it here, rather than carrying a flag down from the
+        // structured-output `break`, is what keeps the exemption from going
+        // stale: every later write to `final_text` (a stall message, the
+        // max-rounds stop, the answer a Stop-hook continuation produced) is
+        // judged on its own, and `isStructuredPayload` fails closed -- raw
+        // markup is not parseable JSON, so no schema can make it a payload.
+        const final_text_is_structured_payload = try structured_output_mod.isStructuredPayload(
+            self.allocator,
+            self.pending_response_schema,
+            final_text,
+        );
+        if (!final_text_is_structured_payload) if (textual_tool_call.find(final_text)) |typed_call| {
             // Same precedence rule as the max-rounds stop above: an earlier
             // terminal break (a hard provider failure, a host interrupt, a
             // budget cap) already said something truer about why the turn
@@ -4669,7 +4701,7 @@ pub const AgentRuntime = struct {
             try self.appendHistoryTurn(.assistant, contract_msg);
             self.allocator.free(final_text);
             final_text = contract_msg;
-        }
+        };
 
         emitProgress(reporter, "saving session state");
         // Record the working directory as the session's origin breadcrumb

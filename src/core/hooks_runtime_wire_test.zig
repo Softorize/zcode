@@ -992,6 +992,117 @@ test "output contract: typed-out markup reprompts for a real tool call first" {
     try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
 }
 
+// ── ...and the contract does not eat a structured-output payload ────────────
+//
+// `--json-schema` makes `final_text` a MACHINE payload, not an assistant
+// answer: the structured-output paths put the schema-validated JSON there and
+// `sdk/headless.structuredOutputFor` reads the result envelope's
+// `structured_output` straight off it. The detector's exemptions are Markdown
+// notions -- a fenced block, an inline code span -- and a JSON document has
+// neither, so before this was scoped every marker inside a JSON string value
+// counted as "plain" text: a payload that merely REPORTED this failure mode
+// was freed, replaced with English prose and reported as
+// `error_during_execution`, and the caller lost the `structured_output` field
+// (structuredOutputFor returns nothing for a final text that does not start
+// with `{`/`[`) along with its exit code.
+
+test "output contract: a schema-valid payload survives even when it quotes tool-call markup" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // A payload the schema accepts, whose string value happens to contain the
+    // markup the guard hunts for. Nothing is wrong with this answer: the model
+    // is reporting on a tool-call-markup bug, which is exactly the kind of
+    // report a `--json-schema` caller asks for.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"{\\\"answer\\\":\\\"the model emitted <tool_call>Monitor</tool_call> instead of a real call\\\"}\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    h.runtime.pending_response_schema = try alloc.dupe(u8,
+        \\{"type":"object","required":["answer"]}
+    );
+    h.cfg.max_structured_output_retries = 2;
+
+    var result = try h.runtime.handlePromptDetailed("report the bug as JSON");
+    defer result.deinit(alloc);
+
+    // 1. The turn succeeded: a validated payload is not a contract violation.
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    // 2. The payload reached the caller byte-for-byte, markup and all.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "<tool_call>Monitor</tool_call>") != null);
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "\"answer\"") != null);
+    // 3. And so the `structured_output` field is actually populated, which is
+    //    the whole point of the flag.
+    const structured = try sdk_headless.structuredOutputFor(
+        alloc,
+        h.runtime.pending_response_schema,
+        result.final_text,
+    );
+    defer if (structured.len > 0) alloc.free(structured);
+    try testing.expect(structured.len > 0);
+    try testing.expect(std.mem.indexOf(u8, structured, "<tool_call>Monitor") != null);
+}
+
+test "output contract: an active schema never buys an exit-0 turn that answers with markup" {
+    // The fail-closed half, end to end: `--json-schema` scopes the guard, it
+    // does not disable it. A turn whose closing text is raw markup is not a
+    // payload (markup does not parse as JSON, so no schema makes it one), and
+    // the turn must still fail and still not hand the markup back -- here via
+    // the schema-retry ceiling, which reaches this answer first and is the
+    // truer reason; `isStructuredPayload`'s own tests pin the predicate the
+    // contract consults.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"SCHEMA_ACTIVE_RAW_MARKUP <tool_call>Monitor<arg_key>command</arg_key><arg_value>wait</arg_value></tool_call>\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    h.runtime.pending_response_schema = try alloc.dupe(u8,
+        \\{"type":"object","required":["answer"]}
+    );
+    // No schema retries: the first non-conforming answer ends the turn, so the
+    // contract sees the markup rather than the retry-cap message.
+    h.cfg.max_structured_output_retries = 0;
+
+    var result = try h.runtime.handlePromptDetailed("report the bug as JSON");
+    defer result.deinit(alloc);
+
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "<tool_call>") == null);
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "<arg_key>") == null);
+    try testing.expect(sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
+}
+
 // --- hooks-permissions-02 (CORRECTED): StopFailure fires instead of Stop ----
 // when the turn ends on a model/API error, not (per the original gap guess)
 // when a Stop *hook's* own execution fails -- see agent_runtime.zig's

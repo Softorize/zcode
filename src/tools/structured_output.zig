@@ -327,9 +327,99 @@ pub fn run(
     return extractFinalResult(allocator, candidate_json);
 }
 
+/// True when `text` is a structured-output PAYLOAD for the schema that is in
+/// force -- machine data the caller asked for -- rather than an assistant
+/// answer written for a human to read.
+///
+/// `schema_json` is the active response schema (`--json-schema` /
+/// `AgentRuntime.pending_response_schema`). A null schema means no structured
+/// output was requested, so nothing is a payload: unlike `validate`, which
+/// treats a missing schema as the reference's passthrough default, this
+/// predicate answers "was structured output asked for AND is this it".
+///
+/// The agent loop's end-of-turn guards need the distinction because the
+/// structured-output paths put the validated JSON into `final_text`, the same
+/// field that otherwise holds the model's closing prose. A guard that reads
+/// that field as prose -- the textual-tool-call output contract is the one
+/// that bit -- must skip a payload, whose contents are the caller's business
+/// and not the agent's.
+///
+/// It fails CLOSED by construction: `validate` rejects anything that is not
+/// parseable JSON, so prose and raw chat-template markup are never payloads
+/// no matter what schema is active.
+pub fn isStructuredPayload(
+    allocator: std.mem.Allocator,
+    schema_json: ?[]const u8,
+    text: []const u8,
+) !bool {
+    const schema = schema_json orelse return false;
+    if (std.mem.trim(u8, schema, " \t\r\n").len == 0) return false;
+    var vres = try validate(allocator, schema, text);
+    defer vres.deinit(allocator);
+    return vres.ok;
+}
+
 // --- Tests ---
 
 const testing = std.testing;
+
+test "isStructuredPayload: a schema-valid payload is a payload, markup inside it and all" {
+    // The JSON a `--json-schema` caller asked for. That one of its string
+    // values quotes `<tool_call>` is immaterial: this is data, and a JSON
+    // document has no fences or code spans with which to quote anything.
+    const schema =
+        \\{"type":"object","required":["answer"]}
+    ;
+    try testing.expect(try isStructuredPayload(testing.allocator, schema,
+        \\{"answer":"the model emitted <tool_call>Monitor</tool_call> instead of a real call"}
+    ));
+}
+
+test "isStructuredPayload: no schema in force means nothing is a payload" {
+    // Not the same question `validate` answers: with no schema it accepts any
+    // object as passthrough, but an ordinary turn has no structured output to
+    // protect, so its final text must stay subject to every prose guard.
+    try testing.expect(!try isStructuredPayload(testing.allocator, null,
+        \\{"answer":"ok"}
+    ));
+    try testing.expect(!try isStructuredPayload(testing.allocator, "   ",
+        \\{"answer":"ok"}
+    ));
+}
+
+test "isStructuredPayload: fails closed on prose and on raw tool-call markup" {
+    const schema =
+        \\{"type":"object","required":["answer"]}
+    ;
+    // Prose, with or without markup in it, is not JSON and so never a payload.
+    try testing.expect(!try isStructuredPayload(testing.allocator, schema, "Here is the answer: 42"));
+    try testing.expect(!try isStructuredPayload(
+        testing.allocator,
+        schema,
+        "I'll wait using Monitor.<tool_call>Monitor<arg_key>command</arg_key>",
+    ));
+    try testing.expect(!try isStructuredPayload(testing.allocator, schema, ""));
+    // Valid JSON that misses the schema is not a payload either -- the loop's
+    // own retry/cap accounting owns that case.
+    try testing.expect(!try isStructuredPayload(testing.allocator, schema,
+        \\{"other":"<tool_call>Monitor"}
+    ));
+}
+
+test "isStructuredPayload: a malformed schema still demands JSON" {
+    // `validate` degrades a broken schema to passthrough rather than failing
+    // the candidate, so the JSON requirement is the only thing left standing
+    // between the guard and raw markup. It must stand.
+    const broken = "{not json";
+    try testing.expect(try isStructuredPayload(testing.allocator, broken,
+        \\{"answer":"ok"}
+    ));
+    try testing.expect(!try isStructuredPayload(
+        testing.allocator,
+        broken,
+        "<tool_call>Monitor<arg_key>command</arg_key>",
+    ));
+}
 
 test "isEnabled gates on non-interactive sessions only" {
     // Present in the non-interactive tool set, absent in interactive.
