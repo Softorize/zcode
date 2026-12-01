@@ -611,7 +611,7 @@ test "runtime loop: a non-blocking Stop hook ends the turn with no extra round" 
 // and assert on TurnResult.terminal_reason, the machine-readable discriminator
 // added for this task. The mock provider drives the loop without network.
 
-test "agent-loop-deep-11: structured-output retry cap stops with the typed reason after N retries" {
+test "agent-loop-deep-11: structured-output cap stops with the typed reason after N attempts" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -638,7 +638,7 @@ test "agent-loop-deep-11: structured-output retry cap stops with the typed reaso
     try h.useMockProvider();
 
     // Activate a response schema (requires an object with key "answer") and a
-    // cap of 2: the loop should retry exactly twice, then stop.
+    // budget of 2 ATTEMPTS: a first try plus one retry, then stop.
     h.runtime.pending_response_schema = try alloc.dupe(u8,
         \\{"type":"object","required":["answer"]}
     );
@@ -648,13 +648,183 @@ test "agent-loop-deep-11: structured-output retry cap stops with the typed reaso
     defer result.deinit(alloc);
 
     try testing.expectEqual(agent_runtime.TerminalReason.max_structured_output_retries, result.terminal_reason);
-    // Exactly two corrective system nudges were injected (one per retry) before
-    // the cap stopped the turn.
+    // ONE corrective system nudge, not two. The documented budget counts
+    // attempts and not retries on top of a first try -- "Defaults to 5, a
+    // first attempt plus four retries" -- so a budget of 2 buys 2 model
+    // requests with 1 nudge between them. Testing the budget before charging
+    // the attempt spent 2 on 3 requests: one extra round of tokens past what
+    // the operator asked to pay for, every time.
     var nudge_count: usize = 0;
     for (h.runtime.history.view()) |turn| {
         if (std.mem.indexOf(u8, turn.content, "did not match the required output schema") != null) nudge_count += 1;
     }
-    try testing.expectEqual(@as(usize, 2), nudge_count);
+    try testing.expectEqual(@as(usize, 1), nudge_count);
+    // And the answer reports the attempts actually made, which is the budget.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "Stopped after 2 attempt(s)") != null);
+}
+
+test "bench-r6 headless-structured-output: a repeated StructuredOutput call fails the run, it does not complete it" {
+    // The regression that made a `--json-schema` run the model never satisfies
+    // exit 0 with `subtype: success`, an empty `result` and no
+    // `structured_output` field at all.
+    //
+    // Three links, all pinned here. The schema is delivered to the model as a
+    // TOOL it must call, so (a) the retry/ceiling block further up the loop --
+    // guarded on `tool_calls.len == 0`, i.e. a final TEXT answer -- could never
+    // see it, leaving `max_structured_output_retries` as dead code on this
+    // path; (b) a model that cannot satisfy the schema re-sends a
+    // byte-identical call, which the generic no-progress stall guard read as
+    // "repeated itself, nothing more to do" and ended as `.completed`; and (c)
+    // the guard sits ABOVE the old acceptance block, so judging the payload
+    // there alone could not have helped.
+    //
+    // ONE scripted response, so the mock clamps and every round is
+    // byte-identical -- exactly the shape the stall guard used to claim.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // A `StructuredOutput` call whose payload violates the schema below: a
+    // string where an array is required.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[{\"name\":\"StructuredOutput\",\"args\":{\"functions\":\"REPEATED_BAD_PAYLOAD\"}}]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    h.runtime.pending_response_schema = try alloc.dupe(u8,
+        \\{"type":"object","properties":{"functions":{"type":"array","items":{"type":"string"}}},"required":["functions"]}
+    );
+    h.cfg.max_structured_output_retries = 2;
+
+    var result = try h.runtime.handlePromptDetailed("list the function names");
+    defer result.deinit(alloc);
+
+    // The run FAILS, with the typed reason, and reports an error subtype.
+    try testing.expectEqual(agent_runtime.TerminalReason.max_structured_output_retries, result.terminal_reason);
+    try testing.expect(result.terminal_reason != .completed);
+    try testing.expect(sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
+    // The answer says why, rather than leaving the envelope's `result` empty.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "Stopped after 2 attempt(s)") != null);
+    // The model was TOLD what the validator rejected -- the tool ran and
+    // validated against the active schema instead of being refused for want
+    // of an interactive approver.
+    try testing.expect(h.historyContains("does not match required schema"));
+    try testing.expect(!h.historyContains("requires interactive approval"));
+    // And the payload the schema rejected was never passed off as the answer.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "REPEATED_BAD_PAYLOAD") == null);
+}
+
+test "bench-r6 headless-structured-output: a valid StructuredOutput payload still ends the turn as the answer" {
+    // The other side of the boundary the test above pins: moving the
+    // acceptance arm above the stall guard must not cost a conforming payload
+    // its turn-ending break, nor charge it an attempt.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[{\"name\":\"StructuredOutput\",\"args\":{\"functions\":[\"alpha\",\"beta\"]}}]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    h.runtime.pending_response_schema = try alloc.dupe(u8,
+        \\{"type":"object","properties":{"functions":{"type":"array","items":{"type":"string"}}},"required":["functions"]}
+    );
+    h.cfg.max_structured_output_retries = 2;
+
+    var result = try h.runtime.handlePromptDetailed("list the function names");
+    defer result.deinit(alloc);
+
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    // The payload IS the answer, which is where `structuredOutputFor` reads
+    // the envelope's `structured_output` from.
+    const structured = try sdk_headless.structuredOutputFor(
+        alloc,
+        h.runtime.pending_response_schema,
+        result.final_text,
+    );
+    defer if (structured.len > 0) alloc.free(structured);
+    try testing.expect(std.mem.indexOf(u8, structured, "alpha") != null);
+    try testing.expect(std.mem.indexOf(u8, structured, "beta") != null);
+    try testing.expect(!h.historyContains("does not match required schema"));
+}
+
+test "bench-r6 headless-structured-output: MAX_STRUCTURED_OUTPUT_RETRIES bounds the attempts" {
+    // The documented variable had no reader at all: the only thing that looked
+    // at `cfg.max_structured_output_retries` was the TOML key, so an operator
+    // who pinned the environment variable got the default 5 regardless.
+    //
+    // Three DISTINCT scripted answers, each a non-conforming
+    // `StructuredOutput` call carrying its own marker, so which ones the loop
+    // actually paid for is observable: a pin of 2 must spend the first two and
+    // never reach the third.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"ROUND_ONE\",\"tool_calls\":[{\"name\":\"StructuredOutput\",\"args\":{\"functions\":\"bad-one\"}}]}","{\"assistant\":\"ROUND_TWO\",\"tool_calls\":[{\"name\":\"StructuredOutput\",\"args\":{\"functions\":\"bad-two\"}}]}","{\"assistant\":\"ROUND_THREE\",\"tool_calls\":[{\"name\":\"StructuredOutput\",\"args\":{\"functions\":\"bad-three\"}}]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    h.runtime.pending_response_schema = try alloc.dupe(u8,
+        \\{"type":"object","properties":{"functions":{"type":"array","items":{"type":"string"}}},"required":["functions"]}
+    );
+    // The configured value is deliberately LARGER than the pin, so a pass only
+    // comes from reading the environment.
+    h.cfg.max_structured_output_retries = 9;
+    _ = setenv("MAX_STRUCTURED_OUTPUT_RETRIES", "2", 1);
+    defer _ = unsetenv("MAX_STRUCTURED_OUTPUT_RETRIES");
+
+    var result = try h.runtime.handlePromptDetailed("list the function names");
+    defer result.deinit(alloc);
+
+    try testing.expectEqual(agent_runtime.TerminalReason.max_structured_output_retries, result.terminal_reason);
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "Stopped after 2 attempt(s)") != null);
+    // Two attempts means two model requests: the first two scripted answers
+    // were seen and the third never was.
+    try testing.expect(h.historyContains("ROUND_ONE"));
+    try testing.expect(h.historyContains("ROUND_TWO"));
+    try testing.expect(!h.historyContains("ROUND_THREE"));
 }
 
 test "agent-loop-deep-11: a schema-valid answer completes with terminal_reason completed" {

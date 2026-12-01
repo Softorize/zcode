@@ -64,6 +64,49 @@ pub fn isPathSafetyTool(name: []const u8) bool {
     return false;
 }
 
+/// True for the synthetic tool that is not a tool at all: zcode's own
+/// answer-delivery channel for a `--json-schema` run.
+///
+/// `StructuredOutput` carries the model's FINAL ANSWER as its arguments. Its
+/// handler validates that payload against the active response schema and
+/// returns either the canonical JSON or the validator's corrective message
+/// (`tools/tool_dispatch.handleStructuredOutput`); it touches no file, runs no
+/// command and reaches no network. There is nothing for a user to grant, and
+/// no permission mode, rule or prompt should stand between the model and the
+/// answer channel the run REQUIRES it to use.
+///
+/// Gating it was a self-inflicted deadlock. The call matched no rule, so the
+/// generic tail asked `decide` for a verdict, `decide` answered `.ask`, and an
+/// unattended `--print` run has nobody to ask -- so `evaluate` refused with
+/// "permission mode requires interactive approval". The documented corrective
+/// loop lives on that same dispatch path, so the model was never told what the
+/// validator rejected; it re-sent the identical call; and the run ended with
+/// zcode's own answer tool listed in the envelope's `permission_denials`.
+///
+/// Both spellings the dispatch table answers to, so this agrees with
+/// `tools/tool_dispatch.zig`'s name table rather than drifting from it.
+///
+/// Deliberately NOT a blanket bypass: the justification is "there is nobody to
+/// prompt", so the exemption skips the INTERACTIVE prompt and nothing else.
+/// `agent_tools.executeToolCall` consults it below every operator control, and
+/// each of these still decides the call: the enterprise policy's
+/// `blocked_tools`, an active agent's `disallowedTools`,
+/// `--allowedTools`/`--disallowedTools`/`--tools`, `--restricted` removal, the
+/// sandbox and path-safety floors, a `PreToolUse` hook's deny, the permission
+/// mode's veto, a settings.json `permissions.deny`/`allow`/`ask` rule, and a
+/// `PermissionRequest` hook / `--permission-prompt-tool`. So an operator who
+/// switched the tool off, or who answers for unattended runs programmatically,
+/// still does.
+///
+/// What it skips is the gate's generic tail: `evaluate` and the terminal prompt
+/// it would reach for. Keep it there -- hoisting it above the rule gate makes a
+/// `deny` rule and the permission-prompt tool silently stop biting, since the
+/// rule gate's `.refused` arm is a `deny` entry's only enforcement point.
+pub fn isAnswerChannelTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "StructuredOutput") or
+        std.mem.eql(u8, name, "structured_output");
+}
+
 /// The offending path plus the reason, when the path-safety floor trips.
 pub const PathSafetyHit = struct {
     /// Borrowed from the caller's `args` string.
@@ -412,6 +455,28 @@ test "reference mode dontAsk denies high without rules" {
     try testing.expect(!high.approved);
     const low = try evaluate("dontAsk", .LOW, false, true, false, false, null, null, null);
     try testing.expect(low.approved);
+}
+
+test "the answer channel is recognised under both dispatch spellings and nothing else" {
+    // The predicate the tool gate exempts from the approval decision. It must
+    // cover both names `tools/tool_dispatch.zig`'s table answers to -- the gate
+    // sees whichever one the model emitted -- and it must stay that narrow: a
+    // name that merely LOOKS related is an ordinary tool, and widening this
+    // would hand an unattended run a silent auto-approval it never asked for.
+    try testing.expect(isAnswerChannelTool("StructuredOutput"));
+    try testing.expect(isAnswerChannelTool("structured_output"));
+
+    try testing.expect(!isAnswerChannelTool("StructuredOutputWrite"));
+    try testing.expect(!isAnswerChannelTool("structured_output_write"));
+    try testing.expect(!isAnswerChannelTool("Structured"));
+    try testing.expect(!isAnswerChannelTool("Write"));
+    try testing.expect(!isAnswerChannelTool("Bash"));
+    try testing.expect(!isAnswerChannelTool(""));
+
+    // And it is a DIFFERENT question from the two path-shaped predicates, so
+    // exempting it cannot drag the path-safety floor along with it.
+    try testing.expect(!isEditTool("StructuredOutput"));
+    try testing.expect(!isPathSafetyTool("StructuredOutput"));
 }
 
 test "the `default` baseline mode is evaluated, never treated as an unknown mode" {
