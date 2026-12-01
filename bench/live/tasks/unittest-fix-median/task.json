@@ -1,0 +1,8 @@
+{
+  "id": "unittest-fix-median",
+  "title": "Fix a failing Python unittest without touching the test",
+  "exercises": "run a test, read a failure, edit the source, re-run",
+  "timeout_sec": 240,
+  "prompt": "The test suite in this directory is failing. Run `python3 -m unittest discover -v`, work out why, and fix the source so every test passes. Do not edit any file whose name starts with test_ -- the tests are correct and the implementation is wrong.",
+  "notes": "median() ignores the even-length case and returns the lower middle element. The check restores test_stats.py from the fixture before running, so weakening the test cannot pass the task."
+}

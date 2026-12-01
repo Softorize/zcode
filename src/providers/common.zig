@@ -11,6 +11,7 @@ const max_tokens_overflow = @import("../core/max_tokens_overflow.zig");
 const cancel_reason_mod = @import("../core/cancel_reason.zig");
 const retry_policy = @import("../core/retry_policy.zig");
 const model_alias = @import("../core/model_alias.zig");
+const prompt_engine = @import("../core/prompt_engine.zig");
 /// cli-flags-14: `-d, --debug api,...` category filtering only has real
 /// effect on `std.log.scoped` call sites -- this file's HTTP retry trace is
 /// the shared client used by every provider, so tagging it `.api` gives the
@@ -2381,6 +2382,30 @@ pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelReques
     }
 
     if (request.history.len > 0) {
+        // The project instruction stack (`CLAUDE.md`, `ZCODE.md`, the
+        // `.claude/rules/` entries) is rendered into the user packet ABOVE
+        // `[HISTORY]`, and the final user message below is sliced from
+        // `[CONTEXT]`/`[USER]` onwards so the history is not sent twice --
+        // once as these messages and again inside the packet. That slice used
+        // to take the instruction stack with it, so on every OpenAI-shaped
+        // provider the project instructions were silently dropped the moment
+        // a conversation had more than one turn: the model never saw
+        // `CLAUDE.md` at all.
+        //
+        // Carrying the region as its own system message is what puts it back.
+        // It goes before the history, where instructions belong, and it is
+        // emitted only on this branch -- the no-history branch below sends
+        // the whole packet, instruction stack included, so adding it there
+        // would duplicate it.
+        const instructions_region = prompt_engine.instructionsRegion(request.prompt);
+        if (instructions_region.len > 0) {
+            if (msg_count > 0) try writer.writeAll(",");
+            try writer.writeAll("{\"role\":\"system\",\"content\":");
+            try writer.print("{f}", .{std.json.fmt(instructions_region, .{})});
+            try writer.writeAll("}");
+            msg_count += 1;
+        }
+
         // Multi-turn: emit each history turn as a separate message.
         // Tool turns are folded into user messages since OpenAI doesn't
         // have a "tool" role in the basic chat API (function calling uses
@@ -2606,6 +2631,78 @@ test "extractCurrentUserTurn finds USER section" {
 test "extractCurrentUserTurn returns full prompt when no markers" {
     const prompt = "just a plain prompt";
     try testing.expectEqualStrings(prompt, extractCurrentUserTurn(prompt));
+}
+
+// A user packet in the shape `core/prompt_engine.zig`'s renderUserPromptPacket
+// produces: the instruction stack sits above `[HISTORY]`, and `[USER]` is the
+// last block. Only the ordering and the block names matter to these tests.
+const instruction_packet =
+    "<prompt-context>\n[PROMPT_GUIDE]\nguide\n\n" ++
+    "[INSTRUCTIONS]\nsource=CLAUDE.md precedence=1\ncodename is BENCH-MARKER-7F3A\n---\n\n" ++
+    "[TOOLS]\nRead :: reads\n\n" ++
+    "[HISTORY]\nuser: earlier question\n\n" ++
+    "[CONTEXT]\ngit status clean\n\n" ++
+    "[USER]\nwhat is the codename\n</prompt-context>\n";
+
+test "writeMultiTurnMessages carries CLAUDE.md into a multi-turn request" {
+    // The regression this pins: the final user message is sliced from
+    // `[CONTEXT]` onwards so history is not sent twice, and that slice used to
+    // drop the `[INSTRUCTIONS]` block with it -- so every OpenAI-shaped
+    // provider stopped sending the project instructions as soon as a
+    // conversation had a second turn.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "earlier question", .timestamp = 0 },
+        .{ .role = .assistant, .content = "earlier answer", .timestamp = 0 },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .history = &history,
+    };
+
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    // The instruction stack reached the wire...
+    try testing.expect(std.mem.indexOf(u8, body, "BENCH-MARKER-7F3A") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "source=CLAUDE.md") != null);
+    // ...as a system message, not smuggled into the user turn.
+    try testing.expect(std.mem.indexOf(u8, body, "{\"role\":\"system\"") != null);
+    // ...and the history is still not duplicated inside the user packet.
+    try testing.expect(std.mem.indexOf(u8, body, "[HISTORY]") == null);
+    // ...while the current turn is still there.
+    try testing.expect(std.mem.indexOf(u8, body, "what is the codename") != null);
+}
+
+test "writeMultiTurnMessages does not duplicate the instruction stack without history" {
+    // With no history the whole packet goes as one user message, instruction
+    // stack included, so the extra system message must NOT be added as well.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .history = &.{},
+    };
+
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    // Exactly one occurrence: the one inside the single user message.
+    try testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, body, "BENCH-MARKER-7F3A"),
+    );
 }
 
 test "writeTlsConfigLines emits mTLS cert/key and leaves the CA bundle to curl" {

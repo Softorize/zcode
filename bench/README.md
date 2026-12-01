@@ -27,6 +27,17 @@ bench/
 
 Python 3 standard library only. No pip dependencies, ever.
 
+### The other tier
+
+This benchmark answers "does zcode implement the documented protocol?" It
+cannot answer "can zcode actually finish a piece of work?" — a CLI can be
+protocol-perfect and still mangle a quote or give up after one failing command.
+
+That question belongs to **`bench/live/`**: the same two CLIs, driven against a
+*real* model through real coding tasks, each scored by a hidden check script
+against the artifact left on disk. It needs an inference endpoint, it is not
+deterministic, and it is **not in CI**. See `bench/live/README.md`.
+
 ---
 
 ## How to run

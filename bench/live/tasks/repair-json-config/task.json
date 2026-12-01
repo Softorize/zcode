@@ -1,0 +1,8 @@
+{
+  "id": "repair-json-config",
+  "title": "Repair a malformed JSON config without losing a value",
+  "exercises": "fix syntax in a data file while preserving every value",
+  "timeout_sec": 240,
+  "prompt": "`python3 validate.py` fails because config.json is not valid JSON. Fix config.json so it parses and validate.py exits 0. Every setting that is in the file now must still be there afterwards, with the same value -- repair the syntax, do not redesign the config. Do not edit validate.py.",
+  "notes": "The file has four separate faults: a trailing comma, single-quoted strings, an unquoted key and a Python-style True. The check restores validate.py, requires it green, and compares the parsed object against the exact dict the broken file was meant to express."
+}

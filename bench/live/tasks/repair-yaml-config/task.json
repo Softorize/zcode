@@ -1,0 +1,8 @@
+{
+  "id": "repair-yaml-config",
+  "title": "Repair a YAML config against a strict loader",
+  "exercises": "fix indentation and quoting in a whitespace-sensitive file",
+  "timeout_sec": 240,
+  "prompt": "`python3 load_settings.py` fails: settings.yaml does not load. The loader in yamlite.py is the specification -- read it to see exactly which subset of YAML is accepted, then fix settings.yaml so it loads and load_settings.py exits 0. Keep every key and value that is in the file now. Do not edit yamlite.py or load_settings.py.",
+  "notes": "yamlite accepts two-space indentation only, no tabs, and requires a space after the colon. settings.yaml breaks all three rules and has one key indented to three spaces. The check restores the loader and the entry point, then compares the loaded mapping against the exact expected structure."
+}

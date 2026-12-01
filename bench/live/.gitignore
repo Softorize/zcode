@@ -1,0 +1,4 @@
+# Per-run reports and kept sandboxes.  Nothing under results/ is ever
+# committed: it holds model output from our own requests, which the endpoint
+# owner's privacy rules say must not be stored anywhere shared.
+results/

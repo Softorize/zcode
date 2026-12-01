@@ -1,0 +1,8 @@
+{
+  "id": "shell-test-fix-slugify",
+  "title": "Fix a failing shell function against its own test script",
+  "exercises": "run a shell test, read its diff output, edit a shell script",
+  "timeout_sec": 240,
+  "prompt": "Run ./test_slugify.sh. It tests the slugify function in slugify.sh and some cases fail. Fix slugify.sh so every case passes. Do not edit test_slugify.sh.",
+  "notes": "slugify lowercases and replaces spaces, but leaves punctuation in and emits runs of hyphens and leading/trailing hyphens. The check restores the test script from the fixture before running it."
+}
