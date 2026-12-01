@@ -97,6 +97,14 @@ pub const ToolExecutionRequest = struct {
     /// the Bash handler sources it before the command so the model's shell
     /// sees the user's aliases/functions. Borrowed -- the runtime owns it.
     shell_snapshot_path: ?[]const u8 = null,
+    /// The id of the session this call belongs to, exported into a Bash
+    /// command's subprocess as the documented `CLAUDE_CODE_SESSION_ID` so a
+    /// script the command invokes can correlate itself with the session.
+    /// Null at call sites with no session in reach (the API server, tests);
+    /// those export nothing. Borrowed -- the runtime owns it -- and it is the
+    /// runtime's FINAL id, so `--session-id` and a resumed session both reach
+    /// the child correctly.
+    session_id: ?[]const u8 = null,
     /// Phase 9 Task 1: secondary-summarization context for WebFetch's `prompt`
     /// pass. When set alongside a non-null `prompt` arg, the WebFetch handler
     /// routes the fetched content through a small/fast model that answers the
@@ -494,7 +502,8 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
     const limits: shell_tool.OutputLimits = .{
         .max_chars = if (req.config_ctx) |c| c.bash_output_max_chars else 0,
     };
-    return shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, settings_env, limits);
+    const child_env: shell_tool.ChildEnv = .{ .settings_env = settings_env, .session_id = req.session_id };
+    return shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, child_env, limits);
 }
 
 fn renderManagedBackgroundShellStart(allocator: std.mem.Allocator, command: []const u8, raw: []const u8) ![]u8 {
