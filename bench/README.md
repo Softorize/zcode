@@ -73,32 +73,29 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 213 / 222 = 96%** (zcode 0.12.74, reference `claude` 2.1.333).
+**Current score: 222 / 222 = 100%** (zcode 0.12.75, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
-a documented event missing on the one code path no scenario exercised). That is
-why the denominator moved and the percentage fell — the new scenarios are
-findings, not regressions.
+a documented event missing on the one code path no scenario exercised). Round 2
+then closed all nine remaining failures: the seven open gaps, and both of the
+deliberate divergences.
 
-Two of the nine failures are deliberate divergences where zcode fails closed
-and the reference does not: `pretooluse-exit2-blocks-bash` (a hook declared in a
-project-scope `settings.json` does not run in an untrusted workspace) and
-`mcp-project-config-loads` (a project-scope `.mcp.json`'s servers are not spawned
-in one). Both need a workspace-trust product decision rather than a fix; see the
-0.12.74 section of `CHANGELOG.md`. Do not "fix" either by loosening the check.
+The two divergences were retired by a product decision, not by loosening a
+check. `pretooluse-exit2-blocks-bash` and `mcp-project-config-loads` both failed
+because zcode had no workspace-trust concept to gate on, so it refused project-
+supplied hooks and `.mcp.json` servers in every kind of run. zcode now has one
+(`src/core/workspace_trust.zig`): a `--print`/SDK run trusts its checkout by
+default, as the public documentation describes, an interactive session still
+requires `zcode trust allow`, and four documented switches
+(`ZCODE_WORKSPACE_TRUST`, a `workspaceTrust` settings key, `--bare`,
+`--setting-sources user`) turn the default grant off. See the 0.12.75 section of
+`CHANGELOG.md`.
 
-The other seven are open gaps, each failing against a reference that passes:
-
-| scenario | zcode today |
-| --- | --- |
-| `bare-mode-skips-claude-md` | `--bare` still sends the project `CLAUDE.md` |
-| `bare-mode-does-not-run-a-user-hook` | `--bare` still runs a user-scope `PreToolUse` hook |
-| `disallowed-tools-star-removes-every-tool` | `--disallowedTools "*"` leaves the whole tool set advertised |
-| `read-deny-rule-blocks-grep` | a `Read(...)` deny rule does not cover `Grep` on that path |
-| `disable-bypass-permissions-mode-refuses-the-mode` | `permissions.disableBypassPermissionsMode` does not stop `--permission-mode bypassPermissions` |
-| `bash-output-max-chars-setting-ignores-the-env-var` | `bashOutputMaxChars` does not outrank `BASH_MAX_OUTPUT_LENGTH` |
-| `bash-maintain-project-working-dir-env-resets-cwd` | `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` is not honoured |
+A 100% score is a statement about *this* suite, not about parity in general. The
+way to move it is to add scenarios for documented behaviour nothing here covers
+yet, calibrate them against the reference, and fix whatever they find — not to
+protect the number.
 
 ### The ratchet
 

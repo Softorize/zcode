@@ -33,8 +33,10 @@
     "bash-env-from-settings",
     "bash-failed-output-keeps-head-and-tail",
     "bash-huge-output-truncated",
+    "bash-maintain-project-working-dir-env-resets-cwd",
     "bash-max-output-length-env-shrinks-the-window",
     "bash-nonzero-exit-is-error",
+    "bash-output-max-chars-setting-ignores-the-env-var",
     "bash-quotes-and-separators-survive",
     "bash-stdout-and-stderr-both-reach-the-model",
     "bash-timeout-moves-command-to-background",
@@ -58,6 +60,7 @@
     "default-mode-accept-edits-from-settings-writes-a-file",
     "deny-rule-blocks-bash",
     "disable-all-hooks-setting-stops-a-blocking-hook",
+    "disable-bypass-permissions-mode-refuses-the-mode",
     "disabled-mcpjson-servers-rejects-the-named-server",
     "disallowed-tools-bare-name-removes-tool",
     "disallowed-tools-beats-allowed-tools",
@@ -160,6 +163,7 @@
     "project-settings-env-cannot-set-home",
     "rate-limit-honours-retry-after",
     "read-binary-extension-refused",
+    "read-deny-rule-blocks-grep",
     "read-deny-rule-blocks-read",
     "read-directory-is-error",
     "read-image-as-visual-content",
@@ -220,5 +224,5 @@
     "write-overwrites-whole-file",
     "write-unread-file-refused"
   ],
-  "updated_at": "2026-11-30"
+  "updated_at": "2026-12-01"
 }

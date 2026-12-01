@@ -4,6 +4,212 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 2 (0.12.75)
+
+Six more lanes against `bench/`, now 222 scenarios. Round 1 closed the wire,
+the headless contract and the tool semantics; round 2 is about the knobs and
+gates that the public documentation describes but zcode either ignored or
+applied in the wrong scope. It also retires both of round 1's "deliberate
+divergences" by giving zcode the workspace-trust concept it said it lacked.
+
+#### Bash tool: two documented environment knobs
+
+- `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` is now honoured. The "snap back to
+  the project root after every command" behaviour was already implemented, but
+  only zcode's private `ZCODE_MAINTAIN_PROJECT_CWD` spelling turned it on; the
+  documented name was ignored, so a `cd` stuck and the next command's relative
+  paths resolved in the subdirectory. Either name now works.
+- New `bashOutputMaxChars` setting (`settings.json`, all five sources, up to
+  128,000 characters) sizes the inline output ceiling and the read-back window
+  together. When it is set it outranks `BASH_MAX_OUTPUT_LENGTH`, which is then
+  not consulted at all. With the setting absent, `BASH_MAX_OUTPUT_LENGTH`
+  governs exactly as before.
+
+#### Headless: retry and plugin-load visibility
+
+- `--output-format stream-json` now emits the documented `system`/`api_retry`
+  event before each provider retry, carrying `attempt`, `max_retries`,
+  `retry_delay_ms`, `error_status` (`null` when the attempt got no HTTP
+  response) and the `error` category. Every provider benefits at once: the
+  event is driven by the process-wide retry fan-out each adapter's retry loop
+  already calls, which until now only the interactive spinner listened to, so a
+  headless retry was invisible.
+- The turn-level retry loop announces on that seam too. `agent_history`'s
+  `callWithAdapter` wraps both the buffered and the streaming branch and
+  notified neither, so a retried `--include-partial-messages` turn stayed
+  silent even though the buffered sibling did not; the env-gated
+  persistent/unattended retry branch had the same hole.
+- Attempt numbering is per layer, and now documented as such at the call site,
+  on `providers/common.RetryEvent.attempt` and on
+  `sdk/headless.TurnEventLog.retry_budget`. Each retry layer counts its own
+  attempts against its own budget, so a request that retries in both announces
+  `attempt: 1` once per layer.
+- `system`/`init` now carries the documented `plugin_errors` array when a
+  `--plugin-dir` fails to load, each entry `{plugin, type, message, path}` with
+  the resolved absolute path so several `--plugin-dir` values can be told
+  apart. Loading stays non-fatal (the run still exits 0 with a success result),
+  but a failure is no longer silent: it was discarded by a bare `catch
+  continue`, which left the documented CI gate for "my plugin didn't load" with
+  nothing to read. The key is omitted when there are no errors, matching
+  `mcp_server_errors`.
+- `core/plugins.listWithErrors` is the new error-reporting entry point;
+  `plugins.list` keeps its old quiet behaviour for its existing callers.
+
+#### Permissions: rule reach and the bypass kill switch
+
+- A `dir/**`, `dir/*`, `dir/` or bare `dir` path rule now covers the directory
+  **itself**, not only the files beneath it, for every rule type. `Grep` and
+  `Glob` are handed a directory as their path argument, so
+  `deny: ["Read(./secret-dir/**)"]` silently did not reach them and the matched
+  line went to the model. The allow side is covered too, as the documentation's
+  "How deep a pattern matches" section states: excluding it was not
+  fail-closed in effect, it just turned `allow: ["Read(src/**)"]` plus
+  `Grep path=src` into a prompt, i.e. a refusal in a `--print` run of a search
+  the rule approves.
+- `permissions.disableBypassPermissionsMode` is honoured from any settings
+  file, not just the managed/policy scope — the documented self-lockout ("a
+  user can set it in their own settings to lock themselves out of bypass
+  mode") previously did nothing. A policy-scope setting still refuses the
+  invocation outright; an ordinary user/project/local/`--settings` setting now
+  downgrades the requested mode and lets the run start, so every call faces the
+  normal permission gate.
+- A refused bypass now lands in the mode its own warning names. The downgrade
+  rewrote `approval_mode`/`permission_mode` only when they already held a
+  bypass name, while `-y`/`--yolo`/`--dangerously-skip-permissions` set only
+  the `yolo` flag — so the run continued in `tiered-auto`, which auto-approves
+  the whole LOW *and MEDIUM* tier (Bash is MEDIUM), while stderr said
+  "continuing in 'default' mode". Interactive sessions and any run that names
+  a mode were exposed; the plain headless path was masked by
+  `applyHeadlessManualDefault`. The downgrade is not an unconditional
+  overwrite: it moves the run off only the modes that auto-approve more than
+  `default` would (the bypass spellings, `acceptEdits`, `tiered-auto`), so
+  `--permission-mode plan -y` keeps `plan` rather than being widened by the
+  code asked to narrow it, and an unset `permission_mode` stays unset.
+- `/yolo`, the auto-mode dialog and `/permissions mode bypassPermissions` now
+  consult `permissions.disableBypassPermissionsMode` in both scopes, so a
+  user-scope lockout cannot be undone from inside the session (`/permissions
+  mode` persists the mode, so the hole would have outlived it). Their shared
+  refusal message no longer blames "managed settings".
+
+#### `--bare` is a real auto-discovery kill switch
+
+- `--bare` / `--simple` now skips auto-discovery of hooks, skills, custom
+  commands, subagents, installed plugins, MCP servers, auto memory and
+  CLAUDE.md — not just auto-memory. It still reads the settings files and their
+  permission rules, so a deny or allow rule in `~/.claude/settings.json`
+  applies exactly as it does without the flag even though the `hooks` block in
+  that same file does not run.
+- No hooks run from any source under `--bare`: settings.json hooks, legacy
+  `.sh` hook files, plugin-manifest hooks and session-registered hooks are all
+  stopped at one gate.
+- The project's CLAUDE.md / AGENTS.md / GEMINI.md / ZCODE.md (and
+  `.claude/rules/*.md`) are not loaded, and the skills listing is not sent.
+- Only `--mcp-config` servers are connected; project `.mcp.json` and the
+  settings-scope registries are not read.
+- `--agents <file-or-json>` and `--plugin-dir` still load under `--bare`, and
+  the built-in skills and agents are unaffected — bare mode skips disk
+  discovery, not the things you hand it. A `--plugin-dir` plugin's skills and
+  subagents were inert because their only consumers returned before
+  `appendPluginSkills`/`appendPluginAgents`; both now run under their own bare
+  gate. Hooks remain the one documented exception.
+- Bare mode no longer defeats enterprise-managed hooks. The bare branch
+  returned `disable_all` — a verdict reachable only from the policy source —
+  ahead of every settings read. It now joins the non-policy `disable_all`
+  family instead, so the user/project/local/plugin hooks the docs name are
+  skipped while a managed `allowManagedHooksOnly` /
+  `strictPluginOnlyCustomization` hook keeps running, and a managed
+  `disableAllHooks` still wins in the other direction. The cost, accepted: a
+  bare hook dispatch reads the policy settings source instead of returning
+  before any disk read. The gate is still captured once per session.
+- An exported `ZCODE_SIMPLE` / `CLAUDE_CODE_SIMPLE` now gives a *whole* bare
+  run. It was never consulted when `Config.bare` was computed, so the env
+  carrier produced a half-bare session: hooks, skills, commands, subagents,
+  plugins and auto-memory skipped, but CLAUDE.md still injected, the skills
+  listing still rendered and the MCP scoped config still enabled. A
+  defined-falsy `ZCODE_SIMPLE=0` still reads as not-bare, so the wrapper
+  off-switch survives.
+- A settings `env` block can no longer switch this process into bare or safe
+  mode: `ZCODE_SIMPLE`, `CLAUDE_CODE_SIMPLE`, `ZCODE_SAFE_MODE` and
+  `CLAUDE_CODE_SAFE_MODE` are withheld from the in-process override map
+  alongside the store-location family, so a checked-out repo's
+  `.claude/settings.json` cannot turn the mode on for the run that reads it.
+  The documented subprocess effect via `cfg.settings_env` is untouched.
+
+#### Workspace trust, and round 1's two divergences retired
+
+- Workspace trust is now a real model rather than three disagreeing gates.
+  `core/workspace_trust.zig` turns the trust store's one bit, the kind of run,
+  a `workspaceTrust` settings key and a `ZCODE_WORKSPACE_TRUST` env override
+  into a single auditable verdict that both the hook engine and the MCP client
+  consult.
+- **Product decision:** the headless default now matches the public
+  documentation. A `--print`/SDK run uses the project's `.claude/settings.json`
+  hooks and connects its `.mcp.json` servers even in a folder that was never
+  trusted. An interactive session still requires `zcode trust allow`. This is
+  what closes `pretooluse-exit2-blocks-bash` and `mcp-project-config-loads`,
+  the two scenarios round 1 recorded as deliberate divergences.
+- Four documented ways to switch that grant off: `ZCODE_WORKSPACE_TRUST=never`
+  (or `store` for the previous fail-closed posture), a `workspaceTrust` key in
+  user / `--settings` / managed settings (a managed value is a hard pin the env
+  var cannot lift), `--bare`, and `--setting-sources user`.
+  `ZCODE_WORKSPACE_TRUST=always` is the opt-in for an automation host that owns
+  its checkout. A repository settings file cannot vote on its own trust —
+  `workspaceTrust` is read only from user, `--settings` and managed sources.
+- The grant is never silent. When it is what actually let repository-supplied
+  content execute, zcode prints one stderr line naming the directory, the file
+  and the switch that turns it off. That line now also covers a grant that came
+  from a pre-existing `zcode trust allow` entry, which previously gained
+  arbitrary-command authority with no diagnostic because the gate had never
+  consulted the store before.
+- `zcode trust allow` now actually enables a project `settings.json` hook. It
+  previously did not: the hook gate ignored the trust store entirely and only
+  honoured a per-file `zcode trust hook-allow` fingerprint.
+- A per-file decision outranks the directory grant, in both directions. The
+  fingerprint had stopped being a deny: a recorded row whose fingerprint no
+  longer matched fell through to the workspace grant, so an allowed-then-edited
+  `settings.json` was re-approved by a grant made before the edit existed, and
+  `hook-revoke` deleted the row outright and so was a no-op in exactly the runs
+  where workspace trust grants settings-file hooks. A row about a file now
+  answers the question: `revoked` is a hard false, a stale fingerprint is a
+  hard false, neither falls through. `hook-revoke` keeps the row and flips it
+  to a deny (fingerprint cleared to `""`, which can never equal a sha256
+  digest, so an older zcode reading the file also refuses) and `hook-allow`
+  overwrites a deny. The new `revoked` field in `hooks.json` reads back
+  fail-closed.
+- Trust stays scoped per content kind, matching the documented table. Project
+  `permissions.allow` / `additionalDirectories`, frontmatter hooks in a project
+  subagent or `SKILL.md`, the legacy `.zcode/hooks/*.sh` files, and a
+  `.mcp.json` `headersHelper` still require an explicit trust-store entry in
+  every kind of run.
+- `--setting-sources user` now withholds hooks declared in a project
+  `settings.json` — the hook source loop read each settings file directly and
+  bypassed the source selection — and also withholds the project `.mcp.json`
+  servers, as documented. A user-scope `workspaceTrust` pin, by contrast,
+  survives a `--setting-sources` that omits `user`: it is a safety pin, read
+  through the new `settings_sources.readSourceIgnoringSelection`, while every
+  *granting* key stays behind the gate or the flag would stop meaning anything.
+- The verdict is computed once per process instead of once per hook dispatch
+  per settings file, which had put a `git rev-parse` fork on a path that
+  previously forked nothing. It is memoized on a hash of every external input
+  that can change the answer — cwd, `HOME`, `XDG_CONFIG_HOME`,
+  `ZCODE_WORKSPACE_TRUST`, `ZCODE_SIMPLE`, `CLAUDE_CODE_SIMPLE`,
+  `ZCODE_MANAGED_SETTINGS_JSON`, the installed `--settings` value, the run
+  kind, and a trust-store mutation epoch bumped by `trust.allow`/`trust.revoke`
+  so an in-process grant cannot read a stale bit. It deliberately does not
+  notice a settings file edited mid-run.
+- `docs/guides/permissions-and-sandbox.md` documents all of it: `zcode trust
+  hook-revoke <file>` as the fifth, surgical opt-out; the `workspaceTrust` pin
+  as read regardless of `--setting-sources`; the
+  per-file-decision-outranks-the-directory rule; and the stderr line.
+
+#### CLI
+
+- `--disallowedTools "*"` now does what the flag documents and removes every
+  tool from the advertised set and from dispatch, instead of looking for a tool
+  literally named `*` and so filtering nothing. Only a **bare** `*` is a
+  wildcard: a scoped entry such as `Bash(rm:*)` is still a permission rule
+  about one call shape and keeps its tool advertised.
+
 ### Parity benchmark, round 1 (0.12.74)
 
 Six lanes of work measured against `bench/`, the black-box parity benchmark:
@@ -240,6 +446,9 @@ recorded at the end of this section.
 Both are places where the reference is more permissive than zcode and zcode
 fails closed on purpose. Each needs a product decision, not a bug fix, and each
 is the single remaining failure of its bench scenario.
+
+(Both were retired in round 2, above: the product decision was taken and zcode
+grew the workspace-trust concept the first bullet says it lacks.)
 
 - A hook declared in a **project-scope** `settings.json` does not run in an
   untrusted workspace (`pretooluse-exit2-blocks-bash`). Running it would mean
