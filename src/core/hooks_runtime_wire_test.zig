@@ -223,7 +223,17 @@ test "runtime: SessionStart additionalContext reaches the session history" {
     h.runtime.maybeFireSessionStart();
 }
 
-test "hooks-permissions-02: Setup additionalContext reaches the session history, fires once" {
+test "a plain session fires SessionStart and NOT Setup" {
+    // "Fires only when you launch Claude Code with --init-only, or with
+    // --init or --maintenance in non-interactive mode ... For per-session
+    // initialization, use SessionStart instead."
+    //
+    // The runtime used to fire Setup from the first turn of every session,
+    // right beside SessionStart, which made a Setup hook a second,
+    // mis-spelled SessionStart -- exactly the confusion the docs call out --
+    // and left the real, flag-triggered event with no firing point at all.
+    // `main.zig` now owns Setup, ahead of the turn loop, so this pins the
+    // negative half: a session nothing asked to initialize runs no Setup hook.
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -237,22 +247,38 @@ test "hooks-permissions-02: Setup additionalContext reaches the session history,
     const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
     defer alloc.free(cwd);
 
-    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
-        \\{"hooks":{"Setup":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"additionalContext\":\"SETUP_INJECTED\"}}'"}]}]}}
+    // Both events are configured, so the test is discriminating in both
+    // directions rather than merely asserting silence.
+    const setup_stamp = try std.fs.path.join(alloc, &.{ root, "setup-ran" });
+    defer alloc.free(setup_stamp);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"Setup":[{{"matcher":"*","hooks":[{{"type":"command","command":"touch '{s}'"}}]}}],"SessionStart":[{{"matcher":"startup","hooks":[{{"type":"command","command":"echo SESSION_START_INJECTED"}}]}}]}}}}
+    , .{setup_stamp});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"ANSWER\",\"tool_calls\":[]}"]
     );
+    defer MockResponses.clear();
 
     agent_runtime.hooks_test_override = true;
     defer agent_runtime.hooks_test_override = false;
 
     var h = try Harness.init(alloc, root, cwd);
     defer h.deinit();
+    try h.useMockProvider();
 
-    h.runtime.maybeFireSetup();
-    try testing.expect(h.runtime.setup_fired);
-    try testing.expect(h.historyContains("SETUP_INJECTED"));
+    var result = try h.runtime.handlePromptDetailed("say something");
+    defer result.deinit(alloc);
 
-    // Once-per-session: a second call is a no-op.
-    h.runtime.maybeFireSetup();
+    // SessionStart still fires, and its plain stdout still becomes context.
+    try testing.expect(h.historyContains("SESSION_START_INJECTED"));
+    // Setup did not.
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(rt.io, setup_stamp, .{}),
+    );
 }
 
 test "hooks-permissions-02: TaskCompleted fires exactly once on the done transition, not on every update" {

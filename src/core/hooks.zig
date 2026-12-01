@@ -19,6 +19,7 @@ const mcp_client = @import("../mcp/client.zig");
 const async_hook_registry = @import("async_hook_registry.zig");
 const hooks_snapshot = @import("hooks_snapshot.zig");
 const bare_mode = @import("bare_mode.zig");
+const safe_mode = @import("safe_mode.zig");
 const permission_rules = @import("permission_rules.zig");
 const session_hooks = @import("session_hooks.zig");
 const hook_events = @import("hook_events.zig");
@@ -216,7 +217,14 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         .session_start => ctx.source,
         .user_prompt_submit => ctx.prompt,
         .notification => ctx.notification_type,
-        .pre_compact => ctx.trigger,
+        // Setup's documented matcher is "which CLI flag triggered setup",
+        // values `init` and `maintenance` -- the same `trigger` carrier
+        // PreCompact matches on. Without this arm Setup fell to `else => ""`,
+        // which `matchesField` reads as "match unless the matcher is a
+        // concrete value": a `{"matcher": "init"}` Setup hook could never be
+        // selected, so the only two matcher values the docs define were both
+        // dead.
+        .pre_compact, .setup => ctx.trigger,
         .session_end => ctx.reason,
         // TaskCreated / TaskCompleted match against the task subject so a hook
         // can scope itself with a matcher (swarm-tasks-15).
@@ -298,7 +306,9 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
             fields.title = nonEmptyOrNull(ctx.title);
             fields.notification_type = nonEmptyOrNull(ctx.notification_type);
         },
-        .pre_compact => fields.trigger = nonEmptyOrNull(ctx.trigger),
+        // Setup's documented input is the common fields "plus a `trigger`
+        // field set to either `"init"` or `"maintenance"`".
+        .pre_compact, .setup => fields.trigger = nonEmptyOrNull(ctx.trigger),
         .session_end => fields.reason = nonEmptyOrNull(ctx.reason),
         .task_created, .task_completed => {
             fields.task_id = nonEmptyOrNull(ctx.task_id);
@@ -440,7 +450,11 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]HookSpec {
     // caller can get a hook path out of discovery in the first place, so a
     // future dispatch path cannot reintroduce the behaviour by forgetting the
     // snapshot. Deliberately NOT a settings-file skip: see bare_mode.zig.
-    if (bare_mode.skipsDiscovery()) return &.{};
+    //
+    // `--safe-mode` is the same shape: "all customizations disabled ...
+    // hooks ... do not load", while permissions in the very same settings file
+    // keep working. See safe_mode.zig.
+    if (bare_mode.skipsDiscovery() or safe_mode.skipsCustomization()) return &.{};
 
     var out = std.array_list.Managed(HookSpec).init(allocator);
     // NOT `freeList(allocator, out.items)`: see agents.zig:list -- freeing
@@ -4208,6 +4222,151 @@ test "--bare leaves a user settings.json hook unrun while that file's permission
         const denied = store.decideRawCommand(cwd, "Bash", "echo hi") orelse return error.TestExpectedRule;
         try testing.expectEqual(permission_rules.Action.deny, denied.action);
     }
+}
+
+test "--safe-mode leaves a user settings.json hook unrun while that file's permission rules still load" {
+    // The documented `--safe-mode` contract in one fixture: "all
+    // customizations disabled ... hooks ... do not load", and
+    // "Authentication, model selection, built-in tools, and permissions work
+    // normally, which differs from --bare."
+    //
+    // Both halves are asserted against the SAME `~/.claude/settings.json`, for
+    // the same reason the bare-mode test above does: implementing the skip as
+    // "ignore the user settings file" would satisfy the hook half and break the
+    // permission half. The parity-bench scenario this pins is
+    // `settings-config/safe-mode-skips-claude-md-and-user-hooks`, whose Bash
+    // call must still RUN via an allow rule in that very file while the
+    // exit-2 PreToolUse hook beside it does not fire.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "safe-hook-fired" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"permissions\":{{\"allow\":[\"Bash\"]}}," ++
+            "\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"Bash\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"touch '{s}'; exit 2\"}}]}}]}}}}",
+        .{sentinel},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+
+    // Control: with safe mode off the hook fires and blocks the call.
+    {
+        @import("env.zig").clearOverrides();
+        try @import("env.zig").setOverride("HOME", root);
+        hooks_snapshot.resetForTest();
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Bash", .tool_args = "command=true" });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        try testing.expect(result.blocked);
+        try tmp.dir.deleteFile(rt.io, "safe-hook-fired");
+    }
+
+    // Safe mode: the hook does not run, does not block, and leaves no trace.
+    {
+        @import("env.zig").clearOverrides();
+        defer @import("env.zig").clearOverrides();
+        try @import("env.zig").setOverride("HOME", root);
+        try @import("env.zig").setOverride("ZCODE_SAFE_MODE", "1");
+        hooks_snapshot.resetForTest();
+        defer hooks_snapshot.resetForTest();
+
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Bash", .tool_args = "command=true" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+        try testing.expect(!result.blocked);
+        try testing.expectError(
+            error.FileNotFound,
+            tmp.dir.statFile(rt.io, "safe-hook-fired", .{}),
+        );
+
+        // Discovery yields nothing either, so no caller can reach the hook.
+        const listed = try list(alloc, cwd);
+        defer freeList(alloc, listed);
+        try testing.expectEqual(@as(usize, 0), listed.len);
+
+        // ...and the permission rules in that SAME file still load and decide,
+        // which is the clause that distinguishes --safe-mode from --bare.
+        var store = permission_rules.Store.init(alloc);
+        defer store.deinit();
+        try store.loadFromSettingsJson(alloc, cwd, null);
+        const allowed = store.decide(cwd, "Bash", "command=true") orelse return error.TestExpectedRule;
+        try testing.expectEqual(permission_rules.Action.allow, allowed.action);
+    }
+}
+
+test "a Setup hook's documented init/maintenance matcher selects it, and the payload carries the trigger" {
+    // "The matcher value corresponds to the CLI flag that triggered the hook":
+    // `init` for --init-only/--init, `maintenance` for --maintenance. Setup had
+    // no arm in `matchFieldFor`, so it fell to `else => ""`, which
+    // `matchesField` reads as "match unless the matcher is a concrete value" --
+    // making both documented matcher values dead. The payload half ("Setup
+    // hooks receive a `trigger` field set to either "init" or "maintenance"")
+    // is asserted from the same run, because a matcher that selects on a field
+    // the hook never sees is only half a contract.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const captured = try std.fs.path.join(alloc, &.{ root, "setup-payload.json" });
+    defer alloc.free(captured);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"Setup\":[{{\"matcher\":\"init\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"cat > '{s}'\"}}]}}]}}}}",
+        .{captured},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+
+    @import("env.zig").clearOverrides();
+    defer @import("env.zig").clearOverrides();
+    try @import("env.zig").setOverride("HOME", root);
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    // The matcher names "init", and this is an `init` run: it selects.
+    {
+        var result = try run(alloc, .{ .event = .setup, .cwd = cwd, .trigger = "init" });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+    }
+    const bytes = try tmp.dir.readFileAlloc(rt.io, "setup-payload.json", alloc, .limited(64 * 1024));
+    defer alloc.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("Setup", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("init", parsed.value.object.get("trigger").?.string);
+
+    // ...and a `maintenance` run does not, which is the half that was
+    // impossible before: every Setup hook matched every Setup firing.
+    try tmp.dir.deleteFile(rt.io, "setup-payload.json");
+    {
+        var result = try run(alloc, .{ .event = .setup, .cwd = cwd, .trigger = "maintenance" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+    }
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(rt.io, "setup-payload.json", .{}),
+    );
 }
 
 test "--bare cannot switch off an enterprise-managed hook" {

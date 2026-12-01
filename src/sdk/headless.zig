@@ -74,6 +74,7 @@ const structured_io = @import("structured_io.zig");
 const permission_prompt_tool = @import("permission_prompt_tool.zig");
 const hooks_mod = @import("../core/hooks.zig");
 const hook_event_mod = @import("../core/hook_event.zig");
+const hook_events_mod = @import("../core/hook_events.zig");
 const repl_mod = @import("../cli/repl.zig");
 const stdout_guard = @import("stdout_guard.zig");
 
@@ -645,6 +646,23 @@ const TurnEventLog = struct {
         /// `hook_event.canonicalName`; `tool_name` is owned (empty for
         /// non-tool events).
         hook: struct { event_name: []const u8, tool_name: []u8, blocked: bool },
+        /// One hook-execution lifecycle phase, exactly as
+        /// `core/hook_events.zig` broadcast it: the `hook_started` /
+        /// `hook_progress` / `hook_response` vocabulary
+        /// `--include-hook-events` is documented to put on the wire.
+        /// `subtype`, `hook_event` and `outcome` are static labels; the rest
+        /// is owned (the emitter's slices borrow the hook runner's buffers
+        /// for the duration of the callback only).
+        lifecycle: struct {
+            subtype: []const u8,
+            hook_event: []const u8,
+            outcome: []const u8,
+            hook_id: []u8,
+            hook_name: []u8,
+            stdout: []u8,
+            stderr: []u8,
+            exit_code: ?u8,
+        },
         /// One provider retry that really happened, recorded by the
         /// process-wide retry-event sink. Nothing owned: `error_category` is
         /// a static label from `http_common.retryErrorCategory`.
@@ -662,6 +680,12 @@ const TurnEventLog = struct {
         for (self.entries.items) |entry| switch (entry) {
             .delta => |d| self.allocator.free(d),
             .hook => |h| self.allocator.free(h.tool_name),
+            .lifecycle => |l| {
+                self.allocator.free(l.hook_id);
+                self.allocator.free(l.hook_name);
+                self.allocator.free(l.stdout);
+                self.allocator.free(l.stderr);
+            },
             .retry => {},
         };
         self.entries.clearRetainingCapacity();
@@ -711,6 +735,69 @@ const TurnEventLog = struct {
                 .blocked = obs.blocked,
             },
         }) catch self.allocator.free(tool_name);
+    }
+
+    /// Record one hook-execution lifecycle phase. Same drop-on-OOM and
+    /// same-lock discipline as every other appender here: an observability
+    /// channel must not be able to break the run it observes, and a hook
+    /// firing on a background sub-agent thread really can land here while the
+    /// main thread is appending.
+    fn appendLifecycle(self: *TurnEventLog, ev: hook_events_mod.Event) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+
+        const hook_id = self.allocator.dupe(u8, ev.hook_id) catch return;
+        const hook_name = self.allocator.dupe(u8, ev.hook_name) catch {
+            self.allocator.free(hook_id);
+            return;
+        };
+        const out_text = self.allocator.dupe(u8, ev.stdout) catch {
+            self.allocator.free(hook_id);
+            self.allocator.free(hook_name);
+            return;
+        };
+        const err_text = self.allocator.dupe(u8, ev.stderr) catch {
+            self.allocator.free(hook_id);
+            self.allocator.free(hook_name);
+            self.allocator.free(out_text);
+            return;
+        };
+        self.entries.append(self.allocator, .{
+            .lifecycle = .{
+                .subtype = switch (ev.phase) {
+                    .started => "hook_started",
+                    .progress => "hook_progress",
+                    .response => "hook_response",
+                },
+                .hook_event = ev.hook_event,
+                // `outcome` is documented on `hook_response` only.
+                .outcome = if (ev.phase == .response) switch (ev.outcome) {
+                    .success => "success",
+                    .@"error" => "error",
+                    .cancelled => "cancelled",
+                } else "",
+                .hook_id = hook_id,
+                .hook_name = hook_name,
+                .stdout = out_text,
+                .stderr = err_text,
+                .exit_code = ev.exit_code,
+            },
+        }) catch {
+            self.allocator.free(hook_id);
+            self.allocator.free(hook_name);
+            self.allocator.free(out_text);
+            self.allocator.free(err_text);
+        };
+    }
+
+    /// Point the process-wide hook-execution emitter at this log and switch on
+    /// the non-always events (`setAllEnabled` is the emitter's own gate for
+    /// everything outside `SessionStart`/`Setup`, which the docs say stream
+    /// "always ... and don't need this option").
+    fn installLifecycleListener(self: *TurnEventLog) void {
+        g_hook_lifecycle_sink = self;
+        hook_events_mod.instance.setListener(onHookLifecycleEvent);
+        hook_events_mod.instance.setAllEnabled(true);
     }
 
     /// `ProgressReporter.emit_stream_chunk`. Same drop-on-OOM discipline.
@@ -790,6 +877,28 @@ const TurnEventLog = struct {
                 defer self.allocator.free(line);
                 try writer.writeAll(line);
             },
+            .lifecycle => |l| {
+                const uuid = try uuid_mod.allocV4(self.allocator);
+                defer self.allocator.free(uuid);
+                const line = try output.serializeHookLifecycle(self.allocator, .{
+                    .subtype = l.subtype,
+                    .hook_id = l.hook_id,
+                    .hook_name = l.hook_name,
+                    .hook_event = l.hook_event,
+                    .stdout = l.stdout,
+                    .stderr = l.stderr,
+                    // The documented `output` is what the hook produced; for a
+                    // command hook that is its stdout, which is also what the
+                    // hook engine itself parses.
+                    .output = l.stdout,
+                    .exit_code = l.exit_code,
+                    .outcome = l.outcome,
+                    .uuid = uuid,
+                    .session_id = session_id,
+                });
+                defer self.allocator.free(line);
+                try writer.writeAll(line);
+            },
             .retry => |r| {
                 const uuid = try uuid_mod.allocV4(self.allocator);
                 defer self.allocator.free(uuid);
@@ -808,6 +917,31 @@ const TurnEventLog = struct {
         };
     }
 };
+
+/// `hook_events.Listener` is a bare function pointer with no context
+/// parameter, so the log the process-wide hook-execution emitter writes into is
+/// published here. Same single-transitional-global discipline, and the same
+/// install/uninstall ordering rules, as `hooks.setEventObserver`'s observer
+/// beside it: installed around a stream-json run that asked for hook events,
+/// and cleared only once every thread that could still fire a hook has been
+/// joined. Null (the default) means the emitter's events are dropped, which is
+/// what every run without `--include-hook-events` wants.
+var g_hook_lifecycle_sink: ?*TurnEventLog = null;
+
+/// `hook_events.Listener`. A no-op when no run has published a sink.
+fn onHookLifecycleEvent(ev: hook_events_mod.Event) void {
+    const sink = g_hook_lifecycle_sink orelse return;
+    sink.appendLifecycle(ev);
+}
+
+/// Drop the published sink and stop the emitter. Mirrors
+/// `hooks.setEventObserver(null)`: the global goes first, the storage it
+/// pointed at is freed after.
+fn uninstallHookLifecycleListener() void {
+    hook_events_mod.instance.setListener(null);
+    hook_events_mod.instance.setAllEnabled(false);
+    g_hook_lifecycle_sink = null;
+}
 
 /// cli-headless-03: the live wiring for `--permission-prompt-tool`. Holds the
 /// two pieces the flag needs -- the MCP-backed `Dispatcher` and the shared
@@ -1526,8 +1660,18 @@ pub fn runOutput(
     defer event_log.deinit();
     const log_hook_events = format == .stream_json and rc.caps.include_hook_events;
     const log_deltas = format == .stream_json and rc.caps.include_partial_messages;
-    if (log_hook_events) hooks_mod.setEventObserver(event_log.observer());
-    defer if (log_hook_events) hooks_mod.setEventObserver(null);
+    if (log_hook_events) {
+        hooks_mod.setEventObserver(event_log.observer());
+        // ...and the three documented lifecycle types around each individual
+        // hook invocation. The aggregate per-event line the observer produces
+        // says *that* a hook fired; `hook_started`/`hook_response` are what a
+        // pipeline reads to tell a hook failure from a model refusal.
+        event_log.installLifecycleListener();
+    }
+    defer if (log_hook_events) {
+        uninstallHookLifecycleListener();
+        hooks_mod.setEventObserver(null);
+    };
 
     // The `system`/`api_retry` event is NOT behind a flag the way hook events
     // and partial messages are: a stream-json consumer is documented to see
@@ -1846,6 +1990,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // thread able to reach the observer. Uninstall the global first,
             // then free the log it pointed at.
             if (self.event_observer_installed) {
+                uninstallHookLifecycleListener();
                 hooks_mod.setEventObserver(null);
                 self.event_observer_installed = false;
             }
@@ -2097,6 +2242,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // are joined.
             if (log_hook_events and !self.event_observer_installed) {
                 hooks_mod.setEventObserver(self.event_log.observer());
+                self.event_log.installLifecycleListener();
                 self.event_observer_installed = true;
             }
 
@@ -3500,6 +3646,57 @@ test "cli-headless-07: the hook-event channel serializes a real observation" {
     try testing.expect(std.mem.indexOf(u8, delta, "\"type\":\"stream_event\"") != null);
     const post = lines.next().?;
     try testing.expect(std.mem.indexOf(u8, post, "\"hook_event_name\":\"PostToolUse\"") != null);
+    try testing.expect(lines.next() == null);
+}
+
+// The hook-lifecycle channel. Driven through the REAL process-wide seam
+// (`core/hook_events.zig`'s emitter, which `hooks.processDef` already calls
+// around every command hook), not by calling the appender directly, because
+// the bug was precisely that nothing in headless mode was subscribed to it:
+// the emitter broadcast started/progress/response for years and
+// `--include-hook-events` emitted a different, undocumented vocabulary.
+test "cli-headless-07: the hook-execution emitter becomes hook_started/hook_response lines" {
+    const alloc = testing.allocator;
+    var log = TurnEventLog{ .allocator = alloc };
+    defer log.deinit();
+
+    hook_events_mod.resetForTest();
+    defer hook_events_mod.resetForTest();
+
+    // Nothing subscribed: the broadcast is dropped, exactly as before.
+    hook_events_mod.instance.emitStarted(.pre_tool_use, "h0", "/tmp/guard.sh");
+    try testing.expectEqual(@as(usize, 0), log.entries.items.len);
+
+    log.installLifecycleListener();
+    defer uninstallHookLifecycleListener();
+
+    hook_events_mod.instance.emitStarted(.pre_tool_use, "h1", "/tmp/guard.sh");
+    hook_events_mod.instance.emitResponse(.pre_tool_use, "h1", "/tmp/guard.sh", "all good\n", "", 0, .success);
+    try testing.expectEqual(@as(usize, 2), log.entries.items.len);
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+    try log.emit(Sink{ .sb = &buf }, "sess-hl");
+
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, buf.items(), "\n"), '\n');
+    const started = lines.next().?;
+    try testing.expect(std.mem.indexOf(u8, started, "\"subtype\":\"hook_started\"") != null);
+    try testing.expect(std.mem.indexOf(u8, started, "\"hook_event\":\"PreToolUse\"") != null);
+    try testing.expect(std.mem.indexOf(u8, started, "\"hook_id\":\"h1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, started, "\"session_id\":\"sess-hl\"") != null);
+
+    const response = lines.next().?;
+    try testing.expect(std.mem.indexOf(u8, response, "\"subtype\":\"hook_response\"") != null);
+    // The pair shares a hook_id, which is what lets a consumer correlate them.
+    try testing.expect(std.mem.indexOf(u8, response, "\"hook_id\":\"h1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, response, "\"exit_code\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, response, "\"outcome\":\"success\"") != null);
     try testing.expect(lines.next() == null);
 }
 

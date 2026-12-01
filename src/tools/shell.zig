@@ -790,6 +790,67 @@ fn appendShellResultContract(out: *std_io.StringBuilder, result: ShellResultCont
     );
 }
 
+/// What a finished shell-tool result says about the run, read back out of the
+/// `[shell_result]` contract line this module itself writes.
+///
+/// It exists because the one thing the tool protocol cannot express in the
+/// output text alone is "this tool ran and failed", which is the whole trigger
+/// condition for the documented `PostToolUseFailure` hook event ("Runs when a
+/// tool that started executing fails"), and the source of the `Exit code N`
+/// first line that event's `error` string is documented to carry for Bash. The
+/// parse lives next to the producer so the two cannot drift; callers get a
+/// struct, never a substring search.
+pub const RunStatus = struct {
+    /// True when the command started and did not finish successfully. False
+    /// for a clean exit, for a user cancellation (documented: "Cancelling a
+    /// running tool does not fire this hook"), for a command moved to the
+    /// background (still running, nothing has failed yet) and for every
+    /// never-executed rejection (`invalid_input` / `interactive_reroute` /
+    /// `redirect_tool`), which the docs place before hooks run.
+    failed: bool = false,
+    /// The process exit status when the run reached a normal exit. Null when
+    /// it did not (timeout, signal, cancellation, never started).
+    exit_code: ?i32 = null,
+};
+
+/// Read the `[shell_result]` line out of a shell-tool result. A result with no
+/// such line (not produced by this module, or truncated past it) reports the
+/// neutral `.{}` -- "nothing known", which is the same answer every tool
+/// without a process of its own gives.
+pub fn statusFromOutput(allocator: std.mem.Allocator, text: []const u8) RunStatus {
+    const marker = "[shell_result] ";
+    // The contract line is the last thing appended for every terminal state,
+    // so scan from the end: a command whose own stdout happened to contain the
+    // marker cannot outrank zcode's own trailer.
+    const idx = std.mem.lastIndexOf(u8, text, marker) orelse return .{};
+    const rest = text[idx + marker.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, rest[0..end], .{}) catch return .{};
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{};
+    const obj = parsed.value.object;
+
+    const termination = if (obj.get("termination")) |t|
+        (if (t == .string) t.string else "")
+    else
+        "";
+    const exit_code: ?i32 = blk: {
+        const v = obj.get("exit_code") orelse break :blk null;
+        if (v != .integer) break :blk null;
+        break :blk std.math.cast(i32, v.integer) orelse null;
+    };
+
+    if (std.mem.eql(u8, termination, "exited")) {
+        return .{ .failed = (exit_code orelse 0) != 0, .exit_code = exit_code };
+    }
+    // A timeout and a signal death both mean the command ran and did not
+    // succeed; neither carries an exit status.
+    if (std.mem.eql(u8, termination, "timeout") or std.mem.eql(u8, termination, "nonstandard")) {
+        return .{ .failed = true, .exit_code = null };
+    }
+    return .{ .exit_code = exit_code };
+}
+
 fn sandboxStatus(sandbox_profile: []const u8) []const u8 {
     if (std.mem.eql(u8, sandbox_profile, "danger-full-access")) return "disabled";
     if (!sandbox_mod.requiresEnforcedShellSandbox(sandbox_profile)) return "not_required";
@@ -2058,6 +2119,40 @@ test "shell result contract classifies grep no matches as non error" {
     defer testing.allocator.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "[exit_code=1]") != null);
     try testing.expect(std.mem.indexOf(u8, result, "\"return_code_interpretation\":\"no_matches_found\"") != null);
+}
+
+test "statusFromOutput reads the ran-and-failed state out of a real shell result" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+
+    // Driven through the real producer, so the reader cannot drift from the
+    // contract line the tool actually writes.
+    const ok = try run(alloc, ".", "true", 5, "danger-full-access");
+    defer alloc.free(ok);
+    const ok_status = statusFromOutput(alloc, ok);
+    try testing.expect(!ok_status.failed);
+    try testing.expectEqual(@as(?i32, 0), ok_status.exit_code);
+
+    const bad = try run(alloc, ".", "exit 3", 5, "danger-full-access");
+    defer alloc.free(bad);
+    const bad_status = statusFromOutput(alloc, bad);
+    // This is the whole point: a command that ran and exited non-zero is a
+    // tool that started executing and failed, which is the documented
+    // PostToolUseFailure trigger. It used to be indistinguishable from
+    // success at the dispatch boundary.
+    try testing.expect(bad_status.failed);
+    try testing.expectEqual(@as(?i32, 3), bad_status.exit_code);
+
+    // A result that never executed is not a failure: the docs put those
+    // rejections before hooks run.
+    const rejected = try formatInvalidCommand(alloc, "rm -rf /", "refused");
+    defer alloc.free(rejected);
+    const rejected_status = statusFromOutput(alloc, rejected);
+    try testing.expect(!rejected_status.failed);
+
+    // Nothing to read reports nothing known, not a failure.
+    try testing.expect(!statusFromOutput(alloc, "plain tool output").failed);
+    try testing.expect(statusFromOutput(alloc, "plain tool output").exit_code == null);
 }
 
 test "runBackground reports failure when the command exits immediately" {

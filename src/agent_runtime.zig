@@ -1179,12 +1179,6 @@ pub const AgentRuntime = struct {
     ///   - session_end_fired: SessionEnd fires once at deinit; guards a double
     ///     fire if deinit is reached twice.
     session_start_fired: bool = false,
-    /// hooks-permissions-02: Setup fires alongside SessionStart (the
-    /// reference's `ALWAYS_EMITTED_HOOK_EVENTS` groups them as the two
-    /// always-on lifecycle events); this guards its own once-only firing so
-    /// the two stay independently idempotent even if a future caller fires
-    /// them from different points.
-    setup_fired: bool = false,
     session_end_fired: bool = false,
     /// hooks-permissions-03: true once InstructionsLoaded has fired at least
     /// once this session. The FIRST genuine instruction-discovery miss (see
@@ -2200,7 +2194,15 @@ pub const AgentRuntime = struct {
         // the last turn so their additionalContext lands before this prompt.
         if (self.depth == 0) {
             self.maybeFireSessionStart();
-            self.maybeFireSetup();
+            // `Setup` deliberately does NOT fire here. It "Fires only when you
+            // launch Claude Code with --init-only, or with --init or
+            // --maintenance in non-interactive mode" -- a flag-triggered,
+            // pre-session event whose matcher value is the flag's name -- so
+            // `main.zig` owns it, ahead of this loop. Firing it from the
+            // first turn of every session made a Setup hook a second,
+            // mis-spelled SessionStart, which is exactly the confusion the
+            // docs call out ("For per-session initialization, use SessionStart
+            // instead").
             self.drainAsyncHooks();
         }
 
@@ -7331,20 +7333,6 @@ pub const AgentRuntime = struct {
         if (outcome.reason) |r| self.allocator.free(r);
     }
 
-    /// hooks-permissions-02: fire Setup exactly once, lazily, alongside
-    /// SessionStart (the reference documents both as
-    /// `ALWAYS_EMITTED_HOOK_EVENTS` -- always-on, once-per-session lifecycle
-    /// events). Setup carries no event-specific discriminating field (unlike
-    /// SessionStart's `source`); its stdout is still injected as additional
-    /// context via `fireLifecycleHook`, matching every other lifecycle event.
-    pub fn maybeFireSetup(self: *AgentRuntime) void {
-        if (!hooksLiveEnabled()) return;
-        if (self.setup_fired) return;
-        self.setup_fired = true;
-        const outcome = self.fireLifecycleHook(.{ .event = .setup, .cwd = self.cwd });
-        if (outcome.reason) |r| self.allocator.free(r);
-    }
-
     /// Fire SessionEnd once at teardown. Reason "exit". Best-effort: a block has
     /// no meaning at teardown, so the outcome is discarded.
     fn fireSessionEnd(self: *AgentRuntime) void {
@@ -7564,12 +7552,12 @@ pub const AgentRuntime = struct {
     /// PostToolUseFailure hooks already had the chance to gate/rewrite each
     /// call; this event exists purely so a hook can see the whole batch shape
     /// at once), so a block/error outcome here is discarded, matching
-    /// `fireNotificationHook`. `tool_use_id` is left empty on every element:
-    /// zcode's tool-call parsing (`core.parse_helpers.ToolCall`) does not
-    /// carry a per-call id today, unlike the reference's native tool_use
-    /// blocks -- a real gap, but a separate, much larger one (threading an id
-    /// through the whole parse/dispatch/trace pipeline) than this event's
-    /// wiring.
+    /// `fireNotificationHook`. Each element's `tool_use_id` is the MODEL's own
+    /// id for that call (`ToolTrace.call_id`, parsed from the provider's
+    /// `tool_use.id`), which is what lets a hook correlate a batch element
+    /// against the assistant message it just saw; it is empty only for a call
+    /// that arrived through the text-protocol fallback or was synthesized
+    /// locally, where there is no wire id to report.
     fn firePostToolBatchHook(self: *AgentRuntime, round_traces: []const ToolTrace) void {
         if (!hooksLiveEnabled()) return;
         const tool_calls_json = self.buildPostToolBatchJson(round_traces) catch return;
@@ -7607,7 +7595,7 @@ pub const AgentRuntime = struct {
             } else {
                 try w.print("{f}", .{std.json.fmt(t.args, .{})});
             }
-            try w.writeAll(",\"tool_use_id\":\"\"");
+            try w.print(",\"tool_use_id\":{f}", .{std.json.fmt(t.call_id, .{})});
             if (t.executed) {
                 try w.writeAll(",\"tool_response\":");
                 if (hook_io_mod.isValidJson(self.allocator, t.output)) {
@@ -9971,6 +9959,7 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
             .executed = true,
             .duration_ms = 5,
             .output = try alloc.dupe(u8, "file contents"),
+            .call_id = try alloc.dupe(u8, "toolu_batch_a"),
         },
         .{
             .name = try alloc.dupe(u8, "Glob"),
@@ -9980,6 +9969,7 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
             .executed = true,
             .duration_ms = 3,
             .output = try alloc.dupe(u8, "src/main.zig"),
+            .call_id = try alloc.dupe(u8, "toolu_batch_b"),
         },
     };
     defer for (&round_traces) |*t| t.deinit(alloc);
@@ -10002,6 +9992,13 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
     // The parallel Read call's tool_input round-trips as a nested object (it
     // was valid JSON), not a re-escaped string.
     try testing.expectEqualStrings("a.txt", calls.items[0].object.get("tool_input").?.object.get("path").?.string);
+    // Each element names the MODEL's own `tool_use` id, documented as
+    // `tool_use_id` in the `tool_calls` array. It used to be the empty string
+    // literal on every element, which made the whole array uncorrelatable
+    // against the assistant message the hook is reacting to -- a hook could
+    // see that two Reads ran but not WHICH two calls they answered.
+    try testing.expectEqualStrings("toolu_batch_a", calls.items[0].object.get("tool_use_id").?.string);
+    try testing.expectEqualStrings("toolu_batch_b", calls.items[1].object.get("tool_use_id").?.string);
 
     // Exactly once: the hook wrote the payload exactly one time (a stray
     // second firing would double the file's line count / duplicate content,

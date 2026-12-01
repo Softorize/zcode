@@ -7,6 +7,14 @@ const std_io = @import("../core/std_io.zig");
 // source of truth, the same way claude-code-main keys off CLAUDE_CODE_SIMPLE /
 // CLAUDE_CODE_DISABLE_AUTO_MEMORY.
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+/// Only used by this module's own tests, to undo a mode flag's `setenv`
+/// mirror. `parse` mirrors `--bare` into `ZCODE_SIMPLE` and `--safe-mode` into
+/// `ZCODE_SAFE_MODE` on the REAL process environment (so a child zcode
+/// inherits the mode), which in a single test binary outlives the test that
+/// parsed the flag -- and both of those variables switch hook dispatch off.
+/// A test that parses either flag therefore has to unset it again, or every
+/// later hook test in the binary silently runs with hooks disabled.
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 pub const CommandKind = enum {
     repl,
@@ -514,6 +522,19 @@ pub const CliOptions = struct {
     /// commands-agents/output-styles/keybindings for this run. See
     /// `Config.safe_mode`.
     safe_mode: bool = false,
+    /// The `Setup` hook's documented `trigger`, or null when nothing asked for
+    /// it. "Fires only when you launch Claude Code with `--init-only`, or with
+    /// `--init` or `--maintenance` in non-interactive mode", and "The matcher
+    /// value corresponds to the CLI flag that triggered the hook": `init` for
+    /// `--init-only`/`--init`, `maintenance` for `--maintenance`. A plain
+    /// session fires no Setup at all, which is why this is an optional rather
+    /// than a defaulted string.
+    setup_trigger: ?[]const u8 = null,
+    /// `--init-only`: "Run Setup and SessionStart hooks, then exit without
+    /// starting a conversation." Implies `setup_trigger = "init"`; the run
+    /// makes no model request at all, so a prompt on the command line is
+    /// parsed and then deliberately ignored.
+    init_only: bool = false,
     /// `-d, --debug [filter]`: enable debug-level logging, optionally
     /// restricted to (or excluding, via a leading `!`) named categories.
     /// `debug` is true whenever the flag or `--debug-file` was given.
@@ -1393,12 +1414,24 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 options._owned_system_prompt = bytes;
                 options.system_prompt = bytes;
             } else if (std.mem.eql(u8, arg, "--safe-mode")) {
-                // No zcode subsystem consults ZCODE_SAFE_MODE yet (see the
-                // doc comment on Config.safe_mode) -- set it anyway, in the
-                // same spirit as --bare/ZCODE_SIMPLE, so it's already
-                // available the moment a package wires a consumer for it.
+                // `core/safe_mode.zig` is the gate every customization
+                // subsystem reads, and it reads the env var -- so mirror the
+                // flag into it, exactly as --bare does into ZCODE_SIMPLE.
+                // That also carries the mode to any child zcode spawns.
                 options.safe_mode = true;
                 _ = setenv("ZCODE_SAFE_MODE", "1", 1);
+            } else if (std.mem.eql(u8, arg, "--init-only")) {
+                // Documented: "Run Setup and SessionStart hooks, then exit
+                // without starting a conversation." The Setup matcher value is
+                // the flag that triggered it.
+                options.init_only = true;
+                options.setup_trigger = "init";
+            } else if (std.mem.eql(u8, arg, "--init")) {
+                // `claude -p --init`: Setup with the `init` matcher runs
+                // BEFORE the session, which then proceeds normally.
+                options.setup_trigger = "init";
+            } else if (std.mem.eql(u8, arg, "--maintenance")) {
+                options.setup_trigger = "maintenance";
             } else if (std.mem.eql(u8, arg, "--debug")) {
                 options.debug = true;
                 // Bare -d/--debug takes no value; an attached filter uses
@@ -3003,6 +3036,9 @@ pub fn printUsage(writer: anytype) !void {
         \\      --system-prompt <text>      Full replacement for the default system prompt
         \\      --system-prompt-file <path> Read --system-prompt from a file
         \\      --safe-mode                 Disable CLAUDE.md/skills/plugins/hooks/MCP/commands/output-styles for this run
+        \\      --init-only                 Run Setup and SessionStart hooks, then exit without starting a conversation
+        \\      --init                      Run Setup hooks with the "init" matcher before the session (--print only)
+        \\      --maintenance               Run Setup hooks with the "maintenance" matcher before the session (--print only)
         \\  -d, --debug[=filter]            Enable debug-level logging, optionally with a category filter
         \\      --debug-file <path>         Write debug logs to a file instead of stderr (implies --debug)
         \\      --disable-slash-commands    Disable skills and custom slash commands for this run
@@ -4528,12 +4564,58 @@ test "cli-flags-10: --system-prompt-file reads the file contents" {
     try testing.expectEqualStrings("You are terse.", opts.system_prompt.?);
 }
 
-test "cli-flags-12: --safe-mode sets options.safe_mode" {
+test "cli-flags-12: --safe-mode sets options.safe_mode and mirrors ZCODE_SAFE_MODE" {
     const allocator = testing.allocator;
+    // See `unsetenv`'s doc comment: the mirror lands on the real process
+    // environment and would otherwise leave hooks disabled for every later
+    // test in this binary.
+    defer _ = unsetenv("ZCODE_SAFE_MODE");
     const argv = [_][]const u8{ "--safe-mode", "run", "x" };
     var opts = try parse(allocator, argv[0..]);
     defer opts.deinit(allocator);
     try testing.expect(opts.safe_mode);
+    // The env mirror is the half `core/safe_mode.zig` reads, so assert it
+    // rather than leaving it implied.
+    try testing.expect(@import("../core/safe_mode.zig").enabled());
+}
+
+test "--init-only, --init and --maintenance parse and carry the Setup trigger" {
+    // The three documented flags that fire `Setup`, and the only two matcher
+    // values it has. None of them existed in the parser, so `--init-only` was
+    // an unknown option and every run of it exited 2 before any hook could
+    // fire.
+    const allocator = testing.allocator;
+    {
+        const argv = [_][]const u8{ "--init-only", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.init_only);
+        try testing.expectEqualStrings("init", opts.setup_trigger.?);
+    }
+    {
+        const argv = [_][]const u8{ "--print", "--init", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        // `--init` runs Setup before the session; it does not end the run.
+        try testing.expect(!opts.init_only);
+        try testing.expectEqualStrings("init", opts.setup_trigger.?);
+    }
+    {
+        const argv = [_][]const u8{ "--print", "--maintenance", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(!opts.init_only);
+        try testing.expectEqualStrings("maintenance", opts.setup_trigger.?);
+    }
+    {
+        // A plain run asks for no Setup at all: "Fires only when you launch
+        // Claude Code with --init-only, or with --init or --maintenance".
+        const argv = [_][]const u8{ "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(!opts.init_only);
+        try testing.expect(opts.setup_trigger == null);
+    }
 }
 
 test "cli-flags-14: -d, --debug, --debug=filter, and --debug-file all parse" {

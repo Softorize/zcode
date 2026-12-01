@@ -2668,32 +2668,53 @@ fn toolExecErrorTrace(
     tool_use_id: []const u8,
 ) !ToolTrace {
     const end = clock.nowSeconds();
-    const output = try std.fmt.allocPrint(ctx.allocator, "tool execution error: {s}", .{@errorName(err)});
-    // hooks-permissions-01: a thrown dispatch-layer error is the harness-level
-    // "tool failed to run" case the reference's PostToolUseFailure documents
-    // (as opposed to a tool that ran fine and merely returned an
-    // application-level non-zero-exit/error result in its own output text,
-    // which stays a normal PostToolUse). This path previously fired NO hook
-    // of either kind, so a configured PostToolUseFailure hook silently never
-    // saw the one case that most unambiguously is a tool failure.
-    firePostToolUseFailureHook(ctx, name, args, output, tool_use_id, (end - start) * 1000);
+    // No `errdefer` on `output`: `buildToolTrace` below takes ownership and
+    // frees it on any of its own internal errors (see the ownership-handoff
+    // note at `runApprovedToolTrace`'s), and nothing between here and that
+    // call can return an error -- the hook helper reports failure as null and
+    // the concat below degrades rather than propagating.
+    var output = try std.fmt.allocPrint(ctx.allocator, "tool execution error: {s}", .{@errorName(err)});
+    // hooks-permissions-01: a thrown dispatch-layer error is "the tool threw
+    // an error" -- the first clause of the documented PostToolUseFailure
+    // trigger. This path previously fired NO hook of either kind.
+    //
+    // Its `additionalContext` is folded into the output the caller returns,
+    // because the tool output IS the delivery point the docs name for this
+    // event ("next to the tool result"). Discarding it here, as this used to,
+    // meant a hook that fired correctly and answered correctly still told the
+    // model nothing.
+    if (firePostToolUseFailureHook(ctx, name, args, output, tool_use_id, (end - start) * 1000)) |context| {
+        defer ctx.allocator.free(context);
+        if (std.fmt.allocPrint(ctx.allocator, "{s}\n\n[{s} hook]\n{s}", .{
+            output,
+            hooks_mod.eventName(.post_tool_use_failure),
+            context,
+        })) |next| {
+            ctx.allocator.free(output);
+            output = next;
+        } else |_| {}
+    }
     const trace = try buildToolTrace(ctx.allocator, name, args, risk, approval_state, false, (end - start) * 1000, output);
     logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, end, 1);
     return trace;
 }
 
-/// hooks-permissions-01: see `toolExecErrorTrace`'s call site. Best-effort and
-/// side-effect only (like `firePermissionDeniedHook`): the trace/output the
-/// caller returns is unaffected by a blocking hook outcome here -- the tool
-/// call has already unrecoverably failed by the time this runs, so there is
-/// nothing left to gate. `error_text` doubles as both `tool_output` and (via
-/// `HookContext.reason`, threaded into the payload's `reason`/`error`-shaped
-/// fields by `buildEventPayload`) the failure detail a hook script inspects.
+/// hooks-permissions-01: see `toolExecErrorTrace`'s call site. Non-blocking:
+/// the tool call has already unrecoverably failed by the time this runs, so
+/// there is nothing left to gate and a blocking outcome is ignored.
+///
+/// NOT side-effect-only, though. It returns the hook's
+/// `hookSpecificOutput.additionalContext` -- owned by the caller, null when
+/// the hook offered none -- because that field's documented delivery point for
+/// this event is "next to the tool result", and the tool result is exactly
+/// what the caller is about to build. `error_text` doubles as both
+/// `tool_output` and the `error` field a hook script inspects.
+///
 /// hooks-permissions-09: `tool_use_id` (the same synthesized id PreToolUse
 /// saw for this call, from `runApprovedToolTrace`'s only caller) and
-/// `duration_ms` (elapsed since dispatch started) round out the reference's
-/// documented PostToolUseFailure fields.
-fn firePostToolUseFailureHook(ctx: ToolExecContext, tool_name: []const u8, tool_args: []const u8, error_text: []const u8, tool_use_id: []const u8, duration_ms: i64) void {
+/// `duration_ms` (elapsed since dispatch started) round out the documented
+/// PostToolUseFailure fields.
+fn firePostToolUseFailureHook(ctx: ToolExecContext, tool_name: []const u8, tool_args: []const u8, error_text: []const u8, tool_use_id: []const u8, duration_ms: i64) ?[]u8 {
     var result = hooks_mod.runEvent(ctx.allocator, .{
         .event = .post_tool_use_failure,
         .cwd = ctx.cwd,
@@ -2709,8 +2730,14 @@ fn firePostToolUseFailureHook(ctx: ToolExecContext, tool_name: []const u8, tool_
         .permission_mode = effectiveApprovalMode(ctx),
         .tool_use_id = tool_use_id,
         .duration_ms = @intCast(@max(@as(i64, 0), duration_ms)),
-    }) catch return;
-    result.deinit(ctx.allocator);
+    }) catch return null;
+    defer result.deinit(ctx.allocator);
+    // Prefer the explicit `hookSpecificOutput.additionalContext`; a hook that
+    // merely printed something non-empty on stdout is carried too, which is
+    // what `HookRunResult.output` holds for this event.
+    const text = result.additional_context orelse result.output;
+    if (text.len == 0) return null;
+    return ctx.allocator.dupe(u8, text) catch null;
 }
 
 /// hooks-permissions-03: true for the tool names that write file content
@@ -2900,6 +2927,16 @@ fn runApprovedToolTrace(
     // gates let it run at all. Both end up on the trace so a `tool_result`
     // can be marked correctly either way.
     var tool_error = false;
+    // The third state the PostToolUseFailure contract needs: the tool RAN and
+    // then failed. Neither `executed` (did a gate let it run?) nor
+    // `tool_error` (did the tool return a protocol error result?) can say it
+    // -- a command that ran and exited 1 sets `executed = true` and
+    // `tool_error = false` while being the single most unambiguous instance of
+    // "a tool that started executing fails". `run_exit_code` is the exit
+    // status behind it, which is what the documented `Exit code N` first line
+    // of the event's `error` string is built from.
+    var run_failed = false;
+    var run_exit_code: ?i32 = null;
     const gate_output: []u8 = if (tool_registry.applyExecutionGates(ctx.allocator, req) catch |err|
         return toolExecErrorTrace(ctx, name, effective_args, risk, approval_state, start, err, tool_use_id)) |blocked|
     blk: {
@@ -2909,6 +2946,8 @@ fn runApprovedToolTrace(
         const outcome = tool_registry.dispatchDetailed(ctx.allocator, if (ctx.cfg.mcp_tool_bridge_enabled) ctx.mcp else null, req) catch |err|
             return toolExecErrorTrace(ctx, name, effective_args, risk, approval_state, start, err, tool_use_id);
         tool_error = outcome.is_error;
+        run_failed = outcome.run_failed;
+        run_exit_code = outcome.exit_code;
         break :blk outcome.text;
     };
     defer ctx.allocator.free(gate_output);
@@ -2931,21 +2970,56 @@ fn runApprovedToolTrace(
     });
     defer post_plugin.deinit(ctx.allocator);
 
-    // hooks-permissions-01: `executed == false` here means the execution
-    // gates (empty-workspace / bash_security / ...) refused to run the tool
-    // at all -- the reference's PostToolUseFailure case -- as opposed to the
-    // tool having genuinely run and produced output (including a non-zero
-    // shell exit, which is application-level and still a normal
-    // PostToolUse). A thrown Zig error from dispatch is handled separately
-    // by `toolExecErrorTrace`'s own `firePostToolUseFailureHook` call, since
-    // that path never reaches here.
+    // Which post-tool event this call fires, from the documented trigger:
+    // "Runs when a tool that started executing fails: the tool threw an
+    // error, or an MCP tool returned an error result", and for Bash "a
+    // command that ran and exited produces a first line `Exit code N`".
+    //
+    // Three states, not two:
+    //   - `executed == false`: an execution gate (empty-workspace /
+    //     bash_security / ...) refused to run the tool.
+    //   - `run_failed`: the tool ran and failed -- a non-zero shell exit, a
+    //     timeout, an MCP `isError: true` result.
+    //   - otherwise: the tool ran and succeeded, a normal PostToolUse.
+    //
+    // The middle state is the one that was missing: `executed` was the whole
+    // decision, so the single most common tool failure a team wires an alert
+    // on -- a failing command -- dispatched PostToolUse and the configured
+    // PostToolUseFailure hook never saw it. A thrown Zig error from dispatch
+    // is handled separately by `toolExecErrorTrace`'s own
+    // `firePostToolUseFailureHook` call, since that path never reaches here.
+    // `run_failed`, not `tool_error`: the dispatch layer sets `run_failed` for
+    // an MCP `isError: true` result (which DID execute) and deliberately
+    // leaves it false for an unknown tool name, which `is_error` also marks
+    // but which never started executing -- "an unknown tool name ... fire[s]
+    // neither PreToolUse nor PostToolUseFailure".
+    const tool_ran_and_failed = executed and run_failed;
+    const post_event: hooks_mod.HookEvent = if (!executed or tool_ran_and_failed)
+        .post_tool_use_failure
+    else
+        .post_tool_use;
+
+    // PostToolUseFailure's `error` field is "generally the same text Claude
+    // receives as the failed tool's result", with one documented shape rule:
+    // "For Bash and PowerShell, a command that ran and exited produces a
+    // first line `Exit code N`, then any output the command produced". zcode
+    // reports the status machine-readably further down its own output, so the
+    // documented first line is prepended for the hook payload only -- the
+    // model-facing tool result is untouched.
+    const failure_text: ?[]u8 = if (post_event == .post_tool_use_failure and run_exit_code != null and run_exit_code.? != 0)
+        std.fmt.allocPrint(ctx.allocator, "Exit code {d}\n{s}", .{ run_exit_code.?, gate_output }) catch null
+    else
+        null;
+    defer if (failure_text) |t| ctx.allocator.free(t);
+    const hook_tool_output: []const u8 = failure_text orelse gate_output;
+
     var post_hook = try runHooksWithTrustPrompt(ctx.allocator, ctx.cwd, ctx.ask_user_fn, ctx.ask_user_ctx, .{
-        .event = if (executed) .post_tool_use else .post_tool_use_failure,
+        .event = post_event,
         .cwd = ctx.cwd,
         .tool_name = name,
         .tool_args = effective_args,
-        .tool_output = gate_output,
-        .tool_success = executed,
+        .tool_output = hook_tool_output,
+        .tool_success = executed and !tool_ran_and_failed,
         .session_id = ctx.session_id,
         .transcript_path = ctx.transcript_path,
         .prompt_id = ctx.prompt_id,
@@ -2985,8 +3059,17 @@ fn runApprovedToolTrace(
         ctx.allocator.free(output);
         output = next;
     }
+    // What the post hook said rides back on the tool output, which is how the
+    // documented delivery point for a PostToolUse / PostToolUseFailure
+    // `additionalContext` -- "next to the tool result" -- is reached. Labelled
+    // with the event that actually fired, so a failure hook's context is not
+    // presented to the model as a PostToolUse note.
     if (post_hook.output.len > 0) {
-        const next = try std.fmt.allocPrint(ctx.allocator, "{s}\n\n[post-tool-use hook]\n{s}", .{ output, post_hook.output });
+        const next = try std.fmt.allocPrint(ctx.allocator, "{s}\n\n[{s} hook]\n{s}", .{
+            output,
+            hooks_mod.eventName(post_event),
+            post_hook.output,
+        });
         ctx.allocator.free(output);
         output = next;
     }
@@ -7150,6 +7233,20 @@ test "preToolHookAction maps permissionDecision and blocked to an approval actio
     try testing.expectEqual(PreToolHookAction.deny, preToolHookAction(mk.r(true, .allow)));
 }
 
+/// Test helper: write `body` into `dir` at `sub_path` with the executable bit
+/// set, so a settings hook can name it as a `command` directly. Keeping a hook
+/// fixture in a real script file is what lets a test carry JSON in the hook's
+/// stdout without nesting JSON inside shell inside JSON.
+fn writeExecutableTestScript(dir: std.Io.Dir, sub_path: []const u8, body: []const u8) !void {
+    const rt = @import("zcode_runtime");
+    const f = try dir.createFile(rt.io, sub_path, .{
+        .truncate = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o755),
+    });
+    defer f.close(rt.io);
+    try f.writeStreamingAll(rt.io, body);
+}
+
 const PreToolHookTestEnv = struct {
     prev_home: ?[]u8,
     prev_xdg: ?[]u8,
@@ -7583,7 +7680,7 @@ test "hooks-permissions-01: PostToolUseFailure fires with an error field when th
     // Exercises the exact call site `toolExecErrorTrace` uses
     // (hooks-permissions-01): a real dispatch-layer error, not a normal
     // tool call that merely returned an application-level error string.
-    firePostToolUseFailureHook(ctx, "Bash", "command=false", "tool execution error: SomeDispatchError", "toolu_test-1", 42);
+    if (firePostToolUseFailureHook(ctx, "Bash", "command=false", "tool execution error: SomeDispatchError", "toolu_test-1", 42)) |ctx_text| alloc.free(ctx_text);
 
     const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, captured, alloc, .limited(64 * 1024)) catch |err| {
         std.debug.print("PostToolUseFailure hook did not capture stdin: {s} ({any})\n", .{ captured, err });
@@ -7697,6 +7794,145 @@ test "hooks-permissions-09: a real successful call's PreToolUse and PostToolUse 
     // duration_ms is present (non-negative; the test clock has second
     // granularity so it may legitimately read 0 for a fast call).
     try testing.expect(post_parsed.value.object.get("duration_ms").?.integer >= 0);
+}
+
+test "a Bash command that ran and exited non-zero fires PostToolUseFailure, not PostToolUse, and its additionalContext rides the tool result" {
+    // The documented trigger: "Runs when a tool that started executing
+    // fails", with "For Bash and PowerShell, a command that ran and exited
+    // produces a first line `Exit code N`". The dispatch decision used to be
+    // `if (executed) .post_tool_use else .post_tool_use_failure`, where
+    // `executed` only meant "a gate let it run" -- so the single most common
+    // tool failure there is, a failing command, dispatched PostToolUse and a
+    // configured PostToolUseFailure hook never saw it.
+    //
+    // Both events are registered here so the test is discriminating in both
+    // directions: the failure file must appear AND the success file must not.
+    // The additionalContext half is asserted from the same run, because its
+    // documented delivery point for this event is "next to the tool result",
+    // and a hook that fires but tells the model nothing is only half wired.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, root);
+    defer env_ov.deinit();
+
+    const rt = @import("zcode_runtime");
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const fail_captured = try std.fs.path.join(alloc, &.{ root, "failure.json" });
+    defer alloc.free(fail_captured);
+    const ok_captured = try std.fs.path.join(alloc, &.{ root, "success.json" });
+    defer alloc.free(ok_captured);
+
+    // The two hooks are on-disk scripts rather than inline shell, so the
+    // fixture carries no nested JSON-inside-shell-inside-JSON quoting.
+    const fail_body = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\cat > "{s}"
+        \\printf '%s' '{{"hookSpecificOutput":{{"hookEventName":"PostToolUseFailure","additionalContext":"ZCODE-PTUF-CTX"}}}}'
+        \\
+    , .{fail_captured});
+    defer alloc.free(fail_body);
+    const ok_body = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\cat > "{s}"
+        \\
+    , .{ok_captured});
+    defer alloc.free(ok_body);
+    try writeExecutableTestScript(tmp.dir, "fail-hook.sh", fail_body);
+    try writeExecutableTestScript(tmp.dir, "ok-hook.sh", ok_body);
+    const fail_script = try std.fs.path.join(alloc, &.{ root, "fail-hook.sh" });
+    defer alloc.free(fail_script);
+    const ok_script = try std.fs.path.join(alloc, &.{ root, "ok-hook.sh" });
+    defer alloc.free(ok_script);
+
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"PostToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"{s}"}}]}}],"PostToolUseFailure":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"{s}"}}]}}]}}}}
+    , .{ ok_script, fail_script });
+    defer alloc.free(settings);
+    tmp.dir.createDirPath(rt.io, ".zcode") catch {};
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = settings });
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    alloc.free(cfg.approval_mode);
+    cfg.approval_mode = try alloc.dupe(u8, "tiered-auto");
+    cfg.mcp_tool_bridge_enabled = false;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+    };
+
+    var trace = try executeToolCall(ctx, "Bash", "command=exit 7");
+    defer trace.deinit(alloc);
+    // The command DID run -- that is what makes it the ran-and-failed case
+    // rather than a gate refusal.
+    try testing.expect(trace.executed);
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, fail_captured, alloc, .limited(64 * 1024)) catch |err| {
+        std.debug.print("PostToolUseFailure did not fire for a failed Bash call: {s} ({any})\n", .{ fail_captured, err });
+        return error.PostToolUseFailureHookDidNotRun;
+    };
+    defer alloc.free(bytes);
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| {
+        std.debug.print("PostToolUseFailure payload did not parse ({any}); {d} bytes captured:\n{s}\n", .{ err, bytes.len, bytes });
+        return err;
+    };
+    defer parsed.deinit();
+    try testing.expectEqualStrings("PostToolUseFailure", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("Bash", parsed.value.object.get("tool_name").?.string);
+    // The documented first line of the `error` string for a command that ran
+    // and exited.
+    const err_text = parsed.value.object.get("error").?.string;
+    try testing.expect(std.mem.startsWith(u8, err_text, "Exit code 7\n"));
+
+    // ...and PostToolUse stayed silent: the two events are exclusive.
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(rt.io, ok_captured, .{}),
+    );
+
+    // The hook's additionalContext came back on the tool result, which is how
+    // the model gets to see it.
+    try testing.expect(std.mem.indexOf(u8, trace.output, "ZCODE-PTUF-CTX") != null);
 }
 
 test "hooks-permissions-09: PreToolUse and PostToolUse carry agent_id/prompt_id when ToolExecContext sets them" {
