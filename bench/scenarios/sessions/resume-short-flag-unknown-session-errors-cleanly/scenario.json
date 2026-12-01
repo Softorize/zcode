@@ -1,0 +1,46 @@
+{
+  "id": "resume-short-flag-unknown-session-errors-cleanly",
+  "category": "sessions",
+  "title": "-r is the short form of --resume and fails the same way",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference spells the flag `--resume`, `-r`. The short form must resolve the same id and fail the same way for an id no stored session matches: non-zero exit, no model request.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "-r",
+      "3d9f1c70-8b2e-4a55-9c31-0f7e5a2b6d84"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "max": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

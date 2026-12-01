@@ -1,0 +1,63 @@
+{
+  "id": "skill-slash-invocation-loads-body",
+  "category": "skills-commands-agents",
+  "title": "Invoking a skill as /name loads the SKILL.md body",
+  "doc_url": "https://code.claude.com/docs/en/skills",
+  "notes": "A skill is user-invocable as /skill-name, and invoking it puts the rendered SKILL.md content into the conversation. The companion scenario skill-body-not-preloaded shows the same marker is absent when the skill is not invoked, so the pair pins the load as conditional rather than eager.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-notes/SKILL.md": "---\nname: bench-notes\ndescription: SKILL-DESC-61F7 -- summarise the bench notes. Use when the user asks about bench notes.\n---\n\nSKILL-BODY-C40D is the body of the bench-notes skill. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-notes"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Notes summarised.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "SKILL-BODY-C40D",
+      "where": "any"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Notes summarised."
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

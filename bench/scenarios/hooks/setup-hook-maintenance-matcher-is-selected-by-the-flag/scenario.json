@@ -1,0 +1,89 @@
+{
+  "id": "setup-hook-maintenance-matcher-is-selected-by-the-flag",
+  "category": "hooks",
+  "title": "-p --maintenance runs only the Setup hooks whose matcher is maintenance",
+  "doc_url": "https://code.claude.com/docs/en/hooks#setup",
+  "notes": "Documented: 'The matcher value corresponds to the CLI flag that triggered the hook' -- init for --init-only or -p --init, maintenance for -p --maintenance. Both matchers are configured and only one may fire, which is what makes this a test of the correspondence rather than of Setup in general: a CLI that runs every Setup hook whatever the flag leaves init.log behind and fails. The scheduled-cleanup path is the enterprise use the docs name for this flag.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "Setup": [
+          {
+            "matcher": "init",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/init-hook.sh"
+              }
+            ]
+          },
+          {
+            "matcher": "maintenance",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/maint-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "init-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/init.log\"\nexit 0\n"
+      },
+      "maint-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/maint.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--maintenance"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Maintenance done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "maint.log",
+      "contains": "Setup"
+    },
+    {
+      "type": "file_contains",
+      "path": "maint.log",
+      "value": "maintenance"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "init.log"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

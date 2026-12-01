@@ -1,0 +1,52 @@
+{
+  "id": "should-retry-header-false-stops",
+  "category": "api-protocol",
+  "title": "An x-should-retry: false response is not retried, even on a 500",
+  "doc_url": "https://platform.claude.com/docs/en/api/errors",
+  "notes": "'500 - api_error: ... Retry only if the response's x-should-retry header isn't false', and 'If the response has an x-should-retry header (true or false), the SDK follows it.' A 500 is normally retried, so a single request here is only possible if the header was read. The mock would answer six more 500s, so a CLI that ignores the header spends them and blows the request-count ceiling.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Try to reply."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "http_error",
+        "status": 500,
+        "error_type": "api_error",
+        "message": "bench: do not retry this one",
+        "retry_after": "0",
+        "headers": {
+          "x-should-retry": "false"
+        },
+        "repeat": 7
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": true
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

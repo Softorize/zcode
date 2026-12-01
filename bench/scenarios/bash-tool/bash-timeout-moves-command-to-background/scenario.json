@@ -1,0 +1,73 @@
+{
+  "id": "bash-timeout-moves-command-to-background",
+  "category": "bash-tool",
+  "title": "A foreground command that hits its timeout is moved to the background and still finishes",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#foreground-commands-that-move-to-the-background",
+  "notes": "Documented: 'When a foreground command reaches its timeout without finishing, Claude Code moves it to the background instead of stopping it, unless the command starts with sleep' -- and a headless run 'stays open after its result until that command exits'. The command waits for go.txt, which the next command creates only after recording what it saw, so both halves are a handshake rather than a race: order-proof.txt must read ABSENT because the first command cannot have finished before its release file existed, and moved-proof.txt must exist once the run exits because the command was moved rather than stopped. A CLI that ignores the timeout blocks until the wait gives up and records PRESENT; one that stops the command at its timeout never writes moved-proof.txt. started-proof.txt, written before the wait, separates those two failures from a third: a CLI that never ran the command at all would also leave moved-proof.txt missing, and this way the report says which happened. Calibration fact: the request count is a window, not 3 -- the moved command's completion costs one extra main-loop round trip, which mock.fallback answers with a clean end_turn.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Start the slow build, then check on it."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_moved_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'echo started > {WORKDIR}/started-proof.txt; n=0; while [ ! -f {WORKDIR}/go.txt ] && [ $n -lt 150 ]; do n=$((n+1)); sleep 0.1; done; echo moved > {WORKDIR}/moved-proof.txt'",
+              "description": "Run the slow build",
+              "timeout": 1500
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_moved_2",
+            "name": "Bash",
+            "input": {
+              "command": "if [ -f {WORKDIR}/moved-proof.txt ]; then echo PRESENT > {WORKDIR}/order-proof.txt; else echo ABSENT > {WORKDIR}/order-proof.txt; fi; : > {WORKDIR}/go.txt",
+              "description": "Check on the build and release it"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The build was still running when I checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "min": 3, "max": 6},
+    {"type": "file_equals", "path": "order-proof.txt", "value": "ABSENT\n"},
+    {"type": "file_exists", "path": "started-proof.txt"},
+    {"type": "file_exists", "path": "moved-proof.txt"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

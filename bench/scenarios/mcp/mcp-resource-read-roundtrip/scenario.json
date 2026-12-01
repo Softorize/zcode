@@ -1,0 +1,69 @@
+{
+  "id": "mcp-resource-read-roundtrip",
+  "category": "mcp",
+  "title": "ReadMcpResourceTool reads a resource by URI and returns its contents",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "ReadMcpResourceTool is documented as 'Reads a specific MCP resource by URI', and the MCP page adds that resource reads from a server are allowed even where its tools are denied. The fixture serves one fixed resource, bench://doc/readme, whose body carries the scenario's own marker, so the tool_result proves the read reached the server and came back.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["ReadMcpResourceTool"]
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "resources"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read the bench server's readme resource.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"],
+    "env": {"ENABLE_TOOL_SEARCH": "false"}
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["ReadMcpResourceTool"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcp_res_1",
+            "name": "ReadMcpResourceTool",
+            "input": {"server": "bench", "uri": "bench://doc/readme"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Read it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_mcp_res_1", "is_error": false, "content_contains": "BENCH-RESOURCE-5B1D"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

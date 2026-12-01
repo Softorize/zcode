@@ -1,0 +1,72 @@
+{
+  "id": "allowed-tools-flag-permits-bash",
+  "category": "permissions",
+  "title": "--allowedTools with a Bash prefix rule runs the command without prompting",
+  "doc_url": "https://code.claude.com/docs/en/headless#auto-approve-tools",
+  "notes": "The positive half of default-headless-denies-bash: the same mkdir call, with --allowedTools \"Bash(mkdir:*)\" added, must actually run. A CLI that ignores the flag denies the call and the directory never appears.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called allowed-dir.",
+    "args": [
+      "--allowedTools",
+      "Bash(mkdir:*)"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_allowflag_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir allowed-dir",
+              "description": "Create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "allowed-dir"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_allowflag_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

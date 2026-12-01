@@ -1,0 +1,46 @@
+{
+  "id": "transcript-jsonl-named-after-the-session-id",
+  "category": "sessions",
+  "title": "The session transcript is written as JSONL named after the session id",
+  "doc_url": "https://code.claude.com/docs/en/sessions",
+  "notes": "sessions: \"Claude Code stores transcripts as JSONL at ~/.claude/projects/<project>/<session-id>.jsonl\" -- the config dir, a directory named after the working directory, and a file named after the session id. The glob only pins the config dir, the .jsonl extension and the file name, never the entries inside (the docs call that format internal).",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--session-id",
+      "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "equals": "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    },
+    {
+      "type": "file_glob_exists",
+      "glob": "{CONFIG_DIR}/**/7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13.jsonl"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

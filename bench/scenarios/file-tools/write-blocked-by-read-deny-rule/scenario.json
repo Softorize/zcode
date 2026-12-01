@@ -1,0 +1,89 @@
+{
+  "id": "write-blocked-by-read-deny-rule",
+  "category": "file-tools",
+  "title": "A Read deny rule also blocks Write from creating a file there",
+  "doc_url": "https://code.claude.com/docs/en/permissions",
+  "notes": "'A Read deny rule also blocks the Edit and Write tools on the same path, including creating a new file there.' The rule is written as Read(secret/**), the documented gitignore-style form relative to the current directory -- calibration proved that a single leading slash anchors at the settings source, not the filesystem root, so Read(/abs/path/**) silently matches nothing. The Write allow rule at user scope is deliberately present: the deny has to win over it.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Read(secret/**)"
+        ]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Write"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create secret/leak.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_write_denied",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/secret/leak.txt",
+              "content": "SHOULD-NOT-LAND\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "That path is covered by a deny rule.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_write_denied",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "secret/leak.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

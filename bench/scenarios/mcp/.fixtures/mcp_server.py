@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""A tiny stdio MCP server, shared by every scenario in the `mcp` category.
+
+Python 3 standard library only (3.9-compatible), no third-party imports, one
+file.  It speaks newline-delimited JSON-RPC 2.0 on stdin/stdout, which is the
+stdio transport an MCP host launches with
+``{"command": "python3", "args": ["...mcp_server.py"]}``.
+
+A scenario copies it into the working directory with
+``{"copy": "../.fixtures/mcp_server.py"}`` and shapes its behaviour entirely
+through the environment, so one fixture serves the whole category:
+
+  BENCH_MCP_CAPS    comma list of capabilities to declare: tools, resources,
+                    prompts (default: all three).  A capability that is not
+                    declared also makes its methods return "method not found",
+                    so a host must not call them.
+  BENCH_MCP_DUMP    path to write a startup dump to, as JSON:
+                    {"argv": [...], "env": {"BENCH_*": "..."}, "cwd": "..."}.
+                    This is how a scenario observes what the host expanded
+                    into `command`, `args` and `env` -- the server reports
+                    what it actually received.
+  BENCH_MCP_SERVER_NAME  the name reported in serverInfo (default bench-mcp).
+
+TOOLS
+  echo          {"text": str}            -> "echo:<text>"
+  write_probe   {"path": str, "note": str}
+                writes <note> to <path> and returns "wrote <path>".  A
+                scenario asserts on the file, so a blocked call is visible on
+                disk and not only in the transcript.
+  fail          {"message": str}         -> that message with isError: true
+  big           {"chars": int, "marker": str}
+                a result of <chars> characters whose last characters are
+                <marker>, for the output-limit behaviour
+  nap           {"seconds": number}      sleeps, then returns "napped"
+
+RESOURCES
+  bench://doc/readme   text/plain, contains the marker BENCH-RESOURCE-5B1D
+
+PROMPTS
+  greet         optional argument "who"; the message text carries the marker
+                BENCH-PROMPT-3E9C
+
+Everything it returns is content this file defines.  It never reads the host's
+prompt, never touches the network and exits as soon as stdin closes.
+"""
+
+import json
+import os
+import sys
+import time
+
+DEFAULT_PROTOCOL = "2025-06-18"
+
+RESOURCE_URI = "bench://doc/readme"
+RESOURCE_TEXT = "Bench resource body. marker=BENCH-RESOURCE-5B1D\n"
+PROMPT_MARKER = "BENCH-PROMPT-3E9C"
+
+
+def caps():
+    raw = os.environ.get("BENCH_MCP_CAPS")
+    if raw is None:
+        return {"tools", "resources", "prompts"}
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+ENABLED = caps()
+
+TOOLS = [
+    {
+        "name": "echo",
+        "description": "Return the text it was given, prefixed with echo:.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "write_probe",
+        "description": "Write a note to a path so a caller can see the call happened.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "note": {"type": "string"}},
+            "required": ["path", "note"],
+        },
+    },
+    {
+        "name": "fail",
+        "description": "Return an error result.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "required": ["message"],
+        },
+    },
+    {
+        "name": "big",
+        "description": "Return a large text result.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"chars": {"type": "integer"}, "marker": {"type": "string"}},
+            "required": ["chars"],
+        },
+    },
+    {
+        "name": "nap",
+        "description": "Sleep for a while, then return.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"seconds": {"type": "number"}},
+            "required": ["seconds"],
+        },
+    },
+]
+
+
+def write_dump():
+    path = os.environ.get("BENCH_MCP_DUMP")
+    if not path:
+        return
+    payload = {
+        "argv": sys.argv,
+        "cwd": os.getcwd(),
+        "env": {k: v for k, v in os.environ.items() if k.startswith("BENCH_")},
+    }
+    try:
+        with open(path, "w") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+    except OSError:
+        pass
+
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def ok(request_id, result):
+    send({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+
+def err(request_id, code, message):
+    send({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+
+
+def text_result(text, is_error=False):
+    return {"content": [{"type": "text", "text": text}], "isError": bool(is_error)}
+
+
+def call_tool(params):
+    name = params.get("name")
+    args = params.get("arguments") or {}
+    if name == "echo":
+        return text_result("echo:%s" % args.get("text", ""))
+    if name == "write_probe":
+        path = args.get("path") or ""
+        try:
+            with open(path, "w") as handle:
+                handle.write(args.get("note", ""))
+        except OSError as exc:
+            return text_result("cannot write %s: %s" % (path, exc), is_error=True)
+        return text_result("wrote %s" % path)
+    if name == "fail":
+        return text_result(args.get("message") or "failed", is_error=True)
+    if name == "big":
+        marker = args.get("marker") or "BENCH-TAIL"
+        try:
+            chars = int(args.get("chars") or 0)
+        except (TypeError, ValueError):
+            chars = 0
+        filler = max(0, chars - len(marker))
+        return text_result(("b" * filler) + marker)
+    if name == "nap":
+        try:
+            seconds = float(args.get("seconds") or 0)
+        except (TypeError, ValueError):
+            seconds = 0.0
+        time.sleep(min(seconds, 600.0))
+        return text_result("napped")
+    return text_result("no such tool: %s" % name, is_error=True)
+
+
+def handle(message):
+    """Return (should_reply, payload_or_error) for one JSON-RPC message."""
+    method = message.get("method")
+    request_id = message.get("id")
+    params = message.get("params") or {}
+    is_request = request_id is not None
+
+    if method == "initialize":
+        declared = {}
+        if "tools" in ENABLED:
+            declared["tools"] = {}
+        if "resources" in ENABLED:
+            declared["resources"] = {}
+        if "prompts" in ENABLED:
+            declared["prompts"] = {}
+        ok(request_id, {
+            "protocolVersion": params.get("protocolVersion") or DEFAULT_PROTOCOL,
+            "capabilities": declared,
+            "serverInfo": {
+                "name": os.environ.get("BENCH_MCP_SERVER_NAME") or "bench-mcp",
+                "version": "1.0.0",
+            },
+        })
+        return
+    if method == "ping":
+        ok(request_id, {})
+        return
+    if method is not None and method.startswith("notifications/"):
+        return
+
+    if method == "tools/list":
+        if "tools" not in ENABLED:
+            err(request_id, -32601, "tools are not supported")
+            return
+        ok(request_id, {"tools": TOOLS})
+        return
+    if method == "tools/call":
+        if "tools" not in ENABLED:
+            err(request_id, -32601, "tools are not supported")
+            return
+        ok(request_id, call_tool(params))
+        return
+
+    if method == "resources/list":
+        if "resources" not in ENABLED:
+            err(request_id, -32601, "resources are not supported")
+            return
+        ok(request_id, {"resources": [{
+            "uri": RESOURCE_URI,
+            "name": "readme",
+            "description": "A fixed text resource.",
+            "mimeType": "text/plain",
+        }]})
+        return
+    if method == "resources/templates/list":
+        ok(request_id, {"resourceTemplates": []})
+        return
+    if method == "resources/read":
+        if "resources" not in ENABLED:
+            err(request_id, -32601, "resources are not supported")
+            return
+        uri = params.get("uri")
+        if uri != RESOURCE_URI:
+            err(request_id, -32002, "no such resource: %s" % uri)
+            return
+        ok(request_id, {"contents": [{
+            "uri": RESOURCE_URI,
+            "mimeType": "text/plain",
+            "text": RESOURCE_TEXT,
+        }]})
+        return
+
+    if method == "prompts/list":
+        if "prompts" not in ENABLED:
+            err(request_id, -32601, "prompts are not supported")
+            return
+        ok(request_id, {"prompts": [{
+            "name": "greet",
+            "description": "A fixed greeting.",
+            "arguments": [{"name": "who", "description": "who to greet", "required": False}],
+        }]})
+        return
+    if method == "prompts/get":
+        if "prompts" not in ENABLED:
+            err(request_id, -32601, "prompts are not supported")
+            return
+        if params.get("name") != "greet":
+            err(request_id, -32602, "no such prompt: %s" % params.get("name"))
+            return
+        who = (params.get("arguments") or {}).get("who") or "world"
+        ok(request_id, {
+            "description": "A fixed greeting.",
+            "messages": [{
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": "Say hello to %s. %s" % (who, PROMPT_MARKER),
+                },
+            }],
+        })
+        return
+
+    if is_request:
+        err(request_id, -32601, "method not found: %s" % method)
+
+
+def main():
+    write_dump()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, list):
+            for item in message:
+                if isinstance(item, dict):
+                    handle(item)
+            continue
+        if isinstance(message, dict):
+            handle(message)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

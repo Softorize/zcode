@@ -1,0 +1,84 @@
+{
+  "id": "grep-multiline-across-lines",
+  "category": "search-tools",
+  "title": "Grep with multiline true matches a pattern that spans a line break",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "Glob and Grep are absent from the default tool set on macOS/Linux/WSL, and the documented way to get them back is to name one of them in --tools or --allowedTools (an allow rule in a settings file does not do it), which is why every scenario in this category passes --allowedTools Glob,Grep. Documented: 'By default, patterns match within a single line. Claude can set multiline: true to match across line boundaries.' The pattern contains an escaped newline between two words that sit on consecutive lines of block.txt, and the same two words appear on one line each in singleline.txt in the wrong order, so only a real cross-line match succeeds.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "block.txt": "head OPENMARK\nCLOSEMARK tail\n",
+      "singleline.txt": "CLOSEMARK then OPENMARK on one line\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Grep"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_grep_1",
+            "name": "Grep",
+            "input": {
+              "pattern": "OPENMARK\\nCLOSEMARK",
+              "multiline": true
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "is_error": false,
+      "content_contains": "block.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_not_contains": "singleline.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

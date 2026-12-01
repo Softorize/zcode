@@ -91,6 +91,95 @@ pub fn sourceOrder() [5]Source {
     return .{ .user, .project, .local, .flag, .policy };
 }
 
+/// The process-wide `--settings` value, installed once from the parsed CLI
+/// options. Either a path to a settings.json or an inline JSON object -- the
+/// reference's `--settings <file-or-json>`, and what zcode's own `--help`
+/// already advertised.
+///
+/// It is a module-level value rather than a parameter because the `flag` scope
+/// is one of the five entries in `sourceOrder()` and EVERY consumer of that
+/// order (the config bridge, the permission-rule collector, hooks, MCP policy,
+/// the status line, plugin settings) walks it with `flag_path = null`. So the
+/// level the docs put second-highest in the precedence stack -- above local,
+/// project and user -- contributed nothing anywhere: `--settings
+/// '{"env":{"X":"1"}}'` was parsed, validated for control characters, stored on
+/// `CliOptions.settings_path` and then read by no one. Installing it here fixes
+/// every one of those call sites at once instead of threading a new argument
+/// through each.
+///
+/// Owned with `rt.gpa` (process-lifetime) so a caller may free its own copy.
+var flag_source: ?[]u8 = null;
+
+/// Install (or clear) the process-wide `--settings` value. Idempotent; the
+/// previous value is freed. Call once, before any settings read.
+pub fn installFlagSource(value: ?[]const u8) void {
+    if (flag_source) |old| {
+        rt.gpa.free(old);
+        flag_source = null;
+    }
+    const raw = value orelse return;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return;
+    flag_source = rt.gpa.dupe(u8, trimmed) catch null;
+}
+
+/// The installed `--settings` value, or null when the flag was absent.
+pub fn installedFlagSource() ?[]const u8 {
+    return flag_source;
+}
+
+/// Which of the three file scopes `--setting-sources` enabled.
+///
+/// `--setting-sources user,project,local` is "a comma-separated list of
+/// setting sources to load". `load()` applied it to zcode's own TOML layers
+/// only, so a scope the operator excluded still contributed its
+/// settings.json -- its `env` block, its permission rules, its hooks. The
+/// managed (policy) and command-line (flag) levels are always on, matching
+/// the reference's `getEnabledSettingSources`.
+///
+/// Not installed (the default) means all three are enabled, so a caller that
+/// never installs anything behaves exactly as before.
+pub const EnabledSources = struct {
+    user: bool = true,
+    project: bool = true,
+    local: bool = true,
+};
+
+var enabled_sources: EnabledSources = .{};
+
+/// Install (or reset) the `--setting-sources` selection. Passing null restores
+/// the default, which is "every scope".
+pub fn installEnabledSources(selection: ?EnabledSources) void {
+    enabled_sources = selection orelse .{};
+}
+
+/// Is this scope enabled for this session? Policy and flag always are.
+pub fn sourceEnabled(source: Source) bool {
+    return switch (source) {
+        .policy, .flag => true,
+        .user => enabled_sources.user,
+        .project => enabled_sources.project,
+        .local => enabled_sources.local,
+    };
+}
+
+/// True when a `--settings` value is inline JSON rather than a path. A leading
+/// `{` is the discriminator, matching `--mcp-config`'s existing rule in
+/// `cli/args.zig`.
+fn looksLikeInlineJson(value: []const u8) bool {
+    return value.len > 0 and value[0] == '{';
+}
+
+/// Resolve the effective `--settings` value for a read: the explicit argument
+/// when a caller supplied one, otherwise the process-wide installed value.
+fn effectiveFlagValue(flag_path: ?[]const u8) ?[]const u8 {
+    if (flag_path) |p| {
+        const trimmed = std.mem.trim(u8, p, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+    }
+    return flag_source;
+}
+
 /// Resolve the on-disk file path for one settings source. Caller owns the
 /// returned slice. Returns null for the `flag` source when no `--settings`
 /// path was supplied (the source is then empty).
@@ -113,8 +202,11 @@ pub fn sourcePath(
 ) !?[]u8 {
     switch (source) {
         .flag => {
-            if (flag_path) |p| return try allocator.dupe(u8, p);
-            return null;
+            const value = effectiveFlagValue(flag_path) orelse return null;
+            // Inline JSON has no path to report; callers that print a
+            // provenance path fall back to the source's display name.
+            if (looksLikeInlineJson(value)) return null;
+            return try allocator.dupe(u8, value);
         },
         .user => {
             var resolved = try paths.resolve(allocator);
@@ -154,6 +246,32 @@ pub fn readSource(
     source: Source,
     flag_path: ?[]const u8,
 ) !?std.json.Parsed(std.json.Value) {
+    // A scope `--setting-sources` left out contributes nothing, whatever the
+    // caller is reading it for -- the env block, permission rules, hooks, MCP
+    // policy. Gating here rather than at each consumer is what makes the flag
+    // mean the same thing everywhere.
+    if (!sourceEnabled(source)) return null;
+    return readSourceIgnoringSelection(allocator, cwd, source, flag_path);
+}
+
+/// `readSource` without the `--setting-sources` gate.
+///
+/// For the one class of key that the source selection must not be able to
+/// drop: a SAFETY PIN, i.e. a setting whose whole point is to withhold
+/// authority (`workspaceTrust`, read by `core/workspace_trust.zig`). The
+/// selection says which sources *configure* the session; silently discarding an
+/// operator's `"workspaceTrust": "never"` because they also passed
+/// `--setting-sources project` would fail open in exactly the direction that
+/// executes repository-supplied commands.
+///
+/// Every other caller wants `readSource`. A key that GRANTS something must stay
+/// behind the gate, or `--setting-sources` would stop meaning anything.
+pub fn readSourceIgnoringSelection(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    source: Source,
+    flag_path: ?[]const u8,
+) !?std.json.Parsed(std.json.Value) {
     // config-layout-01: the user scope reads BOTH `~/.claude/settings.json`
     // (the reference location) and zcode's own `{zcode_home}/settings.json`,
     // merged with zcode winning on a shared key. Every other scope is a
@@ -164,13 +282,24 @@ pub fn readSource(
     // policy file -- see `readPolicySource`.
     if (source == .policy) return readPolicySource(allocator);
 
+    // `--settings` takes either inline JSON or a path, and either way it is
+    // something the operator typed, so a malformed value there is an error
+    // rather than something to ignore; the three repo/user scopes stay lenient
+    // (warn and carry on).
+    if (source == .flag) {
+        const value = effectiveFlagValue(flag_path) orelse return null;
+        if (looksLikeInlineJson(value)) {
+            return parse_helpers.parseJsonBounded(std.json.Value, allocator, value) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => SettingsReadError.SettingsJsonInvalid,
+            };
+        }
+        return readSettingsFileStrict(allocator, value);
+    }
+
     const path = (try sourcePath(allocator, cwd, source, flag_path)) orelse return null;
     defer allocator.free(path);
 
-    // `--settings` is a path the operator typed, so a malformed file there is
-    // an error rather than something to ignore; the three repo/user scopes
-    // stay lenient (warn and carry on).
-    if (source == .flag) return readSettingsFileStrict(allocator, path);
     return readSettingsFile(allocator, path);
 }
 
@@ -612,6 +741,97 @@ test "readSource reads the explicit flag path" {
     const deny = getArray(perms, "deny").?;
     try testing.expectEqual(@as(usize, 1), deny.len);
     try testing.expectEqualStrings("Bash", deny[0].string);
+}
+
+test "readSource accepts inline JSON for the flag source" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, ".");
+    defer alloc.free(cwd);
+
+    // `--settings '{"env":{"BENCH":"x"}}'` is documented ("file-or-json") and
+    // was silently dropped: the value went through `sourcePath` as a path, the
+    // open failed with FileNotFound and the whole level read as absent.
+    var flag = (try readSource(alloc, cwd, .flag, "{\"env\":{\"BENCH\":\"from-flag\"}}")).?;
+    defer flag.deinit();
+    const env_obj = getObject(flag.value, "env").?;
+    try testing.expectEqualStrings("from-flag", getString(env_obj, "BENCH").?);
+
+    // Inline JSON has no path to report.
+    try testing.expect((try sourcePath(alloc, cwd, .flag, "{\"a\":1}")) == null);
+}
+
+test "malformed inline --settings JSON is an error, not a silently empty level" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, ".");
+    defer alloc.free(cwd);
+
+    try testing.expectError(
+        SettingsReadError.SettingsJsonInvalid,
+        readSource(alloc, cwd, .flag, "{\"env\":{\"A\":\"b\"},}"),
+    );
+}
+
+test "installFlagSource makes the flag level visible to callers that pass no flag_path" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, ".");
+    defer alloc.free(cwd);
+
+    // Every consumer of `sourceOrder()` reads the flag scope with
+    // `flag_path = null`, so without the installed value the second-highest
+    // level of the documented precedence stack contributed nothing anywhere.
+    try testing.expect((try readSource(alloc, cwd, .flag, null)) == null);
+
+    installFlagSource("{\"cleanupPeriodDays\":7}");
+    defer installFlagSource(null);
+    try testing.expectEqualStrings("{\"cleanupPeriodDays\":7}", installedFlagSource().?);
+
+    var flag = (try readSource(alloc, cwd, .flag, null)).?;
+    defer flag.deinit();
+    try testing.expectEqual(@as(i64, 7), getInt(flag.value, "cleanupPeriodDays").?);
+}
+
+test "a scope --setting-sources left out contributes nothing" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"env\":{\"A\":\"project\"}}",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.local.json",
+        .data = "{\"env\":{\"A\":\"local\"}}",
+    });
+
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, ".");
+    defer alloc.free(cwd);
+
+    // `--setting-sources user`: neither repository file is read at all.
+    installEnabledSources(.{ .user = true, .project = false, .local = false });
+    defer installEnabledSources(null);
+
+    try testing.expect((try readSource(alloc, cwd, .project, null)) == null);
+    try testing.expect((try readSource(alloc, cwd, .local, null)) == null);
+    // The forced levels are unaffected by the flag.
+    try testing.expect(sourceEnabled(.policy));
+    try testing.expect(sourceEnabled(.flag));
+
+    // And with the default (no flag) both come back.
+    installEnabledSources(null);
+    var project = (try readSource(alloc, cwd, .project, null)).?;
+    defer project.deinit();
+    try testing.expect(getObject(project.value, "env") != null);
 }
 
 test "readSource treats empty file as empty object" {

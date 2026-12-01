@@ -37,6 +37,28 @@ pub fn nextCap(current_cap: u32, already_escalated: bool) ?u32 {
     return null;
 }
 
+/// `nextCap` for a session where the operator pinned the request's output cap
+/// with `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`core/wire_limits.zig` reads it, and
+/// only for the providers that write it -- pass `maxOutputOverrideFor`, so a
+/// provider whose body never carried the pin escalates normally).
+///
+/// A pinned cap is a ceiling the request builder applies to whatever cap this
+/// returns, so the escalation is worth announcing only when the ceiling leaves
+/// room above the cap the truncated request actually went out with. When it
+/// does not, the "retry at 64k" would go out as a byte-identical request and be
+/// announced to the user as an escalation that never happened; the turn falls
+/// through to the resume-nudge recovery instead. When it does, the cap returned
+/// is already clamped, so the progress line names the number the wire will
+/// carry.
+pub fn nextCapUnderCeiling(current_cap: u32, already_escalated: bool, operator_ceiling: ?u32) ?u32 {
+    const next = nextCap(current_cap, already_escalated) orelse return null;
+    const ceiling = operator_ceiling orelse return next;
+    const clamped = @min(next, ceiling);
+    // Not a real escalation: the ceiling swallows the whole increase.
+    if (clamped <= @min(current_cap, ceiling)) return null;
+    return clamped;
+}
+
 /// Resolve the output-token cap for the next request build: a pending
 /// per-turn escalation override wins over the configured default. The
 /// loop consumes its override flag separately (it is a one-shot side
@@ -70,6 +92,30 @@ test "nextCap returns null when already at escalated cap" {
 test "nextCap returns null when already escalated this turn" {
     try testing.expectEqual(@as(?u32, null), nextCap(DEFAULT_CAP, true));
     try testing.expectEqual(@as(?u32, null), nextCap(4096, true));
+}
+
+test "nextCapUnderCeiling escalates normally when no cap is pinned" {
+    try testing.expectEqual(@as(?u32, ESCALATED_CAP), nextCapUnderCeiling(DEFAULT_CAP, false, null));
+    try testing.expectEqual(@as(?u32, null), nextCapUnderCeiling(ESCALATED_CAP, false, null));
+}
+
+test "nextCapUnderCeiling declines when the ceiling swallows the escalation" {
+    // Pinned at or below the cap the truncated request went out with: the wire
+    // body carries the same value either way, so escalating would resend an
+    // identical request.
+    try testing.expectEqual(@as(?u32, null), nextCapUnderCeiling(4096, false, 4096));
+    try testing.expectEqual(@as(?u32, null), nextCapUnderCeiling(DEFAULT_CAP, false, 2048));
+}
+
+test "nextCapUnderCeiling escalates up to the ceiling when it leaves room" {
+    // The pin is a ceiling, not a veto: a request truncated at 4096 under a
+    // 100k pin really can retry at the full escalated cap...
+    try testing.expectEqual(@as(?u32, ESCALATED_CAP), nextCapUnderCeiling(4096, false, 100_000));
+    // ...and under a 20k pin it retries at 20k, which is also the number the
+    // progress line may honestly announce.
+    try testing.expectEqual(@as(?u32, 20_000), nextCapUnderCeiling(4096, false, 20_000));
+    // The once-per-turn guard still outranks everything.
+    try testing.expectEqual(@as(?u32, null), nextCapUnderCeiling(4096, true, 100_000));
 }
 
 test "MAX_OUTPUT_RECOVERY_LIMIT matches the reference's tightened cap" {

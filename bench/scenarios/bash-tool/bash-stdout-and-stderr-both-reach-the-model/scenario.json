@@ -1,0 +1,55 @@
+{
+  "id": "bash-stdout-and-stderr-both-reach-the-model",
+  "category": "bash-tool",
+  "title": "Both streams of a Bash command's output reach the model",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#output-limits",
+  "notes": "The output-limits section describes one result for a command's output, with no separate treatment of the two streams, so a command that writes to stdout and to stderr must have both halves reach the model. The markers are numbers the command's own text does not contain -- seq is handed 300001/300003 and 400001/400003, and the markers are the middle values 300002 and 400002 -- so a marker can only be present because the output carried it. Asserting on the request rather than on a tool_result block keeps this measurable on a CLI that replies in a different shape.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the diagnostic that writes to both streams."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bothstreams_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'seq 300001 300003; seq 400001 400003 1>&2'",
+              "description": "Run the diagnostic"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both streams reported in.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "request_marker", "value": "300002", "where": "messages", "request_index": 1},
+    {"type": "request_marker", "value": "400002", "where": "messages", "request_index": 1},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

@@ -42,6 +42,25 @@ pub fn matches(pattern: []const u8, text: []const u8) bool {
 /// Like `matches`, but surfaces an `error.InvalidPattern` instead of swallowing
 /// it. Useful for tests that want to assert a pattern is rejected.
 pub fn matchesChecked(pattern: []const u8, text: []const u8) Error!bool {
+    return (try findChecked(pattern, text)) != null;
+}
+
+/// Half-open byte span of a match: `text[start..end]`.
+pub const Span = struct { start: usize, end: usize };
+
+/// Leftmost match of `pattern` in `text`, or null when there is none. An
+/// invalid pattern yields null (no panic), the same catch-and-ignore
+/// `matches` applies.
+///
+/// `matches` only answers "is there one anywhere?", which is all a hook
+/// matcher needs. A multi-line content search needs to know WHERE: the line
+/// number to print, and where to resume scanning for the next match.
+pub fn find(pattern: []const u8, text: []const u8) ?Span {
+    return findChecked(pattern, text) catch null;
+}
+
+/// Like `find`, but surfaces `error.InvalidPattern`.
+pub fn findChecked(pattern: []const u8, text: []const u8) Error!?Span {
     var p = Parser{ .src = pattern };
     const re = try p.parseAlternation();
     if (!p.atEnd()) return error.InvalidPattern; // trailing unconsumed input (e.g. stray ')')
@@ -60,11 +79,11 @@ pub fn matchesChecked(pattern: []const u8, text: []const u8) Error!bool {
     var start: usize = 0;
     while (true) : (start += 1) {
         steps = 0;
-        if (matchNode(re, text, start, &steps)) |_| return true;
+        if (matchNode(re, text, start, &steps)) |end| return .{ .start = start, .end = end };
         if (re.anchored_start) break; // `^` means only offset 0 is allowed
         if (start >= text.len) break;
     }
-    return false;
+    return null;
 }
 
 // --- AST -------------------------------------------------------------------
@@ -526,6 +545,29 @@ fn matchAtom(node: Node, text: []const u8, pos: usize, steps: *usize) ?usize {
 // global class-items pointer there. We patch matchesChecked to install it.
 
 const testing = std.testing;
+
+test "mini_regex: find reports the leftmost match span" {
+    const span = find("needle", "a needle here").?;
+    try std.testing.expectEqual(@as(usize, 2), span.start);
+    try std.testing.expectEqual(@as(usize, 8), span.end);
+    // The span is what a multi-line search uses to resume scanning, so the
+    // SECOND match has to be reachable by slicing from `end`.
+    const text = "x needle y needle z";
+    const first = find("needle", text).?;
+    const second = find("needle", text[first.end..]).?;
+    try std.testing.expectEqual(@as(usize, 11), first.end + second.start);
+
+    try std.testing.expect(find("nothing", "a needle here") == null);
+    // An invalid pattern yields null rather than panicking, same as `matches`.
+    try std.testing.expect(find("(unclosed", "whatever") == null);
+}
+
+test "mini_regex: find spans a newline, which is what multiline search needs" {
+    const text = "head OPENMARK\nCLOSEMARK tail\n";
+    const span = find("OPENMARK\nCLOSEMARK", text).?;
+    try std.testing.expectEqualStrings("OPENMARK\nCLOSEMARK", text[span.start..span.end]);
+    try std.testing.expect(find("OPENMARK\nCLOSEMARK", "CLOSEMARK then OPENMARK on one line\n") == null);
+}
 
 test "mini_regex: literal and anchors" {
     try testing.expect(matches("Bash", "Bash"));

@@ -1,0 +1,75 @@
+{
+  "id": "subagent-model-env-sets-the-subagent-model",
+  "category": "skills-commands-agents",
+  "title": "CLAUDE_CODE_SUBAGENT_MODEL picks the model a subagent runs on",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_SUBAGENT_MODEL | The default model for subagents ... that aren't assigned a model another way. Accepts an alias such as haiku or a full model name.' The agent definition carries no model field, so the variable is the only source. The assertion reads the model id on the subagent's own request and the main conversation's request separately, so it proves the override is scoped to the nested loop. agent-model-override covers the frontmatter form; the fleet-wide environment form was uncovered.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-modelenv.md": "---\nname: bench-modelenv\ndescription: A subagent with no model field, for the subagent model environment variable.\nbackground: false\n---\n\nYou are the bench model subagent. Reply with one line and stop.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench model agent.",
+    "env": {
+      "CLAUDE_CODE_SUBAGENT_MODEL": "haiku"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_submodel_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-modelenv",
+              "description": "Run the bench model agent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SUBMODEL-REPLY-7D45",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "equals": "claude-sonnet-4-5-20250929"
+    },
+    {
+      "type": "request_model",
+      "request_index": 1,
+      "contains": "haiku"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

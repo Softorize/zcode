@@ -1,0 +1,81 @@
+{
+  "id": "add-dir-flag-extends-working-dirs",
+  "category": "permissions",
+  "title": "--add-dir makes a directory outside the project writable in acceptEdits mode",
+  "doc_url": "https://code.claude.com/docs/en/permissions#working-directories",
+  "notes": "\"Files in additional directories follow the same permission rules as the original working directory ... file editing permissions follow the current permission mode.\" The discriminator is the flag: calibration confirmed the identical run WITHOUT --add-dir has the reference refuse the write, because acceptEdits auto-approval stops at the working-directory boundary, so a CLI that ignores --add-dir never creates the file.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{TMPDIR}/extra/.keep": ""
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the file in the extra directory.",
+    "permission_mode": "acceptEdits",
+    "args": [
+      "--add-dir",
+      "{TMPDIR}/extra"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_adddir_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{TMPDIR}/extra/out.txt",
+              "content": "added directory\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "{TMPDIR}/extra/out.txt"
+    },
+    {
+      "type": "file_equals",
+      "path": "{TMPDIR}/extra/out.txt",
+      "value": "added directory\n"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_adddir_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

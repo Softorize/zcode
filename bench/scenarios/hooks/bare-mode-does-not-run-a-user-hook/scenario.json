@@ -1,0 +1,117 @@
+{
+  "id": "bare-mode-does-not-run-a-user-hook",
+  "category": "hooks",
+  "title": "--bare leaves a blocking hook in the user settings file unrun",
+  "doc_url": "https://code.claude.com/docs/en/headless#start-faster-with-bare-mode",
+  "notes": "\"In bare mode, Claude Code still reads settings files and their permission rules, but a hook in ~/.claude/settings.json or an MCP server in the project's .mcp.json won't run.\" The hook would exit 2 and block the Edit, so the contents on disk are the proof that it never ran; hook.log proves it was not merely silent. The Edit allow rule sits in the same user settings file, and the same doc sentence says permission rules still apply, so the edit is expected to go through. The tool is Edit rather than Write because the same page says bare mode gives Claude \"the Bash, file read, and file edit tools\", which is the set the calibration run advertised.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Edit",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "bare-seed.txt": "BENCH-BARE-BEFORE\n",
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf 'BENCHBARE-4417 refusing\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Rewrite the line in bare-seed.txt.",
+    "args": [
+      "--bare"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Edit"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bare_hook_read",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/bare-seed.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bare_hook_1",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/bare-seed.txt",
+              "old_string": "BENCH-BARE-BEFORE",
+              "new_string": "BENCH-BARE-AFTER"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Rewrote it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_contains",
+      "path": "bare-seed.txt",
+      "value": "BENCH-BARE-AFTER"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "hook.log"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_bare_hook_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

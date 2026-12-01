@@ -77,6 +77,8 @@ pub const GLOBAL_FLAGS = [_][]const u8{
     "--output-style",
     "--append-system-prompt",
     "--append-system-prompt-file",
+    "--append-subagent-system-prompt",
+    "--append-subagent-system-prompt-file",
     "--cwd",
     "--prompt-label",
     "--no-fullscreen",

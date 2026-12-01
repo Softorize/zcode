@@ -1,0 +1,79 @@
+{
+  "id": "bash-wildcard-in-the-program-position-allows-the-command",
+  "category": "permissions",
+  "title": "A Bash allow rule whose wildcard stands in for the program matches that command",
+  "doc_url": "https://code.claude.com/docs/en/permissions#wildcard-patterns",
+  "notes": "Documented row: Bash(* --version) matches 'node --version' -- 'In Bash(* --version), the * stands in for the program, so any program matches.' git is used instead of node because it is present wherever the benchmark runs, and `git --version` prints a string the scenario does not have to invent. The rule lives in user settings, because a headless run does not apply a repo's own allow rules. A CLI that only supports a trailing wildcard refuses the call and creates no tool_result content.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(* --version)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Report the git version."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_progwild_1",
+            "name": "Bash",
+            "input": {
+              "command": "git --version",
+              "description": "print the git version"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Version reported.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_progwild_1",
+      "is_error": false,
+      "content_contains": "git version"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

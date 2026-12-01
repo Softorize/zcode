@@ -128,6 +128,17 @@ A URL refused by the egress chokepoint reports `UrlPolicyDenied` /
 target (RFC1918, link-local, cloud metadata), or a host outside the managed
 `egress_allowlist`.
 
+Run **`zcode doctor`** to find out which. Its `provider_base_url` check names
+the URL a run would actually use, where it came from, and what the host
+resolves to — a `.local` name resolving to a public address, a name that does
+not resolve at all, and "the URL is fine but this provider has no private-LAN
+grant" all look identical in the error and are distinct in the check.
+
+The last case is the common one for an on-prem server: a self-hosted
+OpenAI-compatible endpoint over plain HTTP needs the `openai-compatible`
+provider, which permits it when the host resolves to loopback or a private LAN
+address. See [reference/providers.md](reference/providers.md).
+
 ## Provider key not picked up
 
 Resolution order is **environment variable** (e.g. `ANTHROPIC_API_KEY`) →

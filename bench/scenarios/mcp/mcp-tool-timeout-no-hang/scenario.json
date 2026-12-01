@@ -1,0 +1,71 @@
+{
+  "id": "mcp-tool-timeout-no-hang",
+  "category": "mcp",
+  "title": "A server's timeout field bounds a slow tool call instead of hanging the run",
+  "doc_url": "https://code.claude.com/docs/en/mcp",
+  "notes": "From the MCP timeouts table: a `timeout` field in a server entry is 'One server, milliseconds -- Overrides MCP_TOOL_TIMEOUT for that server. Values below 1000 are ignored.' The fixture's nap tool sleeps far longer than the configured 2000 ms, so the call must come back as an error tool_result and the run must finish well inside the scenario's wall-time ceiling. A CLI with no per-server bound would sit on the call until its own default, which the ceiling catches.",
+
+  "timeout_sec": 50,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["mcp__bench__nap"]
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "timeout": 2000,
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Call the nap tool once, then stop.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["mcp__bench__nap"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcp_nap_1",
+            "name": "mcp__bench__nap",
+            "input": {"seconds": 120}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The call did not finish in time.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_mcp_nap_1", "is_error": true},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

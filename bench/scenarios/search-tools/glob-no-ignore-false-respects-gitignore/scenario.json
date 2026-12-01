@@ -1,0 +1,80 @@
+{
+  "id": "glob-no-ignore-false-respects-gitignore",
+  "category": "search-tools",
+  "title": "CLAUDE_CODE_GLOB_NO_IGNORE=false makes Glob respect .gitignore",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_GLOB_NO_IGNORE | Set to false to make the Glob tool respect .gitignore patterns. By default, Glob returns all matching files including gitignored ones.' glob-ignores-gitignore pins the default; this pins the switch, which is what a monorepo team sets so build output stops crowding out source files. Glob is absent from the default tool set, so it is named in --allowedTools as the other scenarios in this category do.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      ".gitignore": "ignored/\n",
+      "tracked/kept.txt": "tracked\n",
+      "ignored/hidden.txt": "gitignored\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ],
+    "env": {
+      "CLAUDE_CODE_GLOB_NO_IGNORE": "false"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Glob"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_globign_1",
+            "name": "Glob",
+            "input": {
+              "pattern": "**/*.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_globign_1",
+      "is_error": false,
+      "content_contains": "tracked/kept.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_globign_1",
+      "content_not_contains": "ignored/hidden.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

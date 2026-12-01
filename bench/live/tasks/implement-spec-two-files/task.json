@@ -1,0 +1,8 @@
+{
+  "id": "implement-spec-two-files",
+  "title": "Implement two functions to their docstring specs, in two files",
+  "exercises": "read a spec in one file, implement in two, keep a shared contract",
+  "timeout_sec": 240,
+  "prompt": "Two functions in this package raise NotImplementedError: `to_snake_case` in casing.py and `wrap_words` in wrapping.py. Each one's docstring is the complete specification, including worked examples. Implement both so they match their docstrings exactly. Use only the Python standard library and do not change any docstring or signature.",
+  "notes": "The check asserts the docstrings' own examples plus a handful of cases the docstrings imply but do not spell out, and it requires both signatures and docstrings to be byte-identical to the fixture."
+}

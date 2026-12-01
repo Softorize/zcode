@@ -1,0 +1,67 @@
+{
+  "id": "disable-prompt-caching-env-removes-every-breakpoint",
+  "category": "settings-config",
+  "title": "DISABLE_PROMPT_CACHING=1 sends a request with no cache_control breakpoints",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: DISABLE_PROMPT_CACHING -- 'Set to 1 to disable prompt caching for all models (takes precedence over per-model settings)'. The observable is structural and the exact complement of api-protocol/cache-control-breakpoints-present, which pins that an ordinary run carries between one and four breakpoints: with the variable set, the request must carry none anywhere. This is the switch an operator reaches for when a gateway or a non-Anthropic upstream rejects cache_control blocks, so a CLI that keeps sending them breaks every request rather than just losing a discount.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply briefly.",
+    "env": {
+      "DISABLE_PROMPT_CACHING": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "No caching here.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_cache_control",
+      "request_index": 0,
+      "where": "any",
+      "equals": 0
+    },
+    {
+      "type": "request_cache_control",
+      "request_index": 0,
+      "where": "system",
+      "equals": 0
+    },
+    {
+      "type": "request_cache_control",
+      "request_index": 0,
+      "where": "tools",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

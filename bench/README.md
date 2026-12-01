@@ -1,0 +1,577 @@
+# zcode parity benchmark
+
+A black-box, deterministic, zero-cost harness for measuring how close zcode is
+to the behaviour Claude Code's public documentation describes.
+
+Both CLIs are driven against the same **scripted local mock** of the public
+Anthropic Messages API. There is no real model, no network, no API spend and no
+flakiness from model sampling: the mock decides exactly what the "assistant"
+says, in what order, and when to fail. What the benchmark measures is the
+**CLI's** behaviour — what it writes to disk, what it exits with, what it prints,
+and the *structure* of the requests it sends.
+
+```
+bench/
+  run.sh                  entry point (bash 3.2 compatible)
+  runner.py               orchestration, sandboxing, scoring
+  mockapi.py              the scripted Messages API stand-in
+  asserts.py              the assertion vocabulary
+  scenario.py             scenario loading, validation, placeholders
+  adapters/zcode.py       maps a neutral scenario onto zcode
+  adapters/reference.py   maps a neutral scenario onto the reference CLI
+  scenarios/<cat>/<id>/   one directory per scenario
+  reference_status.json   committed: which scenarios the reference passes
+  baseline.json           committed: which scenarios zcode passes (the ratchet)
+  results/                gitignored: per-run reports
+```
+
+Python 3 standard library only. No pip dependencies, ever.
+
+### The other tier
+
+This benchmark answers "does zcode implement the documented protocol?" It
+cannot answer "can zcode actually finish a piece of work?" — a CLI can be
+protocol-perfect and still mangle a quote or give up after one failing command.
+
+That question belongs to **`bench/live/`**: the same two CLIs, driven against a
+*real* model through real coding tasks, each scored by a hidden check script
+against the artifact left on disk. It needs an inference endpoint, it is not
+deterministic, and it is **not in CI**. See `bench/live/README.md`.
+
+---
+
+## How to run
+
+```sh
+bench/run.sh --list                       # what scenarios exist
+bench/run.sh --cli zcode                  # the thing under test
+bench/run.sh --cli reference              # calibrate the scenarios
+bench/run.sh --cli both --jobs 6          # both, in parallel
+bench/run.sh --cli zcode --category tools
+bench/run.sh --cli zcode --id write-creates-file --keep
+bench/run.sh --check-baseline             # the ratchet (CI runs this)
+bench/run.sh --cli zcode --json /tmp/r.json
+```
+
+| flag | meaning |
+| --- | --- |
+| `--cli zcode\|reference\|both` | which CLI to drive (default `zcode`) |
+| `--category C` | only scenarios in category `C` |
+| `--id ID` | only scenario `ID` (repeatable) |
+| `--jobs N` | run N scenarios concurrently (default 4) |
+| `--json FILE` | also write the whole report to `FILE` |
+| `--list` | print the scenario table and exit |
+| `--keep` | keep each scenario's temp dir for debugging |
+| `--verbose` | include stdout/stderr tails for passing runs too |
+| `--check-baseline` | run zcode; exit non-zero if a `baseline.json` id now fails |
+| `--write-baseline` | rewrite `baseline.json` from this zcode run |
+| `--write-reference-status` | rewrite `reference_status.json` from a reference run |
+
+Binary overrides: `BENCH_ZCODE_BIN` (default
+`/Users/lilityervandyan/Projects/zcode/zig-out/bin/zcode`), `BENCH_REFERENCE_BIN`
+(default: `claude` on `PATH`), `BENCH_PYTHON`.
+
+Exit status: `0` when everything asked for passed, `1` on a failure or a
+baseline regression, `2` on a malformed scenario or a bad invocation.
+
+### Scoring
+
+`bench/results/<cli>.json` holds per-scenario `pass`/`fail`/`error`, every failed
+assertion with expected vs. actual, the duration, and the request counts. The
+zcode report also carries:
+
+**PARITY SCORE = zcode passes / scenarios the reference passes.** A scenario the
+reference fails is excluded from the denominator, because such a scenario is
+evidence that the *scenario* is wrong, not that zcode is.
+
+**Current score: 271 / 271 = 100%** (zcode 0.12.79, reference `claude` 2.1.333).
+Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
+added 24 scenarios for documented behaviour nothing covered, and round 2 added a
+25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
+a documented event missing on the one code path no scenario exercised). Round 2
+then closed all nine remaining failures: the seven open gaps, and both of the
+deliberate divergences, reaching 222/222.
+
+A second completeness pass then added 24 more scenarios, all of which the
+reference passes, and 13 of them failed on zcode — which moved the score down to
+233/246 and is the point of the exercise. They clustered in five places:
+documented request parameters an operator sets with an environment variable
+(`CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `MAX_THINKING_TOKENS`), tool-set switches
+(`--restricted`, `CLAUDE_CODE_DISABLE_WEB_FETCH`, `CLAUDE_CODE_ENABLE_TASKS`'s
+default arm, a bare `WebFetch` deny), the parts of the permission-rule grammar
+that *remove* rather than refuse (`mcp__*`, `Agent(<name>)`,
+`Bash(<param>:<value>)`, and the rule that an unanchored allow glob approves
+nothing), `CLAUDE_CODE_DISABLE_CLAUDE_MDS`, a hook's universal
+`continue: false`, and `--fallback-model`.
+
+Round 3 closed all 13 and added a 247th scenario
+(`mcp-tool-name-glob-deny-refuses-the-call`, which pins the *refusal* half of a
+glob deny separately from the *removal* half its sibling asserts), reaching
+**247/247**. Two findings are worth recording because they outlived their lane:
+the deny tool-position glob has to be the same glob in both seams, or one rule
+removes a tool from the request while still permitting every call to it by name;
+and `allow: ["*"]` was a blanket grant, the one fail-open direction in the
+grammar, which the reference does not have. See the 0.12.77 section of
+`CHANGELOG.md`.
+
+The two divergences were retired by a product decision, not by loosening a
+check. `pretooluse-exit2-blocks-bash` and `mcp-project-config-loads` both failed
+because zcode had no workspace-trust concept to gate on, so it refused project-
+supplied hooks and `.mcp.json` servers in every kind of run. zcode now has one
+(`src/core/workspace_trust.zig`): a `--print`/SDK run trusts its checkout by
+default, as the public documentation describes, an interactive session still
+requires `zcode trust allow`, and four documented switches
+(`ZCODE_WORKSPACE_TRUST`, a `workspaceTrust` settings key, `--bare`,
+`--setting-sources user`) turn the default grant off. See the 0.12.75 section of
+`CHANGELOG.md`.
+
+A third completeness pass then added 24 more scenarios, all of which the
+reference passes and 18 of which fail on zcode, taking the suite to 271 and the
+score to **253/271**. They cluster in six places:
+
+- **Hook events nothing covered.** `Setup` (with `--init-only`, which must run
+  Setup and `SessionStart` and then exit with *no* model request),
+  `PostToolUseFailure` (both that it fires on a failed Bash call and that its
+  `additionalContext` reaches the next request), `PostToolBatch`'s `tool_calls`
+  array, and `SubagentStart` (both arms). `InstructionsLoaded` is the one new
+  hook event zcode already fires.
+- **Subagent-scoped configuration.** `--append-subagent-system-prompt`,
+  `CLAUDE_CODE_SUBAGENT_MODEL` and `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`: each
+  one has to apply to the nested loop and not to the main conversation, which is
+  what the paired present/absent assertions pin.
+- **Wire knobs an operator sets from the environment.**
+  `CLAUDE_CODE_EXTRA_BODY`, `ANTHROPIC_BETAS`, `CLAUDE_CODE_MAX_RETRIES` and
+  `CLAUDE_CODE_MAX_TURNS`.
+- **Troubleshooting and lockdown switches.** `--safe-mode` (which must load no
+  `CLAUDE.md` and run no configured hook while permissions keep working) and
+  `--disable-slash-commands`.
+- **Documented tool limits.** Read's 256 KB whole-file refusal, and
+  `CLAUDE_CODE_GLOB_NO_IGNORE=false`.
+- **Stream observability.** `--include-hook-events`, whose `hook_started` /
+  `hook_response` events are what a pipeline parses to tell a hook failure from
+  a model refusal. `--forward-subagent-text` already works.
+
+One of the six new scenarios zcode passed at the time of that pass,
+`posttooluse-failure-does-not-fire-on-a-permission-denial`, passed *vacuously*:
+it asserts the event stays silent on a denial, and zcode did not fire
+`PostToolUseFailure` at all. Round 4 implemented the event, so the scenario now
+pins the boundary it was kept for — a denial still fires nothing, while a
+command that ran and exited non-zero does.
+
+Round 4 of the parity loop then closed all 18 of those failures across six
+lanes, taking the score to **271/271 = 100%** (the ratchet in `baseline.json`
+went from 253 to 271 ids and nothing was removed). The round also added
+`bench/live/`, a separate real-model tier (`bench/live/README.md`), and fixed
+one bug that
+only a real model could surface: every OpenAI-shaped provider dropped the
+project instruction stack from the second turn of a conversation onward.
+
+The score is a statement about *this* suite, not about parity in general. The way
+to move it is to add scenarios for documented behaviour nothing here covers yet,
+calibrate them against the reference, and fix whatever they find — not to protect
+the number. A completeness pass that drops the score has done its job.
+
+### The ratchet
+
+`baseline.json` lists the ids zcode passes today. `bench/run.sh --check-baseline`
+fails if any of them now fails. Adding a passing scenario to the baseline is how
+progress is locked in; removing one needs a reason in the commit message. CI runs
+the ratchet non-blocking (see the `parity-bench` job in
+`.github/workflows/ci.yml`).
+
+---
+
+## Ground rules
+
+**Black box.** The benchmark may never read Claude Code's bundled source. The
+only inputs are (a) the public documentation, index at
+<https://code.claude.com/docs/llms.txt>, plus the public API docs, and (b) what
+can be *observed* from outside a process.
+
+**Provenance.** Expected behaviour must be traceable to a public doc page. Every
+`scenario.json` carries a required `doc_url` naming it. A scenario with no public
+source is not admissible.
+
+**Nothing proprietary is ever stored.** Request captures from a reference run may
+contain its system prompt and tool descriptions. They are written only to the
+scenario's temp dir, read by the assertion layer, and deleted with that temp dir
+when the scenario finishes. Never commit a captured request body, never paste one
+into a scenario, never carry one into zcode's source, and never add a
+"ported from" comment. `reference_status.json` holds scenario ids, pass/fail and
+the reference's version string — nothing else. (`--keep` suspends the deletion,
+for local debugging only; do not use it in CI and do not commit what it leaves
+behind.)
+
+**Assertions are on observable outcomes and structure, never on model-facing
+prose.** Legitimate: exit codes, files on disk, stdout shape, how many requests
+were made, which tool *names* a request advertised, whether a `tool_result`
+followed a `tool_use`, whether a marker string *the scenario itself planted*
+came back. Illegitimate: any assertion whose expected value is text the
+reference authored.
+
+**Isolation.** Every CLI invocation gets a freshly built environment — nothing is
+inherited, which is the `env -i` discipline — a throwaway `HOME` and config dir
+under the scenario temp dir, a dummy API key, a provider base URL on loopback,
+and a hard timeout. No `CLAUDE*`, `CLAUDECODE*`, `ANTHROPIC*` or `ZCODE*`
+variable from the developer's shell can reach a run, so no scenario can touch the
+real API, the real `~/.claude`, the real `~/.zcode`, or the user's login.
+
+**Determinism and parallel safety.** Each (scenario, CLI) pair gets its own temp
+dir, its own home, and its own ephemeral loopback port. `--jobs N` is safe.
+
+---
+
+## Adding a scenario
+
+Create `bench/scenarios/<category>/<id>/scenario.json`. The `id` must equal the
+directory name and the `category` the parent directory name; the runner refuses a
+scenario where they disagree. Fixture files live beside it and are pulled in with
+`{"copy": "name"}`.
+
+```json
+{
+  "id": "write-creates-file",
+  "category": "tools",
+  "title": "A Write tool call creates a new file",
+  "doc_url": "https://code.claude.com/docs/en/settings",
+  "notes": "free text for the next human",
+
+  "model": "claude-sonnet-4-5-20250929",
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true,
+    "files": {"seed.txt": "contents\n"},
+    "settings": {"permissions": {"deny": ["Bash(rm:*)"]}},
+    "user_settings": {"permissions": {"allow": ["Write"]}},
+    "instructions": "Project codename: BENCH-MARKER-7F3A.",
+    "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "{WORKDIR}/hook.sh"}]}]},
+    "mcp_servers": {"demo": {"command": "{WORKDIR}/server.sh"}},
+    "zcode_config": {}
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes/out.txt.",
+    "stdin": null,
+    "permission_mode": null,
+    "max_turns": null,
+    "args": [], "args_zcode": [], "args_reference": [],
+    "env": {}, "env_zcode": {}, "env_reference": {}
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [ ... ],
+    "fallback": null,
+    "side": null
+  },
+
+  "assertions": [ ... ]
+}
+```
+
+Then:
+
+1. `bench/run.sh --cli reference --id <id>` — **it must pass.** If the reference
+   fails, the scenario or the mock script is wrong. Fix *that*, never the
+   expectation.
+2. `bench/run.sh --cli zcode --id <id>` — record whatever happens. A zcode
+   failure is a product finding; leave it failing.
+3. `bench/run.sh --cli reference --write-reference-status` to record the
+   calibration.
+4. If zcode passes, add the id to `baseline.json` so it cannot regress.
+
+### `setup` fields
+
+| field | effect |
+| --- | --- |
+| `git_init` | `git init` in the working directory |
+| `files` | `{path: value}` created before the run; relative paths resolve against the working directory, absolute ones (and placeholders) are honoured as given |
+| `settings` | written as JSON to the **project** settings file (`<workdir>/.claude/settings.json`) |
+| `user_settings` | written as JSON to the **user** settings file (per-CLI location) |
+| `instructions` | written to the instruction file (`CLAUDE.md`) |
+| `hooks` | folded into the project settings as its `hooks` object |
+| `mcp_servers` | written to `<workdir>/.mcp.json` as `{"mcpServers": {...}}` |
+| `zcode_config` | extra `~/.zcode/config.toml` keys; zcode only, an escape hatch for a knob with no neutral spelling |
+
+A `files` value is a string, or an object: `{"json": {...}}` serialises JSON,
+`{"text": "..."}` is the same as a bare string, `{"copy": "fixture"}` copies from
+the scenario directory, and `{"mode": "0755"}` sets the mode (combine `copy` and
+`mode` for a hook script).
+
+> Calibration note: a tool allowed only by a **project**-scope `settings.json` is
+> still refused in a headless run — fail-closed behaviour for an untrusted repo.
+> That holds for `Bash` allow rules as much as for `Write`/`Edit` ones (checked
+> against the reference with `Bash(mkdir:*)` at each scope), so **put every allow
+> rule in `user_settings`**. Deny rules are honoured from either scope, which is
+> what lets a scenario put the deny under test at project scope and the allow
+> rule that makes the call reachable at user scope.
+>
+> Second calibration note: a Bash rule does not match a **compound** command, and
+> a redirect makes one — `Bash(echo:*)` does not cover `echo hi > out.txt`. Use a
+> single-word command such as `mkdir` or `touch` when the point of the scenario
+> is the rule and not the shell.
+>
+> Third calibration note: the reference holds a large part of its tool set behind
+> a tool-search mechanism, so `Glob`, `Grep`, `WebFetch`, `ExitPlanMode` and the
+> task-tracking tools are **not** advertised in a default run. A scenario that
+> asserts on their presence or absence must name them in `--tools` first, or the
+> assertion is vacuous. `--restricted` is the exception: naming a tool in
+> `--tools` is the documented way to keep it, so that scenario passes no list.
+
+### `cli` fields
+
+`mode` is `print-text`, `print-json` or `print-stream-json` — the neutral name for
+"headless, with this output format". The adapter spells it (`--print` for zcode,
+`-p` for the reference) and adds `--verbose` where stream-json needs it. `prompt`
+is passed as a positional argument after `--`. `permission_mode` and `max_turns`
+map to `--permission-mode` / `--max-turns`. The `args*` and `env*` pairs let a
+scenario add arguments or env for both CLIs or for one.
+
+### Placeholders
+
+Every string in `setup`, `cli.args*`, `cli.env*`, `cli.prompt`, `cli.stdin`, the
+`mock` block and an assertion's `path` is expanded with:
+
+| token | value |
+| --- | --- |
+| `{WORKDIR}` | the working directory (the CLI's cwd) |
+| `{TMPDIR}` | the scenario temp dir |
+| `{HOME}` | the throwaway home |
+| `{PORT}` / `{BASE_URL}` | the mock's port / `http://127.0.0.1:{PORT}` |
+| `{MODEL}` / `{ID}` | the scenario's model id / its own id |
+| `{CONFIG_DIR}` | the CLI's config dir (`~/.zcode` or `$CLAUDE_CONFIG_DIR`) |
+| `{SETTINGS_FILE}` | user-scope `settings.json` |
+| `{PROJECT_SETTINGS_FILE}` | `<workdir>/.claude/settings.json` |
+| `{INSTRUCTIONS_FILE}` | `<workdir>/CLAUDE.md` |
+| `{HOOKS_DIR}` `{AGENTS_DIR}` `{SKILLS_DIR}` `{COMMANDS_DIR}` `{MCP_CONFIG}` | the rest of the layout |
+
+The CLI-specific tokens come from the adapter's `Layout`, which is how one
+neutral scenario lands in each CLI's own config locations.
+
+---
+
+## The mock script
+
+`mock.turns` is consumed **in order by main-loop requests only**. A main-loop
+request is one that looks like the agent's real conversation turn; `mock.main_loop`
+decides, structurally:
+
+```json
+{"require_tools": ["Write"], "min_tools": 1, "max_tokens_min": 1000}
+```
+
+The default (`min_tools: 1`) works because the agent's main loop advertises its
+tool set while auxiliary calls — title generation, a haiku-class "quick" call,
+topic detection — do not. Those are answered with `mock.side` (default: a tiny
+`"ok"` reply) and never shift a turn index, so a CLI that makes side requests
+cannot desynchronise a script. `POST /v1/messages/count_tokens` gets a fixed
+count. Any other path is logged as `unknown_path` and answered with a harmless
+stub, so an undocumented probe cannot wedge a scenario; run
+`mockapi.py --print-unknown` while authoring to see them. Once the turns run out,
+`mock.fallback` (default: `"Done."` with `end_turn`) answers every further
+main-loop request, so one extra round trip degrades into a clean finish rather
+than a hang.
+
+Turn types — see the `bench/mockapi.py` module docstring for the full field list:
+
+| type | what it does |
+| --- | --- |
+| `assistant` | a canned message: `text`, `thinking`, `tool_use: [{id, name, input}]`, `stop_reason`, `usage` (incl. `cache_creation_input_tokens` / `cache_read_input_tokens`), `model` |
+| `http_error` | `status` (429/500/502/503/529/...), `error_type`, `message`, `retry_after`, extra `headers` |
+| `overloaded` | shorthand for `status: 529` |
+| `rate_limit` | shorthand for `status: 429` with a `retry_after` |
+| `disconnect` | streams `after_events` SSE events, then closes the socket |
+| `slow` | a complete stream with `delay_ms` before every event |
+
+Any turn may carry `"repeat": N`. A fault turn advances the pointer exactly like
+an assistant turn, which is what makes "fault, then success" read in the obvious
+order. Every `tool_use` must carry an explicit `id` so a `tool_result` assertion
+can name it — the validator enforces that.
+
+Both streaming and non-streaming `POST /v1/messages` are implemented from the
+same turn, so a scenario does not care which a CLI uses (the reference streams;
+zcode's headless mode does not).
+
+---
+
+## Assertion vocabulary
+
+Implemented in `bench/asserts.py`; add a check by writing a function and
+registering it in `CHECKS`.
+
+**Process**
+
+```json
+{"type": "exit_code", "equals": 0}
+{"type": "exit_code", "in": [0, 2]}
+{"type": "exit_code", "not_equals": 0}
+{"type": "wall_time", "max_sec": 30, "min_sec": 0}
+```
+
+**stdout / stderr**
+
+```json
+{"type": "stdout_json"}
+{"type": "stdout_jsonl"}
+{"type": "stdout_contains", "value": "s"}
+{"type": "stdout_not_contains", "value": "s"}
+{"type": "stderr_contains", "value": "s"}
+{"type": "stderr_not_contains", "value": "s"}
+```
+
+**JSON paths** address the parsed stdout. A path is dotted with optional `[n]`
+indexes and an optional leading `$.`. `jsonl_line` selects one line of JSONL
+stdout instead (`-1` is the last line, i.e. the result envelope).
+
+```json
+{"type": "json_path", "path": "$.subtype", "equals": "success"}
+{"type": "json_path", "path": "$.result", "contains": "s"}
+{"type": "json_path", "path": "$.subtype", "in": ["success", "error"]}
+{"type": "json_path", "path": "$.is_error", "not_equals": true}
+{"type": "json_path", "path": "$.subtype", "equals": "success", "jsonl_line": -1}
+{"type": "json_path_exists", "path": "$.session_id"}
+{"type": "json_path_type", "path": "$.usage", "is": "object"}
+```
+
+`is` is one of `object`, `array`, `string`, `number`, `bool`, `null`.
+
+**Files** — relative paths resolve against the working directory; placeholders
+work, so `{CONFIG_DIR}/settings.json` is a valid path.
+
+```json
+{"type": "file_exists", "path": "out.txt"}
+{"type": "file_not_exists", "path": "out.txt"}
+{"type": "file_equals", "path": "out.txt", "value": "hi\n", "strip": false}
+{"type": "file_contains", "path": "out.txt", "value": "hi"}
+{"type": "file_not_contains", "path": "out.txt", "value": "hi"}
+{"type": "file_unchanged", "path": "seed.txt"}
+{"type": "hook_fired", "path": "hook.log", "contains": "PreToolUse"}
+```
+
+`file_unchanged` compares against what `setup.files` wrote, so it only works for
+a path that setup declared. `hook_fired` is `file_exists` plus an optional
+substring; it exists to name the intent in a failure report.
+
+**Requests** — indexes count **main-loop** requests only, unless `kind` says
+otherwise (`main`, `side`, `count_tokens`, `unknown_path`, `any`), so side
+traffic never shifts an index.
+
+```json
+{"type": "request_count", "equals": 2}
+{"type": "request_count", "min": 1, "max": 3}
+{"type": "request_count", "kind": "side", "max": 2}
+{"type": "request_tools_include", "names": ["Write", "Edit"], "request_index": 0}
+{"type": "request_tools_exclude", "names": ["Bash"], "request_index": 0}
+{"type": "request_marker", "value": "MARKER", "where": "any", "request_index": 0}
+{"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_1",
+ "is_error": false, "content_contains": "created"}
+{"type": "tool_result_absent", "request_index": 1, "tool_use_id": "toolu_1"}
+{"type": "no_request_to", "path_contains": "/v1/complete"}
+```
+
+`request_marker`'s `where` is `system`, `messages` or `any`: it asks whether a
+string **the scenario itself planted** (in `CLAUDE.md`, a fixture, the prompt)
+came back in the request — which proves the CLI loaded it without asserting on
+anything the model was told.
+
+`tool_result` is the structural tool-protocol check: does the N-th main-loop
+request carry a `tool_result` block for that `tool_use` id, with that error flag
+and that substring in its content?
+
+**Wire protocol** — the rest of the request's *structure*: which model id was
+asked for, how many cache breakpoints it carries, whether a header arrived, how
+many blocks of a type a role's messages hold, the order of `tool_result` blocks,
+and the request's own numeric parameters. See the `asserts.py` docstrings for the
+full argument lists.
+
+```json
+{"type": "request_model", "request_index": 0, "equals": "claude-sonnet-4-5-20250929"}
+{"type": "request_model", "request_index": -1, "contains": "haiku"}
+{"type": "request_cache_control", "where": "system", "min": 1, "max": 4}
+{"type": "request_header", "name": "anthropic-beta", "contains": "x"}
+{"type": "request_block", "role": "assistant", "block_type": "thinking", "equals": 1}
+{"type": "tool_result_order", "tool_use_ids": ["toolu_1", "toolu_2"], "same_message": true}
+{"type": "request_body_field", "path": "max_tokens", "equals": 9000}
+{"type": "request_body_field", "path": "thinking.budget_tokens", "min": 1024}
+{"type": "request_body_field", "path": "thinking", "absent": true}
+```
+
+A negative `request_index` counts from the end, so `-1` is the last request of
+that kind — which is how a scenario names "whatever request finally succeeded"
+without pinning a retry count.
+
+`request_body_field` reaches only the wire protocol's own knobs. A path that
+starts at `system`, `messages` or `tools` is **refused by the check itself**,
+because those carry model-facing prose; the only things a scenario may say about
+a reachable field are a number, a bool, or `absent: true` for a documented
+"omit this parameter" switch.
+
+---
+
+## Adapter notes
+
+### zcode (`adapters/zcode.py`)
+
+Knobs the harness needs, all documented in that module's docstring:
+
+- `~/.zcode/config.toml`: `provider_base_url`, `default_provider = "anthropic"`,
+  `default_model`. The key is **`default_provider`**, not `provider` — the latter
+  warns and is ignored.
+- `ANTHROPIC_API_KEY=bench-dummy` so the keychain is never consulted.
+- `HOME` relocates `~/.zcode` wholesale (`src/core/paths.zig`);
+  `XDG_CONFIG_HOME` is deliberately left unset, since `paths.zig` prefers an
+  existing `~/.zcode` and the setup creates one.
+- `ZCODE_KEYCHAIN_BACKEND=file`, `ZCODE_SESSION_KEY=hex:<64 hex>`,
+  `ZCODE_SESSIONS_DIR`, `ZCODE_TELEMETRY=off`, `ZCODE_NO_UPDATE_CHECK=1`,
+  `ZCODE_UPDATE_MANIFEST_URL` pointed at the mock, `ZCODE_OVERRIDE_DATE`,
+  `ZCODE_REDUCE_MOTION=1`.
+- Flags: `--print` (there is **no `-p` alias**; in zcode `-p` is `--provider`),
+  `--output-format`, `--model`, `--permission-mode`, `--max-turns`.
+- Config layout: `~/.zcode/config.toml`, `~/.claude/settings.json` (user),
+  `<workdir>/.claude/settings.json` (project), `<workdir>/CLAUDE.md`,
+  `<workdir>/.mcp.json`.
+
+### reference (`adapters/reference.py`)
+
+The installed `claude` CLI, run non-interactively only, for calibration. `HOME`
+and `CLAUDE_CONFIG_DIR` both point inside the scenario temp dir;
+`ANTHROPIC_BASE_URL` is the loopback mock and `ANTHROPIC_API_KEY` /
+`ANTHROPIC_AUTH_TOKEN` are the string `bench-dummy` (the token too, because a
+leftover OAuth token would otherwise outrank the key). Telemetry, error
+reporting, the bug command, the auto-updater and non-essential traffic are all
+switched off. A `.claude.json` with `hasCompletedOnboarding` is seeded so a
+first-run question cannot surface as an unexplained non-zero exit.
+
+Tool-name aliases: none were needed. Both CLIs accept `Write`, `Edit`, `Read`,
+`Bash` with the same input field names (`file_path`/`content`,
+`file_path`/`old_string`/`new_string`, `command`), which is why a neutral
+scenario can name a tool directly.
+
+---
+
+## Known limitations
+
+- **No interactive coverage.** Headless (`--print` / `-p`) only. The TUI, the
+  REPL, slash commands typed at a prompt and interactive permission prompts are
+  out of scope.
+- **The main-loop predicate is a heuristic.** It routes on the presence of a tool
+  set. A CLI that advertised tools on a title-generation call would desynchronise
+  a script; `mock.main_loop.require_tools` is the per-scenario escape hatch, and
+  the capture's `kind` field shows what was classified as what.
+- **Retry timing is not asserted tightly.** `retry_after: "0"` keeps the
+  overload scenario fast, but a CLI's backoff curve is its own; the scenario
+  asserts a request-count window and a wall-time ceiling rather than an exact
+  schedule.
+- **`disconnect` and `slow` turns are implemented but not yet seeded.** They
+  work against the streaming path; a non-streaming client sees `slow` as a
+  delayed response and `disconnect` as a closed connection.
+- **One mock process per scenario, in-process.** The mock runs as a thread inside
+  the runner, not a subprocess, so a scenario cannot restart it mid-run.
+- **The reference leg is macOS/local only.** CI runs the zcode leg against the
+  mock; `reference_status.json` is refreshed by hand on a developer machine that
+  has `claude` installed, which is also why it records the version it was taken
+  with.
+- **Captures are deleted.** That is deliberate (see the provenance rules), but it
+  means a failure must be reproduced with `--keep` to inspect the requests.

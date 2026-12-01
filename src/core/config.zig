@@ -11,6 +11,13 @@ const permission_decision = @import("permission_decision.zig");
 pub const load = config_parse.load;
 pub const resolveWorkingDirectory = config_parse.resolveWorkingDirectory;
 
+/// zcode's built-in `approval_mode`, used by `Config.init` and named here so
+/// a caller can ask "is this still the built-in default?" without hard-coding
+/// the spelling. `config_parse.applyHeadlessManualDefault` is that caller: a
+/// `--print` run must fail closed, and the ONLY value it is allowed to
+/// replace is this one.
+pub const default_approval_mode = "tiered-auto";
+
 /// A single settings-sourced environment variable (settings-02). Both
 /// `name` and `value` are owned by `Config`; freed in `Config.deinit`.
 pub const EnvPair = struct {
@@ -139,6 +146,18 @@ pub const Config = struct {
     preferred_notif_channel: []u8,
     output_style: []u8,
     append_system_prompt: []u8,
+    /// `--append-subagent-system-prompt` / `--append-subagent-system-prompt-file`:
+    /// "Append custom text to the end of every subagent's system prompt,
+    /// nested subagents included, apart from a forked subagent, which reuses
+    /// the conversation's own prompt."
+    ///
+    /// Deliberately its OWN field rather than folded into
+    /// `append_system_prompt`: that one is read by every loop, so reusing it
+    /// would put the operator's subagent rule into the main conversation's
+    /// system prompt too, which is the exact half of the documented
+    /// behaviour the flag excludes. Only the sub-agent spawn site
+    /// (`agent_runtime.applySubagentScope`) reads this.
+    append_subagent_system_prompt: []u8,
     /// Optional hard cap on how many conversation turns reach the model.
     /// 0 (the default) means "no turn-count cap": the history window is
     /// driven by the token budget in `prompt_helpers.historyWindowStart`
@@ -203,6 +222,17 @@ pub const Config = struct {
     /// instruction the `/commit` slash command's prompt template tells the
     /// model to append (repl_commands.zig).
     include_co_authored_by: bool = true,
+    /// settings.json `bashOutputMaxChars`: how much of a Bash command's
+    /// output the model receives inline, and the size of the read-back window
+    /// that output is captured into -- the two are sized together
+    /// (code.claude.com/docs/en/tools-reference#timeout-and-output-limits).
+    /// 0 (the default) means the setting is absent, and
+    /// `BASH_MAX_OUTPUT_LENGTH` governs as before; any non-zero value
+    /// OUTRANKS that env var. Clamped to the documented 128,000-character
+    /// ceiling where it is parsed (`config_parse.applySettingsJsonBridge`).
+    /// Consumed by `tools/shell.zig`'s `maxOutputLength`, reached via
+    /// `tool_dispatch`'s `config_ctx`.
+    bash_output_max_chars: u32 = 0,
     max_tool_rounds: usize,
     /// Phase 22 (agent-loop-deep-11): per-turn USD budget ceiling. 0 (the
     /// default) disables the cap. When > 0, an agentic turn stops once its
@@ -450,9 +480,38 @@ pub const Config = struct {
     /// `core/prompt_engine.zig`'s `build()` (drops CLAUDE.md/AGENTS.md/etc
     /// instruction-file content and the skills listing, and forces the
     /// default output style) and by `main.zig` (skips enabling MCP scoped
-    /// config). Plugins, hooks, custom commands/agents, and keybindings are
-    /// not yet gated -- a follow-on for whichever package owns each one.
+    /// config).
+    ///
+    /// Hooks are gated on the env-var side instead, through
+    /// `core/safe_mode.zig`, for the same reason bare mode is: the hook engine
+    /// is a leaf module that does not depend on this file. See that module and
+    /// `core/hooks_snapshot.zig`'s `computeGate`. Plugins, custom
+    /// commands/agents, and keybindings are still ungated -- a follow-on for
+    /// whichever package owns each one.
     safe_mode: bool,
+    /// `--bare` / `--simple`: headless bare mode. Per the public docs
+    /// ("Start faster with bare mode"), it skips auto-discovery of hooks,
+    /// skills, custom commands, subagents, installed plugins, MCP servers,
+    /// auto memory AND CLAUDE.md -- while STILL reading the settings files
+    /// and their permission rules, so a deny (or allow) rule in
+    /// `~/.claude/settings.json` applies exactly as it does without the flag.
+    ///
+    /// This field is the in-process carrier for the callers that already hold
+    /// a `Config`: `core/prompt_engine.zig` (skips instruction-file discovery
+    /// and the skills listing) and `main.zig` (skips `mcp.enableScopedConfig`,
+    /// so only `--mcp-config` servers connect). The leaf discovery modules
+    /// that deliberately do not depend on this file -- `core/hooks*.zig`,
+    /// `core/skills.zig`, `core/commands.zig`, `core/agents.zig`,
+    /// `core/plugins.zig`, `core/memory_gate.zig` -- read the same decision
+    /// through `core/bare_mode.zig`, which keys off the `ZCODE_SIMPLE`
+    /// env-equivalent that `src/cli/args.zig` sets from the same flag.
+    /// `core/bare_mode.zig` is the module-level contract for both halves.
+    ///
+    /// Set from `--bare` OR `bare_mode.enabled()` (see
+    /// `applyCliFlagCarrierFields`), because an operator may export
+    /// `ZCODE_SIMPLE=1` with no flag and the two carriers are required to
+    /// agree -- a disagreement is a half-bare run.
+    bare: bool,
     /// `--brief`: enables the `SendUserMessage` tool (agent-to-user
     /// proactive messaging), which is otherwise hidden from the advertised
     /// tool set -- default OFF, matching Claude's own "Enable SendUserMessage
@@ -461,6 +520,15 @@ pub const Config = struct {
     /// tool used to be named `Brief`; a naming collision this flag's own
     /// help text could be mistaken for, hence the callout).
     brief: bool,
+    /// `--restricted`: "Restricted mode for evaluation harnesses: removes
+    /// WebFetch and built-in tools that run commands or code"
+    /// (cli-reference). A REMOVAL switch, not a permission mode -- the tools
+    /// never reach the request, so there is nothing for the model to be
+    /// refused for calling. Documented escape hatch: naming a removed tool
+    /// in `--tools` keeps it. See `agent_tools.ToolRemoval` for the set and
+    /// `agent_tools.RESTRICTED_REMOVED_TOOL_NAMES` for why each name is on
+    /// (or off) the list.
+    restricted: bool,
 
     /// Settings-sourced environment variables from a `[env]` table in any
     /// config layer (settings-02). Applied to spawned tools (shell, grep)
@@ -489,7 +557,7 @@ pub const Config = struct {
             .provider_timeout_ms = 60_000,
             .provider_retry_count = 2,
             .profile = try allocator.dupe(u8, "default"),
-            .approval_mode = try allocator.dupe(u8, "tiered-auto"),
+            .approval_mode = try allocator.dupe(u8, default_approval_mode),
             .sandbox = try allocator.dupe(u8, "workspace-write"),
             .interactive_streaming = true,
             .intent_reprompt_enabled = true,
@@ -555,6 +623,7 @@ pub const Config = struct {
             .preferred_notif_channel = try allocator.dupe(u8, "auto"),
             .output_style = try allocator.dupe(u8, "default"),
             .append_system_prompt = try allocator.dupe(u8, ""),
+            .append_subagent_system_prompt = try allocator.dupe(u8, ""),
             .max_history_turns = 0,
             .max_tool_rounds = 30,
             .tool_output_artifact_threshold_bytes = @import("tool_artifacts.zig").DEFAULT_THRESHOLD_BYTES,
@@ -611,7 +680,9 @@ pub const Config = struct {
             .disable_slash_commands = false,
             .system_prompt_override = try allocator.dupe(u8, ""),
             .safe_mode = false,
+            .bare = false,
             .brief = false,
+            .restricted = false,
             .settings_env = std.array_list.Managed(EnvPair).init(allocator),
         };
     }
@@ -640,6 +711,7 @@ pub const Config = struct {
         allocator.free(self.preferred_notif_channel);
         allocator.free(self.feature_kill_switches);
         allocator.free(self.append_system_prompt);
+        allocator.free(self.append_subagent_system_prompt);
         allocator.free(self.control_plane_url);
         allocator.free(self.control_plane_token);
         allocator.free(self.egress_allowlist);
@@ -828,7 +900,15 @@ pub const Config = struct {
     }
 
     fn isKnownApprovalMode(name: []const u8) bool {
-        const known = [_][]const u8{ "tiered-auto", "manual", "strict" };
+        // `default` is the reference's BASELINE mode name ("Manual mode ...
+        // appears as `default` in SDK options and settings"), which
+        // `permission_decision.isReferenceModeName` deliberately excludes so
+        // that "did the user name a reference mode explicitly?" stays
+        // answerable. It is still a perfectly valid value to hold -- it is
+        // what `config_parse.applyHeadlessManualDefault` installs for a
+        // `--print` run and what `permissions.defaultMode: "default"` means
+        // -- so the validator has to know it.
+        const known = [_][]const u8{ "tiered-auto", "manual", "strict", "default" };
         for (known) |k| {
             if (std.ascii.eqlIgnoreCase(name, k)) return true;
         }

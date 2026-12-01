@@ -1,5 +1,6 @@
 const std = @import("std");
 const common = @import("../providers/common.zig");
+const wire_protocol = @import("wire_protocol.zig");
 
 pub const StreamChunkCallback = common.StreamChunkCallback;
 
@@ -301,6 +302,17 @@ pub const PromptEnvelope = struct {
     /// of it (contrast `--append-system-prompt`, which does layer on top and
     /// is unaffected by this field).
     system_prompt_override: []const u8 = "",
+    /// The operator/session `--append-system-prompt` text (empty = none).
+    ///
+    /// It normally rides into the system block inside `dynamic_policy` (see
+    /// `prompt_helpers.renderDynamicSystemPolicy`), which
+    /// `system_prompt_override` skips wholesale -- so passing both flags
+    /// silently dropped the appended text. The docs are explicit that they
+    /// combine: "To replace the default prompt and still append your own
+    /// text, pass --append-system-prompt ... together with --system-prompt"
+    /// (code.claude.com/docs/en/cli-reference#system-prompt-flags). Carried
+    /// as its own field so the replacement path can still honour it.
+    system_prompt_append: []const u8 = "",
 };
 
 pub const PromptEnvelopeOwned = struct {
@@ -352,6 +364,20 @@ pub const ModelInfo = struct {
     id: []const u8,
     provider: []const u8,
     context_window: usize,
+    /// Did `context_window` come from a field the SERVER reported for
+    /// this model (vLLM's `max_model_len`, llama.cpp's
+    /// `context_length`), or is it the adapter's hardcoded fallback?
+    ///
+    /// Every adapter has to put *some* number here -- the Anthropic
+    /// adapter writes 200_000 for every model it lists, the OpenAI one
+    /// 128_000 -- and that guess must not be allowed to overwrite an
+    /// operator's `model_context_window`, which is the one number they
+    /// explicitly chose. Only a window the server actually stated is
+    /// better information than the configuration, so only that one
+    /// wins; see `repl_commands.appendCatalogModel`. Defaults to false,
+    /// which is the safe direction: an adapter that says nothing is
+    /// taken to be guessing.
+    window_is_authoritative: bool = false,
 };
 
 pub const ReasoningEffort = enum {
@@ -481,6 +507,20 @@ pub const ModelRequest = struct {
     /// Providers other than Anthropic ignore it. Borrowed; the adapter
     /// does not own.
     context_management: ?[]const u8 = null,
+    /// The Messages-API conversation for this request: a real multi-message
+    /// array whose assistant messages carry `tool_use` blocks (with the ids
+    /// the model itself minted) and whose user messages carry the matching
+    /// `tool_result` blocks. Built by `core/wire_turn.zig` over the rounds of
+    /// one turn.
+    ///
+    /// When this is non-empty it REPLACES `prompt` as the message array: a
+    /// provider that understands it must not also send the flattened `prompt`,
+    /// or every tool call would be reported twice (once structurally, once as
+    /// replayed text). `prompt` stays populated for providers that have no
+    /// multi-message path and for the cache-boundary arithmetic, so leaving
+    /// this field empty keeps the old single-user-message behaviour exactly.
+    /// Borrowed; the adapter does not own it.
+    wire_messages: []const wire_protocol.Message = &.{},
 };
 
 pub const ModelResponse = struct {
@@ -508,6 +548,22 @@ pub const ModelResponse = struct {
     /// from "model reasoned but produced no content" (don't auto-retry,
     /// surface a clearer message). Owned by the caller; empty = "".
     reasoning_text: []const u8 = "",
+    /// The provider's opaque attestation for `reasoning_text`, when the
+    /// response carried one (Anthropic's thinking-block `signature`). The
+    /// Messages API requires a thinking block to be echoed back "complete and
+    /// unmodified" alongside the tool_result for the same assistant turn, so
+    /// the signature has to survive the round trip rather than be regenerated.
+    /// Owned by the caller alongside `reasoning_text`; empty = "".
+    reasoning_signature: []const u8 = "",
+
+    /// Free the reasoning pair. `reasoning_text` and `reasoning_signature` are
+    /// handed over together by the provider and must be released together --
+    /// freeing only the text leaks the signature, which is why this is one
+    /// call rather than two the caller has to remember.
+    pub fn freeReasoning(self: ModelResponse, allocator: std.mem.Allocator) void {
+        if (self.reasoning_text.len > 0) allocator.free(self.reasoning_text);
+        if (self.reasoning_signature.len > 0) allocator.free(self.reasoning_signature);
+    }
 };
 
 /// How a credential is presented to the provider. Anthropic accepts either an

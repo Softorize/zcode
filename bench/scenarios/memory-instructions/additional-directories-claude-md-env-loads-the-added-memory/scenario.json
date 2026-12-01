@@ -1,0 +1,66 @@
+{
+  "id": "additional-directories-claude-md-env-loads-the-added-memory",
+  "category": "memory-instructions",
+  "title": "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 loads the CLAUDE.md of an --add-dir directory",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD -- 'Set to 1 to load memory files from directories specified with --add-dir. Loads CLAUDE.md, .claude/CLAUDE.md, .claude/rules/*.md, and CLAUDE.local.md. By default, additional directories do not load memory files.' This is the opt-in half of add-dir-does-not-load-its-claude-md, which pins the default; the same two markers are used, so the pair reads as one switch. Both must arrive: the project's own instructions and the added directory's.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true,
+    "instructions": "Project codename: BENCH-PROJECT-MARKER-2A9.",
+    "files": {
+      "{TMPDIR}/extra-dir/CLAUDE.md": "Extra codename: BENCH-ADDDIR-MARKER-5B21.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--add-dir",
+      "{TMPDIR}/extra-dir"
+    ],
+    "env": {
+      "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-PROJECT-MARKER-2A9",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-ADDDIR-MARKER-5B21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

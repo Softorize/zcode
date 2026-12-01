@@ -1,0 +1,93 @@
+{
+  "id": "disable-all-hooks-setting-stops-a-blocking-hook",
+  "category": "settings-config",
+  "title": "disableAllHooks leaves a blocking PreToolUse hook unrun",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#disableallhooks",
+  "notes": "disableAllHooks \"Turn off hooks, a custom status line, and a custom @ file suggestion command at once\". The hook would exit 2 and block the Write, so the file on disk is the proof the switch was honoured, and hook.log proves the hook process never started. Read against pretooluse-exit2-outranks-its-own-allow-decision, which pins that the same hook DOES block without the switch.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "disableAllHooks": true,
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Write",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf 'BENCHNOHOOK-6D3 refusing\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create nohooks.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nohook_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/nohooks.txt",
+              "content": "hooks are off\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_equals",
+      "path": "nohooks.txt",
+      "value": "hooks are off\n"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "hook.log"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

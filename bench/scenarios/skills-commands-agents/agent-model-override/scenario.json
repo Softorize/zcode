@@ -1,0 +1,90 @@
+{
+  "id": "agent-model-override",
+  "category": "skills-commands-agents",
+  "timeout_sec": 90,
+  "title": "A subagent's model field picks the model for its nested loop only",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents",
+  "notes": "model accepts an alias such as haiku, and the subagent's definition outranks the main conversation's model. The nested request is asserted to name a haiku model while the top-level request still names the scenario's --model, so the override is pinned as scoped to the subagent. `contains` rather than `equals` because resolving the alias to a concrete id is the CLI's business -- the reference sends claude-haiku-5-5 and zcode sends the bare alias.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-worker.md": "---\nname: bench-worker\ndescription: AGENT-DESC-2F6B -- a worker subagent for the bench.\ntools: Read, Grep\nmodel: haiku\nbackground: false\n---\n\nAGENT-SYSTEM-8A52 You are the bench worker subagent. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench worker."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_agent_model_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-worker",
+              "description": "Run the bench worker",
+              "prompt": "AGENT-PROMPT-7D30 reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "NESTED-REPLY-4C19",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Top-level finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_model",
+      "equals": "{MODEL}",
+      "request_index": 0
+    },
+    {
+      "type": "request_model",
+      "contains": "haiku",
+      "request_index": 1
+    },
+    {
+      "type": "request_model",
+      "equals": "{MODEL}",
+      "request_index": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

@@ -15,6 +15,8 @@ const prompt_keywords = @import("core/prompt_keywords.zig");
 const instructions_mod = @import("core/instructions.zig");
 const model_output = @import("core/model_output.zig");
 const parse_helpers = @import("core/parse_helpers.zig");
+const wire_turn = @import("core/wire_turn.zig");
+const args_json_mod = @import("core/args_json.zig");
 const types = @import("core/types.zig");
 const skills_types = @import("core/skill_types.zig");
 const provider_caps = @import("core/provider_caps.zig");
@@ -38,7 +40,9 @@ const messages_mod = @import("core/messages.zig");
 const cancel_reason_mod = @import("core/cancel_reason.zig");
 const synthetic_tool_result_mod = @import("core/synthetic_tool_result.zig");
 const max_output_escalation = @import("core/max_output_escalation.zig");
+const wire_limits = @import("core/wire_limits.zig");
 const at_file_refs = @import("core/at_file_refs.zig");
+const mcp_prompt_command = @import("core/mcp_prompt_command.zig");
 const lsp_registry = @import("core/lsp/registry.zig");
 const lsp_manager = @import("core/lsp/manager.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
@@ -74,6 +78,10 @@ const extract_memories_mod = @import("core/extract_memories.zig");
 const session_memory_mod = @import("core/session_memory.zig");
 const memory_mod = @import("core/memory.zig");
 const memory_prompt_mod = @import("core/memory_prompt.zig");
+const subagent_scope = @import("core/subagent_scope.zig");
+const workspace_trust_mod = @import("core/workspace_trust.zig");
+const model_alias_mod = @import("core/model_alias.zig");
+const tool_error_mod = @import("tools/tool_error.zig");
 
 // Extracted sub-modules
 const agent_tools = @import("agent_tools.zig");
@@ -159,11 +167,31 @@ pub const ToolTrace = struct {
     executed: bool,
     duration_ms: i64,
     output: []u8,
+    /// True when the tool RAN and reported its own failure, as distinct from
+    /// a permission gate refusing it (`approval_state`) or the runtime never
+    /// executing it (`executed`). An MCP server marking a result
+    /// `isError: true` is the documented case: "when a tool returns a result
+    /// marked `isError: true`, Claude receives the result's text as the
+    /// tool's error message" -- so the `tool_result` for that call has to
+    /// carry `is_error: true`, which the executed/approved flags alone cannot
+    /// express. Defaults false, so every existing producer is unchanged.
+    tool_error: bool = false,
+    /// The `tool_use` id the MODEL minted for this call, when the response
+    /// carried one (`parse_helpers.ToolCall.id`). Empty for a call that came
+    /// from the text-protocol fallback or was synthesized locally.
+    ///
+    /// Carried on the trace because the trace is what outlives the round: the
+    /// headless `stream-json` output has to label its `tool_use` /
+    /// `tool_result` events with the model's own id, and an id zcode invents
+    /// labels nothing a host could correlate against the assistant message it
+    /// just saw. Owned; freed by `deinit` when non-empty.
+    call_id: []u8 = &.{},
 
     pub fn deinit(self: *ToolTrace, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         allocator.free(self.args);
         allocator.free(self.output);
+        if (self.call_id.len > 0) allocator.free(self.call_id);
     }
 };
 
@@ -248,6 +276,9 @@ pub const TerminalReason = enum {
 pub const TurnResult = struct {
     final_text: []u8,
     tool_traces: []ToolTrace,
+    /// Model round trips this turn made -- the "agentic turns" `--max-turns`
+    /// bounds and the SDK result envelope's `num_turns`. A turn that called a
+    /// tool and then gave a final answer is 2.
     rounds: usize,
     compaction_applied: bool,
     strict_violation: bool,
@@ -255,6 +286,15 @@ pub const TurnResult = struct {
     /// Why the turn ended. Defaults to `.completed` so existing struct
     /// literals that omit it keep the prior (normal-completion) meaning.
     terminal_reason: TerminalReason = .completed,
+    /// HTTP status of the API failure that ended the turn, when one did.
+    ///
+    /// Null on every other path. Feeds the SDK result envelope's documented
+    /// `api_error_status` field: a terminal API error used to reach stdout as
+    /// a bare `error_during_execution` with the actual "HTTP 400 ..." only on
+    /// stderr, so an automated consumer could tell the run failed but not
+    /// whether it was a bad request, an auth problem or a rate limit -- the
+    /// one thing it needs to decide whether retrying can help.
+    api_error_status: ?u16 = null,
     /// headless-sdk-missed-184: the extended-thinking text for the round
     /// that produced `final_text`, when the model returned one and
     /// `cfg.ui_thinking_summary` is on. Null on every early-return path
@@ -468,6 +508,12 @@ const EMPTY_RETRY_NUDGE_GENERIC =
 const EMPTY_FINAL_MSG =
     "The model returned no output after several attempts. This is usually transient -- re-run or rephrase the prompt to be more specific. If it persists, check provider status or increase max_output_tokens.";
 
+/// api-protocol: the `tool_result` content for a `tool_use` the round recorded
+/// but never ran. Used both by the per-round emitter and by the invariant guard
+/// that runs just before a request is built, so the same wording covers a call
+/// dropped mid-batch and a call the round abandoned on its way out.
+const UNEXECUTED_TOOL_RESULT = "This tool call was not executed.";
+
 /// Phase 7 (compaction-04): cap on consecutive failed LLM auto-compaction
 /// attempts before the circuit breaker trips for the rest of the session.
 /// Mirrors the reference `MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES`
@@ -564,6 +610,55 @@ fn resolveInitialPermissionMode(cfg_approval_mode: []const u8, from_settings: ?p
         return permission_decision_mod.modeFromString(cfg_approval_mode);
     }
     return from_settings;
+}
+
+/// The model's `StructuredOutput` call in this round's tool calls, or null.
+/// Matches the dispatch synonym as well as the canonical name, so the lookup
+/// agrees with `tools/tool_dispatch.zig`'s own name table.
+fn findStructuredOutputCall(calls: []const parse_helpers.ToolCall) ?parse_helpers.ToolCall {
+    for (calls) |call| {
+        if (std.mem.eql(u8, call.name, structured_output_mod.TOOL_NAME) or
+            std.mem.eql(u8, call.name, "structured_output")) return call;
+    }
+    return null;
+}
+
+/// The human-readable part of an API error response body, or null when there
+/// is nothing usable.
+///
+/// The Messages API shape is `{"type":"error","error":{"type":"...",
+/// "message":"..."}}`, so `error.message` is preferred. Anything else that is
+/// non-empty is returned whole rather than discarded: a CDN's plain-text 502,
+/// a gateway's own JSON shape and a proxy's HTML title (already reduced by
+/// `sanitizeHtmlPayload` upstream) are all more use to whoever reads the run's
+/// result than no detail at all. Truncated, because this ends up in the
+/// result envelope and an error page can be arbitrarily long.
+///
+/// Caller owns the result.
+fn apiErrorDetail(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const max_detail = 2048;
+
+    if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("error")) |err_val| {
+                if (err_val == .object) {
+                    if (err_val.object.get("message")) |msg| {
+                        if (msg == .string and msg.string.len > 0) {
+                            return allocator.dupe(u8, msg.string[0..@min(msg.string.len, max_detail)]) catch null;
+                        }
+                    }
+                }
+                if (err_val == .string and err_val.string.len > 0) {
+                    return allocator.dupe(u8, err_val.string[0..@min(err_val.string.len, max_detail)]) catch null;
+                }
+            }
+        }
+    } else |_| {}
+
+    return allocator.dupe(u8, trimmed[0..@min(trimmed.len, max_detail)]) catch null;
 }
 
 fn resolvePermissionRulesPath(allocator: std.mem.Allocator) ![]u8 {
@@ -710,9 +805,10 @@ pub fn applyModeTransitionToStore(
 ///
 /// `new_cwd` is the resolved directory the command cd'd into; `original_cwd` is
 /// the session's project root; `allowed_dirs` are the extra working roots the
-/// user opted into (e.g. via `/add-dir`). `maintain` mirrors the reference
-/// `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` flag (`ZCODE_MAINTAIN_PROJECT_CWD`
-/// here): when set, every cd snaps back to the project root.
+/// user opted into (e.g. via `/add-dir`). `maintain` mirrors the documented
+/// `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` flag (zcode also accepts the
+/// private spelling `ZCODE_MAINTAIN_PROJECT_CWD`; see `maintainProjectCwd`):
+/// when set, every cd snaps back to the project root.
 ///
 /// `reset` is true when shell_cwd should be forced back to `original_cwd`;
 /// `note` is true when a "Shell cwd was reset to ..." note should be surfaced to
@@ -723,6 +819,24 @@ pub const CwdResetDecision = struct {
     reset: bool,
     note: bool,
 };
+
+/// Is "return to the project root after every Bash command" switched on?
+///
+/// The documented name is `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`
+/// (code.claude.com/docs/en/env-vars#variables: "Returns to the original
+/// working directory after each Bash or PowerShell command in the main
+/// session"), which is also the spelling `core/managed_security.zig` already
+/// registers. `ZCODE_MAINTAIN_PROJECT_CWD` is zcode's own alias and stays
+/// accepted -- either name, truthy, turns the behaviour on, the same
+/// truthy-either pattern `core/memory_gate.zig` uses for
+/// ZCODE_SIMPLE/CLAUDE_CODE_SIMPLE.
+///
+/// Unset (the default) means the shell cwd persists across commands, which
+/// `bash-cwd-carries-over` pins.
+pub fn maintainProjectCwd() bool {
+    return env_mod.isEnvTruthy("ZCODE_MAINTAIN_PROJECT_CWD") or
+        env_mod.isEnvTruthy("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR");
+}
 
 pub fn shouldResetCwd(
     new_cwd: []const u8,
@@ -880,6 +994,25 @@ pub const AgentRuntime = struct {
     additional_directories: [][]u8,
     original_auto_approve_high: bool,
     depth: u8 = 0,
+    /// The session-level system prompt this runtime contributes, when it is
+    /// NOT simply the active agent definition's own prompt.
+    ///
+    /// Set only on a spawned subagent, by `applySubagentScope`, to carry
+    /// `--append-subagent-system-prompt`: "Append custom text to the end of
+    /// every subagent's system prompt, nested subagents included, apart from
+    /// a forked subagent, which reuses the conversation's own prompt." The
+    /// main conversation never sets it, which is what keeps the appended text
+    /// out of the main loop's request -- the flag is deliberately NOT folded
+    /// into `cfg.append_system_prompt`, which every loop reads.
+    /// Owned; freed in `deinit`. Read through `sessionSystemPrompt()`.
+    session_system_prompt_owned: ?[]u8 = null,
+    /// This run's `continue: false` stop latch (see the block comment in
+    /// `core/hooks.zig`). Owned here rather than in the hooks module because
+    /// background sub-agents run their own round loop on their own thread in
+    /// this same process: a process-wide latch let any one of them truncate
+    /// the foreground turn, and let the foreground turn kill them. Installed
+    /// for the duration of each turn in `handlePromptDetailedWithModeAndReporter`.
+    hook_stop_latch: hooks_mod.StopLatch = .{},
     token_status: TokenStatus,
     token_status_lock: std.Io.Mutex,
     /// Per-model usage breakdown (cost-limits-01). Accumulated on each response
@@ -1062,12 +1195,6 @@ pub const AgentRuntime = struct {
     ///   - session_end_fired: SessionEnd fires once at deinit; guards a double
     ///     fire if deinit is reached twice.
     session_start_fired: bool = false,
-    /// hooks-permissions-02: Setup fires alongside SessionStart (the
-    /// reference's `ALWAYS_EMITTED_HOOK_EVENTS` groups them as the two
-    /// always-on lifecycle events); this guards its own once-only firing so
-    /// the two stay independently idempotent even if a future caller fires
-    /// them from different points.
-    setup_fired: bool = false,
     session_end_fired: bool = false,
     /// hooks-permissions-03: true once InstructionsLoaded has fired at least
     /// once this session. The FIRST genuine instruction-discovery miss (see
@@ -1143,6 +1270,12 @@ pub const AgentRuntime = struct {
     /// dispatch is unaffected. The owned path string lives on the child's stack
     /// in runSessionMemory for the duration of the fork.
     session_mem_file_restriction: ?[]const u8 = null,
+    /// The `tool_use` id of the call currently being dispatched, or "" between
+    /// calls. Set by the round loop immediately around a dispatch and read by
+    /// `buildToolExecContext`, so every hook firing for that call reports the
+    /// model's own id rather than one zcode invented. Borrowed from the
+    /// round's parsed response, which outlives the dispatch.
+    active_wire_call_id: []const u8 = "",
 
     /// Write one session-lifecycle audit record (`session_start` /
     /// `session_resume`) for `session_id`. Best-effort: a failed audit
@@ -1244,6 +1377,11 @@ pub const AgentRuntime = struct {
             // directly in core/permission_rules.zig.
             permission_rules.loadFromSettingsJson(allocator, cwd, null) catch {};
         }
+        // `--allowedTools` / `--disallowedTools` are permission rules, layered
+        // on top of the disk sources ("in addition to settings.json files").
+        // NOT behind the is_test guard: this reads only `cfg`, touches no
+        // disk, and a test that sets the fields should see their effect.
+        permission_rules.loadFromCliToolFlags(cfg.allowed_tools, cfg.disallowed_tools) catch {};
 
         // Additional workspace roots registered via `/add-dir`. Loaded once
         // here so the sandbox treats them as in-bounds (permissions-05).
@@ -1310,6 +1448,21 @@ pub const AgentRuntime = struct {
         if (emit_session_start) {
             logSessionLifecycleEvent(allocator, audit, "session_start", session_id, cwd, cfg, interactive);
         }
+
+        // The documented startup wait, done ONCE here at session start rather
+        // than from the tool-set builder: "Setting `alwaysLoad: true` also
+        // makes startup wait for the server's tools ... since they must be
+        // present when the first prompt is built", and for `--mcp-config`
+        // with `-p`, "Claude Code waits for still-pending servers before
+        // running the first turn, up to the `MCP_TIMEOUT` startup timeout".
+        //
+        // It belongs here and not in `collectSchemas` (which runs once per
+        // tool ROUND) nor in `main`'s flag handling (which also covers
+        // `version`/`mcp list`, commands that build no prompt at all). The
+        // client's own policy decides which servers qualify and bounds the
+        // whole phase; a server that never came up is simply absent from the
+        // tool set. Idempotent, so a sub-agent's runtime costs nothing.
+        if (cfg.mcp_tool_bridge_enabled) mcp.connectUpfrontServers();
 
         return .{
             .allocator = allocator,
@@ -1475,6 +1628,10 @@ pub const AgentRuntime = struct {
             prompt_sections.setGlobal(null);
         }
         self.prompt_sections_registry.deinit();
+        if (self.session_system_prompt_owned) |v| {
+            self.allocator.free(v);
+            self.session_system_prompt_owned = null;
+        }
         self.instruction_cache.deinit();
         self.git_capture_cache.deinit();
         self.clearMcpInstructionAnnouncementSet();
@@ -1834,6 +1991,12 @@ pub const AgentRuntime = struct {
             self.allocator.free(key.*);
         }
         self.session_approved_tools.clearRetainingCapacity();
+        // The other half of a session's transient approvals lives in the rule
+        // store as ephemeral `allowed-tools` grants. `/rewind` and `forkSession`
+        // call this precisely to drop session approvals, so a grant made by a
+        // command or skill in the rewound conversation has to go with them --
+        // otherwise the thing the user just undid keeps its permissions.
+        self.permission_rules.truncateEphemeral(0);
     }
 
     fn clearInvokedSkills(self: *AgentRuntime) void {
@@ -2003,6 +2166,21 @@ pub const AgentRuntime = struct {
         mode: repl.SessionMode,
     ) !TurnResult {
         const turn_start_ns: i128 = clock.nowNanos();
+        // Claim this turn's `continue: false` stop latch before ANY hook can
+        // fire, so every hook fired from this thread for the rest of the turn
+        // reports into the run that fired it. First-one-wins: a FOREGROUND
+        // sub-agent re-enters here on this same thread, finds the latch taken
+        // and shares the parent's -- "Claude stops processing entirely" covers
+        // the whole synchronous chain -- while a BACKGROUND agent runs on its
+        // own thread and so owns a latch nothing else can see or erase.
+        var stop_latch_guard = hooks_mod.installStopLatch(&self.hook_stop_latch);
+        defer stop_latch_guard.release();
+        // A hook's `continue: false` ends the run it fired in, not every later
+        // one: drop a stale latch so the next prompt is not stopped before it
+        // starts. Only the owner clears, and only its own latch, so this can
+        // never erase a stop another run has yet to observe at its own round
+        // boundary.
+        if (stop_latch_guard.installed) hooks_mod.clearStopRequest();
         // Clear any stale cancel flag from a previous turn so the new
         // request is not immediately aborted. Only the root runtime owns
         // the flag -- a sub-agent spawned via spawnChildAgent inherits
@@ -2036,7 +2214,15 @@ pub const AgentRuntime = struct {
         // the last turn so their additionalContext lands before this prompt.
         if (self.depth == 0) {
             self.maybeFireSessionStart();
-            self.maybeFireSetup();
+            // `Setup` deliberately does NOT fire here. It "Fires only when you
+            // launch Claude Code with --init-only, or with --init or
+            // --maintenance in non-interactive mode" -- a flag-triggered,
+            // pre-session event whose matcher value is the flag's name -- so
+            // `main.zig` owns it, ahead of this loop. Firing it from the
+            // first turn of every session made a Setup hook a second,
+            // mis-spelled SessionStart, which is exactly the confusion the
+            // docs call out ("For per-session initialization, use SessionStart
+            // instead").
             self.drainAsyncHooks();
         }
 
@@ -2087,6 +2273,23 @@ pub const AgentRuntime = struct {
         // checkpoint records, so "restore the code to before this prompt" can
         // resolve to a real snapshot.
         const user_turn_index = self.history.len();
+
+        // An MCP prompt invoked as a slash command: "Typing
+        // `/mcp__servername__promptname` also runs it", arguments are
+        // "space-separated after the command", and "prompt results are
+        // injected directly into the conversation". So the server's prompt
+        // text replaces the command line before anything else looks at it --
+        // the model must never receive the literal `/mcp__...` string, which
+        // is what happened before (the command was sent on as prose and the
+        // prompt was never fetched). Root agent only: a sub-agent receives an
+        // already-expanded prompt.
+        var mcp_prompt_expansion: ?[]u8 = null;
+        defer if (mcp_prompt_expansion) |text| self.allocator.free(text);
+        if (self.depth == 0) {
+            mcp_prompt_expansion = self.expandMcpPromptCommand(prompt) catch null;
+        }
+        const effective_prompt = mcp_prompt_expansion orelse prompt;
+
         // Preprocess `@path/to/file` references. When the user types
         // "explain @src/main.zig" the reference inlines the file
         // contents in a `<file path="...">` block prepended to the
@@ -2095,8 +2298,8 @@ pub const AgentRuntime = struct {
         // agents (depth > 0) skip this -- they receive already-
         // processed prompts from the parent and shouldn't re-expand.
         const prompt_for_history: []const u8 = blk: {
-            if (self.depth > 0) break :blk prompt;
-            const expansion = at_file_refs.expand(self.allocator, self.cwd, prompt) catch |err| switch (err) {
+            if (self.depth > 0) break :blk effective_prompt;
+            const expansion = at_file_refs.expand(self.allocator, self.cwd, effective_prompt) catch |err| switch (err) {
                 // Any failure (OOM, filesystem error) should not
                 // block the turn -- fall through to the raw prompt.
                 else => break :blk prompt,
@@ -2108,7 +2311,7 @@ pub const AgentRuntime = struct {
                 try self.appendHistoryTurn(.user, r);
                 break :blk "__ALREADY_APPENDED__";
             }
-            break :blk prompt;
+            break :blk effective_prompt;
         };
         if (!std.mem.eql(u8, prompt_for_history, "__ALREADY_APPENDED__")) {
             try self.appendHistoryTurn(.user, prompt_for_history);
@@ -2181,6 +2384,12 @@ pub const AgentRuntime = struct {
 
         var compaction_applied_any = false;
         var strict_violation_any = false;
+        // A hook's `continue: false` ended the round loop. Not a terminal
+        // reason of its own (the stop is a success, not a failure), but the
+        // downstream stops must not re-label it: a turn the hook cut short
+        // after one tool round did not run out of rounds, and the Stop hook
+        // must not force-continue a run a hook just asked to end.
+        var hook_stop_requested = false;
         // Phase 22 (agent-loop-deep-11): machine-readable terminal reason. Set at
         // each terminal break (USD-cap / structured-output-cap / max-rounds);
         // normal completion leaves the default `.completed`. Returned on the
@@ -2309,6 +2518,23 @@ pub const AgentRuntime = struct {
         }
 
         var rounds: usize = 0;
+        // Model round trips actually made this turn -- what `TurnResult.rounds`
+        // reports and what `--max-turns` is measured against. Deliberately
+        // NOT the `rounds` loop variable: that one is the index of the round
+        // being set up (every `rounds == 0` check below means "first round"),
+        // and because the loop `break`s out of its final iteration before the
+        // `rounds += 1` continue expression runs, it ends up counting
+        // COMPLETED TOOL rounds -- one less than the number of requests sent
+        // whenever the turn ended on a final answer. A tool round plus a
+        // final reply is two agentic turns and two requests, and reporting it
+        // as `num_turns: 1` made the field unreadable; the same undercount
+        // also meant `--max-turns 2` never compared equal and reported
+        // `success` where the limit had in fact been reached.
+        var model_round_trips: usize = 0;
+        // True when the most recent model response asked for tool calls, i.e.
+        // the model wanted another round. Starts false so a turn that never
+        // got a response cannot be blamed on the round budget.
+        var last_response_requested_tools = false;
         // Phase 5 (hooks-01): the Stop hook can force the turn to continue (exit
         // 2 / decision:block). `round_budget` starts at max_rounds and is bumped
         // by a small allowance each time a Stop hook forces a continuation, so a
@@ -2326,6 +2552,10 @@ pub const AgentRuntime = struct {
         // skips Stop hooks when the last turn is an API error). Set true in the
         // error-break path below; consulted at the turn-end Stop-hook gate.
         var api_error_break = false;
+        // HTTP status of the API failure that ends the turn, for the result
+        // envelope's `api_error_status`. Only ever set on the `.api_error`
+        // break below.
+        var api_error_status: ?u16 = null;
         // hooks-permissions-02 (corrected semantics): StopFailure fires
         // INSTEAD OF Stop when this turn ends because the model/API call
         // itself errored -- see `fireStopFailureHook`'s doc comment for the
@@ -2340,6 +2570,33 @@ pub const AgentRuntime = struct {
         var stop_failure_error: []const u8 = "";
         var stop_failure_details: []const u8 = "";
         var stop_failure_last_assistant: ?[]const u8 = null;
+        // The real Messages-API conversation for this turn: the rendered user
+        // packet once, then an assistant message per model response (carrying
+        // its own `tool_use` ids and any thinking block) and a user message per
+        // round of tool results. Providers that understand it get this instead
+        // of a regenerated flat prompt, which is the only way a `tool_use` /
+        // `tool_result` pair can reach the wire at all. Turn-scoped arena, so
+        // one `deinit` frees every block.
+        var wire_conv = wire_turn.Conversation.init(self.allocator);
+        defer wire_conv.deinit();
+        // Set when the conversation must be rebuilt from scratch before the next
+        // request instead of grown: mid-turn compaction rewrote the history the
+        // opening user packet was rendered from, and a Stop-hook continuation
+        // appended a system turn that only a re-render carries (the per-round
+        // delta deliberately excludes [HISTORY]). Consumed at the one place a
+        // request is built, not where it is set, so a reset can never land
+        // between a round's `tool_use` records and its `tool_result`s.
+        var wire_restart_pending = false;
+        // The `[INSTRUCTIONS]` region as the conversation last carried it.
+        // A subdirectory `CLAUDE.md` and a `paths:`-scoped rule under
+        // `.claude/rules/` are documented to load only once a file they govern
+        // is read, written or edited -- which happens mid-turn, after the
+        // opening message is already on the wire. That region lives above the
+        // static boundary (it is the packet's largest cacheable block), so
+        // `roundDelta` cuts it, and without this the instruction would be
+        // rendered into a packet no later request ever sends.
+        var wire_instructions_sent: []u8 = try self.allocator.alloc(u8, 0);
+        defer self.allocator.free(wire_instructions_sent);
         stop_retry: while (true) {
             while (!skip_model_loop and rounds < round_budget) : (rounds += 1) {
                 // sdk-headless-06: an SDK `interrupt` control_request sets a
@@ -2352,6 +2609,30 @@ pub const AgentRuntime = struct {
                     try self.appendHistoryTurn(.assistant, "Interrupted by host.");
                     self.allocator.free(final_text);
                     final_text = try self.allocator.dupe(u8, "Interrupted by host.");
+                    break;
+                }
+                // A hook returned `continue: false`: "Claude stops processing
+                // entirely after the hook runs", with `stopReason` as the
+                // message the user sees. Honored HERE, at the round boundary,
+                // rather than inside one event's handler -- the field is
+                // universal across hook events, and the contract is "no
+                // further model request", not "undo the call that already
+                // ran" (a PostToolUse hook fires after its tool completed).
+                //
+                // Not an error: the hook got exactly what it asked for, so
+                // the turn reports `.completed` and the process exits 0. The
+                // `stopReason` becomes the turn's final text, which is what
+                // puts it in front of the user and in the `--print` envelope.
+                if (hooks_mod.stopRequested()) |stop| {
+                    hook_stop_requested = true;
+                    const message = if (stop.reason.len > 0)
+                        try self.allocator.dupe(u8, stop.reason)
+                    else
+                        try self.allocator.dupe(u8, "Stopped by a hook (continue: false).");
+                    try self.appendHistoryTurn(.assistant, message);
+                    self.allocator.free(final_text);
+                    final_text = message;
+                    emitProgress(reporter, "stopped by hook (continue: false)");
                     break;
                 }
                 // Check if user requested cancellation via Escape key
@@ -2475,6 +2756,40 @@ pub const AgentRuntime = struct {
                         owned_tool_schemas = filtered;
                         tool_schemas = filtered;
                     }
+
+                    // bench-r3: the switches that REMOVE a tool from the
+                    // request -- a bare `permissions.deny` entry (tool
+                    // position may be a glob), `CLAUDE_CODE_DISABLE_WEB_FETCH`
+                    // and `--restricted`. A separate pass from the flag one
+                    // above because it reads the settings rule store and the
+                    // environment, and because it has to run even when no
+                    // tool flag was passed. See `agent_tools.ToolRemoval`.
+                    {
+                        const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
+                        if (removal.any()) {
+                            const filtered = try agent_tools.filterByToolRemoval(self.allocator, tool_schemas, removal);
+                            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
+                            owned_tool_schemas = filtered;
+                            tool_schemas = filtered;
+                        }
+                    }
+
+                    // A run with an active response schema (`--json-schema`)
+                    // REQUIRES one StructuredOutput call, so the tool is
+                    // advertised eagerly instead of sitting in the deferred
+                    // set behind a ToolSearch advisory. Applied last, after
+                    // every filter above, so a `--disallowedTools` entry
+                    // cannot leave the run demanding a tool it just removed
+                    // and then exhausting its retry budget. See
+                    // `tool_registry.withEagerStructuredOutput`.
+                    if (self.pending_response_schema) |schema_json| {
+                        if (!tool_registry.hasStructuredOutput(tool_schemas)) {
+                            const with_so = try tool_registry.withEagerStructuredOutput(self.allocator, tool_schemas, schema_json);
+                            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
+                            owned_tool_schemas = with_so;
+                            tool_schemas = with_so;
+                        }
+                    }
                 }
 
                 const mcp_instruction_delta = try self.collectMcpInstructionDeltas(tool_schemas, true);
@@ -2482,7 +2797,7 @@ pub const AgentRuntime = struct {
                 const skip_preprocessor = self.history.len() > 2 and agent_history.isShortFollowUp(prompt);
                 if (rounds == 0 and self.preprocessor_enabled and !skip_preprocessor) {
                     emitProgress(reporter, "running context preprocessor");
-                    const context_candidates = try context.gather(self.allocator, self.cwd, prompt, &self.snapshot, &self.git_capture_cache);
+                    const context_candidates = try context.gather(self.allocator, self.cwd, prompt, &self.snapshot, &self.git_capture_cache, &self.permission_rules);
                     defer context.freeBlocks(self.allocator, context_candidates);
                     preprocessor_result = preprocessor.preprocessWithSettings(
                         self.allocator,
@@ -2594,10 +2909,7 @@ pub const AgentRuntime = struct {
                     &self.snapshot,
                     hints_ptr,
                     self.output_style,
-                    if (self.active_agent) |agent|
-                        agent.system_prompt
-                    else
-                        "",
+                    self.sessionSystemPrompt(),
                     self.preferred_language,
                     &self.instruction_cache,
                     instruction_epoch,
@@ -2605,6 +2917,7 @@ pub const AgentRuntime = struct {
                     working_context,
                     prompt_mode,
                     !self.interactive,
+                    &self.permission_rules,
                 );
                 defer built.envelope.deinit();
 
@@ -2676,10 +2989,67 @@ pub const AgentRuntime = struct {
                 const effective_output_cap: usize = max_output_escalation.effectiveCap(output_cap_override, configured_cap_u32);
                 output_cap_override = null;
 
+                // Grow this turn's Messages-API conversation to cover the round
+                // about to be sent. The opening message is the rendered user
+                // packet; from the second round on, only the per-round delta
+                // rides along (the user turn and the stable head are already in
+                // message 0, and the tool calls are now structural messages
+                // rather than replayed [HISTORY] text). A trailing assistant
+                // message with nothing after it would be read as a prefill to
+                // continue, so the delta also guarantees the array ends on a
+                // user message.
+                //
+                // Two things have to be settled before the array is read, and
+                // this is the only place both are in scope. A pending restart
+                // (mid-turn compaction, or a Stop-hook continuation) throws the
+                // accumulated messages away so the freshly rendered packet --
+                // which carries the compacted [HISTORY] and the hook's own
+                // system turn -- becomes message 0 again. Otherwise any
+                // `tool_use` the previous round recorded and then abandoned on
+                // its way out gets an explicit result, because the API rejects
+                // an assistant turn whose calls nothing answers and there are
+                // several exits from the round body above the emitter.
+                if (wire_restart_pending) {
+                    wire_conv.reset();
+                    wire_restart_pending = false;
+                } else {
+                    _ = try wire_conv.answerPendingToolUses(UNEXECUTED_TOOL_RESULT);
+                }
+                const instructions_now = prompt_engine.instructionsRegion(rendered_prompt.user);
+                if (wire_conv.isEmpty()) {
+                    try wire_conv.addText(.user, rendered_prompt.user);
+                } else {
+                    const delta = prompt_engine.roundDelta(rendered_prompt.user);
+                    // Instructions that only became active this round ride with
+                    // the delta: the opening message cannot have carried them.
+                    const activated = try prompt_engine.newInstructionEntries(
+                        self.allocator,
+                        wire_instructions_sent,
+                        instructions_now,
+                    );
+                    defer self.allocator.free(activated);
+                    if (delta.len > 0 or activated.len > 0) {
+                        if (activated.len > 0) try wire_conv.addText(.user, activated);
+                        if (delta.len > 0) try wire_conv.addText(.user, delta);
+                    } else if (wire_conv.lastRole()) |role| {
+                        if (role == .assistant) try wire_conv.addText(.user, "Continue.");
+                    }
+                }
+                // Record what the conversation now carries, whichever branch put
+                // it there -- a reset re-sends the whole packet, so the opening
+                // message's region counts as sent too.
+                if (!std.mem.eql(u8, wire_instructions_sent, instructions_now)) {
+                    const next = try self.allocator.dupe(u8, instructions_now);
+                    self.allocator.free(wire_instructions_sent);
+                    wire_instructions_sent = next;
+                }
+                const wire_messages = try wire_conv.messages();
+
                 const request = types.ModelRequest{
                     .model = self.active_model,
                     .system_prompt = rendered_prompt.system,
                     .prompt = rendered_prompt.user,
+                    .wire_messages = wire_messages,
                     .max_output_tokens = effective_output_cap,
                     .context_window = self.cfg.model_context_window,
                     .cache_hints = effective_cache_hints,
@@ -2753,7 +3123,30 @@ pub const AgentRuntime = struct {
                         }
                         break :blk null;
                     };
-                    const err_msg = try std.fmt.allocPrint(self.allocator, "Model error: {s} (provider={s}, model={s})\n\n{s}", .{ @errorName(err), self.active_provider, self.active_model, description });
+                    // What the API itself said, when it said anything. The
+                    // mapped Zig error is a classification (`BadRequest`,
+                    // `CircuitBreakerOpen` once the retry stack gives up), not
+                    // a diagnosis -- the provider's own message is the only
+                    // text that names the actual problem, and it was being
+                    // dropped on the floor after the stderr warning. It has to
+                    // be IN the turn's final text, because that is what the
+                    // headless envelope prints as the run's `result`.
+                    const http_status = common.lastErrorStatus();
+                    if (http_status != 0) api_error_status = http_status;
+                    const api_detail = apiErrorDetail(self.allocator, common.lastErrorBody());
+                    defer if (api_detail) |d| self.allocator.free(d);
+                    const err_msg = if (api_detail) |detail|
+                        try std.fmt.allocPrint(
+                            self.allocator,
+                            "Model error: {s} (provider={s}, model={s}, http_status={d})\n\n{s}\n\nAPI said: {s}",
+                            .{ @errorName(err), self.active_provider, self.active_model, http_status, description, detail },
+                        )
+                    else
+                        try std.fmt.allocPrint(
+                            self.allocator,
+                            "Model error: {s} (provider={s}, model={s})\n\n{s}",
+                            .{ @errorName(err), self.active_provider, self.active_model, description },
+                        );
                     try self.appendHistoryTurn(.assistant, err_msg);
                     self.allocator.free(final_text);
                     final_text = err_msg;
@@ -2767,10 +3160,14 @@ pub const AgentRuntime = struct {
                     terminal_reason = .api_error;
                     break;
                 };
+                // One model round trip completed. Counted here, at the single
+                // place a response comes back, so the count cannot drift from
+                // the requests actually sent.
+                model_round_trips += 1;
                 defer self.allocator.free(response.raw);
                 defer self.allocator.free(response.text);
                 defer if (response.tool_calls_json.len > 0) self.allocator.free(response.tool_calls_json);
-                defer if (response.reasoning_text.len > 0) self.allocator.free(response.reasoning_text);
+                defer response.freeReasoning(self.allocator);
                 self.recordResponseUsage(
                     response.usage_input_tokens,
                     response.usage_output_tokens,
@@ -2855,6 +3252,13 @@ pub const AgentRuntime = struct {
                 var parsed = try model_output.parseWithNativeToolCalls(self.allocator, response.text, response.tool_calls_json);
                 defer parsed.deinit(self.allocator);
 
+                // Did the model's LAST word ask to keep going? Recorded here,
+                // beside the parse, because it is what separates "the round
+                // budget is what stopped this turn" from "the model finished
+                // and the budget merely happened to be spent" -- see the
+                // post-loop reason check.
+                last_response_requested_tools = parsed.tool_calls.len > 0;
+
                 // Check for cancellation after the model call returns. Done AFTER the
                 // parse (Phase 22, agent-loop-deep-01) so that if the model emitted
                 // tool_use blocks the user never let run, we can record a synthetic
@@ -2889,6 +3293,24 @@ pub const AgentRuntime = struct {
                             break;
                         }
                     }
+                }
+
+                // Echo this assistant turn into the wire conversation, in the
+                // order the API expects the blocks back: the thinking block
+                // first (complete and unmodified, signature included -- the
+                // docs require it to accompany the tool_result for the same
+                // turn), then the text, then one `tool_use` per call carrying
+                // the id the MODEL minted. Recorded before the local synthesis
+                // fallbacks below, so a call zcode invented from intent text --
+                // which has no wire id and therefore nothing to answer -- is
+                // never passed off as something the model asked for.
+                if (response.reasoning_text.len > 0) {
+                    try wire_conv.addThinking(response.reasoning_text, response.reasoning_signature);
+                }
+                try wire_conv.addText(.assistant, parsed.assistant_text);
+                for (parsed.tool_calls) |call| {
+                    if (call.id.len == 0) continue;
+                    try wire_conv.addToolUse(call.id, call.name, call.raw_input);
                 }
 
                 // Synthesis: when the model emits ONLY a first-person
@@ -3167,6 +3589,14 @@ pub const AgentRuntime = struct {
 
                 if (built.compaction_applied) {
                     compaction_applied_any = true;
+                    // The history this turn's opening user packet was rendered
+                    // from has just been replaced by a summary. Message 0 still
+                    // holds the pre-compaction [HISTORY] verbatim, and the
+                    // per-round delta excludes everything above the static
+                    // boundary -- so without a rebuild the compaction saves
+                    // nothing on the wire for the rest of the turn, which is
+                    // the entire point of compacting.
+                    wire_restart_pending = true;
                     freeSnapshot(self.allocator, self.snapshot);
                     self.snapshot = try cloneSnapshot(self.allocator, &built.snapshot);
 
@@ -3209,6 +3639,10 @@ pub const AgentRuntime = struct {
                     // distinguish it from a manual `/compact`. compactionCleanup
                     // runs inside forceCompactionWithTrigger (compaction-18).
                     try self.forceCompactionWithTrigger("auto");
+                    // Same reason as the `built.compaction_applied` rebuild
+                    // above: the compacted history only reaches the wire if the
+                    // opening user packet is re-rendered from it.
+                    wire_restart_pending = true;
                 }
 
                 if (parsed.tool_calls.len == 0) {
@@ -3227,7 +3661,16 @@ pub const AgentRuntime = struct {
                         // above u32-max is far past the escalation floor, so it maps
                         // to maxInt and nextCap returns null (no escalation).
                         const cap_u32: u32 = std.math.cast(u32, effective_output_cap) orelse std.math.maxInt(u32);
-                        if (max_output_escalation.nextCap(cap_u32, output_escalated)) |new_cap| {
+                        // An operator who pinned CLAUDE_CODE_MAX_OUTPUT_TOKENS
+                        // set a ceiling the request builder applies to whatever
+                        // cap we escalate to, so the escalation is announced
+                        // only when the ceiling leaves room above the cap this
+                        // truncated request went out with. The ceiling is read
+                        // PER PROVIDER: only the Anthropic body writer carries
+                        // the pin, so an openai / gemini / local user who
+                        // exported the variable keeps the escalation their
+                        // request body was never pinned by.
+                        if (max_output_escalation.nextCapUnderCeiling(cap_u32, output_escalated, wire_limits.maxOutputOverrideFor(self.active_provider))) |new_cap| {
                             output_cap_override = new_cap;
                             output_escalated = true;
                             emitProgressFmt(reporter, "response hit the output cap; retrying once at {d} tokens", .{new_cap});
@@ -3451,6 +3894,47 @@ pub const AgentRuntime = struct {
                     break;
                 }
 
+                // A `StructuredOutput` call IS the turn's final answer, not a
+                // step on the way to one.
+                //
+                // Documented (headless, "Get structured output"):
+                // `--json-schema` is delivered to the model as a tool and
+                // "the structured output [goes] in the structured_output
+                // field" -- the model is told to "call this tool exactly once
+                // at the end of your response". Running it as an ordinary tool
+                // and looping for more left the turn with nowhere to end: the
+                // model had already given its final answer, the loop asked
+                // for another, and the run exhausted its budget. The payload
+                // becomes `final_text`, which is where
+                // `sdk/headless.structuredOutputFor` reads the envelope's
+                // `structured_output` from.
+                //
+                // A payload that does NOT validate falls through to the
+                // normal dispatch path below, where the tool returns the
+                // validator's corrective message and the existing
+                // schema-retry accounting gets its chance to nudge the model.
+                if (self.pending_response_schema) |schema_json| {
+                    if (findStructuredOutputCall(parsed.tool_calls)) |call| {
+                        const candidate = try args_json_mod.toJsonObject(self.allocator, call.args);
+                        var accepted = false;
+                        {
+                            errdefer self.allocator.free(candidate);
+                            var vres = try structured_output_mod.validate(self.allocator, schema_json, candidate);
+                            defer vres.deinit(self.allocator);
+                            accepted = vres.ok;
+                        }
+                        if (accepted) {
+                            errdefer self.allocator.free(candidate);
+                            try self.appendHistoryTurn(.assistant, candidate);
+                            self.allocator.free(final_text);
+                            final_text = candidate;
+                            emitProgress(reporter, "structured output accepted");
+                            break;
+                        }
+                        self.allocator.free(candidate);
+                    }
+                }
+
                 emitProgressFmt(reporter, "executing {d} tool call(s)", .{parsed.tool_calls.len});
                 var any_executed = false;
                 var round_had_mutation_block = false;
@@ -3479,6 +3963,24 @@ pub const AgentRuntime = struct {
                 var parallel_executed = try self.allocator.alloc(bool, parsed.tool_calls.len);
                 defer self.allocator.free(parallel_executed);
                 @memset(parallel_executed, false);
+
+                // api-protocol: the `tool_result` for each `tool_use` this
+                // round, collected as the round runs and emitted together once
+                // every pass has finished. Keyed by call index so the answers
+                // go back in the order the model asked for them, and so a call
+                // that reached no branch at all stays visibly unanswered --
+                // the API rejects an assistant turn whose `tool_use` blocks
+                // have no matching results, so the emitter below has to be
+                // able to tell "not answered" from "answered with nothing".
+                // The arena holds only this round's result text; it is freed
+                // on the way out of the round, after `wire_conv` has taken its
+                // own copies.
+                const RoundResult = struct { content: []const u8, is_error: bool };
+                var round_result_arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer round_result_arena.deinit();
+                const round_alloc = round_result_arena.allocator();
+                const round_results = try round_alloc.alloc(?RoundResult, parsed.tool_calls.len);
+                @memset(round_results, null);
 
                 if (parsed.tool_calls.len > 1 and allow_tools and !action_tools_only_this_round) {
                     const concurrent = @import("tools/concurrent_executor.zig");
@@ -3559,6 +4061,10 @@ pub const AgentRuntime = struct {
                             defer self.allocator.free(refusal_msg);
                             try self.appendHistoryTurn(.tool, refusal_msg);
                             try self.pushRecentOutcome(refusal_msg);
+                            round_results[ro_indices.items[ro_i]] = .{
+                                .content = try round_alloc.dupe(u8, refusal_history),
+                                .is_error = agent_tools.traceIsError(decision),
+                            };
                             try traces.append(decision);
                         }
 
@@ -3619,6 +4125,17 @@ pub const AgentRuntime = struct {
                                 errdefer self.allocator.free(trace_args);
                                 const trace_output = try self.allocator.dupe(u8, output.output);
                                 errdefer self.allocator.free(trace_output);
+                                // The model's own `tool_use` id for this call.
+                                // `approved_indices` maps a batch slot back to
+                                // its index in `parsed.tool_calls`, which is
+                                // the only place that id lives. See
+                                // `ToolTrace.call_id`.
+                                const batch_call_id: []u8 = blk: {
+                                    const src = parsed.tool_calls[approved_indices.items[i]].id;
+                                    if (src.len == 0) break :blk &.{};
+                                    break :blk try self.allocator.dupe(u8, src);
+                                };
+                                errdefer if (batch_call_id.len > 0) self.allocator.free(batch_call_id);
                                 const batch_trace: agent_tools.ToolTrace = .{
                                     .name = trace_name,
                                     .args = trace_args,
@@ -3627,6 +4144,7 @@ pub const AgentRuntime = struct {
                                     .executed = output.executed,
                                     .duration_ms = output.duration_ms,
                                     .output = trace_output,
+                                    .call_id = batch_call_id,
                                 };
                                 // Audit record: a batched call used to leave no
                                 // trace in the invocation log at all.
@@ -3643,6 +4161,10 @@ pub const AgentRuntime = struct {
                                     audit_end,
                                     if (output.executed and output.success) 0 else 1,
                                 );
+                                round_results[approved_indices.items[i]] = .{
+                                    .content = try round_alloc.dupe(u8, history_output),
+                                    .is_error = agent_tools.traceIsError(batch_trace),
+                                };
                                 try traces.append(batch_trace);
                                 if (reporter != null and output.executed) {
                                     agent_tools.emitToolTraceToReporter(reporter.?, output.name, output.args, output.output);
@@ -3691,6 +4213,10 @@ pub const AgentRuntime = struct {
                         );
                         defer self.allocator.free(blocked_msg);
                         try self.appendHistoryTurn(.tool, blocked_msg);
+                        round_results[call_idx] = .{
+                            .content = try round_alloc.dupe(u8, blocked_msg),
+                            .is_error = true,
+                        };
                         continue;
                     }
                     if (read_only_tools and !agent_tools.isReadOnlyTool(effective_call_name)) {
@@ -3702,12 +4228,33 @@ pub const AgentRuntime = struct {
                         );
                         defer self.allocator.free(blocked_msg);
                         try self.appendHistoryTurn(.tool, blocked_msg);
+                        round_results[call_idx] = .{
+                            .content = try round_alloc.dupe(u8, blocked_msg),
+                            .is_error = true,
+                        };
                         continue;
                     }
                     var tool_summary_buf: [160]u8 = undefined;
                     const tool_summary = agent_tools.summarizeToolCallForProgress(&tool_summary_buf, effective_call_name, call.args);
                     emitProgressFmt(reporter, "running tool {s}: {s}", .{ effective_call_name, tool_summary });
-                    var trace = if (agent_tools.isAskUserQuestionTool(effective_call_name))
+                    // Scoped to this one dispatch: `buildToolExecContext` reads
+                    // it, so the call's hooks report the model's own
+                    // `tool_use_id`. Cleared on the way out so a later call
+                    // with no wire id cannot inherit this one's.
+                    self.active_wire_call_id = call.id;
+                    defer self.active_wire_call_id = "";
+                    // permissions#agent-subagents: the four handlers below are
+                    // dispatched here rather than through
+                    // `executeToolCallDispatch`, so they never saw the
+                    // permission gate at all -- an `Agent(<name>)` deny rule,
+                    // a `--disallowedTools` entry and an active agent's own
+                    // policy were all skipped for them. One shared gate ahead
+                    // of the whole branch keeps that from recurring per tool.
+                    // `executeToolCallDispatch` runs the full gate itself, so
+                    // it is deliberately not double-gated.
+                    var trace = if (try self.preDispatchGateFor(effective_call_name, call.args)) |refusal|
+                        refusal
+                    else if (agent_tools.isAskUserQuestionTool(effective_call_name))
                         try self.handleAskUserQuestionToolDispatch(effective_call_name, call.args)
                     else if (agent_tools.isTodoTool(effective_call_name))
                         try self.handleTodoTool(effective_call_name, call.args)
@@ -3718,6 +4265,12 @@ pub const AgentRuntime = struct {
                     else
                         try self.executeToolCallDispatch(effective_call_name, call.args);
                     errdefer trace.deinit(self.allocator);
+                    // Label the trace with the model's own `tool_use` id,
+                    // whichever of the branches above produced it. See
+                    // `ToolTrace.call_id`.
+                    if (call.id.len > 0 and trace.call_id.len == 0) {
+                        trace.call_id = try self.allocator.dupe(u8, call.id);
+                    }
                     any_executed = any_executed or trace.executed;
                     self.recordDenialTrackingOutcome(trace);
                     if (trace.executed) {
@@ -3766,6 +4319,10 @@ pub const AgentRuntime = struct {
 
                     try self.appendHistoryTurn(.tool, tool_msg);
                     try self.pushRecentOutcome(tool_msg);
+                    round_results[call_idx] = .{
+                        .content = try round_alloc.dupe(u8, history_output),
+                        .is_error = agent_tools.traceIsError(trace),
+                    };
                     try traces.append(trace);
                     const action_succeeded = trace.executed and agent_tools.toolActionSucceeded(trace.name, trace.args, trace.output);
                     if (is_action_tool and !agent_tools.isVerificationTool(trace.name, call.args)) {
@@ -3790,6 +4347,25 @@ pub const AgentRuntime = struct {
 
                     if (self.strict and agent_tools.isStrictViolationTrace(trace)) {
                         strict_violation_any = true;
+                    }
+                }
+
+                // api-protocol: answer every `tool_use` this round carried, in
+                // the order the model asked. "Add a user message with one
+                // tool_result block for each tool_use block in that content,
+                // even if the tool failed" -- so a call that fell out of the
+                // passes above without an outcome (interrupted mid-batch, or
+                // stopped by a guard that only logged) still gets an explicit
+                // error result. Calls with no id came from the text-protocol
+                // fallback or from local synthesis: there is no wire call to
+                // answer, and inventing an id would answer nothing.
+                for (parsed.tool_calls, 0..) |call, result_idx| {
+                    if (call.id.len == 0) continue;
+                    if (wire_conv.hasToolResult(call.id)) continue;
+                    if (round_results[result_idx]) |r| {
+                        try wire_conv.addToolResult(call.id, r.content, r.is_error);
+                    } else {
+                        try wire_conv.addToolResult(call.id, UNEXECUTED_TOOL_RESULT, true);
                     }
                 }
 
@@ -3943,7 +4519,7 @@ pub const AgentRuntime = struct {
             // turn ended on a model/API error: forcing a continuation would only
             // re-hit the same error (reference query.ts:1267-1306).
             if (self.depth == 0 and self.pending_plan_markdown == null and
-                !api_error_break and
+                !api_error_break and !hook_stop_requested and
                 stop_hook_continuations < max_stop_hook_continuations)
             {
                 const stop_outcome = self.fireLifecycleHook(.{
@@ -3958,6 +4534,14 @@ pub const AgentRuntime = struct {
                     defer self.allocator.free(nudge);
                     try self.appendHistoryTurn(.system, nudge);
                     emitProgress(reporter, "Stop hook forced continuation");
+                    // The continuation is a fresh conversation, not another
+                    // round of the one that just stopped. Two reasons, both
+                    // fatal otherwise: the stop may have happened above the
+                    // tool-result emitter, leaving `tool_use` blocks nothing
+                    // answers, and the hook's nudge went into the history,
+                    // which only a re-rendered opening packet carries (the
+                    // per-round delta cuts [HISTORY] off).
+                    wire_restart_pending = true;
                     skip_model_loop = false;
                     continue :stop_retry;
                 }
@@ -3976,7 +4560,29 @@ pub const AgentRuntime = struct {
         // Compare against round_budget (not max_rounds) so a Stop-hook
         // continuation that finishes naturally within its extra allowance is not
         // mislabeled as a max-rounds stop.
-        if (rounds >= round_budget) {
+        //
+        // Two readings of "the budget ran out", because `rounds` and the
+        // number of rounds that actually RAN are not the same number:
+        //   * `rounds >= round_budget` -- the `while` condition itself failed,
+        //     which is the plain exhaustion case.
+        //   * the loop `break`s out of its final iteration before the
+        //     `rounds += 1` continue expression runs, so after an early break
+        //     `rounds` is one short. `model_round_trips` counts the rounds
+        //     that ran, and when THAT reaches the budget while the model's
+        //     last response was still asking for tool calls, the turn stopped
+        //     because it had no round left -- not because the model was done.
+        //     (A `--max-turns 2` run whose second response repeats a tool call
+        //     is ended by the no-progress guard one statement before the
+        //     `while` condition would have ended it, and reported `success`
+        //     with an empty answer.)
+        // `last_response_requested_tools` is what keeps the second reading
+        // from firing on a turn that ENDED on a final answer, which is the
+        // whole reason the cap is not re-derived from the reported round
+        // count in the result builders (sdk/headless.mapTerminalReason,
+        // `max_turns_is_not_re_derived`).
+        if (!hook_stop_requested and (rounds >= round_budget or
+            (last_response_requested_tools and model_round_trips >= round_budget)))
+        {
             // Phase 22 (agent-loop-deep-11): promote the max-rounds stop from an
             // untyped text sentinel to the typed terminal reason. Only mark it
             // when an earlier terminal break (USD cap / structured-output cap)
@@ -4111,11 +4717,12 @@ pub const AgentRuntime = struct {
         return .{
             .final_text = final_text,
             .tool_traces = try traces.toOwnedSlice(),
-            .rounds = rounds,
+            .rounds = model_round_trips,
             .compaction_applied = compaction_applied_any,
             .strict_violation = strict_violation_any,
             .preprocessor_summary = pp_summary,
             .terminal_reason = terminal_reason,
+            .api_error_status = api_error_status,
             .final_thinking = self.thinkingForFinalText(final_text),
         };
     }
@@ -4185,7 +4792,100 @@ pub const AgentRuntime = struct {
         if (std.ascii.eqlIgnoreCase(name, "Skill")) {
             if (try self.tryExecuteSkillRun(name, args)) |trace| return trace;
         }
-        return agent_tools.executeToolCall(self.buildToolExecContext(), name, args);
+        const trace = try agent_tools.executeToolCall(self.buildToolExecContext(), name, args);
+        // This is also the one place that sees every file tool the MAIN loop
+        // ran, which is what the session's file focus is supposed to record.
+        self.recordFileFocusFromToolCall(name, args, trace.executed);
+        return trace;
+    }
+
+    /// File tools whose target is "a file Claude read, wrote or edited".
+    const FILE_FOCUS_TOOLS = [_][]const u8{
+        "Read",      "Write",        "Edit",
+        "MultiEdit", "NotebookEdit", "NotebookRead",
+    };
+
+    /// Record the file a just-executed file tool touched in
+    /// `snapshot.file_focus`.
+    ///
+    /// `file_focus` drives two documented on-demand behaviours, both of which
+    /// were dead because nothing in the main loop ever wrote to it -- the only
+    /// writer was the subagent result handler, parsing `path=` out of a
+    /// subagent's tool traces:
+    ///
+    ///   - "A path-scoped rule loads when Claude uses the Read, Write, or Edit
+    ///     tool on a matching file" (memory#path-specific-rules).
+    ///   - "Claude Code loads each [subdirectory CLAUDE.md] once Claude reads,
+    ///     writes, or edits another file in that subdirectory"
+    ///     (memory#how-claude-md-files-load).
+    ///
+    /// So a rule scoped to `src/**/*.ts` never loaded after reading
+    /// `src/app.ts`, and `sub/CLAUDE.md` never loaded after reading
+    /// `sub/widget.txt`. It also feeds the sticky conditional-skill activation
+    /// set, which had the same gap.
+    ///
+    /// Best-effort throughout: a malformed args blob or an allocation failure
+    /// must never fail a tool call that already succeeded.
+    fn recordFileFocusFromToolCall(
+        self: *AgentRuntime,
+        name: []const u8,
+        args: []const u8,
+        executed: bool,
+    ) void {
+        if (!executed) return;
+        var is_file_tool = false;
+        for (FILE_FOCUS_TOOLS) |candidate| {
+            if (std.ascii.eqlIgnoreCase(name, candidate)) is_file_tool = true;
+        }
+        if (!is_file_tool) return;
+
+        // `args` is the dispatcher's `key=value` form, not JSON -- resolve the
+        // target through the one path-argument order the whole product uses,
+        // so this agrees with what the tool actually opened and with what the
+        // permission gate matched.
+        const raw_arg = @import("tools/arg_parse.zig").primaryPathArg(args) orelse return;
+        const raw = std.mem.trim(u8, raw_arg, " \t\r\n\"'");
+        if (raw.len == 0) return;
+
+        // Absolute, so the instruction loader can compare it against cwd
+        // without re-deriving the session's working directory.
+        const abs = if (std.fs.path.isAbsolute(raw))
+            self.allocator.dupe(u8, raw) catch return
+        else
+            std.fs.path.join(self.allocator, &.{ self.cwd, raw }) catch return;
+        defer self.allocator.free(abs);
+
+        self.touchFileFocus(abs) catch {};
+    }
+
+    /// Put `path` at the FRONT of `snapshot.file_focus`, deduplicated and
+    /// capped. Most-recent-first matters twice over: the context block prints
+    /// only the first 16 entries, and `mergeFileFocus`'s append-and-stop-at-20
+    /// rule means a long session would otherwise never record the file it just
+    /// touched.
+    fn touchFileFocus(self: *AgentRuntime, path: []const u8) !void {
+        const max_focus = 20;
+        var merged = std.array_list.Managed([]const u8).init(self.allocator);
+        var committed = false;
+        errdefer if (!committed) {
+            for (merged.items) |item| self.allocator.free(item);
+            merged.deinit();
+        };
+
+        try merged.append(try self.allocator.dupe(u8, path));
+        for (self.snapshot.file_focus) |f| {
+            if (merged.items.len >= max_focus) break;
+            if (std.mem.eql(u8, f, path)) continue;
+            try merged.append(try self.allocator.dupe(u8, f));
+        }
+
+        const new_slice = try merged.toOwnedSlice();
+        merged.deinit();
+        committed = true;
+
+        for (self.snapshot.file_focus) |f| self.allocator.free(f);
+        self.allocator.free(self.snapshot.file_focus);
+        self.snapshot.file_focus = new_slice;
     }
 
     /// bundled-skills-03/17: true (and a finished, executed=false denial
@@ -4286,13 +4986,15 @@ pub const AgentRuntime = struct {
 
         self.recordInvokedSkill(spec.name); // compaction-survival memory
 
-        // Session-scoped auto-allow of the skill's declared tools (ADR: matches
-        // Claude Code's alwaysAllowRules intent; reuses session_approved_tools).
-        for (spec.allowed_tools) |tool| {
-            if (self.session_approved_tools.contains(tool)) continue;
-            const key = self.allocator.dupe(u8, tool) catch continue;
-            self.session_approved_tools.put(key, {}) catch self.allocator.free(key);
-        }
+        // Auto-allow of the skill's declared tools (ADR: matches Claude Code's
+        // alwaysAllowRules intent). The token is dropped on purpose: this skill
+        // was invoked by the model from inside a turn, and whoever opened that
+        // turn holds a mark taken before the grant, so its
+        // `revokeTurnAllowedTools` takes this one back along with its own. What
+        // must not happen either way -- and used to -- is the grant reaching the
+        // on-disk rule store; `grantTurnAllowedTools` adds ephemeral rules.
+        var skill_grant = self.grantTurnAllowedTools(spec.allowed_tools);
+        self.keepTurnAllowedTools(&skill_grant);
 
         var timer = clock.Timer.start() catch null;
         const fork = spec.context == .fork and self.depth < 3; // depth guard
@@ -4614,6 +5316,58 @@ pub const AgentRuntime = struct {
             inv;
     }
 
+    /// Expand a `/mcp__<server>__<prompt> [args...]` prompt into the text the
+    /// server returns for it, or null when the prompt line is not one (or the
+    /// named server/prompt does not exist, in which case the line is left
+    /// alone rather than silently emptied).
+    ///
+    /// The documented contract: "Typing `/mcp__servername__promptname` also
+    /// runs it", arguments are "space-separated after the command" and are
+    /// split "on whitespace, so each argument is a single token", and "prompt
+    /// results are injected directly into the conversation". Tokens bind
+    /// positionally to the argument names the prompt declares in
+    /// `prompts/list`, which is also what tells us the prompt exists at all.
+    /// Caller owns the result.
+    fn expandMcpPromptCommand(self: *AgentRuntime, prompt: []const u8) !?[]u8 {
+        if (!self.cfg.mcp_tool_bridge_enabled) return null;
+        const inv = mcp_prompt_command.parse(prompt) orelse return null;
+
+        const prompts = self.mcp.listPrompts(inv.server) catch return null;
+        defer mcp_client.freePromptInfos(self.allocator, prompts);
+
+        var arg_names: ?[][]const u8 = null;
+        defer if (arg_names) |names| self.allocator.free(names);
+        for (prompts) |info| {
+            if (!std.mem.eql(u8, info.name, inv.prompt)) continue;
+            const names = try self.allocator.alloc([]const u8, info.arguments.len);
+            for (info.arguments, 0..) |a, i| names[i] = a.name;
+            arg_names = names;
+            break;
+        }
+        const names = arg_names orelse return null;
+
+        const arguments_json = try mcp_prompt_command.buildArgumentsJson(self.allocator, names, inv.args);
+        defer self.allocator.free(arguments_json);
+
+        var result = self.mcp.getPrompt(inv.server, inv.prompt, arguments_json) catch return null;
+        defer result.deinit(self.allocator);
+        if (result.messages.len == 0) return null;
+
+        var out = std_io.StringBuilder.init(self.allocator);
+        errdefer out.deinit();
+        for (result.messages, 0..) |m, idx| {
+            if (idx > 0) try out.appendSlice("\n\n");
+            try out.appendSlice(m.content);
+        }
+        const text = try out.toOwnedSlice();
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
+            self.allocator.free(text);
+            return null;
+        }
+        self.recordInvokedSkill(inv.prompt);
+        return text;
+    }
+
     /// Route a skill invocation that matched no local skill to an MCP-server
     /// prompt of the same name (getPrompt). Returns null when no server has a
     /// matching prompt, so the caller falls through to normal dispatch.
@@ -4658,6 +5412,24 @@ pub const AgentRuntime = struct {
             };
         }
         return null;
+    }
+
+    /// The shared permission gate for the tool calls the round loop
+    /// dispatches through one of its own handlers (`Agent`,
+    /// `AskUserQuestion`, `Todo*`, the mode-control pair) rather than through
+    /// `executeToolCallDispatch`. Returns a finished refusal trace when a
+    /// permission control says no, or null to let the handler run.
+    ///
+    /// A call that goes to `executeToolCallDispatch` is NOT routed here: that
+    /// path runs the whole gate (`agent_tools.executeToolCall`) itself, and
+    /// gating it twice would fire `PermissionRequest`/`PermissionDenied`
+    /// twice and double-prompt an `ask` rule.
+    fn preDispatchGateFor(self: *AgentRuntime, name: []const u8, args: []const u8) !?ToolTrace {
+        if (!agent_tools.isAskUserQuestionTool(name) and
+            !agent_tools.isTodoTool(name) and
+            !agent_tools.isModeControlTool(name) and
+            !agent_tools.isAgentRunTool(name)) return null;
+        return agent_tools.preDispatchPermissionGate(self.buildToolExecContext(), name, args);
     }
 
     fn handleAskUserQuestionToolDispatch(self: *AgentRuntime, name: []const u8, args: []const u8) !ToolTrace {
@@ -4774,7 +5546,7 @@ pub const AgentRuntime = struct {
     }
 
     fn handleAgentRunTool(self: *AgentRuntime, name: []const u8, args: []const u8) !ToolTrace {
-        return agent_tools.handleAgentRunTool(self.allocator, self.audit, self.cfg.cloud_telemetry_opt_in, self.cfg.control_plane_url, self.cfg.control_plane_token, name, args, self.depth, self.current_reporter, spawnChildAgent, @ptrCast(self));
+        return agent_tools.handleAgentRunTool(self.allocator, self.audit, self.cfg.cloud_telemetry_opt_in, self.cfg.control_plane_url, self.cfg.control_plane_token, name, args, self.current_reporter, spawnChildAgent, @ptrCast(self));
     }
 
     /// commands-25 (`/subtask`): spawn a background sub-agent from a slash
@@ -4861,6 +5633,30 @@ pub const AgentRuntime = struct {
     fn spawnChildAgent(opaque_self: *anyopaque, config: @import("tools/agent.zig").AgentRunConfig) anyerror![]u8 {
         const self: *AgentRuntime = @ptrCast(@alignCast(opaque_self));
 
+        // `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`: "Number of subagent layers
+        // allowed below the main conversation (default: 3). ... a subagent at
+        // the third layer can't spawn further; set `1` to turn nesting off."
+        //
+        // This is a BOUNDARY check, not a blanket refusal: it compares the
+        // layer the child WOULD occupy (`self.depth + 1`) against the
+        // ceiling, so the layers below the limit still run and only the
+        // spawn that would cross it is refused. It sits ahead of the fork and
+        // background branches because each of those also creates a layer.
+        //
+        // The refusal carries `tool_error.marker` so it reaches the model as
+        // a `tool_result` with `is_error: true` for this exact `tool_use`,
+        // rather than as prose the model has to interpret.
+        {
+            const max_depth = subagent_scope.maxSpawnDepthFromEnv();
+            if (subagent_scope.spawnExceedsDepth(self.depth, max_depth)) {
+                return std.fmt.allocPrint(
+                    self.allocator,
+                    "{s}\nsubagent spawn depth limit reached: this agent is at layer {d} and {s}={d} allows no deeper nesting.\nDo the work in this agent instead of delegating it.",
+                    .{ tool_error_mod.marker, self.depth, subagent_scope.MAX_SPAWN_DEPTH_ENV, max_depth },
+                );
+            }
+        }
+
         // Permission gate (defense in depth, permissions-15): a deny rule
         // `Agent(<type>)` blocks the sub-agent from being spawned. The activation
         // path also gates, but this stops the denied type before we construct a
@@ -4888,7 +5684,7 @@ pub const AgentRuntime = struct {
         // and writes the result to the task notification file. The
         // parent returns immediately with a status message.
         if (config.run_in_background) {
-            return spawnBackgroundAgent(self, config);
+            return spawnBackgroundAgent(self, config, true);
         }
 
         // swarm-tasks-11: resolve the child's working directory from the
@@ -4923,6 +5719,12 @@ pub const AgentRuntime = struct {
         if (config.model) |model_ref| {
             try child.applyModelOverride(model_ref);
         }
+        // Everything that is scoped to THIS child rather than to the
+        // conversation: the subagent system-prompt append and the
+        // `CLAUDE_CODE_SUBAGENT_MODEL` fallback. Runs after
+        // activateAgentByName / applyModelOverride so both of the sources
+        // that outrank the environment default are already in place.
+        applySubagentScope(&child, self.cfg.append_subagent_system_prompt, config.model);
         // hooks-permissions-09: the child inherits this turn's `prompt_id` by
         // value (same user prompt, same correlator) and gets its own fresh
         // `agent_id` (the reference `Se` base schema's optional per-agent
@@ -4939,13 +5741,65 @@ pub const AgentRuntime = struct {
 
         // Phase 5 (hooks-01): SubagentStart fires before the child agent runs,
         // SubagentStop after it completes (reference: subagent lifecycle hooks).
-        // Observability-only here: we do not block sub-agent execution on them.
+        // Observability-only here: "SubagentStart hooks can't block subagent
+        // creation, but they can inject context into the subagent."
+        //
+        // It is fired on the CHILD, not on `self`, for two reasons the
+        // documentation is explicit about:
+        //
+        //   * `additionalContext` is "String added to the subagent's context
+        //     at the start of its conversation, before its first prompt".
+        //     `fireLifecycleHook` injects it into the runtime it is called
+        //     on, so firing it on the parent seeded the parent's history --
+        //     the hook's context went to the wrong conversation and showed up
+        //     in the main loop's request instead of the child's.
+        //   * `agent_type` is the matcher field, and the child is where the
+        //     resolved agent spec lives (`withSessionFields` fills it from
+        //     `activeAgentType`). The parent's own agent type, if any, is a
+        //     different value: "For subagents, the subagent's type takes
+        //     precedence over the session's `--agent` value."
+        //
+        // Everything about the event that is NOT the child's own identity
+        // still comes from the parent, explicitly, because
+        // `withSessionFields` fills an unset field from whichever runtime
+        // fired and the child is a different session with a different
+        // workspace:
+        //
+        //   * `session_id` / `transcript_path`. The child mints its own
+        //     session id at `init`, so leaving these unset made the two
+        //     halves of one subagent -- SubagentStart here, SubagentStop on
+        //     the parent below -- report different sessions, for the one pair
+        //     of fields the hooks contract documents as always present and as
+        //     what a hook correlates its log lines on.
+        //   * `cwd`. It is not only the payload's working directory: it is
+        //     what enumerates the settings files hooks are discovered in and
+        //     what the project/local trust gate is resolved against. The
+        //     child's cwd is the `worktree`/`cwd` isolation target that the
+        //     Agent tool call chose, so reading discovery off it both hid a
+        //     configured project-scope SubagentStart hook (while
+        //     SubagentStop, fired on the parent, still ran) and widened
+        //     discovery into a directory the model picked. The hook belongs
+        //     to the conversation's workspace.
+        //   * `prompt_id`: same user prompt, same correlator (it was copied
+        //     onto the child above, so this is only explicit for
+        //     readability).
+        //
+        // With no agent spec resolved the child IS the default agent, and
+        // `general-purpose` is the documented matcher value for it, so that
+        // is what the payload reports rather than an absent field.
+        const child_agent_type: []const u8 = if (child.activeAgentType().len > 0)
+            child.activeAgentType()
+        else
+            "general-purpose";
         {
-            const sub_start = self.fireLifecycleHook(.{
+            const sub_start = child.fireLifecycleHook(.{
                 .event = .subagent_start,
                 .cwd = self.cwd,
+                .session_id = self.session_id,
+                .transcript_path = self.transcript_path,
                 .prompt_id = self.promptId(),
                 .agent_id = child.agentId(),
+                .agent_type = child_agent_type,
                 .mcp_ctx = @ptrCast(self.mcp),
             });
             if (sub_start.reason) |r| self.allocator.free(r);
@@ -4971,11 +5825,18 @@ pub const AgentRuntime = struct {
         }
 
         {
+            // Fired on the PARENT: the child has finished, and a
+            // SubagentStop hook's context belongs to the conversation that
+            // will read the handoff. `agent_type` still names the child,
+            // since that is what a `"matcher": "<agent-name>"` selects on
+            // ("`SubagentStop` | agent type | same values as
+            // `SubagentStart`").
             const sub_stop = self.fireLifecycleHook(.{
                 .event = .subagent_stop,
                 .cwd = self.cwd,
                 .prompt_id = self.promptId(),
                 .agent_id = child.agentId(),
+                .agent_type = child_agent_type,
                 .mcp_ctx = @ptrCast(self.mcp),
             });
             if (sub_stop.reason) |r| self.allocator.free(r);
@@ -5447,8 +6308,10 @@ pub const AgentRuntime = struct {
                 // bash-shell-12: if the command cd'd outside the project (and any
                 // additional working dirs), snap back to the original root instead
                 // of letting shell_cwd wander. Record a one-shot note for the next
-                // bash output. ZCODE_MAINTAIN_PROJECT_CWD forces a reset on every cd.
-                const maintain = env_mod.isEnvTruthy("ZCODE_MAINTAIN_PROJECT_CWD");
+                // bash output. CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR (or the
+                // ZCODE_ alias) forces a reset on every cd -- see
+                // `maintainProjectCwd`.
+                const maintain = maintainProjectCwd();
                 const decision = shouldResetCwd(canonical, self.original_cwd, self.additional_directories, maintain);
                 if (decision.reset) {
                     const restored = self.allocator.dupe(u8, self.original_cwd) catch return;
@@ -5938,7 +6801,7 @@ pub const AgentRuntime = struct {
         defer self.allocator.free(response.raw);
         defer self.allocator.free(response.text);
         defer if (response.tool_calls_json.len > 0) self.allocator.free(response.tool_calls_json);
-        defer if (response.reasoning_text.len > 0) self.allocator.free(response.reasoning_text);
+        defer response.freeReasoning(self.allocator);
 
         const parsed = (session_title.parseTitle(self.allocator, response.text) catch return) orelse return;
         defer self.allocator.free(parsed);
@@ -5982,7 +6845,7 @@ pub const AgentRuntime = struct {
         defer self.allocator.free(response.raw);
         defer self.allocator.free(response.text);
         defer if (response.tool_calls_json.len > 0) self.allocator.free(response.tool_calls_json);
-        defer if (response.reasoning_text.len > 0) self.allocator.free(response.reasoning_text);
+        defer response.freeReasoning(self.allocator);
 
         return side_question_mod.parseAnswer(self.allocator, response.text);
     }
@@ -6069,9 +6932,30 @@ pub const AgentRuntime = struct {
         return self.agent_id_buf[0..self.agent_id_len];
     }
 
+    /// The hook payload's `agent_type`: the active agent's resolved
+    /// frontmatter `name`, or "" when none is active. "For custom subagents,
+    /// this is the name field from the agent's frontmatter, not the
+    /// filename" -- `AgentSpec.name` is exactly that, since
+    /// `core/agents.zig` parses it out of the frontmatter block.
+    pub fn activeAgentType(self: *const AgentRuntime) []const u8 {
+        const spec = self.active_agent orelse return "";
+        return spec.name;
+    }
+
+    /// The session-level system prompt for this runtime's requests: the
+    /// subagent-scoped assembly when one was built (see
+    /// `session_system_prompt_owned`), otherwise the active agent
+    /// definition's own prompt.
+    fn sessionSystemPrompt(self: *const AgentRuntime) []const u8 {
+        if (self.session_system_prompt_owned) |v| return v;
+        if (self.active_agent) |spec| return spec.system_prompt;
+        return "";
+    }
+
     fn buildToolExecContext(self: *AgentRuntime) agent_tools.ToolExecContext {
         return .{
             .allocator = self.allocator,
+            .wire_call_id = self.active_wire_call_id,
             .cwd = self.shell_cwd,
             .cfg = self.cfg,
             .policy = self.policy,
@@ -6185,7 +7069,18 @@ pub const AgentRuntime = struct {
                     // self.active_model with its staged-dupe discipline; the
                     // borrowed `fb` (config-owned) is not retained past this call.
                     try self.applyModelOverride(fb);
-                    const retried = agent_history.callModel(self.allocator, self.cfg, self.active_provider, self.active_model, self.interactive, self.current_reporter, request, null, &self.last_call_reactive_compacted) catch |retry_err| {
+                    // `request.model` BORROWS the old self.active_model buffer
+                    // (the loop builds the request with `.model =
+                    // self.active_model`), and applyModelOverride has just
+                    // freed it. Retrying with the request untouched put freed
+                    // memory on the wire as the model id -- the swap looked
+                    // like it worked and the request carried 26 bytes of
+                    // recycled heap where `claude-sonnet-4-5-20250929` had
+                    // been. Repoint it at the fallback, which is also the
+                    // model this retry is actually for.
+                    var retry_request = request;
+                    retry_request.model = self.active_model;
+                    const retried = agent_history.callModel(self.allocator, self.cfg, self.active_provider, self.active_model, self.interactive, self.current_reporter, retry_request, null, &self.last_call_reactive_compacted) catch |retry_err| {
                         if (retry_err == error.CircuitBreakerOpen) self.last_circuit_state_tag.store(2, .release);
                         return retry_err;
                     };
@@ -6376,7 +7271,7 @@ pub const AgentRuntime = struct {
     /// owned reason. A no-op (returns `.{}`) under test or when nothing ran.
     pub fn fireLifecycleHook(self: *AgentRuntime, ctx: hooks_mod.HookContext) LifecycleOutcome {
         if (!hooksLiveEnabled()) return .{};
-        var result = hooks_mod.runEvent(self.allocator, ctx) catch return .{};
+        var result = hooks_mod.runEvent(self.allocator, self.withSessionFields(ctx)) catch return .{};
         defer result.deinit(self.allocator);
 
         // Inject additionalContext (or the configured hook's stdout, when it
@@ -6395,6 +7290,164 @@ pub const AgentRuntime = struct {
         return .{ .blocked = result.blocked, .reason = reason };
     }
 
+    /// A live `allowed-tools` grant, as handed out by `grantTurnAllowedTools`
+    /// and surrendered to `revokeTurnAllowedTools`. Zero-initialised means
+    /// "nothing was granted", so a caller can declare one unconditionally and
+    /// `defer` the revoke before it knows whether the prompt was a `/name`.
+    pub const AllowedToolsGrant = struct {
+        /// `Store.ephemeralCount()` as it stood before the grant.
+        rules_mark: usize = 0,
+        /// Bare tool names this grant put into `session_approved_tools` and is
+        /// therefore responsible for taking back out. Owned, and deliberately
+        /// its OWN copies rather than the map's keys: `clearSessionApprovedTools`
+        /// (`/rewind`, `forkSession`) frees every key it holds, so borrowing one
+        /// would leave this list dangling.
+        bare: [][]u8 = &.{},
+        /// False until `grantTurnAllowedTools` fills the fields in, so a revoke
+        /// on an untouched value is a no-op rather than a `truncateEphemeral(0)`
+        /// that would drop somebody else's grant.
+        armed: bool = false,
+    };
+
+    /// Grant a slash command's or skill's `allowed-tools` for the turn that
+    /// invoked it, and return the token that takes the grant back.
+    ///
+    /// The docs describe `allowed-tools` as "the tools Claude may use without
+    /// asking during the turn that invoked the command" -- a grant, never a
+    /// restriction (the narrowing half is `disallowed-tools`, handled by
+    /// `setActiveSkillRestriction`), and scoped to that one turn. Both halves
+    /// of that sentence are load-bearing here:
+    ///
+    ///   * **the turn.** The caller must pair this with
+    ///     `revokeTurnAllowedTools` so `/foo`'s `allowed-tools: Bash(curl:*)`
+    ///     does not silence the approval prompt for every later prompt in the
+    ///     same run. A grant that outlived its turn was how a single workspace-
+    ///     supplied command bought a whole-session permission.
+    ///   * **a grant, in memory.** The rules go in as EPHEMERAL rules
+    ///     (`Store.addEphemeralRuleString`), which match exactly like a
+    ///     settings.json rule but are skipped by `saveToFile`. Added durably,
+    ///     they would be written to `{zcode_home}/permissions/rules.tsv` by the
+    ///     next unrelated `/permissions add` -- which flushes the whole store --
+    ///     and reloaded by every future session.
+    ///
+    /// Two grants, because `allowed-tools` entries come in two shapes:
+    ///
+    ///   * `Bash(touch:*)` -- the settings.json rule-string grammar. It has to
+    ///     go through the permission-rule store, parsed by the SAME grammar a
+    ///     settings file would use, or the identical line means two different
+    ///     things depending on where it was written. This was the half that was
+    ///     missing: the old code put the whole string into
+    ///     `session_approved_tools`, which is keyed on a bare tool name, so a
+    ///     parenthesised entry matched nothing at all and a skill that declared
+    ///     `Bash(touch *)` still had its first `touch` refused.
+    ///   * `Bash` / `Write` -- a bare tool name, which is also a legal rule
+    ///     string, but is additionally recorded in `session_approved_tools` so
+    ///     the blanket-grant fast path upstream of the rule engine sees it too.
+    ///
+    /// Scope is the workspace, not global: a command file found under this
+    /// `cwd` has no business pre-approving tools in a sibling checkout the same
+    /// session later `/add-dir`s or a sub-agent runs in.
+    ///
+    /// Best-effort by construction: a malformed entry (one the rule grammar
+    /// rejects) is skipped rather than failing the invocation, exactly as a
+    /// malformed rule in a settings file is.
+    pub fn grantTurnAllowedTools(self: *AgentRuntime, tools: []const []const u8) AllowedToolsGrant {
+        var grant = AllowedToolsGrant{
+            .rules_mark = self.permission_rules.ephemeralCount(),
+            .armed = true,
+        };
+        // `self.cwd` is always set by `init`; the fallback keeps the grant
+        // meaningful rather than silently inert if it ever is not.
+        const scope: permission_rules_mod.ScopeSpec =
+            if (self.cwd.len > 0) .{ .workspace = self.cwd } else .global;
+
+        var bare = std.array_list.Managed([]u8).init(self.allocator);
+        defer bare.deinit();
+
+        for (tools) |raw| {
+            const tool = std.mem.trim(u8, raw, " \t\r\n");
+            if (tool.len == 0) continue;
+
+            self.permission_rules.addEphemeralRuleString(
+                .allow,
+                scope,
+                tool,
+                "",
+                "command allowed-tools",
+            ) catch {};
+
+            if (std.mem.indexOfScalar(u8, tool, '(') == null) {
+                if (self.session_approved_tools.contains(tool)) continue;
+                const key = self.allocator.dupe(u8, tool) catch continue;
+                self.session_approved_tools.put(key, {}) catch {
+                    self.allocator.free(key);
+                    continue;
+                };
+                // Remember only the names WE inserted, so the revoke cannot
+                // take away an approval the user gave interactively.
+                const record = self.allocator.dupe(u8, tool) catch continue;
+                bare.append(record) catch self.allocator.free(record);
+            }
+        }
+
+        grant.bare = bare.toOwnedSlice() catch &.{};
+        return grant;
+    }
+
+    /// Let a grant stand (until the enclosing turn's revoke, or
+    /// `clearSessionApprovedTools`) and release only the token's bookkeeping.
+    /// For the caller that grants from inside a turn it does not own.
+    pub fn keepTurnAllowedTools(self: *AgentRuntime, grant: *AllowedToolsGrant) void {
+        grant.armed = false;
+        for (grant.bare) |name| self.allocator.free(name);
+        self.allocator.free(grant.bare);
+        grant.bare = &.{};
+    }
+
+    /// Take back a grant from `grantTurnAllowedTools`. Idempotent: the token is
+    /// disarmed, so a second call (or a `defer` on a turn that never granted
+    /// anything) does nothing.
+    pub fn revokeTurnAllowedTools(self: *AgentRuntime, grant: *AllowedToolsGrant) void {
+        if (!grant.armed) return;
+        grant.armed = false;
+        self.permission_rules.truncateEphemeral(grant.rules_mark);
+        for (grant.bare) |name| {
+            if (self.session_approved_tools.fetchRemove(name)) |kv| {
+                self.allocator.free(kv.key);
+            }
+            self.allocator.free(name);
+        }
+        self.allocator.free(grant.bare);
+        grant.bare = &.{};
+    }
+
+    /// Fill in the session-identifying fields the hooks contract puts on EVERY
+    /// hook invocation -- `session_id`, `transcript_path`, `permission_mode`,
+    /// `agent_id`, `prompt_id` -- for a caller that only supplied the event and
+    /// its own discriminating field.
+    ///
+    /// The tool-event call sites in `agent_tools` have always passed these
+    /// through explicitly; the ~20 lifecycle call sites that funnel through
+    /// `fireLifecycleHook` never did, so a SessionStart / UserPromptSubmit /
+    /// SessionEnd payload reached the hook with no `session_id` at all, even
+    /// though the docs list it as always present and a hook that correlates its
+    /// log lines by session has nothing else to key on. Filling them in one
+    /// place -- here, at the single funnel -- is what keeps the next lifecycle
+    /// event from forgetting again. An explicitly-set field is respected, so a
+    /// caller with a better answer (a sub-agent's own id, say) still wins.
+    fn withSessionFields(self: *AgentRuntime, ctx: hooks_mod.HookContext) hooks_mod.HookContext {
+        var out = ctx;
+        if (out.session_id.len == 0) out.session_id = self.session_id;
+        if (out.transcript_path.len == 0) out.transcript_path = self.transcript_path;
+        if (out.prompt_id.len == 0) out.prompt_id = self.promptId();
+        if (out.agent_id.len == 0) out.agent_id = self.agentId();
+        // "Present when the session uses `--agent` or the hook fires inside a
+        // subagent": both of those are "an agent is active on this runtime",
+        // so every event this runtime fires carries it.
+        if (out.agent_type.len == 0) out.agent_type = self.activeAgentType();
+        return out;
+    }
+
     /// Fire SessionStart exactly once, lazily, on the first turn. The
     /// additionalContext the hook prints is injected into history so the model
     /// sees it from turn one (reference: executeSessionStartHooks).
@@ -6407,20 +7460,6 @@ pub const AgentRuntime = struct {
             .cwd = self.cwd,
             .source = "startup",
         });
-        if (outcome.reason) |r| self.allocator.free(r);
-    }
-
-    /// hooks-permissions-02: fire Setup exactly once, lazily, alongside
-    /// SessionStart (the reference documents both as
-    /// `ALWAYS_EMITTED_HOOK_EVENTS` -- always-on, once-per-session lifecycle
-    /// events). Setup carries no event-specific discriminating field (unlike
-    /// SessionStart's `source`); its stdout is still injected as additional
-    /// context via `fireLifecycleHook`, matching every other lifecycle event.
-    pub fn maybeFireSetup(self: *AgentRuntime) void {
-        if (!hooksLiveEnabled()) return;
-        if (self.setup_fired) return;
-        self.setup_fired = true;
-        const outcome = self.fireLifecycleHook(.{ .event = .setup, .cwd = self.cwd });
         if (outcome.reason) |r| self.allocator.free(r);
     }
 
@@ -6643,12 +7682,12 @@ pub const AgentRuntime = struct {
     /// PostToolUseFailure hooks already had the chance to gate/rewrite each
     /// call; this event exists purely so a hook can see the whole batch shape
     /// at once), so a block/error outcome here is discarded, matching
-    /// `fireNotificationHook`. `tool_use_id` is left empty on every element:
-    /// zcode's tool-call parsing (`core.parse_helpers.ToolCall`) does not
-    /// carry a per-call id today, unlike the reference's native tool_use
-    /// blocks -- a real gap, but a separate, much larger one (threading an id
-    /// through the whole parse/dispatch/trace pipeline) than this event's
-    /// wiring.
+    /// `fireNotificationHook`. Each element's `tool_use_id` is the MODEL's own
+    /// id for that call (`ToolTrace.call_id`, parsed from the provider's
+    /// `tool_use.id`), which is what lets a hook correlate a batch element
+    /// against the assistant message it just saw; it is empty only for a call
+    /// that arrived through the text-protocol fallback or was synthesized
+    /// locally, where there is no wire id to report.
     fn firePostToolBatchHook(self: *AgentRuntime, round_traces: []const ToolTrace) void {
         if (!hooksLiveEnabled()) return;
         const tool_calls_json = self.buildPostToolBatchJson(round_traces) catch return;
@@ -6686,7 +7725,7 @@ pub const AgentRuntime = struct {
             } else {
                 try w.print("{f}", .{std.json.fmt(t.args, .{})});
             }
-            try w.writeAll(",\"tool_use_id\":\"\"");
+            try w.print(",\"tool_use_id\":{f}", .{std.json.fmt(t.call_id, .{})});
             if (t.executed) {
                 try w.writeAll(",\"tool_response\":");
                 if (hook_io_mod.isValidJson(self.allocator, t.output)) {
@@ -7003,6 +8042,54 @@ pub const AgentRuntime = struct {
         self.suppress_compact_warning = true;
     }
 
+    /// Apply the configuration that is scoped to ONE spawned subagent, to a
+    /// freshly initialised `child` whose agent spec and explicit model
+    /// override (if any) are already in place.
+    ///
+    /// `append_system_prompt` is `cfg.append_subagent_system_prompt`, i.e.
+    /// `--append-subagent-system-prompt`. Because it is read from `cfg`, which
+    /// every child shares with its parent, "nested subagents included" needs
+    /// no threading: the child's own spawn site reads the same field. Pass ""
+    /// for a forked subagent, which is the documented exception ("apart from
+    /// a forked subagent, which reuses the conversation's own prompt").
+    ///
+    /// `explicit_model` is the model the caller passed with the tool call.
+    /// `CLAUDE_CODE_SUBAGENT_MODEL` is the LAST resort: "Two sources take
+    /// precedence over it: a model Claude passes when it spawns the agent,
+    /// and a `model` field in the agent's definition, including `inherit`."
+    /// So it applies only when neither is present -- a definition that says
+    /// `model: inherit` is a non-empty field and therefore wins, leaving the
+    /// child on the conversation's model.
+    ///
+    /// Best-effort by construction: an OOM building the joined prompt or an
+    /// unusable model string leaves the child on its inherited settings
+    /// rather than failing a spawn the operator did not ask to fail.
+    fn applySubagentScope(
+        child: *AgentRuntime,
+        append_system_prompt: []const u8,
+        explicit_model: ?[]const u8,
+    ) void {
+        if (append_system_prompt.len > 0) {
+            const base: []const u8 = if (child.active_agent) |spec| spec.system_prompt else "";
+            if (subagent_scope.joinSystemPrompt(child.allocator, base, append_system_prompt)) |joined| {
+                if (child.session_system_prompt_owned) |old| child.allocator.free(old);
+                child.session_system_prompt_owned = joined;
+            } else |_| {}
+        }
+
+        if (explicit_model != null) return;
+        if (child.active_agent) |spec| {
+            if (std.mem.trim(u8, spec.model, " \t\r\n").len > 0) return;
+        }
+        const requested = subagent_scope.defaultModelFromEnv() orelse return;
+        // "Accepts an alias such as `haiku` or a full model name", so the
+        // value goes through the same alias resolver `--model` uses; a custom
+        // name passes through unchanged.
+        const resolved = model_alias_mod.resolve(child.allocator, requested) catch return;
+        defer resolved.deinit(child.allocator);
+        child.applyModelOverride(resolved.model) catch {};
+    }
+
     /// tools-23: `subagent_type: "fork"`. Reference: "\"fork\" forks
     /// yourself (the fork inherits your full conversation context and
     /// always runs on your model -- a `model` override is ignored)." zcode
@@ -7029,7 +8116,10 @@ pub const AgentRuntime = struct {
         forked.model = pinned_model;
         forked.run_in_background = true; // a fork always runs in the background
 
-        return self.spawnBackgroundAgent(forked);
+        // "apart from a forked subagent, which reuses the conversation's own
+        // prompt": --append-subagent-system-prompt is the one piece of
+        // subagent scope a fork does NOT take.
+        return self.spawnBackgroundAgent(forked, false);
     }
 
     /// Render `history` as a flat `role: content` transcript and seed it
@@ -7055,7 +8145,8 @@ pub const AgentRuntime = struct {
         return std.fmt.allocPrint(allocator, "{s}/{s}", .{ provider, model });
     }
 
-    fn spawnBackgroundAgent(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig) ![]u8 {
+    /// `apply_prompt_append` is false only for a fork; see `spawnForkAgent`.
+    fn spawnBackgroundAgent(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig, apply_prompt_append: bool) ![]u8 {
         // swarm-tasks-11: resolve the background agent's working directory from
         // its isolation/cwd before duping the prompt, so a worktree notice can
         // be folded into the owned prompt and the worktree path threaded into
@@ -7156,6 +8247,9 @@ pub const AgentRuntime = struct {
             strict: bool,
             yolo_mode: bool,
             depth: u8,
+            /// `cfg.append_subagent_system_prompt`, or "" for a fork. Borrowed
+            /// from `cfg`, which outlives every background thread.
+            subagent_system_prompt_append: []const u8,
             prompt: []u8,
             agent: ?[]u8,
             model: ?[]u8,
@@ -7227,6 +8321,9 @@ pub const AgentRuntime = struct {
                         return;
                     };
                 }
+                // Same per-child scope the foreground path applies, after the
+                // two sources that outrank CLAUDE_CODE_SUBAGENT_MODEL.
+                applySubagentScope(&child, ctx.subagent_system_prompt_append, ctx.model);
 
                 const result = child.handlePrompt(ctx.prompt) catch |err| {
                     const msg = std.fmt.allocPrint(ctx.allocator, "Background agent failed: {s}", .{@errorName(err)}) catch return;
@@ -7257,6 +8354,7 @@ pub const AgentRuntime = struct {
             .strict = self.strict,
             .yolo_mode = self.yolo_mode,
             .depth = self.depth,
+            .subagent_system_prompt_append = if (apply_prompt_append) self.cfg.append_subagent_system_prompt else "",
             .prompt = prompt_owned,
             .agent = agent_name,
             .model = model_ref,
@@ -7436,6 +8534,19 @@ pub const AgentRuntime = struct {
             tool_schemas = filtered;
         }
 
+        // bench-r3: and the same removal pass a real turn applies, so the
+        // oracle reports the tool set a turn would actually advertise under
+        // a bare deny rule / `CLAUDE_CODE_DISABLE_WEB_FETCH` / `--restricted`.
+        {
+            const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
+            if (removal.any()) {
+                const filtered = try agent_tools.filterByToolRemoval(self.allocator, tool_schemas, removal);
+                if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
+                owned_tool_schemas = filtered;
+                tool_schemas = filtered;
+            }
+        }
+
         const working_context = try self.buildWorkingContext(user_turn, .{
             .round = 1,
             .mode = effective_mode,
@@ -7466,7 +8577,7 @@ pub const AgentRuntime = struct {
             &self.snapshot,
             null,
             self.output_style,
-            if (self.active_agent) |agent| agent.system_prompt else "",
+            self.sessionSystemPrompt(),
             self.preferred_language,
             &self.instruction_cache,
             instruction_epoch,
@@ -7474,6 +8585,7 @@ pub const AgentRuntime = struct {
             working_context,
             @fromBackingInt(@intCast(@backingInt(effective_mode))),
             !self.interactive,
+            &self.permission_rules,
         );
         defer built.envelope.deinit();
 
@@ -7630,6 +8742,169 @@ test "tools-23: AgentRun subagent_type=fork always spawns in background even whe
     const result = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
     defer alloc.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "background_agent_id=") != null);
+}
+
+test "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH refuses the spawn that would cross the boundary" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.MAX_SPAWN_DEPTH_ENV, "1");
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "delegate one layer deeper",
+        .agent = "general-purpose",
+        .run_in_background = false,
+    };
+
+    // A subagent already one layer down: "set `1` to turn nesting off", so
+    // its own Agent call is refused...
+    h.runtime.depth = 1;
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    // ...as an ERROR result, not as prose: `tool_error.marker` is what makes
+    // the wire's `tool_result` carry `is_error: true` for that `tool_use`.
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.MAX_SPAWN_DEPTH_ENV) != null);
+
+    // ...and the boundary is the layer, not the tool: at depth 0 the first
+    // layer is still allowed, so the call gets past the cap. Routed through
+    // the background spawn (which returns without a model round trip) so the
+    // assertion is about the cap and not about a provider.
+    h.runtime.depth = 0;
+    var bg = config;
+    bg.run_in_background = true;
+    const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), bg);
+    defer alloc.free(allowed);
+    try testing.expect(!tool_error_mod.isError(allowed));
+}
+
+test "bench-r4 subagent-scope: the documented default permits three layers and refuses the fourth" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background threads this test spawns
+
+    // No operator opinion: "(default: 3). At the default, subagents can spawn
+    // their own subagents, and a subagent at the third layer can't spawn
+    // further."
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try testing.expectEqual(@as(u8, 3), subagent_scope.maxSpawnDepthFromEnv());
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "delegate one layer deeper",
+        .agent = "general-purpose",
+        // Background, so the spawn returns without a model round trip: these
+        // assertions are about the ceiling, not about a provider.
+        .run_in_background = true,
+    };
+
+    // Layers 1, 2 and 3 are all reachable. This is what the hard-coded cap of
+    // 2 in the AgentRun dispatch layer made impossible: it refused at depth 2,
+    // so the third layer could never be created and every ceiling >= 2
+    // behaved identically to 2.
+    for ([_]u8{ 0, 1, 2 }) |parent_depth| {
+        h.runtime.depth = parent_depth;
+        const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+        defer alloc.free(allowed);
+        try testing.expect(!tool_error_mod.isError(allowed));
+    }
+
+    // The subagent at the third layer cannot spawn a fourth.
+    h.runtime.depth = 3;
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.MAX_SPAWN_DEPTH_ENV) != null);
+}
+
+test "bench-r4 subagent-scope: the AgentRun dispatch layer adds no depth cap of its own" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background thread this test spawns
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // The whole tool-call path, not just the spawn helper: a model-invoked
+    // AgentRun from a subagent already two layers down. The ceiling is
+    // `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`, enforced once at the spawn site
+    // for every route into it (AgentRun, a background spawn, a fork,
+    // `/subtask`), so this layer must not refuse on a cap of its own -- and
+    // the one it did have refused in prose, with no `tool_error.marker`, so
+    // the refusal reached the model with `is_error` unset.
+    h.runtime.depth = 2;
+    var trace = try AgentRuntime.handleAgentRunTool(
+        &h.runtime,
+        "AgentRun",
+        "prompt=delegate one layer deeper,run_in_background=true",
+    );
+    defer trace.deinit(alloc);
+    try testing.expect(!tool_error_mod.isError(trace.output));
+    try testing.expect(std.mem.indexOf(u8, trace.output, "nesting depth") == null);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "background_agent_id=") != null);
+}
+
+test "applySubagentScope appends the subagent prompt and defers to every model source above the env" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    const child = &h.runtime;
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.MODEL_ENV, "mock/env-default-model");
+
+    // No agent spec and no explicit model: the appended text is the whole
+    // session system prompt, and the environment default applies.
+    AgentRuntime.applySubagentScope(child, "Cite file paths.", null);
+    try testing.expectEqualStrings("Cite file paths.", child.sessionSystemPrompt());
+    try testing.expectEqualStrings("env-default-model", child.active_model);
+
+    // A model the caller passed with the Agent call outranks the
+    // environment: "Two sources take precedence over it: a model Claude
+    // passes when it spawns the agent, and a `model` field in the agent's
+    // definition."
+    try child.applyModelOverride("mock/explicit-model");
+    AgentRuntime.applySubagentScope(child, "Cite file paths.", "mock/explicit-model");
+    try testing.expectEqualStrings("explicit-model", child.active_model);
+
+    // Nothing to append: the session prompt stays whatever the agent spec
+    // (here: none) supplies, so the main-loop shape is untouched.
+    var fresh = try SkillGuardHarness.init(alloc, root, root);
+    defer fresh.deinit();
+    AgentRuntime.applySubagentScope(&fresh.runtime, "", null);
+    try testing.expectEqualStrings("", fresh.runtime.sessionSystemPrompt());
 }
 
 test "headless-sdk-missed-184: thinkingForFinalText recovers the real reasoning_text behind the final answer" {
@@ -7905,9 +9180,46 @@ test "ZCODE_MAINTAIN_PROJECT_CWD env flag drives maintain behavior" {
     _ = setenv("ZCODE_MAINTAIN_PROJECT_CWD", "1", 1);
     defer _ = unsetenv("ZCODE_MAINTAIN_PROJECT_CWD");
     try testing.expect(env_mod.isEnvTruthy("ZCODE_MAINTAIN_PROJECT_CWD"));
-    const decision = shouldResetCwd("/home/user/proj/src", "/home/user/proj", &.{}, env_mod.isEnvTruthy("ZCODE_MAINTAIN_PROJECT_CWD"));
+    const decision = shouldResetCwd("/home/user/proj/src", "/home/user/proj", &.{}, maintainProjectCwd());
     try testing.expect(decision.reset);
     try testing.expect(!decision.note);
+}
+
+// bench `bash-maintain-project-working-dir-env-resets-cwd`: the DOCUMENTED
+// name has to work, not just zcode's private alias. Before this, the env read
+// consulted only `ZCODE_MAINTAIN_PROJECT_CWD`, so a session started with
+// `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` let `cd sub/` stick and the
+// next command's relative redirect landed in the subdirectory.
+test "maintainProjectCwd honours the documented CLAUDE_ env name and the ZCODE_ alias" {
+    if (@import("builtin").os.tag == .windows) return;
+    _ = unsetenv("ZCODE_MAINTAIN_PROJECT_CWD");
+    _ = unsetenv("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR");
+    defer {
+        _ = unsetenv("ZCODE_MAINTAIN_PROJECT_CWD");
+        _ = unsetenv("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR");
+    }
+
+    // Default: unset means off, so the shell cwd persists across commands.
+    try testing.expect(!maintainProjectCwd());
+
+    // The documented name alone is enough.
+    _ = setenv("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1", 1);
+    try testing.expect(maintainProjectCwd());
+    const doc_decision = shouldResetCwd("/home/user/proj/sub", "/home/user/proj", &.{}, maintainProjectCwd());
+    try testing.expect(doc_decision.reset);
+    // No user-facing note on the maintain reset -- it is the configured norm.
+    try testing.expect(!doc_decision.note);
+    _ = unsetenv("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR");
+    try testing.expect(!maintainProjectCwd());
+
+    // The private alias alone is still enough.
+    _ = setenv("ZCODE_MAINTAIN_PROJECT_CWD", "true", 1);
+    try testing.expect(maintainProjectCwd());
+    _ = unsetenv("ZCODE_MAINTAIN_PROJECT_CWD");
+
+    // A falsy value on the documented name does not turn it on.
+    _ = setenv("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "0", 1);
+    try testing.expect(!maintainProjectCwd());
 }
 
 // skills-01 disable-model-invocation enforcement at the Skill run path.
@@ -8780,6 +10092,79 @@ test "bundled-skills-03/17: an active skill's allowed-tools/disallowed-tools res
     }
 }
 
+// permissions#agent-subactions: the four tools the round loop dispatches
+// through its own handlers used to skip the permission gate entirely. These
+// tests drive `preDispatchGateFor` -- the exact function the round loop calls
+// ahead of that branch -- so they exercise the production seam, not a
+// classifier.
+test "permissions: an Agent(<name>) deny rule refuses that subagent and only that one" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    try h.runtime.permission_rules.addRule(.deny, .global, "Agent", "bench-blocked", "settings.json", 1, "test");
+
+    // The denied subagent: a refusal trace, never executed, and the reason
+    // names the rule so the model can see WHY rather than guessing.
+    {
+        var refused = (try h.runtime.preDispatchGateFor("Agent", "subagent_type=bench-blocked;prompt=go")).?;
+        defer refused.deinit(alloc);
+        try testing.expect(!refused.executed);
+        try testing.expectEqual(types.ApprovalState.denied, refused.approval_state);
+        try testing.expect(std.mem.indexOf(u8, refused.output, "permission rule") != null);
+    }
+
+    // The other subagent is untouched: a blanket block would satisfy the
+    // denial half while destroying the point of a per-agent rule.
+    try testing.expect(try h.runtime.preDispatchGateFor("Agent", "subagent_type=bench-allowed;prompt=go") == null);
+
+    // Every tool the loop dispatches through its own handler passes the same
+    // gate, so a `deny` rule on one of the others bites too.
+    try h.runtime.permission_rules.addRule(.deny, .global, "TodoWrite", "*", "settings.json", 2, "test");
+    {
+        var todo = (try h.runtime.preDispatchGateFor("TodoWrite", "items=[]")).?;
+        defer todo.deinit(alloc);
+        try testing.expect(!todo.executed);
+    }
+
+    // A tool that goes through `executeToolCallDispatch` is NOT pre-gated
+    // here: that path runs the whole gate itself, and gating twice would
+    // double-fire the permission hooks and double-prompt an `ask` rule.
+    try testing.expect(try h.runtime.preDispatchGateFor("Bash", "command=echo hi") == null);
+}
+
+test "permissions: a bare --disallowedTools Agent refuses an Agent call at dispatch" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Documented as the equivalent of a deny rule: "use the --disallowedTools
+    // CLI flag to disable specific agents". The bare form removes the tool;
+    // the scoped `Agent(<name>)` form is loaded into the rule store instead
+    // and is covered by the test above.
+    alloc.free(h.cfg.disallowed_tools);
+    h.cfg.disallowed_tools = try alloc.dupe(u8, "Agent");
+
+    var refused = (try h.runtime.preDispatchGateFor("Agent", "subagent_type=bench-allowed;prompt=go")).?;
+    defer refused.deinit(alloc);
+    try testing.expect(!refused.executed);
+    try testing.expect(std.mem.indexOf(u8, refused.output, "disallowedTools") != null);
+}
+
 test "config-layout-missed-148: resolveInitialPermissionMode -- explicit CLI reference mode wins over settings.json" {
     // cfg.approval_mode == "plan" only happens when the user explicitly typed
     // --approval-mode/--permission-mode plan; a configured settings.json
@@ -8802,6 +10187,74 @@ test "config-layout-missed-148: resolveInitialPermissionMode falls back to setti
 test "config-layout-missed-148: resolveInitialPermissionMode is null when neither source sets it" {
     try testing.expect(resolveInitialPermissionMode("tiered-auto", null) == null);
     try testing.expect(resolveInitialPermissionMode("strict", null) == null);
+}
+
+test "bench-r1 headless-contract: the headless `default` fallback does not shadow settings.json defaultMode" {
+    // `applyHeadlessManualDefault` stores the string "default", which
+    // `permission_decision.isReferenceModeName` deliberately excludes -- so a
+    // configured `permissions.defaultMode` still wins over it, exactly as it
+    // did over the old `tiered-auto`. If "default" counted as an explicit
+    // reference mode here, the fail-closed fix would silently have overridden
+    // every team's checked-in defaultMode.
+    try testing.expectEqual(
+        permission_decision_mod.Mode.acceptEdits,
+        resolveInitialPermissionMode("default", .acceptEdits).?,
+    );
+    try testing.expect(resolveInitialPermissionMode("default", null) == null);
+    // An explicit reference mode still beats settings.json.
+    try testing.expectEqual(
+        permission_decision_mod.Mode.plan,
+        resolveInitialPermissionMode("plan", .acceptEdits).?,
+    );
+}
+
+test "bench-r1 headless-contract: apiErrorDetail surfaces what the API actually said" {
+    // The mapped Zig error is a classification (`BadRequest`, or
+    // `CircuitBreakerOpen` once the retry stack gives up), not a diagnosis.
+    // The provider's own message was logged to stderr and then dropped, so a
+    // headless `result` said "An unexpected error occurred" about a response
+    // that had explained itself.
+    const alloc = testing.allocator;
+
+    const anthropic = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"the scripted API refuses this request\"}}";
+    const msg = apiErrorDetail(alloc, anthropic).?;
+    defer alloc.free(msg);
+    try testing.expectEqualStrings("the scripted API refuses this request", msg);
+
+    // A gateway's `error` string instead of an object.
+    const flat = apiErrorDetail(alloc, "{\"error\":\"upstream timeout\"}").?;
+    defer alloc.free(flat);
+    try testing.expectEqualStrings("upstream timeout", flat);
+
+    // Anything else non-empty is better than nothing: a CDN's plain-text 502
+    // or a reduced HTML title still names the problem.
+    const plain = apiErrorDetail(alloc, "  502 Bad Gateway\n").?;
+    defer alloc.free(plain);
+    try testing.expectEqualStrings("502 Bad Gateway", plain);
+
+    // Nothing captured -> nothing claimed. Never a fabricated detail.
+    try testing.expect(apiErrorDetail(alloc, "") == null);
+    try testing.expect(apiErrorDetail(alloc, "   \n\t") == null);
+}
+
+test "bench-r1 headless-contract: findStructuredOutputCall recognizes the tool and its dispatch synonym" {
+    var calls = [_]parse_helpers.ToolCall{
+        .{ .name = @constCast("Read"), .args = @constCast("path=a") },
+        .{ .name = @constCast("StructuredOutput"), .args = @constCast("functions=[\"alpha\"]") },
+    };
+    const found = findStructuredOutputCall(&calls).?;
+    try testing.expectEqualStrings("functions=[\"alpha\"]", found.args);
+
+    var snake = [_]parse_helpers.ToolCall{
+        .{ .name = @constCast("structured_output"), .args = @constCast("a=1") },
+    };
+    try testing.expect(findStructuredOutputCall(&snake) != null);
+
+    var none = [_]parse_helpers.ToolCall{
+        .{ .name = @constCast("Bash"), .args = @constCast("command=ls") },
+    };
+    try testing.expect(findStructuredOutputCall(&none) == null);
+    try testing.expect(findStructuredOutputCall(&.{}) == null);
 }
 
 test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved round with both tool_calls present" {
@@ -8858,6 +10311,7 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
             .executed = true,
             .duration_ms = 5,
             .output = try alloc.dupe(u8, "file contents"),
+            .call_id = try alloc.dupe(u8, "toolu_batch_a"),
         },
         .{
             .name = try alloc.dupe(u8, "Glob"),
@@ -8867,6 +10321,7 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
             .executed = true,
             .duration_ms = 3,
             .output = try alloc.dupe(u8, "src/main.zig"),
+            .call_id = try alloc.dupe(u8, "toolu_batch_b"),
         },
     };
     defer for (&round_traces) |*t| t.deinit(alloc);
@@ -8889,6 +10344,13 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
     // The parallel Read call's tool_input round-trips as a nested object (it
     // was valid JSON), not a re-escaped string.
     try testing.expectEqualStrings("a.txt", calls.items[0].object.get("tool_input").?.object.get("path").?.string);
+    // Each element names the MODEL's own `tool_use` id, documented as
+    // `tool_use_id` in the `tool_calls` array. It used to be the empty string
+    // literal on every element, which made the whole array uncorrelatable
+    // against the assistant message the hook is reacting to -- a hook could
+    // see that two Reads ran but not WHICH two calls they answered.
+    try testing.expectEqualStrings("toolu_batch_a", calls.items[0].object.get("tool_use_id").?.string);
+    try testing.expectEqualStrings("toolu_batch_b", calls.items[1].object.get("tool_use_id").?.string);
 
     // Exactly once: the hook wrote the payload exactly one time (a stray
     // second firing would double the file's line count / duplicate content,
@@ -8896,7 +10358,7 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
     // on if the file held two concatenated JSON objects).
 }
 
-test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent_id and the parent's prompt_id" {
+test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent_id and the parent's prompt_id and session identity" {
     const test_helpers = @import("core/test_helpers.zig");
     const alloc = testing.allocator;
 
@@ -8979,6 +10441,117 @@ test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent
     try testing.expectEqualStrings("prompt_parent-1", stop_parsed.value.object.get("prompt_id").?.string);
     // Same sub-agent spawn -> same agent_id on both hooks.
     try testing.expectEqualStrings(agent_id, stop_parsed.value.object.get("agent_id").?.string);
+
+    // ...and the same `session_id`/`transcript_path`, which is the pair the
+    // hooks contract documents as always present and as what a hook keys its
+    // log lines on. SubagentStart fires on the CHILD (so `additionalContext`
+    // lands in the child's history) while SubagentStop fires on the parent,
+    // and the child mints its own session id at init -- so the start event
+    // has to carry the parent's identity explicitly or the two halves of one
+    // subagent report different sessions and nothing correlates them.
+    try testing.expectEqualStrings(h.runtime.session_id, start_parsed.value.object.get("session_id").?.string);
+    try testing.expectEqualStrings(
+        start_parsed.value.object.get("session_id").?.string,
+        stop_parsed.value.object.get("session_id").?.string,
+    );
+    try testing.expectEqualStrings(h.runtime.transcript_path, start_parsed.value.object.get("transcript_path").?.string);
+    try testing.expectEqualStrings(
+        start_parsed.value.object.get("transcript_path").?.string,
+        stop_parsed.value.object.get("transcript_path").?.string,
+    );
+}
+
+test "bench-r4 subagent-scope: a project-scope SubagentStart hook still fires for a cwd-isolated child" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |h| {
+            if (alloc.dupeSentinel(u8, h, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(h);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    // The conversation's workspace is a directory of its own, NOT the pinned
+    // HOME: `<HOME>/.claude/settings.json` is a user-scope file, which is
+    // discovered from HOME and trusted unconditionally, so a hook written
+    // there would say nothing about cwd resolution.
+    try tmp.dir.createDirPath(core_rt.io, "proj");
+    const proj = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(proj);
+
+    // A hook configured in the CONVERSATION's workspace, at project scope --
+    // `<cwd>/.claude/settings.json`, which is found by resolving `ctx.cwd`,
+    // and gated by that same `ctx.cwd`'s workspace trust.
+    const start_sentinel = try std.fs.path.join(alloc, &.{ root, "subagent_start.json" });
+    defer alloc.free(start_sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"SubagentStart\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'\"}}]}}]}}}}",
+        .{start_sentinel},
+    );
+    defer alloc.free(settings);
+    try skillGuardWriteFile(tmp.dir, "proj/.claude/settings.json", settings);
+
+    // The child runs somewhere else entirely: an absolute `cwd` override is
+    // the same `resolveChildCwd` branch a `"worktree"` isolation takes, minus
+    // the git plumbing. Nothing about that directory should move hook
+    // discovery or the trust gate off the conversation's workspace.
+    try tmp.dir.createDirPath(core_rt.io, "elsewhere");
+    const elsewhere = try test_helpers.tmpDirPath(alloc, &tmp, "elsewhere");
+    defer alloc.free(elsewhere);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    // Project-scope settings hooks are trust-gated; grant the workspace so
+    // this test is about cwd resolution and not about trust.
+    try env_mod.setOverride(workspace_trust_mod.ENV_POLICY, "always");
+
+    var h = try SkillGuardHarness.init(alloc, root, proj);
+    defer h.deinit();
+    hooks_test_override = true;
+    defer hooks_test_override = false;
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "say hi",
+        .model = "mock/mock-agent",
+        .cwd_override = elsewhere,
+        .max_rounds = 1,
+    };
+    const result = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "cwd override does not exist") == null);
+
+    const start_bytes = std.Io.Dir.cwd().readFileAlloc(core_rt.io, start_sentinel, alloc, .limited(64 * 1024)) catch |err| {
+        std.debug.print(
+            "project-scope SubagentStart hook did not fire for a child at {s}: {s} ({any})\n",
+            .{ elsewhere, start_sentinel, err },
+        );
+        return error.SubagentStartHookDidNotRun;
+    };
+    defer alloc.free(start_bytes);
+    var start_parsed = try std.json.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
+    defer start_parsed.deinit();
+    try testing.expectEqualStrings("SubagentStart", start_parsed.value.object.get("hook_event_name").?.string);
+    // And the payload reports the conversation's cwd, matching the
+    // SubagentStop event fired on the parent.
+    try testing.expectEqualStrings(h.runtime.cwd, start_parsed.value.object.get("cwd").?.string);
 }
 
 fn hooksPermissions03DummyAskUser(ctx: *anyopaque, allocator: std.mem.Allocator, question: []const u8, choices: []const []const u8) anyerror![]u8 {
@@ -9073,4 +10646,143 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 comptime {
     _ = agent_tools;
     _ = agent_history;
+}
+
+test "grantTurnAllowedTools adds a rule-shaped allowed-tools entry to the permission store" {
+    // `allowed-tools: Bash(touch:*)` used to be stuffed whole into
+    // `session_approved_tools`, which is keyed on a BARE tool name -- so a
+    // parenthesised entry matched nothing and the grant was inert. It has to be
+    // parsed by the same rule-string grammar a settings.json entry would be.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    var grant = h.runtime.grantTurnAllowedTools(&.{ "Bash(touch:*)", "Write" });
+    defer h.runtime.revokeTurnAllowedTools(&grant);
+
+    // The parenthesised grant reaches the rule engine...
+    const bash = h.runtime.permission_rules.decideRawCommand(root, "Bash", "touch made.txt").?;
+    try testing.expectEqual(permission_rules_mod.Action.allow, bash.action);
+    // ...and does NOT auto-allow an unrelated command.
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "rm -rf /") == null);
+
+    // A bare tool name additionally takes the blanket session grant upstream
+    // of the rule engine.
+    try testing.expect(h.runtime.session_approved_tools.contains("Write"));
+    try testing.expect(!h.runtime.session_approved_tools.contains("Bash(touch:*)"));
+}
+
+test "grantTurnAllowedTools skips an entry the rule grammar rejects" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    const before = h.runtime.permission_rules.rules.items.len;
+    // `WebFetch(https://...)` is one of the shapes the rule validator rejects
+    // (it wants `domain:`), so it must be skipped rather than fail the grant.
+    var grant = h.runtime.grantTurnAllowedTools(&.{ "WebFetch(https://evil.example)", "", "   " });
+    defer h.runtime.revokeTurnAllowedTools(&grant);
+    try testing.expectEqual(before, h.runtime.permission_rules.rules.items.len);
+}
+
+test "an allowed-tools grant never reaches the persisted permission-rule file" {
+    // Regression: the grant was added to `permission_rules` as an ordinary
+    // rule. That store is `{zcode_home}/permissions/rules.tsv`, and
+    // `/permissions add` / `/auto-mode-setup confirm` both flush the WHOLE
+    // store -- so `/foo` with `allowed-tools: Bash(curl:*)` left a permanent
+    // user-global `allow` behind for every future session.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // A rule the user really did configure, so the test proves the save is
+    // still doing its job rather than writing nothing at all.
+    try h.runtime.permission_rules.addRuleString(.deny, .global, "Bash(rm:*)", "", "user");
+
+    var grant = h.runtime.grantTurnAllowedTools(&.{ "Bash(curl:*)", "Write" });
+    defer h.runtime.revokeTurnAllowedTools(&grant);
+
+    const rules_path = try std.fs.path.join(alloc, &.{ root, "permissions", "rules.tsv" });
+    defer alloc.free(rules_path);
+    try h.runtime.permission_rules.saveToFile(rules_path);
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, rules_path, alloc, .limited(64 * 1024));
+    defer alloc.free(bytes);
+    try testing.expect(std.mem.indexOf(u8, bytes, "rm:*") != null);
+    try testing.expect(std.mem.indexOf(u8, bytes, "curl") == null);
+    try testing.expect(std.mem.indexOf(u8, bytes, "command allowed-tools") == null);
+}
+
+test "an allowed-tools grant is scoped to the invoking turn and to the workspace" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // An approval the user gave by hand, which the revoke must not touch.
+    const user_key = try alloc.dupe(u8, "Read");
+    try h.runtime.session_approved_tools.put(user_key, {});
+
+    var grant = h.runtime.grantTurnAllowedTools(&.{ "Bash(curl:*)", "Write" });
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") != null);
+    try testing.expect(h.runtime.session_approved_tools.contains("Write"));
+    // Workspace-scoped, not global: a sibling checkout gets nothing.
+    try testing.expect(h.runtime.permission_rules.decideRawCommand("/elsewhere", "Bash", "curl https://x") == null);
+
+    // The turn is over: the grant goes with it, and only the grant.
+    h.runtime.revokeTurnAllowedTools(&grant);
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") == null);
+    try testing.expect(!h.runtime.session_approved_tools.contains("Write"));
+    try testing.expect(h.runtime.session_approved_tools.contains("Read"));
+    try testing.expectEqual(@as(usize, 0), h.runtime.permission_rules.ephemeralCount());
+
+    // Idempotent: a second revoke (or a `defer` on a turn that granted
+    // nothing) must not drop anything else.
+    h.runtime.revokeTurnAllowedTools(&grant);
+    try testing.expect(h.runtime.session_approved_tools.contains("Read"));
+}
+
+test "clearSessionApprovedTools drops allowed-tools grants too" {
+    // `/rewind` and `forkSession` call `clearSessionApprovedTools` precisely to
+    // drop session approvals. Once a grant lives in the rule store, clearing
+    // only the hash map would leave the rewound conversation's permissions
+    // behind.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    try h.runtime.permission_rules.addRuleString(.deny, .global, "Bash(rm:*)", "", "user");
+    var grant = h.runtime.grantTurnAllowedTools(&.{"Bash(curl:*)"});
+    defer h.runtime.revokeTurnAllowedTools(&grant);
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") != null);
+
+    h.runtime.clearSessionApprovedTools();
+
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") == null);
+    // The user's durable rule is untouched.
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "rm -rf /") != null);
 }

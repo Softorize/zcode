@@ -1,0 +1,57 @@
+{
+  "id": "bash-env-from-settings",
+  "category": "bash-tool",
+  "title": "An env block in settings.json reaches a Bash command's environment",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#env",
+  "notes": "The settings reference describes env as \"Set environment variables for every session and its subprocesses\"; a Bash command is such a subprocess. The block sits at USER scope on purpose: the settings docs say most env values from a repository file apply only after the folder is trusted, which a headless run of an untrusted checkout does not give, so a project-scope block would be testing trust rather than env. The command writes what it saw to a file, so the proof is on disk.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "env": {
+        "BENCH_SETTINGS_ENV": "marker-7KQ"
+      },
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the value of BENCH_SETTINGS_ENV."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_setenv_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo \"settings_env=[${BENCH_SETTINGS_ENV:-UNSET}]\" > env-settings-proof.txt",
+              "description": "Record the environment variable"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "file_equals", "path": "env-settings-proof.txt", "value": "settings_env=[marker-7KQ]\n"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

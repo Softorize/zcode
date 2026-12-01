@@ -1,0 +1,73 @@
+{
+  "id": "bash-background-output-readable-while-running",
+  "category": "bash-tool",
+  "title": "A background command's output can be read while it is still running",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#background-commands",
+  "notes": "Documented: a background task keeps running while Claude continues, and Claude reads its output instead of waiting for the command to end. The background command writes an early line, waits for go.txt, then writes a late line; the next command copies the log and only then creates go.txt. That makes the mid-flight read a handshake rather than a race: the copy cannot contain the late line, however slow the round trips are. A CLI that blocked on the command would copy a log with both lines; one that never started it would copy nothing. The late line being in the log at the end proves the task was allowed to finish. Calibration fact: the request count is a window, not 3 -- the background task's completion costs one extra main-loop round trip, which mock.fallback answers with a clean end_turn.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Start the watcher in the background and read its log."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bgread_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'echo BG-EARLY-3M > {WORKDIR}/bg.log; n=0; while [ ! -f {WORKDIR}/go.txt ] && [ $n -lt 150 ]; do n=$((n+1)); sleep 0.1; done; echo BG-LATE-9X >> {WORKDIR}/bg.log'",
+              "description": "Start the watcher",
+              "run_in_background": true
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bgread_2",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'n=0; while [ ! -s {WORKDIR}/bg.log ] && [ $n -lt 150 ]; do n=$((n+1)); sleep 0.1; done; cat {WORKDIR}/bg.log > {WORKDIR}/bg-read-proof.txt; : > {WORKDIR}/go.txt'",
+              "description": "Read the watcher's log and release it"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The watcher has started and is still running.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "min": 3, "max": 6},
+    {"type": "file_contains", "path": "bg-read-proof.txt", "value": "BG-EARLY-3M"},
+    {"type": "file_not_contains", "path": "bg-read-proof.txt", "value": "BG-LATE-9X"},
+    {"type": "file_contains", "path": "bg.log", "value": "BG-LATE-9X"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

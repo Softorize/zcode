@@ -1,0 +1,77 @@
+{
+  "id": "max-budget-usd-stops-the-run",
+  "category": "headless-output",
+  "title": "--max-budget-usd stops a looping run once the estimated spend passes the cap",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "Documented: '--max-budget-usd | Stop the run once estimated spend on API calls reaches this amount (print mode only). Claude Code checks the cap against its client-side cost estimate.' The mock loops forever and reports a large token usage on every turn, so only the cap can end the run. The assertion is a request-count window plus a non-success result, never an exact cost, because the documentation says spend can pass the cap. This is the guard rail a team puts on an unattended job, and nothing covered it.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Keep echoing until I say stop.",
+    "args": [
+      "--max-budget-usd",
+      "0.01"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_budget_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo budget-cap",
+              "description": "Echo once more"
+            }
+          }
+        ],
+        "stop_reason": "tool_use",
+        "usage": {
+          "input_tokens": 400000,
+          "output_tokens": 20000
+        },
+        "repeat": 20
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": true
+    },
+    {
+      "type": "request_count",
+      "min": 1,
+      "max": 6
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

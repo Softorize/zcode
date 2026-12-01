@@ -1,0 +1,83 @@
+{
+  "id": "setup-hook-json-output-is-discarded",
+  "category": "hooks",
+  "title": "A Setup hook's continue:false and additionalContext are discarded",
+  "doc_url": "https://code.claude.com/docs/en/hooks#setup-decision-control",
+  "notes": "Documented: 'Setup hooks can't block; execution continues on any exit code. On every exit code, Claude Code discards a Setup hook's JSON output fields, such as systemMessage, continue, and hookSpecificOutput.additionalContext.' Both halves are pinned with one hook: the run must still make its request although the hook asked to stop -- the opposite of hooks/hook-continue-false-stops-the-run, where continue:false is honoured on an event that supports it -- and the marker the hook tried to inject must not appear in that request. A dependency-installation hook that happens to print JSON must not be able to silently kill a CI job or to smuggle context into the prompt.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "Setup": [
+          {
+            "matcher": "init",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/setup-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "setup-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/setup.log\"\nprintf '{\"continue\":false,\"stopReason\":\"bench setup says stop\",\"hookSpecificOutput\":{\"hookEventName\":\"Setup\",\"additionalContext\":\"BENCHSETUPCTX-8812\"}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--init"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Ran anyway.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "setup.log",
+      "contains": "Setup"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCHSETUPCTX-8812",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Ran anyway."
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

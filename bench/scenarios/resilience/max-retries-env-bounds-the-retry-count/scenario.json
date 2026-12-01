@@ -1,0 +1,44 @@
+{
+  "id": "max-retries-env-bounds-the-retry-count",
+  "category": "resilience",
+  "title": "CLAUDE_CODE_MAX_RETRIES bounds how many times a failing request is retried",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_MAX_RETRIES | Override the number of times to retry failed API requests (default: 10).' With the cap at 1 and every main-loop request answered with a 500, the run must make the first attempt plus exactly one retry and then give up, so the request-count window is the whole proof. The existing server-error-500-retried scenario pins that a retry happens at all; this one pins that an operator can bound it, which is what a team on a metered gateway needs.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_MAX_RETRIES": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "http_error",
+        "status": 500,
+        "error_type": "api_error",
+        "message": "bench server error",
+        "repeat": 12
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "min": 1,
+      "max": 3
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

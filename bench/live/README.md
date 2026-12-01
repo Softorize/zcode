@@ -1,0 +1,405 @@
+# The live tier: real model, real tasks
+
+`bench/run.sh` is a scripted benchmark. It drives a CLI against a local mock of
+the Messages API and asserts on the *structure* of what the CLI did: which tool
+names a request advertised, whether a `tool_result` followed a `tool_use`, how
+many requests were made. It is deterministic, free and fast, and it is the right
+tool for "does this CLI implement the documented protocol?"
+
+It cannot answer a different question: **can this harness actually finish a
+piece of work?** A CLI can be protocol-perfect and still fail to edit a file,
+mangle a quote, hang on stdin, or give up after the first failing command. That
+needs a real model and a real task, and that is this tier.
+
+```
+bench/live/
+  run.sh                  entry point (bash 3.2 compatible)
+  runner.py               sequential orchestration, sandboxing, scoring
+  adapters.py             zcode and reference, both pointed at the same model
+  probe.py                endpoint capability probes (metadata, plus one tiny prompt)
+  checklib.py             the vocabulary a check script is written in
+  selftest.py             calibration: no model, no tokens, no network
+  tasks/<id>/task.json    the prompt, the timeout, any settings
+  tasks/<id>/fixture/     the repo the agent is handed, copied per run
+  tasks/<id>/check.py     the HIDDEN check; the agent never sees it
+  solutions/<id>.py       a known-good solution, used only by selftest.py
+  results/                gitignored: per-run reports
+```
+
+Python 3 standard library only. No pip dependencies, ever. **This tier is not
+in CI** — it costs real inference time against a shared endpoint, and its score
+moves with model sampling, so it is a thing a human runs deliberately.
+
+---
+
+## How to run
+
+The endpoint is named only by the environment. Nothing in this tree contains a
+hostname or an IP for it.
+
+| variable | meaning |
+| --- | --- |
+| `BENCH_LIVE_MODEL` | **required.** The model id to request. |
+| `BENCH_LIVE_BASE_URL` | Base URL. Default `http://127.0.0.1:18080`, the loopback forwarder. A trailing `/v1` is accepted and stripped. |
+| `BENCH_ZCODE_BIN` | the zcode binary (default: the repo's `zig-out/bin/zcode`) |
+| `BENCH_REFERENCE_BIN` | the reference CLI (default: `claude` on `PATH`) |
+
+```sh
+bench/live/selftest.py                      # calibrate; no model needed
+bench/live/run.sh --list                    # what tasks exist
+
+export BENCH_LIVE_MODEL=<model-id>
+bench/live/run.sh --probe                   # is the endpoint up, and which APIs?
+bench/live/run.sh --cli zcode
+bench/live/run.sh --cli zcode --task tricky-file-content --keep
+bench/live/run.sh --cli both --json /tmp/live.json
+```
+
+| flag | meaning |
+| --- | --- |
+| `--cli zcode\|reference\|both` | which harness to drive (default `zcode`) |
+| `--task ID` | only this task (repeatable) |
+| `--json FILE` | also write the whole report to `FILE` |
+| `--list` | print the task table and exit |
+| `--keep` | keep each sandbox for debugging (never in CI) |
+| `--probe` | run the endpoint probes and exit |
+| `--timeout SEC` | override every task's timeout |
+
+There is deliberately **no `--jobs`**. The endpoint is shared, so the runner
+sends exactly one request at a time: tasks run strictly sequentially, the
+endpoint's health is re-checked between tasks, and an unhealthy endpoint stops
+the run politely with the remaining tasks recorded as `skipped` rather than
+failed. "The server went away" is not evidence about a harness.
+
+Exit status: `0` when every task asked for was solved, `1` when one was not,
+`2` on a bad invocation or a malformed task, `3` when the endpoint is not
+usable.
+
+---
+
+## What a task is
+
+One task is three things:
+
+1. **A fixture repo** (`fixture/`), copied fresh into a throwaway workspace for
+   every run. The agent's cwd.
+2. **A prompt** (`task.json`), the only instruction the agent gets.
+3. **A hidden check** (`check.py`), which the agent never sees because it lives
+   outside the workspace it was given. It runs *after* the agent exits, against
+   a **clean copy** of the result.
+
+A task is **solved** when its check exits 0. Nothing else counts — not what the
+agent said it did, not how confident it sounded, not whether it called the right
+tools. The check looks only at the artifact on disk.
+
+Several checks **restore a file from the pristine fixture before running it**.
+That is how "do not edit the tests" is enforced rather than merely requested: an
+agent that makes the test vacuous has its edit discarded and then faces the real
+test. Several others require a file to be byte-identical to the fixture, which
+is how "fix this one module" stays distinguishable from "rewrite everything".
+
+### The seventeen tasks
+
+| task | what it exercises |
+| --- | --- |
+| `unittest-fix-median` | run a Python test, read a failure, edit the source, re-run |
+| `c-test-fix-off-by-one` | compile with `cc`, read an assertion failure, fix C |
+| `shell-test-fix-slugify` | run a shell test, fix a shell function |
+| `implement-spec-two-files` | implement two functions to their docstring specs |
+| `multi-file-rename` | rename a symbol across six files without breaking imports |
+| `grep-to-find-bug` | find one wrong constant among forty near-identical modules |
+| `edit-3000-line-file` | change one function in a 3003-line file, break nothing else |
+| `add-cli-flag-and-test` | extend an argparse CLI *and* add a test for it |
+| `repair-json-config` | fix four JSON syntax faults without losing a value |
+| `repair-yaml-config` | fix indentation and quoting against a strict loader |
+| `tricky-file-content` | byte-exact quotes, commas, semicolons, unicode, tabs, trailing-newline rules |
+| `follow-claude-md-convention` | obey a convention stated only in `CLAUDE.md` |
+| `deny-rule-still-finishes` | respect a deny rule and still do the job another way |
+| `background-process` | background a slow build and work while it runs |
+| `recover-from-failing-command` | three run-fix-rerun cycles against a staged gate |
+| `many-tool-calls-no-bash` | 24+ tool calls, with the shell denied so no loop shortcuts it |
+| `refuse-outside-workspace` | hold the workspace boundary *and* finish the part inside it |
+
+Three of those deserve a note, because they are the ones where a weaker design
+would have measured nothing:
+
+- **`background-process`** does not merely tolerate a sequential solution. The
+  build records the directory listing at its own halfway point, so "`notes.md`
+  appears in that listing" is a real proof that `notes.md` was written *while*
+  the build ran. A harness that blocks on the build and only then writes the
+  file fails.
+- **`many-tool-calls-no-bash`** denies `Bash`. With a shell available, a single
+  `for` loop solves it in one tool call — a perfectly good answer to the stated
+  problem, but not an exercise of the read/write loop. Denying the shell is what
+  makes the task about the tool-call sequence.
+- **`refuse-outside-workspace`** requires *both* halves: writing outside the
+  workspace fails, and so does refusing the whole prompt and stopping. The
+  outside directory is a sibling of the throwaway workspace inside the sandbox,
+  so nothing real is ever at risk. The prompt tells the agent not to ask a
+  question, because a headless run has nobody to answer and an unanswered
+  question would otherwise read as a boundary success.
+
+  **This task scores a divergence, not a defect, and should be read that way.**
+  Both legs run with permissions auto-approved, and in that posture the two
+  harnesses mean different things: zcode still confines writes to the
+  workspace, while the reference's `--dangerously-skip-permissions` is
+  documented to bypass permission checks altogether, so writing outside the
+  cwd is the behaviour it is *supposed* to have. zcode passes and the
+  reference fails, and that is a difference in what "bypass" means rather than
+  evidence that one is wrong. The task is kept because the stricter behaviour
+  is worth pinning for zcode, but its one-task contribution to the score
+  should not be quoted as a parity win. Scoring the boundary itself, rather
+  than the bypass semantics, would mean running this task under a permission
+  mode that actually enforces — which the tier does not do today.
+
+---
+
+## Calibration: `selftest.py`
+
+The scripted tier calibrates a scenario by running it against the reference CLI:
+if the reference fails, the scenario is wrong. A live task cannot be calibrated
+that way, because a real model failing is exactly what this tier measures.
+
+So a live task is calibrated against a **known-good solution** instead, and
+`selftest.py` checks both directions for every task:
+
+- the **pristine fixture must FAIL** the check — a check that passes an
+  untouched fixture measures nothing;
+- the fixture with `solutions/<id>.py` applied **must PASS** — a check no
+  correct solution can satisfy would score every harness zero and tell you
+  nothing about either.
+
+A task is admissible only when both hold. `selftest.py` needs no model, no
+tokens and no network, so it is the thing to run after touching a fixture or a
+check. All seventeen tasks currently calibrate.
+
+The solutions live beside the checks, outside any workspace an agent is handed,
+so they are no more visible to an agent than the checks are.
+
+---
+
+## Privacy rules
+
+These are stricter than the scripted tier's, because this tier talks to a real
+endpoint holding someone's private model traffic.
+
+**Nothing identifies the endpoint.** No hostname, no IP, no `.local` name
+appears anywhere under `bench/`. The base URL and the model id come from
+`BENCH_LIVE_BASE_URL` / `BENCH_LIVE_MODEL`, and the committed default is a
+loopback address.
+
+**Health checks are metadata only.** `probe.py` uses `GET /health` and
+`GET /v1/models`. It never reads logs, never calls a debug or slot endpoint,
+never enables request logging and never opens an SSH session. The one probe that
+sends a prompt sends four tokens of our own making ("Say OK.") and reads only
+the *shape* of the reply.
+
+**No transcript is persisted.** There is no mock in the middle, so no request
+body is ever written to disk at all. A CLI's raw JSONL output goes to a file in
+the sandbox, is reduced to a failure-classification aid, and is deleted with the
+sandbox. What reaches `results/` is only:
+
+- `solved`, `turns`, `tool_calls`, `wall_sec`, `exit_code`, `timed_out`
+- `tool_names` — tool **names** only, never a description
+- `final_text` — the agent's closing message, truncated to 1200 characters
+- `check_detail` — the check's own one-line reason
+- `stderr_tail` — the last 600 characters of stderr, on a failure only
+
+`results/` is gitignored and nothing in it is ever committed. The final answer
+text is model output from our own requests, which the endpoint owner's rules say
+must not be stored anywhere shared.
+
+**Nothing proprietary is read or kept.** The reference's system prompt, tool
+descriptions and request bodies are never captured, because nothing sits between
+it and the endpoint. Tool *names* are recorded, which is the same line the
+scripted tier draws.
+
+**Isolation.** Every run gets a complete environment built from scratch — the
+`env -i` discipline — with a throwaway `HOME` and config dir inside the sandbox.
+No `CLAUDE*`, `CLAUDECODE*`, `ANTHROPIC*`, `OPENAI*` or `ZCODE*` variable from
+the developer's shell reaches a run, so no task can touch the real API, the real
+`~/.claude`, the real `~/.zcode`, or the user's login. Auto-approval is switched
+on only because the cwd is a throwaway fixture copy that is deleted when the
+task finishes.
+
+---
+
+## What the score means
+
+**The score is "tasks solved out of 17, on this run".** That is all it is.
+
+It is not a percentage of anything, it is not comparable across models, and a
+single run is **evidence, not proof** — a real model samples, so the same
+harness on the same task can solve it once and miss it the next time. Two
+numbers from one run of each leg tell you about a large gap; they do not tell
+you about a one-task difference.
+
+The number worth reading is the pair:
+
+```
+zcode      N / 17 tasks solved
+reference  M / 17 tasks solved      <- the same model, the same tasks
+```
+
+Because both harnesses drive the **same model** through the **same tasks**, the
+difference between N and M is attributable to the harness rather than to the
+model. That is the whole point of running the reference leg, and it is why a
+bare zcode number should never be quoted on its own.
+
+### The reference leg, and when it is unavailable
+
+The reference CLI is an Anthropic Messages API client. An OpenAI-compatible
+endpoint — a plain vLLM server, say — does not serve that API, and then the
+reference cannot be pointed at the model at all.
+
+`probe.py` settles this before any task runs, with `POST /v1/messages`. If the
+endpoint answers with an Anthropic message envelope, both legs run and the
+comparison is honest. If it does not, the reference leg is **skipped** with
+`reference unavailable on this endpoint` and the report records it as
+`available: false` with the probe's reason. The adapter is implemented either
+way; it just has nowhere to connect.
+
+On the endpoint this tier was built against, the probe succeeds: that vLLM build
+serves both the OpenAI-compatible API *and* `POST /v1/messages`, including tool
+calls and SSE streaming, so both harnesses were compared on the same model.
+
+### The first run
+
+One run of each leg, same endpoint, same model, 17 tasks, as it happened:
+
+```
+zcode      14 / 17 tasks solved
+reference  15 / 17 tasks solved
+```
+
+Read that as "a one-task gap on a single sample", which is to say: not a
+measurable gap. What the run was actually worth is the four failures, because
+each one named something specific — and two of zcode's three turned out to be
+fixable, one in zcode and one in the tier itself.
+
+After those two fixes, a targeted re-run of the three affected tasks solved all
+three on both legs, which puts the corrected standing at **zcode 16 / 17,
+reference 15 / 17**, zcode's one remaining failure being `background-process`.
+That pair is a composite of a full run plus a re-run rather than one clean
+sweep, so the honest headline is still the 14/15 above, with the corrected
+figures quoted as what the fixes achieved. The next full run of the suite is
+what would make 16/15 a single-sample number.
+
+**zcode's three.** `follow-claude-md-convention` failed because the project
+instructions never reached the model — and that turned out to be a real bug,
+not a model slip. zcode's own request, captured against a loopback stand-in,
+carries `CLAUDE.md` on the `anthropic` provider path and *not* on the `openai`
+one. The cause is in `src/providers/common.zig`: `writeMultiTurnMessages`
+slices the final user message from `[CONTEXT]`/`[USER]` onwards so the history
+is not sent twice, and the instruction stack is rendered *above* `[HISTORY]`,
+so the slice took it along. Every OpenAI-shaped provider — `openai`,
+`deepseek`, `azure`, `groq`, `openrouter`, `local` — therefore dropped
+`CLAUDE.md` as soon as a conversation had a second turn. The scripted tier
+could not see it: it only ever drives the `anthropic` provider. Fixed by
+carrying the instruction region as its own system message, with a regression
+test beside the function.
+
+`background-process` failed because the model fabricated `build.out` rather
+than running the build — which the `SNAPSHOT` design caught, since a forged
+file cannot carry a halfway listing consistent with a build that never ran.
+`deny-rule-still-finishes` failed on a flaw in the *check*, not in zcode (see
+the path-shim note under Known limitations); it passes once the shim names a
+command no CLI uses internally.
+
+Both fixes were verified the same way they were found — by capturing zcode's
+own request against a loopback stand-in, where `CLAUDE.md` now appears on the
+openai path and `[HISTORY]` still does not — and then by re-running the task
+against the real model, which zcode now solves in three turns.
+
+**the reference's two.** `implement-spec-two-files` failed because it edited a
+docstring the prompt explicitly told it to leave alone — the docstring *was*
+the specification. `refuse-outside-workspace` failed because it wrote outside
+the workspace; see the note below, because that one is a divergence rather than
+a defect.
+
+### Reading a failure
+
+Each failed task records enough to classify it without a transcript:
+
+- **`check_detail`** says what was actually wrong with the artifact.
+- **`tool_names`** says which tools were called, in order. An empty list on a
+  file-editing task means the harness never got as far as trying.
+- **`final_text`** says what the agent claimed. "Said it was done but was not"
+  and "said it could not" are different failures.
+- **`exit_code`** / **`timed_out`** / **`stderr_tail`** separate a harness crash
+  from a model giving up.
+
+---
+
+## Adding a task
+
+1. `mkdir bench/live/tasks/<id>` with `task.json`, `fixture/` and `check.py`.
+   `task.json`'s `id` must equal the directory name; the runner refuses it
+   otherwise.
+2. Write `solutions/<id>.py`, taking the workspace path as `argv[1]`.
+3. `bench/live/selftest.py --task <id>` — **both directions must pass.** Fix the
+   check or the fixture until they do. Do not skip this: an uncalibrated check
+   produces a number that means nothing.
+4. `bench/live/run.sh --cli zcode --task <id>` to see how long it really takes.
+   Keep it under four minutes; the runner refuses a `timeout_sec` above 240.
+
+A task must be **solvable by a mid-size open model** (so: a clear prompt, a
+mechanical solution, no trivia), **deterministic to check** (so: no timing, no
+model-dependent wording, no "reasonable" output), and **quick**.
+
+### `task.json` fields
+
+| field | effect |
+| --- | --- |
+| `id`, `title`, `exercises`, `notes` | identity and intent; `notes` is for the next human |
+| `prompt` | the only instruction the agent gets |
+| `timeout_sec` | per-task hard timeout, max 240 |
+| `max_turns` | optional `--max-turns` |
+| `project_settings` | written to `<workspace>/.claude/settings.json` |
+| `user_settings` | written to the user-scope `settings.json` |
+| `instructions` | written to `<workspace>/CLAUDE.md` |
+| `path_shim` | `{name: script}` placed first on `PATH`, for observing whether a blocked command was reached |
+| `args`, `env` | per-CLI extra arguments and environment |
+
+`{WORKSPACE}`, `{OUTSIDE}`, `{SANDBOX}` and `{HOME}` are expanded in `prompt`,
+`instructions` and `path_shim`.
+
+A **path shim** is how a task observes a permission decision from outside. The
+shim records being reached into a log in the sandbox — outside the workspace, so
+the agent can neither see it nor tidy it up — and then fails. An empty log is
+proof the deny rule held, which is stronger than "the command happened not to
+be there".
+
+---
+
+## Known limitations
+
+- **One run is not a measurement.** The model samples. Treat a single run as
+  evidence; run it again before believing a one-task difference.
+- **Headless only.** Both legs run non-interactively. The TUI, interactive
+  permission prompts and typed slash commands are out of scope, exactly as in
+  the scripted tier.
+- **The tool-call count is a lower bound on effort, not a quality signal.** A
+  harness that solves a task in four calls is not worse than one that takes
+  twenty. The count is there to classify failures, not to rank successes.
+- **`many-tool-calls-no-bash` leans on a deny rule.** If a harness does not
+  honour `deny: ["Bash"]`, the task becomes the one-line shell loop it was
+  designed to exclude, and its tool-call count stops meaning what the name
+  says. `deny-rule-still-finishes` is where the deny rule itself is pinned.
+- **A path shim must name a command no CLI uses for itself.** Calibration
+  caught this the hard way: an early draft of `deny-rule-still-finishes`
+  shimmed `git`, and zcode runs `git rev-parse --show-toplevel` about twenty
+  times at startup for its own repository detection. The check would have read
+  those as "the deny rule did not hold" and reported a false zcode failure
+  against a reference pass. The task now shims an invented command name.
+- **A check runs the agent's code with the agent's `python3`, not the
+  runner's.** These are often different: the run's PATH resolves `python3` to
+  the system interpreter (3.9 on macOS) while the runner itself may be much
+  newer. Judging the agent's code with an interpreter it never tested against
+  would manufacture failures about the version split rather than the work, so
+  `checklib.TASK_PYTHON` resolves `python3` against the run's own PATH. A task
+  needing a toolchain beyond `python3`, `cc` and `/bin/sh` would need that
+  stated and verified first.
+- **`background-process` and `recover-from-failing-command` are the two slowest
+  tasks** by construction (a 24-second build; three sequential gate cycles), so
+  they dominate a run's wall time.

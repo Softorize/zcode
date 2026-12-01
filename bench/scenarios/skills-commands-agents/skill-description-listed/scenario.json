@@ -1,0 +1,58 @@
+{
+  "id": "skill-description-listed",
+  "category": "skills-commands-agents",
+  "title": "A discovered skill's description is listed to the model",
+  "doc_url": "https://code.claude.com/docs/en/skills",
+  "notes": "A skill is a directory holding SKILL.md. Its description is put in context every turn so the model knows the skill exists. The prompt here does not mention the skill at all, so the only way the marker reaches the request is discovery. The reference lists it in a message and zcode in the system block, which is why `where` is \"any\".",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-notes/SKILL.md": "---\nname: bench-notes\ndescription: SKILL-DESC-61F7 -- summarise the bench notes. Use when the user asks about bench notes.\n---\n\nSKILL-BODY-C40D is the body of the bench-notes skill. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello from the bench mock.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "SKILL-DESC-61F7",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

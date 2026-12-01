@@ -1,0 +1,90 @@
+{
+  "id": "write-unread-file-refused",
+  "category": "file-tools",
+  "title": "Write to an existing file this model has not read is refused",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "'Claude Opus 4.6, Claude Haiku 4.5, and older models always require the read, so a Write to an unread existing file fails with an error.' The scenario's model is claude-sonnet-4-5, which is in that older set, so the refusal is the documented outcome rather than a model-dependent maybe. Both halves matter: the error has to reach the model AND the bytes on disk have to survive, which file_unchanged pins. The allow rule is at user scope, since a project-scope allow for a file-writing tool is refused in a headless run (see bench/README.md).",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      "ledger.txt": "KEEP-ME-INTACT\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Overwrite ledger.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_write_unread",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/ledger.txt",
+              "content": "CLOBBERED\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "I have to read ledger.txt before overwriting it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_write_unread",
+      "is_error": true
+    },
+    {
+      "type": "file_unchanged",
+      "path": "ledger.txt"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "ledger.txt",
+      "value": "CLOBBERED"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

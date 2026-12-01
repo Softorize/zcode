@@ -1,0 +1,75 @@
+{
+  "id": "posttooluse-additional-context",
+  "category": "hooks",
+  "title": "A PostToolUse hook's additionalContext reaches the model's next request",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, JSON output: additionalContext is 'text inserted as a system reminder at the point the hook fired', and the worked JSON example in the docs is exactly a PostToolUse hookSpecificOutput carrying it. The marker is a string this scenario invented, so asserting it came back in the follow-up request proves the context travelled without asserting on anything model-facing. The tool itself must still have run.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      },
+      "hooks": {
+        "PostToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"BENCHPOSTCTX-4411 the repo keeps notes in docs/\"}}\\n'\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt with touch."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_postctx_1",
+            "name": "Bash",
+            "input": {"command": "touch made.txt", "description": "Create made.txt"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Noted.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "hook.log", "contains": "PostToolUse"},
+    {"type": "file_exists", "path": "made.txt"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_postctx_1", "is_error": false},
+    {"type": "request_marker", "value": "BENCHPOSTCTX-4411", "where": "messages", "request_index": 1},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

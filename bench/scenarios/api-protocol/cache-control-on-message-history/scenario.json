@@ -1,0 +1,80 @@
+{
+  "id": "cache-control-on-message-history",
+  "category": "api-protocol",
+  "title": "A second turn puts a cache breakpoint on the grown message history",
+  "doc_url": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
+  "notes": "Content blocks in messages.content are cacheable 'for both user and assistant turns', including tool use and tool results, and the automatic breakpoint 'moves it forward as conversations grow'. Once a tool round trip has happened the message history is worth caching, so the second request must carry a breakpoint in messages -- a CLI that only ever caches the system prompt fails.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo the marker, then summarise."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Echoing.",
+        "tool_use": [
+          {
+            "id": "toolu_api_cache_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-CACHE-OK",
+              "description": "echo a marker"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done echoing.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_cache_control",
+      "request_index": 1,
+      "where": "messages",
+      "min": 1
+    },
+    {
+      "type": "request_cache_control",
+      "request_index": 1,
+      "where": "any",
+      "min": 1,
+      "max": 4
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

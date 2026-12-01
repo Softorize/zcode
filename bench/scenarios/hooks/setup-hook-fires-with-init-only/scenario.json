@@ -1,0 +1,92 @@
+{
+  "id": "setup-hook-fires-with-init-only",
+  "category": "hooks",
+  "title": "--init-only runs Setup and SessionStart hooks, then exits without a conversation",
+  "doc_url": "https://code.claude.com/docs/en/hooks#setup",
+  "notes": "Documented: 'When you run claude --init-only, Claude Code runs Setup hooks and SessionStart hooks with the startup matcher, then exits without starting a conversation', and 'Fires only when you launch Claude Code with --init-only, or with --init or --maintenance in non-interactive mode'. The matcher value is the flag that triggered it, 'init'. This is the CI/one-time-dependency path an enterprise setup relies on, and the one hook event no scenario covered. The proof is structural: both hook logs exist, the Setup payload names the event and its trigger, and the run makes zero main-loop requests because no conversation starts. A prompt is passed and deliberately ignored: --init-only exits before any conversation starts, so the zero main-loop request count is itself part of the documented contract.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "setup-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/setup.log\"\nexit 0\n"
+      },
+      "start-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/sessionstart.log\"\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "hooks": {
+        "Setup": [
+          {
+            "matcher": "init",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/setup-hook.sh"
+              }
+            ]
+          }
+        ],
+        "SessionStart": [
+          {
+            "matcher": "startup",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/start-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-text",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--init-only"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Should never be asked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "setup.log",
+      "contains": "Setup"
+    },
+    {
+      "type": "file_contains",
+      "path": "setup.log",
+      "value": "init"
+    },
+    {
+      "type": "hook_fired",
+      "path": "sessionstart.log",
+      "contains": "SessionStart"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

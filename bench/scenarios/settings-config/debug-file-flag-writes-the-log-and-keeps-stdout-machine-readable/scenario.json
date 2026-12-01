@@ -1,0 +1,54 @@
+{
+  "id": "debug-file-flag-writes-the-log-and-keeps-stdout-machine-readable",
+  "category": "settings-config",
+  "title": "--debug-file writes the debug log to that path and leaves stdout parseable",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented verbatim: '--debug-file <path> | Write debug logs to a specific file path. Implicitly enables debug mode.' The pair of observable facts is what makes the flag usable in a script: the file appears where it was asked for, and the diagnostics go there instead of contaminating stdout, which must still parse as the one JSON result envelope. debug-flag-keeps-stdout-machine-readable pins the same stdout guarantee for --debug; this adds the redirection target.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--debug-file",
+      "{WORKDIR}/bench-debug.log"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Debug log written.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Debug log written."
+    },
+    {
+      "type": "file_exists",
+      "path": "{WORKDIR}/bench-debug.log"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

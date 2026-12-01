@@ -1,0 +1,58 @@
+{
+  "id": "bash-diff-exit1-is-not-an-error",
+  "category": "bash-tool",
+  "title": "diff exiting 1 on files that differ is a valid Bash result, not an error",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#output-limits",
+  "notes": "Documented verbatim: 'A command that exits 1 counts as a valid result for the Bash tool only when Claude Code recognizes exit code 1 as a benign outcome for that command: grep, rg, egrep, fgrep, find, diff, test, and [, plus git diff and git grep.' Two files that differ make diff exit 1, so the tool_result must carry is_error false. The content check on the differing line proves diff really ran, so the scenario cannot pass vacuously on a CLI that refused the command. The sibling scenario bash-cat-exit1-is-an-error covers the other half of the same sentence. An earlier draft used grep, which the documentation names first; it was switched to diff because zcode refuses grep through the Bash tool outright, and that refusal would have hidden what this scenario is for.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    },
+    "files": {
+      "haystack.txt": "alpha\nbeta\ngamma\n",
+      "other.txt": "alpha\nbeta\ndelta\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Do the two files match?"
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_diff_1",
+            "name": "Bash",
+            "input": {
+              "command": "diff haystack.txt other.txt",
+              "description": "Compare the two files"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "No, the third line differs.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_diff_1", "is_error": false, "content_contains": "delta"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

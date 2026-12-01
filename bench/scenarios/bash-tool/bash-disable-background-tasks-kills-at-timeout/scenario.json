@@ -1,0 +1,61 @@
+{
+  "id": "bash-disable-background-tasks-kills-at-timeout",
+  "category": "bash-tool",
+  "title": "With background tasks disabled, a command that hits its timeout is stopped instead of moved",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#foreground-commands-that-move-to-the-background",
+  "notes": "Documented: 'Setting CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 ... disables auto-backgrounding, so a command that reaches its timeout stops instead.' This is the kill half of the pair whose other half is bash-timeout-moves-command-to-background: the same command and timeout, one environment variable apart, must leave no marker file behind, because stopping it at 1.5s means its `echo` after the 8-second sleep never runs. A CLI that backgrounds the command anyway keeps the headless run open until it finishes and the marker appears. The absent marker is the whole discriminator: wall time is a loose ceiling here, not the measurement, because the sleep is inside the command and owes nothing to round-trip latency. The command writes started-proof.txt before it sleeps, and the scenario asserts that file exists: without it an absent leak-proof.txt would also be satisfied by a CLI that never ran the command at all. That is not hypothetical -- calibration showed the reference refuses a bare `sleep N` command outright, which is why the sleep here is wrapped in sh -c, and why the earlier draft of this pair that leaned on a standalone sleep was dropped as unmeasurable.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the slow build with backgrounding switched off.",
+    "env": {
+      "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"
+    }
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_killed_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'echo started > {WORKDIR}/started-proof.txt; sleep 8; echo leaked > {WORKDIR}/leak-proof.txt'",
+              "description": "Run the slow build",
+              "timeout": 1500
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The build was stopped at its timeout.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "file_exists", "path": "started-proof.txt"},
+    {"type": "file_not_exists", "path": "leak-proof.txt"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

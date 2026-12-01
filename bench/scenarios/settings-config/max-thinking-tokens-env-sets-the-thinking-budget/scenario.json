@@ -1,0 +1,50 @@
+{
+  "id": "max-thinking-tokens-env-sets-the-thinking-budget",
+  "category": "settings-config",
+  "title": "MAX_THINKING_TOKENS puts a fixed thinking budget on the request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented verbatim: 'MAX_THINKING_TOKENS | Fixed token budget for extended thinking. Claude Code caps it at one token below the request's max output tokens and never below 1,024.' The benchmark model has no adaptive reasoning, so the documented 'ignores the number itself on adaptive reasoning models' carve-out does not apply and the number must reach the wire. CLAUDE_CODE_MAX_OUTPUT_TOKENS is set well above the budget so the documented cap cannot bite. The assertion reads the thinking parameter's own numeric field, never a thinking block's content.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "MAX_THINKING_TOKENS": "4096",
+      "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16000"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Thinking budget checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "thinking.budget_tokens",
+      "equals": 4096,
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "id": "restricted-mode-honours-an-allow-rule-from-the-settings-flag",
+  "category": "permissions",
+  "title": "--restricted still honours an allow rule passed with --settings",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "The other half of restricted-mode-ignores-a-user-settings-allow-rule. Documented: --restricted 'loads only managed settings and --settings', so the harness that launches the run keeps a way to grant what it wants while the repository and the developer's home do not. The same Write that the user-scope rule cannot approve goes through when the rule arrives on the command line.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "deny": []
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create flag-allowed.txt.",
+    "args": [
+      "--restricted",
+      "--settings",
+      "{\"permissions\":{\"allow\":[\"Write\"]}}"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_restrflag_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/flag-allowed.txt",
+              "content": "allowed\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_exists",
+      "path": "flag-allowed.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_restrflag_1",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

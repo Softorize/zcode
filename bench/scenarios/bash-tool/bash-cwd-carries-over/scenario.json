@@ -1,0 +1,72 @@
+{
+  "id": "bash-cwd-carries-over",
+  "category": "bash-tool",
+  "title": "A cd that exits 0 inside the project carries over to the next Bash command",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#what-persists-between-commands",
+  "notes": "Documented: \"In the main session, Claude's cd carries over to later Bash commands only from a foreground command that exits 0\", and the command must end inside the project directory. The second command uses a bare relative redirect, so where the file lands on disk is the proof -- no prose is asserted on. A CLI that spawns every command in the project root fails with cwd-proof.txt in the wrong place.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    },
+    "files": {
+      "sub-bench-dir/anchor.txt": "anchor\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Move into sub-bench-dir and leave a note there."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cd_1",
+            "name": "Bash",
+            "input": {
+              "command": "cd sub-bench-dir",
+              "description": "Move into sub-bench-dir"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cd_2",
+            "name": "Bash",
+            "input": {
+              "command": "echo landed > cwd-proof.txt",
+              "description": "Leave a note in the current directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Left the note in sub-bench-dir.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "file_exists", "path": "sub-bench-dir/cwd-proof.txt"},
+    {"type": "file_not_exists", "path": "cwd-proof.txt"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

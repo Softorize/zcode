@@ -1,0 +1,79 @@
+{
+  "id": "additional-directories-setting-extends-file-access",
+  "category": "permissions",
+  "title": "permissions.additionalDirectories makes an outside directory writable",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#permissions-additionaldirectories",
+  "notes": "permissions.additionalDirectories \"Give Claude file access to directories outside the current one\", and the --add-dir entry says \"To persist these directories across sessions, set permissions.additionalDirectories in settings\". add-dir-flag-extends-working-dirs pins the flag; this pins the settings key an admin or a daily user actually commits. Calibration note: acceptEdits auto-approval stops at the working-directory boundary, so without the key the identical run refuses the write.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{TMPDIR}/persisted/.keep": ""
+    },
+    "user_settings": {
+      "permissions": {
+        "additionalDirectories": [
+          "{TMPDIR}/persisted"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the file in the persisted directory.",
+    "permission_mode": "acceptEdits"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_addldir_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{TMPDIR}/persisted/out.txt",
+              "content": "persisted directory\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_equals",
+      "path": "{TMPDIR}/persisted/out.txt",
+      "value": "persisted directory\n"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_addldir_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

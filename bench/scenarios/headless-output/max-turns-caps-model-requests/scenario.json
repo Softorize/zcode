@@ -1,0 +1,53 @@
+{
+  "id": "max-turns-caps-model-requests",
+  "category": "headless-output",
+  "title": "--max-turns bounds how many model round trips a run makes",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "--max-turns is documented as 'Limit the number of agentic turns (print mode only). No limit by default.' The mock would keep the loop going forever, so the only thing that can stop it is the cap. A CLI that parses the flag but does not enforce it runs until the mock's turn list is exhausted and fails the request-count ceiling; the exact ceiling was calibrated against the reference.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": ["Bash(echo:*)"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Keep echoing until I say stop.",
+    "max_turns": 2
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cap_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo max-turns-cap",
+              "description": "Echo once more"
+            }
+          }
+        ],
+        "stop_reason": "tool_use",
+        "repeat": 8
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "error_max_turns"},
+    {"type": "request_count", "equals": 2},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

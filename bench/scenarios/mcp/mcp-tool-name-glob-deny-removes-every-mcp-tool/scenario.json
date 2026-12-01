@@ -1,0 +1,90 @@
+{
+  "id": "mcp-tool-name-glob-deny-removes-every-mcp-tool",
+  "category": "mcp",
+  "title": "A deny rule of mcp__* removes every MCP tool from the advertised set",
+  "doc_url": "https://code.claude.com/docs/en/permissions#tool-name-wildcards",
+  "notes": "Documented verbatim: 'Deny and ask rules also accept glob patterns in the tool-name position. The pattern must match the full tool name: \"*\" matches every tool, and \"mcp__*\" matches every MCP tool across all servers. A tool matched by a bare-name glob deny rule is removed from Claude's context' -- and the page shows exactly this configuration. It is the one rule an admin can write once and have cover servers they have never heard of, including ones a developer adds later, which is why it has to remove rather than merely refuse. The bench server's tool is advertised in mcp-tool-roundtrip, so its absence here is the rule's doing.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "mcp__*"
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "No MCP tools here.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "mcp__bench__echo"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

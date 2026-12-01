@@ -6,6 +6,7 @@ const mcp_client = @import("../mcp/client.zig");
 const browser_bridge = @import("../mcp/browser_bridge.zig");
 const desc = @import("tool_descriptions.zig");
 const mcp_name = @import("../core/mcp_name.zig");
+const env_mod = @import("../core/env.zig");
 
 pub const builtin_schemas = [_]types.ToolSchema{
     // tools-02: the snake_case primaries for shell/file_read/file_write/
@@ -188,15 +189,15 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "NotebookEdit",
-        .description = "Edit cells in a Jupyter notebook. Four modes: `append` (default, add new cell at the end), `replace` (overwrite cell at cell_id), `insert` (add cell at cell_id, pushing later cells down), `delete` (remove cell at cell_id). cell_id accepts either the cell's own nbformat `id` string or a 0-indexed cell position; it is required for replace/insert/delete and has no default.",
+        .description = "Edit cells in a Jupyter notebook. Four modes: `replace` (default, overwrite the source of the cell at cell_id and clear its outputs), `insert` (add a new cell AFTER cell_id, pushing the cells after it down), `delete` (remove cell at cell_id), `append` (add a new cell at the end; cell_id is ignored). cell_id accepts either the cell's own nbformat `id` string or a 0-indexed cell position; it is required for replace/insert/delete and has no default. An edit_mode that is not one of the four is refused and nothing is written.",
         // tools-missed-70: `notebook_path` / `cell_id` / `new_source` are the
         // reference-exact primary property names (cc_system_prompt_2.1.261.md
         // deferred-tool one-liner: "NotebookEdit: edit a Jupyter cell
         // (notebook_path, cell_id, new_source, cell_type, edit_mode)").
         // `path` / `source` / `cell_number` stay listed as back-compat
         // aliases -- dispatch already accepts both spellings.
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"notebook_path\":{\"type\":\"string\",\"description\":\"Absolute path to the .ipynb file.\"},\"path\":{\"type\":\"string\",\"description\":\"Alias for notebook_path.\"},\"new_source\":{\"type\":\"string\",\"description\":\"New cell source. Ignored for delete.\"},\"source\":{\"type\":\"string\",\"description\":\"Alias for new_source.\"},\"cell_type\":{\"type\":\"string\",\"description\":\"`code` (default) or `markdown`\"},\"cell_id\":{\"type\":[\"string\",\"integer\"],\"description\":\"The cell to target: either the cell's own nbformat `id` string or a 0-indexed cell position. Required for replace/insert/delete -- there is no default. Ignored for append.\"},\"cell_number\":{\"type\":\"integer\",\"description\":\"0-indexed cell position. Alias for cell_id when targeting by position.\"},\"edit_mode\":{\"type\":\"string\",\"enum\":[\"append\",\"replace\",\"insert\",\"delete\"],\"description\":\"Default `append`. `replace` overwrites cell_id. `insert` adds at cell_id, pushing others down. `delete` removes cell_id. For delete, new_source is ignored.\"}},\"required\":[\"notebook_path\"]}",
-        .usage_hint = "Use to modify .ipynb files. Default mode `append` adds a new cell at the end and creates the notebook if it doesn't exist. Use `replace` to overwrite an existing cell (e.g. fix a bug in a code cell), `insert` to add a new cell between existing ones, `delete` to drop an unused cell. cell_id may be the cell's nbformat `id` string or a 0-indexed position, and is required for replace/insert/delete -- an unknown id or a missing target is refused and the notebook is left untouched. Set cell_type to 'markdown' for text cells, 'code' (default) for executable cells.",
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"notebook_path\":{\"type\":\"string\",\"description\":\"Absolute path to the .ipynb file.\"},\"path\":{\"type\":\"string\",\"description\":\"Alias for notebook_path.\"},\"new_source\":{\"type\":\"string\",\"description\":\"New cell source. Ignored for delete.\"},\"source\":{\"type\":\"string\",\"description\":\"Alias for new_source.\"},\"cell_type\":{\"type\":\"string\",\"description\":\"`code` (default) or `markdown`\"},\"cell_id\":{\"type\":[\"string\",\"integer\"],\"description\":\"The cell to target: either the cell's own nbformat `id` string or a 0-indexed cell position. Required for replace/insert/delete -- there is no default. Ignored for append.\"},\"cell_number\":{\"type\":\"integer\",\"description\":\"0-indexed cell position. Alias for cell_id when targeting by position.\"},\"edit_mode\":{\"type\":\"string\",\"enum\":[\"replace\",\"insert\",\"delete\",\"append\"],\"description\":\"Default `replace`, which overwrites the source of the cell at cell_id and clears its outputs. `insert` adds a new cell AFTER cell_id. `delete` removes cell_id. `append` adds a new cell at the end and ignores cell_id. Any other value is refused.\"}},\"required\":[\"notebook_path\"]}",
+        .usage_hint = "Use to modify .ipynb files. Default mode `replace` overwrites the source of the cell at cell_id (e.g. fix a bug in a code cell) and clears its outputs, so cell_id is required. Use `insert` to add a new cell AFTER cell_id, `delete` to drop an unused cell, and `append` to add a cell at the end (cell_id ignored; creates the notebook if it doesn't exist). cell_id may be the cell's nbformat `id` string or a 0-indexed position, and is required for replace/insert/delete -- an unknown id or a missing target is refused and the notebook is left untouched. Set cell_type to 'markdown' for text cells, 'code' (default) for executable cells.",
     },
     .{
         .name = "WebFetch",
@@ -616,26 +617,76 @@ pub const ALWAYS_LOADED_TOOL_NAMES = [_][]const u8{
     "GitLog",          "GitCommit",
     // Web (commonly needed, cheap)
     "WebFetch",        "WebSearch",
-    // Mode control + clarification + tracking
+    // Mode control + clarification
     "EnterPlanMode",   "ExitPlanMode",
-    "AskUserQuestion", "TodoWrite",
+    "AskUserQuestion",
     // tools-25: the reference's observed 2.1.261 always-loaded set includes
     // Agent, ListAgents, ReportFindings, ScheduleWakeup, and Skill alongside
     // Bash/Edit/Read/Write/AskUserQuestion/ToolSearch (cc_system_prompt_2.1.261.md
     // header) -- the previous list omitted Skill and Agent entirely (deferring
     // both by default), the reverse of the reference's split.
-    "Agent",           "Skill",
-    "ListAgents",      "ReportFindings",
-    "ScheduleWakeup",
+    "Agent",
+    "Skill",           "ListAgents",
+    "ReportFindings",  "ScheduleWakeup",
     // The deferral gate itself MUST always load
-     "ToolSearch",
+    "ToolSearch",
 };
 
+/// Env switch for the task-tracking arm: "Selects which task-tracking tools
+/// Claude Code provides in sessions that have them. By default, Claude Code
+/// provides the Task tools TaskCreate, TaskUpdate, TaskGet, and TaskList. Set
+/// to 0 to get the legacy TodoWrite tool instead." (env-vars reference.)
+pub const ENABLE_TASKS_ENV = "CLAUDE_CODE_ENABLE_TASKS";
+
+/// The four structured task-tracking tools that are the DEFAULT arm. Kept out
+/// of `ALWAYS_LOADED_TOOL_NAMES` because which arm is loaded is a runtime
+/// decision (`taskToolsEnabled`), not a fixed list -- the two arms are
+/// mutually exclusive, so a plain list cannot express either one.
+pub const TASK_TRACKING_TOOL_NAMES = [_][]const u8{ "TaskCreate", "TaskUpdate", "TaskGet", "TaskList" };
+
+/// The legacy arm, provided INSTEAD of the four above when
+/// `CLAUDE_CODE_ENABLE_TASKS` is explicitly falsy. TodoWrite's own row in the
+/// tools reference: "Disabled by default in favor of TaskCreate, TaskGet,
+/// TaskList, and TaskUpdate."
+pub const LEGACY_TASK_TRACKING_TOOL_NAME = "TodoWrite";
+
+pub fn isTaskTrackingToolName(name: []const u8) bool {
+    for (TASK_TRACKING_TOOL_NAMES) |n| {
+        if (std.mem.eql(u8, n, name)) return true;
+    }
+    return false;
+}
+
+/// Which task-tracking arm this session gets. Default on; only an explicitly
+/// falsy `CLAUDE_CODE_ENABLE_TASKS` (0/false/no/off) turns it off, so an
+/// unset or unrecognised value keeps the documented default. Read per call
+/// rather than cached: `core/env.zig`'s in-process override map is how the
+/// SDK's `update_environment_variables` changes a variable mid-run, and a
+/// cache would pin the tool set to whatever the first turn happened to see.
+pub fn taskToolsEnabled() bool {
+    return !env_mod.isDefinedFalsy(env_mod.getenv(ENABLE_TASKS_ENV));
+}
+
 pub fn isAlwaysLoadedToolName(name: []const u8) bool {
+    // The task-tracking arms, decided at runtime and mutually exclusive: one
+    // of the five names is always loaded and the other four are deferred.
+    if (isTaskTrackingToolName(name)) return taskToolsEnabled();
+    if (std.mem.eql(u8, name, LEGACY_TASK_TRACKING_TOOL_NAME)) return !taskToolsEnabled();
     for (ALWAYS_LOADED_TOOL_NAMES) |n| {
         if (std.mem.eql(u8, n, name)) return true;
     }
     return false;
+}
+
+/// The two tools Claude Code adds for a server that supports resources:
+/// ListMcpResourcesTool "Lists resources exposed by connected MCP servers"
+/// and ReadMcpResourceTool "Reads a specific MCP resource by URI". They are
+/// deferred by default (no resources-capable server, nothing to list) and
+/// promoted into the advertised set the moment one connects.
+pub fn isMcpResourceToolName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "ListMcpResourcesTool") or
+        std.mem.eql(u8, name, "ReadMcpResourceTool") or
+        std.mem.eql(u8, name, "ReadMcpResourceDirTool");
 }
 
 /// True when a tool's full schema should NOT be emitted on every
@@ -672,13 +723,37 @@ fn isSendUserMessageToolName(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(name, "SendUserMessage") or std.ascii.eqlIgnoreCase(name, "send_user_message");
 }
 
-pub fn renderDeferredToolNamesListFor(allocator: std.mem.Allocator, non_interactive: bool, hide_brief_gated_tools: bool) ![]u8 {
+/// Is `name` one of the tools whose full schema this turn already carries?
+fn isAdvertisedToolName(advertised: []const types.ToolSchema, name: []const u8) bool {
+    for (advertised) |schema| {
+        if (std.mem.eql(u8, schema.name, name)) return true;
+    }
+    return false;
+}
+
+/// `advertised` is the tool set whose full schemas this turn's request
+/// already carries. A tool present there must NOT also be named here: the
+/// advisory tells the model a schema is "NOT loaded this turn" and has to be
+/// fetched via ToolSearch first, which is a flat contradiction for a tool
+/// whose schema is right there in the same request. Deriving the exclusion
+/// from the advertised set rather than re-deciding it keeps the two sets
+/// disjoint by construction -- `collectSchemas` promotes the MCP resource
+/// tools out of the deferred set when a resources-capable server is
+/// connected, and this list drops them in the same breath without knowing
+/// why. Pass `&.{}` when no tool set has been built yet.
+pub fn renderDeferredToolNamesListFor(
+    allocator: std.mem.Allocator,
+    non_interactive: bool,
+    hide_brief_gated_tools: bool,
+    advertised: []const types.ToolSchema,
+) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
     var first = true;
     for (builtin_schemas) |schema| {
         if (!isDeferredTool(schema)) continue;
         if (!shouldAdvertiseDeferredTool(schema, non_interactive)) continue;
+        if (isAdvertisedToolName(advertised, schema.name)) continue;
         // cli-flags-missed-113/117: SendUserMessage is `--brief`-gated (off
         // by default) -- a model should not even be told it EXISTS (let
         // alone be able to ToolSearch its schema) unless the flag was
@@ -698,7 +773,7 @@ pub fn renderDeferredToolNamesListFor(allocator: std.mem.Allocator, non_interact
 /// that know the session is one-shot should use
 /// `renderDeferredToolNamesListFor(allocator, true, ...)`.
 pub fn renderDeferredToolNamesList(allocator: std.mem.Allocator) ![]u8 {
-    return renderDeferredToolNamesListFor(allocator, false, false);
+    return renderDeferredToolNamesListFor(allocator, false, false, &.{});
 }
 
 /// Sanitize MCP tool descriptions to mitigate prompt injection.
@@ -741,11 +816,21 @@ pub fn collectSchemas(
         out.deinit();
     }
 
+    // "Claude Code automatically provides tools to list and read MCP
+    // resources when servers support them." Resolved BEFORE the builtin loop
+    // so the two resource tools can be promoted out of the deferred set in
+    // the same pass. A server that declares `resources` is the only thing
+    // that can turn them on: with no such server they stay deferred, exactly
+    // as before. Reads only what a handshake already recorded -- the startup
+    // connect (`Client.connectUpfrontServers`, called once per session) is
+    // what puts a session there, never this function.
+    const resource_tools_live = if (mcp) |client| client.anyConnectedServerSupportsResources() else false;
+
     for (builtin_schemas) |schema| {
         // Skip deferred tools: their name is surfaced separately via
         // the deferred-tool-names system reminder. The model fetches
         // the full schema via ToolSearch on demand.
-        if (isDeferredTool(schema)) continue;
+        if (isDeferredTool(schema) and !(resource_tools_live and isMcpResourceToolName(schema.name))) continue;
         try out.ensureUnusedCapacity(1);
         const dup_name = try allocator.dupe(u8, schema.name);
         errdefer allocator.free(dup_name);
@@ -786,9 +871,20 @@ pub fn collectSchemas(
         const servers = client.list() catch break :blk;
         defer mcp_client.freeServers(allocator, servers);
         for (servers) |server| {
-            if (!client.isConnected(server.name)) continue;
-            const server_tools = client.listTools(server.name) catch continue;
-            defer mcp_client.freeToolInfos(allocator, server_tools);
+            // A live session is listed fresh; a server whose session has gone
+            // away is advertised from the last list this process saw of it.
+            // See `Client.cachedToolList` for why a dropped session must not
+            // take the server's tools out of the tool set: the terminal-error
+            // path of a `tools/call` clears the stdio session, so the round
+            // after a per-server `timeout` fired would otherwise offer no
+            // `mcp__*` tool at all. Neither branch connects.
+            const listed: ?[]mcp_client.ToolInfo = if (client.isConnected(server.name))
+                client.listTools(server.name) catch null
+            else
+                null;
+            defer if (listed) |l| mcp_client.freeToolInfos(allocator, l);
+            const server_tools: []const mcp_client.ToolInfo = listed orelse
+                (client.cachedToolList(server.name) orelse continue);
             for (server_tools) |tool| {
                 try out.ensureUnusedCapacity(1);
                 const schema_name = try mcp_name.buildMcpToolName(allocator, server.name, tool.name);
@@ -881,6 +977,90 @@ pub fn maxResultSizeForTool(tool_name: []const u8, global_default: usize) usize 
     return global_default;
 }
 
+/// Is `StructuredOutput` already in `schemas`?
+pub fn hasStructuredOutput(schemas: []const types.ToolSchema) bool {
+    for (schemas) |s| {
+        if (std.mem.eql(u8, s.name, structured_output_tool_name)) return true;
+    }
+    return false;
+}
+
+pub const structured_output_tool_name = "StructuredOutput";
+
+/// `schemas` plus the `StructuredOutput` tool, advertised EAGERLY with the
+/// caller's `--json-schema` as its input schema.
+///
+/// Documented (headless, "Get structured output"): `--json-schema` is
+/// delivered to the model as a tool it must call, and "the structured output
+/// [lands] in the structured_output field". zcode defines the tool and
+/// validates its payload, but left it in the DEFERRED set -- reachable only
+/// through a ToolSearch advisory -- so a `--json-schema` run advertised no
+/// `StructuredOutput` anywhere in its request. The model could not call the
+/// one tool it was required to call exactly once, every round failed the
+/// structured-output check, and the run burned its whole retry budget on
+/// byte-identical requests before exiting
+/// `error_max_structured_output_retries`. A tool the run REQUIRES cannot be
+/// one the model has to go looking for.
+///
+/// The tool's input schema is the caller's schema verbatim, which is both what
+/// the reference does and what makes the advertised contract match the one
+/// `tools/structured_output.validate` enforces; an empty/absent caller schema
+/// falls back to the builtin's permissive `{"type":"object"}`.
+///
+/// Returns a fresh list owned by the caller (free with `freeSchemas`);
+/// `schemas` is left untouched, so the caller frees it as before.
+pub fn withEagerStructuredOutput(
+    allocator: std.mem.Allocator,
+    schemas: []const types.ToolSchema,
+    caller_schema_json: []const u8,
+) ![]types.ToolSchema {
+    const template = blk: {
+        for (builtin_schemas) |s| {
+            if (std.mem.eql(u8, s.name, structured_output_tool_name)) break :blk s;
+        }
+        return error.StructuredOutputSchemaMissing;
+    };
+
+    var out = std.array_list.Managed(types.ToolSchema).init(allocator);
+    errdefer {
+        freeSchemas(allocator, out.toOwnedSlice() catch &.{});
+    }
+    try out.ensureUnusedCapacity(schemas.len + 1);
+    for (schemas) |s| try out.append(try dupeSchema(allocator, s));
+
+    var eager = template;
+    const trimmed = std.mem.trim(u8, caller_schema_json, " \t\r\n");
+    if (trimmed.len > 0) eager.json_schema = trimmed;
+    // Eager, not deferred: that is the whole point of this function.
+    eager.should_defer = false;
+    try out.append(try dupeSchema(allocator, eager));
+
+    return out.toOwnedSlice();
+}
+
+/// Deep-copy one schema with the exact field ownership `freeSchemas` expects.
+fn dupeSchema(allocator: std.mem.Allocator, s: types.ToolSchema) !types.ToolSchema {
+    const name = try allocator.dupe(u8, s.name);
+    errdefer allocator.free(name);
+    const description = try allocator.dupe(u8, s.description);
+    errdefer allocator.free(description);
+    const json_schema = try allocator.dupe(u8, s.json_schema);
+    errdefer allocator.free(json_schema);
+    const usage_hint = try allocator.dupe(u8, s.usage_hint);
+    errdefer allocator.free(usage_hint);
+    const search_hint = try allocator.dupe(u8, s.search_hint);
+    errdefer allocator.free(search_hint);
+    const output_schema = try allocator.dupe(u8, s.output_schema);
+    var copy = s;
+    copy.name = name;
+    copy.description = description;
+    copy.json_schema = json_schema;
+    copy.usage_hint = usage_hint;
+    copy.search_hint = search_hint;
+    copy.output_schema = output_schema;
+    return copy;
+}
+
 pub fn freeSchemas(
     allocator: std.mem.Allocator,
     schemas: []types.ToolSchema,
@@ -958,6 +1138,90 @@ test "collectSchemas round-trips search_hint without leak" {
     try testing.expect(saw_nonempty_search_hint);
 }
 
+test "bench-r3 tool-set-visibility: the four Task tools are the default task-tracking arm" {
+    // Documented (tools-reference, task tool availability): "wherever the
+    // tools are available, you get the four Task tools, or TodoWrite instead
+    // when you set CLAUDE_CODE_ENABLE_TASKS=0", and TodoWrite's own row:
+    // "disabled by default in favor of TaskCreate, TaskGet, TaskList, and
+    // TaskUpdate". The two arms are mutually exclusive in BOTH directions,
+    // which is what makes either assertion meaningful.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    try testing.expect(taskToolsEnabled());
+    for (TASK_TRACKING_TOOL_NAMES) |name| {
+        try testing.expect(isAlwaysLoadedToolName(name));
+    }
+    try testing.expect(!isAlwaysLoadedToolName(LEGACY_TASK_TRACKING_TOOL_NAME));
+
+    // The legacy arm: only an explicitly falsy value flips it.
+    try env_mod.setOverride(ENABLE_TASKS_ENV, "0");
+    try testing.expect(!taskToolsEnabled());
+    for (TASK_TRACKING_TOOL_NAMES) |name| {
+        try testing.expect(!isAlwaysLoadedToolName(name));
+    }
+    try testing.expect(isAlwaysLoadedToolName(LEGACY_TASK_TRACKING_TOOL_NAME));
+
+    // An explicitly truthy value, and an unrecognised one, both keep the
+    // documented default rather than falling through to the legacy arm.
+    try env_mod.setOverride(ENABLE_TASKS_ENV, "1");
+    try testing.expect(taskToolsEnabled());
+    try env_mod.setOverride(ENABLE_TASKS_ENV, "maybe");
+    try testing.expect(taskToolsEnabled());
+}
+
+test "bench-r3 tool-set-visibility: collectSchemas advertises the arm the env var selects" {
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    {
+        const schemas = try collectSchemas(testing.allocator, null, null);
+        defer freeSchemas(testing.allocator, schemas);
+        var task_tools: usize = 0;
+        var saw_todo_write = false;
+        for (schemas) |schema| {
+            if (isTaskTrackingToolName(schema.name)) task_tools += 1;
+            if (std.mem.eql(u8, schema.name, LEGACY_TASK_TRACKING_TOOL_NAME)) saw_todo_write = true;
+        }
+        try testing.expectEqual(TASK_TRACKING_TOOL_NAMES.len, task_tools);
+        try testing.expect(!saw_todo_write);
+    }
+
+    try env_mod.setOverride(ENABLE_TASKS_ENV, "0");
+    {
+        const schemas = try collectSchemas(testing.allocator, null, null);
+        defer freeSchemas(testing.allocator, schemas);
+        var task_tools: usize = 0;
+        var saw_todo_write = false;
+        for (schemas) |schema| {
+            if (isTaskTrackingToolName(schema.name)) task_tools += 1;
+            if (std.mem.eql(u8, schema.name, LEGACY_TASK_TRACKING_TOOL_NAME)) saw_todo_write = true;
+        }
+        try testing.expectEqual(@as(usize, 0), task_tools);
+        try testing.expect(saw_todo_write);
+    }
+}
+
+test "bench-r3 tool-set-visibility: the arm that is not loaded stays reachable via ToolSearch" {
+    // Whichever arm is deferred must still be NAMED in the deferred-tool
+    // advisory, or a model trained on the other spelling has no way to find
+    // it -- and the advisory must never name a tool whose schema the same
+    // request already carries.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const schemas = try collectSchemas(testing.allocator, null, null);
+    defer freeSchemas(testing.allocator, schemas);
+
+    const names = try renderDeferredToolNamesListFor(testing.allocator, true, false, schemas);
+    defer testing.allocator.free(names);
+
+    try testing.expect(std.mem.indexOf(u8, names, LEGACY_TASK_TRACKING_TOOL_NAME) != null);
+    for (TASK_TRACKING_TOOL_NAMES) |name| {
+        try testing.expect(std.mem.indexOf(u8, names, name) == null);
+    }
+}
+
 test "WebFetch output_schema is non-empty and parses as valid JSON" {
     // tools-12: tools with a stable structured result advertise an
     // output_schema. WebFetch declares {bytes, code, result, url}. Verify it is
@@ -1003,15 +1267,64 @@ test "collectSchemas round-trips output_schema without leak" {
     try testing.expect(saw_nonempty_output_schema);
 }
 
+test "bench-r1 headless-contract: --json-schema advertises StructuredOutput eagerly, with the caller's schema" {
+    // "Use `--output-format json` with `--json-schema` ... the structured
+    // output [goes] in the structured_output field", and the tool's own
+    // prompt says "You MUST call this tool exactly once". A run that REQUIRES
+    // a tool cannot leave it in the deferred set for the model to go looking
+    // for: zcode advertised 19 tools and none of them was StructuredOutput,
+    // so every round failed the structured-output check and the run burned
+    // its whole retry budget on byte-identical requests.
+    const alloc = testing.allocator;
+    const base = [_]types.ToolSchema{
+        .{ .name = "Read", .description = "d", .json_schema = "{}" },
+        .{ .name = "Bash", .description = "d", .json_schema = "{}" },
+    };
+    try testing.expect(!hasStructuredOutput(&base));
+
+    const caller_schema = "{\"type\":\"object\",\"required\":[\"functions\"]}";
+    const widened = try withEagerStructuredOutput(alloc, &base, caller_schema);
+    defer freeSchemas(alloc, widened);
+
+    try testing.expect(hasStructuredOutput(widened));
+    try testing.expectEqual(@as(usize, base.len + 1), widened.len);
+    // The pre-existing tools survive untouched, in order.
+    try testing.expectEqualStrings("Read", widened[0].name);
+    try testing.expectEqualStrings("Bash", widened[1].name);
+
+    const so = widened[widened.len - 1];
+    try testing.expectEqualStrings(structured_output_tool_name, so.name);
+    // The tool's INPUT schema is the caller's schema, so the advertised
+    // contract is the one the validator actually enforces.
+    try testing.expectEqualStrings(caller_schema, so.json_schema);
+    // Eager, not deferred -- that is the whole point.
+    //
+    // `isDeferredTool` is NOT asserted here, and still reports true for this
+    // copy: for a builtin it is keyed on the NAME
+    // (`!isAlwaysLoadedToolName`), not on the `should_defer` flag. Nothing on
+    // this path consults it -- `collectSchemas` applies that filter while
+    // building its list and the eager copy is appended afterwards, by
+    // `agent_runtime`'s per-round schema assembly -- so widening
+    // `isAlwaysLoadedToolName` would advertise StructuredOutput in every
+    // session instead of only the ones that asked for a schema.
+    try testing.expect(!so.should_defer);
+
+    // No caller schema: fall back to the builtin's permissive object shape
+    // rather than advertising an empty contract.
+    const permissive = try withEagerStructuredOutput(alloc, &base, "  ");
+    defer freeSchemas(alloc, permissive);
+    try testing.expectEqualStrings("{\"type\":\"object\"}", permissive[permissive.len - 1].json_schema);
+}
+
 test "StructuredOutput is present in the non-interactive tool set and absent in interactive" {
     // tools-09: the StructuredOutput tool is advertised only in a
     // non-interactive (one-shot) session. The deferred-names advisory must
     // list it when non_interactive=true and omit it when false.
-    const non_interactive_list = try renderDeferredToolNamesListFor(testing.allocator, true, false);
+    const non_interactive_list = try renderDeferredToolNamesListFor(testing.allocator, true, false, &.{});
     defer testing.allocator.free(non_interactive_list);
     try testing.expect(std.mem.indexOf(u8, non_interactive_list, "StructuredOutput") != null);
 
-    const interactive_list = try renderDeferredToolNamesListFor(testing.allocator, false, false);
+    const interactive_list = try renderDeferredToolNamesListFor(testing.allocator, false, false, &.{});
     defer testing.allocator.free(interactive_list);
     try testing.expect(std.mem.indexOf(u8, interactive_list, "StructuredOutput") == null);
 
@@ -1022,11 +1335,11 @@ test "StructuredOutput is present in the non-interactive tool set and absent in 
 }
 
 test "cli-flags-missed-113/117: renderDeferredToolNamesListFor hides SendUserMessage when hide_brief_gated_tools is set" {
-    const shown = try renderDeferredToolNamesListFor(testing.allocator, false, false);
+    const shown = try renderDeferredToolNamesListFor(testing.allocator, false, false, &.{});
     defer testing.allocator.free(shown);
     try testing.expect(std.mem.indexOf(u8, shown, "SendUserMessage") != null);
 
-    const hidden = try renderDeferredToolNamesListFor(testing.allocator, false, true);
+    const hidden = try renderDeferredToolNamesListFor(testing.allocator, false, true, &.{});
     defer testing.allocator.free(hidden);
     try testing.expect(std.mem.indexOf(u8, hidden, "SendUserMessage") == null);
     // Nothing else was dropped -- just the one gated name.
@@ -1212,6 +1525,126 @@ test "tools-missed-71: EnterWorktree takes name; ExitWorktree takes action keep|
     try testing.expect(std.mem.indexOf(u8, exit_schema, "\"remove\"") != null);
 }
 
+test "mcp: the resource tools are deferred until a server declares resources" {
+    // With no MCP client at all, ListMcpResourcesTool / ReadMcpResourceTool
+    // stay out of the advertised set -- they are deferred, and nothing can
+    // list or read resources that no server offers.
+    const schemas = try collectSchemas(testing.allocator, null, null);
+    defer freeSchemas(testing.allocator, schemas);
+    for (schemas) |s| {
+        try testing.expect(!isMcpResourceToolName(s.name));
+    }
+    // They still EXIST as builtins, so promoting them is a matter of the
+    // deferral gate and not of adding a schema.
+    try testing.expect(findSchema("ListMcpResourcesTool") != null);
+    try testing.expect(findSchema("ReadMcpResourceTool") != null);
+    try testing.expect(isMcpResourceToolName("ListMcpResourcesTool"));
+    try testing.expect(isMcpResourceToolName("ReadMcpResourceTool"));
+    try testing.expect(!isMcpResourceToolName("Read"));
+
+    // Still deferred means still NAMED in the advisory, so the model can
+    // ToolSearch them if it ever needs to.
+    const deferred = try renderDeferredToolNamesListFor(testing.allocator, false, false, schemas);
+    defer testing.allocator.free(deferred);
+    try testing.expect(std.mem.indexOf(u8, deferred, "ListMcpResourcesTool") != null);
+    try testing.expect(std.mem.indexOf(u8, deferred, "ReadMcpResourceTool") != null);
+}
+
+test "mcp: an advertised tool is never also named as deferred" {
+    // The advisory says a deferred tool's schema is NOT loaded this turn and
+    // must be fetched via ToolSearch first. Saying that about a tool whose
+    // full schema is in the same request contradicts itself, which is exactly
+    // what happened when the resource tools were promoted into the advertised
+    // set: they were handed over in full AND listed as deferred.
+    var advertised = [_]types.ToolSchema{
+        .{ .name = "ListMcpResourcesTool", .description = "", .json_schema = "{}" },
+        .{ .name = "ReadMcpResourceTool", .description = "", .json_schema = "{}" },
+        .{ .name = "ReadMcpResourceDirTool", .description = "", .json_schema = "{}" },
+    };
+    const list = try renderDeferredToolNamesListFor(testing.allocator, false, false, &advertised);
+    defer testing.allocator.free(list);
+    try testing.expect(std.mem.indexOf(u8, list, "ListMcpResourcesTool") == null);
+    try testing.expect(std.mem.indexOf(u8, list, "ReadMcpResourceTool") == null);
+    try testing.expect(std.mem.indexOf(u8, list, "ReadMcpResourceDirTool") == null);
+    // Every other deferred name is untouched.
+    try testing.expect(std.mem.indexOf(u8, list, "AttachContext") != null);
+
+    // And with nothing advertised they are all still listed.
+    const unfiltered = try renderDeferredToolNamesListFor(testing.allocator, false, false, &.{});
+    defer testing.allocator.free(unfiltered);
+    try testing.expect(std.mem.indexOf(u8, unfiltered, "ListMcpResourcesTool") != null);
+    try testing.expect(std.mem.indexOf(u8, unfiltered, "ReadMcpResourceDirTool") != null);
+}
+
+test "mcp: a resources-capable server adds the list and read resource tools" {
+    if (@import("../core/env.zig").getenv("CI") != null) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "servers.json", .data = "[]" });
+
+    // A newline-delimited-JSON server (the MCP stdio transport) that declares
+    // ONLY `resources`, so the two tools can come from nothing else. It
+    // answers tools/list with "method not found", exactly as a server that
+    // never declared the tools capability must.
+    const script_body =
+        \\import sys, json
+        \\for line in sys.stdin:
+        \\    line = line.strip()
+        \\    if not line:
+        \\        continue
+        \\    msg = json.loads(line)
+        \\    method = msg.get("method")
+        \\    rid = msg.get("id")
+        \\    if method == "initialize":
+        \\        out = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-06-18","capabilities":{"resources":{}},"serverInfo":{"name":"res","version":"1.0"}}}
+        \\    elif method == "resources/list":
+        \\        out = {"jsonrpc":"2.0","id":rid,"result":{"resources":[{"uri":"bench://doc","name":"doc"}]}}
+        \\    elif rid is None:
+        \\        continue
+        \\    else:
+        \\        out = {"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"not supported"}}
+        \\    sys.stdout.write(json.dumps(out) + "\n")
+        \\    sys.stdout.flush()
+    ;
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "res_server.py", .data = script_body });
+    const script = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "res_server.py");
+    defer testing.allocator.free(script);
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "servers.json");
+    defer testing.allocator.free(registry);
+
+    var client = try mcp_client.Client.init(testing.allocator, registry);
+    defer client.deinit();
+    const transport = try std.fmt.allocPrint(testing.allocator, "python3 -I -u '{s}'", .{script});
+    defer testing.allocator.free(transport);
+    try client.add("res", transport);
+
+    // Connect via a capability the server DOES have, so the handshake (and
+    // with it the capability record) happens without needing tools/list.
+    {
+        const resources = client.listResources("res") catch |err| {
+            std.debug.print("skipping resources-capability schema test: {}\n", .{err});
+            return;
+        };
+        mcp_client.freeResourceInfos(testing.allocator, resources);
+    }
+    try testing.expect(client.isConnected("res"));
+    try testing.expect(client.serverCapabilities("res").?.resources);
+    try testing.expect(!client.serverCapabilities("res").?.tools);
+    try testing.expect(client.anyConnectedServerSupportsResources());
+
+    const schemas = try collectSchemas(testing.allocator, &client, null);
+    defer freeSchemas(testing.allocator, schemas);
+    var saw_list = false;
+    var saw_read = false;
+    for (schemas) |s| {
+        if (std.mem.eql(u8, s.name, "ListMcpResourcesTool")) saw_list = true;
+        if (std.mem.eql(u8, s.name, "ReadMcpResourceTool")) saw_read = true;
+    }
+    try testing.expect(saw_list);
+    try testing.expect(saw_read);
+}
+
 test "tools-03: a stub MCP server's tools are advertised as mcp__<server>__<tool> once connected" {
     if (@import("../core/env.zig").getenv("CI") != null) return error.SkipZigTest;
 
@@ -1293,4 +1726,65 @@ test "tools-03: a stub MCP server's tools are advertised as mcp__<server>__<tool
         }
     }
     try testing.expect(saw_it);
+}
+
+test "mcp: collectSchemas never initiates a connection, even with the startup-connect policy on" {
+    if (@import("../core/env.zig").getenv("CI") != null) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "servers.json", .data = "[]" });
+
+    const script_body =
+        \\import sys, json
+        \\for line in sys.stdin:
+        \\    line = line.strip()
+        \\    if not line:
+        \\        continue
+        \\    msg = json.loads(line)
+        \\    rid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        out = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"lazy","version":"1.0"}}}
+        \\    elif method == "tools/list":
+        \\        out = {"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"ping","description":"ping","inputSchema":{"type":"object","properties":{}}}]}}
+        \\    elif rid is None:
+        \\        continue
+        \\    else:
+        \\        out = {"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"not supported"}}
+        \\    sys.stdout.write(json.dumps(out) + "\n")
+        \\    sys.stdout.flush()
+    ;
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "lazy_server.py", .data = script_body });
+    const script = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "lazy_server.py");
+    defer testing.allocator.free(script);
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "servers.json");
+    defer testing.allocator.free(registry);
+
+    var client = try mcp_client.Client.init(testing.allocator, registry);
+    defer client.deinit();
+    const transport = try std.fmt.allocPrint(testing.allocator, "python3 -I -u '{s}'", .{script});
+    defer testing.allocator.free(transport);
+    try client.add("lazy", transport);
+
+    // The non-interactive run policy. Even so, building the tool set must
+    // not spawn anything: the schema builder runs once per tool ROUND, and
+    // connecting from it turned every round into a scan of every configured
+    // server (and made the first API call of a `-p` run wait on servers the
+    // user never asked this invocation to start).
+    client.setConnectUpfront(true);
+
+    const schemas = try collectSchemas(testing.allocator, &client, null);
+    defer freeSchemas(testing.allocator, schemas);
+    try testing.expect(!client.isConnected("lazy"));
+    for (schemas) |s| {
+        try testing.expect(std.mem.indexOf(u8, s.name, "mcp__lazy__") == null);
+    }
+
+    // A server registered on disk (no `alwaysLoad`) is not one this
+    // invocation supplied with `--mcp-config`, so the startup connect leaves
+    // it for the first tool call that needs it.
+    try testing.expect(!client.loadsToolsUpfront("lazy"));
+    client.connectUpfrontServers();
+    try testing.expect(!client.isConnected("lazy"));
 }

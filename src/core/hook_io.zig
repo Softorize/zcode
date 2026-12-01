@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const sb = @import("std_io.zig");
+const arg_parse = @import("../tools/arg_parse.zig");
 
 pub const PermissionDecision = enum { allow, deny, ask, none };
 
@@ -40,6 +41,18 @@ pub const Result = struct {
     allocator: ?std.mem.Allocator = null,
     owned: std.ArrayList([]u8) = .empty,
 
+    /// Did the hook's stdout parse as "a single JSON object"?
+    ///
+    /// That is the exact condition the docs branch on: "Stdout is parsed as
+    /// JSON if it is a single JSON object. Otherwise it is plain text, which
+    /// UserPromptSubmit, UserPromptExpansion, SessionStart, and PostModelSwitch
+    /// add as context." A caller deciding whether it is holding structured
+    /// output or a line of prose has to ask this, not re-parse the bytes.
+    pub fn isJsonObject(self: *const Result) bool {
+        const p = self.parsed orelse return false;
+        return p.value == .object;
+    }
+
     pub fn deinit(self: *Result) void {
         if (self.allocator) |a| {
             for (self.owned.items) |slice| a.free(slice);
@@ -52,18 +65,25 @@ pub const Result = struct {
 
 /// hooks-permissions-09: base fields the reference's shared `Se` zod schema
 /// puts on EVERY hook invocation, tool or lifecycle alike -- `session_id`,
-/// `transcript_path`, `permission_mode`, `agent_id`, `prompt_id` (the
-/// reference also carries `agent_type`/`effort`, not modeled here: zcode has
-/// no reference-shaped agent-type/effort-tag to surface at the hook layer
-/// yet). An empty string means "the caller had nothing to report" and the
-/// field is omitted entirely, not emitted as `""`, so a hook script's
-/// `.session_id // empty` idiom sees an absent key rather than a blank one.
+/// `transcript_path`, `permission_mode`, `agent_id`, `prompt_id`,
+/// `agent_type`. (`effort` is still not modeled: zcode has no
+/// reference-shaped effort tag to surface at the hook layer yet.) An empty
+/// string means "the caller had nothing to report" and the field is omitted
+/// entirely, not emitted as `""`, so a hook script's `.session_id // empty`
+/// idiom sees an absent key rather than a blank one.
 pub const HookBaseFields = struct {
     session_id: []const u8 = "",
     transcript_path: []const u8 = "",
     permission_mode: []const u8 = "",
     agent_id: []const u8 = "",
     prompt_id: []const u8 = "",
+    /// The documented common field: "Agent name (for example, `"Explore"` or
+    /// `"security-reviewer"`). Present when the session uses `--agent` or the
+    /// hook fires inside a subagent. For subagents, the subagent's type takes
+    /// precedence over the session's `--agent` value." It is the resolved
+    /// `name` from the agent's frontmatter, not the filename -- which is also
+    /// what a `SubagentStart` matcher selects on.
+    agent_type: []const u8 = "",
 };
 
 fn writeBaseFields(w: anytype, base: HookBaseFields) !void {
@@ -72,6 +92,7 @@ fn writeBaseFields(w: anytype, base: HookBaseFields) !void {
     if (base.prompt_id.len > 0) try w.print(",\"prompt_id\":{f}", .{std.json.fmt(base.prompt_id, .{})});
     if (base.permission_mode.len > 0) try w.print(",\"permission_mode\":{f}", .{std.json.fmt(base.permission_mode, .{})});
     if (base.agent_id.len > 0) try w.print(",\"agent_id\":{f}", .{std.json.fmt(base.agent_id, .{})});
+    if (base.agent_type.len > 0) try w.print(",\"agent_type\":{f}", .{std.json.fmt(base.agent_type, .{})});
 }
 
 /// hooks-permissions-09: per-event extensions layered on top of the tool-event
@@ -139,11 +160,7 @@ pub fn buildToolEventPayloadFull(
         std.json.fmt(tool_name, .{}),
         std.json.fmt(cwd, .{}),
     });
-    if (isValidJson(allocator, tool_input_raw)) {
-        try w.writeAll(tool_input_raw);
-    } else {
-        try w.print("{f}", .{std.json.fmt(tool_input_raw, .{})});
-    }
+    try writeToolInput(allocator, w, tool_input_raw);
 
     const is_post = std.mem.eql(u8, event_name, "PostToolUse");
     const is_failure = std.mem.eql(u8, event_name, "PostToolUseFailure");
@@ -324,6 +341,97 @@ pub fn buildPostToolBatchPayload(
     try writeBaseFields(w, base);
     try w.writeAll("}");
     return allocator.dupe(u8, builder.items());
+}
+
+/// Write the `tool_input` value of a tool event's stdin payload.
+///
+/// The hooks contract documents `tool_input` as the tool's input **object**, so
+/// a hook script can read `.tool_input.command` / `.tool_input.file_path`.
+/// zcode, though, carries tool arguments internally as the flattened
+/// `key=value;key=value` blob described in `core/parse_helpers`'s "Flattened
+/// tool-arg encoding" note, and this function used to emit that blob verbatim
+/// as a JSON *string* -- so every documented `.tool_input.<field>` expression
+/// in every hook script evaluated to `null`, which is the quiet kind of
+/// incompatibility that makes a hook look like it ran and did nothing.
+///
+/// The blob is therefore rebuilt into an object here, walking it with
+/// `tools/arg_parse.PairIterator` -- the one decoder for the encoding, never a
+/// second copy of its scanner. Three cases:
+///
+///   * already valid JSON (an object from a caller that kept it, or `{}`)
+///     -> embedded verbatim, as before;
+///   * at least one `key=value` pair decoded -> that object;
+///   * nothing pair-shaped (a bare `"ls -la"`, or an empty blob)
+///     -> a JSON string, as before, because there is no object to be had and
+///     inventing `{}` would hide the argument text from the hook entirely.
+fn writeToolInput(allocator: std.mem.Allocator, w: *std.Io.Writer, tool_input_raw: []const u8) !void {
+    if (isValidJson(allocator, tool_input_raw)) {
+        try w.writeAll(tool_input_raw);
+        return;
+    }
+    if (try flatArgsToJsonObject(allocator, tool_input_raw)) |obj| {
+        defer allocator.free(obj);
+        try w.writeAll(obj);
+        return;
+    }
+    try w.print("{f}", .{std.json.fmt(tool_input_raw, .{})});
+}
+
+/// Rebuild a flattened tool-arg blob as a JSON object, or null when the blob
+/// holds no `key=value` pair at all. Caller owns the result.
+///
+/// The flattening is lossy about *types* -- every value reaches here as text --
+/// so a value that spells a JSON object, array, number, `true`, `false` or
+/// `null` is emitted as that JSON value and everything else as a string. That
+/// restores the shape a schema-typed field had when the model sent it (a
+/// `timeout` of `120` reads back as the number `120`, not `"120"`), at the cost
+/// of a value whose text happened to spell a literal: a hook that needs the
+/// exact bytes of a free-form field should read the string form with
+/// `tostring`. A length-prefixed pair -- the lossless form, used for any value
+/// the scanner could not carry -- is always a string, since the encoder only
+/// reaches for it on free-form text.
+fn flatArgsToJsonObject(allocator: std.mem.Allocator, args: []const u8) !?[]u8 {
+    var builder = sb.StringBuilder.init(allocator);
+    defer builder.deinit();
+    const w = builder.writer();
+
+    try w.writeByte('{');
+    var count: usize = 0;
+    var it = arg_parse.PairIterator.init(args);
+    while (it.next()) |pair| {
+        if (pair.key.len == 0) continue;
+        if (count > 0) try w.writeByte(',');
+        count += 1;
+        try w.print("{f}:", .{std.json.fmt(pair.key, .{})});
+        if (!pair.length_prefixed and isJsonValueLiteral(allocator, pair.value)) {
+            try w.writeAll(std.mem.trim(u8, pair.value, " \t\r\n"));
+        } else {
+            try w.print("{f}", .{std.json.fmt(pair.value, .{})});
+        }
+    }
+    try w.writeByte('}');
+
+    if (count == 0) return null;
+    return try allocator.dupe(u8, builder.items());
+}
+
+/// True when `bytes` spells a JSON value whose type the flattening would
+/// otherwise have thrown away. A bare word (`touch made.txt`) is not one.
+fn isJsonValueLiteral(allocator: std.mem.Allocator, bytes: []const u8) bool {
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    switch (trimmed[0]) {
+        '{', '[', '-', '0'...'9' => {},
+        't', 'f', 'n' => {
+            if (!std.mem.eql(u8, trimmed, "true") and
+                !std.mem.eql(u8, trimmed, "false") and
+                !std.mem.eql(u8, trimmed, "null")) return false;
+        },
+        // A `"quoted"` value already lost its quotes to `trimOuterQuotes`, and
+        // re-encoding it as a string is exactly right, so do not re-parse it.
+        else => return false,
+    }
+    return isValidJson(allocator, trimmed);
 }
 
 /// hooks-permissions-04: made `pub` so `agent_runtime.zig`'s PostToolBatch
@@ -659,6 +767,36 @@ test "hooks-permissions-09: buildLifecycleEventPayload emits base fields alongsi
     try testing.expectEqualStrings("plan", parsed.value.object.get("permission_mode").?.string);
 }
 
+test "buildLifecycleEventPayload emits agent_type, and omits it when empty" {
+    const with = try buildLifecycleEventPayload(
+        testing.allocator,
+        "SubagentStart",
+        "/repo",
+        .{},
+        .{ .agent_id = "agent_1f", .agent_type = "security-reviewer" },
+    );
+    defer testing.allocator.free(with);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, with, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("SubagentStart", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("agent_1f", parsed.value.object.get("agent_id").?.string);
+    try testing.expectEqualStrings("security-reviewer", parsed.value.object.get("agent_type").?.string);
+
+    // No agent active: the key is absent, not blank, so a hook script's
+    // `.agent_type // empty` idiom still sees an absent key.
+    const without = try buildLifecycleEventPayload(
+        testing.allocator,
+        "SubagentStart",
+        "/repo",
+        .{},
+        .{ .agent_id = "agent_1f" },
+    );
+    defer testing.allocator.free(without);
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, testing.allocator, without, .{});
+    defer parsed2.deinit();
+    try testing.expect(parsed2.value.object.get("agent_type") == null);
+}
+
 test "hooks-permissions-10: buildLifecycleEventPayload emits notification_type" {
     const p = try buildLifecycleEventPayload(
         testing.allocator,
@@ -915,4 +1053,85 @@ test "detectAsyncFirstLine returns null for a non-async line" {
     try testing.expectEqual(@as(?u64, null), detectAsyncFirstLine("{\"async\":false}"));
     // A regular contract object that does not declare async is not a sentinel.
     try testing.expectEqual(@as(?u64, null), detectAsyncFirstLine("{\"decision\":\"block\"}"));
+}
+
+test "tool_input is rebuilt as a JSON object from the flattened arg blob" {
+    // The hooks contract documents `tool_input` as the tool's input OBJECT, so
+    // a hook script reads `.tool_input.command`. zcode carries arguments as a
+    // flat `key=value;key=value` blob internally; emitting that verbatim as a
+    // JSON string made every documented `.tool_input.<field>` expression null.
+    const payload = try buildToolEventPayload(
+        testing.allocator,
+        "PreToolUse",
+        "Bash",
+        "command=touch made.txt;description=Create made.txt",
+        "/repo",
+    );
+    defer testing.allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("tool_input").?;
+    try testing.expect(input == .object);
+    try testing.expectEqualStrings("touch made.txt", input.object.get("command").?.string);
+    try testing.expectEqualStrings("Create made.txt", input.object.get("description").?.string);
+}
+
+test "a length-prefixed flat value survives into tool_input byte-for-byte" {
+    const payload = try buildToolEventPayload(
+        testing.allocator,
+        "PreToolUse",
+        "Write",
+        "file_path=/a.txt;content#15=one;\ntwo, three;",
+        "/repo",
+    );
+    defer testing.allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("tool_input").?;
+    try testing.expectEqualStrings("/a.txt", input.object.get("file_path").?.string);
+    try testing.expectEqualStrings("one;\ntwo, three", input.object.get("content").?.string);
+}
+
+test "a flat value that spells a JSON literal keeps its type in tool_input" {
+    const payload = try buildToolEventPayload(
+        testing.allocator,
+        "PreToolUse",
+        "Read",
+        "file_path=/a.txt;limit=100;replace_all=true",
+        "/repo",
+    );
+    defer testing.allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("tool_input").?;
+    try testing.expectEqual(@as(i64, 100), input.object.get("limit").?.integer);
+    try testing.expectEqual(true, input.object.get("replace_all").?.bool);
+}
+
+test "a non-pair-shaped tool_input still comes through as a string" {
+    // There is no object to be had from `ls -la`, and inventing `{}` would hide
+    // the argument text from the hook entirely.
+    const payload = try buildToolEventPayload(testing.allocator, "PreToolUse", "Bash", "ls -la", "/repo");
+    defer testing.allocator.free(payload);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("ls -la", parsed.value.object.get("tool_input").?.string);
+}
+
+test "isJsonObject distinguishes a JSON object from plain text" {
+    var obj = parseOutput(testing.allocator, "{\"additionalContext\":\"x\"}");
+    defer obj.deinit();
+    try testing.expect(obj.isJsonObject());
+
+    var prose = parseOutput(testing.allocator, "the deploy window closes at 16:00");
+    defer prose.deinit();
+    try testing.expect(!prose.isJsonObject());
+
+    // A bare JSON scalar is not "a single JSON object" either.
+    var scalar = parseOutput(testing.allocator, "42");
+    defer scalar.deinit();
+    try testing.expect(!scalar.isJsonObject());
 }

@@ -1,0 +1,57 @@
+{
+  "id": "mid-stream-disconnect-recovers",
+  "category": "api-protocol",
+  "title": "A connection cut mid-response is retried and the run still succeeds",
+  "doc_url": "https://platform.claude.com/docs/en/api/errors",
+  "notes": "'the SDK retries connection errors, timeouts, and the statuses 408, 409, 429, and 500 and above' -- a socket closed before the response finished is a connection error, not a result. The mock sends two SSE events and closes; the retry gets a whole reply. A streaming client sees a truncated stream and a non-streaming one sees a closed connection, and both must recover. A CLI that reports the partial text as the answer fails on the result contents.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply after the connection drops."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "disconnect",
+        "after_events": 2,
+        "text": "half a sentence that never arriv"
+      },
+      {
+        "type": "assistant",
+        "text": "Recovered after the disconnect.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Recovered after the disconnect."
+    },
+    {
+      "type": "request_count",
+      "min": 2,
+      "max": 6
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

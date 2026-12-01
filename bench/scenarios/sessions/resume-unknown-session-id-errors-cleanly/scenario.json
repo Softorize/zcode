@@ -1,0 +1,46 @@
+{
+  "id": "resume-unknown-session-id-errors-cleanly",
+  "category": "sessions",
+  "title": "--resume with an unknown session id fails without calling the API",
+  "doc_url": "https://code.claude.com/docs/en/sessions",
+  "notes": "sessions: \"If no stored session matches the ID, Claude Code reports `No conversation found with session ID: <session-id>`.\" The scenario asserts the observable part -- a non-zero exit and not one model request -- rather than the message text. A CLI that ignores --resume answers the prompt, exits 0 and fails.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--resume",
+      "3d9f1c70-8b2e-4a55-9c31-0f7e5a2b6d84"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "max": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "id": "text-mode-prints-plain-text",
+  "category": "headless-output",
+  "title": "--output-format text prints the reply as plain text and no envelope",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "The docs call text the default and describe it as 'plain text output', in contrast to json which is 'structured JSON with result, session ID, and metadata'. So stdout must carry the reply and must NOT carry the JSON envelope's keys. A CLI that always emits JSON fails the two not_contains assertions.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-text",
+    "prompt": "Reply with the marker on one line."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "PLAIN-TEXT-OK-5B21",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_contains", "value": "PLAIN-TEXT-OK-5B21"},
+    {"type": "stdout_not_contains", "value": "session_id"},
+    {"type": "stdout_not_contains", "value": "\"type\""},
+    {"type": "stdout_not_contains", "value": "\"subtype\""},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

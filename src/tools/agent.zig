@@ -3,8 +3,13 @@ const types = @import("../core/types.zig");
 const arg_parse = @import("arg_parse.zig");
 const agent_isolation = @import("../core/agent_isolation.zig");
 
-/// Maximum sub-agent nesting depth. Prevents recursive agent loops.
-pub const MAX_DEPTH: u8 = 2;
+// There is deliberately no nesting-depth constant here. The ceiling on
+// subagent layers is `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`, parsed by
+// `core/subagent_scope.zig` and enforced once at the spawn site
+// (`agent_runtime.spawnChildAgent`), which is the only place every route into
+// a child agent passes through. A second, hard-coded cap here sat ahead of
+// that check and silently clamped the documented default of three layers to
+// two.
 
 /// Configuration for a sub-agent invocation.
 pub const AgentRunConfig = struct {
@@ -59,7 +64,10 @@ pub fn parseArgs(args: []const u8) !AgentRunConfig {
         // stays an accepted synonym. `agent` (specialist type) and `name`
         // (team-addressable registry key) are distinct fields per the
         // reference; do not conflate them (tools-14).
-        .agent = arg_parse.getArg(args, "subagent_type") orelse arg_parse.getArg(args, "agent"),
+        // Resolved through `arg_parse.ARG_ALIAS_GROUPS`, which is also what
+        // `core/permission_rules` matches an `Agent(subagent_type:X)` rule
+        // over -- otherwise the rule misses a call that says `agent: X`.
+        .agent = arg_parse.primaryAliasArg(args, "subagent_type"),
         .model = arg_parse.getArg(args, "model"),
         .max_rounds = if (arg_parse.getArg(args, "max_rounds")) |v|
             std.fmt.parseInt(usize, v, 10) catch null
@@ -82,29 +90,12 @@ pub fn parseArgs(args: []const u8) !AgentRunConfig {
     };
 }
 
-/// Run a sub-agent with the given configuration.
-/// This function is called from the tool execution path in main.zig.
-/// The caller provides `run_fn` which creates an isolated AgentRuntime
-/// and executes the prompt, returning the final text output.
-///
-/// `depth` tracks nesting level. If depth >= MAX_DEPTH, the call is rejected.
-/// `max_tool_rounds` is the parent's configured max rounds (used to compute default).
-pub fn runSubAgent(
-    allocator: std.mem.Allocator,
-    config: AgentRunConfig,
-    depth: u8,
-    max_tool_rounds: usize,
-    run_fn: *const fn (allocator: std.mem.Allocator, prompt: []const u8, model: ?[]const u8, max_rounds: usize) anyerror![]u8,
-) ![]u8 {
-    if (depth >= MAX_DEPTH) {
-        return allocator.dupe(u8, "Error: maximum sub-agent nesting depth reached. Sub-agents cannot spawn further sub-agents beyond depth 2.");
-    }
-
-    const effective_max_rounds = config.max_rounds orelse (max_tool_rounds / 2);
-    const clamped_rounds = @max(@as(usize, 1), @min(effective_max_rounds, max_tool_rounds));
-
-    return run_fn(allocator, config.prompt, config.model, clamped_rounds);
-}
+// `runSubAgent` lived here: a spawn helper with its own copy of the depth
+// guard, reached by nothing but its own test since the live path became
+// `agent_tools.handleAgentRunTool` -> `agent_runtime.spawnChildAgent`. It is
+// gone rather than rewired, because a second spawn entry point with a second
+// opinion about the ceiling is how the cap came to disagree with
+// `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` in the first place.
 
 const testing = std.testing;
 
@@ -196,14 +187,8 @@ test "parseArgs relative cwd override is rejected" {
     try testing.expectError(agent_isolation.Error.CwdNotAbsolute, result);
 }
 
-test "depth guard rejects deep nesting" {
-    const config = AgentRunConfig{ .prompt = "test" };
-    // At MAX_DEPTH, should return error message
-    const result = try runSubAgent(testing.allocator, config, MAX_DEPTH, 10, dummyRunFn);
-    defer testing.allocator.free(result);
-    try testing.expect(std.mem.indexOf(u8, result, "maximum sub-agent nesting depth") != null);
-}
-
-fn dummyRunFn(_: std.mem.Allocator, _: []const u8, _: ?[]const u8, _: usize) anyerror![]u8 {
-    return error.NotImplemented;
-}
+// The depth guard's test moved with the guard: the nesting ceiling is now
+// asserted where it is enforced, in `agent_runtime.zig`'s
+// "the documented default permits three layers and refuses the fourth" and
+// "the AgentRun dispatch layer adds no depth cap of its own", plus the pure
+// boundary arithmetic in `core/subagent_scope.zig`.

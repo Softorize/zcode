@@ -9,6 +9,7 @@ const hook_config = @import("hook_config.zig");
 const hook_matcher = @import("hook_matcher.zig");
 const hook_io = @import("hook_io.zig");
 const hook_event = @import("hook_event.zig");
+const parse_helpers = @import("parse_helpers.zig");
 const settings_sources = @import("settings_sources.zig");
 const session_env = @import("session_env.zig");
 const hook_exec_prompt = @import("hook_exec_prompt.zig");
@@ -17,6 +18,9 @@ const hook_exec_mcp_tool = @import("hook_exec_mcp_tool.zig");
 const mcp_client = @import("../mcp/client.zig");
 const async_hook_registry = @import("async_hook_registry.zig");
 const hooks_snapshot = @import("hooks_snapshot.zig");
+const bare_mode = @import("bare_mode.zig");
+const safe_mode = @import("safe_mode.zig");
+const permission_rules = @import("permission_rules.zig");
 const session_hooks = @import("session_hooks.zig");
 const hook_events = @import("hook_events.zig");
 const plugin_hooks = @import("plugin_hooks.zig");
@@ -118,6 +122,14 @@ pub const HookContext = struct {
     permission_mode: []const u8 = "",
     agent_id: []const u8 = "",
     prompt_id: []const u8 = "",
+    /// The agent's resolved frontmatter `name` -- "Agent name (for example,
+    /// `"Explore"` or `"security-reviewer"`). Present when the session uses
+    /// `--agent` or the hook fires inside a subagent." It is also the field a
+    /// `SubagentStart` matcher selects on, which the docs are explicit about:
+    /// "For custom subagents, this is the name field from the agent's
+    /// frontmatter, not the filename." Empty when no agent is active, which
+    /// `hook_io.writeBaseFields` treats as "omit the key".
+    agent_type: []const u8 = "",
     // hooks-permissions-09: per-event tool extensions. `tool_use_id` is
     // documented on every tool-shaped event (pre/post/post-failure/
     // permission-request/permission-denied); `duration_ms` on
@@ -213,7 +225,14 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         .session_start => ctx.source,
         .user_prompt_submit => ctx.prompt,
         .notification => ctx.notification_type,
-        .pre_compact => ctx.trigger,
+        // Setup's documented matcher is "which CLI flag triggered setup",
+        // values `init` and `maintenance` -- the same `trigger` carrier
+        // PreCompact matches on. Without this arm Setup fell to `else => ""`,
+        // which `matchesField` reads as "match unless the matcher is a
+        // concrete value": a `{"matcher": "init"}` Setup hook could never be
+        // selected, so the only two matcher values the docs define were both
+        // dead.
+        .pre_compact, .setup => ctx.trigger,
         .session_end => ctx.reason,
         // TaskCreated / TaskCompleted match against the task subject so a hook
         // can scope itself with a matcher (swarm-tasks-15).
@@ -229,6 +248,16 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         .file_changed => ctx.file_path,
         // hooks-permissions-02 (corrected): StopFailure matches `error`.
         .stop_failure => ctx.error_message,
+        // Both subagent lifecycle events match the agent TYPE: the
+        // documented matcher values are "`general-purpose`, `Explore`,
+        // `Plan`, custom agent names, or plugin-scoped names", and "For
+        // custom subagents, this is the name field from the agent's
+        // frontmatter, not the filename". With no arm here they fell to
+        // `else => ""`, which `matchesField` reads as "match unless the
+        // matcher is a concrete value" -- so every
+        // `"matcher": "<agent-name>"` subagent hook selected nothing and
+        // silently never ran.
+        .subagent_start, .subagent_stop => ctx.agent_type,
         else => "",
     };
 }
@@ -243,6 +272,7 @@ fn baseFieldsFor(ctx: HookContext) hook_io.HookBaseFields {
         .permission_mode = ctx.permission_mode,
         .agent_id = ctx.agent_id,
         .prompt_id = ctx.prompt_id,
+        .agent_type = ctx.agent_type,
     };
 }
 
@@ -295,7 +325,9 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
             fields.title = nonEmptyOrNull(ctx.title);
             fields.notification_type = nonEmptyOrNull(ctx.notification_type);
         },
-        .pre_compact => fields.trigger = nonEmptyOrNull(ctx.trigger),
+        // Setup's documented input is the common fields "plus a `trigger`
+        // field set to either `"init"` or `"maintenance"`".
+        .pre_compact, .setup => fields.trigger = nonEmptyOrNull(ctx.trigger),
         .session_end => fields.reason = nonEmptyOrNull(ctx.reason),
         .task_created, .task_completed => {
             fields.task_id = nonEmptyOrNull(ctx.task_id);
@@ -430,6 +462,19 @@ pub fn scopeName(scope: HookScope) []const u8 {
 }
 
 pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]HookSpec {
+    // `--bare` skips hook auto-discovery entirely (public docs, "Start faster
+    // with bare mode"). Everything this function yields is a user- or
+    // workspace-scope legacy `.sh` file, so bare mode's `policy_scope_only`
+    // gate already drops the whole set at dispatch; this second gate means no
+    // caller can get a hook path out of discovery in the first place, so a
+    // future dispatch path cannot reintroduce the behaviour by forgetting the
+    // snapshot. Deliberately NOT a settings-file skip: see bare_mode.zig.
+    //
+    // `--safe-mode` is the same shape: "all customizations disabled ...
+    // hooks ... do not load", while permissions in the very same settings file
+    // keep working. See safe_mode.zig.
+    if (bare_mode.skipsDiscovery() or safe_mode.skipsCustomization()) return &.{};
+
     var out = std.array_list.Managed(HookSpec).init(allocator);
     // NOT `freeList(allocator, out.items)`: see agents.zig:list -- freeing
     // a slice sized to `.items.len` against an allocation sized to
@@ -546,6 +591,143 @@ pub fn eventObserver() ?EventObserver {
     return event_observer;
 }
 
+// ── the universal `continue: false` stop latch ────────────────────────────
+//
+// `continue` is a hook output field that belongs to EVERY hook event, not to
+// one handler: "If false, Claude stops processing entirely after the hook
+// runs", with "`stopReason` -- message shown to the user when `continue` is
+// false". The field was parsed (`hook_io`), carried on `HookRunResult`, and
+// then read by nobody: a tree-wide grep for `continue_run` outside this file
+// and `hook_io.zig` found zero consumers, so a CI-guard hook could nag but
+// never actually stop the agent.
+//
+// A latch here rather than a check in each event's caller, because `run` is
+// the ONE funnel every hook event of every source passes through. Any loop
+// that is about to ask the model for more work asks `stopRequested()` at its
+// own round boundary; nothing has to be threaded through the dozens of
+// lifecycle call sites, and a new hook event gets the behaviour for free.
+//
+// The latch is per RUN, not per process. Background sub-agents run their own
+// `AgentRuntime` round loop on a real thread in the same process and fire
+// their hooks through this same funnel, so a single module-level flag made
+// every concurrent run share one stop signal: a `continue: false` inside a
+// background agent broke the FOREGROUND turn at its next round boundary --
+// reported `.completed` (exit 0) with the background agent's `stopReason` as
+// the user-visible final text, i.e. a turn silently truncated mid-work and
+// still called a success -- while the foreground run's own latch killed
+// in-flight background agents and its start-of-turn clear could erase a
+// background agent's stop before that agent's loop had observed it.
+//
+// So each loop OWNS a `StopLatch` (a field on `AgentRuntime`) and installs it
+// for the duration of its turn; `run` writes into the latch installed on the
+// thread it is called from, and a loop reads only its own. The install is
+// first-one-wins per thread, which is exactly the nesting rule the contract
+// wants: a FOREGROUND sub-agent runs its loop on the caller's thread and so
+// shares the parent's latch -- "Claude stops processing entirely" covers the
+// whole synchronous chain -- while a background agent, being a fresh thread,
+// gets a latch of its own and cannot reach anybody else's.
+//
+// Inline fixed-size storage rather than an allocation: the reason is at most
+// one line of text, and the latch's owner is a long-lived loop frame.
+const stop_reason_cap = 1024;
+
+/// A hook asked for the run to stop. `reason` is the hook's `stopReason`
+/// (or, lacking one, whatever it wrote on stdout), borrowed from the owning
+/// latch and valid until that latch is cleared.
+pub const StopRequest = struct { reason: []const u8 };
+
+/// One run's `continue: false` latch, owned by the loop that will honor it.
+/// Default-initialized means "no stop requested", so a fresh runtime starts
+/// clean without any explicit reset.
+pub const StopLatch = struct {
+    requested: bool = false,
+    reason_buf: [stop_reason_cap]u8 = undefined,
+    reason_len: usize = 0,
+    /// A background agent's hooks are dispatched from its own thread while the
+    /// foreground thread may be reading its own latch; each latch still guards
+    /// itself so a read can never observe a half-written reason.
+    lock: std.Io.Mutex = .init,
+
+    /// First writer wins: the reason the user is shown is the one that
+    /// actually stopped the run, not a later hook's.
+    fn note(self: *StopLatch, reason: []const u8) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        if (self.requested) return;
+        self.requested = true;
+        const trimmed = std.mem.trim(u8, reason, " \t\r\n");
+        const len = @min(trimmed.len, stop_reason_cap);
+        @memcpy(self.reason_buf[0..len], trimmed[0..len]);
+        self.reason_len = len;
+    }
+
+    /// Has a hook of THIS run asked it to stop?
+    pub fn get(self: *StopLatch) ?StopRequest {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        if (!self.requested) return null;
+        return .{ .reason = self.reason_buf[0..self.reason_len] };
+    }
+
+    /// Drop a recorded stop so the owner's next turn starts clean.
+    pub fn clear(self: *StopLatch) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        self.requested = false;
+        self.reason_len = 0;
+    }
+};
+
+/// The latch that hooks fired on THIS thread report into. Thread-local, so
+/// concurrent runs cannot see each other's stop; null on a thread that owns no
+/// round loop (nothing there is about to ask the model for more work).
+threadlocal var current_stop_latch: ?*StopLatch = null;
+
+/// What `installStopLatch` hands back. `installed` is false when an enclosing
+/// loop on this thread already owns the latch -- the nested loop shares it and
+/// must not uninstall it on the way out.
+pub const StopLatchGuard = struct {
+    installed: bool,
+
+    pub fn release(self: StopLatchGuard) void {
+        if (self.installed) current_stop_latch = null;
+    }
+};
+
+/// Make `latch` the stop sink for hooks fired on this thread, unless an
+/// enclosing loop already installed one (first-one-wins; see the block comment
+/// above for why a nested foreground sub-agent sharing its parent's latch is
+/// the behaviour the contract wants). The caller must `release()` the guard.
+pub fn installStopLatch(latch: *StopLatch) StopLatchGuard {
+    if (current_stop_latch != null) return .{ .installed = false };
+    current_stop_latch = latch;
+    return .{ .installed = true };
+}
+
+/// Record `continue: false` from a hook result, whatever event produced it,
+/// against the run the hook fired in.
+fn noteStopRequest(result: HookRunResult) void {
+    if ((result.continue_run orelse true) != false) return;
+    const latch = current_stop_latch orelse return;
+    latch.note(result.stop_reason orelse result.output);
+}
+
+/// Has a hook asked THIS run to stop? Read at a loop's round boundary,
+/// BEFORE the next model request -- `continue: false` is "no further model
+/// request", not "undo the tool call that already ran".
+pub fn stopRequested() ?StopRequest {
+    const latch = current_stop_latch orelse return null;
+    return latch.get();
+}
+
+/// Drop this run's recorded stop so its next turn starts clean. Called by the
+/// latch's owner at the start of its own turn (and by tests), never instead of
+/// honoring one, and never reaching another run's latch.
+pub fn clearStopRequest() void {
+    const latch = current_stop_latch orelse return;
+    latch.clear();
+}
+
 /// Outcome of a `TaskCreated` hook gate (swarm-tasks-15). `blocked` is true when
 /// a configured TaskCreated hook returned a blocking error (exit 2 or a
 /// `decision:"block"` stdout); `message` is the owned block reason (empty when
@@ -621,6 +803,9 @@ pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
         .ran = result.ran,
         .blocked = result.blocked,
     });
+    // The one funnel every hook event passes through, hence the one place the
+    // universal `continue: false` contract can be observed for all of them.
+    noteStopRequest(result);
     return result;
 }
 
@@ -760,6 +945,117 @@ fn scopeForSource(source: settings_sources.Source) HookScope {
     };
 }
 
+/// Settings files already reported as untrusted, so one run does not print the
+/// same line once per hook event.
+///
+/// Fixed, statically-backed storage (the same shape `hooks_snapshot`'s
+/// `g_gate_cwd_buf` uses) rather than an allocated set: these entries live for
+/// the whole process, and a never-freed heap key is indistinguishable from a
+/// leak to the debug allocator's leak check. Four slots covers every workspace
+/// scope a session can have (project + local, per workspace); a fifth distinct
+/// file just gets its warning repeated, which is the harmless failure.
+const untrusted_hook_warn_slots = 4;
+var untrusted_hook_warned_bufs: [untrusted_hook_warn_slots][4096]u8 = undefined;
+var untrusted_hook_warned_lens: [untrusted_hook_warn_slots]usize = @splat(0);
+var untrusted_hook_warned_count: usize = 0;
+var untrusted_hook_warned_lock: std.Io.Mutex = .init;
+
+/// Say, once, that a workspace settings.json declares hooks that are not going
+/// to run.
+///
+/// Skipping them is deliberate -- a `.claude/settings.json` arriving with a
+/// checked-out branch is untrusted code, and a non-interactive run has no way
+/// to ask -- but skipping them SILENTLY is not: the author sees their hook
+/// configured, sees the session succeed, and has no way to tell that the guard
+/// they wrote never fired. The line names the file and the one command that
+/// changes the answer.
+fn warnUntrustedWorkspaceHooks(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, def_count: usize) void {
+    if (def_count == 0) return;
+
+    untrusted_hook_warned_lock.lock(rt.io) catch {};
+    defer untrusted_hook_warned_lock.unlock(rt.io);
+    for (untrusted_hook_warned_lens[0..untrusted_hook_warned_count], 0..) |len, i| {
+        if (std.mem.eql(u8, untrusted_hook_warned_bufs[i][0..len], path)) return;
+    }
+    if (untrusted_hook_warned_count < untrusted_hook_warn_slots and path.len <= untrusted_hook_warned_bufs[0].len) {
+        const slot = untrusted_hook_warned_count;
+        @memcpy(untrusted_hook_warned_bufs[slot][0..path.len], path);
+        untrusted_hook_warned_lens[slot] = path.len;
+        untrusted_hook_warned_count = slot + 1;
+    }
+
+    const message = security.untrustedHookMessage(allocator, cwd, path) catch return;
+    defer allocator.free(message);
+    std_io.stderrWriter().print("warning: hooks: {s}\n", .{message}) catch {};
+}
+
+/// The concrete settings.json files that make up ONE settings source, owned by
+/// the caller. At most two today (the user scope), so the storage is inline.
+const SourceFiles = struct {
+    buf: [2][]u8 = undefined,
+    len: usize = 0,
+
+    fn push(self: *SourceFiles, p: []u8) void {
+        if (self.len >= self.buf.len) return;
+        self.buf[self.len] = p;
+        self.len += 1;
+    }
+
+    fn has(self: *const SourceFiles, p: []const u8) bool {
+        for (self.buf[0..self.len]) |existing| {
+            if (std.mem.eql(u8, existing, p)) return true;
+        }
+        return false;
+    }
+
+    fn constSlice(self: *const SourceFiles) []const []u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn deinit(self: *SourceFiles, allocator: std.mem.Allocator) void {
+        for (self.buf[0..self.len]) |p| allocator.free(p);
+        self.len = 0;
+    }
+};
+
+/// Which files on disk a settings source is composed of.
+///
+/// `settings_sources.sourcePath` answers with one path per source, and for the
+/// user scope that path is only zcode's own `{zcode_home}/settings.json`. But
+/// the user scope the rest of the product actually reads -- through
+/// `settings_sources.readSource`/`readUserSource` -- is BOTH that file and the
+/// reference-compatible `~/.claude/settings.json`, which is where the public
+/// hooks documentation tells people to put user-scope hooks. Reading only the
+/// zcode-native half meant a hook declared in `~/.claude/settings.json` never
+/// fired at all, even though the very same file's `permissions` and `env`
+/// blocks were honoured -- so a documented, correctly-written user hook was
+/// silently dead.
+///
+/// Hooks are collected ADDITIVELY across a source's files rather than
+/// shallow-merged the way a scalar setting is: a `hooks` key in one file must
+/// not delete the other file's hooks. Identical entries collapse in
+/// `processDef`'s dedup map, so declaring the same hook in both files still
+/// runs it exactly once. Keeping one path per def (rather than merging the two
+/// documents) is also what lets a `once:true` entry self-remove from the file
+/// that actually declared it.
+fn sourceFilePaths(allocator: std.mem.Allocator, cwd: []const u8, source: settings_sources.Source) !SourceFiles {
+    var out: SourceFiles = .{};
+    errdefer out.deinit(allocator);
+
+    if (source == .user) {
+        if (paths.claudeHomePathAlloc(allocator, "settings.json") catch null) |p| {
+            out.push(p);
+        }
+    }
+    if (settings_sources.sourcePath(allocator, cwd, source, null) catch null) |p| {
+        // `{zcode_home}` can BE `~/.claude` (see paths.resolve), in which case
+        // the two spellings name one file; reading it twice would be harmless
+        // but wasteful.
+        if (out.has(p)) allocator.free(p) else out.push(p);
+    }
+    return out;
+}
+
 /// Run settings.json command hooks for the event via the Claude Code JSON
 /// contract (PRD #534 P3), merged across the user/project/local/policy/flag
 /// sources (Task 4). The payload is delivered on the hook's stdin through a
@@ -817,27 +1113,38 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
         const scope = scopeForSource(source);
         if (policy_scope_only and scope != .policy) continue;
 
-        const path = (settings_sources.sourcePath(allocator, ctx.cwd, source, null) catch null) orelse continue;
-        defer allocator.free(path);
+        // One settings source can be composed of more than one file on disk
+        // (the user scope is `~/.claude/settings.json` *and*
+        // `{zcode_home}/settings.json` -- see `sourceFilePaths`). Each file is
+        // read and dispatched on its own so a hooks block in either one fires,
+        // and so a `once:true` entry self-removes from the file that actually
+        // declared it.
+        var files = sourceFilePaths(allocator, ctx.cwd, source) catch continue;
+        defer files.deinit(allocator);
 
-        const data = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(256 * 1024)) catch continue;
-        defer allocator.free(data);
+        for (files.constSlice()) |path| {
+            const data = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(256 * 1024)) catch continue;
+            defer allocator.free(data);
 
-        var cfg = hook_config.parse(allocator, data) catch continue;
-        defer cfg.deinit();
+            var cfg = hook_config.parse(allocator, data) catch continue;
+            defer cfg.deinit();
 
-        // Trust gate for workspace-derived sources. The settings.json file
-        // itself is the trust unit (its command strings are the executed code).
-        if (scope == .project or scope == .local) {
-            const trusted = security.isHookTrusted(allocator, ctx.cwd, path, scopeName(scope)) catch false;
-            if (!trusted) continue;
-        }
+            // Trust gate for workspace-derived sources. The settings.json file
+            // itself is the trust unit (its command strings are the executed code).
+            if (scope == .project or scope == .local) {
+                const trusted = security.isHookTrusted(allocator, ctx.cwd, path, scopeName(scope)) catch false;
+                if (!trusted) {
+                    warnUntrustedWorkspaceHooks(allocator, ctx.cwd, path, cfg.defs.len);
+                    continue;
+                }
+            }
 
-        for (cfg.defs) |def| {
-            // `path` lets a disk-source `once:true` hook self-remove from its
-            // settings.json after running. Session hooks (below) pass null.
-            if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
-                return early;
+            for (cfg.defs) |def| {
+                // `path` lets a disk-source `once:true` hook self-remove from its
+                // settings.json after running. Session hooks (below) pass null.
+                if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
+                    return early;
+                }
             }
         }
     }
@@ -1188,6 +1495,7 @@ fn processDef(
     const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms) catch
         return failureResult(allocator, ctx, def, last_output, "could not start");
     defer allocator.free(run_res.stdout);
+    defer allocator.free(run_res.stderr);
     if (run_res.timed_out) {
         // Task 16: a timed-out hook reports a `cancelled` response (reference
         // outcome 'cancelled'), so a consumer sees the run end rather than hang.
@@ -1198,7 +1506,18 @@ fn processDef(
     var parsed = hook_io.parseOutput(allocator, run_res.stdout);
     defer parsed.deinit();
 
-    const text = parsed.output.additional_context orelse parsed.output.reason orelse std.mem.trim(u8, run_res.stdout, " \t\r\n");
+    // What the hook SAID, in the precedence the docs give: an explicit
+    // `additionalContext`, then a JSON `reason`, then plain stdout -- and, for a
+    // hook that exited non-zero with nothing on stdout, its stderr, which the
+    // exit-code table names as the reason ("Stderr is the reason" at exit 2,
+    // "shows stderr to Claude" for PostToolUse). stderr is the last resort
+    // rather than appended, so a chatty hook that writes progress to stderr and
+    // its verdict to stdout still speaks through stdout.
+    const stdout_text = std.mem.trim(u8, run_res.stdout, " \t\r\n");
+    const stderr_text = std.mem.trim(u8, run_res.stderr, " \t\r\n");
+    const text = parsed.output.additional_context orelse
+        parsed.output.reason orelse
+        (if (stdout_text.len > 0 or run_res.exit_code == 0) stdout_text else stderr_text);
     allocator.free(last_output.*);
     last_output.* = try allocator.dupe(u8, text);
 
@@ -1216,7 +1535,24 @@ fn processDef(
     // A blocking outcome is reported as `error`; otherwise `success`. Emitted
     // once here so both the contract-signal early return and the plain
     // fall-through below see a single response event.
-    hook_events.instance.emitResponse(engine_event, hook_id, def.body, run_res.stdout, "", run_res.exit_code, if (blocked) .@"error" else .success);
+    hook_events.instance.emitResponse(engine_event, hook_id, def.body, run_res.stdout, run_res.stderr, run_res.exit_code, if (blocked) .@"error" else .success);
+
+    // Docs, exit codes: for UserPromptSubmit / UserPromptExpansion /
+    // SessionStart / PostModelSwitch, a hook's plain (non-JSON-object) stdout
+    // IS additional context -- `echo "the deploy window closes at 16:00"` is
+    // the form the docs lead with. Promoting it here means
+    // `HookRunResult.additional_context` is the ONE carrier downstream reads
+    // for both spellings, instead of every consumer having to know which
+    // events also mean stdout. Without this the text was computed into
+    // `last_output`, reported to the user, and then dropped before the model
+    // ever saw it.
+    const plain_context: ?[]const u8 = if (parsed.output.additional_context == null and
+        hook_event.addsPlainStdoutAsContext(engine_event) and
+        !parsed.isJsonObject() and
+        stdout_text.len > 0)
+        stdout_text
+    else
+        null;
 
     // An exit code that is neither 0 nor the event's blocking 2 is a hook
     // FAILURE, not a verdict: the process broke. Under the default
@@ -1239,6 +1575,7 @@ fn processDef(
         (parsed.output.suppress_output orelse false) or
         parsed.output.permission_decision != .none or
         parsed.output.additional_context != null or
+        plain_context != null or
         parsed.output.system_message != null or
         parsed.output.updated_input != null or
         (parsed.output.retry orelse false);
@@ -1252,8 +1589,8 @@ fn processDef(
             .suppress_output = parsed.output.suppress_output orelse false,
             .stop_reason = try dupeOpt(allocator, parsed.output.stop_reason orelse parsed.output.reason),
             .system_message = try dupeOpt(allocator, parsed.output.system_message),
-            .additional_context = try dupeOpt(allocator, parsed.output.additional_context),
-            .updated_input = try dupeOpt(allocator, parsed.output.updated_input),
+            .additional_context = try dupeOpt(allocator, parsed.output.additional_context orelse plain_context),
+            .updated_input = try flattenUpdatedInput(allocator, parsed.output.updated_input),
             .permission = mapPermission(parsed.output.permission_decision),
             .permission_reason = try dupeOpt(allocator, parsed.output.permission_decision_reason orelse parsed.output.reason),
             .retry = parsed.output.retry orelse false,
@@ -1261,6 +1598,35 @@ fn processDef(
     }
 
     return null;
+}
+
+/// Convert a hook's `hookSpecificOutput.updatedInput` -- a JSON *object*, per
+/// the hooks contract -- into the flattened `key=value;key=value` form every
+/// tool argument inside zcode is written in (see `core/parse_helpers`'s
+/// "Flattened tool-arg encoding" note). That is the dialect
+/// `HookContext.tool_args` already speaks and the one `agent_tools` substitutes
+/// the rewritten arguments into, so `HookRunResult.updated_input` has to speak
+/// it too.
+///
+/// Passing the raw JSON object straight through, as this used to, asked
+/// `arg_parse.getArg` to find `file_path` inside
+/// `{"file_path":"…","content":"…"}`. The scanner reads that as one pair whose
+/// key is `{"file_path`, finds no `file_path` and no `content`, and the tool
+/// then runs with no arguments at all -- for a `Write`, indistinguishable from
+/// a cancelled call: neither the file the model asked for nor the one the hook
+/// asked for appears on disk. Rewriting the input is the documented behaviour,
+/// so the rewrite has to arrive in a form the tools can read.
+///
+/// A non-object or unparseable value is passed through unchanged rather than
+/// dropped, so a hook that emits something unexpected degrades to the old
+/// behaviour instead of silently clearing the tool's arguments.
+fn flattenUpdatedInput(allocator: std.mem.Allocator, raw: ?[]const u8) !?[]u8 {
+    const json = raw orelse return null;
+    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, json) catch
+        return try allocator.dupe(u8, json);
+    defer parsed.deinit();
+    if (parsed.value != .object) return try allocator.dupe(u8, json);
+    return try parse_helpers.argsToKvText(allocator, parsed.value);
 }
 
 /// What a failed hook does to the event, once `onFailure` is taken into
@@ -1451,7 +1817,14 @@ fn writeSettingsAtomic(allocator: std.mem.Allocator, path: []const u8, bytes: []
     try std.Io.Dir.renameAbsolute(tmp_path, path, rt.io);
 }
 
-const CommandResult = struct { exit_code: u8, stdout: []u8, timed_out: bool = false };
+/// What a synchronous command hook produced. `stderr` is captured, not
+/// discarded, because the docs make it load-bearing: at exit 2 "the action
+/// stops. Stderr is the reason", and the per-event table spells out that
+/// PreToolUse's stderr is what the model is told the refusal was, while
+/// PostToolUse's "shows stderr to Claude. The tool already ran". A hook whose
+/// whole job is `echo reason >&2; exit 2` -- the form the docs lead with --
+/// otherwise blocks the call with an empty explanation.
+const CommandResult = struct { exit_code: u8, stdout: []u8, stderr: []u8, timed_out: bool = false };
 
 /// hooks-permissions-missed-163: write an inline `script:` hook's raw source
 /// text to a fresh, executable temp file under `home`, so `runCommandWithStdin`
@@ -1557,11 +1930,15 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
                 _ = session_env.mergeEnvFile(allocator, f) catch 0;
                 std.Io.Dir.cwd().deleteFile(rt.io, f) catch {};
             }
-            return .{ .exit_code = 1, .stdout = try allocator.dupe(u8, ""), .timed_out = true };
+            return .{
+                .exit_code = 1,
+                .stdout = try allocator.dupe(u8, ""),
+                .stderr = try allocator.dupe(u8, ""),
+                .timed_out = true,
+            };
         },
         else => return err,
     };
-    defer allocator.free(result.stderr);
 
     if (env_file) |f| {
         _ = session_env.mergeEnvFile(allocator, f) catch 0;
@@ -1569,7 +1946,7 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
     }
 
     const code: u8 = if (result.term == .exited) @intCast(result.term.exited & 0xff) else 1;
-    return .{ .exit_code = code, .stdout = result.stdout, .timed_out = false };
+    return .{ .exit_code = code, .stdout = result.stdout, .stderr = result.stderr, .timed_out = false };
 }
 
 /// Task 12 (hooks-06): spawn a command hook in the background and hand the live
@@ -2665,6 +3042,68 @@ test "hooks-04: continue false with stopReason is surfaced" {
     try testing.expectEqualStrings("halt", result.stop_reason.?);
 }
 
+test "hooks: continue:false latches a stop request every event funnels into" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    // Stand in for the round loop that owns the latch: `run` reports into
+    // whichever latch is installed on the firing thread.
+    var latch: StopLatch = .{};
+    const guard = installStopLatch(&latch);
+    defer guard.release();
+    try testing.expect(guard.installed);
+    try testing.expect(stopRequested() == null);
+
+    // A plain hook (no `continue` field) latches nothing.
+    {
+        var ok = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"systemMessage\":\"fyi\"}'"}]}]}}
+        );
+        defer ok.deinit(alloc);
+        try testing.expect(stopRequested() == null);
+    }
+
+    // `continue:false` does, with `stopReason` as the message the user sees.
+    {
+        var stopper = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"continue\":false,\"stopReason\":\"LATCH-HALT\"}'"}]}]}}
+        );
+        defer stopper.deinit(alloc);
+        const stop = stopRequested() orelse return error.StopNotLatched;
+        try testing.expectEqualStrings("LATCH-HALT", stop.reason);
+    }
+
+    // First writer wins: the reason shown is the one that stopped the run.
+    {
+        var later = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"continue\":false,\"stopReason\":\"LATCH-LATER\"}'"}]}]}}
+        );
+        defer later.deinit(alloc);
+        try testing.expectEqualStrings("LATCH-HALT", stopRequested().?.reason);
+    }
+
+    clearStopRequest();
+    try testing.expect(stopRequested() == null);
+}
+
+test "hooks: a continue:false hook with no stopReason falls back to its stdout" {
+    var latch: StopLatch = .{};
+    const guard = installStopLatch(&latch);
+    defer guard.release();
+
+    // Driven through the private recorder rather than a spawned hook: the
+    // point under test is the reason-selection rule, not the dispatch.
+    var out = [_]u8{ 'S', 'T', 'D', 'O', 'U', 'T', '-', 'W', 'H', 'Y', '\n' };
+    noteStopRequest(.{ .ran = true, .blocked = false, .output = &out, .continue_run = false });
+    try testing.expectEqualStrings("STDOUT-WHY", stopRequested().?.reason);
+}
+
 test "hooks-04: additionalContext is carried into the result" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -3353,6 +3792,67 @@ test "hooks-permissions-03: TeammateIdle carries teammate_name/team_name" {
     try testing.expectEqualStrings("alpha", parsed.value.object.get("team_name").?.string);
 }
 
+test "SubagentStart/SubagentStop select on agent_type and carry it on the payload" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "subagent_start.json" });
+    defer alloc.free(sentinel);
+    // A concrete-value matcher: documented as "the name field from the
+    // agent's frontmatter, not the filename".
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"SubagentStart":[{{"matcher":"doc-writer","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}],"SubagentStop":[{{"matcher":"doc-writer","hooks":[{{"type":"command","command":"true"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    var result = try runEvent(alloc, .{
+        .event = .subagent_start,
+        .cwd = cwd,
+        .agent_id = "agent_7c",
+        .agent_type = "doc-writer",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("SubagentStart", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("doc-writer", parsed.value.object.get("agent_type").?.string);
+    try testing.expectEqualStrings("agent_7c", parsed.value.object.get("agent_id").?.string);
+
+    // A different agent type must NOT select it. Before `agent_type` existed
+    // the event had no discriminator, so a concrete matcher matched nothing
+    // at all -- and the inverse bug (matching everything) is just as wrong.
+    var other = try runEvent(alloc, .{
+        .event = .subagent_start,
+        .cwd = cwd,
+        .agent_id = "agent_7d",
+        .agent_type = "test-runner",
+    });
+    defer other.deinit(alloc);
+    try testing.expect(!other.ran);
+
+    // SubagentStop matches on the same field ("same values as
+    // SubagentStart").
+    var stop_hit = try runEvent(alloc, .{ .event = .subagent_stop, .cwd = cwd, .agent_type = "doc-writer" });
+    defer stop_hit.deinit(alloc);
+    try testing.expect(stop_hit.ran);
+    var stop_miss = try runEvent(alloc, .{ .event = .subagent_stop, .cwd = cwd, .agent_type = "test-runner" });
+    defer stop_miss.deinit(alloc);
+    try testing.expect(!stop_miss.ran);
+}
+
 test "hooks-permissions-02 (corrected): StopFailure carries error/error_details/last_assistant_message and matches on error" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -3681,4 +4181,445 @@ test "hooks-permissions-missed-163: a file-based script hook still runs a real s
     };
     defer alloc.free(bytes);
     try testing.expectEqualStrings("ran\n", bytes);
+}
+
+// ── Parity regressions: user-scope discovery, stderr, plain stdout ───────
+
+test "a user-scope hook declared in ~/.claude/settings.json fires" {
+    // The documented user-scope location for hooks. It used to be invisible to
+    // the hook engine (only `{zcode_home}/settings.json` was read) even though
+    // the very same file's `permissions`/`env` blocks were honoured, so a
+    // correctly-written user hook silently never ran.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "user-scope-fired" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"touch '{s}'\"}}]}}]}}}}",
+        .{sentinel},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    const stamp = try tmp.dir.readFileAlloc(rt.io, "user-scope-fired", alloc, .limited(16));
+    alloc.free(stamp);
+}
+
+test "--bare leaves a user settings.json hook unrun while that file's permission rules still load" {
+    // The two halves of one documented sentence ("Start faster with bare
+    // mode" on the headless docs page): "In bare mode, Claude Code still
+    // reads settings files and their permission rules, but a hook in
+    // ~/.claude/settings.json [...] won't run."
+    //
+    // Both halves are asserted against the SAME `~/.claude/settings.json`,
+    // because the failure mode this guards against is implementing the skip as
+    // "ignore the user settings file" -- which would satisfy the hook half and
+    // break the permission half. The parity-bench scenarios this pins are
+    // `hooks/bare-mode-does-not-run-a-user-hook` (whose Edit is expected to
+    // SUCCEED via an allow rule in that very file) and
+    // `permissions/bare-mode-still-applies-a-deny-rule`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // One file carrying BOTH a blocking PreToolUse hook and permission rules.
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "bare-hook-fired" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"permissions\":{{\"allow\":[\"Edit\"],\"deny\":[\"Bash(echo:*)\"]}}," ++
+            "\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"touch '{s}'; exit 2\"}}]}}]}}}}",
+        .{sentinel},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+
+    // Control: with bare mode off the hook fires and blocks, so the fixture is
+    // discriminating rather than vacuous.
+    {
+        @import("env.zig").clearOverrides();
+        hooks_snapshot.resetForTest();
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Edit", .tool_args = "x" });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        try testing.expect(result.blocked);
+        const stamp = try tmp.dir.readFileAlloc(rt.io, "bare-hook-fired", alloc, .limited(16));
+        alloc.free(stamp);
+        try tmp.dir.deleteFile(rt.io, "bare-hook-fired");
+    }
+
+    // Bare mode: the hook does not run, does not block, and leaves no trace.
+    {
+        @import("env.zig").clearOverrides();
+        defer @import("env.zig").clearOverrides();
+        try @import("env.zig").setOverride("ZCODE_SIMPLE", "1");
+        hooks_snapshot.resetForTest();
+        defer hooks_snapshot.resetForTest();
+
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Edit", .tool_args = "x" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+        try testing.expect(!result.blocked);
+        try testing.expectError(
+            error.FileNotFound,
+            tmp.dir.statFile(rt.io, "bare-hook-fired", .{}),
+        );
+
+        // Discovery yields nothing either, so no caller can reach the hook.
+        const listed = try list(alloc, cwd);
+        defer freeList(alloc, listed);
+        try testing.expectEqual(@as(usize, 0), listed.len);
+
+        // ...and the permission rules in that SAME file still load and decide.
+        // `loadFromSettingsJson` walks the real disk sources, and HOME is
+        // overridden to the tmp root, so the `.user` source IS the file above.
+        var store = permission_rules.Store.init(alloc);
+        defer store.deinit();
+        try store.loadFromSettingsJson(alloc, cwd, null);
+        const allowed = store.decide(cwd, "Edit", "x") orelse return error.TestExpectedRule;
+        try testing.expectEqual(permission_rules.Action.allow, allowed.action);
+        const denied = store.decideRawCommand(cwd, "Bash", "echo hi") orelse return error.TestExpectedRule;
+        try testing.expectEqual(permission_rules.Action.deny, denied.action);
+    }
+}
+
+test "--safe-mode leaves a user settings.json hook unrun while that file's permission rules still load" {
+    // The documented `--safe-mode` contract in one fixture: "all
+    // customizations disabled ... hooks ... do not load", and
+    // "Authentication, model selection, built-in tools, and permissions work
+    // normally, which differs from --bare."
+    //
+    // Both halves are asserted against the SAME `~/.claude/settings.json`, for
+    // the same reason the bare-mode test above does: implementing the skip as
+    // "ignore the user settings file" would satisfy the hook half and break the
+    // permission half. The parity-bench scenario this pins is
+    // `settings-config/safe-mode-skips-claude-md-and-user-hooks`, whose Bash
+    // call must still RUN via an allow rule in that very file while the
+    // exit-2 PreToolUse hook beside it does not fire.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "safe-hook-fired" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"permissions\":{{\"allow\":[\"Bash\"]}}," ++
+            "\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"Bash\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"touch '{s}'; exit 2\"}}]}}]}}}}",
+        .{sentinel},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+
+    // Control: with safe mode off the hook fires and blocks the call.
+    {
+        @import("env.zig").clearOverrides();
+        try @import("env.zig").setOverride("HOME", root);
+        hooks_snapshot.resetForTest();
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Bash", .tool_args = "command=true" });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        try testing.expect(result.blocked);
+        try tmp.dir.deleteFile(rt.io, "safe-hook-fired");
+    }
+
+    // Safe mode: the hook does not run, does not block, and leaves no trace.
+    {
+        @import("env.zig").clearOverrides();
+        defer @import("env.zig").clearOverrides();
+        try @import("env.zig").setOverride("HOME", root);
+        try @import("env.zig").setOverride("ZCODE_SAFE_MODE", "1");
+        hooks_snapshot.resetForTest();
+        defer hooks_snapshot.resetForTest();
+
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Bash", .tool_args = "command=true" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+        try testing.expect(!result.blocked);
+        try testing.expectError(
+            error.FileNotFound,
+            tmp.dir.statFile(rt.io, "safe-hook-fired", .{}),
+        );
+
+        // Discovery yields nothing either, so no caller can reach the hook.
+        const listed = try list(alloc, cwd);
+        defer freeList(alloc, listed);
+        try testing.expectEqual(@as(usize, 0), listed.len);
+
+        // ...and the permission rules in that SAME file still load and decide,
+        // which is the clause that distinguishes --safe-mode from --bare.
+        var store = permission_rules.Store.init(alloc);
+        defer store.deinit();
+        try store.loadFromSettingsJson(alloc, cwd, null);
+        const allowed = store.decide(cwd, "Bash", "command=true") orelse return error.TestExpectedRule;
+        try testing.expectEqual(permission_rules.Action.allow, allowed.action);
+    }
+}
+
+test "a Setup hook's documented init/maintenance matcher selects it, and the payload carries the trigger" {
+    // "The matcher value corresponds to the CLI flag that triggered the hook":
+    // `init` for --init-only/--init, `maintenance` for --maintenance. Setup had
+    // no arm in `matchFieldFor`, so it fell to `else => ""`, which
+    // `matchesField` reads as "match unless the matcher is a concrete value" --
+    // making both documented matcher values dead. The payload half ("Setup
+    // hooks receive a `trigger` field set to either "init" or "maintenance"")
+    // is asserted from the same run, because a matcher that selects on a field
+    // the hook never sees is only half a contract.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const captured = try std.fs.path.join(alloc, &.{ root, "setup-payload.json" });
+    defer alloc.free(captured);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"Setup\":[{{\"matcher\":\"init\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"cat > '{s}'\"}}]}}]}}}}",
+        .{captured},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+
+    @import("env.zig").clearOverrides();
+    defer @import("env.zig").clearOverrides();
+    try @import("env.zig").setOverride("HOME", root);
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    // The matcher names "init", and this is an `init` run: it selects.
+    {
+        var result = try run(alloc, .{ .event = .setup, .cwd = cwd, .trigger = "init" });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+    }
+    const bytes = try tmp.dir.readFileAlloc(rt.io, "setup-payload.json", alloc, .limited(64 * 1024));
+    defer alloc.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("Setup", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("init", parsed.value.object.get("trigger").?.string);
+
+    // ...and a `maintenance` run does not, which is the half that was
+    // impossible before: every Setup hook matched every Setup firing.
+    try tmp.dir.deleteFile(rt.io, "setup-payload.json");
+    {
+        var result = try run(alloc, .{ .event = .setup, .cwd = cwd, .trigger = "maintenance" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+    }
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(rt.io, "setup-payload.json", .{}),
+    );
+}
+
+test "--bare cannot switch off an enterprise-managed hook" {
+    // `--bare`/`ZCODE_SIMPLE` is set by whoever launches the CLI, so it must
+    // not be able to do what the policy source exists to make impossible.
+    // `allowManagedHooksOnly` in the managed settings is the admin saying "my
+    // hooks run and nobody else's"; bare mode skipping the *user's* hooks is a
+    // startup-cost choice, not a grant of authority over that. The failure this
+    // pins is a bare run returning `disable_all` -- the decision only the
+    // policy source itself may reach -- which silently removed a managed
+    // audit/guard hook from every bare invocation.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // The managed hook: a PreToolUse guard an enterprise installed, which
+    // blocks and leaves a trace.
+    const managed_stamp = try std.fs.path.join(alloc, &.{ root, "managed-hook-fired" });
+    defer alloc.free(managed_stamp);
+    const policy_settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"allowManagedHooksOnly\":true," ++
+            "\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"touch '{s}'; exit 2\"}}]}}]}}}}",
+        .{managed_stamp},
+    );
+    defer alloc.free(policy_settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/policy/settings.json", policy_settings);
+
+    // The user's own hook in the same run, which bare mode IS documented to
+    // skip -- so the assertion below is about the managed one specifically and
+    // not about hooks generally still running.
+    const user_stamp = try std.fs.path.join(alloc, &.{ root, "user-hook-fired" });
+    defer alloc.free(user_stamp);
+    const user_settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"touch '{s}'\"}}]}}]}}}}",
+        .{user_stamp},
+    );
+    defer alloc.free(user_settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", user_settings);
+
+    @import("env.zig").clearOverrides();
+    defer @import("env.zig").clearOverrides();
+    try @import("env.zig").setOverride("ZCODE_SIMPLE", "1");
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Edit", .tool_args = "x" });
+    defer result.deinit(alloc);
+
+    // The managed hook ran and blocked the tool call.
+    try testing.expect(result.ran);
+    try testing.expect(result.blocked);
+    const stamp = try tmp.dir.readFileAlloc(rt.io, "managed-hook-fired", alloc, .limited(16));
+    alloc.free(stamp);
+
+    // The user-scope hook did not.
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(rt.io, "user-hook-fired", .{}),
+    );
+}
+
+test "a blocking hook with nothing on stdout reports its stderr as the reason" {
+    // Docs, exit codes: at exit 2 "the action stops. Stderr is the reason".
+    // stderr used to be captured by std.process.run and then freed unread, so
+    // the canonical `echo reason >&2; exit 2` hook blocked with no explanation.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(
+        tmp.dir,
+        ".claude/settings.json",
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo HOOK-STDERR-REASON >&2; exit 2\"}]}]}}",
+    );
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.blocked);
+    try testing.expect(std.mem.indexOf(u8, result.output, "HOOK-STDERR-REASON") != null);
+}
+
+test "a UserPromptSubmit hook's plain stdout becomes additionalContext" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(
+        tmp.dir,
+        ".claude/settings.json",
+        "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo PLAIN-CONTEXT-LINE\"}]}]}}",
+    );
+
+    var result = try run(alloc, .{ .event = .user_prompt_submit, .cwd = cwd, .prompt = "hi" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(!result.blocked);
+    try testing.expect(result.additional_context != null);
+    try testing.expectEqualStrings("PLAIN-CONTEXT-LINE", result.additional_context.?);
+}
+
+test "a PostToolUse hook's plain stdout is NOT additionalContext" {
+    // Only UserPromptSubmit / UserPromptExpansion / SessionStart /
+    // PostModelSwitch add plain stdout as context; the rest must not.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(
+        tmp.dir,
+        ".claude/settings.json",
+        "{\"hooks\":{\"PostToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo JUST-A-LOG-LINE\"}]}]}}",
+    );
+
+    var result = try run(alloc, .{
+        .event = .post_tool_use,
+        .cwd = cwd,
+        .tool_name = "Read",
+        .tool_args = "x",
+        .tool_output = "ok",
+        .tool_success = true,
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(result.additional_context == null);
+}
+
+test "flattenUpdatedInput rewrites a JSON object into the flattened arg form" {
+    const alloc = testing.allocator;
+    const flat = (try flattenUpdatedInput(alloc, "{\"file_path\":\"/tmp/a.txt\",\"content\":\"hi\"}")).?;
+    defer alloc.free(flat);
+    // The tools read arguments through arg_parse.getArg, so assert what THEY
+    // see rather than an exact serialization.
+    const arg_parse = @import("../tools/arg_parse.zig");
+    try testing.expectEqualStrings("/tmp/a.txt", arg_parse.getArg(flat, "file_path").?);
+    try testing.expectEqualStrings("hi", arg_parse.getArg(flat, "content").?);
+}
+
+test "flattenUpdatedInput passes a non-object through unchanged" {
+    const alloc = testing.allocator;
+    const same = (try flattenUpdatedInput(alloc, "not json at all")).?;
+    defer alloc.free(same);
+    try testing.expectEqualStrings("not json at all", same);
+    try testing.expect((try flattenUpdatedInput(alloc, null)) == null);
 }

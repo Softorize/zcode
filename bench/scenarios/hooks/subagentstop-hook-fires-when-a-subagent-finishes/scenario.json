@@ -1,0 +1,100 @@
+{
+  "id": "subagentstop-hook-fires-when-a-subagent-finishes",
+  "category": "hooks",
+  "title": "A SubagentStop hook fires when a subagent's own loop finishes",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "SubagentStop is one of the documented hook events, listed under 'Subagents and tasks' and described as firing for a subagent's stop, with exit 2 'Prevents the subagent from stopping'. A main-loop Stop hook is already covered; this is the subagent arm, which is what a team relies on to run a check after delegated work rather than after the whole session. The subagent is synchronous on purpose, so the ordering is fixed: three main-loop requests, and the hook log exists by the time the run ends.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-stopper.md": "---\nname: bench-stopper\ndescription: A subagent that exists to finish, for the SubagentStop hook.\nbackground: false\n---\n\nYou are the bench stopper subagent. Reply with one line and stop.\n",
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/subagentstop.log\"\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "hooks": {
+        "SubagentStop": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench stopper."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_substop_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-stopper",
+              "description": "Run the bench stopper",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SUBAGENT-REPLY-8E35",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "hook_fired",
+      "path": "subagentstop.log",
+      "contains": "SubagentStop"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_substop_1",
+      "is_error": false,
+      "content_contains": "BENCH-SUBAGENT-REPLY-8E35"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

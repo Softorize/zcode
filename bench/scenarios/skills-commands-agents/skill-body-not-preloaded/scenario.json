@@ -1,0 +1,63 @@
+{
+  "id": "skill-body-not-preloaded",
+  "category": "skills-commands-agents",
+  "title": "A skill's body is not in context until the skill is invoked",
+  "doc_url": "https://code.claude.com/docs/en/skills",
+  "notes": "Progressive disclosure: the description is in context, the full SKILL.md content loads only when the skill is invoked. The prompt never invokes the skill, so the body marker must be absent while the description marker is present. Asserting both together is what stops the check passing vacuously -- a CLI that found nothing at all fails the first assertion.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-notes/SKILL.md": "---\nname: bench-notes\ndescription: SKILL-DESC-61F7 -- summarise the bench notes. Use when the user asks about bench notes.\n---\n\nSKILL-BODY-C40D is the body of the bench-notes skill. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello from the bench mock.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "SKILL-DESC-61F7",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKILL-BODY-C40D",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

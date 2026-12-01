@@ -40,6 +40,128 @@ pub fn isPathGitignored(allocator: std.mem.Allocator, cwd: []const u8, path: []c
     return result.term == .exited and result.term.exited == 0;
 }
 
+/// Which of `candidates` git reports as ignored inside the repo at `cwd`, as a set
+/// of the same slices the caller passed in (borrowed, so they must outlive
+/// the returned set). Caller calls `deinit` on it.
+///
+/// `isPathGitignored` spawns one `git` per path, which is fine for a single
+/// probe and hopeless for a search: a Grep over a few thousand files would
+/// mean a few thousand processes. This asks once, over `--stdin`, which is
+/// how Grep can respect .gitignore the way the docs say it does without
+/// reimplementing git's pattern semantics (nested .gitignore files, negation,
+/// `core.excludesFile`, `.git/info/exclude`) and getting them subtly wrong.
+///
+/// `--no-index` is deliberate: it asks "do the ignore rules match this
+/// path?", not "is this path untracked AND ignored?". That is the question
+/// ripgrep answers too -- rg knows nothing about the index and skips a
+/// tracked-but-ignored file all the same.
+///
+/// Fails open, exactly like `isPathGitignored`: no git, not a repo, or a
+/// crashed invocation yields an empty set, so a probe failure can only ever
+/// mean "nothing was filtered", never "everything was".
+pub fn ignoredPathSet(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    candidates: []const []const u8,
+) std.StringHashMap(void) {
+    var set = std.StringHashMap(void).init(allocator);
+    if (candidates.len == 0) return set;
+
+    // Index the caller's slices by their canonical form so the set ends up
+    // holding THEIR pointers, not ones into git's stdout (freed before we
+    // return). The key is normalized rather than raw because git does not
+    // echo the pathspec spelling back unchanged -- see `normalizeKeyAlloc`.
+    var by_value = std.StringHashMap([]const u8).init(allocator);
+    defer {
+        var kit = by_value.keyIterator();
+        while (kit.next()) |k| allocator.free(k.*);
+        by_value.deinit();
+    }
+    for (candidates) |p| {
+        const key = normalizeKeyAlloc(allocator, cwd, p) catch continue;
+        // A duplicate candidate spelling maps to one key; keep the first and
+        // free the loser so the key set stays leak-free.
+        const gop = by_value.getOrPut(key) catch {
+            allocator.free(key);
+            return set;
+        };
+        if (gop.found_existing) {
+            allocator.free(key);
+        } else {
+            gop.value_ptr.* = p;
+        }
+    }
+
+    var argv = std.array_list.Managed([]const u8).init(allocator);
+    defer argv.deinit();
+
+    var next: usize = 0;
+    while (next < candidates.len) {
+        argv.clearRetainingCapacity();
+        // `--no-index` asks "do the ignore rules match?" rather than "is
+        // this untracked and ignored?". No `-z`: git refuses it outside
+        // `--stdin` ("fatal: -z only makes sense with --stdin"), so the
+        // output is newline-separated. A path containing a literal newline
+        // therefore cannot be matched back to its candidate and is simply
+        // not filtered -- failing open on a pathological filename, which is
+        // the same direction every other failure here takes.
+        argv.appendSlice(&.{ "git", "check-ignore", "--no-index", "--" }) catch return set;
+
+        // One invocation per argv-sized batch: ARG_MAX is ~1 MiB on the
+        // platforms we run on, and a repo-wide search can hand us tens of
+        // thousands of paths.
+        var batch_bytes: usize = 0;
+        while (next < candidates.len and batch_bytes < 64 * 1024) {
+            argv.append(candidates[next]) catch return set;
+            batch_bytes += candidates[next].len + 1;
+            next += 1;
+        }
+
+        const result = std.process.run(allocator, rt.io, .{
+            .argv = argv.items,
+            .cwd = .{ .path = cwd },
+            .stdout_limit = .limited(16 * 1024 * 1024),
+            .stderr_limit = .limited(64 * 1024),
+        }) catch return set;
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+
+        // 0 = some of these paths are ignored, 1 = none are, anything else =
+        // git could not answer (no repo, bad args). Only exit 0 carries a
+        // list; exit 1 is a clean "nothing here", and the rest fail open.
+        if (result.term == .exited and result.term.exited == 1) continue;
+        if (!(result.term == .exited and result.term.exited == 0)) return set;
+
+        var it = std.mem.splitScalar(u8, result.stdout, '\n');
+        while (it.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (line.len == 0) continue;
+            const key = normalizeKeyAlloc(allocator, cwd, line) catch continue;
+            defer allocator.free(key);
+            if (by_value.get(key)) |owned| set.put(owned, {}) catch return set;
+        }
+    }
+    return set;
+}
+
+/// The key both sides of the echo are matched on.
+///
+/// `git check-ignore` answers by echoing the pathspec back, but it does not
+/// promise to echo the SPELLING it was handed: git 2.39 prints
+/// `/repo/./a.txt` verbatim while newer git normalizes the `/./` away. Matching
+/// git's output against the caller's raw slices therefore filtered nothing at
+/// all on a host with a newer git -- silently, because this layer fails open,
+/// so `.gitignore` simply stopped being respected (Grep's documented default,
+/// and Glob's `CLAUDE_CODE_GLOB_NO_IGNORE=false`). Both sides now go through
+/// one canonical form instead, so neither git's version nor the caller's path
+/// spelling can decide the answer. A relative answer is resolved against the
+/// repo `cwd` the question was asked in, which is what git prints it relative
+/// to.
+fn normalizeKeyAlloc(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolve(allocator, &.{path});
+    return std.fs.path.resolve(allocator, &.{ cwd, path });
+}
+
 /// The conventional global gitignore path: `$HOME/.config/git/ignore`.
 /// Mirrors the reference's `getGlobalGitignorePath`. Caller owns the slice.
 pub fn getGlobalGitignorePath(allocator: std.mem.Allocator) ![]u8 {
@@ -166,6 +288,113 @@ test "isPathGitignored reports an ignored path as true and others false" {
 
     try testing.expect(isPathGitignored(testing.allocator, cwd, "secret.txt"));
     try testing.expect(!isPathGitignored(testing.allocator, cwd, "keep.txt"));
+}
+
+test "ignoredPathSet answers for a whole candidate list in one pass" {
+    // The batched form of the probe above: a Grep over a few thousand files
+    // cannot afford one `git` per file, which is why this exists at all.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    runGit(cwd, &.{ "git", "init" }) catch return; // skip if git unavailable
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "secret.txt\nbuild/\n" });
+    try tmp.dir.createDirPath(rt.io, "build");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "secret.txt", .data = "shh\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "keep.txt", .data = "ok\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "build/out.o", .data = "bin\n" });
+
+    const candidates = [_][]const u8{ "secret.txt", "keep.txt", "build/out.o" };
+    var set = ignoredPathSet(testing.allocator, cwd, &candidates);
+    defer set.deinit();
+
+    try testing.expect(set.contains("secret.txt"));
+    try testing.expect(set.contains("build/out.o"));
+    try testing.expect(!set.contains("keep.txt"));
+
+    // The set holds the CALLER's slices, so it stays valid after git's own
+    // stdout is freed -- which it is, before the call returns.
+    try testing.expectEqual(@as(u32, 2), set.count());
+}
+
+test "ignoredPathSet is empty for an empty candidate list" {
+    var set = ignoredPathSet(testing.allocator, ".", &.{});
+    defer set.deinit();
+    try testing.expectEqual(@as(u32, 0), set.count());
+}
+
+test "normalizeKeyAlloc gives one key for every spelling of a path" {
+    // The invariant the echo match depends on. git answers by echoing the
+    // pathspec back and is free to tidy it up on the way -- 2.39 prints
+    // `/repo/./a.txt` verbatim, newer git prints `/repo/a.txt` -- so the
+    // caller's spelling and git's answer have to meet on a canonical form or
+    // the match silently misses and nothing is filtered.
+    const alloc = testing.allocator;
+    const spellings = [_][]const u8{
+        "/repo/a.txt",
+        "/repo/./a.txt",
+        "/repo//a.txt",
+        "/repo/sub/../a.txt",
+        "/repo/./sub/.././a.txt",
+    };
+    const want = try normalizeKeyAlloc(alloc, "/repo", spellings[0]);
+    defer alloc.free(want);
+    for (spellings) |s| {
+        const got = try normalizeKeyAlloc(alloc, "/repo", s);
+        defer alloc.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
+
+    // A relative answer is resolved against the repo the question was asked
+    // in, which is what git prints it relative to.
+    const rel = try normalizeKeyAlloc(alloc, "/repo", "a.txt");
+    defer alloc.free(rel);
+    try testing.expectEqualStrings(want, rel);
+}
+
+test "ignoredPathSet answers the same whichever way the caller spells a path" {
+    // The regression this pins is invisible on a host whose git echoes the
+    // pathspec verbatim, so it is written as an EQUIVALENCE rather than as a
+    // single expectation: however the caller spells the path, the answer is
+    // the same. `tools/glob.zig` and `tools/search_fallback.zig` both reach
+    // here with `<cwd>/./<name>` spellings, because their search root is the
+    // model's default `"."`.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    runGit(cwd, &.{ "git", "init" }) catch return; // skip if git unavailable
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "generated.txt\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "generated.txt", .data = "built\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "source.txt", .data = "written\n" });
+
+    const plain_ignored = try std.fs.path.join(testing.allocator, &.{ cwd, "generated.txt" });
+    defer testing.allocator.free(plain_ignored);
+    const plain_kept = try std.fs.path.join(testing.allocator, &.{ cwd, "source.txt" });
+    defer testing.allocator.free(plain_kept);
+    const dotted_ignored = try std.fs.path.join(testing.allocator, &.{ cwd, "./generated.txt" });
+    defer testing.allocator.free(dotted_ignored);
+    const dotted_kept = try std.fs.path.join(testing.allocator, &.{ cwd, "./source.txt" });
+    defer testing.allocator.free(dotted_kept);
+
+    var plain = ignoredPathSet(testing.allocator, cwd, &.{ plain_ignored, plain_kept });
+    defer plain.deinit();
+    var dotted = ignoredPathSet(testing.allocator, cwd, &.{ dotted_ignored, dotted_kept });
+    defer dotted.deinit();
+
+    // Skip rather than fail if this host's git cannot answer at all: the
+    // layer fails open by design, and that is not what this test is about.
+    if (plain.count() == 0 and dotted.count() == 0) return error.SkipZigTest;
+
+    try testing.expect(plain.contains(plain_ignored));
+    try testing.expect(!plain.contains(plain_kept));
+    try testing.expect(dotted.contains(dotted_ignored));
+    try testing.expect(!dotted.contains(dotted_kept));
+    try testing.expectEqual(plain.count(), dotted.count());
 }
 
 // Note: a "fails open outside a repo" test is intentionally omitted. The

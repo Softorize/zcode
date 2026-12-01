@@ -1,0 +1,49 @@
+{
+  "id": "extra-body-env-merges-into-the-request-body",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_EXTRA_BODY merges its keys into the model request body",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_EXTRA_BODY | JSON object to merge into the top level of model request bodies except on some requests outside the conversation, such as /model checks. Useful for passing provider-specific parameters that Claude Code doesn't expose directly.' This is the escape hatch an enterprise admin routing through a gateway depends on, and nothing covered it. The asserted key and value are the scenario's own invented parameter, so the assertion reads a wire knob and never model-facing prose.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_EXTRA_BODY": "{\"bench_extra_knob\":4711}"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Extra body checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "bench_extra_knob",
+      "equals": 4711,
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

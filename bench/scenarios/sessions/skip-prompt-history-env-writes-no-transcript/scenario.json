@@ -1,0 +1,55 @@
+{
+  "id": "skip-prompt-history-env-writes-no-transcript",
+  "category": "sessions",
+  "title": "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 keeps the session off disk",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: CLAUDE_CODE_SKIP_PROMPT_HISTORY -- 'Set to 1 to skip writing prompt history and session transcripts to disk. Sessions started with this variable set do not appear in --resume, --continue, or up-arrow history. Useful for ephemeral scripted sessions.' The CLI reference adds that the variable 'does the same in any mode' as --no-session-persistence, whose print-mode arm is pinned by no-session-persistence-writes-no-transcript. The session id is fixed with --session-id so the glob can name the file that must not exist, and sessions/transcript-jsonl-named-after-the-session-id pins that such a file is written in an ordinary run.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--session-id",
+      "9c2e4a16-7b83-4f55-8d21-6ae0f3c79b44"
+    ],
+    "env": {
+      "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Ephemeral reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "equals": "9c2e4a16-7b83-4f55-8d21-6ae0f3c79b44"
+    },
+    {
+      "type": "file_glob_not_exists",
+      "glob": "{CONFIG_DIR}/**/9c2e4a16-7b83-4f55-8d21-6ae0f3c79b44*.jsonl"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

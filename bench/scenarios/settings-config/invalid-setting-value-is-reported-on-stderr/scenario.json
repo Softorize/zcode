@@ -1,0 +1,33 @@
+{
+  "id": "invalid-setting-value-is-reported-on-stderr",
+  "category": "settings-config",
+  "title": "A rejected settings value is named on stderr while stdout stays the answer",
+  "doc_url": "https://code.claude.com/docs/en/settings#broken-settings-in-a-p-run",
+  "notes": "The documented text-mode behaviour of a -p run: \"stderr lists what didn't load or was skipped\", and the worked example in that section is exactly a `cleanupPeriodDays` set to a string. The assertion names only the offending key, which the scenario itself planted, so it does not pin the wording of the message. stdout must still carry the reply, which is the other half of \"continues with the rest\".",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "cleanupPeriodDays": "thirty"
+    }
+  },
+
+  "cli": {
+    "mode": "print-text",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Answer survived the bad setting.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_contains", "value": "Answer survived the bad setting."},
+    {"type": "stderr_contains", "value": "cleanupPeriodDays"},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

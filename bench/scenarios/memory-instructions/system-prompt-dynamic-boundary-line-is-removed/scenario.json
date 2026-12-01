@@ -1,0 +1,60 @@
+{
+  "id": "system-prompt-dynamic-boundary-line-is-removed",
+  "category": "memory-instructions",
+  "title": "A __SYSTEM_PROMPT_DYNAMIC_BOUNDARY__ line splits a custom system prompt and is itself removed",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#system-prompt-flags",
+  "notes": "Documented: 'add a line containing only __SYSTEM_PROMPT_DYNAMIC_BOUNDARY__ between the instructions and the context. Claude Code splits the prompt at the first such line and removes that line, so the part above it stays cached while the part below changes.' All three assertions are on strings this scenario wrote: the static half arrives, the per-run half arrives, and the boundary token itself does not. The token leaking into the prompt is the failure an operator would never notice from the outside, and losing the half below the line is the one that silently drops per-run context.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--system-prompt",
+      "BENCHSTATIC-3310 house rules.\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\nBENCHDYNAMIC-4420 today's context."
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Split prompt checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCHSTATIC-3310",
+      "where": "system",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCHDYNAMIC-4420",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

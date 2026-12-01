@@ -1,0 +1,69 @@
+{
+  "id": "bash-cwd-resets-outside-project",
+  "category": "bash-tool",
+  "title": "A cd that ends outside the project does not carry over; the next command runs in the project directory",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#what-persists-between-commands",
+  "notes": "Documented: a cd carries over only when the command 'ends inside the project directory or an additional working directory', and 'By default, if that command ends outside those directories, Claude Code resets to the project directory'. The doc also names the text appended to the result, but this scenario asserts the outcome instead of the prose: the second command's bare relative redirect has to land in the working directory. If the cd had carried over to /, the write would have failed in the filesystem root and no file would exist anywhere.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Look at the filesystem root, then leave a note."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_reset_1",
+            "name": "Bash",
+            "input": {
+              "command": "cd /",
+              "description": "Move to the filesystem root"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_reset_2",
+            "name": "Bash",
+            "input": {
+              "command": "echo back-in-project > reset-proof.txt",
+              "description": "Leave a note in the current directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Left the note in the project directory.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "file_exists", "path": "reset-proof.txt"},
+    {"type": "file_equals", "path": "reset-proof.txt", "value": "back-in-project\n"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

@@ -1,0 +1,98 @@
+{
+  "id": "posttooluse-failure-hook-fires-on-a-failed-bash",
+  "category": "hooks",
+  "title": "A PostToolUseFailure hook fires when a Bash command exits non-zero",
+  "doc_url": "https://code.claude.com/docs/en/hooks#posttoolusefailure",
+  "notes": "Documented: 'Runs when a tool that started executing fails: the tool threw an error, or an MCP tool returned an error result', matching on tool name like PreToolUse, and 'For Bash and PowerShell, a command that ran and exited produces a first line Exit code N'. No scenario covered this event at all, and it is the one a team wires up to alert on failing commands. The payload assertions name only the documented field spellings and the exit code the scenario's own command produced.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "fail-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/failure.log\"\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "hooks": {
+        "PostToolUseFailure": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/fail-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the failing check."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ptuf_1",
+            "name": "Bash",
+            "input": {
+              "command": "false",
+              "description": "Run a command that exits 1"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The check failed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "hook_fired",
+      "path": "failure.log",
+      "contains": "PostToolUseFailure"
+    },
+    {
+      "type": "file_contains",
+      "path": "failure.log",
+      "value": "toolu_ptuf_1"
+    },
+    {
+      "type": "file_contains",
+      "path": "failure.log",
+      "value": "Exit code 1"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+{
+  "id": "no-session-persistence-writes-no-transcript",
+  "category": "sessions",
+  "title": "--no-session-persistence keeps the session off disk",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference: --no-session-persistence \"Disable session persistence so sessions are not saved to disk and cannot be resumed. Print mode only.\" The run itself must still succeed and still report its session id; only the transcript must be absent. Paired with transcript-jsonl-named-after-the-session-id, which proves the same glob matches when persistence is on.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--session-id",
+      "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13",
+      "--no-session-persistence"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "equals": "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    },
+    {
+      "type": "file_glob_not_exists",
+      "glob": "{CONFIG_DIR}/**/7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13*.jsonl"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

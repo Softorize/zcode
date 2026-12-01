@@ -1,0 +1,57 @@
+{
+  "id": "output-style-instructions-sent",
+  "category": "memory-instructions",
+  "title": "A selected custom output style's instructions are sent with the request",
+  "doc_url": "https://code.claude.com/docs/en/output-styles#how-output-styles-work",
+  "notes": "'Claude Code sends the active style's instructions with every request', the style file lives in .claude/output-styles, 'The file name becomes the style name unless you set name in the frontmatter', and outputStyle is read from a settings file and is case-sensitive. keep-coding-instructions is set so the style adds to the default rather than standing in for it.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "outputStyle": "BenchStyle"
+    },
+    "files": {
+      ".claude/output-styles/bench-style.md": "---\nname: BenchStyle\ndescription: A bench harness style\nkeep-coding-instructions: true\n---\n\nFollow the bench house style, codename MI-OUTSTYLE-5D80.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-OUTSTYLE-5D80",
+      "where": "any"
+    }
+  ]
+}

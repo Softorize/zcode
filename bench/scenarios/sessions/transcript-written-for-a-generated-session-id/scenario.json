@@ -1,0 +1,46 @@
+{
+  "id": "transcript-written-for-a-generated-session-id",
+  "category": "sessions",
+  "title": "A run with no --session-id still persists a JSONL transcript",
+  "doc_url": "https://code.claude.com/docs/en/sessions",
+  "notes": "sessions: \"Sessions are saved continuously to local transcript files as you work\", stored as JSONL under the config dir. With no --session-id the CLI picks the id itself, so the scenario asserts a JSONL transcript exists under the config dir and that the run reported a session id.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.session_id"
+    },
+    {
+      "type": "json_path_type",
+      "path": "$.session_id",
+      "is": "string"
+    },
+    {
+      "type": "file_glob_exists",
+      "glob": "{CONFIG_DIR}/**/*.jsonl"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

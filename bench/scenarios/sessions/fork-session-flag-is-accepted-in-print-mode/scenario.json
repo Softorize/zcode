@@ -1,0 +1,51 @@
+{
+  "id": "fork-session-flag-is-accepted-in-print-mode",
+  "category": "sessions",
+  "title": "--fork-session is accepted and the run reports the pinned session id",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference: --fork-session \"When resuming, create a new session ID instead of reusing the original (use with --resume or --continue)\". With nothing to resume there is no original, so the documented effect is nothing to observe -- what this pins is that the flag is accepted and the run still completes and reports its session id. A CLI that does not know the flag rejects it and fails.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--session-id",
+      "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13",
+      "--fork-session"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.session_id"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

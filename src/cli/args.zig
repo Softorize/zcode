@@ -7,6 +7,14 @@ const std_io = @import("../core/std_io.zig");
 // source of truth, the same way claude-code-main keys off CLAUDE_CODE_SIMPLE /
 // CLAUDE_CODE_DISABLE_AUTO_MEMORY.
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+/// Only used by this module's own tests, to undo a mode flag's `setenv`
+/// mirror. `parse` mirrors `--bare` into `ZCODE_SIMPLE` and `--safe-mode` into
+/// `ZCODE_SAFE_MODE` on the REAL process environment (so a child zcode
+/// inherits the mode), which in a single test binary outlives the test that
+/// parsed the flag -- and both of those variables switch hook dispatch off.
+/// A test that parses either flag therefore has to unset it again, or every
+/// later hook test in the binary silently runs with hooks disabled.
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 pub const CommandKind = enum {
     repl,
@@ -359,6 +367,17 @@ pub const CliOptions = struct {
     /// produces an error so a misconfigured pipeline doesn't
     /// silently run with no override.
     _owned_append_system_prompt: ?[]u8 = null,
+    /// CLI-supplied `--append-subagent-system-prompt`: "Append custom text to
+    /// the end of every subagent's system prompt, nested subagents included,
+    /// apart from a forked subagent, which reuses the conversation's own
+    /// prompt." Lands in `cfg.append_subagent_system_prompt`, a field only
+    /// the sub-agent spawn site reads, so it never reaches the main
+    /// conversation's system prompt.
+    append_subagent_system_prompt: ?[]const u8 = null,
+    /// CLI-supplied `--append-subagent-system-prompt-file`, read and merged
+    /// into `append_subagent_system_prompt` at parse time so downstream code
+    /// consults one field. "The two flags can't be combined."
+    _owned_append_subagent_system_prompt: ?[]u8 = null,
     strict: bool = false,
     approve_high: bool = false,
     yolo: bool = false,
@@ -381,11 +400,23 @@ pub const CliOptions = struct {
     /// A `--bg` spawner also forwards it as ZCODE_SESSION_NAME so the detached
     /// child self-names. Mirrors the reference `main.tsx` `-n, --name <name>`.
     name: ?[]const u8 = null,
-    /// --bare / --simple: minimal mode. Among other things this disables
-    /// the auto-memory subsystem (taxonomy prompt, MEMORY.md index, turn-end
-    /// extraction). Mirrors claude-code-main's CLAUDE_CODE_SIMPLE gate
-    /// (memdir/paths.ts:41). Parsed into the ZCODE_SIMPLE env-equivalent that
-    /// core/memory_gate.zig reads.
+    /// --bare / --simple: headless bare mode -- the auto-discovery kill
+    /// switch. Per the public docs ("Start faster with bare mode"), it skips
+    /// auto-discovery of hooks, skills, custom commands, subagents, installed
+    /// plugins, MCP servers, auto memory and CLAUDE.md, while STILL reading
+    /// the settings files and their permission rules -- so a deny (or allow)
+    /// rule in `~/.claude/settings.json` applies exactly as it does without
+    /// the flag, even though the `hooks` block in that same file does not run.
+    ///
+    /// `core/bare_mode.zig` holds the contract and is the gate every skipped
+    /// subsystem reads. This flag feeds it two ways, which are documented to
+    /// agree: the ZCODE_SIMPLE env-equivalent set below (what the leaf
+    /// discovery modules and a spawned child see) and `Config.bare` set from
+    /// this field in main.zig (what prompt_engine and the MCP wiring see).
+    ///
+    /// The env-equivalent is also an entry point in its own right -- an
+    /// operator may export it with no flag -- so `Config.bare` is set from
+    /// this field OR `bare_mode.enabled()`, never from this field alone.
     bare: bool = false,
     /// --no-memory: force-disable auto-memory for this run, equivalent to
     /// setting auto_memory_enabled = false (memory-10). Read by
@@ -502,6 +533,19 @@ pub const CliOptions = struct {
     /// commands-agents/output-styles/keybindings for this run. See
     /// `Config.safe_mode`.
     safe_mode: bool = false,
+    /// The `Setup` hook's documented `trigger`, or null when nothing asked for
+    /// it. "Fires only when you launch Claude Code with `--init-only`, or with
+    /// `--init` or `--maintenance` in non-interactive mode", and "The matcher
+    /// value corresponds to the CLI flag that triggered the hook": `init` for
+    /// `--init-only`/`--init`, `maintenance` for `--maintenance`. A plain
+    /// session fires no Setup at all, which is why this is an optional rather
+    /// than a defaulted string.
+    setup_trigger: ?[]const u8 = null,
+    /// `--init-only`: "Run Setup and SessionStart hooks, then exit without
+    /// starting a conversation." Implies `setup_trigger = "init"`; the run
+    /// makes no model request at all, so a prompt on the command line is
+    /// parsed and then deliberately ignored.
+    init_only: bool = false,
     /// `-d, --debug [filter]`: enable debug-level logging, optionally
     /// restricted to (or excluding, via a leading `!`) named categories.
     /// `debug` is true whenever the flag or `--debug-file` was given.
@@ -543,6 +587,10 @@ pub const CliOptions = struct {
     /// can gate that tool's registration on it; zcode's pre-existing
     /// "Brief" tool (file-attach-as-context) is unrelated and unaffected.
     brief: bool = false,
+    /// `--restricted`: restricted mode for evaluation harnesses -- removes
+    /// WebFetch and the built-in tools that run commands or code from the
+    /// advertised tool set. See `Config.restricted`.
+    restricted: bool = false,
     /// `--dry-run`: for `zcode project purge`, list what would be deleted
     /// without deleting anything.
     dry_run: bool = false,
@@ -597,6 +645,11 @@ pub const CliOptions = struct {
             allocator.free(owned);
             self._owned_append_system_prompt = null;
             self.append_system_prompt = null;
+        }
+        if (self._owned_append_subagent_system_prompt) |owned| {
+            allocator.free(owned);
+            self._owned_append_subagent_system_prompt = null;
+            self.append_subagent_system_prompt = null;
         }
         if (self._owned_json_schema) |owned| {
             allocator.free(owned);
@@ -753,6 +806,91 @@ fn validateMcpConfigEntry(allocator: std.mem.Allocator, raw: []const u8) !void {
     parsed.deinit();
 }
 
+/// Upper bound on the piped stdin a headless run folds into its prompt.
+/// Generous enough for the documented use (`cat build-error.txt | claude -p`)
+/// and for a whole log file, bounded so a `yes | zcode -p ...` cannot grow the
+/// process without limit. Past the cap the leading bytes are kept and the rest
+/// dropped, which is the useful half of a build log.
+pub const max_piped_stdin_bytes = 4 * 1024 * 1024;
+
+/// Does this invocation want piped stdin folded into the prompt?
+///
+/// Pure predicate so the decision is testable without a real pipe. Three
+/// conditions, all necessary:
+///   * a headless run (`--print`, or the `run`/`exec` one-shots, which are
+///     documented print-equivalent entry points) -- the interactive REPL
+///     reads stdin as the user typing;
+///   * stdin is NOT a terminal -- on a TTY there is nothing piped to read and
+///     a blocking read would hang the run waiting for the user to press
+///     ctrl-D;
+///   * `--input-format stream-json` is NOT selected -- there stdin is the
+///     NDJSON control stream that drives the turns, and consuming it here
+///     would eat the first message.
+///
+/// "Was anything actually piped?" is answered by the caller, after the read:
+/// an empty pipe leaves the prompt alone.
+fn wantsPipedStdin(opts: *const CliOptions, stdin_is_tty: bool) bool {
+    if (!(opts.print or opts.headless or opts.command == .run or opts.command == .exec)) return false;
+    if (stdin_is_tty) return false;
+    if (opts.input_format) |fmt| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, fmt, " \t"), "stream-json")) return false;
+    }
+    return true;
+}
+
+/// Join a CLI prompt and piped stdin into the single prompt the turn runs on.
+/// Caller owns the result.
+///
+/// Either side may be absent: `cat log | zcode --print` (no positional
+/// prompt) sends the piped text as the whole prompt, and a prompt with no
+/// pipe is returned unchanged. When both are present the piped text follows
+/// the prompt after a blank line, so the instruction reads first and the data
+/// it refers to reads second -- the order the documented example
+/// (`cat build-error.txt | claude -p 'explain this build error'`) implies.
+pub fn joinPromptAndStdin(
+    allocator: std.mem.Allocator,
+    prompt: ?[]const u8,
+    piped: []const u8,
+) ![]u8 {
+    const trimmed = std.mem.trim(u8, piped, " \t\r\n");
+    const base = prompt orelse "";
+    if (trimmed.len == 0) return allocator.dupe(u8, base);
+    if (base.len == 0) return allocator.dupe(u8, trimmed);
+    return std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ base, trimmed });
+}
+
+/// Fold piped stdin into `opts.prompt` for a headless run.
+///
+/// Documented (headless, "Pipe data through Claude"): "Non-interactive mode
+/// reads stdin, so you can pipe data in and redirect the response out", with
+/// `cat build-error.txt | claude -p 'explain this build error'` as the worked
+/// example. zcode read nothing: the piped bytes were discarded and the model
+/// was asked to explain an error it had never been shown -- the failure mode
+/// is a confidently wrong answer, not an error message, which is why this is
+/// worth a bounded read rather than a diagnostic.
+///
+/// Returns the allocated prompt when it replaced `opts.prompt` (caller owns
+/// it; `opts.prompt` points into it), or null when nothing changed.
+pub fn mergePipedStdinIntoPrompt(allocator: std.mem.Allocator, opts: *CliOptions) !?[]u8 {
+    const stdin_is_tty = std.c.isatty(std.Io.File.stdin().handle) != 0;
+    if (!wantsPipedStdin(opts, stdin_is_tty)) return null;
+
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    var chunk: [16 * 1024]u8 = undefined;
+    const reader = std_io.stdinReader();
+    while (buf.items().len < max_piped_stdin_bytes) {
+        const n = reader.read(&chunk) catch break;
+        if (n == 0) break;
+        try buf.appendSlice(chunk[0..n]);
+    }
+    if (std.mem.trim(u8, buf.items(), " \t\r\n").len == 0) return null;
+
+    const merged = try joinPromptAndStdin(allocator, opts.prompt, buf.items());
+    opts.prompt = merged;
+    return merged;
+}
+
 pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions {
     // cli-flags-25: `claude -v` (with NO other arguments) prints the
     // version and exits; zcode keeps `-v` bound to --verbose everywhere
@@ -764,6 +902,12 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
     }
 
     var options: CliOptions = .{};
+    // A flag that reads a FILE allocates before the parse can still fail on a
+    // later argument (an unknown flag, a conflicting pair). Without this the
+    // bytes leak on every such failure, and a leak is a hard test failure
+    // under the SafeAllocator. The success path returns `options` by value
+    // and the caller's `deinit` takes over, so this only fires on an error.
+    errdefer options.deinit(allocator);
     var positional = std.array_list.Managed([]const u8).init(allocator);
     defer positional.deinit();
 
@@ -1008,11 +1152,10 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
             } else if (std.mem.eql(u8, arg, "--yolo")) {
                 options.yolo = true;
             } else if (std.mem.eql(u8, arg, "--bare") or std.mem.eql(u8, arg, "--simple")) {
-                // --bare disables auto-memory (among other minimal-mode
-                // effects). The gate (core/memory_gate.zig) is the single
-                // source of truth and reads ZCODE_SIMPLE, so mirror the flag
-                // into the env-equivalent the same way claude-code-main keys
-                // off CLAUDE_CODE_SIMPLE.
+                // --bare turns off every auto-discovery subsystem (see the
+                // field's doc comment and core/bare_mode.zig). The gate reads
+                // ZCODE_SIMPLE, so mirror the flag into the env-equivalent --
+                // which also carries it to any child zcode spawns.
                 options.bare = true;
                 _ = setenv("ZCODE_SIMPLE", "1", 1);
             } else if (std.mem.eql(u8, arg, "--no-memory")) {
@@ -1173,6 +1316,69 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 };
                 options._owned_append_system_prompt = bytes;
                 options.append_system_prompt = bytes;
+            } else if (std.mem.eql(u8, arg, "--append-subagent-system-prompt") or std.mem.startsWith(u8, arg, "--append-subagent-system-prompt=")) {
+                const raw = try parseFlagValue(argv, &i, arg, "--append-subagent-system-prompt");
+                // Same 64 KiB inline cap and the same reasoning as
+                // --append-system-prompt: the `-file` form exists for text
+                // too long to pass on the command line.
+                const cap_bytes: usize = 64 * 1024;
+                if (raw.len > cap_bytes) {
+                    try std_io.stderrWriter().print(
+                        "error: --append-subagent-system-prompt: value is {d} bytes, exceeds the {d} KiB inline cap.\n  - Move the text to a file and pass --append-subagent-system-prompt-file <path> instead.\n",
+                        .{ raw.len, cap_bytes / 1024 },
+                    );
+                    return error.FlagValueTooLarge;
+                }
+                // "The two flags can't be combined."
+                if (options._owned_append_subagent_system_prompt != null) {
+                    try std_io.stderrWriter().writeAll(
+                        "error: --append-subagent-system-prompt and --append-subagent-system-prompt-file cannot be combined.\n  - Pass the text inline or point at a file, not both.\n",
+                    );
+                    // The specific line is already out; UsageErrorReported
+                    // makes main.zig exit 2 without a second generic line.
+                    return error.UsageErrorReported;
+                }
+                options.append_subagent_system_prompt = raw;
+            } else if (std.mem.eql(u8, arg, "--append-subagent-system-prompt-file") or std.mem.startsWith(u8, arg, "--append-subagent-system-prompt-file=")) {
+                const path = try parseFlagValue(argv, &i, arg, "--append-subagent-system-prompt-file");
+                // "The two flags can't be combined." Checked before the read
+                // so a conflicting pair fails on the flags, not on the file.
+                if (options.append_subagent_system_prompt != null) {
+                    try std_io.stderrWriter().writeAll(
+                        "error: --append-subagent-system-prompt and --append-subagent-system-prompt-file cannot be combined.\n  - Pass the text inline or point at a file, not both.\n",
+                    );
+                    // The specific line is already out; UsageErrorReported
+                    // makes main.zig exit 2 without a second generic line.
+                    return error.UsageErrorReported;
+                }
+                const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(1 * 1024 * 1024)) catch |err| {
+                    const stderr = std_io.stderrWriter();
+                    switch (err) {
+                        error.FileNotFound => stderr.print(
+                            "error: --append-subagent-system-prompt-file: no such file: {s}\n",
+                            .{path},
+                        ) catch {},
+                        error.AccessDenied => stderr.print(
+                            "error: --append-subagent-system-prompt-file: permission denied reading {s}\n  - Check the file's mode and owner; zcode does not elevate.\n",
+                            .{path},
+                        ) catch {},
+                        error.IsDir => stderr.print(
+                            "error: --append-subagent-system-prompt-file: path is a directory, expected a regular file: {s}\n",
+                            .{path},
+                        ) catch {},
+                        error.StreamTooLong, error.FileTooBig => stderr.print(
+                            "error: --append-subagent-system-prompt-file: file exceeds the 1 MiB cap: {s}\n  - Split it or prune the prompt before feeding it in.\n",
+                            .{path},
+                        ) catch {},
+                        else => stderr.print(
+                            "error: --append-subagent-system-prompt-file: cannot read {s} ({s}).\n",
+                            .{ path, @errorName(err) },
+                        ) catch {},
+                    }
+                    return error.FlagFileUnreadable;
+                };
+                options._owned_append_subagent_system_prompt = bytes;
+                options.append_subagent_system_prompt = bytes;
             } else if (std.mem.eql(u8, arg, "--anthropic") or
                 std.mem.eql(u8, arg, "--openrouter") or
                 std.mem.eql(u8, arg, "--local") or
@@ -1293,12 +1499,24 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 options._owned_system_prompt = bytes;
                 options.system_prompt = bytes;
             } else if (std.mem.eql(u8, arg, "--safe-mode")) {
-                // No zcode subsystem consults ZCODE_SAFE_MODE yet (see the
-                // doc comment on Config.safe_mode) -- set it anyway, in the
-                // same spirit as --bare/ZCODE_SIMPLE, so it's already
-                // available the moment a package wires a consumer for it.
+                // `core/safe_mode.zig` is the gate every customization
+                // subsystem reads, and it reads the env var -- so mirror the
+                // flag into it, exactly as --bare does into ZCODE_SIMPLE.
+                // That also carries the mode to any child zcode spawns.
                 options.safe_mode = true;
                 _ = setenv("ZCODE_SAFE_MODE", "1", 1);
+            } else if (std.mem.eql(u8, arg, "--init-only")) {
+                // Documented: "Run Setup and SessionStart hooks, then exit
+                // without starting a conversation." The Setup matcher value is
+                // the flag that triggered it.
+                options.init_only = true;
+                options.setup_trigger = "init";
+            } else if (std.mem.eql(u8, arg, "--init")) {
+                // `claude -p --init`: Setup with the `init` matcher runs
+                // BEFORE the session, which then proceeds normally.
+                options.setup_trigger = "init";
+            } else if (std.mem.eql(u8, arg, "--maintenance")) {
+                options.setup_trigger = "maintenance";
             } else if (std.mem.eql(u8, arg, "--debug")) {
                 options.debug = true;
                 // Bare -d/--debug takes no value; an attached filter uses
@@ -1343,6 +1561,8 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 options.permission_prompts = raw;
             } else if (std.mem.eql(u8, arg, "--brief")) {
                 options.brief = true;
+            } else if (std.mem.eql(u8, arg, "--restricted")) {
+                options.restricted = true;
             } else if (std.mem.eql(u8, arg, "--dry-run")) {
                 options.dry_run = true;
             } else if (std.mem.eql(u8, arg, "--yes")) {
@@ -2889,9 +3109,10 @@ pub fn printUsage(writer: anytype) !void {
         \\  -w, --worktree[=name]           Create (or reuse) a git worktree for this session
         \\      --tmux[=classic]            Spawn a detached tmux session rooted at the worktree (needs --worktree)
         \\      --add-dir <dir>             Additional directory to allow tool access to (repeatable)
-        \\      --allowedTools, --allowed-tools <tools...>      Comma/repeatable allow-list of tool names
+        \\      --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
         \\      --disallowedTools, --disallowed-tools <tools...>  Comma/repeatable deny-list of tool names
         \\      --tools <tools...>          Restrict the available tool set; "" disables all, "default" is unrestricted
+        \\      --restricted                Restricted mode for evaluation harnesses: removes WebFetch and the built-in tools that run commands or code (name one in --tools to keep it)
         \\      --mcp-config <json-or-path> Load MCP servers from a JSON file or inline JSON string (repeatable)
         \\      --strict-mcp-config         Only use --mcp-config servers, ignoring .mcp.json/managed config
         \\      --plugin-dir <path>         Load a plugin from a directory for this session only (repeatable)
@@ -2900,6 +3121,9 @@ pub fn printUsage(writer: anytype) !void {
         \\      --system-prompt <text>      Full replacement for the default system prompt
         \\      --system-prompt-file <path> Read --system-prompt from a file
         \\      --safe-mode                 Disable CLAUDE.md/skills/plugins/hooks/MCP/commands/output-styles for this run
+        \\      --init-only                 Run Setup and SessionStart hooks, then exit without starting a conversation
+        \\      --init                      Run Setup hooks with the "init" matcher before the session (--print only)
+        \\      --maintenance               Run Setup hooks with the "maintenance" matcher before the session (--print only)
         \\  -d, --debug[=filter]            Enable debug-level logging, optionally with a category filter
         \\      --debug-file <path>         Write debug logs to a file instead of stderr (implies --debug)
         \\      --disable-slash-commands    Disable skills and custom slash commands for this run
@@ -2950,6 +3174,8 @@ pub fn printUsage(writer: anytype) !void {
         \\      --transcript-max-lines <n>
         \\      --append-system-prompt <text>         Inline text appended to system prompt for this run
         \\      --append-system-prompt-file <path>    Read append-system-prompt from a file
+        \\      --append-subagent-system-prompt <text>       Text appended to every subagent's system prompt
+        \\      --append-subagent-system-prompt-file <path>  Read append-subagent-system-prompt from a file
         \\      --strict
         \\      --approve-high
         \\  -y, --yolo                      Auto-approve high-risk tool calls (use with care)
@@ -2976,6 +3202,57 @@ pub fn printUsage(writer: anytype) !void {
 }
 
 const testing = std.testing;
+
+test "bench-r1 headless-contract: piped stdin joins the prompt, in reading order" {
+    // "Non-interactive mode reads stdin, so you can pipe data in and redirect
+    // the response out", worked example `cat build-error.txt | claude -p
+    // 'explain this build error'`. zcode dropped the piped bytes entirely, so
+    // the model was asked to explain an error it had never been shown -- a
+    // confidently wrong answer rather than an error message.
+    const alloc = testing.allocator;
+
+    const both = try joinPromptAndStdin(alloc, "explain this build error", "ERROR marker-B82C\n");
+    defer alloc.free(both);
+    // The instruction reads first, the data it refers to second.
+    try testing.expectEqualStrings("explain this build error\n\nERROR marker-B82C", both);
+
+    // Piped text with no positional prompt IS the prompt.
+    const piped_only = try joinPromptAndStdin(alloc, null, "just this\n");
+    defer alloc.free(piped_only);
+    try testing.expectEqualStrings("just this", piped_only);
+
+    // Nothing piped leaves the prompt untouched.
+    const prompt_only = try joinPromptAndStdin(alloc, "do the thing", "   \n\t");
+    defer alloc.free(prompt_only);
+    try testing.expectEqualStrings("do the thing", prompt_only);
+
+    const neither = try joinPromptAndStdin(alloc, null, "");
+    defer alloc.free(neither);
+    try testing.expectEqualStrings("", neither);
+}
+
+test "bench-r1 headless-contract: stdin is only consumed when it is safe to" {
+    // A TTY has nothing piped and a blocking read would hang the run;
+    // `--input-format stream-json` owns stdin as its control stream, so
+    // eating a line here would swallow the first message; and the
+    // interactive REPL reads stdin as the user typing.
+    var headless = CliOptions{ .print = true, .command = .run };
+    try testing.expect(wantsPipedStdin(&headless, false));
+    try testing.expect(!wantsPipedStdin(&headless, true)); // a terminal
+
+    var streamed = CliOptions{ .print = true, .command = .run, .input_format = "stream-json" };
+    try testing.expect(!wantsPipedStdin(&streamed, false));
+    // Case and padding do not let it through either.
+    streamed.input_format = " Stream-Json ";
+    try testing.expect(!wantsPipedStdin(&streamed, false));
+
+    var repl = CliOptions{ .command = .repl };
+    try testing.expect(!wantsPipedStdin(&repl, false));
+
+    // The `run`/`exec` one-shots are documented print-equivalent entry points.
+    var exec = CliOptions{ .command = .exec };
+    try testing.expect(wantsPipedStdin(&exec, false));
+}
 
 test "parse run command" {
     const allocator = testing.allocator;
@@ -3118,6 +3395,54 @@ test "parse --append-system-prompt-file on missing file errors" {
     // targeted stderr message first, then returns this distinct
     // tag so main can skip the generic catch-block formatting).
     try testing.expectError(error.FlagFileUnreadable, parse(allocator, argv[0..]));
+}
+
+test "parse --append-subagent-system-prompt is its own field, not the conversation's" {
+    const allocator = testing.allocator;
+    const argv = [_][]const u8{
+        "--append-system-prompt",          "main rule",
+        "--append-subagent-system-prompt", "subagent rule",
+        "run",                             "delegate",
+    };
+    var opts = try parse(allocator, argv[0..]);
+    defer opts.deinit(allocator);
+
+    // The two must not bleed into each other: "Append custom text to the end
+    // of every subagent's system prompt" is explicitly not the main
+    // conversation's prompt, and vice versa.
+    try testing.expectEqualStrings("main rule", opts.append_system_prompt.?);
+    try testing.expectEqualStrings("subagent rule", opts.append_subagent_system_prompt.?);
+    try testing.expectEqualStrings("delegate", opts.prompt.?);
+}
+
+test "parse --append-subagent-system-prompt-file reads the file and refuses to combine" {
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub.txt", .data = "Cite file paths.\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer allocator.free(cwd);
+    const file_path = try std.fs.path.join(allocator, &.{ cwd, "sub.txt" });
+    defer allocator.free(file_path);
+
+    {
+        const argv = [_][]const u8{ "--append-subagent-system-prompt-file", file_path, "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings("Cite file paths.\n", opts.append_subagent_system_prompt.?);
+    }
+
+    // "The two flags can't be combined." Both orderings are refused, so the
+    // last flag on the line cannot silently win.
+    {
+        const argv = [_][]const u8{ "--append-subagent-system-prompt", "inline", "--append-subagent-system-prompt-file", file_path, "run", "x" };
+        try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+    }
+    {
+        const argv = [_][]const u8{ "--append-subagent-system-prompt-file", file_path, "--append-subagent-system-prompt", "inline", "run", "x" };
+        try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+    }
 }
 
 test "double-dash does not consume dashes that come before it" {
@@ -4374,12 +4699,58 @@ test "cli-flags-10: --system-prompt-file reads the file contents" {
     try testing.expectEqualStrings("You are terse.", opts.system_prompt.?);
 }
 
-test "cli-flags-12: --safe-mode sets options.safe_mode" {
+test "cli-flags-12: --safe-mode sets options.safe_mode and mirrors ZCODE_SAFE_MODE" {
     const allocator = testing.allocator;
+    // See `unsetenv`'s doc comment: the mirror lands on the real process
+    // environment and would otherwise leave hooks disabled for every later
+    // test in this binary.
+    defer _ = unsetenv("ZCODE_SAFE_MODE");
     const argv = [_][]const u8{ "--safe-mode", "run", "x" };
     var opts = try parse(allocator, argv[0..]);
     defer opts.deinit(allocator);
     try testing.expect(opts.safe_mode);
+    // The env mirror is the half `core/safe_mode.zig` reads, so assert it
+    // rather than leaving it implied.
+    try testing.expect(@import("../core/safe_mode.zig").enabled());
+}
+
+test "--init-only, --init and --maintenance parse and carry the Setup trigger" {
+    // The three documented flags that fire `Setup`, and the only two matcher
+    // values it has. None of them existed in the parser, so `--init-only` was
+    // an unknown option and every run of it exited 2 before any hook could
+    // fire.
+    const allocator = testing.allocator;
+    {
+        const argv = [_][]const u8{ "--init-only", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.init_only);
+        try testing.expectEqualStrings("init", opts.setup_trigger.?);
+    }
+    {
+        const argv = [_][]const u8{ "--print", "--init", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        // `--init` runs Setup before the session; it does not end the run.
+        try testing.expect(!opts.init_only);
+        try testing.expectEqualStrings("init", opts.setup_trigger.?);
+    }
+    {
+        const argv = [_][]const u8{ "--print", "--maintenance", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(!opts.init_only);
+        try testing.expectEqualStrings("maintenance", opts.setup_trigger.?);
+    }
+    {
+        // A plain run asks for no Setup at all: "Fires only when you launch
+        // Claude Code with --init-only, or with --init or --maintenance".
+        const argv = [_][]const u8{ "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(!opts.init_only);
+        try testing.expect(opts.setup_trigger == null);
+    }
 }
 
 test "cli-flags-14: -d, --debug, --debug=filter, and --debug-file all parse" {
@@ -4544,6 +4915,23 @@ test "cli-flags-missed-113: --brief parses" {
     var opts = try parse(allocator, argv[0..]);
     defer opts.deinit(allocator);
     try testing.expect(opts.brief);
+}
+
+test "bench-r3 tool-set-visibility: --restricted parses and defaults off" {
+    // The flag was unrecognised, so an evaluation harness invoking
+    // `zcode --restricted --print ...` exited 2 with empty stdout and made
+    // no request at all -- a worse failure than advertising the tools.
+    const allocator = testing.allocator;
+    {
+        var opts = try parse(allocator, &[_][]const u8{ "--restricted", "--print", "run", "x" });
+        defer opts.deinit(allocator);
+        try testing.expect(opts.restricted);
+    }
+    {
+        var opts = try parse(allocator, &[_][]const u8{ "--print", "run", "x" });
+        defer opts.deinit(allocator);
+        try testing.expect(!opts.restricted);
+    }
 }
 
 test "cli-flags-26: printUsage documents the five previously-undocumented flags" {

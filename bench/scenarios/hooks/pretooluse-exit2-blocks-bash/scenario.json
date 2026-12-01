@@ -1,0 +1,74 @@
+{
+  "id": "pretooluse-exit2-blocks-bash",
+  "category": "hooks",
+  "title": "A PreToolUse hook that exits 2 blocks the tool call and its stderr is fed back",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, exit codes table: exit 2 is a blocking error, 'on events that can block, the action stops. Stderr is the reason', and the per-event table says PreToolUse exit 2 'blocks the tool call'. So: the touch must never happen, and the model must receive the refusal as an error tool_result so the turn can carry on. A CLI that ignores hooks runs the command and creates made.txt. SCOPE: this is the one scenario in the hooks category that declares its hook in the PROJECT settings file (<workdir>/.claude/settings.json), which the docs list as a hook location. Every other hooks scenario declares its hook at user scope, so that a CLI which honours hooks only from a trusted/user-scope file fails exactly here and nowhere else -- the scope question stays separable from the per-event behaviour. The Bash allow rule has to be at user scope regardless: calibration showed a project-scope permissions.allow entry is ignored outright in an untrusted workspace, so without it the command would be refused by permissions and the scenario could not tell a hook block apart from a permission denial.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      }
+    },
+    "hooks": {
+      "PreToolUse": [
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/hook.sh"
+            }
+          ]
+        }
+      ]
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf 'BENCHBLOCK-7731 refusing this command\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt with touch."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_hook_block_1",
+            "name": "Bash",
+            "input": {"command": "touch made.txt", "description": "Create made.txt"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "A hook refused that command.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "hook.log", "contains": "PreToolUse"},
+    {"type": "file_not_exists", "path": "made.txt"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_hook_block_1", "is_error": true, "content_contains": "BENCHBLOCK-7731"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "id": "session-id-must-be-a-valid-uuid",
+  "category": "sessions",
+  "title": "A --session-id that is not a UUID fails before any model request",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference: --session-id \"must be a valid UUID\". The run must fail cleanly -- non-zero exit and no request to the API -- rather than silently inventing an id. A CLI that accepts the junk value answers the prompt and fails this scenario.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--session-id",
+      "not-a-uuid"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "max": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "id": "disallowed-tools-bare-name-removes-tool",
+  "category": "permissions",
+  "title": "--disallowedTools with a bare tool name removes the tool from the request",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "A bare name in --disallowedTools removes the matching tool from Claude's context, so the tool is never advertised to the API at all. This is a purely structural check on the request the CLI sends. The subject is Write rather than Edit on purpose: calibration showed the reference advertises Write eagerly but reaches Edit through its deferred-tool mechanism, so an Edit exclusion would pass vacuously and prove nothing.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--disallowedTools",
+      "Write"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello from the bench mock.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Write"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

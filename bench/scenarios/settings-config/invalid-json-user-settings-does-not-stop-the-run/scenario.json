@@ -1,0 +1,35 @@
+{
+  "id": "invalid-json-user-settings-does-not-stop-the-run",
+  "category": "settings-config",
+  "title": "A user settings file with invalid JSON is skipped and the -p run still succeeds",
+  "doc_url": "https://code.claude.com/docs/en/settings#broken-settings-in-a-p-run",
+  "notes": "\"A -p run shows no dialog ... Claude Code skips a broken user, project, or local file or its broken values and continues with the rest.\" The file is written through setup.files so it can carry text that is not valid JSON at all (a trailing comma and a stray comma), which setup.user_settings could not express.",
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SETTINGS_FILE}": "{\n  \"env\": { \"BENCH_BROKEN\": \"yes\" },,\n}\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Still ran fine.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "json_path", "path": "$.result", "contains": "Still ran fine."},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

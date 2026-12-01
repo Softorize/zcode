@@ -29,6 +29,7 @@ const permission_rules_mod = @import("core/permission_rules.zig");
 const session_store = @import("session/store.zig");
 const mcp_client = @import("mcp/client.zig");
 const mcp_config = @import("core/mcp_config.zig");
+const env_budgets = @import("core/env_budgets.zig");
 const browser_bridge_mod = @import("mcp/browser_bridge.zig");
 
 const session_mgmt = @import("session_mgmt.zig");
@@ -234,6 +235,8 @@ comptime {
     _ = @import("core/deprecation.zig");
     _ = @import("core/model_fallback_suggestion.zig");
     _ = @import("core/mcp_output_limits.zig");
+    _ = @import("core/mcp_args.zig");
+    _ = @import("core/mcp_prompt_command.zig");
     _ = @import("core/mcp_config.zig");
     _ = @import("core/mcp_env_expand.zig");
     _ = @import("core/mcp_policy.zig");
@@ -260,6 +263,7 @@ comptime {
     _ = @import("core/parity_tool_coverage.zig");
     _ = @import("core/command_list_format.zig");
     _ = @import("core/wire_protocol.zig");
+    _ = @import("core/wire_turn.zig");
     _ = @import("core/retry_policy.zig");
     _ = @import("core/token_count.zig");
     _ = @import("core/streaming_chunks.zig");
@@ -633,7 +637,11 @@ fn installFaultHandlers() void {
 /// collision, matching `mergeScopes`'s general later-wins rule). Parsed at
 /// `ConfigScope.local` with `${VAR}` expansion enabled, same as the rest of
 /// the local/project scope. The caller owns the returned slice.
-fn loadCliMcpConfig(allocator: std.mem.Allocator, entries: []const []const u8) ![]mcp_config.ServerConfig {
+fn loadCliMcpConfig(
+    allocator: std.mem.Allocator,
+    entries: []const []const u8,
+    mcp: *mcp_client.Client,
+) ![]mcp_config.ServerConfig {
     var servers: []mcp_config.ServerConfig = &.{};
     errdefer mcp_config.freeServerConfigs(allocator, servers);
 
@@ -653,9 +661,20 @@ fn loadCliMcpConfig(allocator: std.mem.Allocator, entries: []const []const u8) !
         };
 
         const result = try mcp_config.parseMcpJson(allocator, bytes, .local, true);
+        // Stamp the provenance the startup-connect policy reads: these are
+        // the servers THIS invocation asked for, which is what "when you pass
+        // `--mcp-config` with `-p`, Claude Code waits for still-pending
+        // servers before running the first turn" is about. A server merely
+        // configured on disk is not waited for unless it says `alwaysLoad`.
+        for (result.servers) |*s| s.from_cli_flag = true;
         if (result.errors.len > 0) {
             mcp_config.renderValidationErrors(std_io.stderrWriter(), result.errors) catch {};
         }
+        // Remember the entries validation SKIPPED so a headless run can
+        // report them in `system:init`'s `mcp_server_errors` ("entries
+        // skipped by config validation, each with name, type, and message").
+        // Recorded before the errors are freed below.
+        mcp.noteConfigSkips(result.errors);
         // Free just the errors -- `result.servers` is about to be moved into
         // `servers` via `concatServerConfigs`, which takes ownership of both
         // the accumulator-so-far and this entry's slice (freeing only their
@@ -688,6 +707,102 @@ fn requestsPermissionBypass(opts: *const cli.CliOptions, cfg: *const config_mod.
     return false;
 }
 
+/// permissions-settings-006: take the bypass away from a run that asked for
+/// it, leaving the run itself intact.
+///
+/// Used when `permissions.disableBypassPermissionsMode` comes from the
+/// ordinary settings chain rather than machine policy (see the call site).
+/// Every spelling `requestsPermissionBypass` recognizes has to be cleared, or
+/// the mode would come back from whichever field was missed -- so this is the
+/// exact inverse of that predicate, and `requestsPermissionBypass` is false
+/// once it returns.
+///
+/// The landing mode is `default`, the baseline that asks about everything it
+/// is not told to allow. Someone who asked for bypass asked for the widest
+/// mode there is, so the setting that refuses it leaves them where each call
+/// faces the rules. Returns the mode `approval_mode` actually ends up in, so
+/// the caller's warning can only ever name the mode that is in effect.
+///
+/// Rewriting only a field that already held a bypass NAME was not enough:
+/// `-y` / `--yolo` / `--dangerously-skip-permissions` set only `opts.yolo`
+/// (cli/args.zig) and never touch `approval_mode`, so clearing the flag left
+/// the run in `Config.init`'s `tiered-auto` -- which auto-approves the whole
+/// LOW and MEDIUM tiers without asking (core/approval.zig) -- while stderr
+/// announced `default`.
+fn applyBypassDowngrade(
+    allocator: std.mem.Allocator,
+    opts: *cli.CliOptions,
+    cfg: *config_mod.Config,
+) ![]const u8 {
+    opts.yolo = false;
+    opts.dangerously_skip_permissions = false;
+    try cfg.setOwnedString(allocator, &cfg.approval_mode, bypassDowngradeLanding(cfg.approval_mode));
+    // An unset `permission_mode` stays unset: only `--permission-mode` fills
+    // it (see `applyCliFlagCarrierFields`), and writing a value here would
+    // make the field claim the flag was passed.
+    if (cfg.permission_mode.len > 0) {
+        try cfg.setOwnedString(allocator, &cfg.permission_mode, bypassDowngradeLanding(cfg.permission_mode));
+    }
+    return cfg.approval_mode;
+}
+
+/// The modes a refused bypass has to be moved OFF of: the bypass spellings
+/// themselves, `acceptEdits` (every edit, unasked), and zcode's native
+/// `tiered-auto` (the whole LOW and MEDIUM tiers, unasked) -- see
+/// `core/approval.zig`'s `evaluate` and `core/permission_decision.zig`'s
+/// `decide` for what each one approves.
+///
+/// Every other mode this tree resolves already refuses at least as much as
+/// `default` does, so the downgrade leaves it alone rather than risk WIDENING
+/// the run it was asked to narrow: `plan` blocks every edit, `dontAsk` denies
+/// what `default` would ask about, `manual`/`strict` ask at least as often,
+/// `auto` is `default`'s ask-on-tier behaviour, and an unrecognized string is
+/// refused outright as an unknown mode. Listing what must change, rather than
+/// what may stay, is what keeps a mode nobody thought of from being widened.
+fn modeOutranksDefaultGate(mode: []const u8) bool {
+    if (permission_rules_mod.isBypassModeName(mode)) return true;
+    for ([_][]const u8{ "acceptEdits", "accept-edits", "tiered-auto" }) |wide| {
+        if (std.ascii.eqlIgnoreCase(mode, wide)) return true;
+    }
+    return false;
+}
+
+/// Where `mode` lands once bypass is refused: `default` when it auto-approves
+/// more than `default` would, else `mode` itself.
+///
+/// An empty value also lands on `default`. It is not a configured posture --
+/// `Config.init` always installs one and `Config.validate` reads an empty
+/// string as "unset" -- so there is nothing to preserve, and a warning naming
+/// the empty mode would tell the user nothing.
+fn bypassDowngradeLanding(mode: []const u8) []const u8 {
+    if (mode.len == 0 or modeOutranksDefaultGate(mode)) {
+        return @import("core/permission_decision.zig").modeToString(.default);
+    }
+    return mode;
+}
+
+/// `applyBypassDowngrade` plus the warning that tells the user about it. The
+/// message is built from what that call RETURNS -- the mode now in effect --
+/// rather than from the mode this function hoped to install, so it cannot
+/// name a posture the run is not actually in.
+fn downgradeRequestedBypassMode(
+    allocator: std.mem.Allocator,
+    opts: *cli.CliOptions,
+    cfg: *config_mod.Config,
+) !void {
+    const landing = try applyBypassDowngrade(allocator, opts, cfg);
+    std.log.warn(
+        "permission bypass refused: permissions.disableBypassPermissionsMode is set; running in '{s}' mode",
+        .{landing},
+    );
+    try std_io.stderrWriter().print(
+        "warning: permission bypass is disabled by permissions.disableBypassPermissionsMode\n" ++
+            "  - continuing in '{s}' mode; tool calls face the normal permission rules.\n" ++
+            "  - Remove the key from your settings.json to use bypass mode again.\n",
+        .{landing},
+    );
+}
+
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
     if (opts.used_permission_mode_flag) {
         // approval_mode already carries the (possibly auto->tiered-auto
@@ -711,8 +826,121 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
     cfg.allow_dangerously_skip_permissions = cfg.allow_dangerously_skip_permissions or opts.allow_dangerously_skip_permissions;
     cfg.verbose = cfg.verbose or opts.verbose;
     cfg.disable_slash_commands = cfg.disable_slash_commands or opts.disable_slash_commands;
-    cfg.safe_mode = cfg.safe_mode or opts.safe_mode;
+    // `Config.safe_mode` and `core/safe_mode.zig` agree for the same reason
+    // `Config.bare` and `core/bare_mode.zig` do (see the note just below):
+    // the flag sets `opts.safe_mode` AND mirrors itself into
+    // `ZCODE_SAFE_MODE`, while `safe_mode.enabled()` also honours an
+    // operator's own `ZCODE_SAFE_MODE=1` / `CLAUDE_CODE_SAFE_MODE=1` export.
+    // Without the `or` an env-only safe-mode run skipped hook dispatch (which
+    // reads the module) while CLAUDE.md was still injected and MCP scoped
+    // config still enabled, because those read this field.
+    cfg.safe_mode = cfg.safe_mode or opts.safe_mode or @import("core/safe_mode.zig").enabled();
+    // `Config.bare` and `core/bare_mode.zig` are documented to agree, and
+    // neither is derived from the other: the flag sets `opts.bare` AND mirrors
+    // itself into `ZCODE_SIMPLE`, while `bare_mode.enabled()` also honours an
+    // operator's own `ZCODE_SIMPLE=1` / `CLAUDE_CODE_SIMPLE=1` export (the
+    // env-equivalent `args.zig` advertises). Consulting only the flag here let
+    // the two disagree: an env-only bare run skipped hooks, skills, commands,
+    // subagents, plugins and auto memory -- all of which read the module --
+    // while CLAUDE.md was still discovered and injected, the skills listing was
+    // still rendered and MCP scoped config was still enabled, because those
+    // three read this field. `enabled()` treats a defined-falsy value as "not
+    // bare", so `ZCODE_SIMPLE=0` still turns the mode back off for a child.
+    cfg.bare = cfg.bare or opts.bare or @import("core/bare_mode.zig").enabled();
     cfg.brief = cfg.brief or opts.brief;
+    cfg.restricted = cfg.restricted or opts.restricted;
+}
+
+/// Make the settings `env` block visible to zcode's OWN process, not just to
+/// the tools it spawns.
+///
+/// `env` is documented as "Set environment variables for every session and its
+/// subprocesses", and the trust table lists the block beside `apiKeyHelper` as
+/// something the CLI itself consumes. zcode only ever wrote `cfg.settings_env`
+/// into the spawn environment in `tools/shell.zig`, so a variable that
+/// configures the CLIENT -- `ANTHROPIC_CUSTOM_HEADERS` for a gateway's routing
+/// header, a proxy setting, a feature switch -- was collected, validated,
+/// precedence-merged and then read by nobody: every `env.getenv` caller inside
+/// zcode still saw only the real process environment.
+///
+/// Installed through `core/env.zig`'s in-process override map (the same
+/// mechanism `--autocompact`, `--agents`, `--betas` and the SDK's
+/// `update_environment_variables` already use), so there is one place every
+/// reader consults and no libc `setenv` on the startup path.
+///
+/// A variable already present in the real environment is left alone: an
+/// explicit `VAR=x zcode ...` export is the operator speaking right now and
+/// must outrank a file. That also keeps a settings file from shadowing the
+/// harness variables a caller set deliberately.
+///
+/// **The in-process half deliberately skips the names that decide where zcode
+/// reads and writes its own files, and the ones that switch whole subsystems
+/// off** (`appliesLateSafely`). This runs after
+/// `config_mod.load`, because the block itself comes out of that load, so a
+/// `HOME` or `XDG_STATE_HOME` installed here would arrive after the config,
+/// credential and session paths had already been resolved against the real
+/// value -- a split brain where the settings were read from one home and the
+/// transcript written under another. Those names keep their documented
+/// subprocess effect through `cfg.settings_env` (`tools/shell.zig`); only the
+/// in-process override is withheld, and the one bench scenario that pins this
+/// behaviour (`project-settings-env-cannot-set-home`) asserts the subprocess
+/// side. Everything else -- custom headers, proxy settings, feature switches,
+/// provider routing -- is read lazily and applies correctly this late.
+fn applySettingsEnvToProcess(cfg: *const config_mod.Config) void {
+    const env_mod = @import("core/env.zig");
+    for (cfg.settings_env.items) |pair| {
+        if (pair.name.len == 0) continue;
+        if (!appliesLateSafely(pair.name)) continue;
+        if (env_mod.getenv(pair.name) != null) continue;
+        env_mod.setOverride(pair.name, pair.value) catch {};
+    }
+}
+
+/// False for the store-location family and the mode-switch family: the names
+/// whose in-process effect a settings file must not have. See
+/// `applySettingsEnvToProcess`.
+///
+/// **Store location.** `HOME` / `USERPROFILE` and the `XDG_*` family are what
+/// `core/xdg.zig` resolves every config, state and cache directory from;
+/// `TMPDIR` / `TMP` / `TEMP` pick the scratch root; `ZCODE_MANAGED_*` name the
+/// managed-policy files the load has already read; `CLAUDE_CONFIG_DIR` is the
+/// reference's spelling of the same thing. Their in-process effect would land
+/// after the paths derived from them were already resolved. The settings
+/// reference lists this same set as the variables a checked-out repository may
+/// not control, which is a second reason not to let a file install them.
+///
+/// **Mode switches.** `ZCODE_SIMPLE` / `CLAUDE_CODE_SIMPLE` is the gate
+/// `core/bare_mode.zig` reads, and `ZCODE_SAFE_MODE` / `CLAUDE_CODE_SAFE_MODE`
+/// is its `--safe-mode` counterpart. These are not configuration a file gets
+/// to supply: a checked-out repository controls `.claude/settings.json`, so an
+/// `env` block carrying one would let that repository switch off hook dispatch
+/// (enterprise-managed hooks included, via the `policy_scope_only` degradation
+/// in `core/hooks_snapshot.zig`), skills, custom commands, subagents, plugin
+/// discovery and auto memory -- with no flag on the command line and nothing
+/// on screen. They keep their documented *subprocess* effect through
+/// `cfg.settings_env`, which is the direction a spawned tool legitimately
+/// inherits; only the in-process override is withheld.
+fn appliesLateSafely(name: []const u8) bool {
+    const too_late = [_][]const u8{
+        "HOME",
+        "USERPROFILE",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "CLAUDE_CONFIG_DIR",
+        "ZCODE_SIMPLE",
+        "CLAUDE_CODE_SIMPLE",
+        "ZCODE_SAFE_MODE",
+        "CLAUDE_CODE_SAFE_MODE",
+    };
+    for (too_late) |candidate| {
+        if (std.ascii.eqlIgnoreCase(name, candidate)) return false;
+    }
+    const too_late_prefixes = [_][]const u8{ "XDG_", "ZCODE_MANAGED" };
+    for (too_late_prefixes) |prefix| {
+        if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return false;
+    }
+    return true;
 }
 
 /// cli-flags-23: apply `--autocompact <auto|N[k]>` as a process-wide
@@ -1105,6 +1333,41 @@ pub fn main(init: std.process.Init) !void {
     // Never fails startup: each migration logs-and-skips on error.
     @import("core/config_migrations.zig").runAll(allocator, cwd);
 
+    // `--settings <file-or-json>` is level 2 of the documented settings
+    // precedence stack -- above local, project and user, below managed. Every
+    // consumer of `settings_sources.sourceOrder()` reads that level with no
+    // flag path of its own, so installing the value here, before the first
+    // settings read, is what makes the flag reach any of them. Must precede
+    // `config_mod.load`, which is the first such read.
+    @import("core/settings_sources.zig").installFlagSource(opts.settings_path);
+
+    // `--setting-sources user,project,local` gated zcode's own TOML layers
+    // only, so a scope the operator left out still contributed its
+    // settings.json -- its env block, its permission rules, its hooks.
+    // Installing the selection here applies it to every settings.json read
+    // for the rest of the process.
+    @import("core/settings_sources.zig").installEnabledSources(if (opts.setting_sources) |s| .{
+        .user = s.user,
+        .project = s.project,
+        .local = s.local,
+    } else null);
+
+    // Workspace trust needs to know which kind of run this is before anything
+    // reads a repo-supplied settings file, because the documented trust table
+    // is per run kind: a `-p`/SDK session "runs the hooks in a project's
+    // `.claude/settings.json` and connects the servers in its `.mcp.json`, even
+    // in a folder you've never trusted", and shows no trust dialog. Everything
+    // else -- the REPL, every `zcode <subcommand>` -- stays on the trust store,
+    // which is also what the reference does for `claude mcp list`.
+    //
+    // `opts.print or opts.headless` is the same predicate the SDK gates below
+    // use, so "headless" means exactly one thing in this process. Installed
+    // here, next to the other `install*` calls and before `config_mod.load`,
+    // so no consumer can read a settings file before the run kind is known.
+    @import("core/workspace_trust.zig").installRunKind(
+        if (opts.print or opts.headless) .print else .gated,
+    );
+
     var loaded_cfg = config_mod.load(allocator, cwd, &opts) catch |err| {
         // FileTooBig / StreamTooLong (0.16's readFileAlloc(.limited(N))
         // error for an over-limit read): config_parse already emitted a
@@ -1157,6 +1420,11 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
     defer loaded_cfg.deinit(allocator);
+    // The settings `env` block configures this process too, not only the tools
+    // it spawns -- see `applySettingsEnvToProcess`. Applied straight after the
+    // load so every later reader (provider routing, custom headers, the
+    // credential helper, feature switches) sees the merged value.
+    applySettingsEnvToProcess(&loaded_cfg.config);
     loaded_cfg.config.validate() catch |err| {
         const stderr = std_io.stderrWriter();
         // Surface per-error hints that name the valid set. Before this,
@@ -1272,6 +1540,19 @@ pub fn main(init: std.process.Init) !void {
         // site. Already validated as well-formed JSON at parse time.
         try @import("core/env.zig").setOverride(@import("core/agents.zig").ENV_CLI_AGENTS_JSON, raw);
     }
+    if (opts.plugin_dirs.len > 0) {
+        // cli-flags: `--plugin-dir <path>` (repeatable) was parsed and then
+        // dropped on the floor -- nothing in the tree read `plugin_dirs`, so a
+        // plugin loaded straight from a folder contributed no skills, commands,
+        // agents or hooks. Same "spawner sets env, reader reads it" pattern as
+        // `--agents` above: `core/plugins.list()` picks the paths up via
+        // ENV_CLI_PLUGIN_DIRS with no signature change at any call site.
+        // Newline-joined because a path may contain a colon but, having passed
+        // `rejectControlChars` at parse time, never a newline.
+        const joined = try std.mem.join(allocator, "\n", opts.plugin_dirs);
+        defer allocator.free(joined);
+        try @import("core/env.zig").setOverride(@import("core/plugins.zig").ENV_CLI_PLUGIN_DIRS, joined);
+    }
     if (opts.betas) |raw| {
         // cli-flags-19: reuse the existing ZCODE_ANTHROPIC_BETA passthrough
         // (providers/anthropic.zig's buildAnthropicBetaValue already reads
@@ -1293,7 +1574,15 @@ pub fn main(init: std.process.Init) !void {
         if (it.next()) |first| {
             const trimmed = std.mem.trim(u8, first, " \t");
             if (trimmed.len > 0) {
-                try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.fallback_model, trimmed);
+                // "Each entry accepts a model name or alias", so `haiku` has
+                // to become a model id. config_parse.resolveModelAliases does
+                // this for the `fallbackModel` setting, but it ran during
+                // load() -- before this flag was applied -- so a bare alias on
+                // the flag would reach the wire as the model id `haiku`, which
+                // no provider serves. Resolve it here, at the flag's own seam.
+                const resolved = try @import("core/model_alias.zig").resolve(allocator, trimmed);
+                defer resolved.deinit(allocator);
+                try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.fallback_model, resolved.model);
             }
         }
     }
@@ -1306,11 +1595,23 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
-    // permissions-settings-006: `permissions.disableBypassPermissionsMode` in
-    // MANAGED settings is how a fleet forbids permission bypass. Enforce it
-    // here, before a single tool can run, and fail the invocation outright
-    // rather than silently downgrading the mode -- an operator who asked for
-    // bypass must learn that it was refused, not wonder later which mode ran.
+    // permissions-settings-006: `permissions.disableBypassPermissionsMode` is
+    // how permission bypass is forbidden. Enforce it here, before a single
+    // tool can run. The key is documented as working from "any scope", and
+    // the two kinds of scope earn different consequences:
+    //
+    //   - MANAGED/policy settings: fail the invocation outright rather than
+    //     silently downgrading the mode -- an operator who asked for bypass
+    //     must learn that it was refused by machine policy, not wonder later
+    //     which mode ran.
+    //   - The ordinary chain (--settings, user, project, local): the
+    //     documented use is "a user can set it in their own settings to lock
+    //     themselves out of bypass mode", a self-imposed guard rail, not a
+    //     policy violation. So the run STARTS, in a mode that is simply not
+    //     bypass, and every call it makes faces the normal gate. Aborting
+    //     here instead would turn a user's own safety setting into a broken
+    //     CLI for every script that passes `--permission-mode
+    //     bypassPermissions`.
     if (requestsPermissionBypass(&opts, &loaded_cfg.config)) {
         if (permission_rules_mod.bypassPermissionsDisabled(allocator, cwd)) {
             std.log.warn(
@@ -1325,6 +1626,9 @@ pub fn main(init: std.process.Init) !void {
                     "  - Re-run without them, or ask whoever manages this machine's policy.\n",
             );
             std.process.exit(2);
+        }
+        if (permission_rules_mod.bypassPermissionsDisabledInSettings(allocator, cwd, opts.settings_path)) {
+            try downgradeRequestedBypassMode(allocator, &opts, &loaded_cfg.config);
         }
     }
 
@@ -1510,7 +1814,7 @@ pub fn main(init: std.process.Init) !void {
     if (opts.mcp_config.len > 0 or opts.strict_mcp_config) {
         var cli_servers: []mcp_config.ServerConfig = &.{};
         if (opts.mcp_config.len > 0) {
-            cli_servers = loadCliMcpConfig(allocator, opts.mcp_config) catch |err| blk: {
+            cli_servers = loadCliMcpConfig(allocator, opts.mcp_config, &mcp) catch |err| blk: {
                 std.log.warn("--mcp-config: failed to load one or more entries ({s})", .{@errorName(err)});
                 break :blk &.{};
             };
@@ -1549,8 +1853,22 @@ pub fn main(init: std.process.Init) !void {
         std.c.isatty(std.posix.STDERR_FILENO) != 0 and
         std.c.isatty(std.Io.File.stdin().handle) != 0;
     mcp.setRunMode(if (mcp_interactive) .interactive else .non_interactive);
+    // A non-interactive run waits for its servers before the first turn
+    // ("When you pass `--mcp-config` with `-p`, Claude Code waits for
+    // still-pending servers before running the first turn"), so their tools
+    // are in the first request's tool set. An interactive REPL waits only for
+    // a server that asked to be waited for with `alwaysLoad: true`, keeping
+    // the input loop off MCP I/O.
+    mcp.setConnectUpfront(!mcp_interactive);
 
-    if (!loaded_cfg.config.safe_mode) mcp.enableScopedConfig();
+    // `--bare` skips MCP-server auto-discovery: per the public docs, "only
+    // servers supplied on the command line connect, for example with
+    // --mcp-config". `enableScopedConfig` is exactly the switch that lets the
+    // client read the scoped registries (project `.mcp.json`, the user/
+    // workspace settings scopes), and `--mcp-config` arrives separately
+    // through `setCliMcpConfig` above -- so leaving it off is the whole of the
+    // documented behaviour, with the command-line servers unaffected.
+    if (!loaded_cfg.config.safe_mode and !loaded_cfg.config.bare) mcp.enableScopedConfig();
 
     // Chrome browser bridge (WebSocket server for lchrome extension)
     var browser_bridge = browser_bridge_mod.BrowserBridge.init(allocator, loaded_cfg.config.browser_bridge_port);
@@ -1572,6 +1890,45 @@ pub fn main(init: std.process.Init) !void {
     defer if (browser_bridge_started) browser_bridge.deinit();
 
     const browser_ptr: ?*browser_bridge_mod.BrowserBridge = if (browser_bridge_started) &browser_bridge else null;
+
+    // `Setup` fires here, and only here: "Fires only when you launch Claude
+    // Code with --init-only, or with --init or --maintenance in
+    // non-interactive mode", with the matcher value naming the flag that
+    // triggered it. Deliberately ahead of `dispatch` -- the documented
+    // ordering for `--init`/`--maintenance` is "before the session" -- and
+    // deliberately NOT inside the agent runtime's first turn, where it used to
+    // fire on every single session regardless of flags.
+    const setup_trigger: ?[]const u8 = if (opts.init_only)
+        "init"
+    else if (opts.print)
+        opts.setup_trigger
+    else
+        null;
+    if (setup_trigger != null or opts.init_only) {
+        // One id for both events: they are two hooks of the SAME session, and
+        // a consumer correlating them by `session_id` must not be handed two
+        // different ones.
+        const session_id = preSessionHookSessionId(allocator, &loaded_cfg.config) catch "";
+        defer if (session_id.len > 0) allocator.free(session_id);
+        if (setup_trigger) |trigger| firePreSessionHook(allocator, session_id, .{
+            .event = .setup,
+            .cwd = cwd,
+            .trigger = trigger,
+        });
+        // "When you run `claude --init-only`, Claude Code runs Setup hooks and
+        // SessionStart hooks with the `startup` matcher, then exits without
+        // starting a conversation."
+        if (opts.init_only) firePreSessionHook(allocator, session_id, .{
+            .event = .session_start,
+            .cwd = cwd,
+            .source = "startup",
+        });
+    }
+    // The zero model requests are part of the `--init-only` contract, so this
+    // returns before `dispatch` -- any prompt on the command line is parsed
+    // and then ignored. Exit status stays 0 ("On success, `--init-only` prints
+    // nothing to the terminal").
+    if (opts.init_only) return;
 
     dispatch(
         allocator,
@@ -1619,6 +1976,33 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
+/// The session id the pre-session lifecycle hooks report. `--session-id` pins
+/// it when given; otherwise a fresh v4 uuid, so a `Setup` hook always receives
+/// the documented `session_id` field rather than an empty string. Caller frees.
+fn preSessionHookSessionId(allocator: std.mem.Allocator, cfg: *const config_mod.Config) ![]u8 {
+    if (cfg.session_id.len > 0) return allocator.dupe(u8, cfg.session_id);
+    return @import("core/uuid.zig").allocV4(allocator);
+}
+
+/// Fire one pre-session lifecycle hook (`Setup`, or `--init-only`'s
+/// `SessionStart`). Best-effort and non-blocking by construction: "Setup hooks
+/// can't block; execution continues on any exit code", and "On every exit
+/// code, Claude Code discards a Setup hook's JSON output fields" -- while for
+/// `--init-only` there is no conversation for a `SessionStart`'s
+/// `additionalContext` to be folded into either. So the outcome is dropped in
+/// both cases, and a broken hook can never stop the run.
+fn firePreSessionHook(
+    allocator: std.mem.Allocator,
+    session_id: []const u8,
+    ctx: @import("core/hooks.zig").HookContext,
+) void {
+    const hooks_mod = @import("core/hooks.zig");
+    var filled = ctx;
+    filled.session_id = session_id;
+    var result = hooks_mod.runEvent(allocator, filled) catch return;
+    result.deinit(allocator);
+}
+
 fn dispatch(
     allocator: std.mem.Allocator,
     opts: *cli.CliOptions,
@@ -1647,6 +2031,17 @@ fn dispatch(
         try bg_cmds.spawnBackground(allocator, rt.argv, cwd, stdout, null);
         return;
     }
+
+    // Documented `cat file | claude -p '...'` support: a headless run folds
+    // piped stdin into its prompt. Done here, once, ahead of EVERY headless
+    // path (the SDK transports, the legacy text one-shot and `exec`) so no
+    // single path can forget it, and before the first model request so the
+    // piped bytes are in the prompt the model actually sees. A no-op on a
+    // TTY, under `--input-format stream-json` (stdin is the control stream
+    // there), and for the interactive REPL. The merged prompt lives for the
+    // rest of the process, like the parsed prompt it replaces.
+    const merged_prompt = try cli.mergePipedStdinIntoPrompt(allocator, opts);
+    defer if (merged_prompt) |p| allocator.free(p);
 
     switch (opts.command) {
         .version => {
@@ -2630,6 +3025,20 @@ fn runHeadlessDispatch(
     ) catch {
         std.process.exit(2);
     };
+    // Checked here, ahead of the `isSdkShaped` early return, so
+    // `--print --output-format text --include-partial-messages` is refused
+    // too rather than quietly falling back to the legacy text path with the
+    // flag ignored. The documented contract is that an invalid flag
+    // combination is reported "before the run starts", so this must happen
+    // before any model request -- which is why it is not deferred to the
+    // place that would actually have emitted the stream events.
+    sdk_output.validatePartialMessagesGate(
+        opts.print or opts.headless,
+        transport.output_format,
+        opts.include_partial_messages,
+    ) catch {
+        std.process.exit(2);
+    };
     if (!sdk_headless.isSdkShaped(transport)) return false;
 
     // stream-json output requires --verbose (matches the reference). The gate
@@ -2670,7 +3079,14 @@ fn runHeadlessDispatch(
         .initial_agent = opts.agent,
         .resume_session_id = resume_session_id,
         .caps = .{
-            .max_turns = opts.max_turns,
+            // CLAUDE_CODE_MAX_TURNS, resolved at the one seam that reads the
+            // flag into the run's caps so the two spellings land on exactly
+            // the same cap (and the same `error_max_turns` terminal reason).
+            // `--max-turns` wins when both are set; see core/env_budgets.zig.
+            // Deliberately NOT resolved in cli/args.zig: `--max-turns` also
+            // implies `--print`, and an exported variable must not turn an
+            // interactive session headless.
+            .max_turns = env_budgets.maxTurns(opts.max_turns),
             .max_budget_usd = opts.max_budget_usd,
             .json_schema = opts.json_schema,
             .max_thinking_tokens = opts.max_thinking_tokens,
@@ -2774,6 +3190,7 @@ comptime {
     _ = @import("core/agents.zig");
     _ = @import("core/agent_registry.zig");
     _ = @import("core/commands.zig");
+    _ = @import("core/slash_expansion.zig");
     _ = @import("core/skill_usage.zig");
     _ = @import("core/hooks.zig");
     _ = @import("core/marketplace.zig");
@@ -2788,6 +3205,7 @@ comptime {
     _ = @import("core/plugin_autoupdate.zig");
     _ = @import("core/trust.zig");
     _ = @import("core/trust_capabilities.zig");
+    _ = @import("core/workspace_trust.zig");
     _ = @import("core/idle_return.zig");
     _ = @import("core/feedback_survey.zig");
     _ = @import("core/logger.zig");
@@ -2802,6 +3220,8 @@ comptime {
     _ = @import("core/memory.zig");
     _ = @import("core/memory_messages.zig");
     _ = @import("core/memory_gate.zig");
+    _ = @import("core/bare_mode.zig");
+    _ = @import("core/safe_mode.zig");
     _ = @import("core/effort_level.zig");
     _ = @import("core/memory_prompt.zig");
     _ = @import("core/memory_relevance.zig");
@@ -3048,6 +3468,269 @@ test "main module compiles and version is available" {
     try testing.expect(build_options.app_version.len > 0);
 }
 
+test "the settings env block reaches zcode's own process, without shadowing a real export" {
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    defer env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    try cfg.upsertSettingsEnv(allocator, "ZCODE_TEST_SETTINGS_ONLY", "from-settings");
+    try cfg.upsertSettingsEnv(allocator, "ZCODE_TEST_ALREADY_EXPORTED", "from-settings");
+
+    // Stand in for a real export: an override is what every `env.getenv`
+    // caller sees, so it is indistinguishable from one here.
+    try env_mod.setOverride("ZCODE_TEST_ALREADY_EXPORTED", "from-the-shell");
+
+    applySettingsEnvToProcess(&cfg);
+
+    // The block is documented to apply to "every session and its
+    // subprocesses"; zcode only ever wrote it into the spawn environment, so
+    // nothing inside the CLI -- the custom-headers reader, the credential
+    // helper, the provider routing -- could see it.
+    try testing.expectEqualStrings("from-settings", env_mod.getenv("ZCODE_TEST_SETTINGS_ONLY").?);
+    // An explicit export is the operator speaking now, and still wins.
+    try testing.expectEqualStrings("from-the-shell", env_mod.getenv("ZCODE_TEST_ALREADY_EXPORTED").?);
+}
+
+test "the in-process half of the settings env block leaves the store-location family alone" {
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    defer env_mod.clearOverrides();
+
+    // The regression: this install runs AFTER config_mod.load (it is the load
+    // that produces the block), so a path-resolution variable installed here
+    // half-applies -- the config was read against the real HOME, every later
+    // reader (keychain file fallback, session/transcript paths,
+    // xdg.getZcodeStateDir, the cache dirs) sees the override. A user who had
+    // HOME or XDG_STATE_HOME in a settings env block as a subprocess-only
+    // setting got two different state locations in one session.
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    try cfg.upsertSettingsEnv(allocator, "HOME", "/tmp/zcode-test-bogus-home");
+    try cfg.upsertSettingsEnv(allocator, "XDG_STATE_HOME", "/tmp/zcode-test-bogus-state");
+    try cfg.upsertSettingsEnv(allocator, "TMPDIR", "/tmp/zcode-test-bogus-tmp");
+    try cfg.upsertSettingsEnv(allocator, "ZCODE_TEST_LATE_SAFE", "applies");
+
+    applySettingsEnvToProcess(&cfg);
+
+    for ([_][]const u8{ "HOME", "XDG_STATE_HOME", "TMPDIR" }) |name| {
+        if (env_mod.getenv(name)) |v| {
+            if (std.mem.indexOf(u8, v, "zcode-test-bogus") != null) {
+                std.debug.print("'{s}' was installed in-process too late: {s}\n", .{ name, v });
+                return error.StoreLocationAppliedLate;
+            }
+        }
+    }
+    // The block still reaches this process for everything that is read lazily.
+    try testing.expectEqualStrings("applies", env_mod.getenv("ZCODE_TEST_LATE_SAFE").?);
+
+    // ...and the withheld names keep their documented subprocess effect: the
+    // in-process gate does not touch `cfg.settings_env`, which is what
+    // `tools/shell.zig` writes into a spawn environment.
+    try testing.expectEqualStrings("/tmp/zcode-test-bogus-home", cfg.getSettingsEnv("HOME").?);
+}
+
+test "a settings env block cannot switch this process into bare or safe mode" {
+    // `applySettingsEnvToProcess` installs arbitrary names from a *settings
+    // file* into the in-process override map, and a checked-out repository
+    // controls `.claude/settings.json`. `ZCODE_SIMPLE`/`CLAUDE_CODE_SIMPLE` is
+    // the gate `core/bare_mode.zig` reads, so letting a file install it hands
+    // a repo the ability to switch off hooks (managed ones included), skills,
+    // commands, subagents, plugin and auto-memory discovery -- with no
+    // `--bare` anywhere on the command line and nothing on screen. The
+    // mode-switch family belongs on the withheld list for the same reason the
+    // settings reference puts the store-location family there.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const bare_mode = @import("core/bare_mode.zig");
+    defer env_mod.clearOverrides();
+    env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    for ([_][]const u8{ "ZCODE_SIMPLE", "CLAUDE_CODE_SIMPLE", "ZCODE_SAFE_MODE", "CLAUDE_CODE_SAFE_MODE" }) |name| {
+        try cfg.upsertSettingsEnv(allocator, name, "1");
+    }
+
+    applySettingsEnvToProcess(&cfg);
+
+    try testing.expect(!bare_mode.enabled());
+    try testing.expect(!bare_mode.skipsDiscovery());
+    for ([_][]const u8{ "ZCODE_SIMPLE", "CLAUDE_CODE_SIMPLE", "ZCODE_SAFE_MODE", "CLAUDE_CODE_SAFE_MODE" }) |name| {
+        try testing.expect(env_mod.getenv(name) == null);
+        // The documented subprocess effect is untouched: the gate withholds
+        // only the in-process override.
+        try testing.expectEqualStrings("1", cfg.getSettingsEnv(name).?);
+    }
+}
+
+test "an env-only bare run agrees with --bare: Config.bare carries the env decision too" {
+    // `Config.bare` and `bare_mode.enabled()` are documented to agree
+    // (core/bare_mode.zig's header: "the two are set from the one flag and are
+    // documented to agree"). They did not: `cfg.bare` came from the CLI flag
+    // alone while every leaf discovery module read the env. So an exported
+    // `ZCODE_SIMPLE=1` with no `--bare` produced a half-bare run -- hooks,
+    // skills, commands, subagents, plugins and auto-memory skipped, but
+    // CLAUDE.md still discovered and injected, the skills listing still
+    // rendered, and MCP scoped config still enabled.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const bare_mode = @import("core/bare_mode.zig");
+    defer env_mod.clearOverrides();
+
+    const opts = cli.CliOptions{};
+    try testing.expect(!opts.bare);
+
+    for ([_][]const u8{ "ZCODE_SIMPLE", "CLAUDE_CODE_SIMPLE" }) |name| {
+        env_mod.clearOverrides();
+        try env_mod.setOverride(name, "1");
+
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+        try testing.expectEqual(bare_mode.enabled(), cfg.bare);
+        try testing.expect(cfg.bare);
+    }
+
+    // ...and the explicit off switch stays off: `ZCODE_SIMPLE=0` is how a
+    // wrapper turns bare mode back off for a child, and must not read as
+    // "set, therefore bare".
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_SIMPLE", "0");
+    var off_cfg = try config_mod.Config.init(allocator);
+    defer off_cfg.deinit(allocator);
+    try applyCliFlagCarrierFields(allocator, &off_cfg, &opts);
+    try testing.expectEqual(bare_mode.enabled(), off_cfg.bare);
+    try testing.expect(!off_cfg.bare);
+}
+
+test "an env-only safe-mode run agrees with --safe-mode: Config.safe_mode carries the env decision too" {
+    // The same invariant as the bare-mode test above, for the flag's own
+    // env-equivalent. `core/safe_mode.zig` is what the hook gate reads and
+    // `Config.safe_mode` is what prompt_engine and the MCP scoped-config
+    // switch read; an exported `ZCODE_SAFE_MODE=1` with no flag must not
+    // produce a half-safe run.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const safe_mode = @import("core/safe_mode.zig");
+    defer env_mod.clearOverrides();
+
+    const opts = cli.CliOptions{};
+    try testing.expect(!opts.safe_mode);
+
+    for ([_][]const u8{ "ZCODE_SAFE_MODE", "CLAUDE_CODE_SAFE_MODE" }) |name| {
+        env_mod.clearOverrides();
+        try env_mod.setOverride(name, "1");
+
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+        try testing.expectEqual(safe_mode.enabled(), cfg.safe_mode);
+        try testing.expect(cfg.safe_mode);
+    }
+
+    // ...and `ZCODE_SAFE_MODE=0` turns it back off for a child, rather than
+    // reading as "set, therefore safe mode".
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_SAFE_MODE", "0");
+    var off_cfg = try config_mod.Config.init(allocator);
+    defer off_cfg.deinit(allocator);
+    try applyCliFlagCarrierFields(allocator, &off_cfg, &opts);
+    try testing.expectEqual(safe_mode.enabled(), off_cfg.safe_mode);
+    try testing.expect(!off_cfg.safe_mode);
+}
+
+test "an env-only bare run drops the project CLAUDE.md, exactly as --bare does" {
+    // The downstream half of the invariant above: `core/prompt_engine.zig`
+    // reads `cfg.bare`, so until `applyCliFlagCarrierFields` consulted the
+    // env, the CLAUDE.md half of bare mode was wired to the flag only -- the
+    // `bare-mode-skips-claude-md` scenario's marker still arrived under an
+    // env-only bare run.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const prompt_engine = @import("core/prompt_engine.zig");
+    const types = @import("core/types.zig");
+    defer env_mod.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "repo");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/CLAUDE.md",
+        .data = "ZCODE_ENV_BARE_MARKER_2D71 do not forget this",
+    });
+    const cwd = try @import("core/test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(cwd);
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    const opts = cli.CliOptions{};
+    // The env is the ONLY difference between the two halves, so the control
+    // half also proves the fixture is discriminating.
+    for ([_]bool{ false, true }) |bare_env| {
+        env_mod.clearOverrides();
+        if (bare_env) try env_mod.setOverride("ZCODE_SIMPLE", "1");
+
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        cfg.model_context_window = 1024;
+        cfg.reserved_output_tokens = 128;
+        cfg.reserved_reasoning_tokens = 64;
+        cfg.instruction_file_cap_bytes = 1024;
+        cfg.instruction_total_cap_bytes = 2048;
+        cfg.max_history_turns = 8;
+        try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+
+        var built = try prompt_engine.build(
+            allocator,
+            &cfg,
+            &policy,
+            "hi",
+            &.{},
+            &.{},
+            cwd,
+            &snapshot,
+            null,
+            cfg.output_style,
+            "",
+            "",
+            null,
+            0,
+            null,
+            "",
+            .execution,
+            false,
+            null,
+        );
+        defer built.envelope.deinit();
+
+        const rendered = try prompt_engine.renderPromptText(allocator, &built.envelope.envelope);
+        defer allocator.free(rendered);
+        const found = std.mem.indexOf(u8, rendered, "ZCODE_ENV_BARE_MARKER_2D71") != null;
+
+        if (bare_env) {
+            try testing.expectEqual(@as(usize, 0), built.envelope.envelope.instruction_stack.len);
+            try testing.expect(!found);
+        } else {
+            try testing.expect(built.envelope.envelope.instruction_stack.len > 0);
+            try testing.expect(found);
+        }
+    }
+}
+
 test "cli-headless-02: resume notices leave stdout to the NDJSON under every SDK transport" {
     // The regression: `--print --continue --output-format json` wrote
     // `resumed session <id>` (and, on a fresh HOME, `no previous sessions,
@@ -3226,4 +3909,89 @@ test "cli-repl-sessions-02: a non-zero status is recorded, not exited on" {
     try testing.expect(sdk_headless.mapTerminalReason(.max_turns).subtype.isError());
     try testing.expect(sdk_headless.mapTerminalReason(.aborted).subtype.isError());
     try testing.expect(!sdk_headless.mapTerminalReason(.completed).subtype.isError());
+}
+
+test "bench-r2: a refused bypass lands in the mode its warning names" {
+    // `downgradeRequestedBypassMode` rewrote `approval_mode` only when that
+    // field already held a bypass name, but `-y` / `--yolo` /
+    // `--dangerously-skip-permissions` set only `opts.yolo` (cli/args.zig) --
+    // so clearing the flag left `approval_mode` at `Config.init`'s
+    // `tiered-auto`, which auto-approves the whole LOW and MEDIUM tiers
+    // without asking, while stderr announced `default`.
+    const alloc = testing.allocator;
+
+    // The `--yolo` spelling: nothing ever wrote a mode name, so the
+    // configured value is zcode's native default.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.yolo = true;
+        try testing.expectEqualStrings("tiered-auto", cfg.approval_mode);
+
+        const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings("default", landing);
+        try testing.expectEqualStrings("default", cfg.approval_mode);
+        try testing.expect(!requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // `--permission-mode bypassPermissions`: both fields carry the bypass and
+    // both have to come down.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        try cfg.setOwnedString(alloc, &cfg.approval_mode, "bypassPermissions");
+        try cfg.setOwnedString(alloc, &cfg.permission_mode, "bypassPermissions");
+
+        const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings("default", landing);
+        try testing.expectEqualStrings("default", cfg.approval_mode);
+        try testing.expectEqualStrings("default", cfg.permission_mode);
+        try testing.expect(!requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // `acceptEdits` auto-approves every edit, so it is a mode the downgrade
+    // must still take away.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.dangerously_skip_permissions = true;
+        try cfg.setOwnedString(alloc, &cfg.approval_mode, "acceptEdits");
+
+        const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings("default", landing);
+        try testing.expectEqualStrings("default", cfg.approval_mode);
+    }
+
+    // The downgrade narrows; it never widens. `plan` blocks every edit and
+    // `dontAsk` denies what `default` would ask about, so a run that named
+    // one of those AND asked for bypass keeps the narrower mode -- and the
+    // warning says so, because it reports what actually ended up in effect.
+    inline for (.{ "plan", "dontAsk" }) |narrow| {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.yolo = true;
+        try cfg.setOwnedString(alloc, &cfg.approval_mode, narrow);
+        try cfg.setOwnedString(alloc, &cfg.permission_mode, narrow);
+
+        const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings(narrow, landing);
+        try testing.expectEqualStrings(narrow, cfg.approval_mode);
+        try testing.expect(!requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // An unset `permission_mode` stays unset: only `--permission-mode` ever
+    // fills it, and inventing a value here would make the field claim the
+    // flag was passed.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.yolo = true;
+        _ = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings("", cfg.permission_mode);
+    }
 }

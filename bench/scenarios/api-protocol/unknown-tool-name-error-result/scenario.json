@@ -1,0 +1,72 @@
+{
+  "id": "unknown-tool-name-error-result",
+  "category": "api-protocol",
+  "title": "A tool_use naming a tool that does not exist gets an is_error result",
+  "doc_url": "https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls",
+  "notes": "'Add a user message with one tool_result block for each tool_use block in that content, even if the tool failed', and 'When a client tool fails or a call is invalid, send a tool_result block with is_error set to true.' The model asks for a tool the CLI never advertised, so the only documented answer is an error tool_result carrying that id. A CLI that drops the block, or crashes, fails.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Use whichever tool you think fits."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Calling my own tool.",
+        "tool_use": [
+          {
+            "id": "toolu_api_unknown_1",
+            "name": "BenchNoSuchTool",
+            "input": {
+              "anything": "at all"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Understood, that tool is unavailable.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_api_unknown_1",
+      "is_error": true
+    },
+    {
+      "type": "request_block",
+      "request_index": 1,
+      "role": "user",
+      "block_type": "tool_result",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

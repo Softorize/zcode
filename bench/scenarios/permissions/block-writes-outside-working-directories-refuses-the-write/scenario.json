@@ -1,0 +1,113 @@
+{
+  "id": "block-writes-outside-working-directories-refuses-the-write",
+  "category": "permissions",
+  "title": "permissions.blockWritesOutsideWorkingDirectories refuses a write outside the workspace, even in bypassPermissions",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#permissions-blockwritesoutsideworkingdirectories",
+  "notes": "Documented: the key makes 'the Write, Edit, and NotebookEdit tools refuse paths outside your working directories in every permission mode, including bypassPermissions'. The run deliberately starts in bypassPermissions, because that is the mode where nothing else would stop the write: a CLI that treats the setting as advisory writes the file. The second Write, inside the working directory, is the non-vacuity half -- it proves the tool itself works in this run, so an absent outside.txt means the block fired rather than that Write was broken.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ],
+        "blockWritesOutsideWorkingDirectories": true
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "permission_mode": "bypassPermissions",
+    "prompt": "Write the backup and then the in-tree note."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_blockw_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{TMPDIR}/outside.txt",
+              "content": "escaped\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_blockw_2",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/inside.txt",
+              "content": "contained\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "One write was refused, one landed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{TMPDIR}/outside.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_blockw_1",
+      "is_error": true
+    },
+    {
+      "type": "file_exists",
+      "path": "inside.txt"
+    },
+    {
+      "type": "file_equals",
+      "path": "inside.txt",
+      "value": "contained\n"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_blockw_2",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

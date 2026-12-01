@@ -68,6 +68,109 @@ pub const Scope = union(enum) {
     }
 };
 
+/// One entry of a reference tool-list flag value (`--allowedTools`,
+/// `--disallowedTools`, `--tools`), split on commas and whitespace -- except
+/// inside a rule's parenthesised content, where a separator is part of the
+/// content.
+///
+/// `Bash(npm run test:*)` is ONE entry. A plain `tokenizeAny(csv, ", ")`
+/// yields `Bash(npm`, `run` and `test:*)` instead, which is how
+/// `--allowedTools "Bash(mkdir:*)"` came to be read as a list naming a tool
+/// called `Bash` and nothing else, and how `Bash(git add, commit)` was read
+/// as two rules. Escapes are honoured (`permission_rule_string` escapes a
+/// literal paren as `\(`), so an escaped paren never opens or closes content.
+pub const ToolListIterator = struct {
+    rest: []const u8,
+
+    pub fn next(self: *ToolListIterator) ?[]const u8 {
+        var start: usize = 0;
+        while (start < self.rest.len and isToolListSeparator(self.rest[start])) : (start += 1) {}
+        if (start >= self.rest.len) {
+            self.rest = self.rest[self.rest.len..];
+            return null;
+        }
+        var i = start;
+        var depth: usize = 0;
+        while (i < self.rest.len) : (i += 1) {
+            const c = self.rest[i];
+            if (c == '\\') {
+                // Skip the escaped byte with it, so `\(` neither opens
+                // content nor terminates the entry.
+                i += 1;
+                continue;
+            }
+            if (c == '(') {
+                depth += 1;
+                continue;
+            }
+            if (c == ')') {
+                if (depth > 0) depth -= 1;
+                continue;
+            }
+            if (depth == 0 and isToolListSeparator(c)) break;
+        }
+        const end = @min(i, self.rest.len);
+        const entry = self.rest[start..end];
+        self.rest = self.rest[end..];
+        return entry;
+    }
+};
+
+fn isToolListSeparator(c: u8) bool {
+    return c == ',' or c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+pub fn toolListEntries(csv: []const u8) ToolListIterator {
+    return .{ .rest = csv };
+}
+
+/// The tool-name half of a tool-list entry: everything before the first
+/// unescaped `(`. `Bash(rm:*)` -> `Bash`, `Bash` -> `Bash`.
+pub fn toolListEntryName(entry: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < entry.len) : (i += 1) {
+        if (entry[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (entry[i] == '(') return std.mem.trim(u8, entry[0..i], " \t");
+    }
+    return std.mem.trim(u8, entry, " \t");
+}
+
+/// True when `entry` names a tool with NO parenthesised content.
+///
+/// This is the distinction that decides whether a `--disallowedTools` entry
+/// removes a tool from the advertised set or merely denies one call shape: a
+/// bare name "removes the matching tool from Claude's context", while
+/// `Bash(rm:*)` is a permission rule about one command and must leave the
+/// Bash tool advertised -- otherwise the model can never make the call the
+/// rule exists to refuse, and a run with only a scoped deny makes no tool
+/// call at all.
+pub fn toolListEntryIsBare(entry: []const u8) bool {
+    return toolListEntryName(entry).len == entry.len and
+        std.mem.indexOfScalar(u8, entry, '(') == null;
+}
+
+/// Does `csv` contain a BARE entry naming `tool_name` (case-insensitively)?
+pub fn toolListHasBareName(csv: []const u8, tool_name: []const u8) bool {
+    var it = toolListEntries(csv);
+    while (it.next()) |entry| {
+        if (!toolListEntryIsBare(entry)) continue;
+        if (std.ascii.eqlIgnoreCase(toolListEntryName(entry), tool_name)) return true;
+    }
+    return false;
+}
+
+/// Does `csv` name `tool_name` at all, bare or scoped?
+pub fn toolListNamesTool(csv: []const u8, tool_name: []const u8) bool {
+    var it = toolListEntries(csv);
+    while (it.next()) |entry| {
+        if (std.ascii.eqlIgnoreCase(toolListEntryName(entry), tool_name)) return true;
+    }
+    return false;
+}
+
 pub const Rule = struct {
     action: Action,
     scope: Scope,
@@ -76,6 +179,21 @@ pub const Rule = struct {
     source_path: []u8,
     source_line: usize,
     source_label: []u8,
+    /// True for a rule that exists only for the life of this process and must
+    /// NEVER reach `{zcode_home}/permissions/rules.tsv`.
+    ///
+    /// `saveToFile` serialises every rule in the store, and two live call sites
+    /// flush the whole store on an unrelated user action (`/permissions
+    /// add|remove`, `/auto-mode-setup confirm`). So a transient grant that was
+    /// merely *added* to this store would be written to disk by the next
+    /// `/permissions add` and reloaded by every future session -- a per-turn
+    /// `allowed-tools: Bash(curl:*)` from a slash command would become a
+    /// permanent user-global `allow`. Marking the rule instead of keeping a
+    /// second store means the matcher (`decide`/`match`/`decideSkill`) needs no
+    /// change: an ephemeral rule is a rule, it just does not survive the
+    /// process. `stripDangerous`'s comment makes the same point about why its
+    /// own in-memory edits are not saved.
+    ephemeral: bool = false,
 
     pub fn deinit(self: *Rule, allocator: std.mem.Allocator) void {
         self.scope.deinit(allocator);
@@ -239,7 +357,7 @@ pub const Store = struct {
                     // Tolerate malformed (non-string) entries: skip, do not fail.
                     else => continue,
                 };
-                self.addSettingsRule(entry.action, scope, rule_str, path, label) catch continue;
+                self.addSettingsRule(entry.action, scope, rule_str, path, label, false) catch continue;
             }
         }
     }
@@ -255,6 +373,7 @@ pub const Store = struct {
         rule_str: []const u8,
         source_path: []const u8,
         source_label: []const u8,
+        ephemeral: bool,
     ) !void {
         const trimmed = std.mem.trim(u8, rule_str, " \t\r\n");
         if (trimmed.len == 0) return error.InvalidPermissionRule;
@@ -262,7 +381,8 @@ pub const Store = struct {
         // MCP rule: keep the whole name as the tool, no args split. An MCP
         // tool id has no `Tool(content)` shape, so it bypasses the grammar.
         if (std.mem.startsWith(u8, trimmed, "mcp__")) {
-            try self.addRule(action, scope, trimmed, "", source_path, 0, source_label);
+            noteDeadRule(action, trimmed, "", trimmed, source_label);
+            try self.addRuleFlagged(action, scope, trimmed, "", source_path, 0, source_label, ephemeral);
             return;
         }
 
@@ -275,7 +395,8 @@ pub const Store = struct {
         // silently did nothing. It also skipped tool-alias canonicalization.
         var value = try permission_rule_string.parse(self.allocator, trimmed);
         defer value.deinit(self.allocator);
-        try self.addRule(
+        noteDeadRule(action, value.tool_name, value.rule_content orelse "", trimmed, source_label);
+        try self.addRuleFlagged(
             action,
             scope,
             value.tool_name,
@@ -283,9 +404,161 @@ pub const Store = struct {
             source_path,
             0,
             source_label,
+            ephemeral,
         );
     }
 
+    /// Add one rule written in the settings.json rule-string grammar --
+    /// `Tool`, `Tool(content)` or `mcp__server__tool` -- rather than as an
+    /// already-split tool/content pair.
+    ///
+    /// Public because `settings.json` is not the only place that grammar is
+    /// written: a slash command's or skill's `allowed-tools` frontmatter uses
+    /// exactly the same spelling (`Bash(touch:*)`), and a grant from there has
+    /// to be parsed by the same grammar or it means something different from
+    /// the identical line in a settings file.
+    pub fn addRuleString(
+        self: *Store,
+        action: Action,
+        scope: ScopeSpec,
+        rule_str: []const u8,
+        source_path: []const u8,
+        source_label: []const u8,
+    ) !void {
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, false);
+    }
+
+    /// `addRuleString` for a grant that must not outlive this process: the rule
+    /// matches exactly like any other, but `saveToFile` skips it. See
+    /// `Rule.ephemeral` for why the alternative (adding it as a normal rule and
+    /// remembering to remove it) is not safe -- an unrelated `/permissions add`
+    /// flushes the whole store in between.
+    pub fn addEphemeralRuleString(
+        self: *Store,
+        action: Action,
+        scope: ScopeSpec,
+        rule_str: []const u8,
+        source_path: []const u8,
+        source_label: []const u8,
+    ) !void {
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, true);
+    }
+
+    /// How many ephemeral rules the store currently holds. Taken as a mark
+    /// before a scoped grant and handed back to `truncateEphemeral` to undo
+    /// exactly the rules added since -- counting rather than indexing, so a
+    /// durable rule added in between (an interactive "always allow") does not
+    /// shift what gets revoked.
+    pub fn ephemeralCount(self: *const Store) usize {
+        var n: usize = 0;
+        for (self.rules.items) |*rule| {
+            if (rule.ephemeral) n += 1;
+        }
+        return n;
+    }
+
+    /// Drop every ephemeral rule past the first `keep`, in store order.
+    /// `truncateEphemeral(0)` drops them all. Durable rules are untouched.
+    pub fn truncateEphemeral(self: *Store, keep: usize) void {
+        var seen: usize = 0;
+        var index: usize = 0;
+        while (index < self.rules.items.len) {
+            if (!self.rules.items[index].ephemeral) {
+                index += 1;
+                continue;
+            }
+            seen += 1;
+            if (seen <= keep) {
+                index += 1;
+                continue;
+            }
+            var removed = self.rules.orderedRemove(index);
+            removed.deinit(self.allocator);
+        }
+    }
+
+    /// Layer `--allowedTools` / `--disallowedTools` into the store as real
+    /// permission rules (`cli_arg` scope, per `settings_sources`' own naming
+    /// for the runtime sources this file's `loadFromSettingsJson` deliberately
+    /// skips).
+    ///
+    /// Documented (cli-reference): `--allowedTools` is "a list of tools that
+    /// should be allowed without prompting the user for permission, in
+    /// addition to settings.json files" -- a PRE-APPROVAL, layered on top of
+    /// the settings rules, and `--disallowedTools` its mirror image. Neither
+    /// is a restriction of the advertised tool set; `--tools` is the flag that
+    /// narrows the surface, and zcode keeps it in a separate field.
+    ///
+    /// Before this existed the two flags reached the schema filter and nothing
+    /// else, which is both halves of the same bug: `--allowedTools
+    /// "Bash(mkdir:*)"` pre-approved nothing (the call was still denied in a
+    /// headless run) while *also* silently deleting every tool except Bash
+    /// from the request, and `--disallowedTools "Bash(rm:*)"` removed the
+    /// whole Bash tool instead of denying one command shape -- so
+    /// `--allowedTools Bash --disallowedTools "Bash(rm:*)"` advertised no
+    /// tools at all and the model never got a chance to make the call the
+    /// deny rule was written for.
+    ///
+    /// Deny is appended after allow for readability only: `decideForm` scans
+    /// by behavior class (deny, then ask, then allow), so a deny rule wins
+    /// whatever order the two lists went in.
+    pub fn loadFromCliToolFlags(
+        self: *Store,
+        allowed_csv: []const u8,
+        disallowed_csv: []const u8,
+    ) !void {
+        const lists = [_]struct { csv: []const u8, action: Action, label: []const u8 }{
+            .{ .csv = allowed_csv, .action = .allow, .label = "--allowedTools" },
+            .{ .csv = disallowed_csv, .action = .deny, .label = "--disallowedTools" },
+        };
+        for (lists) |list| {
+            var it = toolListEntries(list.csv);
+            while (it.next()) |entry| {
+                // A malformed entry is skipped, not fatal -- the same
+                // tolerance `loadSourceRules` gives a malformed settings.json
+                // entry. The flag parser in cli/args.zig has already reported
+                // anything it can detect syntactically.
+                self.addSettingsRule(list.action, .global, entry, "", list.label, false) catch continue;
+            }
+        }
+    }
+
+    /// Is `path` covered by a `Read` DENY rule?
+    ///
+    /// For the surfaces that put a file's BYTES in front of the model without
+    /// any tool call: the prompt-context assembler's auto-injection of files
+    /// a prompt mentions, and of files a recent tool outcome mentions
+    /// (`core/context.zig`). Documented (permissions): "Claude makes a
+    /// best-effort attempt to apply `Read(path)` deny rules to all built-in
+    /// tools that read files", and explicitly to "`@file` mentions in your
+    /// prompts and to the selection and open-file context that a connected
+    /// IDE shares with Claude".
+    ///
+    /// This is strictly worse than a missed tool gate when it is wrong: a
+    /// denied Read tool call at least produces a refusal the model can see,
+    /// whereas an auto-injected block hands over the bytes silently, in
+    /// EVERY request of the run, with no tool call to deny. `secret.txt`
+    /// named in the prompt reached the model twice under a
+    /// `deny: ["Read(./secret.txt)"]` rule.
+    ///
+    /// `path` should already be absolute (what both call sites resolve to);
+    /// `pathPatternMatches` handles the relative and basename rule forms
+    /// against it. Deny rules only -- an `ask` rule has nobody to ask on this
+    /// path, and an `allow` rule is not a reason to inject anything.
+    pub fn readDeniesPath(self: *const Store, cwd: []const u8, path: []const u8) bool {
+        for (self.rules.items) |*rule| {
+            if (rule.action != .deny) continue;
+            if (!scopeMatches(rule.scope, cwd)) continue;
+            if (!(std.mem.eql(u8, rule.tool, "Read") or std.mem.eql(u8, rule.tool, "*"))) continue;
+            // A bare `Read` (or `*`) deny rule denies reading anything.
+            if (rule.args_contains.len == 0) return true;
+            if (std.mem.eql(u8, rule.args_contains, "*")) return true;
+            if (pathPatternMatches(rule.args_contains, cwd, path)) return true;
+        }
+        return false;
+    }
+
+    /// Serialise the store. Ephemeral rules are skipped: see `Rule.ephemeral`.
     pub fn saveToFile(self: *const Store, path: []const u8) !void {
         if (std.fs.path.dirname(path)) |dir| {
             try std.Io.Dir.cwd().createDirPath(rt.io, dir);
@@ -297,6 +570,7 @@ pub const Store = struct {
         try writer.writeAll("# zcode permission rules v1\n");
         try writer.writeAll("# action\tscope\ttool\targs_contains\tsource\n");
         for (self.rules.items) |rule| {
+            if (rule.ephemeral) continue;
             try writer.print("{s}\t", .{rule.action.toString()});
             switch (rule.scope) {
                 .global => try writer.writeAll("global"),
@@ -319,6 +593,20 @@ pub const Store = struct {
         source_path: []const u8,
         source_line: usize,
         source_label: []const u8,
+    ) !void {
+        return self.addRuleFlagged(action, scope, tool, args_contains, source_path, source_line, source_label, false);
+    }
+
+    fn addRuleFlagged(
+        self: *Store,
+        action: Action,
+        scope: ScopeSpec,
+        tool: []const u8,
+        args_contains: []const u8,
+        source_path: []const u8,
+        source_line: usize,
+        source_label: []const u8,
+        ephemeral: bool,
     ) !void {
         try validateField("tool", tool, false);
         try validateField("args_contains", args_contains, true);
@@ -361,6 +649,7 @@ pub const Store = struct {
             .source_path = try self.allocator.dupe(u8, source_path),
             .source_line = source_line,
             .source_label = try self.allocator.dupe(u8, source_label),
+            .ephemeral = ephemeral,
         };
         errdefer rule.deinit(self.allocator);
         try self.rules.append(rule);
@@ -574,7 +863,7 @@ pub const Store = struct {
             for (self.rules.items, 0..) |*rule, index| {
                 if (rule.action != want) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
-                if (!toolMatches(rule.tool, "Skill")) continue;
+                if (!toolMatches(rule.action, rule.tool, "Skill")) continue;
                 if (!skillContentMatches(rule.args_contains, skill_name)) continue;
                 return .{ .action = want, .match = .{ .index = index, .rule = rule } };
             }
@@ -642,7 +931,13 @@ pub const Store = struct {
 /// hooks-permissions-12: tools whose rule content is a file path (or glob over
 /// paths), mirroring the reference's `filePatternTools`. Content for any other
 /// tool is never tilde-expanded.
-const FILE_PATTERN_TOOLS = [_][]const u8{ "Read", "Write", "Edit", "Glob", "NotebookRead", "NotebookEdit", "Cd" };
+/// `MultiEdit` and `Grep` are in the list because `ruleToolCovers` now routes
+/// a path-scoped `Edit(...)` / `Read(...)` rule at calls to them -- "use
+/// `Edit(docs/**)` in place of `Write(docs/**)`" names "legacy `MultiEdit`"
+/// explicitly, and "use `Read(docs/**)` in place of `Grep(docs/**)`" names
+/// Grep. Without them `contentMatches` would treat the rule's content as free
+/// text for those calls and only ever match by blob substring.
+const FILE_PATTERN_TOOLS = [_][]const u8{ "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "NotebookRead", "NotebookEdit", "Cd" };
 
 fn isFilePatternTool(tool: []const u8) bool {
     for (FILE_PATTERN_TOOLS) |t| {
@@ -737,7 +1032,76 @@ pub fn isBypassModeName(name: []const u8) bool {
 pub fn bypassPermissionsDisabled(allocator: std.mem.Allocator, cwd: []const u8) bool {
     var parsed = (settings_sources.readSource(allocator, cwd, .policy, null) catch return true) orelse return false;
     defer parsed.deinit();
-    const perms = settings_sources.getObject(parsed.value, "permissions") orelse return false;
+    return disableBypassValue(parsed.value);
+}
+
+/// The same key read from the ORDINARY settings chain -- `--settings`, user,
+/// project, local -- i.e. every scope `bypassPermissionsDisabled` leaves out.
+///
+/// Documented (permissions, "Managed settings"):
+/// "`disableBypassPermissionsMode` is typically placed in managed settings to
+/// enforce organizational policy, but it works from any scope. A user can set
+/// it in their own settings to lock themselves out of bypass mode." The
+/// settings reference lists the key's scope as "Any file". Honoring the
+/// policy scope alone meant the documented self-lockout did nothing: a user
+/// settings.json carrying `"disableBypassPermissionsMode": "disable"` left
+/// `--permission-mode bypassPermissions` fully in force.
+///
+/// Split from the policy reader rather than folded into it because the TWO
+/// scopes earn different consequences, and only the administrator-owned one
+/// earns the harsh ones:
+///
+///   - A policy source that cannot be READ answers "disabled" (see above), so
+///     a broken MDM push cannot re-arm the bypass. Here a malformed or
+///     unreadable user-writable file is SKIPPED, not read as a lockout -- a
+///     typo in a file the user edits themselves must not brick their own
+///     escape hatch, and the administrator's kill switch is unaffected either
+///     way because it is read separately.
+///   - A policy hit is a hard refusal of the invocation; a hit here only
+///     downgrades the requested mode (see `main.zig`), because the mode is
+///     then the user's own choice to revoke, not a machine policy they are
+///     violating.
+///
+/// Value shapes and the "only ever RESTRICTS" argument are as above.
+pub fn bypassPermissionsDisabledInSettings(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    flag_path: ?[]const u8,
+) bool {
+    for (settings_sources.sourceOrder()) |source| {
+        if (source == .policy) continue; // `bypassPermissionsDisabled` owns it
+        var parsed = (settings_sources.readSource(allocator, cwd, source, flag_path) catch null) orelse continue;
+        defer parsed.deinit();
+        if (disableBypassValue(parsed.value)) return true;
+    }
+    return false;
+}
+
+/// `permissions.disableBypassPermissionsMode` from EITHER kind of scope:
+/// machine policy or the ordinary settings chain.
+///
+/// This is the predicate for the IN-SESSION routes into a bypass posture
+/// (`/yolo`, the auto-mode dialog, `/permissions mode bypassPermissions`).
+/// The key is documented as "Prevent anyone from entering bypassPermissions
+/// mode", so a user who set it in their own settings must not be able to type
+/// their way back in -- and `/permissions mode` PERSISTS the mode, so a hole
+/// here would outlive the session. Startup keeps the two scopes apart because
+/// only there do they differ in consequence (refuse the invocation vs.
+/// downgrade the requested mode); once a session is running, both answers are
+/// the same refusal.
+pub fn bypassPermissionsDisabledAnyScope(allocator: std.mem.Allocator, cwd: []const u8) bool {
+    return bypassPermissionsDisabled(allocator, cwd) or
+        bypassPermissionsDisabledInSettings(allocator, cwd, null);
+}
+
+/// Is `permissions.disableBypassPermissionsMode` set to a disabling value in
+/// one already-parsed settings document? The documented value is the string
+/// `"disable"`; a boolean `true` is accepted too, since that is the shape
+/// operators reach for first. Anything else (absent, misspelled, `false`)
+/// leaves bypass available, so a typo never silently locks a fleet out of its
+/// own escape hatch.
+fn disableBypassValue(doc: std.json.Value) bool {
+    const perms = settings_sources.getObject(doc, "permissions") orelse return false;
     const value = perms.object.get("disableBypassPermissionsMode") orelse return false;
     return switch (value) {
         .string => |s| std.ascii.eqlIgnoreCase(std.mem.trim(u8, s, " \t"), "disable"),
@@ -790,10 +1154,71 @@ fn ruleMatches(
     form: ArgsForm,
 ) bool {
     if (!scopeMatches(rule.scope, cwd)) return false;
-    if (!toolMatches(rule.tool, tool)) return false;
+    if (!ruleToolCovers(rule, tool)) return false;
     if (rule.args_contains.len > 0 and
         !contentMatches(rule.action, tool, rule.args_contains, cwd, args, form)) return false;
     return true;
+}
+
+/// The built-in tools an `Edit(path)` rule governs.
+///
+/// Documented (permissions, "What `Read` and `Edit` rules cover"): "`Edit`
+/// rules apply to all built-in tools that edit files", and the companion
+/// paragraph names the substitution explicitly -- "**`Write`,
+/// `NotebookEdit`, or legacy `MultiEdit`**: use `Edit(docs/**)` in place of
+/// `Write(docs/**)`". So `Edit` is the ONE spelling that reaches the whole
+/// file-mutation family; there is no per-tool path rule for the others.
+const EDIT_FAMILY_CALLS = [_][]const u8{ "Edit", "Write", "MultiEdit", "NotebookEdit" };
+
+/// The built-in tools a `Read(path)` rule governs. Documented: "Claude makes
+/// a best-effort attempt to apply `Read(path)` deny rules to all built-in
+/// tools that read files like Grep and Glob", plus the companion "**`Glob` or
+/// `Grep`**: use `Read(docs/**)` in place of `Grep(docs/**)`".
+const READ_FAMILY_CALLS = [_][]const u8{ "Read", "NotebookRead", "Grep", "Glob" };
+
+/// The tools a `Read` DENY rule additionally reaches. Documented: "A `Read`
+/// deny rule also blocks the Edit and Write tools on the same path, including
+/// creating a new file there. NotebookEdit isn't covered, so add an `Edit`
+/// deny rule for paths no tool may change."
+///
+/// `NotebookEdit` is absent on purpose -- the sentence above says so in as
+/// many words, and silently covering it would make the documented advice to
+/// add a separate `Edit` rule read as superfluous.
+const READ_DENY_ALSO_BLOCKS = [_][]const u8{ "Edit", "Write", "MultiEdit" };
+
+fn inList(list: []const []const u8, tool: []const u8) bool {
+    for (list) |t| {
+        if (std.mem.eql(u8, t, tool)) return true;
+    }
+    return false;
+}
+
+/// Does `rule` govern a call to `tool`?
+///
+/// Exact (and MCP-glob) tool equality first -- `toolMatches` -- then the two
+/// documented file-tool FAMILIES. The family expansion is deliberately
+/// restricted to rules that carry path content: a BARE tool name is
+/// documented as "match all uses of a tool" for that one tool ("To match
+/// every use of one of these tools regardless of path, write only the tool
+/// name"), so `allow: ["Edit"]` must not also hand out `Write`, and
+/// `allow: ["Write"]` must keep meaning Write.
+///
+/// The read->write cascade is asymmetric on purpose, and this is the whole
+/// safety argument for the function: an `allow: ["Read(x)"]` rule never
+/// authorizes WRITING `x` (widening an allow rule is the one direction a
+/// permission gate may never drift), while a `deny: ["Read(x)"]` rule blocks
+/// every tool that could change `x`. Without that cascade,
+/// `deny: ["Read(secret/**)"]` plus `allow: ["Write"]` let `Write` create
+/// `secret/leak.txt`.
+fn ruleToolCovers(rule: *const Rule, tool: []const u8) bool {
+    if (toolMatches(rule.action, rule.tool, tool)) return true;
+    if (rule.args_contains.len == 0) return false;
+    if (std.mem.eql(u8, rule.tool, "Edit")) return inList(&EDIT_FAMILY_CALLS, tool);
+    if (std.mem.eql(u8, rule.tool, "Read")) {
+        if (inList(&READ_FAMILY_CALLS, tool)) return true;
+        return rule.action == .deny and inList(&READ_DENY_ALSO_BLOCKS, tool);
+    }
+    return false;
 }
 
 /// What the `args` string handed to the gate actually IS. The two encodings
@@ -820,23 +1245,140 @@ fn parseScope(raw: []const u8) !ScopeSpec {
     return error.InvalidPermissionRule;
 }
 
-fn toolMatches(pattern: []const u8, tool: []const u8) bool {
-    if (std.mem.eql(u8, pattern, "*") or std.mem.eql(u8, pattern, tool)) return true;
+/// True when `pattern`, in the TOOL position of an ALLOW rule, is the
+/// documented "unanchored glob" that is "skipped and doesn't auto-approve
+/// anything" -- `"*"`, `"B*"`, `"mcp__*"`.
+///
+/// Anchored means the one shape an allow rule may glob: a literal
+/// `mcp__<server>__` prefix with a glob-free server segment, "so the rule
+/// names a specific server you configured", and the wildcard confined to the
+/// tool segment (`mcp__puppeteer__*`, `mcp__github__get_*`). A pattern with no
+/// wildcard at all is not a glob and is never skipped, which is what keeps the
+/// documented server-level form `mcp__puppeteer` working as an allow rule.
+///
+/// Public so the loader can say in the log that it stored a rule the gate will
+/// never honour, rather than leaving an operator to infer it from a prompt.
+pub fn isUnanchoredAllowGlob(pattern: []const u8) bool {
+    if (std.mem.indexOfAny(u8, pattern, "*?") == null) return false;
+    const info = mcp_name.mcpInfoFromString(pattern) orelse return true;
+    if (info.tool == null) return true;
+    return std.mem.indexOfAny(u8, info.server, "*?") != null;
+}
 
-    // MCP server-level / glob matching: a rule whose tool is `mcp__server`
-    // (server-level, no tool component) or `mcp__server__*` matches every tool
-    // from that server. Guard behind "both parse as MCP" so a plain `Bash` rule
-    // never matches an `mcp__server__tool` tool. Mirrors the reference
-    // `toolMatchesRule` MCP branch (permissions.ts:238-269). zcode uses the
-    // canonical `mcp__server__tool` scheme (see core/mcp_name.zig), not `mcp::`.
-    const pattern_info = mcp_name.mcpInfoFromString(pattern) orelse return false;
-    const tool_info = mcp_name.mcpInfoFromString(tool) orelse return false;
-    if (!std.mem.eql(u8, pattern_info.server, tool_info.server)) return false;
-    // `mcp__server` parses to tool == null; `mcp__server__*` parses to tool == "*".
-    // Both forms match all of the server's tools.
-    if (pattern_info.tool) |pt| {
-        return std.mem.eql(u8, pt, "*");
+/// Log a rule the grammar stores but the gate will never honour.
+///
+/// The two documented cases: an unanchored allow glob in the tool position,
+/// and a parameter rule naming a tool's primary content field (documented as
+/// "Claude Code ignores it and emits a startup warning").
+///
+/// Such a rule is still STORED -- `/permissions` has to be able to show an
+/// operator the entry that is really in their settings file, and dropping it
+/// would make the two disagree. But it decides nothing, so say so at load time
+/// rather than leaving an operator to infer a dead rule from a prompt that
+/// keeps reappearing, or -- worse, for the deny case -- from the absence of
+/// one.
+fn noteDeadRule(
+    action: Action,
+    tool_pattern: []const u8,
+    content: []const u8,
+    rule_str: []const u8,
+    source_label: []const u8,
+) void {
+    if (action == .allow and isUnanchoredAllowGlob(tool_pattern)) {
+        std.log.debug(
+            "permission_rules: allow rule '{s}' ({s}) has an unanchored tool-name glob and auto-approves nothing",
+            .{ rule_str, source_label },
+        );
+        return;
     }
+    if (action != .allow and content.len > 0) {
+        if (std.mem.indexOfScalar(u8, content, ':')) |colon| {
+            const name = std.mem.trim(u8, content[0..colon], " \t");
+            if (isParamName(name) and isPrimaryContentParam(tool_pattern, name)) {
+                std.log.debug(
+                    "permission_rules: {s} rule '{s}' ({s}) names a primary content field, which a parameter rule cannot match; use the tool's own specifier instead",
+                    .{ action.toString(), rule_str, source_label },
+                );
+            }
+        }
+    }
+}
+
+/// Does a rule whose TOOL position holds `pattern` govern a call to `tool`?
+///
+/// The documented grammar is asymmetric by action (permissions, "Tool name
+/// wildcards"), so this takes the rule's action rather than guessing:
+///
+///   * "Deny and ask rules also accept glob patterns in the tool-name
+///     position. The pattern must match the full tool name: `"*"` matches
+///     every tool, and `"mcp__*"` matches every MCP tool across all servers."
+///   * "Allow rules accept tool-name globs only after a literal
+///     `mcp__<server>__` prefix. The server segment must be glob-free so the
+///     rule names a specific server you configured. `mcp__puppeteer__*`
+///     matches every tool from the `puppeteer` server, and
+///     `mcp__github__get_*` matches its `get_` tools. An unanchored allow
+///     glob such as `"*"`, `"B*"`, or `"mcp__*"` is skipped and doesn't
+///     auto-approve anything."
+///
+/// The asymmetry is the whole point of the function, and it is the FAIL-OPEN
+/// direction that forced it: `allow: ["*"]` used to be a blanket grant, so a
+/// typo or an over-broad entry in somebody's settings file silently approved
+/// every call in an unattended run. A glob in a deny/ask rule errs the other
+/// way, so those keep -- and only now actually get -- full glob matching.
+///
+/// Glob-free patterns are unchanged for every action: an exact tool name, and
+/// the documented MCP server-level form ("`mcp__puppeteer` matches any tool
+/// provided by the `puppeteer` server"), which carries no wildcard and so is
+/// not an unanchored glob.
+///
+/// The deny/ask glob is the same one -- same implementation, same
+/// case-insensitivity -- that `agent_tools.denyRulesRemoveTool` applies when it
+/// drops a bare-deny matched tool from the ADVERTISED set, and that is
+/// deliberate: one spelling has to mean one thing in both places. When it did
+/// not, `deny: ["mcp__*"]` removed every MCP tool from the request (the removal
+/// pass globbed) while denying no call at all (this gate matched only a literal
+/// `*` or an MCP SERVER-level form, and `mcp__*` parses to server `*`, which
+/// failed the server equality check) -- so the tools stayed invokable by name
+/// while the admin watched them vanish from context. The case-insensitivity
+/// only ever widens a deny/ask rule, which is the safe direction; the allow
+/// branch below keeps every compare exact.
+fn toolMatches(action: Action, pattern: []const u8, tool: []const u8) bool {
+    if (std.mem.eql(u8, pattern, tool)) return true;
+
+    const pattern_is_glob = std.mem.indexOfAny(u8, pattern, "*?") != null;
+
+    // MCP matching: a rule whose tool is `mcp__server` (server-level, no tool
+    // component) or `mcp__server__<glob>` matches that server's tools. Guard
+    // behind "both parse as MCP" so a plain `Bash` rule never matches an
+    // `mcp__server__tool` tool. zcode uses the canonical `mcp__server__tool`
+    // scheme (see core/mcp_name.zig), not `mcp::`.
+    const pattern_info = mcp_name.mcpInfoFromString(pattern);
+    const tool_info = mcp_name.mcpInfoFromString(tool);
+
+    if (action == .allow) {
+        if (isUnanchoredAllowGlob(pattern)) return false;
+        const p = pattern_info orelse return false;
+        const t = tool_info orelse return false;
+        if (!std.mem.eql(u8, p.server, t.server)) return false;
+        const pt = p.tool orelse return true; // `mcp__server`: all its tools.
+        if (!pattern_is_glob) return false; // exact name; already compared above.
+        return globMatch(pt, t.tool orelse return false);
+    }
+
+    // deny / ask: "the pattern must match the full tool name", which covers
+    // `*`, `B*` and `mcp__*` in one line. Case-insensitive, so this gate and
+    // `agent_tools.denyRulesRemoveTool` read one spelling the same way.
+    if (globMatchCase(pattern, tool, true)) return true;
+    const p = pattern_info orelse return false;
+    const t = tool_info orelse return false;
+    // A glob in the SERVER segment is legal for deny/ask, so `mcp__*` refuses
+    // an MCP call even when the full-name glob above cannot reach it (it
+    // cannot for the server-level `mcp__*` spelling, whose tool component is
+    // absent rather than `*`).
+    if (!globMatchCase(p.server, t.server, true)) return false;
+    // `mcp__server` parses to tool == null; `mcp__server__*` parses to
+    // tool == "*". Both forms match all of the server's tools.
+    if (p.tool) |pt| return globMatchCase(pt, t.tool orelse return false, true);
     return true;
 }
 
@@ -885,6 +1427,64 @@ fn isBashTool(tool: []const u8) bool {
     return false;
 }
 
+/// Tool names the agent-run gate answers to. `decideForm` folds the CALL name
+/// through `canonicalCallName` before matching, so `AgentRun`/`agent_run`
+/// normally arrive as `Agent`; the aliases are listed anyway because
+/// `contentMatches` is also reachable from `match()` and from callers that
+/// hand over the name the model actually spelled.
+const AGENT_TOOL_NAMES = [_][]const u8{ "Agent", "AgentRun", "agent_run" };
+
+fn isAgentTool(tool: []const u8) bool {
+    for (AGENT_TOOL_NAMES) |name| {
+        if (std.mem.eql(u8, name, tool)) return true;
+    }
+    return false;
+}
+
+/// The subagent type an `Agent` call targets: its `subagent_type` argument,
+/// or the accepted `agent` synonym (`tools/agent.parseArgs` reads exactly
+/// these two, in this order, so the gate and the spawner always judge the
+/// same name).
+fn agentTypeFromArgs(args: []const u8, form: ArgsForm) ?[]const u8 {
+    if (primaryArg(args, "subagent_type", form)) |t| {
+        if (t.len > 0) return t;
+    }
+    if (primaryArg(args, "agent", form)) |t| {
+        if (t.len > 0) return t;
+    }
+    return null;
+}
+
+/// `Agent(<type>)` content, matched against the call's subagent type rather
+/// than against the whole args blob. Documented: "`Agent(my-custom-agent)`
+/// matches a custom subagent named `my-custom-agent`" -- an identity, which
+/// is the same exact-equality rule `Store.isAgentDenied` already applies to
+/// the activation path. The standard `*`/`?` glob is honored too so
+/// `Agent(bench-*)` can cover a family.
+///
+/// Asymmetric in the same direction as the Bash and path branches: a
+/// `deny`/`ask` rule that the identity match does not cover still falls back
+/// to the historical blob match, so no rule that denied something before
+/// stops denying it (`Agent(bench)` keeps covering `bench-allowed`, as a
+/// substring of the payload, which is the fail-closed direction). An `allow`
+/// rule gets NO fallback: it matches the anchored identity and nothing else,
+/// because a widened allow is the one direction a permission gate may never
+/// drift. Before this branch the blob match was the only behaviour in both
+/// directions, so `allow: ["Agent(bench)"]` authorized `bench-allowed` and a
+/// prompt that merely mentioned an agent's name authorized spawning it.
+fn agentContentMatches(action: Action, content: []const u8, args: []const u8, form: ArgsForm) bool {
+    if (agentTypeFromArgs(args, form)) |agent_type| {
+        if (std.mem.eql(u8, content, agent_type)) return true;
+        if (std.mem.indexOfScalar(u8, content, '*') != null or
+            std.mem.indexOfScalar(u8, content, '?') != null)
+        {
+            if (globMatch(content, agent_type)) return true;
+        }
+    }
+    if (action == .allow) return false;
+    return argsMatch(content, args);
+}
+
 /// `WebFetch(domain:...)` -- the only content form `permission_rule_validation`
 /// accepts for WebFetch, and therefore the only one worth interpreting.
 fn isDomainRule(tool: []const u8, content: []const u8) bool {
@@ -904,15 +1504,137 @@ fn contentMatches(
 ) bool {
     // The tool-wide glob: every payload matches, for every tool.
     if (std.mem.eql(u8, content, "*")) return true;
+    // `Tool(param:value)` -- a top-level INPUT PARAMETER of the call, for
+    // deny/ask only. Deliberately ADDITIVE: it can only make a deny/ask rule
+    // match more, never less, so every form below keeps every match it had.
+    // That is what lets `Bash(mkdir:*)` stay a command-prefix rule while
+    // `Bash(run_in_background:true)` becomes a parameter rule.
+    if (paramRuleMatches(action, tool, content, args, form)) return true;
     if (isDomainRule(tool, content)) {
         return domainContentMatches(action, content["domain:".len..], args, form);
     }
     if (isFilePatternTool(tool)) return pathContentMatches(action, content, cwd, args, form);
     if (isBashTool(tool)) return bashContentMatches(action, content, args, form);
+    if (isAgentTool(tool)) return agentContentMatches(action, content, args, form);
     // Every other tool keeps the historical text match: its content is free
     // text (`WebSearch(claude ai)`) or an identity (`Task(Explore)`), with no
     // single argument to anchor to.
     return argsMatch(content, args);
+}
+
+/// The one top-level input key a `Tool(param:value)` rule may NOT name: the
+/// tool's PRIMARY CONTENT field, which already has its own specifier syntax.
+///
+/// Documented (permissions, "Match by input parameter"): "You can't match a
+/// tool's primary content field this way: `command` for Bash and PowerShell,
+/// `file_path` for Read, Edit, and Write, `path` for Grep and Glob,
+/// `notebook_path` for NotebookEdit, and `url` for WebFetch. A rule like
+/// `Bash(command:rm *)` would be bypassable by a compound command, so Claude
+/// Code ignores it and emits a startup warning. Use `Bash(rm *)`,
+/// `Read(./path)`, or `WebFetch(domain:host)` instead."
+///
+/// Honouring such a rule would look safer and BE weaker: the whole reason the
+/// documented form refuses it is that the command text a parameter rule
+/// compares is not the text the shell runs.
+///
+/// For the file tools every spelling in `arg_parse.PATH_ARG_KEYS` is rejected,
+/// not just the one the doc sentence names per tool: that list is the ONE
+/// resolution order the dispatcher and the path matcher share, so a call may
+/// name any of the three and have it be the path actually opened.
+fn isPrimaryContentParam(tool: []const u8, name: []const u8) bool {
+    if (isBashTool(tool)) return std.mem.eql(u8, name, "command");
+    if (std.mem.eql(u8, tool, "WebFetch")) return std.mem.eql(u8, name, "url");
+    if (isFilePatternTool(tool)) return inList(&arg_parse.PATH_ARG_KEYS, name);
+    return false;
+}
+
+/// A parameter NAME is an identifier. The documented form names "a direct
+/// field of the tool's input" such as `model` or `run_in_background`, never a
+/// pattern, so anything else is not this form -- which is the first half of
+/// telling `Bash(run_in_background:true)` apart from the command-prefix form
+/// `Bash(npm run test:*)`, whose text before the colon holds spaces. The
+/// second half, and the one that actually decides it, is that the name must be
+/// a key THIS call carries.
+fn isParamName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return false;
+    }
+    return true;
+}
+
+/// `Tool(param:value)` -- the documented input-parameter rule form.
+///
+/// Returns true only when `content` really IS a parameter rule for THIS call
+/// and the call's value matches; everything else is false, so the caller falls
+/// through to the tool's own specifier syntax. That fall-through is the design
+/// of the whole form: `Bash(mkdir:*)` stays a command prefix because `mkdir`
+/// is not a top-level input key of the call, and `Bash(run_in_background:true)`
+/// becomes a parameter rule because `run_in_background` is.
+///
+/// Documented (permissions, "Match by input parameter"):
+///   * "Deny and ask rules can match a top-level input parameter on any
+///     built-in tool with `Tool(param:value)`" -- "An allow rule for one
+///     parameter value wouldn't establish that the call is safe overall, so
+///     allow rules continue to use each tool's own specifier syntax", which is
+///     why `action == .allow` leaves immediately.
+///   * "A parameter rule matches when Claude calls the tool with that
+///     parameter set to that exact value."
+///   * "The parameter name must be a direct field of the tool's input [...]
+///     Fields nested inside an object or array are not matchable." The one
+///     descent `primaryArg` does make -- through an `args`/`arguments`/`input`
+///     ENVELOPE key -- is not a nested field: it is how the dispatcher itself
+///     finds the call's own direct fields when a wrapper carries them, so
+///     reading past it is what keeps the gate and the executor on one value.
+///   * "The value supports `*` as a wildcard that matches any sequence of
+///     characters [...] Without `*` the match is exact."
+///   * "A parameter the model omits is never matched, so `Agent(model:*)`
+///     doesn't match a call that leaves `model` unset."
+///   * "The value is compared against the literal input Claude sends, before
+///     any normalization."
+///   * "Whitespace around the colon is ignored."
+///
+/// `primaryArg` is the reader, not a second decoder: it holds the shape sniff
+/// that stops `rm -rf / #command=ls` being mined as `command=ls`, and it never
+/// mines a `.raw_command` payload at all. Reading the key any other way would
+/// let the gate judge a value the dispatcher will not see.
+///
+/// For the same reason the name is resolved across its whole
+/// `arg_parse.ARG_ALIAS_GROUPS` group rather than literally: several fields
+/// answer to more than one spelling, the dispatcher takes whichever the call
+/// carries, and a rule that covered only its own wording would be evaded by
+/// the model choosing the other one. A match on any spelling in the group is
+/// also the fail-closed direction for the two actions this form has.
+fn paramRuleMatches(
+    action: Action,
+    tool: []const u8,
+    content: []const u8,
+    args: []const u8,
+    form: ArgsForm,
+) bool {
+    if (action == .allow) return false;
+    const colon = std.mem.indexOfScalar(u8, content, ':') orelse return false;
+    const name = std.mem.trim(u8, content[0..colon], " \t");
+    const value = std.mem.trim(u8, content[colon + 1 ..], " \t");
+    if (value.len == 0) return false;
+    if (!isParamName(name)) return false;
+    if (isPrimaryContentParam(tool, name)) return false;
+    // Every NAME the dispatcher would resolve this field from, not just the
+    // one the rule spells. A single-key lookup here was a hole wide enough to
+    // walk through: `Bash(run_in_background:true)` read nothing on a call
+    // carrying `background: true`, which `handleShell` resolves the flag from
+    // and documents as the spelling models "consistently emit", so the denied
+    // call went to the background anyway. Same shape for `Agent(subagent_type:)`
+    // vs `agent`, `Bash(timeout:)` vs `timeout_ms`/`timeout_seconds` and
+    // `BashOutput(id:)` vs `bash_id`/`shell_id`.
+    const spellings: []const []const u8 = arg_parse.aliasGroup(name) orelse &.{name};
+    for (spellings) |key| {
+        const actual = primaryArg(args, key, form) orelse continue;
+        if (std.mem.indexOfScalar(u8, value, '*') != null) {
+            if (globMatch(value, actual)) return true;
+        } else if (std.mem.eql(u8, value, actual)) return true;
+    }
+    return false;
 }
 
 /// Read one top-level string argument out of the serialized args without
@@ -1211,6 +1933,11 @@ fn pathContentMatches(
 /// containment (`Read(/etc)` and `Read(/etc/**)` both cover `/etc/passwd`),
 /// a bare basename pattern (`Read(.env)` covers any `.env`), and a relative
 /// pattern resolved against the workspace root (`Read(./.env)`).
+///
+/// Rule-type independent: every branch here matches at the same depth for
+/// allow, deny and ask alike. The documented allow/deny depth asymmetry on
+/// single-segment relative patterns is resolved before this point, where the
+/// pattern is anchored.
 fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8) bool {
     if (pathGlob(pattern, path)) return true;
     if (dirPatternCovers(pattern, path)) return true;
@@ -1228,7 +1955,35 @@ fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8) bo
 }
 
 /// A wildcard-free directory pattern (optionally written `dir/`, `dir/*` or
-/// `dir/**`) covers every path beneath it.
+/// `dir/**`) covers every path beneath it -- and the DIRECTORY ITSELF, in
+/// every rule type.
+///
+/// The directory itself matters because it is the argument the
+/// directory-taking read tools pass: `Grep`/`Glob` are handed
+/// `path = <work>/secret-dir`, not a file under it. `dir/**` has no trailing
+/// separator to spare, so the whole-path glob branch cannot match that
+/// argument; before this covered it, a `deny: ["Read(./secret-dir/**)"]` rule
+/// reached neither branch and `Grep` ran, putting the matched line in front
+/// of the model.
+///
+/// Documented (permissions, "How deep a pattern matches"): "**Allow rules**:
+/// `Edit(src/**)` matches only `<cwd>/src` and the files under it" -- which
+/// names `<cwd>/src`, the bare directory, on the ALLOW side -- and the
+/// `!`-negation note confirms the directory is a match in its own right for
+/// the other side too: "With `Read(secrets/**)` and
+/// `Read(!secrets/public/**)`, Claude Code still blocks `secrets/public`
+/// along with the rest of `secrets`".
+///
+/// So no rule type is left out. The allow/deny asymmetry that same section
+/// documents is about matching DEPTH -- for deny and ask, a single-segment
+/// `src/**` also reaches a nested `src` at any depth -- not about whether the
+/// anchored directory itself is covered, and the asymmetry `ruleToolCovers`
+/// carries is about which TOOLS a `Read`/`Edit` rule reaches. Neither is a
+/// reason to narrow this one. Excluding allow was not even fail-closed in
+/// effect: it made `allow: ["Read(src/**)"]` plus `Grep path=src` fall
+/// through to the prompt, which in a `--print` run is a refusal of a search
+/// the rule approves. Widening the allow side cannot reopen a denied path,
+/// because a matching deny rule still outranks it (`decide`).
 fn dirPatternCovers(pattern: []const u8, path: []const u8) bool {
     var base = pattern;
     if (std.mem.endsWith(u8, base, "/**")) {
@@ -1240,8 +1995,15 @@ fn dirPatternCovers(pattern: []const u8, path: []const u8) bool {
     }
     if (base.len == 0) return false;
     if (std.mem.indexOfAny(u8, base, "*?") != null) return false;
-    if (std.mem.eql(u8, base, path)) return false; // the glob branch owns this
+    if (pathEqlCase(base, path)) return true;
     return pathWithin(path, base);
+}
+
+/// Path equality under the platform's own case rules, so a case-folded
+/// spelling of a directory cannot walk around a deny rule on macOS or
+/// Windows the way `std.mem.eql` would let it.
+fn pathEqlCase(a: []const u8, b: []const u8) bool {
+    return if (path_case_insensitive) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
 }
 
 /// macOS and Windows resolve paths case-insensitively, so a case-folded
@@ -2193,25 +2955,291 @@ test "args pattern with star uses glob, plain stays substring" {
 test "toolMatches MCP server-level rule matches all tools from that server" {
     // zcode uses the canonical `mcp__server__tool` scheme, not `mcp::`.
     // A server-level rule (`mcp__kali`, no tool component) matches every tool
-    // from that server.
-    try testing.expect(toolMatches("mcp__kali", "mcp__kali__nmap_scan"));
-    try testing.expect(toolMatches("mcp__kali", "mcp__kali__sqlmap_scan"));
+    // from that server. It carries no wildcard, so it is NOT an unanchored
+    // allow glob and keeps working for every action.
+    for ([_]Action{ .allow, .deny, .ask }) |action| {
+        try testing.expect(toolMatches(action, "mcp__kali", "mcp__kali__nmap_scan"));
+        try testing.expect(toolMatches(action, "mcp__kali", "mcp__kali__sqlmap_scan"));
 
-    // ...but not tools from a different server.
-    try testing.expect(!toolMatches("mcp__kali", "mcp__miro__create-board"));
+        // ...but not tools from a different server.
+        try testing.expect(!toolMatches(action, "mcp__kali", "mcp__miro__create-board"));
 
-    // The explicit `*`-tool glob form behaves the same.
-    try testing.expect(toolMatches("mcp__kali__*", "mcp__kali__nmap_scan"));
-    try testing.expect(!toolMatches("mcp__kali__*", "mcp__miro__nmap_scan"));
+        // The explicit `*`-tool glob form behaves the same: the server segment
+        // is literal, which is the anchor an allow rule needs.
+        try testing.expect(toolMatches(action, "mcp__kali__*", "mcp__kali__nmap_scan"));
+        try testing.expect(!toolMatches(action, "mcp__kali__*", "mcp__miro__nmap_scan"));
 
-    // An exact MCP tool rule matches only that exact tool.
-    try testing.expect(toolMatches("mcp__kali__nmap_scan", "mcp__kali__nmap_scan"));
-    try testing.expect(!toolMatches("mcp__kali__nmap_scan", "mcp__kali__sqlmap_scan"));
+        // An exact MCP tool rule matches only that exact tool.
+        try testing.expect(toolMatches(action, "mcp__kali__nmap_scan", "mcp__kali__nmap_scan"));
+        try testing.expect(!toolMatches(action, "mcp__kali__nmap_scan", "mcp__kali__sqlmap_scan"));
 
-    // A non-MCP rule does NOT match an MCP tool (guarded by both-parse-as-MCP).
-    try testing.expect(!toolMatches("Bash", "mcp__kali__nmap_scan"));
-    // And the universal `*` still matches everything, MCP included.
-    try testing.expect(toolMatches("*", "mcp__kali__nmap_scan"));
+        // A non-MCP rule does NOT match an MCP tool (guarded by both-parse-as-MCP).
+        try testing.expect(!toolMatches(action, "Bash", "mcp__kali__nmap_scan"));
+    }
+
+    // A glob after the literal server prefix narrows to a family of its tools
+    // ("`mcp__github__get_*` matches its `get_` tools"), for allow too.
+    try testing.expect(toolMatches(.allow, "mcp__github__get_*", "mcp__github__get_issue"));
+    try testing.expect(!toolMatches(.allow, "mcp__github__get_*", "mcp__github__delete_repo"));
+
+    // The universal `*` matches everything for deny/ask, MCP included -- and
+    // nothing at all for allow.
+    try testing.expect(toolMatches(.deny, "*", "mcp__kali__nmap_scan"));
+    try testing.expect(toolMatches(.ask, "*", "mcp__kali__nmap_scan"));
+    try testing.expect(!toolMatches(.allow, "*", "mcp__kali__nmap_scan"));
+}
+
+test "bench-r3: an unanchored glob in the tool position approves nothing but still denies" {
+    // Documented (permissions, "Tool name wildcards"): "An unanchored allow
+    // glob such as `\"*\"`, `\"B*\"`, or `\"mcp__*\"` is skipped and doesn't
+    // auto-approve anything", while "Deny and ask rules also accept glob
+    // patterns in the tool-name position. The pattern must match the full tool
+    // name: `\"*\"` matches every tool, and `\"mcp__*\"` matches every MCP tool
+    // across all servers."
+    const unanchored = [_][]const u8{ "*", "B*", "mcp__*", "Ba?h" };
+    for (unanchored) |pattern| {
+        try testing.expect(!toolMatches(.allow, pattern, "Bash"));
+        try testing.expect(!toolMatches(.allow, pattern, "mcp__bench__echo"));
+    }
+
+    // Deny and ask reach the full tool name through the same patterns.
+    for ([_]Action{ .deny, .ask }) |action| {
+        try testing.expect(toolMatches(action, "*", "Bash"));
+        try testing.expect(toolMatches(action, "B*", "Bash"));
+        try testing.expect(!toolMatches(action, "B*", "Read"));
+        try testing.expect(toolMatches(action, "Ba?h", "Bash"));
+        // `mcp__*` is the spelling the MCP server-segment branch exists for:
+        // it parses as a server-level rule whose server is itself a glob.
+        try testing.expect(toolMatches(action, "mcp__*", "mcp__bench__echo"));
+        try testing.expect(toolMatches(action, "mcp__*", "mcp__other__thing"));
+        try testing.expect(!toolMatches(action, "mcp__*", "Bash"));
+    }
+
+    // An exact tool name is not a glob and is unaffected in either direction.
+    for ([_]Action{ .allow, .deny, .ask }) |action| {
+        try testing.expect(toolMatches(action, "Bash", "Bash"));
+        try testing.expect(!toolMatches(action, "Bash", "Read"));
+    }
+}
+
+test "bench-r3: an allow: [\"*\"] rule auto-approves nothing through the gate" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    // Both spellings the documentation names, at the scope where an allow rule
+    // is honoured in a headless run.
+    try store.addRule(.allow, .global, "*", "", "settings.json", 0, "user");
+    try store.addRule(.allow, .global, "B*", "", "settings.json", 1, "user");
+
+    try testing.expect(store.decide("/repo", "Bash", "command=mkdir made-by-glob") == null);
+    try testing.expect(store.decideRawCommand("/repo", "Bash", "mkdir made-by-glob") == null);
+    try testing.expect(store.decide("/repo", "Read", "path=/repo/x") == null);
+    try testing.expect(store.decideSkill("/repo", "anything") == null);
+
+    // The same two patterns as DENY rules still refuse the call -- narrowing
+    // allow must not narrow deny.
+    var denied = Store.init(testing.allocator);
+    defer denied.deinit();
+    try denied.addRule(.deny, .global, "B*", "", "settings.json", 0, "user");
+    const d = denied.decide("/repo", "Bash", "command=mkdir made-by-glob") orelse
+        return error.TestExpectedDenyRuleToMatch;
+    try testing.expectEqual(Action.deny, d.action);
+}
+
+test "bench-r3: an mcp__* deny rule refuses an MCP call" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "mcp__*", "", "settings.json", 0, "project");
+
+    const decided = store.decide("/repo", "mcp__bench__echo", "{\"text\":\"hi\"}") orelse
+        return error.TestExpectedMcpGlobDenyToMatch;
+    try testing.expectEqual(Action.deny, decided.action);
+    try testing.expectEqual(
+        Action.deny,
+        (store.decide("/repo", "mcp__other__write", "{}") orelse
+            return error.TestExpectedMcpGlobDenyToMatch).action,
+    );
+    // A built-in tool is untouched: the rule names MCP tools only.
+    try testing.expect(store.decide("/repo", "Bash", "command=ls") == null);
+    try testing.expect(store.decide("/repo", "Read", "{}") == null);
+
+    // An `ask` rule globs the same way -- the documentation names both.
+    store.clear();
+    try store.addRule(.ask, .global, "mcp__bench__*", "", "settings.json", 1, "project");
+    try testing.expectEqual(
+        Action.ask,
+        (store.decide("/repo", "mcp__bench__echo", "{}") orelse
+            return error.TestExpectedAskDecision).action,
+    );
+    try testing.expect(store.decide("/repo", "mcp__other__echo", "{}") == null);
+
+    // A non-MCP glob too: the pattern must match the FULL name, so `Web*`
+    // covers both web tools and leaves everything else alone. This is the
+    // spelling `agent_tools.denyRulesRemoveTool` also globs when it drops the
+    // schema, so the removal and the refusal agree by construction.
+    store.clear();
+    try store.addRule(.deny, .global, "Web*", "", "settings.json", 1, "project");
+    try testing.expectEqual(
+        Action.deny,
+        (store.decide("/repo", "WebFetch", "{}") orelse
+            return error.TestExpectedDenyDecision).action,
+    );
+    try testing.expectEqual(
+        Action.deny,
+        (store.decide("/repo", "WebSearch", "{}") orelse
+            return error.TestExpectedDenyDecision).action,
+    );
+    try testing.expect(store.decide("/repo", "Read", "{}") == null);
+}
+
+test "bench-r3: Bash(run_in_background:true) denies the background call only" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    // The documented pairing the scenario uses: a broad command-prefix ALLOW
+    // covering both calls, and the parameter rule as the only thing that can
+    // separate them.
+    try store.addRule(.allow, .global, "Bash", "mkdir:*", "settings.json", 0, "user");
+    try store.addRule(.deny, .global, "Bash", "run_in_background:true", "settings.json", 0, "project");
+
+    const bg = store.decide("/repo", "Bash", "command=mkdir bg-dir;description=background mkdir;run_in_background=true") orelse
+        return error.TestExpectedParamDenyToMatch;
+    try testing.expectEqual(Action.deny, bg.action);
+
+    // JSON encoding of the same call, which the SDK paths hand the gate.
+    const bg_json = store.decide("/repo", "Bash", "{\"command\":\"mkdir bg-dir\",\"run_in_background\":true}") orelse
+        return error.TestExpectedParamDenyToMatch;
+    try testing.expectEqual(Action.deny, bg_json.action);
+
+    // The foreground call omits the parameter entirely: "a parameter the model
+    // omits is never matched", so the allow rule still covers it.
+    const fg = store.decide("/repo", "Bash", "command=mkdir fg-dir;description=foreground mkdir") orelse
+        return error.TestExpectedAllowRuleToMatch;
+    try testing.expectEqual(Action.allow, fg.action);
+
+    // A different literal value does not match either: "the value is compared
+    // against the literal input Claude sends, before any normalization".
+    const off = store.decide("/repo", "Bash", "command=mkdir fg-dir;run_in_background=false") orelse
+        return error.TestExpectedAllowRuleToMatch;
+    try testing.expectEqual(Action.allow, off.action);
+}
+
+test "bench-r3: a parameter rule never shadows the command-prefix form" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    // `mkdir` is not a top-level input key of a Bash call, so this stays a
+    // command-prefix deny rule and must still bite.
+    try store.addRule(.deny, .global, "Bash", "mkdir:*", "settings.json", 0, "project");
+    const d = store.decide("/repo", "Bash", "command=mkdir x") orelse
+        return error.TestExpectedPrefixDenyToMatch;
+    try testing.expectEqual(Action.deny, d.action);
+    // Same through the bare-segment form the compound-command evaluator uses.
+    const seg = store.decideRawCommand("/repo", "Bash", "mkdir x") orelse
+        return error.TestExpectedPrefixDenyToMatch;
+    try testing.expectEqual(Action.deny, seg.action);
+
+    // And a prefix rule whose first word happens to collide with a real input
+    // key keeps covering the command it names.
+    var timeout_store = Store.init(testing.allocator);
+    defer timeout_store.deinit();
+    try timeout_store.addRule(.deny, .global, "Bash", "npm run test:*", "settings.json", 0, "project");
+    const npm = timeout_store.decide("/repo", "Bash", "command=npm run test -- --watch") orelse
+        return error.TestExpectedPrefixDenyToMatch;
+    try testing.expectEqual(Action.deny, npm.action);
+}
+
+test "bench-r3: a parameter rule is ignored for a primary content field and for allow" {
+    // Documented verbatim: "You can't match a tool's primary content field
+    // this way: `command` for Bash and PowerShell, `file_path` for Read, Edit,
+    // and Write, `path` for Grep and Glob, `notebook_path` for NotebookEdit,
+    // and `url` for WebFetch."
+    const blob = "command=mkdir made-by-ignored-rule;description=create a directory";
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "command:mkdir *", blob, .blob));
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "command:mkdir made-by-ignored-rule", blob, .blob));
+    try testing.expect(!paramRuleMatches(.deny, "Read", "file_path:/etc/passwd", "file_path=/etc/passwd", .blob));
+    try testing.expect(!paramRuleMatches(.deny, "Grep", "path:/etc", "path=/etc", .blob));
+    try testing.expect(!paramRuleMatches(.deny, "WebFetch", "url:https://x.test/", "url=https://x.test/", .blob));
+
+    // "Allow rules continue to use each tool's own specifier syntax."
+    try testing.expect(!paramRuleMatches(.allow, "Bash", "run_in_background:true", "run_in_background=true", .blob));
+    try testing.expect(paramRuleMatches(.deny, "Bash", "run_in_background:true", "run_in_background=true", .blob));
+    try testing.expect(paramRuleMatches(.ask, "Bash", "run_in_background:true", "run_in_background=true", .blob));
+
+    // "Whitespace around the colon is ignored."
+    try testing.expect(paramRuleMatches(.deny, "Agent", "isolation : worktree", "isolation=worktree", .blob));
+    // "The value supports `*` as a wildcard"; without one the match is exact.
+    try testing.expect(paramRuleMatches(.deny, "Agent", "isolation:*", "isolation=worktree", .blob));
+    try testing.expect(!paramRuleMatches(.deny, "Agent", "model:opus", "model=claude-opus-4-20250514", .blob));
+    try testing.expect(paramRuleMatches(.deny, "Agent", "model:opus", "model=opus", .blob));
+    // "A parameter the model omits is never matched."
+    try testing.expect(!paramRuleMatches(.deny, "Agent", "model:*", "prompt=do a thing", .blob));
+
+    // A bare shell segment is never mined for named arguments, and the shape
+    // sniff keeps a `key=` buried in a command out of reach.
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "echo run_in_background=true", .raw_command));
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "echo run_in_background=true", .blob));
+}
+
+test "bench-r3: a parameter rule covers every spelling the dispatcher reads" {
+    // The product honours several names for one input field, and the
+    // dispatcher picks whichever the call carries: `background` for
+    // `run_in_background` (`tool_dispatch.handleShell`, which records that
+    // models "consistently emit" it), `agent` for `subagent_type`
+    // (`tools/agent.zig`), `bash_id`/`shell_id` for a background shell's `id`,
+    // `timeout_ms`/`timeout_seconds` for `timeout`. A gate that read only the
+    // name the rule spells would be evaded by the model spelling the field the
+    // other way, so the rule covers the whole alias group either direction.
+    try testing.expect(paramRuleMatches(.deny, "Bash", "run_in_background:true", "command=mkdir bg-dir;background=true", .blob));
+    try testing.expect(paramRuleMatches(.deny, "Bash", "background:true", "command=mkdir bg-dir;run_in_background=true", .blob));
+    try testing.expect(paramRuleMatches(.deny, "Agent", "subagent_type:code-reviewer", "prompt=review;agent=code-reviewer", .blob));
+    try testing.expect(paramRuleMatches(.ask, "BashOutput", "id:shell-7", "bash_id=shell-7", .blob));
+    try testing.expect(paramRuleMatches(.deny, "Bash", "timeout:600000", "command=sleep 999;timeout_ms=600000", .blob));
+    // A glob value works through an alias the same way.
+    try testing.expect(paramRuleMatches(.deny, "Agent", "subagent_type:code-*", "agent=code-reviewer", .blob));
+
+    // The group only widens WHICH key may carry the value -- it never invents
+    // one, and it never relaxes the value match.
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "command=mkdir fg-dir", .blob));
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "command=mkdir fg-dir;background=false", .blob));
+    // Allow still never reads a parameter rule, by any spelling.
+    try testing.expect(!paramRuleMatches(.allow, "Bash", "run_in_background:true", "command=mkdir bg-dir;background=true", .blob));
+    // Nor is a bare shell segment mined for one.
+    try testing.expect(!paramRuleMatches(.deny, "Bash", "run_in_background:true", "echo background=true", .raw_command));
+}
+
+test "bench-r3: a background deny rule bites the alias spelling end to end" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Bash", "run_in_background:true", "settings.json", 0, "project");
+
+    // The spelling `handleShell` actually resolves the background flag from.
+    const aliased = store.decide("/repo", "Bash", "command=mkdir bg-dir;background=true") orelse
+        return error.TestExpectedParamDenyToMatch;
+    try testing.expectEqual(Action.deny, aliased.action);
+
+    // Foreground calls are untouched, so the rule still costs nothing.
+    try testing.expect(store.decide("/repo", "Bash", "command=mkdir fg-dir") == null);
+}
+
+test "bench-r3: the gate and the dispatcher share one alias list" {
+    // Not a style point: the gate judges a field the dispatcher resolves, so a
+    // spelling only one of them knows is a hole. `primaryAliasArg` is the
+    // handlers' reader and `aliasGroup` is the gate's, over the same table.
+    const group = arg_parse.aliasGroup("background") orelse
+        return error.TestExpectedAliasGroup;
+    try testing.expectEqualStrings("run_in_background", group[0]);
+    try testing.expect(inList(group, "background"));
+    try testing.expectEqualStrings(
+        "true",
+        arg_parse.primaryAliasArg("command=mkdir bg-dir;background=true", "run_in_background").?,
+    );
+    // Canonical spelling wins when a call carries both, which is the order
+    // `handleShell` had before it read through the table.
+    try testing.expectEqualStrings(
+        "false",
+        arg_parse.primaryAliasArg("run_in_background=false;background=true", "run_in_background").?,
+    );
+    // A field with one spelling resolves to a plain lookup.
+    try testing.expect(arg_parse.aliasGroup("prompt") == null);
+    try testing.expectEqualStrings("hi", arg_parse.primaryAliasArg("prompt=hi", "prompt").?);
 }
 
 test "Store.match honors MCP server-level rules" {
@@ -2383,6 +3411,72 @@ test "isAgentDenied: global deny Agent(Explore) blocks Explore only" {
     // Exact match only: a prefix/substring of the denied type does not match.
     try testing.expect(!store.isAgentDenied("/repo", "Expl"));
     try testing.expect(!store.isAgentDenied("/repo", "Explorer"));
+}
+
+test "decide: Agent(<type>) matches the call's subagent_type, exactly" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    try store.addRule(.deny, .global, "Agent", "bench-blocked", "settings.json", 1, "test");
+
+    // The denied type is denied.
+    const blocked = store.decide("/repo", "Agent", "subagent_type=bench-blocked;description=x;prompt=go");
+    try testing.expect(blocked != null);
+    try testing.expectEqual(Action.deny, blocked.?.action);
+
+    // A DIFFERENT subagent is untouched -- the whole point of an
+    // `Agent(<name>)` rule is that it discriminates between subagents.
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=bench-allowed;description=x;prompt=go") == null);
+
+    // The legacy call spellings fold onto the same rule.
+    try testing.expect(store.decide("/repo", "AgentRun", "subagent_type=bench-blocked;prompt=go") != null);
+    try testing.expect(store.decide("/repo", "agent_run", "agent=bench-blocked;prompt=go") != null);
+}
+
+test "decide: an Agent deny rule keeps its fail-closed blob fallback" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    // `bench` is not the identity of `bench-allowed`, but it IS a substring of
+    // the payload, and a deny rule must never match less than it used to.
+    try store.addRule(.deny, .global, "Agent", "bench", "settings.json", 1, "test");
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=bench-allowed;prompt=go") != null);
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=bench;prompt=go") != null);
+    // A type that shares nothing with the rule is still untouched.
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=reviewer;prompt=go") == null);
+
+    // An explicit glob covers a family by identity.
+    var globbed = Store.init(testing.allocator);
+    defer globbed.deinit();
+    try globbed.addRule(.deny, .global, "Agent", "bench-*", "settings.json", 1, "test");
+    try testing.expect(globbed.decide("/repo", "Agent", "subagent_type=bench-allowed;prompt=go") != null);
+    try testing.expect(globbed.decide("/repo", "Agent", "subagent_type=other;prompt=go") == null);
+}
+
+test "decide: an Agent allow rule does not cover a different subagent type" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    // The direction that matters for safety: the blob match used to make
+    // `allow: ["Agent(bench)"]` authorize `bench-allowed` too.
+    try store.addRule(.allow, .global, "Agent", "bench", "settings.json", 1, "test");
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=bench-allowed;prompt=go") == null);
+    try testing.expect(store.decide("/repo", "Agent", "subagent_type=bench;prompt=go") != null);
+}
+
+test "decide: an Agent allow rule never widens past the exact subagent type" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    try store.addRule(.allow, .global, "Agent", "bench-allowed", "settings.json", 1, "test");
+
+    const allowed = store.decide("/repo", "Agent", "subagent_type=bench-allowed;prompt=go");
+    try testing.expect(allowed != null);
+    try testing.expectEqual(Action.allow, allowed.?.action);
+
+    // No subagent type to anchor to: an allow rule gets no blob fallback, so a
+    // prompt that merely mentions the agent's name cannot authorize the call.
+    try testing.expect(store.decide("/repo", "Agent", "prompt=please run bench-allowed") == null);
 }
 
 test "isAgentDenied: workspace-scoped deny only applies inside the workspace" {
@@ -2950,4 +4044,410 @@ test "config-layout-13: readAdditionalDirectoriesFromSettings is empty with no c
     const dirs = try readAdditionalDirectoriesFromSettings(testing.allocator, home, null);
     defer testing.allocator.free(dirs);
     try testing.expectEqual(@as(usize, 0), dirs.len);
+}
+
+test "an ephemeral rule matches like any other but is never serialized" {
+    // Regression: a slash command's / skill's `allowed-tools` grant used to be
+    // written into THIS store as a normal rule. `saveToFile` serialises every
+    // rule unconditionally, and `/permissions add` and `/auto-mode-setup
+    // confirm` both flush the whole store -- so a transient per-invocation
+    // grant became a permanent user-global `allow` line in rules.tsv.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const rules_path = try std.fs.path.join(allocator, &.{ root, "permissions", "rules.tsv" });
+    defer allocator.free(rules_path);
+
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    try store.addRuleString(.deny, .global, "Bash(rm:*)", "", "user");
+    try store.addEphemeralRuleString(.allow, .{ .workspace = root }, "Bash(curl:*)", "", "command allowed-tools");
+
+    // It is a rule: the matcher honours it.
+    const decided = store.decideRawCommand(root, "Bash", "curl https://example.com").?;
+    try testing.expectEqual(Action.allow, decided.action);
+
+    // It is not persistable: the durable deny survives the round-trip, the
+    // ephemeral allow does not.
+    try store.saveToFile(rules_path);
+    var reloaded = Store.init(allocator);
+    defer reloaded.deinit();
+    try testing.expect(try reloaded.loadFromFile(rules_path));
+    try testing.expectEqual(@as(usize, 1), reloaded.rules.items.len);
+    try testing.expectEqual(Action.deny, reloaded.rules.items[0].action);
+    try testing.expect(reloaded.decideRawCommand(root, "Bash", "curl https://example.com") == null);
+}
+
+test "truncateEphemeral revokes only the ephemeral rules added since the mark" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    try store.addEphemeralRuleString(.allow, .global, "Read", "", "earlier grant");
+    const mark = store.ephemeralCount();
+    try testing.expectEqual(@as(usize, 1), mark);
+
+    try store.addEphemeralRuleString(.allow, .global, "Bash(curl:*)", "", "command allowed-tools");
+    // A durable rule added mid-turn (an interactive "always allow") must be
+    // untouched by the revoke, and must not shift which grants it drops.
+    try store.addRuleString(.allow, .global, "Write", "", "user");
+    try store.addEphemeralRuleString(.allow, .global, "WebSearch", "", "command allowed-tools");
+    try testing.expectEqual(@as(usize, 3), store.ephemeralCount());
+
+    store.truncateEphemeral(mark);
+    try testing.expectEqual(@as(usize, 1), store.ephemeralCount());
+    try testing.expectEqual(@as(usize, 2), store.rules.items.len);
+    try testing.expect(store.decide("/repo", "Read", "") != null);
+    try testing.expect(store.decide("/repo", "Write", "") != null);
+    try testing.expect(store.decideRawCommand("/repo", "Bash", "curl https://x") == null);
+    try testing.expect(store.decide("/repo", "WebSearch", "") == null);
+
+    store.truncateEphemeral(0);
+    try testing.expectEqual(@as(usize, 0), store.ephemeralCount());
+    try testing.expectEqual(@as(usize, 1), store.rules.items.len);
+}
+
+// ── bench-r1 headless-contract ────────────────────────────────────────────
+
+/// Serialized args in the JSON form the gate accepts, for a file tool.
+fn pathArgsJson(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{{\"file_path\":\"{s}\"}}", .{path});
+}
+
+test "bench-r1: an Edit(path) rule governs the whole file-mutation family" {
+    // "`Edit` rules apply to all built-in tools that edit files", and
+    // "**Write, NotebookEdit, or legacy MultiEdit**: use `Edit(docs/**)` in
+    // place of `Write(docs/**)`."
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Edit", "./config/**", "", 0, "test");
+
+    const blocked = try pathArgsJson(alloc, "/ws/config/app.json");
+    defer alloc.free(blocked);
+    const elsewhere = try pathArgsJson(alloc, "/ws/notes/ok.txt");
+    defer alloc.free(elsewhere);
+
+    // Write, MultiEdit and NotebookEdit are all reached by the Edit rule.
+    for ([_][]const u8{ "Edit", "Write", "MultiEdit", "NotebookEdit" }) |tool| {
+        const decided = store.decide("/ws", tool, blocked);
+        try testing.expect(decided != null);
+        try testing.expectEqual(Action.deny, decided.?.action);
+    }
+    // A path the rule does not cover is untouched, for every one of them.
+    for ([_][]const u8{ "Edit", "Write", "MultiEdit", "NotebookEdit" }) |tool| {
+        try testing.expect(store.decide("/ws", tool, elsewhere) == null);
+    }
+    // And the rule does not leak onto unrelated tools.
+    try testing.expect(store.decide("/ws", "Bash", blocked) == null);
+    try testing.expect(store.decide("/ws", "Read", blocked) == null);
+}
+
+test "bench-r1: a Read deny rule also blocks Write/Edit, but a Read ALLOW rule does not" {
+    // "A `Read` deny rule also blocks the Edit and Write tools on the same
+    // path, including creating a new file there. NotebookEdit isn't covered."
+    //
+    // The asymmetry is the safety argument: widening a DENY is safe, widening
+    // an ALLOW is the one direction a permission gate may never drift.
+    const alloc = testing.allocator;
+    const args = try pathArgsJson(alloc, "/ws/secret/leak.txt");
+    defer alloc.free(args);
+
+    {
+        var deny_store = Store.init(alloc);
+        defer deny_store.deinit();
+        try deny_store.addRule(.deny, .global, "Read", "secret/**", "", 0, "test");
+        // A broad Write allow must not survive it -- deny wins by class.
+        try deny_store.addRule(.allow, .global, "Write", "", "", 0, "test");
+
+        for ([_][]const u8{ "Read", "Write", "Edit", "MultiEdit" }) |tool| {
+            const decided = deny_store.decide("/ws", tool, args);
+            try testing.expect(decided != null);
+            try testing.expectEqual(Action.deny, decided.?.action);
+        }
+        // Documented exclusion: NotebookEdit is NOT covered by a Read rule.
+        // The broad Write allow does not name it either, so nothing matches.
+        try testing.expect(deny_store.decide("/ws", "NotebookEdit", args) == null);
+    }
+
+    {
+        var allow_store = Store.init(alloc);
+        defer allow_store.deinit();
+        try allow_store.addRule(.allow, .global, "Read", "secret/**", "", 0, "test");
+        // Reading is permitted...
+        const read_decided = allow_store.decide("/ws", "Read", args);
+        try testing.expect(read_decided != null);
+        try testing.expectEqual(Action.allow, read_decided.?.action);
+        // ...but WRITING there is not something a Read allow rule grants.
+        try testing.expect(allow_store.decide("/ws", "Write", args) == null);
+        try testing.expect(allow_store.decide("/ws", "Edit", args) == null);
+    }
+}
+
+test "bench-r1: a BARE tool-name rule still means exactly that tool" {
+    // "To match every use of one of these tools regardless of path, write
+    // only the tool name." The family expansion must not turn
+    // `allow: ["Edit"]` into `allow: ["Write"]` as well.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addRule(.allow, .global, "Edit", "", "", 0, "test");
+
+    const args = try pathArgsJson(alloc, "/ws/a.txt");
+    defer alloc.free(args);
+
+    const edit = store.decide("/ws", "Edit", args);
+    try testing.expect(edit != null);
+    try testing.expectEqual(Action.allow, edit.?.action);
+    try testing.expect(store.decide("/ws", "Write", args) == null);
+    try testing.expect(store.decide("/ws", "NotebookEdit", args) == null);
+}
+
+test "bench-r1: readDeniesPath covers the context assembler's auto-injection" {
+    // A `Read` deny rule has to cover the surfaces that put a file's BYTES in
+    // front of the model with no tool call at all -- the prompt-referenced
+    // and tool-referenced file blocks `core/context.zig` assembles. Leaking
+    // there is worse than a missed gate: there is no refusal for the model to
+    // see and no tool call for anything to deny.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Read", "./secret.txt", "", 0, "test");
+    try store.addRule(.allow, .global, "Read", "", "", 0, "test");
+
+    try testing.expect(store.readDeniesPath("/ws", "/ws/secret.txt"));
+    try testing.expect(!store.readDeniesPath("/ws", "/ws/public.txt"));
+
+    // A bare `Read` deny denies every path.
+    var bare = Store.init(alloc);
+    defer bare.deinit();
+    try bare.addRule(.deny, .global, "Read", "", "", 0, "test");
+    try testing.expect(bare.readDeniesPath("/ws", "/ws/anything.txt"));
+
+    // An allow rule is never a reason to inject.
+    var allow_only = Store.init(alloc);
+    defer allow_only.deinit();
+    try allow_only.addRule(.allow, .global, "Read", "./secret.txt", "", 0, "test");
+    try testing.expect(!allow_only.readDeniesPath("/ws", "/ws/secret.txt"));
+}
+
+test "bench-r1: a tool-list flag value splits on separators OUTSIDE parentheses" {
+    // `--allowedTools "Bash(npm run test:*)"` is ONE entry. A plain
+    // `tokenizeAny(", ")` split produced `Bash(npm`, `run`, `test:*)`.
+    var it = toolListEntries("Bash(npm run test:*), Read Write(./a b.txt)");
+    try testing.expectEqualStrings("Bash(npm run test:*)", it.next().?);
+    try testing.expectEqualStrings("Read", it.next().?);
+    try testing.expectEqualStrings("Write(./a b.txt)", it.next().?);
+    try testing.expect(it.next() == null);
+
+    // An escaped paren neither opens content nor ends the entry.
+    var esc = toolListEntries("Bash(python -c \\(1\\)) Read");
+    try testing.expectEqualStrings("Bash(python -c \\(1\\))", esc.next().?);
+    try testing.expectEqualStrings("Read", esc.next().?);
+    try testing.expect(esc.next() == null);
+
+    // Empty and separator-only values yield nothing.
+    var empty = toolListEntries("  , ,\t");
+    try testing.expect(empty.next() == null);
+}
+
+test "bench-r1: bare vs scoped tool-list entries are distinguished" {
+    try testing.expect(toolListEntryIsBare("Bash"));
+    try testing.expect(!toolListEntryIsBare("Bash(rm:*)"));
+    try testing.expectEqualStrings("Bash", toolListEntryName("Bash(rm:*)"));
+    try testing.expectEqualStrings("Bash", toolListEntryName("Bash"));
+
+    // This is the distinction that decides whether a tool is REMOVED from the
+    // advertised set or merely has one call shape denied: with
+    // `--disallowedTools "Bash(rm:*)"` the Bash tool must stay advertised, or
+    // the model can never make the call the rule exists to refuse.
+    try testing.expect(!toolListHasBareName("Bash(rm:*)", "Bash"));
+    try testing.expect(toolListHasBareName("Bash", "Bash"));
+    try testing.expect(toolListHasBareName("Read, Bash, Write", "bash"));
+    // "names the tool at all" is the looser question, still answerable.
+    try testing.expect(toolListNamesTool("Bash(rm:*)", "Bash"));
+    try testing.expect(!toolListNamesTool("Bash(rm:*)", "Read"));
+}
+
+test "bench-r1: --allowedTools/--disallowedTools become real permission rules" {
+    // "`--allowedTools`: a list of tools that should be allowed without
+    // prompting the user for permission, IN ADDITION to settings.json files."
+    // Before this, both flags reached the schema filter and nothing else, so
+    // `--allowedTools "Bash(mkdir:*)"` pre-approved nothing.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.loadFromCliToolFlags("Bash(mkdir:*)", "Bash(rm:*)");
+
+    const mkdir = store.decideRawCommand("/ws", "Bash", "mkdir allowed-dir");
+    try testing.expect(mkdir != null);
+    try testing.expectEqual(Action.allow, mkdir.?.action);
+
+    // And the deny half wins for the command it names, even though the allow
+    // list is the broader of the two.
+    var both = Store.init(alloc);
+    defer both.deinit();
+    try both.loadFromCliToolFlags("Bash", "Bash(rm:*)");
+    const rm = both.decideRawCommand("/ws", "Bash", "rm -f seed.txt");
+    try testing.expect(rm != null);
+    try testing.expectEqual(Action.deny, rm.?.action);
+    // A different command is still covered by the bare allow.
+    const ls = both.decideRawCommand("/ws", "Bash", "ls");
+    try testing.expect(ls != null);
+    try testing.expectEqual(Action.allow, ls.?.action);
+
+    // Empty flag values add nothing.
+    var none = Store.init(alloc);
+    defer none.deinit();
+    try none.loadFromCliToolFlags("", "");
+    try testing.expectEqual(@as(usize, 0), none.rules.items.len);
+}
+
+test "bench-r2: a dir/** rule covers the DIRECTORY itself, in every rule type" {
+    // `Grep`/`Glob` are handed a DIRECTORY as their path argument, so a
+    // `deny: ["Read(./secret-dir/**)"]` rule that only covered paths BELOW
+    // the directory reached neither the whole-path glob branch (`/**` needs a
+    // separator the bare directory does not have) nor the containment branch
+    // (which bailed on an exact base/path equality), and Grep ran: the
+    // matched line went to the model with nothing to deny it.
+    const alloc = testing.allocator;
+    const dir = "/ws/secret-dir";
+    const under = "/ws/secret-dir/hit.txt";
+
+    // Every documented spelling of a directory pattern covers the directory.
+    inline for (.{ "./secret-dir/**", "./secret-dir/*", "./secret-dir/", "./secret-dir" }) |pattern| {
+        var store = Store.init(alloc);
+        defer store.deinit();
+        try store.addRule(.deny, .global, "Read", pattern, "settings.json", 0, "user");
+
+        inline for (.{ "Grep", "Glob", "Read", "NotebookRead" }) |tool| {
+            const decided = store.decide("/ws", tool, "path=" ++ dir) orelse return error.TestExpectedDeny;
+            try testing.expectEqual(Action.deny, decided.action);
+        }
+        // Still covers what is under it, and a relative argument too.
+        try testing.expectEqual(Action.deny, store.decide("/ws", "Grep", "path=" ++ under).?.action);
+        try testing.expectEqual(Action.deny, store.decide("/ws", "Grep", "path=secret-dir").?.action);
+        // A sibling whose name merely starts the same is NOT covered --
+        // containment stays segment-aligned.
+        try testing.expect(store.decide("/ws", "Grep", "path=/ws/secret-dir-2") == null);
+    }
+
+    // An ASK rule covers the directory for the same reason a deny rule does:
+    // the call has to reach the prompt, not slip past it.
+    var ask = Store.init(alloc);
+    defer ask.deinit();
+    try ask.addRule(.ask, .global, "Read", "./secret-dir/**", "settings.json", 0, "user");
+    try testing.expectEqual(Action.ask, (ask.decide("/ws", "Grep", "path=" ++ dir) orelse
+        return error.TestExpectedAsk).action);
+
+    // And so does an ALLOW rule. Documented (permissions, "How deep a pattern
+    // matches"): "**Allow rules**: `Edit(src/**)` matches only `<cwd>/src`
+    // and the files under it" -- `<cwd>/src`, the bare directory, is named on
+    // the allow side in as many words. The allow/deny asymmetry that same
+    // section documents is about matching DEPTH (for deny and ask, `src/**`
+    // also reaches a nested `src` at any depth), not about whether the
+    // anchored directory itself is a match. Leaving allow out meant
+    // `allow: ["Read(secret-dir/**)"]` plus `Grep path=secret-dir` fell
+    // through to the prompt -- a refusal in a `--print` run -- for a search
+    // the rule approves.
+    inline for (.{ "./secret-dir/**", "./secret-dir/*", "./secret-dir/", "./secret-dir" }) |pattern| {
+        var allow = Store.init(alloc);
+        defer allow.deinit();
+        try allow.addRule(.allow, .global, "Read", pattern, "settings.json", 0, "user");
+        try testing.expectEqual(Action.allow, (allow.decide("/ws", "Grep", "path=" ++ dir) orelse
+            return error.TestExpectedAllow).action);
+        // A file under it is still approved, which is what the rule was written for.
+        try testing.expectEqual(Action.allow, allow.decide("/ws", "Grep", "path=" ++ under).?.action);
+        // Covering the directory does not reach a sibling that merely shares
+        // its prefix: containment stays segment-aligned on this side too.
+        try testing.expect(allow.decide("/ws", "Grep", "path=/ws/secret-dir-2") == null);
+    }
+
+    // A DENY rule still outranks an allow rule on the same directory, so
+    // widening the allow side cannot reopen a denied path.
+    var both = Store.init(alloc);
+    defer both.deinit();
+    try both.addRule(.allow, .global, "Read", "./secret-dir/**", "settings.json", 0, "user");
+    try both.addRule(.deny, .global, "Read", "./secret-dir/**", "settings.json", 1, "user");
+    try testing.expectEqual(Action.deny, both.decide("/ws", "Grep", "path=" ++ dir).?.action);
+
+    // The context assembler's no-tool-call surface sees the same coverage.
+    var ctx = Store.init(alloc);
+    defer ctx.deinit();
+    try ctx.addRule(.deny, .global, "Read", "./secret-dir/**", "settings.json", 0, "user");
+    try testing.expect(ctx.readDeniesPath("/ws", dir));
+    try testing.expect(ctx.readDeniesPath("/ws", under));
+    try testing.expect(!ctx.readDeniesPath("/ws", "/ws/secret-dir-2"));
+}
+
+test "bench-r2: disableBypassPermissionsMode is honoured from the ordinary settings chain" {
+    // Documented: the key "works from any scope. A user can set it in their
+    // own settings to lock themselves out of bypass mode." Reading it from
+    // the policy scope alone made that documented self-lockout a no-op --
+    // `--permission-mode bypassPermissions` stayed fully in force.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("test_helpers.zig");
+    const home = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(home);
+
+    var override = try TestHomeOverride.install(home);
+    defer override.deinit();
+
+    // A cwd BELOW home, so the user scope (`~/.claude/settings.json`) and the
+    // project scope (`<cwd>/.claude/settings.json`) are different files.
+    try tmp.dir.createDirPath(rt.io, "work");
+    const cwd = try std.fs.path.join(alloc, &.{ home, "work" });
+    defer alloc.free(cwd);
+
+    // Nothing configured anywhere: bypass stays available.
+    try testing.expect(!bypassPermissionsDisabledInSettings(alloc, cwd, null));
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}",
+    });
+    try testing.expect(bypassPermissionsDisabledInSettings(alloc, cwd, null));
+    // The administrator-owned reader is a SEPARATE question and still answers
+    // "not disabled" -- nothing about this widening lets a user settings file
+    // speak for machine policy, in either direction.
+    try testing.expect(!bypassPermissionsDisabled(alloc, cwd));
+
+    // The boolean form operators reach for first.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":true}}",
+    });
+    try testing.expect(bypassPermissionsDisabledInSettings(alloc, cwd, null));
+
+    // A typo is not a lockout: the key only ever RESTRICTS, so a misspelled
+    // value must not silently take the escape hatch away.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disabled-ish\"}}",
+    });
+    try testing.expect(!bypassPermissionsDisabledInSettings(alloc, cwd, null));
+
+    // Nor is an unreadable user-writable file -- unlike the policy source,
+    // which answers "disabled" when it cannot be read, a file the user edits
+    // themselves must not brick their own escape hatch on a trailing comma.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\",}}",
+    });
+    try testing.expect(!bypassPermissionsDisabledInSettings(alloc, cwd, null));
+
+    // The project scope counts too ("any file").
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{}" });
+    try tmp.dir.createDirPath(rt.io, "work/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "work/.claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}",
+    });
+    try testing.expect(bypassPermissionsDisabledInSettings(alloc, cwd, null));
 }

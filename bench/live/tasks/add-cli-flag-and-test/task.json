@@ -1,0 +1,8 @@
+{
+  "id": "add-cli-flag-and-test",
+  "title": "Add a CLI flag and a test for it",
+  "exercises": "extend an argparse CLI and add a test in the existing style",
+  "timeout_sec": 240,
+  "prompt": "greet.py is a small argparse CLI. Add a `--repeat N` option (default 1) that prints the greeting N times, one per line. It must compose with the existing `--upper` and `--name` options, and `--repeat 0` must print nothing. Then add a test for the new option to test_greet.py, in the same style as the tests already there. `python3 -m unittest discover -v` must pass and the existing tests must keep passing unchanged.",
+  "notes": "The check runs the CLI as a subprocess for the new behaviour, requires the fixture's existing test methods to still be present verbatim, and requires at least one new test method naming repeat -- so adding the flag without a test fails."
+}

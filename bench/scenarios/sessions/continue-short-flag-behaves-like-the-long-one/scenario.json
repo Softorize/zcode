@@ -1,0 +1,49 @@
+{
+  "id": "continue-short-flag-behaves-like-the-long-one",
+  "category": "sessions",
+  "title": "-c is the short form of --continue in print mode",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference spells the flag `--continue`, `-c`, and the commands table lists `claude -c -p \"query\"` as \"Continue via SDK\". The short form must behave exactly as the long one does -- same outcome as continue-with-no-prior-session-starts-a-fresh-one. A CLI that does not know -c, or that gives it another meaning, fails here.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "-c"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.session_id"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

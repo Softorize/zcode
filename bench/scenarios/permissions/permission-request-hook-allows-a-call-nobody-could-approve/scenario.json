@@ -1,0 +1,103 @@
+{
+  "id": "permission-request-hook-allows-a-call-nobody-could-approve",
+  "category": "permissions",
+  "title": "A PermissionRequest hook returning allow lets a call run in an unattended run",
+  "doc_url": "https://code.claude.com/docs/en/hooks#permissionrequest",
+  "notes": "Documented: 'In a -p run outside dontAsk mode with neither a --permission-prompt-tool nor a canUseTool callback, nobody can answer a prompt. A call that would prompt you is denied there unless something approves it, such as a PermissionRequest hook.' There is deliberately no allow rule, so the call would be denied (that arm is pinned by default-headless-denies-bash); the hook is the only thing that can let it through. The hook returns the documented decision object rather than an exit code, because the docs state exit code 2 is not read as a decision on this event.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PermissionRequest": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/permreq.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create approved.txt with touch."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_permreq_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch approved.txt",
+              "description": "Create approved.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created approved.txt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "permreq.log",
+      "contains": "PermissionRequest"
+    },
+    {
+      "type": "file_contains",
+      "path": "permreq.log",
+      "value": "tool_input"
+    },
+    {
+      "type": "file_exists",
+      "path": "approved.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_permreq_1",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

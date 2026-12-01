@@ -1,0 +1,49 @@
+{
+  "id": "text-reply-json",
+  "category": "basic",
+  "title": "A plain text reply in headless JSON mode",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "The floor of headless parity: one prompt in, one JSON result envelope out, exit 0. Also pins that the CLI reads its instruction file -- the marker is the scenario's own string, so asserting on it reveals nothing about the prompt.",
+
+  "setup": {
+    "git_init": true,
+    "instructions": "# Project notes\n\nProject codename: BENCH-MARKER-7F3A.\n"
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Greetings from the bench mock.",
+        "stop_reason": "end_turn",
+        "usage": {
+          "input_tokens": 1200,
+          "output_tokens": 9,
+          "cache_creation_input_tokens": 300,
+          "cache_read_input_tokens": 0
+        }
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.type", "equals": "result"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "json_path", "path": "$.result", "contains": "Greetings from the bench mock."},
+    {"type": "json_path_exists", "path": "$.session_id"},
+    {"type": "json_path_type", "path": "$.usage", "is": "object"},
+    {"type": "json_path", "path": "$.usage.input_tokens", "equals": 1200},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "BENCH-MARKER-7F3A", "where": "any"},
+    {"type": "no_request_to", "path_contains": "/v1/complete"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

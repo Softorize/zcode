@@ -20,6 +20,7 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const agent_runtime = @import("../agent_runtime.zig");
+const hooks = @import("hooks.zig");
 const config_mod = @import("config.zig");
 const policy_mod = @import("../policy/policy.zig");
 const logger_mod = @import("logger.zig");
@@ -222,7 +223,17 @@ test "runtime: SessionStart additionalContext reaches the session history" {
     h.runtime.maybeFireSessionStart();
 }
 
-test "hooks-permissions-02: Setup additionalContext reaches the session history, fires once" {
+test "a plain session fires SessionStart and NOT Setup" {
+    // "Fires only when you launch Claude Code with --init-only, or with
+    // --init or --maintenance in non-interactive mode ... For per-session
+    // initialization, use SessionStart instead."
+    //
+    // The runtime used to fire Setup from the first turn of every session,
+    // right beside SessionStart, which made a Setup hook a second,
+    // mis-spelled SessionStart -- exactly the confusion the docs call out --
+    // and left the real, flag-triggered event with no firing point at all.
+    // `main.zig` now owns Setup, ahead of the turn loop, so this pins the
+    // negative half: a session nothing asked to initialize runs no Setup hook.
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -236,22 +247,38 @@ test "hooks-permissions-02: Setup additionalContext reaches the session history,
     const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
     defer alloc.free(cwd);
 
-    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
-        \\{"hooks":{"Setup":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"additionalContext\":\"SETUP_INJECTED\"}}'"}]}]}}
+    // Both events are configured, so the test is discriminating in both
+    // directions rather than merely asserting silence.
+    const setup_stamp = try std.fs.path.join(alloc, &.{ root, "setup-ran" });
+    defer alloc.free(setup_stamp);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"Setup":[{{"matcher":"*","hooks":[{{"type":"command","command":"touch '{s}'"}}]}}],"SessionStart":[{{"matcher":"startup","hooks":[{{"type":"command","command":"echo SESSION_START_INJECTED"}}]}}]}}}}
+    , .{setup_stamp});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"ANSWER\",\"tool_calls\":[]}"]
     );
+    defer MockResponses.clear();
 
     agent_runtime.hooks_test_override = true;
     defer agent_runtime.hooks_test_override = false;
 
     var h = try Harness.init(alloc, root, cwd);
     defer h.deinit();
+    try h.useMockProvider();
 
-    h.runtime.maybeFireSetup();
-    try testing.expect(h.runtime.setup_fired);
-    try testing.expect(h.historyContains("SETUP_INJECTED"));
+    var result = try h.runtime.handlePromptDetailed("say something");
+    defer result.deinit(alloc);
 
-    // Once-per-session: a second call is a no-op.
-    h.runtime.maybeFireSetup();
+    // SessionStart still fires, and its plain stdout still becomes context.
+    try testing.expect(h.historyContains("SESSION_START_INJECTED"));
+    // Setup did not.
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(rt.io, setup_stamp, .{}),
+    );
 }
 
 test "hooks-permissions-02: TaskCompleted fires exactly once on the done transition, not on every update" {
@@ -690,6 +717,112 @@ test "agent-loop-deep-11: the loop's USD-cap decision matches estimateCost X dec
 
     // A zero cap (default) never trips regardless of spend.
     try testing.expectEqual(budget_control_mod.Decision.proceed, budget_control_mod.decideUsd(cumulative_usd, 0));
+}
+
+test "hooks: a PostToolUse continue:false stops the run before the next model request" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Documented universal hook output: "continue | true | If false, Claude
+    // stops processing entirely after the hook runs", with "stopReason |
+    // Message shown to the user when continue is false". PostToolUse fires
+    // AFTER its tool ran, so the contract under test is "no further model
+    // request", not "undo the call".
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"continue\":false,\"stopReason\":\"CONTINUE_FALSE_STOP\"}'"}]}]}}
+    );
+
+    // A real file to read: the dispatcher refuses exploration tools on an
+    // EMPTY workspace, and a refused tool fires PostToolUseFailure rather
+    // than the PostToolUse this test configures.
+    try writeFileMakingDirs(tmp.dir, "proj/note.txt", "hello\n");
+
+    // Round 1 asks for a harmless read-only tool call; the SECOND scripted
+    // answer is what a run that treated `continue:false` as advisory would
+    // end on, so its absence is the discriminating observation.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"checking\",\"tool_calls\":[{\"name\":\"ReadFile\",\"args\":{\"path\":\"note.txt\"}}]}","{\"assistant\":\"CONTINUE_FALSE_SECOND_TURN\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    agent_runtime.hooks_test_override = true;
+    defer agent_runtime.hooks_test_override = false;
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    var result = try h.runtime.handlePromptDetailed("read a file");
+    defer result.deinit(alloc);
+
+    // The tool really ran before the stop: `continue:false` on a PostToolUse
+    // hook is "no further model request", not "undo the call".
+    try testing.expectEqual(@as(usize, 1), result.tool_traces.len);
+    try testing.expect(result.tool_traces[0].executed);
+    // The hook's stopReason is what the user (and the --print envelope) sees.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "CONTINUE_FALSE_STOP") != null);
+    // The second model round never happened.
+    try testing.expect(!h.historyContains("CONTINUE_FALSE_SECOND_TURN"));
+    try testing.expectEqual(@as(usize, 1), result.rounds);
+    // The hook got exactly what it asked for, so this is not a failure and
+    // not a budget exhaustion: a `--print` caller must still exit 0.
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    // The stop was recorded on THIS runtime's own latch, not on a process-wide
+    // one: that is what keeps a background sub-agent's `continue: false` from
+    // truncating the foreground turn (and vice versa). The turn's guard has
+    // been released by now, so nothing outside the run can even see it.
+    try testing.expect(h.runtime.hook_stop_latch.get() != null);
+    try testing.expect(hooks.stopRequested() == null);
+}
+
+test "hooks: a hook that does not set continue:false leaves the loop alone" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // The control for the test above: same shape, `continue` simply absent.
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"systemMessage\":\"POST_TOOL_NOTE\"}'"}]}]}}
+    );
+
+    try writeFileMakingDirs(tmp.dir, "proj/note.txt", "hello\n");
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"looking\",\"tool_calls\":[{\"name\":\"ReadFile\",\"args\":{\"path\":\"note.txt\"}}]}","{\"assistant\":\"ADVISORY_SECOND_TURN\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    agent_runtime.hooks_test_override = true;
+    defer agent_runtime.hooks_test_override = false;
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    var result = try h.runtime.handlePromptDetailed("read a file");
+    defer result.deinit(alloc);
+
+    // The loop went on to the second round and ended on its answer.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "ADVISORY_SECOND_TURN") != null);
 }
 
 test "agent-loop-deep-11: max-rounds stop reports terminal_reason max_turns" {

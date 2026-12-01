@@ -110,6 +110,30 @@ pub fn validatePromptSuggestionsGate(print: bool, format: OutputFormat, prompt_s
     }
 }
 
+/// `--include-partial-messages` is only meaningful in stream-json output: the
+/// flag's whole job is to emit extra `stream_event` lines, and a
+/// `stream_event` line interleaved into `--output-format json` would break
+/// that format's single-JSON-object contract.
+///
+/// The CLI flag table states the requirement outright ("Requires --print and
+/// --output-format stream-json"), and the headless page states when it must
+/// be enforced: "If you pass an invalid flag, Claude Code reports the error
+/// to stderr before the run starts." zcode accepted the combination silently
+/// instead -- the run made its model request, printed a normal `json`
+/// envelope and exited 0, so the one thing the flag was asked for (partial
+/// messages) was the one thing that did not happen, and nothing said so.
+/// Refusing BEFORE any request is what makes the failure visible rather than
+/// just unhelpful, and it is the same shape as the three gates above.
+pub fn validatePartialMessagesGate(print: bool, format: OutputFormat, include_partial_messages: bool) error{PartialMessagesRequiresStreamJson}!void {
+    if (include_partial_messages and !(print and format == .stream_json)) {
+        std_io.stderrWriter().print(
+            "Error: --include-partial-messages requires --print and --output-format=stream-json.\n",
+            .{},
+        ) catch {};
+        return error.PartialMessagesRequiresStreamJson;
+    }
+}
+
 /// cli-headless-03: `--permission-prompt-tool <mcp__server__tool>` names an
 /// EXTERNAL authorizer that must gate every tool call. It is honored on the
 /// SDK-transport headless paths (`--output-format json|stream-json`, or
@@ -211,6 +235,13 @@ pub const Result = struct {
     duration_api_ms: i64 = 0,
     /// Why the turn stopped (e.g. "end_turn", "max_turns"). Empty -> omitted.
     stop_reason: []const u8 = "",
+    /// HTTP status of the API failure that ended the run, when one did.
+    /// Null -> the `api_error_status` key is omitted, which is what a run
+    /// that never hit an API error should say. A documented
+    /// SDKResultMessage field, and the only machine-readable answer to "is
+    /// retrying worth anything?" -- a 429 or 529 says yes, a 400 or 401
+    /// says no.
+    api_error_status: ?u16 = null,
     /// Structured-output payload as raw JSON (from --json-schema), or empty.
     structured_output_json: []const u8 = "",
     /// A fresh UUIDv4 minted per result line (headless-sdk-05). Every reference
@@ -298,13 +329,24 @@ pub fn serializeResult(
         try w.writeAll(result.structured_output_json);
     }
 
-    // On success carry the assistant text under `result`; on error carry it
-    // under `error` (matching SDKResultErrorSchema's free-text field).
+    if (result.api_error_status) |status| {
+        try w.print(",\"api_error_status\":{d}", .{status});
+    }
+
+    // `result` is emitted on EVERY outcome, and an error subtype additionally
+    // repeats the text under `error`.
+    //
+    // Documented (headless): "When a failure happens inside the run, such as
+    // missing authentication, Claude Code prints the failure as the result on
+    // stdout." Emitting only `error` on the failure arm meant the field every
+    // consumer reads to find out what happened was absent exactly when
+    // something had happened -- a script doing `jq -r .result` got `null` for
+    // a failed run and the real message was on stderr, outside the JSON
+    // contract. `error` stays because SDKResultErrorSchema names it.
+    try w.writeAll(",\"result\":");
+    try writeJsonString(w, result.result_text);
     if (result.subtype.isError()) {
         try w.writeAll(",\"error\":");
-        try writeJsonString(w, result.result_text);
-    } else {
-        try w.writeAll(",\"result\":");
         try writeJsonString(w, result.result_text);
     }
 
@@ -337,6 +379,18 @@ pub const McpServerInfo = struct {
     status: []const u8 = "pending",
 };
 
+/// One entry in `system:init.mcp_server_errors`: a `--mcp-config` (or scoped
+/// config) entry that validation SKIPPED. Documented as "each with `name`,
+/// `type`, and `message`. `type` is a skip category such as `unknown_type`,
+/// `url_missing_type`, `invalid_config`, or `reserved_name` ... Affected
+/// servers are absent from `mcp_servers`. The key is omitted when there are
+/// no errors, so a CI gate can fail on a non-empty array".
+pub const McpServerErrorInfo = struct {
+    name: []const u8,
+    type: []const u8,
+    message: []const u8 = "",
+};
+
 /// One entry in `system:init.plugins` (headless-sdk-10). `path`/`source`/
 /// `version` are omitted when empty (all optional in the reference schema
 /// except `name`/`path`, which we always emit even when path is unknown).
@@ -345,6 +399,24 @@ pub const PluginInfo = struct {
     path: []const u8 = "",
     source: []const u8 = "",
     version: []const u8 = "",
+};
+
+/// One entry in `system:init.plugin_errors`: a plugin that failed to load.
+/// Documented as "plugin load-time errors, each with `plugin`, `type`, and
+/// `message`. Includes unsatisfied dependency versions and `--plugin-dir`
+/// load failures such as a missing path or invalid archive. The key is
+/// omitted when there are no errors" -- the same "omitted when empty" rule
+/// `mcp_server_errors` already follows, and for the same reason: it is what
+/// lets a CI gate fail on a non-empty array.
+///
+/// `path` carries the resolved absolute path of the `--plugin-dir` entry that
+/// failed ("Use it to tell which of several `--plugin-dir` values failed");
+/// optional in the reference, so it is omitted when empty.
+pub const PluginErrorInfo = struct {
+    plugin: []const u8,
+    type: []const u8,
+    message: []const u8 = "",
+    path: []const u8 = "",
 };
 
 /// The data behind a `system:init` message emitted at session start.
@@ -359,12 +431,18 @@ pub const InitInfo = struct {
     /// Connected MCP servers, each carrying its connection status
     /// (headless-sdk-10/18). An object array, not a bare string array.
     mcp_servers: []const McpServerInfo = &.{},
+    /// Entries config validation skipped. Emitted ONLY when non-empty: "the
+    /// key is omitted when there are no errors".
+    mcp_server_errors: []const McpServerErrorInfo = &.{},
     /// Available slash-command names.
     slash_commands: []const []const u8 = &.{},
     skills: []const []const u8 = &.{},
     /// Installed plugins as {name, path, source?, version?} objects
     /// (headless-sdk-10). An object array, not a bare string array.
     plugins: []const PluginInfo = &.{},
+    /// Plugins that failed to load. Emitted ONLY when non-empty: "the key is
+    /// omitted when there are no errors".
+    plugin_errors: []const PluginErrorInfo = &.{},
     /// Credential source for the active session (headless-sdk-03). One of the
     /// reference's 9 enum values: ANTHROPIC_API_KEY, apiKeyHelper,
     /// "/login managed key", none, user, project, org, temporary, oauth.
@@ -410,9 +488,11 @@ pub fn serializeInit(allocator: std.mem.Allocator, info: InitInfo) ![]u8 {
 
     try writeStringArray(w, "tools", info.tools);
     try writeMcpServerArray(w, info.mcp_servers);
+    try writeMcpServerErrorArray(w, info.mcp_server_errors);
     try writeStringArray(w, "slash_commands", info.slash_commands);
     try writeStringArray(w, "skills", info.skills);
     try writePluginArray(w, info.plugins);
+    try writePluginErrorArray(w, info.plugin_errors);
     try writeStringArray(w, "agents", info.agents);
     try writeStringArray(w, "betas", info.betas);
 
@@ -444,6 +524,25 @@ fn writeMcpServerArray(w: *std.Io.Writer, servers: []const McpServerInfo) !void 
     try w.writeAll("]");
 }
 
+/// Write `,"mcp_server_errors":[{"name":...,"type":...,"message":...},...]`,
+/// or nothing at all when the list is empty (the key is documented as absent
+/// in that case, which is what lets a CI gate test for its presence).
+fn writeMcpServerErrorArray(w: *std.Io.Writer, errors: []const McpServerErrorInfo) !void {
+    if (errors.len == 0) return;
+    try w.writeAll(",\"mcp_server_errors\":[");
+    for (errors, 0..) |e, idx| {
+        if (idx != 0) try w.writeAll(",");
+        try w.writeAll("{\"name\":");
+        try writeJsonString(w, e.name);
+        try w.writeAll(",\"type\":");
+        try writeJsonString(w, e.type);
+        try w.writeAll(",\"message\":");
+        try writeJsonString(w, e.message);
+        try w.writeAll("}");
+    }
+    try w.writeAll("]");
+}
+
 /// Write `,"plugins":[{"name":...,"path":...[,"source":...][,"version":...]},...]`.
 fn writePluginArray(w: *std.Io.Writer, plugins: []const PluginInfo) !void {
     try w.writeAll(",\"plugins\":[");
@@ -460,6 +559,29 @@ fn writePluginArray(w: *std.Io.Writer, plugins: []const PluginInfo) !void {
         if (p.version.len > 0) {
             try w.writeAll(",\"version\":");
             try writeJsonString(w, p.version);
+        }
+        try w.writeAll("}");
+    }
+    try w.writeAll("]");
+}
+
+/// Write `,"plugin_errors":[{"plugin":...,"type":...,"message":...[,"path":
+/// ...]},...]`, or nothing at all when the list is empty -- the documented
+/// "omitted when there are no errors" rule, same as `mcp_server_errors`.
+fn writePluginErrorArray(w: *std.Io.Writer, errors: []const PluginErrorInfo) !void {
+    if (errors.len == 0) return;
+    try w.writeAll(",\"plugin_errors\":[");
+    for (errors, 0..) |e, idx| {
+        if (idx != 0) try w.writeAll(",");
+        try w.writeAll("{\"plugin\":");
+        try writeJsonString(w, e.plugin);
+        try w.writeAll(",\"type\":");
+        try writeJsonString(w, e.type);
+        try w.writeAll(",\"message\":");
+        try writeJsonString(w, e.message);
+        if (e.path.len > 0) {
+            try w.writeAll(",\"path\":");
+            try writeJsonString(w, e.path);
         }
         try w.writeAll("}");
     }
@@ -761,6 +883,143 @@ pub fn serializeHookEventSystem(
         try w.writeAll(",\"session_id\":");
         try writeJsonString(w, session_id);
     }
+    try w.writeAll("}");
+
+    try out.append('\n');
+    return finalizeNdjson(allocator, out.items());
+}
+
+/// The data behind one hook-lifecycle stream event. Three subtypes share this
+/// shape, which is what `--include-hook-events` promises to put on the wire:
+/// `hook_started` ("Emitted when a hook begins executing"), `hook_progress`
+/// ("Emitted while a hook is running, with stdout/stderr output") and
+/// `hook_response` ("Emitted when a hook finishes executing"). The pair is
+/// what lets a pipeline tell a hook failure from a model refusal, which a
+/// single aggregate line per hook cannot.
+pub const HookLifecycleInfo = struct {
+    /// `hook_started` / `hook_progress` / `hook_response`.
+    subtype: []const u8,
+    /// Correlates one hook run's started/progress/response events.
+    hook_id: []const u8,
+    /// The hook's own name -- its command/url/prompt body.
+    hook_name: []const u8,
+    /// The canonical lifecycle event name, e.g. "PreToolUse".
+    hook_event: []const u8,
+    stdout: []const u8 = "",
+    stderr: []const u8 = "",
+    output: []const u8 = "",
+    /// Present on `hook_response` when the hook was a process that exited.
+    exit_code: ?u8 = null,
+    /// `success` | `error` | `cancelled`. Emitted on `hook_response` only.
+    outcome: []const u8 = "",
+    uuid: []const u8 = "",
+    session_id: []const u8 = "",
+};
+
+/// Serialize one hook-lifecycle event to a single newline-terminated NDJSON
+/// line. `stdout`/`stderr`/`output` are always emitted for the two phases that
+/// carry them (empty string, not omitted, so a consumer can read the fields
+/// unconditionally) and omitted entirely for `hook_started`, which has no
+/// output yet. Caller owns the returned slice.
+pub fn serializeHookLifecycle(allocator: std.mem.Allocator, info: HookLifecycleInfo) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"type\":\"system\",\"subtype\":");
+    try writeJsonString(w, info.subtype);
+    try w.writeAll(",\"hook_id\":");
+    try writeJsonString(w, info.hook_id);
+    try w.writeAll(",\"hook_name\":");
+    try writeJsonString(w, info.hook_name);
+    try w.writeAll(",\"hook_event\":");
+    try writeJsonString(w, info.hook_event);
+
+    const carries_output = !std.mem.eql(u8, info.subtype, "hook_started");
+    if (carries_output) {
+        try w.writeAll(",\"stdout\":");
+        try writeJsonString(w, info.stdout);
+        try w.writeAll(",\"stderr\":");
+        try writeJsonString(w, info.stderr);
+        try w.writeAll(",\"output\":");
+        try writeJsonString(w, info.output);
+    }
+    if (info.exit_code) |code| try w.print(",\"exit_code\":{d}", .{code});
+    if (info.outcome.len > 0) {
+        try w.writeAll(",\"outcome\":");
+        try writeJsonString(w, info.outcome);
+    }
+    if (info.uuid.len > 0) {
+        try w.writeAll(",\"uuid\":");
+        try writeJsonString(w, info.uuid);
+    }
+    if (info.session_id.len > 0) {
+        try w.writeAll(",\"session_id\":");
+        try writeJsonString(w, info.session_id);
+    }
+    try w.writeAll("}");
+
+    try out.append('\n');
+    return finalizeNdjson(allocator, out.items());
+}
+
+/// The data behind one `system`/`api_retry` event: "When an API request fails
+/// with a retryable error, Claude Code emits a `system/api_retry` event before
+/// retrying ... You can use the event to show retry progress in your own
+/// interface."
+pub const ApiRetryInfo = struct {
+    /// Current attempt number, starting at 1.
+    attempt: u32 = 1,
+    /// Total retries permitted for this failure's cause, i.e. the provider's
+    /// configured retry budget (`provider_retry_count`).
+    max_retries: u32 = 0,
+    /// Milliseconds until the next attempt.
+    retry_delay_ms: u64 = 0,
+    /// HTTP status of the failed attempt. 0 means the attempt got no HTTP
+    /// response from the API, which is written as `null` -- the documented
+    /// value for that case, never a made-up status.
+    error_status: u16 = 0,
+    /// The documented error category (`rate_limit`, `overloaded`,
+    /// `server_error`, ...). `providers/common.retryErrorCategory` derives it
+    /// from `error_status`.
+    error_category: []const u8 = "unknown",
+    session_id: []const u8 = "",
+    uuid: []const u8 = "",
+};
+
+/// Serialize a `system`/`api_retry` message to a single newline-terminated
+/// NDJSON line. Caller owns the returned slice.
+///
+/// `no_response` is deliberately absent: it is optional in the reference and
+/// reports the no-response-headers-in-time case with timings zcode's
+/// curl-backed transport does not separate from any other transport failure,
+/// so an attempt that got no HTTP response is reported honestly as
+/// `error_status: null` rather than with fabricated `waited_ms` numbers.
+pub fn serializeApiRetry(allocator: std.mem.Allocator, info: ApiRetryInfo) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"type\":\"system\",\"subtype\":\"api_retry\",\"attempt\":");
+    try w.print("{d}", .{info.attempt});
+    try w.writeAll(",\"max_retries\":");
+    try w.print("{d}", .{info.max_retries});
+    try w.writeAll(",\"retry_delay_ms\":");
+    try w.print("{d}", .{info.retry_delay_ms});
+    try w.writeAll(",\"error_status\":");
+    if (info.error_status == 0) {
+        try w.writeAll("null");
+    } else {
+        try w.print("{d}", .{info.error_status});
+    }
+    try w.writeAll(",\"error\":");
+    try writeJsonString(w, info.error_category);
+    if (info.session_id.len > 0) {
+        try w.writeAll(",\"session_id\":");
+        try writeJsonString(w, info.session_id);
+    }
+    try w.writeAll(",\"uuid\":");
+    try writeJsonString(w, info.uuid);
     try w.writeAll("}");
 
     try out.append('\n');
@@ -1071,7 +1330,38 @@ test "serializeResult: error subtype sets is_error and carries error text" {
     try testing.expectEqualStrings("error_max_turns", obj.get("subtype").?.string);
     try testing.expectEqual(true, obj.get("is_error").?.bool);
     try testing.expectEqualStrings("turn budget exhausted", obj.get("error").?.string);
-    try testing.expect(obj.get("result") == null);
+    // `result` is present on the failure arm too, and carries the same text.
+    //
+    // This assertion used to read `obj.get("result") == null`. That was the
+    // wrong contract: the headless docs say "when a failure happens inside
+    // the run ... Claude Code prints the failure as the result on stdout", so
+    // omitting `result` hid the failure from the one field every consumer
+    // reads -- `jq -r .result` returned `null` for a failed run and the real
+    // message was only on stderr, outside the JSON contract.
+    try testing.expectEqualStrings("turn budget exhausted", obj.get("result").?.string);
+    // No API error here, so the status key stays absent.
+    try testing.expect(obj.get("api_error_status") == null);
+}
+
+test "bench-r1 headless-contract: api_error_status rides on the result envelope" {
+    const allocator = testing.allocator;
+    const result = Result{
+        .subtype = .error_during_execution,
+        .result_text = "Model error: BadRequest\n\nAPI said: the scripted API refuses this request",
+        .api_error_status = 400,
+    };
+    const line = try serializeResult(allocator, result, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqual(true, obj.get("is_error").?.bool);
+    try testing.expectEqual(@as(i64, 400), obj.get("api_error_status").?.integer);
+    // The provider's own message reaches the consumer through `result`, not
+    // just stderr -- a 400 and a 429 call for different handling, and the
+    // status is the only machine-readable way to tell them apart.
+    try testing.expect(std.mem.indexOf(u8, obj.get("result").?.string, "refuses this request") != null);
 }
 
 test "serializeResult: permission_denials array carries entries" {
@@ -1283,6 +1573,58 @@ test "serializeHookEventSystem: emits a hook_event system message" {
     try testing.expectEqualStrings("sess-2", obj.get("session_id").?.string);
 }
 
+test "serializeHookLifecycle: started carries no output fields, response carries all of them" {
+    const allocator = testing.allocator;
+
+    const started = try serializeHookLifecycle(allocator, .{
+        .subtype = "hook_started",
+        .hook_id = "h1",
+        .hook_name = "/tmp/guard.sh",
+        .hook_event = "PreToolUse",
+        .session_id = "sess-1",
+    });
+    defer allocator.free(started);
+    var p1 = try std.json.parseFromSlice(std.json.Value, allocator, started, .{});
+    defer p1.deinit();
+    const o1 = p1.value.object;
+    try testing.expectEqualStrings("system", o1.get("type").?.string);
+    try testing.expectEqualStrings("hook_started", o1.get("subtype").?.string);
+    try testing.expectEqualStrings("h1", o1.get("hook_id").?.string);
+    try testing.expectEqualStrings("/tmp/guard.sh", o1.get("hook_name").?.string);
+    try testing.expectEqualStrings("PreToolUse", o1.get("hook_event").?.string);
+    try testing.expectEqualStrings("sess-1", o1.get("session_id").?.string);
+    // "Emitted when a hook begins executing" -- there is no output yet.
+    try testing.expect(o1.get("stdout") == null);
+    try testing.expect(o1.get("exit_code") == null);
+    try testing.expect(o1.get("outcome") == null);
+
+    const response = try serializeHookLifecycle(allocator, .{
+        .subtype = "hook_response",
+        .hook_id = "h1",
+        .hook_name = "/tmp/guard.sh",
+        .hook_event = "PreToolUse",
+        .stdout = "ok\n",
+        .stderr = "",
+        .output = "ok",
+        .exit_code = 0,
+        .outcome = "success",
+        .uuid = "u-1",
+        .session_id = "sess-1",
+    });
+    defer allocator.free(response);
+    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer p2.deinit();
+    const o2 = p2.value.object;
+    try testing.expectEqualStrings("hook_response", o2.get("subtype").?.string);
+    try testing.expectEqualStrings("ok\n", o2.get("stdout").?.string);
+    // Emitted empty rather than omitted, so a consumer reads it unconditionally.
+    try testing.expectEqualStrings("", o2.get("stderr").?.string);
+    try testing.expectEqualStrings("ok", o2.get("output").?.string);
+    try testing.expectEqual(@as(i64, 0), o2.get("exit_code").?.integer);
+    try testing.expectEqualStrings("success", o2.get("outcome").?.string);
+    try testing.expectEqualStrings("u-1", o2.get("uuid").?.string);
+}
+
 test "serializeHookEventSystem: omits optional context when empty" {
     const allocator = testing.allocator;
     const line = try serializeHookEventSystem(allocator, "Stop", "", "", "");
@@ -1341,6 +1683,23 @@ test "headless-sdk-14: validateForwardSubagentTextGate requires --print and stre
     try testing.expectError(error.ForwardSubagentTextRequiresStreamJson, validateForwardSubagentTextGate(false, .stream_json, true));
     // On, wrong output format -> rejected.
     try testing.expectError(error.ForwardSubagentTextRequiresStreamJson, validateForwardSubagentTextGate(true, .json, true));
+}
+
+test "bench-r1 headless-contract: validatePartialMessagesGate requires --print and stream-json" {
+    // The flag table says --include-partial-messages "Requires --print and
+    // --output-format stream-json", and the headless page says an invalid
+    // flag is reported "to stderr before the run starts". zcode accepted the
+    // combination silently: the run made its request, printed a normal `json`
+    // envelope and exited 0, so the partial messages the caller asked for
+    // were the one thing that did not happen and nothing said so.
+    try validatePartialMessagesGate(true, .stream_json, true);
+    // Absent flag: never a usage error, whatever the format.
+    try validatePartialMessagesGate(true, .json, false);
+    try validatePartialMessagesGate(false, .text, false);
+    // Present but unusable: refused before any request.
+    try testing.expectError(error.PartialMessagesRequiresStreamJson, validatePartialMessagesGate(true, .json, true));
+    try testing.expectError(error.PartialMessagesRequiresStreamJson, validatePartialMessagesGate(true, .text, true));
+    try testing.expectError(error.PartialMessagesRequiresStreamJson, validatePartialMessagesGate(false, .stream_json, true));
 }
 
 test "headless-sdk-15: validatePromptSuggestionsGate requires --print and stream-json" {
@@ -1638,4 +1997,98 @@ test "serializeAuthStatus: carries an error message when set" {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("token exchange failed", parsed.value.object.get("error").?.string);
+}
+
+test "serializeApiRetry: the documented system/api_retry shape" {
+    const allocator = testing.allocator;
+    const line = try serializeApiRetry(allocator, .{
+        .attempt = 2,
+        .max_retries = 3,
+        .retry_delay_ms = 1_500,
+        .error_status = 529,
+        .error_category = "overloaded",
+        .session_id = "sess-r",
+        .uuid = "u-r",
+    });
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("system", obj.get("type").?.string);
+    try testing.expectEqualStrings("api_retry", obj.get("subtype").?.string);
+    try testing.expectEqual(@as(i64, 2), obj.get("attempt").?.integer);
+    try testing.expectEqual(@as(i64, 3), obj.get("max_retries").?.integer);
+    try testing.expectEqual(@as(i64, 1_500), obj.get("retry_delay_ms").?.integer);
+    try testing.expectEqual(@as(i64, 529), obj.get("error_status").?.integer);
+    try testing.expectEqualStrings("overloaded", obj.get("error").?.string);
+    try testing.expectEqualStrings("sess-r", obj.get("session_id").?.string);
+    try testing.expectEqualStrings("u-r", obj.get("uuid").?.string);
+}
+
+test "serializeApiRetry: an attempt with no HTTP response reports error_status null" {
+    const allocator = testing.allocator;
+    const line = try serializeApiRetry(allocator, .{
+        .attempt = 1,
+        .max_retries = 2,
+        .retry_delay_ms = 100,
+        .error_status = 0,
+        .error_category = "unknown",
+        .uuid = "u-r2",
+    });
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expect(obj.get("error_status").? == .null);
+    try testing.expectEqualStrings("unknown", obj.get("error").?.string);
+    // session_id is the only optional key; absent rather than empty.
+    try testing.expect(obj.get("session_id") == null);
+}
+
+test "serializeInit: plugin_errors carries plugin/type/message/path when a plugin fails to load" {
+    const allocator = testing.allocator;
+    const errors = [_]PluginErrorInfo{.{
+        .plugin = "no-such-plugin-dir",
+        .type = "missing_path",
+        .message = "plugin directory does not exist",
+        .path = "/tmp/no-such-plugin-dir",
+    }};
+    const line = try serializeInit(allocator, .{
+        .session_id = "sess-p",
+        .model = "m",
+        .plugin_errors = &errors,
+        .uuid = "u-p",
+    });
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.object.get("plugin_errors").?.array;
+    try testing.expectEqual(@as(usize, 1), arr.items.len);
+    const first = arr.items[0].object;
+    try testing.expectEqualStrings("no-such-plugin-dir", first.get("plugin").?.string);
+    try testing.expectEqualStrings("missing_path", first.get("type").?.string);
+    try testing.expectEqualStrings("plugin directory does not exist", first.get("message").?.string);
+    try testing.expectEqualStrings("/tmp/no-such-plugin-dir", first.get("path").?.string);
+}
+
+// "The key is omitted when there are no errors" -- a CI gate tests for the
+// key's presence, so an always-emitted empty array would make it fire on
+// every clean run.
+test "serializeInit: plugin_errors is omitted entirely when nothing failed, and path is omitted when unknown" {
+    const allocator = testing.allocator;
+    const clean = try serializeInit(allocator, .{ .model = "m", .uuid = "u" });
+    defer allocator.free(clean);
+    try testing.expect(std.mem.indexOf(u8, clean, "plugin_errors") == null);
+
+    const errors = [_]PluginErrorInfo{.{ .plugin = "dep", .type = "unsatisfied_dependency" }};
+    const line = try serializeInit(allocator, .{ .model = "m", .uuid = "u", .plugin_errors = &errors });
+    defer allocator.free(line);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const first = parsed.value.object.get("plugin_errors").?.array.items[0].object;
+    try testing.expectEqualStrings("", first.get("message").?.string);
+    try testing.expect(first.get("path") == null);
 }

@@ -1,0 +1,103 @@
+{
+  "id": "edit-non-unique-match-refused",
+  "category": "file-tools",
+  "title": "An old_string that appears twice is refused unless replace_all is set",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "'Uniqueness: old_string must appear exactly once. When it appears more than once, Claude either supplies a longer string ... or sets replace_all: true.' Nothing may change on disk, which file_unchanged pins: a CLI that replaced the first match would look successful and leave the file half-edited.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit"
+        ]
+      }
+    },
+    "files": {
+      "dup.txt": "x marks\nkeep\nx marks\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Change x marks to y marks in dup.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Edit"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_dup",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/dup.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_edit_ambiguous",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/dup.txt",
+              "old_string": "x marks",
+              "new_string": "y marks"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "x marks is not unique in dup.txt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_edit_ambiguous",
+      "is_error": true
+    },
+    {
+      "type": "file_unchanged",
+      "path": "dup.txt"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "dup.txt",
+      "value": "y marks"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

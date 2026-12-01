@@ -1,0 +1,81 @@
+{
+  "id": "thinking-echoed-with-tool-result",
+  "category": "api-protocol",
+  "title": "A thinking block is echoed back with the tool result",
+  "doc_url": "https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows",
+  "notes": "'Pass thinking blocks back complete and unmodified: when you return a tool result, the thinking blocks from the assistant message must come back with it' and 'Echo the assistant message exactly as received'. The scripted turn carries a thinking block alongside the tool_use, so the next request's assistant message must still carry one. The assertion counts blocks of that type and never reads their text.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Think, then echo the marker."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "thinking": "Deciding which command to run.",
+        "text": "Echoing now.",
+        "tool_use": [
+          {
+            "id": "toolu_api_think_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-THINK-OK",
+              "description": "echo a marker"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Marker echoed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_api_think_1",
+      "is_error": false
+    },
+    {
+      "type": "request_block",
+      "request_index": 1,
+      "role": "assistant",
+      "block_type": "thinking",
+      "min": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

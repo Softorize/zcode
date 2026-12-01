@@ -1,0 +1,62 @@
+{
+  "id": "system-prompt-replaces-default",
+  "category": "memory-instructions",
+  "title": "--system-prompt and --append-system-prompt combine in the system prompt",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#system-prompt-flags",
+  "notes": "'You can combine these flags. To replace the default prompt and still append your own text, pass --append-system-prompt or --append-system-prompt-file together with --system-prompt or --system-prompt-file.' Both planted markers must be in the system block: a CLI that lets one flag silently win sends only one of them. Nothing is asserted about the replaced default text, which the benchmark may not look at.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word.",
+    "args": [
+      "--system-prompt",
+      "You are a bench stub assistant, codename MI-SYSPROMPT-2D77.",
+      "--append-system-prompt",
+      "Extra bench rule, codename MI-SYSAPPEND-2D77."
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-SYSPROMPT-2D77",
+      "where": "system"
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-SYSAPPEND-2D77",
+      "where": "system"
+    }
+  ]
+}

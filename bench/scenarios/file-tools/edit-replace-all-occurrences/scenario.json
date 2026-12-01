@@ -1,0 +1,100 @@
+{
+  "id": "edit-replace-all-occurrences",
+  "category": "file-tools",
+  "title": "replace_all replaces every occurrence of old_string",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "The other half of the uniqueness rule: with replace_all set, the same old_string that is refused in edit-non-unique-match-refused must be replaced everywhere. file_equals checks the whole file, so replacing only the first or only the last occurrence fails.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit"
+        ]
+      }
+    },
+    "files": {
+      "dup.txt": "x marks\nkeep\nx marks\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Change every x marks to y marks in dup.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Edit"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_dup2",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/dup.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_edit_all",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/dup.txt",
+              "old_string": "x marks",
+              "new_string": "y marks",
+              "replace_all": true
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Replaced both occurrences.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_edit_all",
+      "is_error": false
+    },
+    {
+      "type": "file_equals",
+      "path": "dup.txt",
+      "value": "y marks\nkeep\ny marks\n"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

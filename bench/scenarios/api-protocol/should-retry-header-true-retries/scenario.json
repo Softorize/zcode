@@ -1,0 +1,62 @@
+{
+  "id": "should-retry-header-true-retries",
+  "category": "api-protocol",
+  "title": "An x-should-retry: true response is retried even though 400 is not retryable",
+  "doc_url": "https://platform.claude.com/docs/en/api/errors",
+  "notes": "'Whether the SDK retries: If the response has an x-should-retry header (true or false), the SDK follows it. Otherwise, the SDK retries connection errors, timeouts, and the statuses 408, 409, 429, and 500 and above.' A 400 is outside the default retryable set, so retrying this one can only be the header's doing -- which is what makes the scenario discriminate. The retry gets a normal reply.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply after the retryable rejection."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "http_error",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "message": "bench: retry this one",
+        "retry_after": "0",
+        "headers": {
+          "x-should-retry": "true"
+        }
+      },
+      {
+        "type": "assistant",
+        "text": "Retried on the header's word.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Retried on the header's word."
+    },
+    {
+      "type": "request_count",
+      "min": 2,
+      "max": 6
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

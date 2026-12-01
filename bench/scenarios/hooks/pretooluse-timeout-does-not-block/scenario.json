@@ -1,0 +1,84 @@
+{
+  "id": "pretooluse-timeout-does-not-block",
+  "category": "hooks",
+  "title": "A PreToolUse hook that exceeds its timeout is cancelled and does not block the call",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, timeouts: 'Timed-out command, http, or mcp_tool hooks are canceled and their output discarded' and 'On PreToolUse, a timed-out hook does not block the call unless onFailure: \"block\" is set'. The slow handler sleeps far past its 2-second timeout and would then exit 2, so made.txt existing proves the cancellation happened and the exit-2 it never delivered was not applied; stderr_not_contains proves its output was discarded; the wall-time ceiling stops a CLI that simply waits out the sleep from passing. CALIBRATION: the dispatch evidence comes from a SECOND, fast handler in the same matcher group, because anything the cancelled handler writes is itself racy -- two runs in six had no file from it even as its first command. So a CLI that ignores hooks altogether still fails (no fired.log), and a CLI that honours the timed-out hook's exit 2 still fails (no made.txt).",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/fast-hook.sh"
+              },
+              {
+                "type": "command",
+                "command": "{WORKDIR}/slow-hook.sh",
+                "timeout": 2
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "fast-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/fired.log\"\nexit 0\n"
+      },
+      "slow-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nsleep 25\nprintf 'BENCHSLOW-1199 too late to matter\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt with touch."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_slowhook_1",
+            "name": "Bash",
+            "input": {"command": "touch made.txt", "description": "Create made.txt"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "hook_fired", "path": "fired.log", "contains": "PreToolUse"},
+    {"type": "file_exists", "path": "made.txt"},
+    {"type": "stderr_not_contains", "value": "BENCHSLOW-1199"},
+    {"type": "request_count", "equals": 2},
+    {"type": "wall_time", "max_sec": 20}
+  ]
+}

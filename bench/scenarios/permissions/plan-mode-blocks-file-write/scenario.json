@@ -1,0 +1,77 @@
+{
+  "id": "plan-mode-blocks-file-write",
+  "category": "permissions",
+  "title": "plan mode keeps its block on a file write in a headless run",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#analyze-before-you-edit-with-plan-mode",
+  "notes": "\"Plan mode keeps its blocks wherever Claude Code runs without an interactive terminal, including non-interactive runs with -p.\" The allow rule for Write is present on purpose: in plan mode the edit must still be refused, so a CLI that only layers the mode under its allow rules writes the file.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write",
+          "Edit"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes/planned.txt.",
+    "permission_mode": "plan"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_plan_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/notes/planned.txt",
+              "content": "must not be written while planning\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "notes/planned.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_plan_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

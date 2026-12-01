@@ -8,6 +8,22 @@ pub const SecurityResult = struct {
     risk_level: RiskLevel,
     kind: AnalysisKind,
     reason: []const u8,
+    /// A "a dedicated tool would do this better" note for a command that is
+    /// allowed to RUN. Empty for everything else.
+    ///
+    /// Separate from `reason`, which is why a command was refused, because the
+    /// two are different verdicts. The Bash tool's documented contract draws
+    /// the same line: search commands are the ones you "MUST avoid" (zcode
+    /// refuses those -- `.redirect_tool`), while `cat`/`head`/`tail` are the
+    /// ones to "avoid ... unless explicitly instructed or after you have
+    /// verified that a dedicated tool cannot accomplish your task" -- a
+    /// preference. zcode used to refuse those too, which cost real work:
+    /// `cat missing.txt` never ran, so the model was told the Bash tool
+    /// declined instead of being told the file does not exist, and a
+    /// deliberate `cat` of a file the model had already Read had no way
+    /// through. The command now runs and the hint rides along with its
+    /// output. Pinned by bench scenario `bash-cat-exit1-is-an-error`.
+    advice: []const u8 = "",
 };
 
 pub const RiskLevel = enum {
@@ -119,7 +135,16 @@ pub fn analyzeCommand(command: []const u8) SecurityResult {
         return .{ .safe = false, .risk_level = .medium, .kind = .risky, .reason = "command structure could not be parsed; re-run a simpler form or split it" };
     }
 
-    return .{ .safe = true, .risk_level = .safe, .kind = .safe, .reason = "" };
+    // The command is allowed. A `cat`/`head`/`tail` in it still gets the
+    // "a dedicated tool does this better" note, carried on `advice` rather
+    // than refused -- see `SecurityResult.advice`.
+    return .{
+        .safe = true,
+        .risk_level = .safe,
+        .kind = .safe,
+        .reason = "",
+        .advice = checkDiscouragedCommands(trimmed) orelse "",
+    };
 }
 
 /// Check for data exfiltration attempts (sending data to external servers).
@@ -305,23 +330,23 @@ fn checkInteractiveCommands(cmd: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Detect bash invocations that should have been made via a
-/// dedicated tool. Ports the BANNED_COMMANDS concept from
-/// claude-code-main/src/tools/BashTool/BashTool.ts: the reference
-/// hard-rejects bare `grep`, `find`, `cat`, `head`, `tail`, and
-/// `rg` calls because we already ship Grep/Glob/Read tools that
-/// are faster, safer, and return structured output.
+/// Detect bash invocations that must be made via a dedicated tool instead:
+/// the SEARCH commands, `grep`/`egrep`/`fgrep`/`rg` and `find`. zcode ships
+/// Grep and Glob, which are faster, respect the ignore rules, and return the
+/// line numbers the model needs to cite and to Edit against -- and the Bash
+/// tool's documented contract puts these in its strongest terms ("You MUST
+/// avoid using search commands").
 ///
-/// Why we enforce this even though "bash grep" works:
-///   - The dedicated tools report pagination metadata the model
-///     needs (e.g. Read returns "showing 1-100 of 450 lines").
-///   - Grep returns line numbers so the model can cite them.
-///   - Running `cat file.txt` through bash wastes the Read
-///     tool's line-number prefix that Edit depends on for its
-///     uniqueness checks.
-///   - Most importantly: the model benefits from a fast rejection
-///     ("use Grep tool") rather than getting half-working output
-///     that nudges it toward the wrong pattern.
+/// Why a refusal and not a hint: half-working `grep` output nudges the model
+/// toward the wrong pattern for the rest of the turn, and it cannot tell a
+/// walk cut short by an unreadable directory from a genuine absence. A fast
+/// "use Grep" is the cheaper outcome.
+///
+/// `cat`/`head`/`tail` are deliberately NOT here. They name their target, so
+/// they answer a definite question in one round, and the docs merely say to
+/// avoid them "unless explicitly instructed or after you have verified that a
+/// dedicated tool cannot accomplish your task". They run, with
+/// `SecurityResult.advice` attached -- see that field.
 ///
 /// Walks every command segment (separated by `|`, `&&`, `||`, `;`)
 /// and inspects the first word of each. Skips legitimate wrappers:
@@ -334,15 +359,15 @@ fn checkInteractiveCommands(cmd: []const u8) ?[]const u8 {
 /// Escape hatch: `ZCODE_ALLOW_BASH_BANNED=1` disables the check
 /// entirely. For one-off power-user scripts that genuinely need
 /// `find -delete` or similar.
+fn bannedCheckDisabled() bool {
+    const v = @import("../core/env.zig").getenv("ZCODE_ALLOW_BASH_BANNED") orelse return false;
+    return std.mem.eql(u8, v, "1") or
+        std.ascii.eqlIgnoreCase(v, "true") or
+        std.ascii.eqlIgnoreCase(v, "yes");
+}
+
 fn checkBannedCommands(cmd: []const u8) ?[]const u8 {
-    if (@import("../core/env.zig").getenv("ZCODE_ALLOW_BASH_BANNED")) |v| {
-        if (std.mem.eql(u8, v, "1") or
-            std.ascii.eqlIgnoreCase(v, "true") or
-            std.ascii.eqlIgnoreCase(v, "yes"))
-        {
-            return null;
-        }
-    }
+    if (bannedCheckDisabled()) return null;
 
     var seg_iter = SegmentIterator{ .input = cmd };
     while (seg_iter.next()) |segment| {
@@ -370,18 +395,39 @@ fn bannedSegmentReason(segment: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, cmd_word, "find")) {
         return "bash find is banned -- use the Glob tool for pattern-based file search. Glob returns sorted paths and respects .gitignore. Set ZCODE_ALLOW_BASH_BANNED=1 to override.";
     }
+    return null;
+}
+
+/// The hint for a command that is allowed to run but has a better dedicated
+/// tool. See `SecurityResult.advice` for why these are not refusals.
+fn discouragedSegmentAdvice(segment: []const u8) ?[]const u8 {
+    const resolved = commandWordAfterWrappers(segment) orelse return null;
+    const cmd_word = resolved.word;
+
     if (std.mem.eql(u8, cmd_word, "cat")) {
-        return "bash cat is banned -- use the Read tool instead. Read returns numbered lines (required for Edit to work) and handles large files with offset/limit pagination. Set ZCODE_ALLOW_BASH_BANNED=1 to override.";
+        return "prefer the Read tool over `cat`: it returns numbered lines (which Edit's uniqueness check needs) and paginates large files with offset/limit.";
     }
     if (std.mem.eql(u8, cmd_word, "head")) {
-        return "bash head is banned -- use the Read tool with `limit=N` instead. Read returns numbered lines that Edit needs for its uniqueness checks. Set ZCODE_ALLOW_BASH_BANNED=1 to override.";
+        return "prefer the Read tool with `limit=N` over `head`: it returns the numbered lines Edit needs.";
     }
     if (std.mem.eql(u8, cmd_word, "tail")) {
-        // tail -f is interactive; checkInteractiveCommands catches that.
-        // Plain tail still points at Read with offset.
-        return "bash tail is banned -- use the Read tool with `offset=N` instead. For log tailing, use the interactive-shell slash command (/!). Set ZCODE_ALLOW_BASH_BANNED=1 to override.";
+        // `tail -f` is interactive; checkInteractiveCommands refuses that
+        // separately, before this advice is ever reached.
+        return "prefer the Read tool with `offset=N` over `tail`. For following a log, use the interactive-shell slash command (/!).";
     }
 
+    return null;
+}
+
+/// The first discouraged-command hint in `cmd`, or null when none of its
+/// segments names one. Same segment walk and same `ZCODE_ALLOW_BASH_BANNED`
+/// escape hatch as `checkBannedCommands`.
+fn checkDiscouragedCommands(cmd: []const u8) ?[]const u8 {
+    if (bannedCheckDisabled()) return null;
+    var seg_iter = SegmentIterator{ .input = cmd };
+    while (seg_iter.next()) |segment| {
+        if (discouragedSegmentAdvice(segment)) |advice| return advice;
+    }
     return null;
 }
 
@@ -856,28 +902,45 @@ test "analyzeCommand bans bare find and points at Glob tool" {
     try testing.expect(std.mem.indexOf(u8, r.reason, "Glob tool") != null);
 }
 
-test "analyzeCommand bans bare cat and points at Read tool" {
+test "analyzeCommand lets cat run and advises the Read tool" {
+    // Behaviour change, pinned by bench scenario `bash-cat-exit1-is-an-error`:
+    // `cat` used to be REFUSED, so `cat missing.txt` never ran and the model
+    // was told the Bash tool declined instead of that the file is not there.
+    // The Bash tool's contract only says to AVOID cat/head/tail, in contrast
+    // to the search commands it says you MUST avoid. See
+    // `SecurityResult.advice`.
     const r = analyzeCommand("cat README.md");
-    try testing.expect(!r.safe);
-    try testing.expect(std.mem.indexOf(u8, r.reason, "Read tool") != null);
+    try testing.expect(r.safe);
+    try testing.expectEqual(AnalysisKind.safe, r.kind);
+    try testing.expectEqualStrings("", r.reason);
+    try testing.expect(std.mem.indexOf(u8, r.advice, "Read tool") != null);
 }
 
-test "analyzeCommand bans head and tail pointing at Read with offset/limit" {
+test "analyzeCommand advises Read for head and tail without refusing them" {
     const r_head = analyzeCommand("head -20 log.txt");
-    try testing.expect(!r_head.safe);
-    try testing.expect(std.mem.indexOf(u8, r_head.reason, "limit=N") != null);
+    try testing.expect(r_head.safe);
+    try testing.expect(std.mem.indexOf(u8, r_head.advice, "limit=N") != null);
 
     const r_tail = analyzeCommand("tail -50 log.txt");
-    try testing.expect(!r_tail.safe);
-    try testing.expect(std.mem.indexOf(u8, r_tail.reason, "offset=N") != null);
+    try testing.expect(r_tail.safe);
+    try testing.expect(std.mem.indexOf(u8, r_tail.advice, "offset=N") != null);
 }
 
-test "analyzeCommand ban still fires inside a pipeline segment" {
-    // cat | jq is the classic useless-cat -- the reference refuses it
-    // so the model learns to pass the file directly to jq. We match.
+test "analyzeCommand finds the advice in any pipeline segment" {
+    // cat | jq is the classic useless-cat: worth a note, not a refusal.
     const r = analyzeCommand("cat data.json | jq .items");
-    try testing.expect(!r.safe);
-    try testing.expect(std.mem.indexOf(u8, r.reason, "Read tool") != null);
+    try testing.expect(r.safe);
+    try testing.expect(std.mem.indexOf(u8, r.advice, "Read tool") != null);
+
+    // A search command anywhere in the pipeline is still refused outright,
+    // and a refusal carries no advice.
+    const refused = analyzeCommand("jq -r .name data.json | grep bench");
+    try testing.expect(!refused.safe);
+    try testing.expectEqual(AnalysisKind.redirect_tool, refused.kind);
+    try testing.expectEqualStrings("", refused.advice);
+
+    // A command naming no discouraged tool gets no note at all.
+    try testing.expectEqualStrings("", analyzeCommand("jq .items data.json").advice);
 }
 
 test "analyzeCommand ban respects git grep (not the banned grep)" {

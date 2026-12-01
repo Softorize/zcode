@@ -1,0 +1,70 @@
+{
+  "id": "pretooluse-allow-json-decision",
+  "category": "hooks",
+  "title": "A PreToolUse hook returning permissionDecision allow lets an otherwise-unpermitted call run",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, JSON output: PreToolUse accepts permissionDecision in hookSpecificOutput, and the worked example notes that exiting without a decision means 'normal permission flow applies' -- so a decision of allow must short-circuit that flow. There is deliberately NO allow rule in settings: a headless run would otherwise refuse the Bash call, so made.txt existing is proof the hook's allow was honoured rather than a permission rule.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"permissionDecisionReason\":\"BENCHALLOW-6620 vetted by the hook\"}}\\n'\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the word bench into made.txt."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_hook_allow_1",
+            "name": "Bash",
+            "input": {"command": "printf 'bench\\n' > made.txt", "description": "Create made.txt"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "made.txt is written.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "hook.log", "contains": "PreToolUse"},
+    {"type": "file_exists", "path": "made.txt"},
+    {"type": "file_contains", "path": "made.txt", "value": "bench"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_hook_allow_1", "is_error": false},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

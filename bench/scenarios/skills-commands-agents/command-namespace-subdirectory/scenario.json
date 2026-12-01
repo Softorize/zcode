@@ -1,0 +1,58 @@
+{
+  "id": "command-namespace-subdirectory",
+  "category": "skills-commands-agents",
+  "title": "A command in a commands subdirectory is invoked as /dir:name",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "The documented namespacing rule: the subdirectory path relative to commands/ becomes a prefix with each / replaced by :. So commands/frontend/component.md is /frontend:component. A CLI that only scans the top level of commands/ cannot find the file and fails.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/commands/frontend/component.md": "---\ndescription: Scaffold a frontend component\n---\n\nNAMESPACED-BODY-3B90 is the frontend brief. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/frontend:component"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Namespaced command ran.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "NAMESPACED-BODY-3B90",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

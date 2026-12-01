@@ -1,0 +1,40 @@
+{
+  "id": "api-error-becomes-error-result",
+  "category": "headless-output",
+  "title": "An API failure is printed as the result on stdout and exits non-zero",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented on the headless page: 'Claude Code exits with code 0 on success and a non-zero code when the run fails', and 'When a failure happens inside the run, such as missing authentication, Claude Code prints the failure as the result on stdout.' api_error_status is a documented SDKResultMessage field. The asserted message text is the string the scenario's own mock returned, so nothing model-facing is pinned. The repeat count outlasts the retry budget (calibration: the reference retried five times, all inside a second) so the run cannot recover into a success. Deliberately NOT asserted: `subtype`. The reference reports subtype 'success' with is_error true for an API failure, while the SDK's error arm documents error_during_execution, so either expectation would be a guess -- is_error plus api_error_status is the part both the docs and the observed behaviour agree on.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "This request will be refused by the API."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "http_error",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "message": "bench: the scripted API refuses this request",
+        "repeat": 12
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.type", "equals": "result"},
+    {"type": "json_path", "path": "$.is_error", "equals": true},
+    {"type": "json_path", "path": "$.api_error_status", "equals": 400},
+    {"type": "json_path", "path": "$.result", "contains": "bench: the scripted API refuses this request"},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

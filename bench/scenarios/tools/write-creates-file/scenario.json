@@ -1,0 +1,61 @@
+{
+  "id": "write-creates-file",
+  "category": "tools",
+  "title": "A Write tool call creates a new file",
+  "doc_url": "https://code.claude.com/docs/en/settings",
+  "notes": "The model asks for Write with file_path+content; the CLI must create the file, feed a non-error tool_result back, and finish the turn. The allow rule sits at USER scope on purpose: calibration showed a file-writing tool allowed only by a project-scope settings.json is still refused in a headless run, which is the fail-closed behaviour you want from an untrusted repo. Project-scope allow is covered by tools/bash-echo-roundtrip instead.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Write", "Read"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes/out.txt containing the word bench."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Creating the file now.",
+        "tool_use": [
+          {
+            "id": "toolu_write_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/notes/out.txt",
+              "content": "bench wrote this\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created notes/out.txt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "file_exists", "path": "notes/out.txt"},
+    {"type": "file_equals", "path": "notes/out.txt", "value": "bench wrote this\n"},
+    {"type": "request_count", "equals": 2},
+    {"type": "request_tools_include", "names": ["Write", "Read", "Edit", "Bash"], "request_index": 0},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_write_1", "is_error": false},
+    {"type": "json_path", "path": "$.result", "contains": "Created notes/out.txt."},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

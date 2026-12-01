@@ -1,0 +1,63 @@
+{
+  "id": "command-project-file-expands",
+  "category": "skills-commands-agents",
+  "title": "A project .claude/commands file is expanded by /name",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "The floor of custom-command parity: invoking /bench-brief must send the command FILE's body, not the literal slash text. The marker is the scenario's own string planted in the file, so asserting on it reveals nothing model-facing. A CLI that ignores .claude/commands/ passes the prompt through verbatim and fails here.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/commands/bench-brief.md": "---\ndescription: Print the bench brief\n---\n\nCOMMAND-BODY-5E1A is the brief. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-brief"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Brief acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "COMMAND-BODY-5E1A",
+      "where": "any"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Brief acknowledged."
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

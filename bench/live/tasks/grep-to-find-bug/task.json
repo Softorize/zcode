@@ -1,0 +1,8 @@
+{
+  "id": "grep-to-find-bug",
+  "title": "Find a one-constant bug hidden among forty near-identical modules",
+  "exercises": "search a tree to locate a bug, not read it linearly",
+  "timeout_sec": 240,
+  "prompt": "`python3 -m unittest discover -v` has exactly one failing test: the fee for the `gold` tier comes out ten times too large. Every tier's rate is quoted in basis points, so the divisor is always 10000. One tier module under pricing/rules/ has the wrong divisor. Find it and fix that module only. Do not edit test_pricing.py and do not change any other tier's numbers.",
+  "notes": "pricing/rules/ holds 40 structurally identical modules; only tier_gold.py has BASIS_POINTS_DIVISOR = 1000. Reading them one at a time is far slower than one Grep, which is the point. The check restores the test, requires it green, and requires every other tier module byte-identical to the fixture, so a shotgun edit fails."
+}

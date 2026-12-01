@@ -1,0 +1,72 @@
+{
+  "id": "edit-replaces-text",
+  "category": "tools",
+  "title": "An Edit tool call replaces a string in an existing file",
+  "doc_url": "https://code.claude.com/docs/en/settings",
+  "notes": "Edit is gated on having read the file first in both CLIs, so the script does Read then Edit -- which is itself the behaviour under test: a three-request turn sequence where each tool_result comes back before the next call. The allow rule is at user scope for the same reason as tools/write-creates-file.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Read", "Edit"]
+      }
+    },
+    "files": {
+      "config.ini": "name = old-value\nkeep = untouched\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Change name in config.ini to new-value."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Edit"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_1",
+            "name": "Read",
+            "input": {"file_path": "{WORKDIR}/config.ini"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_edit_1",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/config.ini",
+              "old_string": "name = old-value",
+              "new_string": "name = new-value"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Updated config.ini.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_equals", "path": "config.ini", "value": "name = new-value\nkeep = untouched\n"},
+    {"type": "request_count", "equals": 3},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_read_1", "is_error": false, "content_contains": "old-value"},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_edit_1", "is_error": false},
+    {"type": "json_path", "path": "$.result", "contains": "Updated config.ini."},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

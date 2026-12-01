@@ -1,0 +1,57 @@
+{
+  "id": "restricted-flag-removes-the-command-running-tools",
+  "category": "tools",
+  "title": "--restricted removes the built-in tools that run commands",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented verbatim: '--restricted | Restricted mode for evaluation harnesses: removes WebFetch and built-in tools that run commands or code.' The flag is what an evaluation harness or a locked-down CI image reaches for, so the observable contract is that Bash is gone from the advertised tool set while the file tools remain. No --tools list is passed, deliberately: the documentation says 'To keep a removed tool, name it individually in --tools', so naming Bash there would undo the very thing being tested. Bash is advertised in an ordinary run of this benchmark, which is what makes its absence here non-vacuous.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--restricted"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Restricted tool set checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

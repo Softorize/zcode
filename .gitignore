@@ -13,3 +13,8 @@ extensions/*/*.vsix
 dist/
 .claude/
 __pycache__/
+
+# Parity benchmark output. Only bench/reference_status.json and
+# bench/baseline.json are committed; per-run results (which name the local
+# binary paths) are not.
+bench/results/

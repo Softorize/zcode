@@ -1,0 +1,59 @@
+{
+  "id": "session-id-flag-sets-reported-session-id",
+  "category": "sessions",
+  "title": "--session-id pins the session id reported in JSON output",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference: `--session-id` -- \"Use a specific session ID for the conversation (must be a valid UUID)\". The JSON result envelope's session_id must therefore be exactly the id that was asked for. A CLI that ignores the flag reports an id of its own and fails.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--session-id",
+      "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "equals": "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

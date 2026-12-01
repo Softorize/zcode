@@ -1,0 +1,36 @@
+{
+  "id": "partial-messages-needs-stream-json",
+  "category": "headless-output",
+  "title": "--include-partial-messages is rejected without --output-format stream-json",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "The flag table says --include-partial-messages 'Requires --print and --output-format stream-json', and the headless page says 'If you pass an invalid flag, Claude Code reports the error to stderr before the run starts.' So in json mode the run must fail before any model request is made. A CLI that silently accepts the combination makes a request and exits 0, failing both the exit-code and the request-count assertions.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "This run must never reach the model.",
+    "args": ["--include-partial-messages"]
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "The mock must not be consulted.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "request_count", "kind": "any", "equals": 0},
+    {"type": "stdout_not_contains", "value": "The mock must not be consulted."},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

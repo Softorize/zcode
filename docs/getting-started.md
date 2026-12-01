@@ -34,7 +34,15 @@ zcode keychain list
 
 Supported providers: `openai`, `openai-compatible`, `anthropic`, `gemini`,
 `deepseek`, `groq`, `openrouter`, `azure`. Run `zcode keychain` for the full
-subcommand list.
+subcommand list, and see [Providers](reference/providers.md) for each one's
+environment variables.
+
+Running your own OpenAI-compatible server on your network needs no key at all:
+
+```bash
+export OPENAI_COMPAT_BASE_URL=http://vllm.your-lan.local:8080/v1
+zcode --provider openai-compatible --model your-model-id
+```
 
 Resolution order at runtime is **environment variable** (e.g.
 `ANTHROPIC_API_KEY`) → **keychain entry** → **plaintext config**. A key left in

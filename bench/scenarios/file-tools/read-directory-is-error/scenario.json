@@ -1,0 +1,76 @@
+{
+  "id": "read-directory-is-error",
+  "category": "file-tools",
+  "title": "Read refuses a directory path and says so as an error tool_result",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "'Read only reads files, not directories. Claude lists directory contents with a shell command such as ls.' A CLI that happily returned a listing instead would pass the exit-code checks and fail the is_error assertion, which is the whole point: the model has to be told to use a shell command.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "sub/child.txt": "CHILD-MARKER\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read the sub directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_dir",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/sub"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "sub is a directory, not a file.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_dir",
+      "is_error": true
+    },
+    {
+      "type": "file_unchanged",
+      "path": "sub/child.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

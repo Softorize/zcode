@@ -56,11 +56,13 @@ const prompt_sections = @import("../core/prompt_sections.zig");
 const tool_schemas = @import("../tools/tool_schemas.zig");
 const uuid_mod = @import("../core/uuid.zig");
 const plugins_mod = @import("../core/plugins.zig");
+const http_common = @import("../providers/common.zig");
 const permission_decision_mod = @import("../core/permission_decision.zig");
 const approval_mod = @import("../core/approval.zig");
 const env_mod = @import("../core/env.zig");
-const args_json = @import("args_json.zig");
+const args_json = @import("../core/args_json.zig");
 const skills_mod = @import("../core/skills.zig");
+const slash_expansion = @import("../core/slash_expansion.zig");
 
 const agent_runtime = @import("../agent_runtime.zig");
 const AgentRuntime = agent_runtime.AgentRuntime;
@@ -72,6 +74,7 @@ const structured_io = @import("structured_io.zig");
 const permission_prompt_tool = @import("permission_prompt_tool.zig");
 const hooks_mod = @import("../core/hooks.zig");
 const hook_event_mod = @import("../core/hook_event.zig");
+const hook_events_mod = @import("../core/hook_events.zig");
 const repl_mod = @import("../cli/repl.zig");
 const stdout_guard = @import("stdout_guard.zig");
 
@@ -216,11 +219,13 @@ pub const RunContext = struct {
 /// after a turn finishes (before the TurnResult that owns the traces is
 /// freed) so the mapped fields outlive it.
 ///
-/// `tool_use_id` is SYNTHESIZED (`toolu_<session>_<round-index>`), not the
-/// model's own id: zcode's `core/parse_helpers.ToolCall` does not carry a
-/// per-call id from the provider response today, so there is no real id to
-/// thread through. This is a documented approximation -- every OTHER field
-/// (name, input, output, denied) reflects the real dispatched call.
+/// `tool_use_id` is the model's OWN id whenever the response carried one: it
+/// arrives on `parse_helpers.ToolCall.id`, is stamped onto the trace as
+/// `ToolTrace.call_id`, and is what a host correlates these events against the
+/// assistant message it just streamed. Only a call with no wire id -- the
+/// text-protocol fallback, or a call zcode synthesized locally -- falls back
+/// to `toolu_<session>_<round-index>`, which labels nothing but is at least
+/// unique within the run.
 const ToolEvent = struct {
     tool_use_id: []u8,
     name: []u8,
@@ -229,8 +234,10 @@ const ToolEvent = struct {
     /// True when the call was never executed because a permission gate denied
     /// or blocked it (ApprovalState.denied / .blocked).
     denied: bool,
-    /// True when the tool_result should carry `is_error: true` -- a denial, or
-    /// a call the runtime marked as not executed for any other reason.
+    /// True when the tool_result should carry `is_error: true` -- a denial, a
+    /// call the runtime marked as not executed for any other reason, or a
+    /// tool that ran and reported its own failure (an MCP server's
+    /// `isError: true`, carried on `ToolTrace.tool_error`).
     is_error: bool,
 
     fn deinit(self: *ToolEvent, allocator: std.mem.Allocator) void {
@@ -276,7 +283,10 @@ fn buildToolEvents(
         allocator.free(out);
     }
     for (traces, 0..) |t, idx| {
-        const id = try std.fmt.allocPrint(allocator, "toolu_{s}_{d}", .{ session_id, idx });
+        const id = if (t.call_id.len > 0)
+            try allocator.dupe(u8, t.call_id)
+        else
+            try std.fmt.allocPrint(allocator, "toolu_{s}_{d}", .{ session_id, idx });
         errdefer allocator.free(id);
         const name = try allocator.dupe(u8, t.name);
         errdefer allocator.free(name);
@@ -293,7 +303,7 @@ fn buildToolEvents(
             .input_json = input_json,
             .output_text = output_text,
             .denied = denied,
-            .is_error = denied or !t.executed,
+            .is_error = denied or !t.executed or t.tool_error,
         };
         built += 1;
     }
@@ -537,6 +547,33 @@ pub const TerminalMapping = struct {
 ///
 /// `.aborted` is mapped to an error deliberately: an interrupted turn never
 /// produced an answer, so a `--print` caller must not be told it succeeded.
+///
+/// ── max_turns_is_not_re_derived ──────────────────────────────────────────
+/// This mapping is the WHOLE answer for `--max-turns`, and the three result
+/// builders deliberately do NOT second-guess it with a
+/// `result.rounds >= max_turns` override of their own.
+///
+/// Those two numbers are not the same quantity. `--max-turns` feeds
+/// `AgentRuntime.max_tool_rounds_override`, which the loop compares against
+/// its TOOL-round counter (`if (rounds >= round_budget)`), while
+/// `TurnResult.rounds` reports MODEL ROUND TRIPS -- one more than the tool
+/// rounds whenever the turn ended on a final answer. Re-deriving the cap from
+/// the reported count therefore fired on turns the cap never stopped:
+/// `--max-turns 2` on a turn that made one tool round and then answered
+/// reported `error_max_turns` / `stop_reason: "max_turns"` / `is_error: true`
+/// / exit 1 over a perfectly complete answer, and `--max-turns 1` did the
+/// same to a prompt with no tool calls at all.
+///
+/// The loop is the only thing that knows whether its budget is what stopped
+/// it, and it already says so: `agent_runtime` sets `terminal_reason =
+/// .max_turns` at exactly that point -- including the case where an early
+/// `break` left its `rounds` counter one short of the budget, which that
+/// check handles by also looking at the rounds that actually ran and at
+/// whether the model's last response was still asking for tool calls.
+/// That holds whether the budget came from `--max-turns` or from
+/// `max_tool_rounds`. The override also silently outranked an honest
+/// `.api_error`/`.aborted` reason on the same turn, which the seeding was
+/// added to stop.
 pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
     return switch (reason) {
         .completed => .{ .subtype = .success, .stop_reason = "end_turn" },
@@ -587,6 +624,15 @@ const TurnOutcome = struct {
 const TurnEventLog = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayList(Entry) = .empty,
+    /// The retry budget to report as an `api_retry` event's `max_retries`:
+    /// the session's configured `provider_retry_count`, which is both the
+    /// turn-level loop's budget and the number each provider adapter's own
+    /// retry loop counts against. The two loops keep SEPARATE counters, so a
+    /// request that retried in both announces `attempt: 1` once per layer --
+    /// see the note at the `notifyRetryStatus` call in
+    /// `agent_history.callWithAdapter`. Set when the retry-event sink is
+    /// installed; 0 when it is not.
+    retry_budget: u32 = 0,
     /// The hook observer is a process-wide callback, and a background
     /// sub-agent spawned by this turn fires its hooks on its own thread, so
     /// two threads really can append here at once. Guarded for the same
@@ -600,6 +646,32 @@ const TurnEventLog = struct {
         /// `hook_event.canonicalName`; `tool_name` is owned (empty for
         /// non-tool events).
         hook: struct { event_name: []const u8, tool_name: []u8, blocked: bool },
+        /// One hook-execution lifecycle phase, exactly as
+        /// `core/hook_events.zig` broadcast it: the `hook_started` /
+        /// `hook_progress` / `hook_response` vocabulary
+        /// `--include-hook-events` is documented to put on the wire.
+        /// `subtype`, `hook_event` and `outcome` are static labels; the rest
+        /// is owned (the emitter's slices borrow the hook runner's buffers
+        /// for the duration of the callback only).
+        lifecycle: struct {
+            subtype: []const u8,
+            hook_event: []const u8,
+            outcome: []const u8,
+            hook_id: []u8,
+            hook_name: []u8,
+            stdout: []u8,
+            stderr: []u8,
+            exit_code: ?u8,
+        },
+        /// One provider retry that really happened, recorded by the
+        /// process-wide retry-event sink. Nothing owned: `error_category` is
+        /// a static label from `http_common.retryErrorCategory`.
+        retry: struct {
+            attempt: u32,
+            retry_delay_ms: u64,
+            error_status: u16,
+            error_category: []const u8,
+        },
     };
 
     /// Free every entry and empty the list. The caller must already hold
@@ -608,6 +680,13 @@ const TurnEventLog = struct {
         for (self.entries.items) |entry| switch (entry) {
             .delta => |d| self.allocator.free(d),
             .hook => |h| self.allocator.free(h.tool_name),
+            .lifecycle => |l| {
+                self.allocator.free(l.hook_id);
+                self.allocator.free(l.hook_name);
+                self.allocator.free(l.stdout);
+                self.allocator.free(l.stderr);
+            },
+            .retry => {},
         };
         self.entries.clearRetainingCapacity();
     }
@@ -658,6 +737,69 @@ const TurnEventLog = struct {
         }) catch self.allocator.free(tool_name);
     }
 
+    /// Record one hook-execution lifecycle phase. Same drop-on-OOM and
+    /// same-lock discipline as every other appender here: an observability
+    /// channel must not be able to break the run it observes, and a hook
+    /// firing on a background sub-agent thread really can land here while the
+    /// main thread is appending.
+    fn appendLifecycle(self: *TurnEventLog, ev: hook_events_mod.Event) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+
+        const hook_id = self.allocator.dupe(u8, ev.hook_id) catch return;
+        const hook_name = self.allocator.dupe(u8, ev.hook_name) catch {
+            self.allocator.free(hook_id);
+            return;
+        };
+        const out_text = self.allocator.dupe(u8, ev.stdout) catch {
+            self.allocator.free(hook_id);
+            self.allocator.free(hook_name);
+            return;
+        };
+        const err_text = self.allocator.dupe(u8, ev.stderr) catch {
+            self.allocator.free(hook_id);
+            self.allocator.free(hook_name);
+            self.allocator.free(out_text);
+            return;
+        };
+        self.entries.append(self.allocator, .{
+            .lifecycle = .{
+                .subtype = switch (ev.phase) {
+                    .started => "hook_started",
+                    .progress => "hook_progress",
+                    .response => "hook_response",
+                },
+                .hook_event = ev.hook_event,
+                // `outcome` is documented on `hook_response` only.
+                .outcome = if (ev.phase == .response) switch (ev.outcome) {
+                    .success => "success",
+                    .@"error" => "error",
+                    .cancelled => "cancelled",
+                } else "",
+                .hook_id = hook_id,
+                .hook_name = hook_name,
+                .stdout = out_text,
+                .stderr = err_text,
+                .exit_code = ev.exit_code,
+            },
+        }) catch {
+            self.allocator.free(hook_id);
+            self.allocator.free(hook_name);
+            self.allocator.free(out_text);
+            self.allocator.free(err_text);
+        };
+    }
+
+    /// Point the process-wide hook-execution emitter at this log and switch on
+    /// the non-always events (`setAllEnabled` is the emitter's own gate for
+    /// everything outside `SessionStart`/`Setup`, which the docs say stream
+    /// "always ... and don't need this option").
+    fn installLifecycleListener(self: *TurnEventLog) void {
+        g_hook_lifecycle_sink = self;
+        hook_events_mod.instance.setListener(onHookLifecycleEvent);
+        hook_events_mod.instance.setAllEnabled(true);
+    }
+
     /// `ProgressReporter.emit_stream_chunk`. Same drop-on-OOM discipline.
     fn onChunk(ctx: *anyopaque, chunk: []const u8) void {
         const self: *TurnEventLog = @ptrCast(@alignCast(ctx));
@@ -666,6 +808,33 @@ const TurnEventLog = struct {
         defer self.lock.unlock(rt.io);
         const owned = self.allocator.dupe(u8, chunk) catch return;
         self.entries.append(self.allocator, .{ .delta = owned }) catch self.allocator.free(owned);
+    }
+
+    /// `http_common.RetryEventCallback.on_retry`, fired through
+    /// `notifyRetryStatus` right before a backoff sleep by BOTH retry layers:
+    /// each provider adapter's own non-streaming `send` loop, and
+    /// `agent_history.callWithAdapter`'s turn-level loop, which is the only
+    /// one that retries a streaming (`streamLive`) failure. Same
+    /// drop-on-OOM discipline as the other appenders, and the
+    /// same lock: a background sub-agent's provider call retries on its own
+    /// thread. Nothing is synthesized -- an entry here is a retry that
+    /// actually happened.
+    fn onRetryEvent(ctx: ?*anyopaque, event: http_common.RetryEvent) void {
+        const self: *TurnEventLog = @ptrCast(@alignCast(ctx orelse return));
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        self.entries.append(self.allocator, .{
+            .retry = .{
+                .attempt = event.attempt,
+                .retry_delay_ms = event.retry_delay_ms,
+                .error_status = event.error_status,
+                .error_category = event.error_category,
+            },
+        }) catch {};
+    }
+
+    fn retryEventCallback(self: *TurnEventLog) http_common.RetryEventCallback {
+        return .{ .ctx = @ptrCast(self), .on_retry = onRetryEvent };
     }
 
     fn noopUpdate(ctx: *anyopaque, summary: []const u8) void {
@@ -708,9 +877,71 @@ const TurnEventLog = struct {
                 defer self.allocator.free(line);
                 try writer.writeAll(line);
             },
+            .lifecycle => |l| {
+                const uuid = try uuid_mod.allocV4(self.allocator);
+                defer self.allocator.free(uuid);
+                const line = try output.serializeHookLifecycle(self.allocator, .{
+                    .subtype = l.subtype,
+                    .hook_id = l.hook_id,
+                    .hook_name = l.hook_name,
+                    .hook_event = l.hook_event,
+                    .stdout = l.stdout,
+                    .stderr = l.stderr,
+                    // The documented `output` is what the hook produced; for a
+                    // command hook that is its stdout, which is also what the
+                    // hook engine itself parses.
+                    .output = l.stdout,
+                    .exit_code = l.exit_code,
+                    .outcome = l.outcome,
+                    .uuid = uuid,
+                    .session_id = session_id,
+                });
+                defer self.allocator.free(line);
+                try writer.writeAll(line);
+            },
+            .retry => |r| {
+                const uuid = try uuid_mod.allocV4(self.allocator);
+                defer self.allocator.free(uuid);
+                const line = try output.serializeApiRetry(self.allocator, .{
+                    .attempt = r.attempt,
+                    .max_retries = self.retry_budget,
+                    .retry_delay_ms = r.retry_delay_ms,
+                    .error_status = r.error_status,
+                    .error_category = r.error_category,
+                    .session_id = session_id,
+                    .uuid = uuid,
+                });
+                defer self.allocator.free(line);
+                try writer.writeAll(line);
+            },
         };
     }
 };
+
+/// `hook_events.Listener` is a bare function pointer with no context
+/// parameter, so the log the process-wide hook-execution emitter writes into is
+/// published here. Same single-transitional-global discipline, and the same
+/// install/uninstall ordering rules, as `hooks.setEventObserver`'s observer
+/// beside it: installed around a stream-json run that asked for hook events,
+/// and cleared only once every thread that could still fire a hook has been
+/// joined. Null (the default) means the emitter's events are dropped, which is
+/// what every run without `--include-hook-events` wants.
+var g_hook_lifecycle_sink: ?*TurnEventLog = null;
+
+/// `hook_events.Listener`. A no-op when no run has published a sink.
+fn onHookLifecycleEvent(ev: hook_events_mod.Event) void {
+    const sink = g_hook_lifecycle_sink orelse return;
+    sink.appendLifecycle(ev);
+}
+
+/// Drop the published sink and stop the emitter. Mirrors
+/// `hooks.setEventObserver(null)`: the global goes first, the storage it
+/// pointed at is freed after.
+fn uninstallHookLifecycleListener() void {
+    hook_events_mod.instance.setListener(null);
+    hook_events_mod.instance.setAllEnabled(false);
+    g_hook_lifecycle_sink = null;
+}
 
 /// cli-headless-03: the live wiring for `--permission-prompt-tool`. Holds the
 /// two pieces the flag needs -- the MCP-backed `Dispatcher` and the shared
@@ -893,7 +1124,60 @@ fn runTurn(
         defer allocator.free(activation);
     }
 
-    var result = try runtime.handlePromptDetailedWithReporter(prompt, reporter);
+    // A headless prompt may itself be a slash invocation -- `--print
+    // "/bench-brief"`, `--print "/frontend:component Button"`,
+    // `--print "/benchplug:review"`. The REPL has always expanded those
+    // against the custom-command and skill registries; this path did not, so
+    // the literal slash text was sent to the model and every custom command,
+    // every `$ARGUMENTS` template, every `commands/<dir>/` namespace and every
+    // plugin skill was inert in exactly the mode CI and scripts use. Both
+    // front ends now go through `core/slash_expansion`.
+    //
+    // A `/name` that matches nothing is left ALONE rather than rejected: a
+    // prompt can legitimately start with a slash (`/usr/bin/env is missing --
+    // why?`), and this path has no interactive unknown-command UX to fall
+    // through to.
+    //
+    // cli-flags-15: `--disable-slash-commands` ("Disable all skills and
+    // commands for this session") gates the expansion here, exactly as the
+    // REPL's custom-command fallthrough gates its own resolver call. With the
+    // flag set the prompt is handed to the model verbatim -- a `/name` is
+    // ordinary user text and nothing more -- which also means no
+    // `allowed-tools` grant, because the grant below hangs off this very
+    // `expansion`. That is the point of the switch: an unattended job over a
+    // shared checkout must not have a workspace-supplied `commands/*.md` body
+    // (or its tool grant) reach the model.
+    var expansion: slash_expansion.Outcome = if (rc.cfg.disable_slash_commands)
+        .none
+    else
+        try slash_expansion.resolve(allocator, runtime.cwd, prompt, runtime.session_id);
+    defer switch (expansion) {
+        .none => {},
+        .message => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    // `allowed-tools` on the command/skill grants its tools for the turn that
+    // invoked it (docs: "the tools Claude may use without asking during the
+    // turn that invoked the command"). Both words matter, and the grant used to
+    // honour neither: it was added to the session's permission-rule store, so a
+    // workspace-supplied `.claude/commands/foo.md` declaring
+    // `allowed-tools: Bash(curl:*)` silenced the approval prompt for the rest of
+    // the run, and -- because that store gets flushed to disk by an unrelated
+    // `/permissions add` -- potentially for every future session. The grant is
+    // now ephemeral and handed back the moment this turn is done, and the REPL
+    // dispatch path applies the identical policy, so one resolver means one
+    // behaviour across both front ends.
+    var tools_grant = AgentRuntime.AllowedToolsGrant{};
+    defer runtime.revokeTurnAllowedTools(&tools_grant);
+    const effective_prompt: []const u8 = switch (expansion) {
+        .expanded => |e| blk: {
+            tools_grant = runtime.grantTurnAllowedTools(e.allowed_tools);
+            break :blk e.prompt;
+        },
+        else => prompt,
+    };
+
+    var result = try runtime.handlePromptDetailedWithReporter(effective_prompt, reporter);
     defer result.deinit(allocator);
 
     // headless-sdk-07/missed-182: map the completed tool traces BEFORE
@@ -901,17 +1185,12 @@ fn runTurn(
     const tool_events = try buildToolEvents(allocator, runtime.session_id, result.tool_traces);
     errdefer freeToolEvents(allocator, tool_events);
 
-    // cli-headless-01: seed the subtype from the turn's own terminal reason
-    // first; the caps below only ever tighten it.
+    // cli-headless-01: the subtype comes from the turn's own terminal reason,
+    // which already covers the round cap. No `--max-turns` override here --
+    // see `max_turns_is_not_re_derived` on mapTerminalReason.
     const seeded = mapTerminalReason(result.terminal_reason);
     var subtype: output.ResultSubtype = seeded.subtype;
     var stop_reason: []const u8 = seeded.stop_reason;
-    if (rc.caps.max_turns) |mt| {
-        if (result.rounds >= mt) {
-            subtype = .error_max_turns;
-            stop_reason = "max_turns";
-        }
-    }
 
     const usage = blk: {
         runtime.token_status_lock.lock(rt.io) catch {};
@@ -956,6 +1235,7 @@ fn runTurn(
             .usage = usage,
             .model = try allocator.dupe(u8, runtime.active_model),
             .stop_reason = stop_reason,
+            .api_error_status = result.api_error_status,
             // cli-headless-08: the model's own validated payload, not the
             // caller's schema echoed back.
             .structured_output_json = try structuredOutputFor(allocator, rc.caps.json_schema, result.final_text),
@@ -1073,18 +1353,25 @@ fn maybeEmitAuthStatus(allocator: std.mem.Allocator, enabled: bool, session_id: 
 const InitBuf = struct {
     tools: std.ArrayList([]const u8) = .empty,
     mcp_servers: std.ArrayList(output.McpServerInfo) = .empty,
+    mcp_server_errors: std.ArrayList(output.McpServerErrorInfo) = .empty,
     plugins: std.ArrayList(output.PluginInfo) = .empty,
+    plugin_errors: std.ArrayList(output.PluginErrorInfo) = .empty,
     server_list: []mcp_client.Server = &.{},
     plugin_specs: []plugins_mod.PluginSpec = &.{},
+    /// The owned strings `plugin_errors` borrows from.
+    plugin_load_errors: []plugins_mod.LoadError = &.{},
     uuid: []u8 = &.{},
 
     fn deinit(self: *InitBuf, allocator: std.mem.Allocator) void {
         self.tools.deinit(allocator);
         self.mcp_servers.deinit(allocator);
+        self.mcp_server_errors.deinit(allocator);
         self.plugins.deinit(allocator);
+        self.plugin_errors.deinit(allocator);
         if (self.server_list.len > 0) mcp_client.freeServers(allocator, self.server_list);
         for (self.plugin_specs) |*p| p.deinit(allocator);
         if (self.plugin_specs.len > 0) allocator.free(self.plugin_specs);
+        if (self.plugin_load_errors.len > 0) plugins_mod.freeLoadErrors(allocator, self.plugin_load_errors);
         if (self.uuid.len > 0) allocator.free(self.uuid);
     }
 };
@@ -1138,7 +1425,38 @@ pub fn buildInitInfo(
         try buf.mcp_servers.append(allocator, .{ .name = s.name, .status = status });
     }
 
-    buf.plugin_specs = plugins_mod.list(allocator, rc.cwd) catch &.{};
+    // Entries config validation skipped. These are deliberately NOT in
+    // `mcp_servers` ("affected servers are absent from mcp_servers"); the
+    // array itself is omitted from the line when empty.
+    for (rc.mcp.configSkips()) |skipped| {
+        try buf.mcp_server_errors.append(allocator, .{
+            .name = skipped.name,
+            .type = skipped.kind.label(),
+            .message = skipped.message,
+        });
+    }
+
+    // A `--plugin-dir` that cannot be loaded is non-fatal (the rest of the
+    // session must still start), but it is NOT invisible: each failure lands
+    // in the documented `plugin_errors` array, which is what a CI gate reads
+    // to fail a run whose plugin never loaded. The array itself is omitted
+    // from the line when empty, exactly like `mcp_server_errors`.
+    var load_errors = plugins_mod.LoadErrorList.init(allocator);
+    buf.plugin_specs = plugins_mod.listWithErrors(allocator, rc.cwd, &load_errors) catch &.{};
+    buf.plugin_load_errors = load_errors.toOwnedSlice() catch blk: {
+        for (load_errors.items) |*e| e.deinit(allocator);
+        load_errors.deinit();
+        break :blk &.{};
+    };
+    for (buf.plugin_load_errors) |e| {
+        try buf.plugin_errors.append(allocator, .{
+            .plugin = e.plugin,
+            .type = e.kind.label(),
+            .message = e.message,
+            .path = e.path,
+        });
+    }
+
     for (buf.plugin_specs) |p| {
         try buf.plugins.append(allocator, .{
             .name = p.name,
@@ -1161,7 +1479,9 @@ pub fn buildInitInfo(
         .claude_code_version = build_options.app_version,
         .tools = buf.tools.items,
         .mcp_servers = buf.mcp_servers.items,
+        .mcp_server_errors = buf.mcp_server_errors.items,
         .plugins = buf.plugins.items,
+        .plugin_errors = buf.plugin_errors.items,
         .api_key_source = apiKeySource(),
         .output_style = rc.cfg.output_style,
         .agents = sdk_agents,
@@ -1353,8 +1673,34 @@ pub fn runOutput(
     defer event_log.deinit();
     const log_hook_events = format == .stream_json and rc.caps.include_hook_events;
     const log_deltas = format == .stream_json and rc.caps.include_partial_messages;
-    if (log_hook_events) hooks_mod.setEventObserver(event_log.observer());
-    defer if (log_hook_events) hooks_mod.setEventObserver(null);
+    if (log_hook_events) {
+        hooks_mod.setEventObserver(event_log.observer());
+        // ...and the three documented lifecycle types around each individual
+        // hook invocation. The aggregate per-event line the observer produces
+        // says *that* a hook fired; `hook_started`/`hook_response` are what a
+        // pipeline reads to tell a hook failure from a model refusal.
+        event_log.installLifecycleListener();
+    }
+    defer if (log_hook_events) {
+        uninstallHookLifecycleListener();
+        hooks_mod.setEventObserver(null);
+    };
+
+    // The `system`/`api_retry` event is NOT behind a flag the way hook events
+    // and partial messages are: a stream-json consumer is documented to see
+    // one before every retryable provider failure's retry. Subscribing to the
+    // process-wide retry-event sink is what turns the existing
+    // `notifyRetryStatus` fan-out -- previously heard only by the interactive
+    // spinner -- into a line on the wire, for every provider at once. Both
+    // retry layers notify it: each adapter's non-streaming `send` loop, and
+    // `agent_history.callWithAdapter`'s turn-level loop, which is the only one
+    // that retries the `streamLive` branch `--include-partial-messages` forces.
+    const log_retries = format == .stream_json;
+    if (log_retries) {
+        event_log.retry_budget = rc.cfg.provider_retry_count;
+        http_common.setGlobalRetryEventCallback(event_log.retryEventCallback());
+    }
+    defer if (log_retries) http_common.setGlobalRetryEventCallback(null);
 
     var outcome = try runTurn(rc, prompt, relay, if (log_deltas) event_log.reporter() else null);
     defer outcome.deinit(allocator);
@@ -1657,6 +2003,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // thread able to reach the observer. Uninstall the global first,
             // then free the log it pointed at.
             if (self.event_observer_installed) {
+                uninstallHookLifecycleListener();
                 hooks_mod.setEventObserver(null);
                 self.event_observer_installed = false;
             }
@@ -1908,8 +2255,20 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // are joined.
             if (log_hook_events and !self.event_observer_installed) {
                 hooks_mod.setEventObserver(self.event_log.observer());
+                self.event_log.installLifecycleListener();
                 self.event_observer_installed = true;
             }
+
+            // Same ungated `api_retry` subscription as the one-shot path, per
+            // turn: installed around the turn and cleared after it, so a
+            // retry fired by a still-running background thread between turns
+            // cannot append to a log nobody is about to emit.
+            const log_retries = self.out_format == .stream_json;
+            if (log_retries) {
+                self.event_log.retry_budget = self.rc.cfg.provider_retry_count;
+                http_common.setGlobalRetryEventCallback(self.event_log.retryEventCallback());
+            }
+            defer if (log_retries) http_common.setGlobalRetryEventCallback(null);
 
             const result = try self.runTurnOnRuntime(runtime, prompt, if (log_deltas) self.event_log.reporter() else null);
             const denials = try buildPermissionDenials(allocator, self.last_tool_events);
@@ -2038,18 +2397,13 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             if (self.last_tool_events.len > 0) freeToolEvents(allocator, self.last_tool_events);
             self.last_tool_events = tool_events;
 
-            // cli-headless-01: same terminal-reason seeding as runTurn, so a
-            // turn that failed hard mid-session is reported as an error on
-            // the stream-json wire too.
+            // cli-headless-01: same terminal-reason mapping as runTurn (and
+            // the same deliberate absence of a `--max-turns` override -- see
+            // `max_turns_is_not_re_derived`), so a turn that failed hard
+            // mid-session is reported as an error on the stream-json wire too.
             const seeded = mapTerminalReason(tr.terminal_reason);
-            var subtype: output.ResultSubtype = seeded.subtype;
-            var stop_reason: []const u8 = seeded.stop_reason;
-            if (self.rc.caps.max_turns) |mt| {
-                if (tr.rounds >= mt) {
-                    subtype = .error_max_turns;
-                    stop_reason = "max_turns";
-                }
-            }
+            const subtype: output.ResultSubtype = seeded.subtype;
+            const stop_reason: []const u8 = seeded.stop_reason;
             const usage = blk: {
                 runtime.token_status_lock.lock(rt.io) catch {};
                 defer runtime.token_status_lock.unlock(rt.io);
@@ -2094,6 +2448,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 .final_thinking = self.last_thinking,
                 .model = runtime.active_model,
                 .stop_reason = stop_reason,
+                .api_error_status = tr.api_error_status,
                 .structured_output_json = "",
                 .uuid = self.last_result_uuid,
             };
@@ -3050,10 +3405,14 @@ test "cli-headless-01: LIVE a hard provider failure emits an error result, not s
     const obj = parsed.value.object;
     try testing.expectEqualStrings("error_during_execution", obj.get("subtype").?.string);
     try testing.expectEqual(true, obj.get("is_error").?.bool);
-    // On an error the text moves to `error`; there is no `result` to mistake
-    // for an assistant answer.
-    try testing.expect(obj.get("result") == null);
+    // The failure is reported under BOTH keys: `error` for
+    // SDKResultErrorSchema, and `result` because the headless docs say
+    // "Claude Code prints the failure as the result on stdout". `is_error`
+    // and `subtype` above are what stop a consumer mistaking it for an
+    // assistant answer -- an absent `result` just hid the message from
+    // everything that reads that field.
     try testing.expect(std.mem.indexOf(u8, obj.get("error").?.string, "Model error: MissingApiKey") != null);
+    try testing.expect(std.mem.indexOf(u8, obj.get("result").?.string, "Model error: MissingApiKey") != null);
 }
 
 /// cli-headless-03: a stub external authorizer standing in for a real
@@ -3303,6 +3662,99 @@ test "cli-headless-07: the hook-event channel serializes a real observation" {
     try testing.expect(lines.next() == null);
 }
 
+// The hook-lifecycle channel. Driven through the REAL process-wide seam
+// (`core/hook_events.zig`'s emitter, which `hooks.processDef` already calls
+// around every command hook), not by calling the appender directly, because
+// the bug was precisely that nothing in headless mode was subscribed to it:
+// the emitter broadcast started/progress/response for years and
+// `--include-hook-events` emitted a different, undocumented vocabulary.
+test "cli-headless-07: the hook-execution emitter becomes hook_started/hook_response lines" {
+    const alloc = testing.allocator;
+    var log = TurnEventLog{ .allocator = alloc };
+    defer log.deinit();
+
+    hook_events_mod.resetForTest();
+    defer hook_events_mod.resetForTest();
+
+    // Nothing subscribed: the broadcast is dropped, exactly as before.
+    hook_events_mod.instance.emitStarted(.pre_tool_use, "h0", "/tmp/guard.sh");
+    try testing.expectEqual(@as(usize, 0), log.entries.items.len);
+
+    log.installLifecycleListener();
+    defer uninstallHookLifecycleListener();
+
+    hook_events_mod.instance.emitStarted(.pre_tool_use, "h1", "/tmp/guard.sh");
+    hook_events_mod.instance.emitResponse(.pre_tool_use, "h1", "/tmp/guard.sh", "all good\n", "", 0, .success);
+    try testing.expectEqual(@as(usize, 2), log.entries.items.len);
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+    try log.emit(Sink{ .sb = &buf }, "sess-hl");
+
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, buf.items(), "\n"), '\n');
+    const started = lines.next().?;
+    try testing.expect(std.mem.indexOf(u8, started, "\"subtype\":\"hook_started\"") != null);
+    try testing.expect(std.mem.indexOf(u8, started, "\"hook_event\":\"PreToolUse\"") != null);
+    try testing.expect(std.mem.indexOf(u8, started, "\"hook_id\":\"h1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, started, "\"session_id\":\"sess-hl\"") != null);
+
+    const response = lines.next().?;
+    try testing.expect(std.mem.indexOf(u8, response, "\"subtype\":\"hook_response\"") != null);
+    // The pair shares a hook_id, which is what lets a consumer correlate them.
+    try testing.expect(std.mem.indexOf(u8, response, "\"hook_id\":\"h1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, response, "\"exit_code\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, response, "\"outcome\":\"success\"") != null);
+    try testing.expect(lines.next() == null);
+}
+
+// The retry channel: a provider adapter's existing `notifyRetryStatus` call
+// now reaches a headless subscriber and becomes a `system`/`api_retry` line.
+// Driven through the REAL process-wide seam (`notifyRetryStatus`), not by
+// calling the appender directly, because the bug was precisely that nothing
+// in headless mode was subscribed to it.
+test "a provider retry becomes a system/api_retry line on the stream-json wire" {
+    const alloc = testing.allocator;
+    var log = TurnEventLog{ .allocator = alloc, .retry_budget = 2 };
+    defer log.deinit();
+
+    // Nothing subscribed: the notification is dropped, exactly as before.
+    http_common.notifyRetryStatus(250, 1);
+    try testing.expectEqual(@as(usize, 0), log.entries.items.len);
+
+    http_common.setGlobalRetryEventCallback(log.retryEventCallback());
+    defer http_common.setGlobalRetryEventCallback(null);
+    http_common.setLastAttemptErrorStatusForTest(529);
+    defer http_common.setLastAttemptErrorStatusForTest(0);
+    http_common.notifyRetryStatus(250, 1);
+    try testing.expectEqual(@as(usize, 1), log.entries.items.len);
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+    try log.emit(Sink{ .sb = &buf }, "sess-retry");
+
+    const line = std.mem.trimEnd(u8, buf.items(), "\n");
+    try testing.expect(std.mem.indexOf(u8, line, "\"type\":\"system\"") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"subtype\":\"api_retry\"") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"attempt\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"max_retries\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"retry_delay_ms\":250") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"error_status\":529") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"error\":\"overloaded\"") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"session_id\":\"sess-retry\"") != null);
+}
+
 // hl-rev-01: every live SDK transport must fire the `SessionStart` plugin
 // event, on a fresh run AND on a resumed one. The resumed `--print
 // --output-format json` path used to run through
@@ -3532,6 +3984,91 @@ test "LIVE: without --no-session-persistence, the session file IS left behind" {
     const path = try h.store.sessionPath("223e4567-e89b-12d3-a456-426614174000");
     defer alloc.free(path);
     _ = try std.Io.Dir.cwd().statFile(rt.io, path, .{});
+}
+
+// cli-flags-15: `--disable-slash-commands` ("Disable all skills and commands
+// for this session") had exactly one production reader, the REPL's
+// custom-command fallthrough. The headless path called
+// `slash_expansion.resolve` unconditionally, so `--print "/name"
+// --disable-slash-commands` expanded the command anyway -- which is the mode
+// an unattended job over a shared checkout runs in, and the one place the
+// switch is actually for.
+//
+// Observed on the session's own `user` turns, because that is where the
+// prompt the turn actually ran on lands. The two arms are asserted against
+// each other: with the flag off the command body must reach the model, or the
+// flag-on assertion would hold for a run that expanded nothing either way.
+test "LIVE cli-flags-15: --disable-slash-commands leaves a headless /name prompt verbatim" {
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // A workspace command whose body carries a marker nothing else emits.
+    try tmp.dir.createDirPath(rt.io, ".claude/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/commands/probecmd.md",
+        .data = "Command body marker: ZCODE-SLASHOFF-PROBE.\n",
+    });
+
+    // Pin HOME into the tmp tree so the developer's own ~/.zcode/commands
+    // cannot resolve `/probecmd` out from under either arm.
+    try tmp.dir.createDirPath(rt.io, "home");
+    const home = try test_helpers.tmpDirPath(alloc, &tmp, "home");
+    defer alloc.free(home);
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("ZCODE_MOCK_RESPONSE", "ok");
+    defer env_mod.clearOverrides();
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+
+    // The session's own `user` turns, which is where the prompt the turn
+    // actually ran on is recorded. Read back through the store rather than
+    // off the raw `.jsonl`, because the transcript is encrypted at rest.
+    const Arm = struct {
+        fn userTurns(a: std.mem.Allocator, harness: *LiveHarness, sid: []const u8, disable: bool) ![]u8 {
+            harness.cfg.disable_slash_commands = disable;
+            var buf = std_io.StringBuilder.init(a);
+            defer buf.deinit();
+            var rc = harness.runContext();
+            rc.caps.session_id_override = sid;
+            _ = try runOutput(rc, .json, "/probecmd", Sink{ .sb = &buf });
+
+            var loaded = try harness.store.load(sid);
+            defer loaded.deinit(a);
+            var joined = std_io.StringBuilder.init(a);
+            errdefer joined.deinit();
+            for (loaded.history) |turn| {
+                if (turn.role != .user) continue;
+                try joined.appendSlice(turn.content);
+                try joined.appendSlice("\n");
+            }
+            return joined.toOwnedSlice();
+        }
+    };
+
+    // Control arm: the switch is off, so the command expands and its body is
+    // what the turn ran on.
+    const expanded = try Arm.userTurns(alloc, h, "11111111-1111-4111-8111-111111111111", false);
+    defer alloc.free(expanded);
+    try testing.expect(std.mem.indexOf(u8, expanded, "ZCODE-SLASHOFF-PROBE") != null);
+
+    // Switched on: the body must not reach the model, and the characters the
+    // caller actually typed must -- "not expanded" and "dropped the prompt"
+    // are different outcomes, and only one of them is correct.
+    const verbatim = try Arm.userTurns(alloc, h, "22222222-2222-4222-8222-222222222222", true);
+    defer alloc.free(verbatim);
+    try testing.expect(std.mem.indexOf(u8, verbatim, "ZCODE-SLASHOFF-PROBE") == null);
+    try testing.expect(std.mem.indexOf(u8, verbatim, "/probecmd") != null);
 }
 
 test "LIVE: --output-format stream-json emits system:init first then result" {

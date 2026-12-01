@@ -1,0 +1,74 @@
+{
+  "id": "stop-hook-block-cap-ends-the-turn-anyway",
+  "category": "hooks",
+  "title": "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP bounds how often a Stop hook may block the turn",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: CLAUDE_CODE_STOP_HOOK_BLOCK_CAP -- 'Maximum number of consecutive times a Stop or SubagentStop hook may block the turn from ending before Claude Code overrides it and ends the turn anyway (default: 8).' The hook here always blocks, so the cap is the only thing that can end the run: with the cap at 2 the conversation may be continued twice and then has to finish, which bounds the main-loop requests at four counting the first turn and the fallback finish. At the stock default the same hook would buy eight continuations, and with no cap at all the run never ends -- which is why this variable is what stands between a buggy Stop hook and an unbounded bill.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "Stop": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'x' >> \"{WORKDIR}/blocks.log\"\nprintf 'BENCHSTOPCAP keep going\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Answer in one word.",
+    "env": {
+      "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP": "2"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Yes.",
+        "stop_reason": "end_turn"
+      }
+    ],
+    "fallback": {
+      "type": "assistant",
+      "text": "Still yes.",
+      "stop_reason": "end_turn"
+    }
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "blocks.log"
+    },
+    {
+      "type": "request_count",
+      "min": 2,
+      "max": 4
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "id": "stream-json-tool-events",
+  "category": "headless-output",
+  "title": "stream-json surfaces the tool_use and its tool_result as events",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented under 'Follow subagent messages': by default Claude Code emits 'the run's tool_use and tool_result blocks' in the stream. A consumer watching a headless run must therefore see both blocks go by, not just the final text. The ids and the echoed marker are the scenario's own, so nothing model-facing is asserted.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": ["Bash(echo:*)"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Echo the marker and report it."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_stream_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo stream-tool-marker-6F18",
+              "description": "Echo the marker"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Echoed stream-tool-marker-6F18.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "stdout_contains", "value": "\"tool_use\""},
+    {"type": "stdout_contains", "value": "\"tool_result\""},
+    {"type": "stdout_contains", "value": "toolu_stream_1"},
+    {"type": "stdout_contains", "value": "stream-tool-marker-6F18"},
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+    {"type": "json_path", "path": "$.subtype", "equals": "success", "jsonl_line": -1},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_stream_1", "is_error": false, "content_contains": "stream-tool-marker-6F18"},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

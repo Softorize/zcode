@@ -1,0 +1,62 @@
+{
+  "id": "session-id-echoed-in-stream-json-events",
+  "category": "sessions",
+  "title": "Every stream-json event carries the pinned session id",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "headless: the `system/init` event \"reports session metadata\" and is the first event in the stream; the final `result` message holds \"session metadata\". Both carry session_id, and with --session-id pinned both must carry that id.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--session-id",
+      "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "equals": "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "equals": "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13",
+      "jsonl_line": -1
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

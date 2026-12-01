@@ -1,0 +1,52 @@
+{
+  "id": "json-result-envelope-fields",
+  "category": "headless-output",
+  "title": "The --output-format json result envelope carries every documented field",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript",
+  "notes": "SDKResultMessage's success arm is documented field by field: type, subtype, session_id, duration_ms, duration_api_ms, is_error, num_turns, result, total_cost_usd, usage, modelUsage, permission_denials. This scenario asserts the shape (presence and JSON type) of each, never a value a model chose. A CLI that emits only {result, session_id} fails on the rest.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Envelope check reply.",
+        "stop_reason": "end_turn",
+        "usage": {
+          "input_tokens": 410,
+          "output_tokens": 7,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0
+        }
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.type", "equals": "result"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "json_path_type", "path": "$.session_id", "is": "string"},
+    {"type": "json_path_type", "path": "$.result", "is": "string"},
+    {"type": "json_path_type", "path": "$.num_turns", "is": "number"},
+    {"type": "json_path_type", "path": "$.duration_ms", "is": "number"},
+    {"type": "json_path_type", "path": "$.duration_api_ms", "is": "number"},
+    {"type": "json_path_type", "path": "$.total_cost_usd", "is": "number"},
+    {"type": "json_path_type", "path": "$.usage", "is": "object"},
+    {"type": "json_path_type", "path": "$.modelUsage", "is": "object"},
+    {"type": "json_path_type", "path": "$.permission_denials", "is": "array"},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

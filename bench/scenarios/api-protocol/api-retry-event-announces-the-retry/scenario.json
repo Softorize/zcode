@@ -1,0 +1,62 @@
+{
+  "id": "api-retry-event-announces-the-retry",
+  "category": "api-protocol",
+  "title": "A retryable API failure emits a system api_retry event before the retry",
+  "doc_url": "https://code.claude.com/docs/en/headless#handle-api-retries",
+  "notes": "\"When an API request fails with a retryable error, Claude Code emits a system/api_retry event before retrying.\" The mock answers the first main-loop request with 529 and the second with a normal reply, so a conforming CLI emits the event, retries and finishes successfully. The asserted strings are the documented event type and subtype, not prose.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded",
+        "retry_after": "0"
+      },
+      {
+        "type": "assistant",
+        "text": "One short line after the retry.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "stdout_contains",
+      "value": "api_retry"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "request_count",
+      "min": 2,
+      "max": 4
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

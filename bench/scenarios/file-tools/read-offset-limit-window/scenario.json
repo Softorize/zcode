@@ -1,0 +1,100 @@
+{
+  "id": "read-offset-limit-window",
+  "category": "file-tools",
+  "title": "Read with offset and limit returns only that window of lines",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "Derived from 'Read tool behavior': the tool takes a file path and returns the contents with line numbers, and reads a larger file in pages with offset and limit. offset=4, limit=2 must yield lines 4 and 5 and nothing else, so a CLI that ignores either parameter and dumps the whole file fails on the content_not_contains assertions. The markers are the scenario's own strings, so nothing model-facing is asserted. The line-number separator is deliberately NOT asserted: the docs say 'with line numbers' without fixing a format.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "lines.txt": "ALPHA-L01\nALPHA-L02\nALPHA-L03\nALPHA-L04\nALPHA-L05\nALPHA-L06\nALPHA-L07\nALPHA-L08\nALPHA-L09\nALPHA-L10\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Show me lines 4 and 5 of lines.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_window",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/lines.txt",
+              "offset": 4,
+              "limit": 2
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Lines 4 and 5 are ALPHA-L04 and ALPHA-L05.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_window",
+      "is_error": false,
+      "content_contains": "ALPHA-L04"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_window",
+      "content_contains": "ALPHA-L05"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_window",
+      "content_not_contains": "ALPHA-L03"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read_window",
+      "content_not_contains": "ALPHA-L08"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

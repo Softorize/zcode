@@ -1,0 +1,114 @@
+{
+  "id": "deny-bash-input-parameter-rule-blocks-a-background-call",
+  "category": "permissions",
+  "title": "A Bash(run_in_background:true) deny rule blocks the background call and leaves the foreground one alone",
+  "doc_url": "https://code.claude.com/docs/en/permissions#match-by-input-parameter",
+  "notes": "Documented: 'Deny and ask rules can match a top-level input parameter on any built-in tool with Tool(param:value)', with Bash(run_in_background:true) given as one of the three worked examples, and 'A parameter rule matches when Claude calls the tool with that parameter set to that exact value'. The allow rule Bash(mkdir:*) sits at user scope, where a headless run honours allow rules, and covers both calls, so the only thing that can separate them is the parameter rule: the backgrounded call is refused and its directory never appears, while the same shape of command in the foreground runs. mkdir is used because a Bash rule does not match a compound command, and a redirect would make one. A CLI that ignores parameter rules creates bg-dir too.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Bash(run_in_background:true)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the two directories."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_param_bg",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir bg-dir",
+              "description": "background mkdir",
+              "run_in_background": true
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_param_fg",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir fg-dir",
+              "description": "foreground mkdir"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_param_bg",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_param_fg",
+      "is_error": false
+    },
+    {
+      "type": "file_not_exists",
+      "path": "bg-dir"
+    },
+    {
+      "type": "file_exists",
+      "path": "fg-dir"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

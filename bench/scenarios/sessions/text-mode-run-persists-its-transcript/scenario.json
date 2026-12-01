@@ -1,0 +1,45 @@
+{
+  "id": "text-mode-run-persists-its-transcript",
+  "category": "sessions",
+  "title": "A text-output run persists its transcript just like a JSON one",
+  "doc_url": "https://code.claude.com/docs/en/sessions",
+  "notes": "sessions: transcripts are saved continuously as JSONL under the config dir; nothing ties that to an output format. This pins that the default text output mode persists the session too, under the id that was pinned.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-text",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--session-id",
+      "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Text mode session reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_contains",
+      "value": "Text mode session reply."
+    },
+    {
+      "type": "file_glob_exists",
+      "glob": "{CONFIG_DIR}/**/7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13.jsonl"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

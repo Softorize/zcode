@@ -1,0 +1,84 @@
+{
+  "id": "bash-max-output-length-env-shrinks-the-window",
+  "category": "bash-tool",
+  "title": "BASH_MAX_OUTPUT_LENGTH shrinks how much command output reaches the model",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#timeout-and-output-limits",
+  "notes": "\"BASH_MAX_OUTPUT_LENGTH sets how many characters of output Claude Code reads back from the working file into a command's result: 30,000 by default, up to a hard ceiling of 150,000.\" The command prints about 14,000 characters, which the default would carry whole, so with the variable set to 500 a number from the head must arrive and one from the tail must not. Both markers are numbers absent from the command string itself, so a marker can only be present because the output carried it.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Dump the table.",
+    "env": {
+      "BASH_MAX_OUTPUT_LENGTH": "500"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_maxout_1",
+            "name": "Bash",
+            "input": {
+              "command": "seq 300001 302000",
+              "description": "Dump the table"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That was a short window.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "300002",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "301990",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

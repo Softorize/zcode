@@ -1,0 +1,106 @@
+{
+  "id": "edit-deny-path-blocks-write-tool",
+  "category": "permissions",
+  "title": "An Edit deny rule on a directory blocks the Write tool there but not elsewhere",
+  "doc_url": "https://code.claude.com/docs/en/permissions#read-and-edit",
+  "notes": "\"Edit rules apply to all built-in tools that edit files\", so an Edit(./config/**) deny rule must stop a Write into config/ while leaving a write outside it alone. Both halves are in one run: the second write proves the allow rule really is in force, so the first failure can only be the deny rule.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write",
+          "Edit"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Edit(./config/**)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write config/app.json, then write notes/ok.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_editdeny_no",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/config/app.json",
+              "content": "{\"blocked\": true}\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_editdeny_ok",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/notes/ok.txt",
+              "content": "allowed outside config\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "config/app.json"
+    },
+    {
+      "type": "file_exists",
+      "path": "notes/ok.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_editdeny_no",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_editdeny_ok",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

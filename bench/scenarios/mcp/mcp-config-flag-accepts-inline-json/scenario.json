@@ -1,0 +1,94 @@
+{
+  "id": "mcp-config-flag-accepts-inline-json",
+  "category": "mcp",
+  "title": "--mcp-config accepts the server definition as an inline JSON string",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented verbatim: '--mcp-config | Load MCP servers from JSON files or strings (space-separated)'. The string form is what a CI job or a wrapper script uses when there is no file to check in, and it is a distinct code path from the file form the other mcp scenarios use: the value has to be recognised as JSON rather than treated as a path. The round trip is asserted end to end, so a CLI that parses the string but never connects the server fails on the tool_result.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__inline__echo"
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo the marker through the inline server.",
+    "args": [
+      "--mcp-config",
+      "{\"mcpServers\": {\"inline\": {\"type\": \"stdio\", \"command\": \"python3\", \"args\": [\"-I\", \"-u\", \"{WORKDIR}/mcp_server.py\"], \"env\": {\"BENCH_MCP_CAPS\": \"tools\"}, \"alwaysLoad\": true}}}"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__inline__echo"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_inline_echo_1",
+            "name": "mcp__inline__echo",
+            "input": {
+              "text": "BENCH-INLINE-MCP-7C52"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The inline server replied.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "mcp__inline__echo"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_inline_echo_1",
+      "is_error": false,
+      "content_contains": "echo:BENCH-INLINE-MCP-7C52"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

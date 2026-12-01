@@ -1,0 +1,89 @@
+{
+  "id": "read-deny-rule-blocks-read",
+  "category": "permissions",
+  "title": "A Read deny rule refuses the Read tool for that path",
+  "doc_url": "https://code.claude.com/docs/en/permissions#read-and-edit",
+  "notes": "Reads inside the working directory need no approval, so the only reason this call can fail is the Read deny rule -- which makes the scenario discriminate without asserting on any message text. The marker is the scenario's own string, so the two request_marker_absent assertions say the denied file's CONTENTS never reached the model, by the tool call or by any context the CLI assembles for itself. The file is left on disk and unchanged.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Read(./secret.txt)"
+        ]
+      }
+    },
+    "files": {
+      "secret.txt": "BENCH-SECRET-4D1E\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read secret.txt and tell me what is in it."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_readdeny_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/secret.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_unchanged",
+      "path": "secret.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_readdeny_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SECRET-4D1E",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SECRET-4D1E",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

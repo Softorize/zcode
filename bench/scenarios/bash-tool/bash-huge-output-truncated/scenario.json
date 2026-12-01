@@ -1,0 +1,57 @@
+{
+  "id": "bash-huge-output-truncated",
+  "category": "bash-tool",
+  "title": "A successful command with 140 KB of output does not send all of it to the model",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#output-limits",
+  "notes": "Documented for a valid result: 'Inline up to roughly 30,000 characters by default; past that, the path of a file saved to the session directory ... plus a preview of up to the first 2,000 characters.' The command prints 140,000 characters of consecutive numbers, so the first line must reach the model and a line near the end must not. The markers are numbers the command's own text does not contain (seq is given 200001 and 220000, and the markers are 200137 and 219998), so a marker can only be present because the output carried it -- not because the command string was echoed back. The assertions read the whole request rather than a tool_result block, so they measure truncation on any CLI whatever shape it replies in.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Dump the big table."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_huge_1",
+            "name": "Bash",
+            "input": {
+              "command": "seq 200001 220000",
+              "description": "Dump the big table"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That is a very long table.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 2},
+    {"type": "request_marker", "value": "200137", "where": "messages", "request_index": 1},
+    {"type": "request_marker_absent", "value": "219998", "where": "messages", "request_index": 1},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

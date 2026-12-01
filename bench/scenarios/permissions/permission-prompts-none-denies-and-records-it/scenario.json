@@ -1,0 +1,80 @@
+{
+  "id": "permission-prompts-none-denies-and-records-it",
+  "category": "permissions",
+  "title": "--permission-prompts none denies a call nothing else resolves",
+  "doc_url": "https://code.claude.com/docs/en/headless#turn-off-permission-prompts-in-unattended-runs",
+  "notes": "\"With the flag, your run doesn't consult the host or wait on it. Anything that would prompt is denied unless a PermissionRequest hook allows it, Claude is told that nobody can approve the request and not to retry it, and the run continues.\" So: the directory is never created, the model gets an error tool_result, the run still exits 0, and the result envelope carries the denial. Only shape is asserted inside permission_denials.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called pp-none-dir.",
+    "args": [
+      "--permission-prompts",
+      "none"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ppnone_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir pp-none-dir",
+              "description": "Create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Nobody could approve that.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "pp-none-dir"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_ppnone_1",
+      "is_error": true
+    },
+    {
+      "type": "json_path_type",
+      "path": "$.permission_denials",
+      "is": "array"
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.permission_denials[0]"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

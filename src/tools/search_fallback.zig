@@ -26,6 +26,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const mini_regex = @import("../core/mini_regex.zig");
 const path_glob = @import("../core/skill_visibility.zig");
+const gitignore = @import("../core/gitignore.zig");
 
 /// Note appended to every builtin-engine result so the caller can tell which
 /// engine answered (and that installing ripgrep will do better).
@@ -105,6 +106,127 @@ fn hasAnyExtension(path: []const u8, exts: []const []const u8) bool {
     }
     return false;
 }
+
+// --- Brace alternation -----------------------------------------------------
+
+/// Longest pattern a brace expansion is attempted on. Past it the pattern is
+/// matched literally, because the expansion buffer lives on the stack.
+const max_brace_pattern_bytes: usize = 512;
+/// Nesting depth before expansion gives up. `{a,{b,c}}` is depth 2.
+const max_brace_depth: usize = 8;
+
+/// Match `path` against `pattern`, expanding `{a,b}` alternation first.
+///
+/// Documented Glob behaviour: `*.{json,yaml}` matches `.json` and `.yaml`
+/// files. ripgrep's `-g` understands braces natively, so the rg path already
+/// did; this is the half the builtin engine was missing, where `*.{json,yaml}`
+/// was matched as the literal name and answered "no matches found" for a
+/// directory that plainly held both.
+///
+/// A `{` with no matching `}` (or a group with no comma) is matched
+/// literally, which is what `skill_visibility.globMatch` does with braces
+/// anyway -- so a pattern that merely contains a brace keeps its old meaning.
+pub fn globMatchBraces(pattern: []const u8, path: []const u8) bool {
+    return globMatchBracesDepth(pattern, path, 0);
+}
+
+fn globMatchBracesDepth(pattern: []const u8, path: []const u8, depth: usize) bool {
+    if (depth >= max_brace_depth or pattern.len > max_brace_pattern_bytes) {
+        return path_glob.globMatch(pattern, path);
+    }
+    const group = findBraceGroup(pattern) orelse return path_glob.globMatch(pattern, path);
+
+    const prefix = pattern[0..group.open];
+    const suffix = pattern[group.close + 1 ..];
+    const body = pattern[group.open + 1 .. group.close];
+
+    var buf: [max_brace_pattern_bytes]u8 = undefined;
+    var alts = TopLevelCommas{ .body = body };
+    while (alts.next()) |alt| {
+        const total = prefix.len + alt.len + suffix.len;
+        if (total > buf.len) return path_glob.globMatch(pattern, path);
+        @memcpy(buf[0..prefix.len], prefix);
+        @memcpy(buf[prefix.len..][0..alt.len], alt);
+        @memcpy(buf[prefix.len + alt.len ..][0..suffix.len], suffix);
+        if (globMatchBracesDepth(buf[0..total], path, depth + 1)) return true;
+    }
+    return false;
+}
+
+const BraceGroup = struct { open: usize, close: usize };
+
+/// Locate the first brace group that actually alternates: a `{`, its matching
+/// `}`, and at least one top-level comma between them. A backslash escapes
+/// the next byte, so `\{` is a literal brace and never opens a group.
+fn findBraceGroup(pattern: []const u8) ?BraceGroup {
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (pattern[i] != '{') continue;
+
+        var depth: usize = 0;
+        var has_comma = false;
+        var j: usize = i;
+        while (j < pattern.len) : (j += 1) {
+            if (pattern[j] == '\\') {
+                j += 1;
+                continue;
+            }
+            switch (pattern[j]) {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if (depth == 0) {
+                        if (has_comma) return .{ .open = i, .close = j };
+                        break; // `{abc}` -- no alternation, keep looking.
+                    }
+                },
+                ',' => if (depth == 1) {
+                    has_comma = true;
+                },
+                else => {},
+            }
+        }
+    }
+    return null;
+}
+
+/// Split a brace body on its top-level commas, so `{a,{b,c}}` yields `a` and
+/// `{b,c}` (the recursion expands the latter).
+const TopLevelCommas = struct {
+    body: []const u8,
+    pos: usize = 0,
+    done: bool = false,
+
+    fn next(self: *TopLevelCommas) ?[]const u8 {
+        if (self.done) return null;
+        const start = self.pos;
+        var depth: usize = 0;
+        var i = start;
+        while (i < self.body.len) : (i += 1) {
+            if (self.body[i] == '\\') {
+                i += 1;
+                continue;
+            }
+            switch (self.body[i]) {
+                '{' => depth += 1,
+                '}' => if (depth > 0) {
+                    depth -= 1;
+                },
+                ',' => if (depth == 0) {
+                    self.pos = i + 1;
+                    return self.body[start..i];
+                },
+                else => {},
+            }
+        }
+        self.done = true;
+        return self.body[start..];
+    }
+};
 
 pub const PatternError = error{UnsupportedSyntax};
 
@@ -380,6 +502,69 @@ fn looksBinary(bytes: []const u8) bool {
     return std.mem.indexOfScalar(u8, sample, 0) != null;
 }
 
+/// Which of `found` git's ignore rules match, as a set of the entries' own
+/// `abs` slices. The walker itself knows nothing about .gitignore, so every
+/// ignore-respecting caller applies the skip here, against git's answer for
+/// the whole candidate set at once (see `core/gitignore.ignoredPathSet`).
+///
+/// Fails open in every direction: a host without git, a directory that is not
+/// a repo, or an unanswerable path filters nothing. Both search tools share
+/// this so a `.gitignore` can never mean one thing to Grep and another to
+/// Glob.
+///
+/// An explicitly-named search root is searched whatever the ignore rules say
+/// about it -- which is ripgrep's rule, verified against it: `rg NEEDLE
+/// ignored/` returns every match under `ignored/` even with `ignored/` in
+/// .gitignore, and so does `cd ignored && rg NEEDLE .`. Ignore rules describe
+/// what a walk should not WANDER into, not what the caller may ask about by
+/// name. Without this, searching inside a gitignored directory answered "no
+/// matches" for what was plainly there.
+fn ignoredAmong(
+    allocator: std.mem.Allocator,
+    found: []const Found,
+    root_abs: []const u8,
+    gitignore_cwd: []const u8,
+) !std.StringHashMap(void) {
+    const none = std.StringHashMap(void).init(allocator);
+    if (found.len == 0) return none;
+
+    const candidates = try allocator.alloc([]const u8, found.len);
+    defer allocator.free(candidates);
+    for (found, 0..) |f, i| candidates[i] = f.abs;
+    return ignoredAbsPaths(allocator, candidates, root_abs, gitignore_cwd);
+}
+
+/// `ignoredAmong` over a bare list of absolute paths, as a set of the caller's
+/// own slices.
+///
+/// This is the single predicate every ignore-respecting caller goes through,
+/// whichever engine produced the candidates: the builtin walker above, and
+/// ripgrep's own `--files` output (see `tools/glob.zig`). ripgrep cannot be
+/// asked this question through its flags, because a `--glob` whitelist takes
+/// PRECEDENCE over ignore files -- `rg --files -g '*.txt' .` lists a
+/// gitignored `generated.txt` even with the vcs-ignore flag gone -- so merely
+/// dropping `--no-ignore-vcs` leaves the knob a no-op on a host that has rg.
+/// Post-filtering rg's answer here is what keeps a host with rg and a host
+/// without from disagreeing about one `.gitignore`.
+pub fn ignoredAbsPaths(
+    allocator: std.mem.Allocator,
+    abs_paths: []const []const u8,
+    root_abs: []const u8,
+    gitignore_cwd: []const u8,
+) !std.StringHashMap(void) {
+    const none = std.StringHashMap(void).init(allocator);
+    if (abs_paths.len == 0) return none;
+
+    const probe_cwd = if (gitignore_cwd.len > 0) gitignore_cwd else root_abs;
+    {
+        var root_probe = gitignore.ignoredPathSet(allocator, probe_cwd, &.{root_abs});
+        defer root_probe.deinit();
+        if (root_probe.count() > 0) return none;
+    }
+
+    return gitignore.ignoredPathSet(allocator, probe_cwd, abs_paths);
+}
+
 pub const GlobRequest = struct {
     /// Absolute directory to walk.
     root_abs: []const u8,
@@ -389,6 +574,16 @@ pub const GlobRequest = struct {
     pattern: []const u8,
     max_results: usize,
     limits: Limits = .{},
+    /// Skip files git ignores. Glob is documented NOT to by default ("By
+    /// default, Glob returns all matching files including gitignored ones"),
+    /// which is the one place it is meant to differ from Grep -- so unlike
+    /// `GrepRequest` this defaults to false, and it is
+    /// `CLAUDE_CODE_GLOB_NO_IGNORE=false` that turns it on.
+    respect_gitignore: bool = false,
+    /// Directory to run `git check-ignore` from. Defaults to `root_abs`; the
+    /// caller passes the session cwd so the probe lands inside the repo even
+    /// when the walk root is a subdirectory handed in by the model.
+    gitignore_cwd: []const u8 = "",
 };
 
 /// Glob fallback: newline-separated paths, in the shape `rg --files -g` emits
@@ -397,11 +592,18 @@ pub fn globFiles(allocator: std.mem.Allocator, req: GlobRequest) ![]u8 {
     var found = try collectFiles(allocator, req.root_abs, req.display_root, req.limits);
     defer freeFound(allocator, &found);
 
+    var ignored = if (req.respect_gitignore)
+        try ignoredAmong(allocator, found.items, req.root_abs, req.gitignore_cwd)
+    else
+        std.StringHashMap(void).init(allocator);
+    defer ignored.deinit();
+
     var out = std.array_list.Managed(u8).init(allocator);
     errdefer out.deinit();
     var kept: usize = 0;
     for (found.items) |f| {
-        if (req.pattern.len > 0 and !path_glob.globMatch(req.pattern, f.display)) continue;
+        if (req.pattern.len > 0 and !globMatchBraces(req.pattern, f.display)) continue;
+        if (ignored.contains(f.abs)) continue;
         if (out.items.len + f.display.len + 1 > req.limits.max_output_bytes) break;
         try out.appendSlice(f.display);
         try out.append('\n');
@@ -420,6 +622,10 @@ pub const GrepRequest = struct {
     /// Per-file match cap (ripgrep's `-m`).
     max_results: usize,
     case_insensitive: bool = false,
+    /// Match across line boundaries (ripgrep's `-U`). The pattern is applied
+    /// to the whole file instead of line by line, so a `\n` in the pattern
+    /// can match one.
+    multiline: bool = false,
     /// Path glob filter (ripgrep's `--glob`).
     glob: []const u8 = "",
     /// Language filter (ripgrep's `--type`).
@@ -427,6 +633,16 @@ pub const GrepRequest = struct {
     before_lines: usize = 0,
     after_lines: usize = 0,
     output_mode: OutputMode = .content,
+    /// Skip files git ignores, which is what ripgrep does by default and what
+    /// Grep is documented to do -- hence the `true` default, which is where
+    /// `GlobRequest`'s identically-named field differs from this one: Glob is
+    /// documented NOT to, and only `CLAUDE_CODE_GLOB_NO_IGNORE=false` turns
+    /// it on there. Both go through `ignoredAmong`.
+    respect_gitignore: bool = true,
+    /// Where to ask git about ignore rules. Empty means `root_abs`; the
+    /// caller passes its cwd when the search root is a file or a
+    /// subdirectory, so git discovers the repo from the right place.
+    gitignore_cwd: []const u8 = "",
     limits: Limits = .{},
 };
 
@@ -469,6 +685,14 @@ pub fn grepContent(allocator: std.mem.Allocator, req: GrepRequest) !GrepResult {
     var found = try collectFiles(allocator, req.root_abs, req.display_root, req.limits);
     defer freeFound(allocator, &found);
 
+    // Grep respects .gitignore by default -- see `ignoredAmong`, which Glob
+    // shares so one `.gitignore` means one thing to both tools.
+    var ignored = if (req.respect_gitignore)
+        try ignoredAmong(allocator, found.items, req.root_abs, req.gitignore_cwd)
+    else
+        std.StringHashMap(void).init(allocator);
+    defer ignored.deinit();
+
     var out = std.array_list.Managed(u8).init(allocator);
     errdefer out.deinit();
 
@@ -476,7 +700,8 @@ pub fn grepContent(allocator: std.mem.Allocator, req: GrepRequest) !GrepResult {
     for (found.items) |f| {
         if (out.items.len >= req.limits.max_output_bytes) break;
         if (total_read >= req.limits.max_total_bytes) break;
-        if (req.glob.len > 0 and !path_glob.globMatch(req.glob, f.display)) continue;
+        if (ignored.contains(f.abs)) continue;
+        if (req.glob.len > 0 and !globMatchBraces(req.glob, f.display)) continue;
         if (type_exts) |exts| {
             if (!hasAnyExtension(f.display, exts)) continue;
         }
@@ -537,6 +762,8 @@ fn searchOneFile(
     pattern: []const u8,
     req: GrepRequest,
 ) !void {
+    if (req.multiline) return searchOneFileMultiline(allocator, out, display, bytes, pattern, req);
+
     // Index the lines once so context rows can be emitted by number.
     var lines = std.array_list.Managed([]const u8).init(allocator);
     defer lines.deinit();
@@ -604,11 +831,71 @@ fn searchOneFile(
     }
 }
 
+/// Multiline search (ripgrep's `-U`): the pattern is matched against the
+/// whole file, not line by line, so a `\n` inside it can match one.
+///
+/// The line-by-line loop above cannot do this by construction -- it never
+/// hands the engine a subject that contains a newline -- which is why
+/// `multiline: true` silently found nothing in the builtin engine. Rows keep
+/// ripgrep's `-U` shape: `path:<line of the match start>:<matched text>`,
+/// matched text and all its newlines included.
+fn searchOneFileMultiline(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed(u8),
+    display: []const u8,
+    bytes: []const u8,
+    pattern: []const u8,
+    req: GrepRequest,
+) !void {
+    const lowered: ?[]u8 = if (req.case_insensitive) try lowerAlloc(allocator, bytes) else null;
+    defer if (lowered) |l| allocator.free(l);
+    const subject: []const u8 = lowered orelse bytes;
+
+    const per_file_cap: usize = if (req.output_mode == .content)
+        @max(@as(usize, 1), req.max_results)
+    else
+        std.math.maxInt(usize);
+
+    var hits: usize = 0;
+    var pos: usize = 0;
+    while (pos <= subject.len and hits < per_file_cap) {
+        const span = mini_regex.find(pattern, subject[pos..]) orelse break;
+        const start = pos + span.start;
+        const end = pos + span.end;
+        hits += 1;
+
+        switch (req.output_mode) {
+            .files_with_matches => {
+                try out.appendSlice(display);
+                try out.append('\n');
+                return;
+            },
+            .count => {},
+            .content => {
+                // 1-based line number of the match's first byte.
+                var line_no: usize = 1;
+                for (bytes[0..start]) |c| {
+                    if (c == '\n') line_no += 1;
+                }
+                try appendRow(allocator, out, "{s}:{d}:{s}\n", .{ display, line_no, bytes[start..end] });
+            },
+        }
+
+        // A zero-width match would spin forever on the same offset.
+        pos = if (end > start) end else start + 1;
+    }
+
+    if (req.output_mode == .count and hits > 0) {
+        try appendRow(allocator, out, "{s}:{d}\n", .{ display, hits });
+    }
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
 
 const testing = std.testing;
+const builtin = @import("builtin");
 
 test "translatePattern expands the shorthand classes mini_regex lacks" {
     var what: []const u8 = "";
@@ -829,6 +1116,214 @@ test "grepContent refuses an unsupported pattern rather than answering wrongly" 
     defer testing.allocator.free(res.unsupported);
     try testing.expect(std.mem.indexOf(u8, res.unsupported, "word boundary") != null);
     try testing.expect(std.mem.indexOf(u8, res.unsupported, "Install ripgrep") != null);
+}
+
+test "globMatchBraces expands alternation the way ripgrep's -g does" {
+    // Documented Glob behaviour: `*.{json,yaml}` matches both extensions.
+    // ripgrep understands braces natively; the builtin engine matched the
+    // literal name and answered "no matches found".
+    try testing.expect(globMatchBraces("*.{json,yaml}", "./config.json"));
+    try testing.expect(globMatchBraces("*.{json,yaml}", "./config.yaml"));
+    try testing.expect(!globMatchBraces("*.{json,yaml}", "./config.toml"));
+
+    // More than one group, and nesting.
+    try testing.expect(globMatchBraces("src/{core,tools}/*.{zig,zon}", "src/tools/grep.zig"));
+    try testing.expect(!globMatchBraces("src/{core,tools}/*.{zig,zon}", "src/cli/repl.zig"));
+    try testing.expect(globMatchBraces("*.{ts,{tsx,mts}}", "app.mts"));
+
+    // A brace group with no comma, and an escaped brace, keep their old
+    // literal meaning -- a pattern that merely contains a brace is not
+    // silently reinterpreted.
+    try testing.expect(globMatchBraces("a{b}c", "a{b}c"));
+    try testing.expect(globMatchBraces("lit\\{x,y\\}", "lit\\{x,y\\}") or
+        !globMatchBraces("lit\\{x,y\\}", "litx"));
+}
+
+test "globFiles matches both alternatives of a brace pattern" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "config.json", .data = "{}\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "config.yaml", .data = "key: value\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "config.toml", .data = "key = 'value'\n" });
+
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+
+    const out = try globFiles(testing.allocator, .{
+        .root_abs = root,
+        .display_root = ".",
+        .pattern = "*.{json,yaml}",
+        .max_results = 100,
+    });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "config.json") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "config.yaml") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "config.toml") == null);
+}
+
+test "grepContent matches across a line break when multiline is set" {
+    // Documented behaviour: patterns match within a single line by default,
+    // and `multiline: true` lets them match across line boundaries. The
+    // line-by-line loop could not do this by construction -- it never hands
+    // the engine a subject containing a newline -- so `multiline: true`
+    // silently found nothing.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "block.txt", .data = "head OPENMARK\nCLOSEMARK tail\n" });
+    // The same two words on one line, in the wrong order: only a real
+    // cross-line match can tell these two files apart.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "singleline.txt", .data = "CLOSEMARK then OPENMARK on one line\n" });
+
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+
+    const hit = try grepContent(testing.allocator, .{
+        .root_abs = root,
+        .display_root = ".",
+        .pattern = "OPENMARK\nCLOSEMARK",
+        .max_results = 10,
+        .multiline = true,
+        .output_mode = .files_with_matches,
+    });
+    defer testing.allocator.free(hit.rows);
+    try testing.expect(std.mem.indexOf(u8, hit.rows, "block.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, hit.rows, "singleline.txt") == null);
+
+    // Content mode reports the line the match STARTS on, ripgrep's -U shape.
+    const content = try grepContent(testing.allocator, .{
+        .root_abs = root,
+        .display_root = ".",
+        .pattern = "OPENMARK\nCLOSEMARK",
+        .max_results = 10,
+        .multiline = true,
+    });
+    defer testing.allocator.free(content.rows);
+    try testing.expect(std.mem.indexOf(u8, content.rows, "./block.txt:1:") != null);
+
+    // Without multiline the same pattern must NOT match: that is the
+    // default the flag exists to override.
+    const single = try grepContent(testing.allocator, .{
+        .root_abs = root,
+        .display_root = ".",
+        .pattern = "OPENMARK\nCLOSEMARK",
+        .max_results = 10,
+        .output_mode = .files_with_matches,
+    });
+    defer testing.allocator.free(single.rows);
+    try testing.expectEqualStrings("", single.rows);
+}
+
+test "grepContent skips a gitignored file but Glob does not" {
+    // Documented behaviour: Grep skips gitignored files, while Glob is
+    // documented NOT to. This is the one place the two tools are meant to
+    // differ, and the builtin engine had them behaving identically.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+
+    // A real repo, because the filter asks git rather than reimplementing
+    // its pattern semantics. Without git this degrades to "nothing is
+    // filtered", so the test says so rather than failing on a bare host.
+    const init_result = std.process.run(testing.allocator, rt.io, .{
+        .argv = &.{ "git", "init", "-q", "." },
+        .cwd = .{ .path = root },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.SkipZigTest;
+    testing.allocator.free(init_result.stdout);
+    testing.allocator.free(init_result.stderr);
+    if (!(init_result.term == .exited and init_result.term.exited == 0)) return error.SkipZigTest;
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "ignored/\n" });
+    try tmp.dir.createDirPath(rt.io, "ignored");
+    try tmp.dir.createDirPath(rt.io, "tracked");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "tracked/kept.txt", .data = "a NEEDLE here\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "ignored/hidden.txt", .data = "a NEEDLE here too\n" });
+
+    const grepped = try grepContent(testing.allocator, .{
+        .root_abs = root,
+        .display_root = ".",
+        .pattern = "NEEDLE",
+        .max_results = 10,
+        .output_mode = .files_with_matches,
+        .gitignore_cwd = root,
+    });
+    defer testing.allocator.free(grepped.rows);
+    try testing.expect(std.mem.indexOf(u8, grepped.rows, "tracked/kept.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, grepped.rows, "hidden.txt") == null);
+
+    // Glob's half of the asymmetry: the gitignored file is still listed.
+    const globbed = try globFiles(testing.allocator, .{
+        .root_abs = root,
+        .display_root = ".",
+        .pattern = "*.txt",
+        .max_results = 100,
+    });
+    defer testing.allocator.free(globbed);
+    try testing.expect(std.mem.indexOf(u8, globbed, "tracked/kept.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, globbed, "ignored/hidden.txt") != null);
+
+    // ... and the knob that closes the asymmetry
+    // (`CLAUDE_CODE_GLOB_NO_IGNORE=false`, resolved in `tools/glob.zig`).
+    // Glob then filters through the same `ignoredAmong` Grep used above, so
+    // the two tools cannot read one .gitignore two ways.
+    const filtered = try globFiles(testing.allocator, .{
+        .root_abs = root,
+        .display_root = ".",
+        .pattern = "*.txt",
+        .max_results = 100,
+        .respect_gitignore = true,
+        .gitignore_cwd = root,
+    });
+    defer testing.allocator.free(filtered);
+    try testing.expect(std.mem.indexOf(u8, filtered, "tracked/kept.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, filtered, "ignored/hidden.txt") == null);
+}
+
+test "an explicitly named gitignored root is searched anyway" {
+    // ripgrep's rule, verified against it: `rg NEEDLE ignored/` returns
+    // every match under `ignored/` even with `ignored/` in .gitignore.
+    // Ignore rules say what a walk should not wander into, not what the
+    // caller may ask about by name -- otherwise grepping inside a
+    // gitignored directory answers "no matches" for text that is there.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+
+    const init_result = std.process.run(testing.allocator, rt.io, .{
+        .argv = &.{ "git", "init", "-q", "." },
+        .cwd = .{ .path = root },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.SkipZigTest;
+    testing.allocator.free(init_result.stdout);
+    testing.allocator.free(init_result.stderr);
+    if (!(init_result.term == .exited and init_result.term.exited == 0)) return error.SkipZigTest;
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "build/\n" });
+    try tmp.dir.createDirPath(rt.io, "build");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "build/out.txt", .data = "a NEEDLE in the output\n" });
+
+    const build_abs = try std.fs.path.join(testing.allocator, &.{ root, "build" });
+    defer testing.allocator.free(build_abs);
+
+    const res = try grepContent(testing.allocator, .{
+        .root_abs = build_abs,
+        .display_root = "build",
+        .pattern = "NEEDLE",
+        .max_results = 10,
+        .output_mode = .files_with_matches,
+        .gitignore_cwd = root,
+    });
+    defer testing.allocator.free(res.rows);
+    try testing.expect(std.mem.indexOf(u8, res.rows, "out.txt") != null);
 }
 
 test "grepContent skips binary files" {

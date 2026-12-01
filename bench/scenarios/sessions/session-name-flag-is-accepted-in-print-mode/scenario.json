@@ -1,0 +1,53 @@
+{
+  "id": "session-name-flag-is-accepted-in-print-mode",
+  "category": "sessions",
+  "title": "--name is accepted alongside a pinned session id",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference: --name, -n \"Set a display name for the session ... You can resume a named session with `claude --resume <name>`.\" Naming is the resume handle, so the flag has to be accepted in a headless run; the run must still succeed and still report the pinned id.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--session-id",
+      "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13",
+      "--name",
+      "bench-sessions-7f3a"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Session bench reply.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "equals": "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

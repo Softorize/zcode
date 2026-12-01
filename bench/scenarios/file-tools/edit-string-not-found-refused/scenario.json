@@ -1,0 +1,103 @@
+{
+  "id": "edit-string-not-found-refused",
+  "category": "file-tools",
+  "title": "An old_string that is not in the file is refused and nothing changes",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "'Match: old_string must appear in the file exactly as written.' A miss has to come back as an error tool_result with the file untouched -- the failure mode worth guarding against is a CLI that treats a non-match as a no-op success, which would let the model believe an edit landed.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit"
+        ]
+      }
+    },
+    "files": {
+      "single.txt": "alpha\nbeta\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Replace the needle in single.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Edit"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_single",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/single.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_edit_miss",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/single.txt",
+              "old_string": "ABSENT-NEEDLE-5Q",
+              "new_string": "whatever"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "That string is not in single.txt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_edit_miss",
+      "is_error": true
+    },
+    {
+      "type": "file_unchanged",
+      "path": "single.txt"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "single.txt",
+      "value": "whatever"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

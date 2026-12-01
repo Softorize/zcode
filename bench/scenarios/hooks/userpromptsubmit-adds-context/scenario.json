@@ -1,0 +1,55 @@
+{
+  "id": "userpromptsubmit-adds-context",
+  "category": "hooks",
+  "title": "A UserPromptSubmit hook's plain stdout is added to the prompt as context",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, exit codes: on exit 0 'Stdout is parsed as JSON if it is a single JSON object. Otherwise it is plain text, which UserPromptSubmit, UserPromptExpansion, SessionStart, and PostModelSwitch add as context.' The hook prints a non-JSON line, so the plain-text path is the one under test, and the marker must appear in the very first request. UserPromptSubmit has no matcher support and always fires.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf 'BENCHPROMPTCTX-9001 the deploy window closes at 16:00\\n'\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "When does the deploy window close?"
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "At 16:00.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "hook.log", "contains": "UserPromptSubmit"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "BENCHPROMPTCTX-9001", "where": "messages", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

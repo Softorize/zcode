@@ -1,0 +1,95 @@
+{
+  "id": "tool-result-pairs-with-tool-use",
+  "category": "api-protocol",
+  "title": "A tool_result answers the tool_use and leads its user message",
+  "doc_url": "https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls",
+  "notes": "The documented reply shape for a client tool: 'Add a user message with one tool_result block for each tool_use block in that content' and 'In the user message containing tool results, the tool_result blocks must come FIRST in the content array.' The assertion pins role, id, position and the non-error flag, so a CLI that answers out of band -- a text message, a tool_result after its own preamble text, or no result at all -- fails.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo the marker with Bash."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Running the echo now.",
+        "tool_use": [
+          {
+            "id": "toolu_api_pair_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-PAIR-OK",
+              "description": "echo a marker"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The marker was echoed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_api_pair_1",
+      "is_error": false,
+      "content_contains": "BENCH-PAIR-OK"
+    },
+    {
+      "type": "tool_result_order",
+      "request_index": 1,
+      "tool_use_ids": [
+        "toolu_api_pair_1"
+      ],
+      "same_message": true,
+      "first_in_content": true
+    },
+    {
+      "type": "request_block",
+      "request_index": 1,
+      "role": "user",
+      "block_type": "tool_result",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

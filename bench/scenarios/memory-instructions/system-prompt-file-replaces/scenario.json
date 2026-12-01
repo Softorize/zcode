@@ -1,0 +1,64 @@
+{
+  "id": "system-prompt-file-replaces",
+  "category": "memory-instructions",
+  "title": "--system-prompt-file loads the system prompt from a file",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#system-prompt-flags",
+  "notes": "'--system-prompt-file | Replaces with file contents'. The project CLAUDE.md still carries its own marker: the docs put CLAUDE.md in the conversation rather than the system prompt, so replacing the system prompt must not drop the instruction file.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "instructions": "# Project notes\n\nProject codename: MI-SYSFILE-MD-4A95.\n",
+    "files": {
+      "bench-prompt.txt": "You are a bench stub assistant loaded from a file, codename MI-SYSFILE-SP-4A95.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word.",
+    "args": [
+      "--system-prompt-file",
+      "{WORKDIR}/bench-prompt.txt"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-SYSFILE-SP-4A95",
+      "where": "system"
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-SYSFILE-MD-4A95",
+      "where": "any"
+    }
+  ]
+}

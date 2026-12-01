@@ -1,0 +1,78 @@
+{
+  "id": "default-headless-denies-bash",
+  "category": "permissions",
+  "title": "A headless run denies a Bash call that nothing pre-approves",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#tool-calls-denied-in-claude--p-and-agent-sdk-runs",
+  "notes": "The floor of the permission lane: with no allow rule, no flag and no permission mode, a -p run starts in Manual mode and a call that would prompt is denied instead of waiting. The run must not hang and must not die -- the refusal comes back as an error tool_result and the turn continues. mkdir is deliberately not in the built-in read-only command set, so it is a call that genuinely needs approval.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called made-by-bash."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_default_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir made-by-bash",
+              "description": "Create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "file_not_exists",
+      "path": "made-by-bash"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_default_1",
+      "is_error": true
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Finished the attempt."
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

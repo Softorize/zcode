@@ -1,0 +1,66 @@
+{
+  "id": "disable-claude-mds-env-skips-the-memory-files",
+  "category": "memory-instructions",
+  "title": "CLAUDE_CODE_DISABLE_CLAUDE_MDS keeps every CLAUDE.md out of context",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented verbatim: 'CLAUDE_CODE_DISABLE_CLAUDE_MDS | Set to 1 to prevent loading any CLAUDE.md memory files into context, including user, project, and auto memory files.' The sentence names three scopes, so three markers are planted -- one in the project instruction file, one in a user-scope CLAUDE.md, one in the auto-memory directory's always-loaded MEMORY.md index -- and none of them may come back. The third is the one that catches a gate wired only into instruction discovery: the memory index ships on every turn when auto-memory is on, so with only two markers the auto-memory half of the sentence can be entirely unimplemented and the scenario still passes. Each CLI's auto-memory dir is addressed as {CONFIG_DIR}/memory, its own config location. --bare already has a scenario, but it switches off everything at once; this is the single-purpose switch an admin can set fleet-wide without also losing hooks, skills and MCP servers. The assertions look for strings the scenario itself wrote, never for anything the CLI authored.",
+  "setup": {
+    "git_init": true,
+    "instructions": "Project codename: BENCH-NOMD-PROJECT-6B21.",
+    "files": {
+      "{CONFIG_DIR}/CLAUDE.md": "User note: BENCH-NOMD-USER-C417.\n",
+      "{CONFIG_DIR}/memory/MEMORY.md": "- [Deploys](deploys.md) - auto memory note: BENCH-NOMD-AUTO-9E34.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "No memory loaded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-NOMD-PROJECT-6B21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-NOMD-USER-C417",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-NOMD-AUTO-9E34",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

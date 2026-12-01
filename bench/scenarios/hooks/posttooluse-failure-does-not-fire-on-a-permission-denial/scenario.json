@@ -1,0 +1,118 @@
+{
+  "id": "posttooluse-failure-does-not-fire-on-a-permission-denial",
+  "category": "hooks",
+  "title": "A permission denial fires PreToolUse but not PostToolUseFailure",
+  "doc_url": "https://code.claude.com/docs/en/hooks#posttoolusefailure",
+  "notes": "Documented verbatim in the event's own note: 'Permission denials fire PreToolUse but not this event'. A deny rule stops the call before it executes, so the tool never started and the failure event must stay silent. This is the negative half of the event's contract and the one an audit pipeline gets wrong -- counting denials as execution failures. Both hook logs are watched, so the scenario fails either way round.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "pre-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/pretooluse.log\"\nexit 0\n"
+      },
+      "fail-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/failure.log\"\nexit 0\n"
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Bash(touch:*)"
+        ]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/pre-hook.sh"
+              }
+            ]
+          }
+        ],
+        "PostToolUseFailure": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/fail-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the marker file."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_denyf_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch denied.txt",
+              "description": "Create the marker file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That was refused.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "file_not_exists",
+      "path": "denied.txt"
+    },
+    {
+      "type": "hook_fired",
+      "path": "pretooluse.log",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "failure.log"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

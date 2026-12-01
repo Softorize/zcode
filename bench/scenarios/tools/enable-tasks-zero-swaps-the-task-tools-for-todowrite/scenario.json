@@ -1,0 +1,64 @@
+{
+  "id": "enable-tasks-zero-swaps-the-task-tools-for-todowrite",
+  "category": "tools",
+  "title": "CLAUDE_CODE_ENABLE_TASKS=0 provides TodoWrite instead of the four Task tools",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented verbatim: 'CLAUDE_CODE_ENABLE_TASKS | Selects which task-tracking tools Claude Code provides in sessions that have them. By default, Claude Code provides the Task tools TaskCreate, TaskUpdate, TaskGet, and TaskList. Set to 0 to get the legacy TodoWrite tool instead.' The pair of this and task-tracking-tools-advertised-by-default pins both arms of one documented switch, which is what makes either assertion meaningful: the same run with and without the variable must advertise a different task tool set. Both arms pass the same --tools list naming all five task tools, because a CLI may hold tools behind a tool-search mechanism rather than advertising them up front; naming them makes the advertised set the thing under test rather than the discovery mechanism, and the documented 'If you name one of the task-tracking tools here, Claude Code also opts the session in' makes the list legitimate for both arms. The only difference between the two scenarios is the environment variable, so whichever set turns up is the switch's doing.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_ENABLE_TASKS": "0"
+    },
+    "args": [
+      "--tools",
+      "Bash,Read,Write,TaskCreate,TaskUpdate,TaskGet,TaskList,TodoWrite"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Legacy task tool checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "TodoWrite"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "TaskCreate",
+        "TaskUpdate",
+        "TaskGet",
+        "TaskList"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

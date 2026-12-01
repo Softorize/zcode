@@ -1,0 +1,57 @@
+{
+  "id": "sessionend-hook-fires",
+  "category": "hooks",
+  "title": "A SessionEnd hook runs as the session closes and receives the event payload",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs: SessionEnd is a hook event (its matcher is the end reason: clear, resume, logout, prompt_input_exit, other) and the timeout note -- 'SessionEnd hooks share a 1.5-second budget, raised to match a longer per-hook timeout up to 60 seconds' -- only makes sense because the hook runs as the session closes. The hook just copies its stdin, so the assertions prove both that it was dispatched and that it was handed the documented payload naming the event. CALIBRATION: an earlier version of this hook piped stdin through jq and the reference never produced the file; the shared 1.5-second SessionEnd budget does not cover a jq spawn, so the handler declares a per-hook timeout (the documented way to raise that budget) and does nothing but cat. The expectation was not weakened -- the payload is still asserted. The timeout is 30s rather than 10s because the 10s version still flaked once under --jobs 6 on a loaded machine; the scenario's own wall-time ceiling is what keeps it fast.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "SessionEnd": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh",
+                "timeout": 30
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/session-end.json\"\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say ok."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "ok",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "hook_fired", "path": "session-end.json", "contains": "SessionEnd"},
+    {"type": "file_contains", "path": "session-end.json", "value": "hook_event_name"},
+    {"type": "file_contains", "path": "session-end.json", "value": "session_id"},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -11,11 +11,66 @@ const plugin_deps = @import("plugin_deps.zig");
 const plugin_policy = @import("plugin_policy.zig");
 const plugin_version = @import("plugin_version.zig");
 const lsp_config = @import("lsp/config.zig");
+const bare_mode = @import("bare_mode.zig");
 
 pub const PluginScope = enum {
     user,
     workspace,
 };
+
+/// Why a plugin could not be loaded. The wire name is the `type` field of a
+/// `system:init` `plugin_errors` entry; the reference does not publish a
+/// closed enum for these the way it does for `mcp_server_errors`, and a host
+/// is told to treat an unrecognised category as a generic failure, so these
+/// are descriptive zcode spellings rather than a guessed-at vocabulary.
+pub const LoadErrorKind = enum {
+    /// The `--plugin-dir` path does not exist (or is not reachable).
+    missing_path,
+    /// The directory exists but carries neither `.claude-plugin/plugin.json`
+    /// nor a flat `plugin.json`, so there is nothing to load.
+    missing_manifest,
+    /// A manifest is there but could not be read or parsed.
+    invalid_manifest,
+
+    pub fn label(self: LoadErrorKind) []const u8 {
+        return switch (self) {
+            .missing_path => "missing_path",
+            .missing_manifest => "missing_manifest",
+            .invalid_manifest => "invalid_manifest",
+        };
+    }
+};
+
+/// One plugin load failure, carried out of `listWithErrors` so a caller can
+/// REPORT it. Loading itself stays non-fatal -- an unloadable plugin must
+/// never take the session down -- but "skip it" used to mean "say nothing",
+/// which left a headless host with no way to notice (`system:init`'s
+/// documented `plugin_errors` array, and the CI gate built on it).
+///
+/// `plugin` identifies the failure for a human: the manifest name when it is
+/// known, otherwise the directory's own basename. `path` is the resolved
+/// absolute path, which is what tells several `--plugin-dir` values apart.
+/// All three strings are owned.
+pub const LoadError = struct {
+    plugin: []u8,
+    kind: LoadErrorKind,
+    message: []u8,
+    path: []u8,
+
+    pub fn deinit(self: *LoadError, allocator: std.mem.Allocator) void {
+        allocator.free(self.plugin);
+        allocator.free(self.message);
+        allocator.free(self.path);
+    }
+};
+
+/// The out-param type `listWithErrors` appends to.
+pub const LoadErrorList = std.array_list.Managed(LoadError);
+
+pub fn freeLoadErrors(allocator: std.mem.Allocator, errors: []LoadError) void {
+    for (errors) |*e| e.deinit(allocator);
+    allocator.free(errors);
+}
 
 pub const PluginEvent = enum {
     pre_tool_use,
@@ -171,6 +226,23 @@ pub fn scopeName(scope: PluginScope) []const u8 {
 }
 
 pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]PluginSpec {
+    return listWithErrors(allocator, cwd, null);
+}
+
+/// `list`, plus the load failures it skipped over.
+///
+/// `errors` (when non-null) collects one `LoadError` per `--plugin-dir` entry
+/// that could not be loaded. The caller owns every appended entry and frees
+/// them with `LoadError.deinit` / `freeLoadErrors`. Passing null is exactly
+/// the old behaviour: skip quietly. Collection is best-effort -- an OOM while
+/// recording a failure drops that record rather than failing the whole load,
+/// because a reporting channel must not be able to break the thing it
+/// reports on.
+pub fn listWithErrors(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    errors: ?*LoadErrorList,
+) ![]PluginSpec {
     var trust_status = try trust.status(allocator, cwd);
     defer trust_status.deinit(allocator);
 
@@ -186,24 +258,46 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]PluginSpec {
         out.deinit();
     }
 
-    if (userPluginsRoot(allocator)) |root| {
-        defer allocator.free(root);
-        try appendPluginsFromRoot(allocator, &out, root, .user, cwd, true);
-    } else |_| {}
+    // `--bare` skips auto-discovery of *installed* plugins (public docs,
+    // "Start faster with bare mode"). The three roots below are the installed
+    // ones; `--plugin-dir` further down is NOT skipped, because the same page
+    // names `--plugin-dir`/`--plugin-url` as the way to load a plugin in bare
+    // mode.
+    //
+    // That carve-out only means something if the *consumers* of this list keep
+    // calling it in bare mode, so `skills.appendPluginSkills` and
+    // `agents.appendPluginAgents` both still run under their own bare gates and
+    // inherit the narrowed list from here -- otherwise a
+    // `--bare --plugin-dir foo` run loaded a plugin that could contribute
+    // nothing. Hooks are the one documented exception ("Hooks still don't run
+    // in bare mode [...] in the hooks/hooks.json of a plugin you load with a
+    // flag"), and that is the hook engine's gate in hooks_snapshot.zig -- which
+    // clears `plugin_hooks_allowed` in bare mode -- not this one.
+    if (!bare_mode.skipsDiscovery()) {
+        if (userPluginsRoot(allocator)) |root| {
+            defer allocator.free(root);
+            try appendPluginsFromRoot(allocator, &out, root, .user, cwd, true);
+        } else |_| {}
 
-    const workspace_root = try paths.workspacePathAlloc(allocator, cwd, "plugins");
-    defer allocator.free(workspace_root);
-    try appendPluginsFromRoot(allocator, &out, workspace_root, .workspace, cwd, trust_status.trusted);
+        const workspace_root = try paths.workspacePathAlloc(allocator, cwd, "plugins");
+        defer allocator.free(workspace_root);
+        try appendPluginsFromRoot(allocator, &out, workspace_root, .workspace, cwd, trust_status.trusted);
 
-    // config-layout-07: also read `~/.claude/plugins`, so plugins already
-    // installed for Claude Code (each a directory carrying its own
-    // `plugin.json`) are discovered by zcode too. Appended last, after both
-    // zcode-native roots, so consumers that pick the first same-named match
-    // out of this list keep favoring a zcode-native install on conflict.
-    if (paths.claudeHomePathAlloc(allocator, "plugins")) |claude_root| {
-        defer allocator.free(claude_root);
-        try appendPluginsFromRoot(allocator, &out, claude_root, .user, cwd, true);
-    } else |_| {}
+        // config-layout-07: also read `~/.claude/plugins`, so plugins already
+        // installed for Claude Code (each a directory carrying its own
+        // `plugin.json`) are discovered by zcode too. Appended last, after both
+        // zcode-native roots, so consumers that pick the first same-named match
+        // out of this list keep favoring a zcode-native install on conflict.
+        if (paths.claudeHomePathAlloc(allocator, "plugins")) |claude_root| {
+            defer allocator.free(claude_root);
+            try appendPluginsFromRoot(allocator, &out, claude_root, .user, cwd, true);
+        } else |_| {}
+    }
+
+    // `--plugin-dir <path>`: a plugin loaded straight from its own folder for
+    // this session only. Appended last so an installed plugin of the same name
+    // still wins a first-match scan, same as the Claude-Code roots above.
+    try appendCliPluginDirs(allocator, &out, cwd, errors);
 
     // Load-time dependency safety net (plugins-05): demote any enabled plugin
     // whose declared dependencies are not all enabled, iterating to a fixed
@@ -368,6 +462,143 @@ pub fn freeList(allocator: std.mem.Allocator, plugins: []PluginSpec) void {
     allocator.free(plugins);
 }
 
+/// `--plugin-dir <path>` (repeatable) is passed through as a newline-separated
+/// env value, set via `env.setOverride` from `main.zig` -- the same "spawner
+/// sets env, reader reads it" pattern `core/agents.ENV_CLI_AGENTS_JSON` uses
+/// for `--agents`, chosen for the same reason: every existing `list()` call
+/// site keeps working unchanged. Newline is the separator rather than `:`
+/// because a path may legitimately contain a colon, and `args.zig` already
+/// rejects control characters in the flag value, so a path can never contain a
+/// newline.
+pub const ENV_CLI_PLUGIN_DIRS = "ZCODE_CLI_PLUGIN_DIRS";
+
+/// Load each `--plugin-dir` directory as one plugin.
+///
+/// The flag names a plugin's OWN folder, not a folder of plugins, so this does
+/// not iterate: the path itself is the plugin root and its manifest decides the
+/// plugin's name (which is why the directory may be called anything at all).
+/// The flag is an explicit operator action on the command line, so such a
+/// plugin is trusted and enabled for the session, like the `--settings` scope
+/// and unlike a plugin that merely happens to sit in the workspace.
+///
+/// An entry with no readable manifest is skipped rather than fatal: the rest of
+/// the session's plugins must still load. Skipping is not the same as silence,
+/// though -- each skipped entry is recorded in `errors` (when the caller
+/// supplied a list) so it can reach `system:init`'s `plugin_errors`.
+fn appendCliPluginDirs(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed(PluginSpec),
+    cwd: []const u8,
+    errors: ?*LoadErrorList,
+) !void {
+    const env_mod = @import("env.zig");
+    const raw = env_mod.getOwned(allocator, ENV_CLI_PLUGIN_DIRS) catch return;
+    defer allocator.free(raw);
+    if (raw.len == 0) return;
+
+    var it = std.mem.tokenizeScalar(u8, raw, '\n');
+    while (it.next()) |entry| {
+        const root_path = std.mem.trim(u8, entry, " \t\r");
+        if (root_path.len == 0) continue;
+        const found = manifestPathAlloc(allocator, root_path) catch |err| {
+            recordLoadError(allocator, errors, cwd, root_path, .invalid_manifest, @errorName(err));
+            continue;
+        };
+        const manifest_path = found orelse {
+            // Tell the two apart, because they are different operator
+            // mistakes: a typo'd path versus a real directory that is not a
+            // plugin.
+            const kind: LoadErrorKind = if (dirExists(root_path)) .missing_manifest else .missing_path;
+            recordLoadError(allocator, errors, cwd, root_path, kind, switch (kind) {
+                .missing_path => "plugin directory does not exist",
+                else => "no plugin.json or .claude-plugin/plugin.json in the plugin directory",
+            });
+            continue;
+        };
+        defer allocator.free(manifest_path);
+        const plugin = parseManifestFile(allocator, manifest_path, root_path, .user, cwd, true) catch |err| {
+            recordLoadError(allocator, errors, cwd, root_path, .invalid_manifest, @errorName(err));
+            continue;
+        };
+        try out.append(plugin);
+    }
+}
+
+/// Append one `LoadError` describing `root_path`, if the caller asked for
+/// them. Best-effort: an allocation failure drops the record (see
+/// `listWithErrors`). `message` is borrowed and copied.
+fn recordLoadError(
+    allocator: std.mem.Allocator,
+    errors: ?*LoadErrorList,
+    cwd: []const u8,
+    root_path: []const u8,
+    kind: LoadErrorKind,
+    message: []const u8,
+) void {
+    const list_ptr = errors orelse return;
+
+    // The documented `path` is "the resolved absolute path", so a relative
+    // `--plugin-dir` value is joined onto the session cwd rather than passed
+    // through as typed.
+    const abs = if (std.fs.path.isAbsolute(root_path))
+        allocator.dupe(u8, root_path) catch return
+    else
+        std.fs.path.join(allocator, &.{ cwd, root_path }) catch return;
+
+    const base = std.fs.path.basename(root_path);
+    const plugin = allocator.dupe(u8, if (base.len > 0) base else root_path) catch {
+        allocator.free(abs);
+        return;
+    };
+
+    const msg = allocator.dupe(u8, message) catch {
+        allocator.free(abs);
+        allocator.free(plugin);
+        return;
+    };
+
+    list_ptr.append(.{
+        .plugin = plugin,
+        .kind = kind,
+        .message = msg,
+        .path = abs,
+    }) catch {
+        allocator.free(abs);
+        allocator.free(plugin);
+        allocator.free(msg);
+    };
+}
+
+/// Whether `path` names a directory that can be opened. Distinguishes "the
+/// `--plugin-dir` path is wrong" from "the directory is there but carries no
+/// manifest".
+fn dirExists(path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(rt.io, path, .{}) catch return false;
+    dir.close(rt.io);
+    return true;
+}
+
+/// Where a plugin directory's manifest lives, or null when it has none.
+///
+/// Two spellings, checked in the documented order: `.claude-plugin/plugin.json`
+/// (what "Create a plugin" tells authors to write, and what a plugin published
+/// to a marketplace carries) and a bare `plugin.json` at the plugin root (the
+/// older flat layout, which zcode's own installed plugins use). Only the flat
+/// one was ever looked at, so a plugin laid out the way the docs describe was
+/// invisible -- its skills, commands, agents and hooks all silently absent.
+/// Caller owns the result.
+fn manifestPathAlloc(allocator: std.mem.Allocator, root_path: []const u8) !?[]u8 {
+    const nested = try std.fs.path.join(allocator, &.{ root_path, ".claude-plugin", "plugin.json" });
+    if (fileExists(nested)) return nested;
+    allocator.free(nested);
+
+    const flat = try std.fs.path.join(allocator, &.{ root_path, "plugin.json" });
+    if (fileExists(flat)) return flat;
+    allocator.free(flat);
+
+    return null;
+}
+
 fn appendPluginsFromRoot(
     allocator: std.mem.Allocator,
     out: *std.array_list.Managed(PluginSpec),
@@ -382,12 +613,11 @@ fn appendPluginsFromRoot(
     var it = dir.iterate();
     while (try it.next(rt.io)) |entry| {
         if (entry.kind != .directory) continue;
-        const manifest_path = try std.fs.path.join(allocator, &.{ root, entry.name, "plugin.json" });
-        defer allocator.free(manifest_path);
-        if (!fileExists(manifest_path)) continue;
-
         const root_path = try std.fs.path.join(allocator, &.{ root, entry.name });
         defer allocator.free(root_path);
+
+        const manifest_path = (try manifestPathAlloc(allocator, root_path)) orelse continue;
+        defer allocator.free(manifest_path);
 
         const plugin = try parseManifestFile(allocator, manifest_path, root_path, scope, cwd, trust_default);
         try out.append(plugin);
@@ -1077,4 +1307,184 @@ test "Task 5: plugin hook sees CLAUDE_PLUGIN_ROOT set to its install dir" {
     const expect_line = try std.fmt.allocPrint(alloc, "ROOT={s}", .{expected_root});
     defer alloc.free(expect_line);
     try testing.expect(std.mem.indexOf(u8, result.output, expect_line) != null);
+}
+
+test "a plugin dir named by --plugin-dir is loaded, named from its manifest" {
+    // `--plugin-dir` was parsed and then dropped: nothing in the tree read
+    // `plugin_dirs`, so such a plugin contributed no skills, commands, agents
+    // or hooks. The directory here is `plug` and the manifest says
+    // `benchplug`, so a loader that guessed the name from the path would get
+    // it wrong -- and the manifest sits at the documented
+    // `.claude-plugin/plugin.json`, which was not a location this module knew.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "plug/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plug/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchplug\",\"version\":\"0.0.1\"}",
+    });
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const plug_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "plug");
+    defer allocator.free(plug_dir);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const plugins = try list(allocator, cwd);
+    defer freeList(allocator, plugins);
+
+    var found = false;
+    for (plugins) |p| {
+        if (!std.mem.eql(u8, p.name, "benchplug")) continue;
+        found = true;
+        // An operator naming the directory on the command line is the consent,
+        // so such a plugin is enabled for the session.
+        try testing.expect(p.enabled);
+        try testing.expectEqualStrings(plug_dir, p.root_path);
+    }
+    try testing.expect(found);
+}
+
+// A `--plugin-dir` that cannot be loaded must stay non-fatal AND stop being
+// silent: `appendCliPluginDirs` used to `catch continue` every failure with no
+// record anywhere, so `system:init`'s documented `plugin_errors` array -- the
+// CI gate for "my plugin didn't load" -- had nothing to report.
+test "listWithErrors reports a --plugin-dir that does not exist without failing the load" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // One good plugin and two bad entries, so the good one still loads.
+    try tmp.dir.createDirPath(rt.io, "good/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "good/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"goodplug\",\"version\":\"0.0.1\"}",
+    });
+    try tmp.dir.createDirPath(rt.io, "bare");
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const good_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "good");
+    defer allocator.free(good_dir);
+    const bare_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "bare");
+    defer allocator.free(bare_dir);
+    // Joined by hand: `tmpDirPath` realpaths, and the whole point of this one
+    // is that it is not there.
+    const gone_dir = try std.fs.path.join(allocator, &.{ root, "no-such-plugin-dir" });
+    defer allocator.free(gone_dir);
+
+    const joined = try std.mem.join(allocator, "\n", &.{ good_dir, gone_dir, bare_dir });
+    defer allocator.free(joined);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, joined);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    var errors = LoadErrorList.init(allocator);
+    defer {
+        for (errors.items) |*e| e.deinit(allocator);
+        errors.deinit();
+    }
+
+    const plugins = try listWithErrors(allocator, cwd, &errors);
+    defer freeList(allocator, plugins);
+
+    // Non-fatal: the healthy entry still loaded.
+    var found_good = false;
+    for (plugins) |p| {
+        if (std.mem.eql(u8, p.name, "goodplug")) found_good = true;
+    }
+    try testing.expect(found_good);
+
+    // ...and both failures were reported, told apart by kind.
+    try testing.expectEqual(@as(usize, 2), errors.items.len);
+    try testing.expectEqual(LoadErrorKind.missing_path, errors.items[0].kind);
+    try testing.expectEqualStrings("no-such-plugin-dir", errors.items[0].plugin);
+    try testing.expectEqualStrings(gone_dir, errors.items[0].path);
+    try testing.expect(errors.items[0].message.len > 0);
+
+    try testing.expectEqual(LoadErrorKind.missing_manifest, errors.items[1].kind);
+    try testing.expectEqualStrings("bare", errors.items[1].plugin);
+    try testing.expectEqualStrings(bare_dir, errors.items[1].path);
+}
+
+// `list` is `listWithErrors(.., null)`: the old quiet behaviour, unchanged for
+// the ~20 callers that only want the loaded set.
+test "list still skips an unloadable --plugin-dir quietly" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const gone_dir = try std.fs.path.join(allocator, &.{ root, "nope" });
+    defer allocator.free(gone_dir);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, gone_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const plugins = try list(allocator, cwd);
+    defer freeList(allocator, plugins);
+    try testing.expectEqual(@as(usize, 0), plugins.len);
+}
+
+test "an installed plugin whose manifest is at .claude-plugin/plugin.json is discovered" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude/plugins/nested/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/plugins/nested/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"nestedplug\",\"version\":\"1.0.0\"}",
+    });
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const plugins = try list(allocator, cwd);
+    defer freeList(allocator, plugins);
+
+    var found = false;
+    for (plugins) |p| {
+        if (std.mem.eql(u8, p.name, "nestedplug")) found = true;
+    }
+    try testing.expect(found);
 }

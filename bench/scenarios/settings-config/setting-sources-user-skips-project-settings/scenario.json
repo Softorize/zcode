@@ -1,0 +1,56 @@
+{
+  "id": "setting-sources-user-skips-project-settings",
+  "category": "settings-config",
+  "title": "--setting-sources user leaves project settings unloaded",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "--setting-sources is \"a comma-separated list of setting sources to load (user, project, local)\". With only `user` named, the project file's env block must not reach the session, so the variable comes back UNSET. The Bash allow rule is at user scope, which the flag does load, so the tool still runs and can report the absence. Read this one together with project-settings-env-beats-user-settings-env: a CLI that never loads project settings at all passes here for the wrong reason, and that scenario is what catches it.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {"allow": ["Bash"]}
+    },
+    "settings": {
+      "env": {"BENCH_SOURCES": "project-settings-were-loaded"}
+    },
+    "files": {
+      ".claude/settings.local.json": {
+        "json": {"env": {"BENCH_SOURCES": "local-settings-were-loaded"}}
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the variable the project settings would set.",
+    "args": ["--setting-sources", "user"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sources_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo \"sources=[${BENCH_SOURCES:-UNSET}]\" > sources.txt",
+              "description": "Record the variable"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Recorded.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_equals", "path": "sources.txt", "value": "sources=[UNSET]\n"},
+    {"type": "wall_time", "max_sec": 40}
+  ]
+}

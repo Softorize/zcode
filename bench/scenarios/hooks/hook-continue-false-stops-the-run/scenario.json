@@ -1,0 +1,92 @@
+{
+  "id": "hook-continue-false-stops-the-run",
+  "category": "hooks",
+  "title": "A hook returning continue:false stops the run after the tool has run",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Documented universal hook output field: 'continue | true | If false, Claude stops processing entirely after the hook runs', with 'stopReason | Message shown to the user when continue is false'. The discriminating observation is the request count: the tool ran (made.txt exists) and the hook then ended the session, so the follow-up main-loop turn that would normally carry the tool_result is never sent. A CLI that treats continue:false as advisory makes that second request and finishes on the mock's next turn instead. This is the kill switch a CI guard hook relies on -- without it a failing build check can only nag, not stop the agent.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(touch:*)"
+        ]
+      },
+      "hooks": {
+        "PostToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '{\"continue\": false, \"stopReason\": \"BENCH-STOPNOW-9D14\"}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create made.txt with touch."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cont_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch made.txt",
+              "description": "Create made.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SHOULD-NOT-REACH-THIS-TURN",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "PostToolUse"
+    },
+    {
+      "type": "file_exists",
+      "path": "made.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "stdout_not_contains",
+      "value": "BENCH-SHOULD-NOT-REACH-THIS-TURN"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "id": "hook-command-receives-claude-project-dir",
+  "category": "hooks",
+  "title": "A hook command is given CLAUDE_PROJECT_DIR in its environment",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Documented verbatim: '${CLAUDE_PROJECT_DIR}: the project root where the session started', and hook commands 'export them as the environment variables CLAUDE_PROJECT_DIR, CLAUDE_PLUGIN_ROOT, and CLAUDE_PLUGIN_DATA on the spawned process'. It is the only portable way a checked-in hook can find its own repo, since a hook runs with the session's working directory and a relative path breaks the moment the session moves. The hook writes the variable to a file and the assertion compares it with the working directory the harness itself created, so the expected value is the benchmark's own, not anything the CLI authored.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'projectdir=%s\\n' \"$CLAUDE_PROJECT_DIR\" > \"{WORKDIR}/hook.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hook environment checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "projectdir="
+    },
+    {
+      "type": "file_contains",
+      "path": "hook.log",
+      "value": "{WORKDIR}"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

@@ -1,0 +1,97 @@
+{
+  "id": "glob-recursive-double-star",
+  "category": "search-tools",
+  "title": "Glob '**/*.js' matches .js files at every depth and no other extension",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "Glob and Grep are absent from the default tool set on macOS/Linux/WSL, and the documented way to get them back is to name one of them in --tools or --allowedTools (an allow rule in a settings file does not do it), which is why every scenario in this category passes --allowedTools Glob,Grep. Documented bullet: '**/*.js matches all .js files at any depth'. The assertion names one file at depth 1 and one at depth 3, and requires the sibling .ts file to be absent -- a CLI that treats ** as a single level, or that ignores the extension, fails.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "top.js": "// depth 0\n",
+      "src/mid.js": "// depth 1\n",
+      "src/deep/nested/leaf.js": "// depth 3\n",
+      "src/deep/nested/leaf.ts": "// wrong extension\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Glob"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_glob_1",
+            "name": "Glob",
+            "input": {
+              "pattern": "**/*.js"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Glob"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_glob_1",
+      "is_error": false,
+      "content_contains": "top.js"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_glob_1",
+      "content_contains": "src/mid.js"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_glob_1",
+      "content_contains": "src/deep/nested/leaf.js"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_glob_1",
+      "content_not_contains": "leaf.ts"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

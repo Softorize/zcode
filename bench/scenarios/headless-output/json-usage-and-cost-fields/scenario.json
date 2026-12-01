@@ -1,0 +1,47 @@
+{
+  "id": "json-usage-and-cost-fields",
+  "category": "headless-output",
+  "title": "json output reports the API's token usage, cache fields included",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "The docs say the json payload 'includes total_cost_usd and a per-model cost breakdown, so scripted callers can track spend'. The token counts are whatever the API reported, so the mock's usage block is the ground truth and every field must survive into the envelope -- including the two cache fields, which a CLI that only copies input/output tokens drops.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply once so the usage block is reported."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Usage reported.",
+        "stop_reason": "end_turn",
+        "usage": {
+          "input_tokens": 777,
+          "output_tokens": 13,
+          "cache_creation_input_tokens": 512,
+          "cache_read_input_tokens": 1024
+        }
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.usage.input_tokens", "equals": 777},
+    {"type": "json_path", "path": "$.usage.output_tokens", "equals": 13},
+    {"type": "json_path", "path": "$.usage.cache_creation_input_tokens", "equals": 512},
+    {"type": "json_path", "path": "$.usage.cache_read_input_tokens", "equals": 1024},
+    {"type": "json_path_type", "path": "$.total_cost_usd", "is": "number"},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

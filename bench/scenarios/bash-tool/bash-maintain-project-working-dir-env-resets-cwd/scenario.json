@@ -1,0 +1,96 @@
+{
+  "id": "bash-maintain-project-working-dir-env-resets-cwd",
+  "category": "bash-tool",
+  "title": "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR returns to the project root between commands",
+  "doc_url": "https://code.claude.com/docs/en/env-vars#variables",
+  "notes": "The variables table: CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR \"Returns to the original working directory after each Bash or PowerShell command in the main session.\" This is the exact inverse of bash-cwd-carries-over, which pins the default: there the relative redirect lands in the subdirectory, here it has to land in the project root. Where the file is on disk is the whole proof.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "files": {
+      "sub-bench-dir/anchor.txt": "anchor\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Move into sub-bench-dir and leave a note.",
+    "env": {
+      "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR": "1"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_keepcwd_1",
+            "name": "Bash",
+            "input": {
+              "command": "cd sub-bench-dir",
+              "description": "Move into sub-bench-dir"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_keepcwd_2",
+            "name": "Bash",
+            "input": {
+              "command": "echo landed > keepcwd-proof.txt",
+              "description": "Leave a note"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Left the note.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "file_exists",
+      "path": "keepcwd-proof.txt"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "sub-bench-dir/keepcwd-proof.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

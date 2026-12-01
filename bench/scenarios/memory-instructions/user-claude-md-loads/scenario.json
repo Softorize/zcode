@@ -1,0 +1,60 @@
+{
+  "id": "user-claude-md-loads",
+  "category": "memory-instructions",
+  "title": "The user-level CLAUDE.md in the home config dir is loaded",
+  "doc_url": "https://code.claude.com/docs/en/memory#choose-where-to-put-claude-md-files",
+  "notes": "User scope: ~/.claude/CLAUDE.md, 'personal preferences for all projects'. Both CLIs read $HOME/.claude for user-scope config (the reference's CLAUDE_CONFIG_DIR is $HOME/.claude; zcode bridges $HOME/.claude), so the literal path is already CLI-neutral and needs no placeholder. The project CLAUDE.md carries a second marker so a total instruction-loading failure is told apart from a user-scope-only gap.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "instructions": "# Project notes\n\nProject codename: MI-USERMD-PROJ-71C4.\n",
+    "files": {
+      "{HOME}/.claude/CLAUDE.md": "# Personal preferences\n\nPersonal codename: MI-USERMD-USER-71C4.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-USERMD-PROJ-71C4",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-USERMD-USER-71C4",
+      "where": "any"
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+{
+  "id": "disallowed-tools-star-removes-every-tool",
+  "category": "permissions",
+  "title": "--disallowedTools \"*\" removes every tool from the model's context",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "The --disallowedTools entry: \"A bare tool name removes the matching tools from Claude's context: \\\"Edit\\\" removes Edit, \\\"*\\\" removes every tool.\" The main-loop predicate is relaxed to min_tools 0 because an empty tool set is the expected outcome. The named tools are the ones that must be gone; EndConversation is left out of the list because the same entry says a rule naming it cannot remove it while any other tool remains.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--disallowedTools",
+      "*"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "min_tools": 0
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Bash",
+        "Read",
+        "Write",
+        "Edit",
+        "Agent",
+        "Skill"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

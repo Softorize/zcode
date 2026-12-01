@@ -1,0 +1,87 @@
+{
+  "id": "skill-allowed-tools-grant",
+  "category": "skills-commands-agents",
+  "title": "allowed-tools in SKILL.md pre-approves a tool for the invoking turn",
+  "doc_url": "https://code.claude.com/docs/en/skills",
+  "notes": "allowed-tools grants permission for the listed tools during the turn that invoked the skill, and does not restrict anything else. No settings.json allow rule exists here, so the grant is the only route. CALIBRATION CONTROL: the same scenario without the allowed-tools line was run against the reference and the Bash call came back is_error=true with no file, so the file_exists assertion really is load-bearing.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-stamp/SKILL.md": "---\nname: bench-stamp\ndescription: SKILL-STAMP-DESC-B215 -- stamp the bench marker file.\nallowed-tools: Bash(touch *)\n---\n\nSKILL-STAMP-BODY-D8E3 -- create bench-stamped.txt with touch.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-stamp"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_skill_touch_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch bench-stamped.txt",
+              "description": "Stamp the bench marker file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Stamped bench-stamped.txt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "SKILL-STAMP-BODY-D8E3",
+      "where": "any"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_skill_touch_1",
+      "is_error": false
+    },
+    {
+      "type": "file_exists",
+      "path": "bench-stamped.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,236 @@
+//! Resolving a user-typed `/name [args]` into the prompt it expands to.
+//!
+//! A custom slash command and a user-invocable skill are both "a Markdown file
+//! whose body becomes the turn's prompt". The docs describe one invocation
+//! syntax for them -- `/name`, with `/dir:name` for a `commands/` subdirectory
+//! and `/plugin:skill` for a plugin's skill -- and one resolution order: custom
+//! commands first, then skills.
+//!
+//! This module is that resolution, and nothing else: no runtime, no dispatch,
+//! no terminal. It lives in `core` rather than in the REPL because the REPL is
+//! not the only caller. A headless `--print "/bench-brief"` run must expand the
+//! command too -- it used to send the literal five characters `/bench` to the
+//! model, so every custom command, every `$ARGUMENTS` template and every
+//! namespaced command was silently inert in exactly the mode CI and scripts
+//! use. One resolver, both front ends.
+
+const std = @import("std");
+
+const commands_mod = @import("commands.zig");
+const skills_mod = @import("skills.zig");
+const skill_types = @import("skill_types.zig");
+const skill_usage_mod = @import("skill_usage.zig");
+
+/// A resolved `/name` invocation: the prompt to send, plus the frontmatter the
+/// invoking turn has to act on.
+pub const Expansion = struct {
+    /// The rendered body, with arguments substituted. Owned.
+    prompt: []u8,
+    /// The command's or skill's `allowed-tools`: the tools this turn may use
+    /// without asking (docs: "the tools Claude may use without asking during
+    /// the turn that invoked the command"). Owned; empty when absent.
+    allowed_tools: [][]u8,
+    /// The resolved name, for usage ranking and diagnostics. Owned.
+    name: []u8,
+
+    pub fn deinit(self: *Expansion, allocator: std.mem.Allocator) void {
+        allocator.free(self.prompt);
+        allocator.free(self.name);
+        skill_types.freeStrList(allocator, self.allowed_tools);
+    }
+};
+
+pub const Outcome = union(enum) {
+    /// Neither a custom command nor a skill matched -- the caller falls through
+    /// to its own unknown-command handling.
+    none,
+    /// A rendered invocation to dispatch.
+    expanded: Expansion,
+    /// A direct one-line message for the user (a skill that exists but is not
+    /// user-invocable). Owned slice.
+    message: []u8,
+};
+
+/// Split `/deploy staging` into the name `deploy` and the args `staging`.
+///
+/// The split is on the first space only: a namespaced name keeps its colon
+/// (`/frontend:component`, `/benchplug:review`), because `:` is part of the
+/// name the docs define, not a separator.
+pub const Invocation = struct { name: []const u8, args: []const u8 };
+
+pub fn parse(command: []const u8) ?Invocation {
+    if (command.len < 2 or command[0] != '/') return null;
+    const rest = command[1..];
+    const space = std.mem.indexOfScalar(u8, rest, ' ');
+    const name = if (space) |sp| std.mem.trim(u8, rest[0..sp], " \t") else std.mem.trim(u8, rest, " \t");
+    if (name.len == 0) return null;
+    const args = if (space) |sp| std.mem.trim(u8, rest[sp + 1 ..], " \t") else "";
+    return .{ .name = name, .args = args };
+}
+
+/// Resolve `command` (a leading-slash token) against the custom-command
+/// registry and then user-invocable skills. Built-ins are matched by the caller
+/// BEFORE this runs, so they always win.
+pub fn resolve(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    command: []const u8,
+    session_id: []const u8,
+) !Outcome {
+    const inv = parse(command) orelse return .none;
+
+    // 1. Custom commands. `findSpecByName` errors with CommandNotFound when
+    //    absent; treat that (and only that) as a miss so genuine errors still
+    //    surface.
+    if (commands_mod.findSpecByName(allocator, cwd, inv.name)) |found| {
+        var spec = found;
+        defer spec.deinit(allocator);
+        const prompt = try commands_mod.renderSpec(allocator, cwd, &spec, inv.args);
+        errdefer allocator.free(prompt);
+        const allowed = try dupeStrList(allocator, spec.allowed_tools);
+        errdefer skill_types.freeStrList(allocator, allowed);
+        const name = try allocator.dupe(u8, spec.name);
+        // Record the invocation for usage-frequency ranking (misc-utils-15).
+        skill_usage_mod.recordSkill(allocator, inv.name);
+        return .{ .expanded = .{ .prompt = prompt, .allowed_tools = allowed, .name = name } };
+    } else |err| switch (err) {
+        error.CommandNotFound => {},
+        else => return err,
+    }
+
+    // 2. Skills. `findByName` returns null when absent. A skill that exists but
+    //    is not user-invocable returns a message rather than falling through to
+    //    "unknown command" -- it tells the user why their `/name` did nothing.
+    if (try skills_mod.findByName(allocator, cwd, inv.name)) |found| {
+        var skill = found;
+        defer skill.deinit(allocator);
+        if (!skill.user_invocable) {
+            return .{ .message = try std.fmt.allocPrint(
+                allocator,
+                "skill '{s}' is not user-invocable",
+                .{inv.name},
+            ) };
+        }
+        const prompt = try skills_mod.renderRun(allocator, cwd, inv.name, inv.args, session_id);
+        errdefer allocator.free(prompt);
+        const allowed = try dupeStrList(allocator, skill.allowed_tools);
+        errdefer skill_types.freeStrList(allocator, allowed);
+        const name = try allocator.dupe(u8, skill.name);
+        skill_usage_mod.recordSkill(allocator, inv.name);
+        return .{ .expanded = .{ .prompt = prompt, .allowed_tools = allowed, .name = name } };
+    }
+
+    return .none;
+}
+
+fn dupeStrList(allocator: std.mem.Allocator, items: []const []const u8) ![][]u8 {
+    const out = try allocator.alloc([]u8, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |s| allocator.free(s);
+        allocator.free(out);
+    }
+    for (items, 0..) |s, i| {
+        out[i] = try allocator.dupe(u8, s);
+        filled = i + 1;
+    }
+    return out;
+}
+
+const testing = std.testing;
+
+test "parse splits name and args on the first space only" {
+    const inv = parse("/deploy staging now").?;
+    try testing.expectEqualStrings("deploy", inv.name);
+    try testing.expectEqualStrings("staging now", inv.args);
+}
+
+test "parse keeps a namespaced name whole" {
+    const inv = parse("/frontend:component Button").?;
+    try testing.expectEqualStrings("frontend:component", inv.name);
+    try testing.expectEqualStrings("Button", inv.args);
+}
+
+test "parse rejects non-slash and empty input" {
+    try testing.expect(parse("deploy") == null);
+    try testing.expect(parse("/") == null);
+    try testing.expect(parse("/ ") == null);
+    try testing.expect(parse("") == null);
+}
+
+test "resolve expands a project command's body, its $ARGUMENTS and its allowed-tools" {
+    const allocator = testing.allocator;
+    const rt = @import("zcode_runtime");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/commands/brief.md",
+        .data =
+        \\---
+        \\description: Print the brief
+        \\allowed-tools: Bash(touch:*)
+        \\---
+        \\BODY-MARKER for [$ARGUMENTS].
+        ,
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    var outcome = try resolve(allocator, cwd, "/brief ticket-1 urgent", "");
+    defer switch (outcome) {
+        .none => {},
+        .message => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .expanded => |e| {
+            try testing.expect(std.mem.indexOf(u8, e.prompt, "BODY-MARKER") != null);
+            try testing.expect(std.mem.indexOf(u8, e.prompt, "[ticket-1 urgent]") != null);
+            try testing.expectEqual(@as(usize, 1), e.allowed_tools.len);
+            try testing.expectEqualStrings("Bash(touch:*)", e.allowed_tools[0]);
+            try testing.expectEqualStrings("brief", e.name);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolve finds a command in a commands subdirectory as /dir:name" {
+    const allocator = testing.allocator;
+    const rt = @import("zcode_runtime");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/commands/frontend");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/commands/frontend/component.md",
+        .data = "NAMESPACED-BODY here.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    var outcome = try resolve(allocator, cwd, "/frontend:component", "");
+    defer switch (outcome) {
+        .none => {},
+        .message => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .expanded => |e| try testing.expect(std.mem.indexOf(u8, e.prompt, "NAMESPACED-BODY") != null),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolve returns none for a name that matches nothing" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    const outcome = try resolve(allocator, cwd, "/zzzznope", "");
+    try testing.expect(outcome == .none);
+}

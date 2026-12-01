@@ -5,7 +5,21 @@ const std_io = @import("std_io.zig");
 
 pub const ToolCall = struct {
     name: []u8,
+    /// zcode's internal `key=value` dispatch format.
     args: []u8,
+    /// The `tool_use` id the model itself minted for this call, when the
+    /// response carried one (Anthropic `content[].tool_use.id`, OpenAI
+    /// `tool_calls[].id`). The Messages API pairs a `tool_result` to its call
+    /// by this exact string, so it must be preserved rather than regenerated:
+    /// an id zcode invents answers nothing. Empty for a call that came from
+    /// the text-protocol fallback or was synthesized locally, which is the
+    /// signal that there is no wire call to answer.
+    id: []u8 = &.{},
+    /// The raw JSON input object exactly as the provider sent it, for echoing
+    /// the `tool_use` block back unmodified. `args` is lossy (flattened to
+    /// key=value for dispatch), so it cannot be used for that. Empty when
+    /// unknown.
+    raw_input: []u8 = &.{},
 };
 
 pub const ControlActions = struct {
@@ -30,6 +44,8 @@ pub fn freeToolCalls(allocator: std.mem.Allocator, calls: []ToolCall) void {
     for (calls) |call| {
         allocator.free(call.name);
         allocator.free(call.args);
+        if (call.id.len > 0) allocator.free(call.id);
+        if (call.raw_input.len > 0) allocator.free(call.raw_input);
     }
     allocator.free(calls);
 }

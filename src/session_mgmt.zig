@@ -26,8 +26,62 @@ const sdk_headless = @import("sdk/headless.zig");
 const cost_mod = @import("core/cost.zig");
 const session_registry = @import("core/session_registry.zig");
 const tmux_socket = @import("core/tmux_socket.zig");
+const streaming_child = @import("core/streaming_child.zig");
 
 const AgentRuntime = agent_runtime.AgentRuntime;
+
+/// How long a headless run stays open waiting for commands the Bash tool
+/// moved to the background at their timeout. Documented behaviour: the run
+/// stays open after its result until that command exits -- otherwise the
+/// process would exit while the work it promised to keep going is still in
+/// flight, and the whole point of moving it rather than stopping it is lost.
+///
+/// Ten seconds, not minutes. The wait happens AFTER the result is computed,
+/// with nothing left to print, so every second of it looks to the caller like
+/// a hang; and the command that most often reaches a timeout without
+/// finishing is a server, which would hold the run open until the bound ran
+/// out whatever it was. Ten seconds covers the ordinary case -- a build or
+/// test run that was nearly done -- and a caller who needs longer raises
+/// `ZCODE_BACKGROUND_WAIT_TIMEOUT_MS` (0 waits as long as it takes).
+///
+/// Whatever is still running when the bound expires is stopped rather than
+/// orphaned: this process is about to exit and nothing else holds a handle
+/// on it.
+const BACKGROUND_WAIT_DEFAULT_NS: u64 = 10 * std.time.ns_per_s;
+
+fn backgroundWaitTimeoutNs() u64 {
+    const raw = @import("core/env.zig").getenv("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS") orelse
+        return BACKGROUND_WAIT_DEFAULT_NS;
+    const ms = std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch
+        return BACKGROUND_WAIT_DEFAULT_NS;
+    return ms * std.time.ns_per_ms;
+}
+
+/// Block until every command the Bash tool moved to the background has
+/// exited, or the bound above runs out. A no-op when nothing was moved,
+/// which is the overwhelmingly common case.
+///
+/// Says on stderr that it is waiting, and why: silence here is
+/// indistinguishable from a hang, and the caller cannot otherwise know that
+/// the result it is waiting on has in fact already been produced.
+fn awaitMovedBackgroundCommands() void {
+    const pending = streaming_child.detachedCount();
+    if (pending == 0) return;
+
+    const bound_ns = backgroundWaitTimeoutNs();
+    std_io.stderrWriter().print(
+        "[zcode] waiting up to {d}s for {d} command(s) moved to the background at their timeout; raise ZCODE_BACKGROUND_WAIT_TIMEOUT_MS to wait longer\n",
+        .{ bound_ns / std.time.ns_per_s, pending },
+    ) catch {};
+
+    if (streaming_child.awaitDetached(bound_ns)) return;
+
+    std_io.stderrWriter().print(
+        "[zcode] background command(s) still running after {d}s; stopping them before exit\n",
+        .{bound_ns / std.time.ns_per_s},
+    ) catch {};
+    streaming_child.terminateDetached();
+}
 
 // Re-export sub-modules so callers can continue using session_mgmt.cmdXxx.
 pub const session_cmds = @import("session_cmds.zig");
@@ -332,6 +386,12 @@ pub fn runInteractive(
     // shutdown). `defer` runs it even if `repl.run` returns an error.
     defer team_tool.cleanupRegisteredTeams(allocator, cwd);
 
+    // An interactive session owns whatever the Bash tool moved to the
+    // background at a timeout: there is no task id for it and nobody else to
+    // wait on it, so the session takes it down on the way out instead of
+    // leaving a process the user has no handle on.
+    defer streaming_child.terminateDetached();
+
     try repl.run(allocator, stdin, stdout, handler, options);
 }
 
@@ -461,6 +521,10 @@ pub fn runOneShot(
         defer allocator.free(activation);
     }
 
+    // A command the Bash tool moved to the background at its timeout is
+    // still running: stay open until it exits (bounded) before this run's
+    // caller is allowed to see the process go away.
+    defer awaitMovedBackgroundCommands();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
 
@@ -581,26 +645,24 @@ pub fn runHeadlessResult(
         defer allocator.free(activation);
     }
 
+    // A command the Bash tool moved to the background at its timeout is
+    // still running: stay open until it exits (bounded) before this run's
+    // caller is allowed to see the process go away.
+    defer awaitMovedBackgroundCommands();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
 
-    // Determine the result subtype. error_max_turns wins when the round
-    // count reached the cap (the loop stops at the cap rather than past it,
-    // so >= is the correct comparison). error_max_budget_usd wins when the
-    // estimated spend exceeded the cap. Otherwise success.
-    // cli-headless-01: seed the subtype from the turn's own machine-readable
-    // terminal reason BEFORE the cap overrides below, so a hard provider
-    // failure (or a host interrupt, or the structured-output retry ceiling)
-    // no longer reports success. See sdk/headless.mapTerminalReason.
+    // Determine the result subtype. cli-headless-01: it comes from the turn's
+    // own machine-readable terminal reason, so a hard provider failure (or a
+    // host interrupt, or the structured-output retry ceiling, or the round
+    // cap) is never reported as success. There is deliberately no
+    // `--max-turns` override of that mapping -- see
+    // `max_turns_is_not_re_derived` on sdk/headless.mapTerminalReason.
+    // error_max_budget_usd still wins below when the estimated spend exceeded
+    // its cap, which IS a quantity only this builder can compare.
     const seeded = sdk_headless.mapTerminalReason(result.terminal_reason);
     var subtype: sdk_output.ResultSubtype = seeded.subtype;
     var stop_reason: []const u8 = seeded.stop_reason;
-    if (caps.max_turns) |mt| {
-        if (result.rounds >= mt) {
-            subtype = .error_max_turns;
-            stop_reason = "max_turns";
-        }
-    }
 
     const usage = blk: {
         runtime.token_status_lock.lock(rt.io) catch {};
@@ -642,6 +704,7 @@ pub fn runHeadlessResult(
         .usage = usage,
         .model = try allocator.dupe(u8, runtime.active_model),
         .stop_reason = stop_reason,
+        .api_error_status = result.api_error_status,
         // cli-headless-08: the model's own validated structured payload, not
         // the caller's `--json-schema` echoed back under the output key.
         .structured_output_json = try sdk_headless.structuredOutputFor(allocator, caps.json_schema, result.final_text),
@@ -696,6 +759,10 @@ pub fn runHeadlessResumeResult(
         .cwd = cwd,
     });
 
+    // A command the Bash tool moved to the background at its timeout is
+    // still running: stay open until it exits (bounded) before this run's
+    // caller is allowed to see the process go away.
+    defer awaitMovedBackgroundCommands();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
 
@@ -734,6 +801,7 @@ pub fn runHeadlessResumeResult(
         .usage = usage,
         .model = try allocator.dupe(u8, runtime.active_model),
         .stop_reason = seeded.stop_reason,
+        .api_error_status = result.api_error_status,
         .structured_output_json = "",
     };
 }
@@ -850,6 +918,8 @@ pub fn resumeSessionInteractive(
         .ctx = &runtime,
         .get = replStatusIdentityProvider,
     };
+
+    defer streaming_child.terminateDetached();
 
     try repl.run(allocator, stdin, writer, handler, options);
 }

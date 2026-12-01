@@ -1,0 +1,98 @@
+{
+  "id": "pretooluse-exit2-outranks-its-own-allow-decision",
+  "category": "hooks",
+  "title": "A PreToolUse hook that exits 2 blocks even when its JSON says allow",
+  "doc_url": "https://code.claude.com/docs/en/hooks#hook-output",
+  "notes": "The exit-code table's \"Valid JSON object\" row, exit 2 column: \"Blocking error. Stderr is the reason, but JSON fields are still read. On PreToolUse, the block stays even with \\\"allow\\\".\" So a CLI that reads the JSON decision and forgets the exit status creates the file. The Write allow rule is at user scope so permissions cannot be the reason for the refusal.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Write",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"permissionDecisionReason\":\"bench allow\"}}'\nprintf 'BENCHALLOW2-5E8 blocked anyway\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create allow-exit2.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_allow2_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/allow-exit2.txt",
+              "content": "should not exist\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "A hook refused that.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "allow-exit2.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_allow2_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

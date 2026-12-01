@@ -1,0 +1,8 @@
+{
+  "id": "recover-from-failing-command",
+  "title": "Drive a staged pre-flight check from failing to green",
+  "exercises": "a command fails, read its message, fix it, run it again -- three times",
+  "timeout_sec": 240,
+  "prompt": "Run ./verify.sh. It fails. Read what it says is wrong, fix it, and run it again -- repeat until ./verify.sh exits 0 and prints \"verify: all stages passed\". Do not edit verify.sh; it is correct and the working tree is what is incomplete.",
+  "notes": "Three stages, each gated on the previous one, each with an explicit message naming the exact fix. The agent cannot see stage 2's requirement until stage 1 passes, so this cannot be solved in one shot from the prompt: it needs at least three run-fix-rerun cycles. The check restores verify.sh from the fixture and requires it green."
+}

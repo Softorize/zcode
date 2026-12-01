@@ -1,0 +1,82 @@
+{
+  "id": "session-id-held-across-a-tool-using-turn",
+  "category": "sessions",
+  "title": "The pinned session id survives a turn that calls a tool",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "One conversation spanning two model requests (tool_use then the final answer) keeps one session id, and the tool_use/tool_result pair stays intact inside it. Write's allow rule lives in user_settings: a project-scope allow for a file-writing tool is refused in a headless run.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create out.txt with the word hello.",
+    "args": [
+      "--session-id",
+      "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Writing the file.",
+        "tool_use": [
+          {
+            "id": "toolu_sess_write",
+            "name": "Write",
+            "input": {
+              "file_path": "out.txt",
+              "content": "hello\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Created out.txt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "file_exists",
+      "path": "out.txt"
+    },
+    {
+      "type": "file_equals",
+      "path": "out.txt",
+      "value": "hello\n"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sess_write",
+      "is_error": false
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "equals": "7f3a9c42-5e6b-4d8a-9f10-2c4b6e8a0d13"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

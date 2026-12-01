@@ -1,0 +1,84 @@
+{
+  "id": "permission-denials-in-stream-json-result",
+  "category": "permissions",
+  "title": "The stream-json result envelope lists the run's permission denials",
+  "doc_url": "https://code.claude.com/docs/en/headless#turn-off-permission-prompts-in-unattended-runs",
+  "notes": "\"With --output-format stream-json ... the final result message lists them in permission_denials.\" The assertions only check the shape -- the key is present, it is an array, and it has at least one entry after a call was refused -- so nothing depends on the field names inside an entry.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Create a directory called denied-dir."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_denials_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir denied-dir",
+              "description": "Create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "file_not_exists",
+      "path": "denied-dir"
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.permission_denials",
+      "jsonl_line": -1
+    },
+    {
+      "type": "json_path_type",
+      "path": "$.permission_denials",
+      "is": "array",
+      "jsonl_line": -1
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.permission_denials[0]",
+      "jsonl_line": -1
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

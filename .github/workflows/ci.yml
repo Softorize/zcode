@@ -146,6 +146,14 @@ jobs:
           ZCODE_LIVE_LOCAL_REQUIRED: "1"
         run: bash scripts/ci/live_local_provider_smoke.sh
 
+      - name: Run live openai-compatible provider smoke
+        if: vars.ZCODE_LIVE_COMPAT_SMOKE == '1'
+        env:
+          ZCODE_LIVE_COMPAT_BASE_URL: ${{ vars.ZCODE_LIVE_COMPAT_BASE_URL }}
+          ZCODE_LIVE_COMPAT_MODEL: ${{ vars.ZCODE_LIVE_COMPAT_MODEL }}
+          ZCODE_LIVE_COMPAT_REQUIRED: "1"
+        run: bash scripts/ci/live_openai_compatible_smoke.sh
+
       - name: Build VS Code extension
         run: |
           cd extensions/vscode
@@ -196,3 +204,49 @@ jobs:
             exit 1
           fi
           echo "OK: release binary is byte-for-byte reproducible."
+
+  parity-bench:
+    # Non-blocking on purpose: the parity benchmark is a ratchet, not a gate.
+    # It fails only when a scenario zcode already passed (bench/baseline.json)
+    # regresses -- and even then it must not stop a PR landing, because the
+    # benchmark itself is new and its scenario set is still growing. Promote it
+    # to blocking once the baseline has been stable for a few releases.
+    name: parity benchmark (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
+      - name: Build the binary under test
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Check the parity baseline
+        env:
+          # The runner's `claude` is absent and must stay absent: this job
+          # only ever runs the zcode leg, against the local scripted mock.
+          BENCH_ZCODE_BIN: ${{ github.workspace }}/zig-out/bin/zcode
+        run: |
+          # No network, no API key, no reference CLI: bench/mockapi.py binds a
+          # loopback port per scenario and answers every request from the
+          # scenario's own script. Python 3 stdlib only.
+          python3 --version
+          bench/run.sh --check-baseline --jobs 4
+
+      - name: Upload the benchmark report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: parity-bench-zcode
+          path: bench/results/zcode.json
+          if-no-files-found: ignore

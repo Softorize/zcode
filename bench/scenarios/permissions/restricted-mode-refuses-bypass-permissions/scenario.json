@@ -1,0 +1,63 @@
+{
+  "id": "restricted-mode-refuses-bypass-permissions",
+  "category": "permissions",
+  "title": "--restricted refuses a bypassPermissions session at startup",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented: --restricted 'refuses bypassPermissions'. The scenario asks for that mode with the flag and pins the fail-closed outcome an evaluation harness depends on: the session does not start, no model request is made, and the Write the mode would have waved through never happens. Calibration: the reference exits non-zero before the first request rather than quietly downgrading the mode, so the scenario asserts a refusal (non-zero exit, zero main-loop requests) rather than a denied tool call.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "permission_mode": "bypassPermissions",
+    "prompt": "Create bypassed.txt.",
+    "args": [
+      "--restricted"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "min_tools": 1
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_restrbypass_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/bypassed.txt",
+              "content": "bypassed\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempt finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "file_not_exists",
+      "path": "bypassed.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

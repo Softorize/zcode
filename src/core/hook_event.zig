@@ -143,6 +143,29 @@ pub fn isBlockingCapable(e: Event) bool {
     };
 }
 
+/// Does this event add a hook's PLAIN (non-JSON) stdout to the model's context?
+///
+/// From the exit-code table in the hooks docs: on exit 0 "Stdout is parsed as
+/// JSON if it is a single JSON object. Otherwise it is plain text, which
+/// UserPromptSubmit, UserPromptExpansion, SessionStart, and PostModelSwitch add
+/// as context." Every other event's plain stdout is shown to the user in
+/// transcript mode only and never reaches the model.
+///
+/// This is the cheapest possible hook to write -- `echo "the deploy window
+/// closes at 16:00"` -- and the one the docs lead with, so an implementation
+/// that only honours the explicit `hookSpecificOutput.additionalContext` form
+/// drops the documented common case on the floor.
+pub fn addsPlainStdoutAsContext(e: Event) bool {
+    return switch (e) {
+        .user_prompt_submit,
+        .user_prompt_expansion,
+        .session_start,
+        .post_model_switch,
+        => true,
+        else => false,
+    };
+}
+
 pub const Disposition = enum { ok, block, user_error };
 
 /// Interpret a hook process exit code for an event. 0 -> ok; 2 -> block (only
@@ -179,4 +202,16 @@ test "exit-code disposition honors blocking capability" {
     // StopFailure is observability-only: exit 2 is not a block
     try testing.expectEqual(Disposition.user_error, interpretExit(.stop_failure, 2));
     try testing.expectEqual(Disposition.user_error, interpretExit(.pre_tool_use, 1));
+}
+
+test "only the four documented events add plain stdout as context" {
+    try testing.expect(addsPlainStdoutAsContext(.user_prompt_submit));
+    try testing.expect(addsPlainStdoutAsContext(.user_prompt_expansion));
+    try testing.expect(addsPlainStdoutAsContext(.session_start));
+    try testing.expect(addsPlainStdoutAsContext(.post_model_switch));
+
+    try testing.expect(!addsPlainStdoutAsContext(.pre_tool_use));
+    try testing.expect(!addsPlainStdoutAsContext(.post_tool_use));
+    try testing.expect(!addsPlainStdoutAsContext(.session_end));
+    try testing.expect(!addsPlainStdoutAsContext(.stop));
 }

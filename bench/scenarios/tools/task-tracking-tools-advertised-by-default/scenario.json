@@ -1,0 +1,61 @@
+{
+  "id": "task-tracking-tools-advertised-by-default",
+  "category": "tools",
+  "title": "The four task-tracking tools are advertised by default and TodoWrite is not",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#task-tool-availability",
+  "notes": "Documented: 'The task-tracking tools, TaskCreate, TaskGet, TaskUpdate, TaskList, and TodoWrite, are available by default only on Opus 4.7, Sonnet 4.6, Haiku 4.5, and earlier models. Wherever the tools are available, you get the four Task tools, or TodoWrite instead when you set CLAUDE_CODE_ENABLE_TASKS=0.' TodoWrite's own row adds that it is 'Disabled by default in favor of TaskCreate, TaskGet, TaskList, and TaskUpdate'. The benchmark model is an earlier Sonnet, so this is the default arm: four Task tools present, TodoWrite absent. The assertion reads tool NAMES only. Both arms pass the same --tools list naming all five task tools, because a CLI may hold tools behind a tool-search mechanism rather than advertising them up front; naming them makes the advertised set the thing under test rather than the discovery mechanism, and the documented 'If you name one of the task-tracking tools here, Claude Code also opts the session in' makes the list legitimate for both arms. The only difference between the two scenarios is the environment variable, so whichever set turns up is the switch's doing.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,TaskCreate,TaskUpdate,TaskGet,TaskList,TodoWrite"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Task tool set checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "TaskCreate",
+        "TaskUpdate",
+        "TaskGet",
+        "TaskList"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "TodoWrite"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

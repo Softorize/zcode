@@ -28,7 +28,7 @@ closer to the project.
 Per run:
 
 ```bash
-zcode --allowedTools "Read,Grep,Bash(git status)" --print "what changed?"
+zcode --allowedTools "Read,Grep,Bash(git status:*)" --print "what changed?"
 zcode --disallowedTools "Bash,Write" --print "review this diff"
 zcode --tools ""           # disable all tools
 zcode --tools default      # unrestricted
@@ -37,18 +37,48 @@ zcode --tools default      # unrestricted
 `--allowedTools` / `--disallowedTools` are comma-separated and repeatable.
 Inside a session, `/permissions` shows and edits the rules.
 
+`--allowedTools` **pre-approves**, it does not restrict: each entry becomes an
+allow rule "in addition to settings.json files", so the named calls run
+without a prompt and everything else keeps its usual posture. It does *not*
+narrow the tool set advertised to the model — `--tools` is the flag that does
+that, and `--disallowedTools` is the one that removes a tool. Note what that
+means for a bare tool name: `--allowedTools Bash` pre-approves *every* shell
+command for the run, so scope it (`--allowedTools "Bash(git status:*)"`) when
+that is not what you want.
+
+In `--disallowedTools`, a bare `*` is a wildcard and removes **every** tool
+(`zcode --disallowedTools "*" --print "..."` advertises none). Only the bare
+form is a wildcard: a scoped entry stays a permission rule about one call
+shape, so `--disallowedTools "Bash(rm:*)"` leaves Bash advertised and only
+refuses that call.
+
+A `deny` or `ask` rule may put a **glob in the tool-name position**, and it
+must match the whole name: `*` is every tool and `mcp__*` is every MCP tool on
+every server, including servers added after the rule was written. One such
+rule does both jobs at once - a bare-name match removes the tool from the
+model's context *and* refuses the call, so a name the model guesses, an alias,
+or a `tool_use` replayed from a resumed session does not get through. An
+`allow` rule's tool position stays literal (`*` aside): a glob that widens an
+allow is a hole, and only deny-shaped rules take one.
+
 ## Approval modes
 
 `--approval-mode <mode>`, also spelled `--permission-mode`. Default
-`tiered-auto`. Also settable as `approval_mode` in `config.toml`.
+`tiered-auto` interactively; a headless run (`--print`, `run`, `exec`) with no
+mode flag starts in the reference's Manual mode instead, which appears as
+`default` and denies any call no allow rule, hook or flag approved. Also
+settable as `approval_mode` in `config.toml`, and as
+`permissions.defaultMode` in `settings.json` — either of which wins over that
+headless default.
 
 | Mode | Behaviour |
 | --- | --- |
-| `tiered-auto` | Low/medium-risk calls run; high-risk calls prompt. The default. |
+| `tiered-auto` | Low/medium-risk calls run; high-risk calls prompt. The interactive default. |
+| `default` | Read-only calls run; anything else prompts, and is denied where there is nobody to prompt. The headless default. |
 | `manual` | Prompt for anything that is not explicitly allowed. |
 | `strict` | Never prompt. A call that would need approval is blocked. |
 | `acceptEdits` | Accept file edits without prompting. |
-| `plan` | Plan only; no mutating tool calls. |
+| `plan` | Plan only; no mutating tool calls, and no allow rule lifts that — until you approve the plan, after which the session returns to the ordinary posture. |
 | `bypassPermissions` | Skip permission checks. |
 | `dontAsk` | Never prompt. |
 | `auto` | Accepted for compatibility, and approximated - there is no cloud classifier behind it. |
@@ -159,3 +189,46 @@ zcode trust revoke [path]
 zcode trust hooks | hook-allow <path> | hook-revoke <path>
 zcode trust marketplace | marketplace-allow <prefix> | marketplace-block <prefix>
 ```
+
+### What a headless run trusts
+
+Two kinds of repository-supplied content are treated as approved in a
+`--print`/SDK run even when the workspace was never trusted: hooks declared in
+the project's `.claude/settings.json`, and MCP servers declared in its
+`.mcp.json`. This matches the documented reference behaviour and is what makes
+a project hook or a project MCP server work in CI without a prompt that nobody
+could answer. An interactive session still needs `zcode trust allow`.
+
+Everything else stays on the trust store in every kind of run: the project's
+`permissions.allow` rules and `additionalDirectories`, frontmatter hooks in a
+project subagent or `SKILL.md`, the legacy `.zcode/hooks/*.sh` files, and a
+`headersHelper` on a `.mcp.json` server.
+
+Five ways to switch the headless grant off, from blunt to surgical:
+
+| Switch | Effect |
+| --- | --- |
+| `ZCODE_WORKSPACE_TRUST=never` | Nothing repo-supplied executes, store entry or not |
+| `"workspaceTrust": "never"` or `"store"` in user, `--settings` or managed settings | Same, as policy. A managed value cannot be lifted by the env var |
+| `--bare` | Reads no project hooks, skills, commands, subagents, plugins or `.mcp.json` |
+| `--setting-sources user` | Reads neither the project's settings files nor its `.mcp.json` |
+| `zcode trust hook-revoke <file>` | Blocks that one hook-declaring file, under any policy and in any run |
+
+`ZCODE_WORKSPACE_TRUST=always` goes the other way, for an automation host that
+owns its checkout: every run treats the working tree's content as the
+operator's own. The `workspaceTrust` key is deliberately **not** read from a
+repository settings file, so a checkout cannot vote on its own trust — and it
+*is* read regardless of `--setting-sources`, because a selection of which files
+configure a session should not be able to drop a safety pin.
+
+A decision you recorded about one file outranks any grant made about the
+directory: `zcode trust hook-allow <file>` covers exactly the version of the
+file you looked at, so editing the file withdraws the grant, and
+`zcode trust hook-revoke <file>` keeps blocking it even in a headless run or a
+workspace in the trust store. `hook-allow` again is how you re-approve it.
+
+When something other than a decision about the file itself is what let
+repository content run, zcode prints one line to stderr naming the directory,
+the file and the way to withdraw it. That covers both the headless grant and a
+`zcode trust allow` recorded by an earlier zcode, which did not authorise a
+project `settings.json` hook at the time it was written.

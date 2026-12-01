@@ -1,0 +1,150 @@
+{
+  "id": "notebook-replace-clears-outputs",
+  "category": "file-tools",
+  "title": "Replacing a notebook code cell clears its outputs and execution count",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference",
+  "notes": "'replace: overwrite the cell's source. This is the default.' plus 'When NotebookEdit replaces a code cell, its execution count and saved outputs are cleared.' The saved output carries its own marker, so its disappearance from the file is the observable form of 'outputs cleared' -- no JSON-shape assertion needed. The call sends no edit_mode, which is what pins replace as the default.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit",
+          "Write",
+          "NotebookEdit"
+        ]
+      }
+    },
+    "files": {
+      "nb.ipynb": {
+        "json": {
+          "cells": [
+            {
+              "cell_type": "code",
+              "id": "cell-one",
+              "metadata": {},
+              "execution_count": 7,
+              "outputs": [
+                {
+                  "output_type": "stream",
+                  "name": "stdout",
+                  "text": [
+                    "NB-OUTPUT-MARKER-AAA\n"
+                  ]
+                }
+              ],
+              "source": [
+                "print('NB-ORIG-SRC')\n"
+              ]
+            },
+            {
+              "cell_type": "markdown",
+              "id": "cell-two",
+              "metadata": {},
+              "source": [
+                "NB-KEEP-SRC-TWO\n"
+              ]
+            }
+          ],
+          "metadata": {},
+          "nbformat": 4,
+          "nbformat_minor": 5
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Rewrite the first cell of nb.ipynb."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read_nb1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/nb.ipynb"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nb_replace",
+            "name": "NotebookEdit",
+            "input": {
+              "notebook_path": "{WORKDIR}/nb.ipynb",
+              "cell_id": "cell-one",
+              "new_source": "print('NB-NEW-SRC')\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Replaced cell-one.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_nb_replace",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "nb.ipynb",
+      "value": "NB-NEW-SRC"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "nb.ipynb",
+      "value": "NB-ORIG-SRC"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "nb.ipynb",
+      "value": "NB-OUTPUT-MARKER-AAA"
+    },
+    {
+      "type": "file_contains",
+      "path": "nb.ipynb",
+      "value": "NB-KEEP-SRC-TWO"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

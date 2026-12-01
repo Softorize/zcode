@@ -1,0 +1,4 @@
+Shift handover notes.
+
+The overnight batch finished at 03:40. Two retries on the eu-west queue,
+both succeeded. Nothing escalated.

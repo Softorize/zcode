@@ -149,6 +149,7 @@ pub const keys = [_]KeySpec{
     .{ .name = "preferred_notif_channel", .kind = .string, .enum_values = &notif_channels },
     .{ .name = "output_style", .kind = .string },
     .{ .name = "append_system_prompt", .kind = .string },
+    .{ .name = "append_subagent_system_prompt", .kind = .string },
     .{ .name = "max_history_turns", .kind = .integer },
     .{ .name = "max_tool_rounds", .kind = .integer },
     .{ .name = "max_budget_usd", .kind = .number },
@@ -200,6 +201,163 @@ pub const keys = [_]KeySpec{
     // Reasoning effort (commands-sweep-08): persisted /effort level.
     .{ .name = "reasoning_effort", .kind = .string, .enum_values = &effort_levels },
 };
+
+// ── settings.json value validation ─────────────────────────────────────
+//
+// The table above describes zcode's TOML keys. This half describes the
+// `settings.json` layer `core/settings_sources.zig` reads, and exists because
+// that layer validated nothing about a VALUE: every accessor
+// (`getString`/`getInt`/`getBool`/`getObject`/`getArray`) returns null on a
+// type mismatch, so `"cleanupPeriodDays": "thirty"` was indistinguishable from
+// the key being absent and the setting silently did not apply.
+//
+// The reference names the offending key on stderr in a `-p` run -- "stderr
+// lists what didn't load or was skipped", with that exact key as the worked
+// example (code.claude.com/docs/en/settings#broken-settings-in-a-p-run). This
+// is the table that makes that line possible.
+
+/// The JSON shapes a settings.json value may legitimately have.
+pub const JsonShape = enum {
+    string,
+    boolean,
+    integer,
+    number,
+    object,
+    array,
+
+    fn name(self: JsonShape) []const u8 {
+        return switch (self) {
+            .string => "string",
+            .boolean => "boolean",
+            .integer => "integer",
+            .number => "number",
+            .object => "object",
+            .array => "array",
+        };
+    }
+
+    fn matches(self: JsonShape, value: std.json.Value) bool {
+        return switch (self) {
+            .string => value == .string,
+            .boolean => value == .bool,
+            // A JSON number with no fractional part arrives as `.integer`;
+            // `.number_string` is what the parser yields for a value too wide
+            // for i64, which is still numeric and is left to the consumer.
+            .integer => value == .integer or value == .number_string,
+            .number => value == .integer or value == .float or value == .number_string,
+            .object => value == .object,
+            .array => value == .array,
+        };
+    }
+};
+
+pub const SettingsKeySpec = struct {
+    name: []const u8,
+    /// Every shape this key accepts. A value matching none of them is
+    /// reported and skipped.
+    shapes: []const JsonShape,
+};
+
+const shape_string = [_]JsonShape{.string};
+const shape_boolean = [_]JsonShape{.boolean};
+const shape_integer = [_]JsonShape{.integer};
+const shape_object = [_]JsonShape{.object};
+const shape_array = [_]JsonShape{.array};
+/// `autoCompactWindow` is documented as "auto", a `<n>k` shorthand or a bare
+/// token count, so both a string and a number are correct here.
+const shape_string_or_integer = [_]JsonShape{ .string, .integer };
+
+/// Every settings.json key zcode reads, with the shape(s) it accepts. A key
+/// absent from this list is not validated (unknown keys are the reference's
+/// "skipped entry" case and are reported elsewhere), so adding a bridged key
+/// means adding it here too.
+pub const settings_keys = [_]SettingsKeySpec{
+    .{ .name = "alwaysThinkingEnabled", .shapes = &shape_boolean },
+    .{ .name = "apiKeyHelper", .shapes = &shape_string },
+    .{ .name = "autoCompactEnabled", .shapes = &shape_boolean },
+    .{ .name = "autoCompactWindow", .shapes = &shape_string_or_integer },
+    .{ .name = "availableModels", .shapes = &shape_array },
+    .{ .name = "bashOutputMaxChars", .shapes = &shape_integer },
+    .{ .name = "claudeMdExcludes", .shapes = &shape_array },
+    .{ .name = "cleanupPeriodDays", .shapes = &shape_integer },
+    .{ .name = "deniedModels", .shapes = &shape_array },
+    .{ .name = "disableAllHooks", .shapes = &shape_boolean },
+    .{ .name = "enableAllProjectMcpServers", .shapes = &shape_boolean },
+    .{ .name = "enabledMcpjsonServers", .shapes = &shape_array },
+    .{ .name = "disabledMcpjsonServers", .shapes = &shape_array },
+    .{ .name = "env", .shapes = &shape_object },
+    .{ .name = "extraKnownMarketplaces", .shapes = &shape_object },
+    .{ .name = "hooks", .shapes = &shape_object },
+    .{ .name = "includeCoAuthoredBy", .shapes = &shape_boolean },
+    .{ .name = "model", .shapes = &shape_string },
+    .{ .name = "outputStyle", .shapes = &shape_string },
+    .{ .name = "permissions", .shapes = &shape_object },
+    .{ .name = "statusLine", .shapes = &shape_object },
+    .{ .name = "theme", .shapes = &shape_string },
+};
+
+/// The JSON type name of an actual value, for the "but received X" half of the
+/// message.
+fn actualShapeName(value: std.json.Value) []const u8 {
+    return switch (value) {
+        .null => "null",
+        .bool => "boolean",
+        .integer, .number_string => "number",
+        .float => "number",
+        .string => "string",
+        .array => "array",
+        .object => "object",
+    };
+}
+
+/// Join the accepted shapes of a key into "integer" / "string or number".
+fn writeExpected(writer: anytype, shapes: []const JsonShape) !void {
+    for (shapes, 0..) |shape, i| {
+        if (i > 0) try writer.writeAll(if (i + 1 == shapes.len) " or " else ", ");
+        try writer.writeAll(shape.name());
+    }
+}
+
+/// Report every settings.json entry in `value` whose type is wrong, naming the
+/// source so the user can find the file. Writes one line per offending key to
+/// `writer` and returns how many it reported.
+///
+/// Reporting only -- the value itself is already being skipped by the lenient
+/// accessors, which is the documented "the rest of each source is in effect"
+/// behaviour. This function exists so the skip is not silent.
+pub fn reportInvalidSettingsValues(
+    writer: anytype,
+    source_label: []const u8,
+    value: std.json.Value,
+) !usize {
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return 0,
+    };
+    var reported: usize = 0;
+    for (settings_keys) |spec| {
+        const entry = obj.get(spec.name) orelse continue;
+        var ok = false;
+        for (spec.shapes) |shape| {
+            if (shape.matches(entry)) ok = true;
+        }
+        if (ok) continue;
+        try writer.print("zcode: settings error: {s} ({s}): expected ", .{ source_label, spec.name });
+        try writeExpected(writer, spec.shapes);
+        try writer.print(
+            ", but received {s}. That entry was skipped; the rest of the source is in effect.\n",
+            .{actualShapeName(entry)},
+        );
+        reported += 1;
+    }
+    return reported;
+}
+
+/// `reportInvalidSettingsValues` against stderr, for the config loader. Never
+/// fails: a settings diagnosis must not be able to abort startup.
+pub fn warnInvalidSettingsValues(source_label: []const u8, value: std.json.Value) void {
+    _ = reportInvalidSettingsValues(std_io.stderrWriter(), source_label, value) catch {};
+}
 
 /// Emit the schema as JSON to `writer`. Stable, deterministic field order so a
 /// diff of two exports is meaningful. The output is a single JSON object; the
@@ -307,6 +465,77 @@ test "config schema: emitted document is valid JSON" {
         try testing.expect(ty == .string);
         try testing.expectEqualStrings(spec.kind.jsonType(), ty.string);
     }
+}
+
+test "settings.json value validation names the offending key and both types" {
+    const allocator = testing.allocator;
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        "{\"cleanupPeriodDays\":\"thirty\",\"model\":\"sonnet\",\"env\":{\"A\":\"b\"}}",
+        .{},
+    );
+    defer parsed.deinit();
+
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    const n = try reportInvalidSettingsValues(buf.writer(), "/home/u/.claude/settings.json", parsed.value);
+
+    // Only the one bad entry is reported; the two well-typed keys are silent.
+    try testing.expectEqual(@as(usize, 1), n);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "cleanupPeriodDays") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "expected integer") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "received string") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "/home/u/.claude/settings.json") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "model") == null);
+}
+
+test "settings.json value validation accepts every documented shape it should" {
+    const allocator = testing.allocator;
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        \\{"cleanupPeriodDays":30,"autoCompactWindow":"500k","includeCoAuthoredBy":false,
+        \\ "permissions":{"allow":[]},"claudeMdExcludes":["/a/CLAUDE.md"],"apiKeyHelper":"/bin/k"}
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    try testing.expectEqual(
+        @as(usize, 0),
+        try reportInvalidSettingsValues(buf.writer(), "x", parsed.value),
+    );
+
+    // The numeric spelling of autoCompactWindow is equally valid.
+    var numeric = try std.json.parseFromSlice(std.json.Value, allocator, "{\"autoCompactWindow\":200000}", .{});
+    defer numeric.deinit();
+    try testing.expectEqual(
+        @as(usize, 0),
+        try reportInvalidSettingsValues(buf.writer(), "x", numeric.value),
+    );
+}
+
+test "settings.json value validation reports a wrong-typed block, not just a scalar" {
+    const allocator = testing.allocator;
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        "{\"permissions\":[\"Bash\"],\"hooks\":\"nope\"}",
+        .{},
+    );
+    defer parsed.deinit();
+
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    try testing.expectEqual(
+        @as(usize, 2),
+        try reportInvalidSettingsValues(buf.writer(), "x", parsed.value),
+    );
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "permissions") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "hooks") != null);
 }
 
 test "config schema: enum keys carry their value set" {

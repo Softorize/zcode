@@ -33,6 +33,8 @@ const git_ref = @import("core/git_ref.zig");
 const git_fs = @import("core/git_fs.zig");
 const git_extra = @import("tools/git_extra.zig");
 const skill_usage_mod = @import("core/skill_usage.zig");
+const slash_expansion = @import("core/slash_expansion.zig");
+const skill_types = @import("core/skill_types.zig");
 const arg_sub = @import("core/argument_substitution.zig");
 const trust_mod = @import("core/trust.zig");
 const compaction_mod = @import("core/compaction.zig");
@@ -123,12 +125,17 @@ fn normalizeCommandSynonyms(buf: *[128]u8, command: []const u8) []const u8 {
 }
 
 /// permissions-settings-006: what every in-session route into a
-/// permission-bypass posture answers with when managed settings forbid it.
+/// permission-bypass posture answers with when a settings file forbids it.
 /// Shared so the refusal reads the same whether it came from `/yolo`, the
 /// auto-mode dialog or `/permissions mode bypassPermissions`.
-pub const BYPASS_DISABLED_BY_MANAGED_SETTINGS =
-    "permission bypass is disabled on this machine by managed settings " ++
-    "(permissions.disableBypassPermissionsMode). Approvals stay on.";
+///
+/// It no longer names the managed scope, because the key is documented as
+/// working from any settings file -- a user who set it in their own
+/// settings.json gets this same refusal, and blaming "managed settings"
+/// would send them hunting for a policy file that does not exist.
+pub const BYPASS_DISABLED_BY_SETTINGS =
+    "permission bypass is disabled by permissions.disableBypassPermissionsMode " ++
+    "in this machine's settings. Approvals stay on.";
 
 /// True when `arg` looks like a request for help: `help`, `-h`,
 /// `--help`. Ported from COMMON_HELP_ARGS in
@@ -253,13 +260,16 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // fullscreen auto-mode dialog, and the command-palette/runtime-panel
         // entries that dispatch `/yolo`. Yolo mode auto-approves every tool,
         // which IS the posture `permissions.disableBypassPermissionsMode`
-        // exists to forbid, so the managed kill switch has to hold here too.
-        // Gating the chokepoint rather than each caller means a new UI
-        // affordance cannot reintroduce the hole.
-        if (permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd)) {
+        // exists to forbid, so the kill switch has to hold here too -- from
+        // EITHER scope (`...AnyScope`), since the key is documented to work
+        // from any settings file and a user-scope lockout that `/yolo` could
+        // undo would not be a lockout at all. Gating the chokepoint rather
+        // than each caller means a new UI affordance cannot reintroduce the
+        // hole.
+        if (permission_rules_mod.bypassPermissionsDisabledAnyScope(allocator, runtime.shell_cwd)) {
             runtime.yolo_mode = false;
             runtime.auto_approve_high = runtime.original_auto_approve_high;
-            return @as(?[]u8, try allocator.dupe(u8, BYPASS_DISABLED_BY_MANAGED_SETTINGS));
+            return @as(?[]u8, try allocator.dupe(u8, BYPASS_DISABLED_BY_SETTINGS));
         }
         runtime.yolo_mode = true;
         runtime.auto_approve_high = true;
@@ -3035,9 +3045,16 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         switch (outcome) {
             .none => {}, // fall through to the unknown-command path below
             .message => |msg| return @as(?[]u8, msg),
-            .prompt => |prompt| {
-                defer allocator.free(prompt);
-                return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(prompt, null, .execution));
+            .prompt => |resolved| {
+                var owned = resolved;
+                defer owned.deinit(allocator);
+                // Same policy as `sdk/headless.runTurn`: the command's or
+                // skill's `allowed-tools` is granted for the turn that invoked
+                // it and handed straight back, so a `/name` never buys a
+                // session-wide (let alone persisted) permission.
+                var tools_grant = runtime.grantTurnAllowedTools(owned.allowed_tools);
+                defer runtime.revokeTurnAllowedTools(&tools_grant);
+                return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(owned.text, null, .execution));
             },
         }
     }
@@ -3052,12 +3069,31 @@ pub const ResolveOutcome = union(enum) {
     /// Neither a custom command nor a skill matched -- let the caller fall
     /// through to the existing unknown-command UX.
     none,
-    /// A rendered prompt to dispatch through the agent runtime. Owned slice;
-    /// the caller frees it after dispatch.
-    prompt: []u8,
+    /// A rendered prompt to dispatch through the agent runtime, plus the
+    /// `allowed-tools` the resolved command/skill declared. The caller frees
+    /// both with `Resolved.deinit` after dispatch.
+    prompt: Resolved,
     /// A direct one-line message to show the user (e.g. a skill that exists but
     /// is not user-invocable). Owned slice; the caller returns it as-is.
     message: []u8,
+};
+
+/// The dispatchable half of a resolved `/name`: the prompt to send and the
+/// per-turn permission grant the file asked for. Both are owned.
+///
+/// `allowed_tools` used to be dropped here, which left the REPL and the
+/// headless front end disagreeing about how much permission a `/name` buys --
+/// identical input, different behaviour. One resolver has to mean one policy,
+/// so the field is carried through and the caller applies it for the turn it
+/// dispatches, exactly as `sdk/headless.runTurn` does.
+pub const Resolved = struct {
+    text: []u8,
+    allowed_tools: [][]u8,
+
+    pub fn deinit(self: *Resolved, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        skill_types.freeStrList(allocator, self.allowed_tools);
+    }
 };
 
 /// Resolve `command` (a leading-slash token, e.g. `/deploy staging`) against the
@@ -3069,54 +3105,25 @@ pub const ResolveOutcome = union(enum) {
 /// skill that exists but is not user-invocable, and `.none` when nothing matches
 /// (so the caller's unknown-command path still fires).
 pub fn resolveCustomOrSkill(allocator: std.mem.Allocator, cwd: []const u8, command: []const u8, session_id: []const u8) !ResolveOutcome {
-    if (command.len < 2 or command[0] != '/') return .none;
-
-    // Split `/deploy staging` into name `deploy` and args `staging`. Split on
-    // the first space only; a namespaced name like `frontend:build` keeps its
-    // colon (Task 3 produces those) because we never split on colon.
-    const rest = command[1..];
-    const name = if (std.mem.indexOfScalar(u8, rest, ' ')) |sp|
-        std.mem.trim(u8, rest[0..sp], " \t")
-    else
-        std.mem.trim(u8, rest, " \t");
-    const args = if (std.mem.indexOfScalar(u8, rest, ' ')) |sp|
-        std.mem.trim(u8, rest[sp + 1 ..], " \t")
-    else
-        "";
-
-    if (name.len == 0) return .none;
-
-    // 1. Custom commands. `findByName` errors with CommandNotFound when absent;
-    //    treat that (and only that) as a miss so genuine errors still surface.
-    if (commands_mod.renderRun(allocator, cwd, name, args)) |prompt| {
-        // Record the invocation for usage-frequency ranking (misc-utils-15).
-        skill_usage_mod.recordSkill(allocator, name);
-        return .{ .prompt = prompt };
-    } else |err| switch (err) {
-        error.CommandNotFound => {},
-        else => return err,
+    // The resolution itself lives in `core/slash_expansion.zig` so the headless
+    // (`--print`) path expands a `/name` invocation through the very same code
+    // the REPL does. This wrapper keeps the REPL's narrower return shape, but it
+    // does NOT drop the expansion's `allowed_tools` any more: dropping it made
+    // the same `/name` buy different permissions depending on which front end
+    // the user typed it into.
+    var outcome = try slash_expansion.resolve(allocator, cwd, command, session_id);
+    switch (outcome) {
+        .none => return .none,
+        .message => |m| return .{ .message = m },
+        .expanded => |*exp| {
+            const prompt = exp.prompt;
+            const allowed = exp.allowed_tools;
+            exp.prompt = &.{};
+            exp.allowed_tools = &.{};
+            exp.deinit(allocator);
+            return .{ .prompt = .{ .text = prompt, .allowed_tools = allowed } };
+        },
     }
-
-    // 2. Skills. `findByName` returns null when absent. A skill that exists but
-    //    is not user-invocable returns a message rather than falling through to
-    //    "unknown command" -- it tells the user why their `/name` did nothing.
-    if (try skills_mod.findByName(allocator, cwd, name)) |found| {
-        var skill = found;
-        defer skill.deinit(allocator);
-        if (!skill.user_invocable) {
-            return .{ .message = try std.fmt.allocPrint(
-                allocator,
-                "skill '{s}' is not user-invocable",
-                .{name},
-            ) };
-        }
-        const prompt = try skills_mod.renderRun(allocator, cwd, name, args, session_id);
-        // Record the invocation for usage-frequency ranking (misc-utils-15).
-        skill_usage_mod.recordSkill(allocator, name);
-        return .{ .prompt = prompt };
-    }
-
-    return .none;
 }
 
 /// Build the `/statusline` instruction prompt (commands-07). `hint` is the
@@ -3450,18 +3457,19 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
         );
     }
 
-    // permissions-settings-006: the managed bypass kill switch has to hold
-    // here too. Startup refuses `-y` / `--permission-mode bypassPermissions`
-    // when managed settings disable bypass; without this, a session could
+    // permissions-settings-006: the bypass kill switch has to hold here too,
+    // from EITHER scope. Startup refuses `-y` / `--permission-mode
+    // bypassPermissions` when policy disables bypass and downgrades the mode
+    // when the ordinary settings chain does; without this, a session could
     // simply switch into it afterwards -- and `/permissions mode` PERSISTS the
     // mode, so the next startup would inherit it.
     if (permission_rules_mod.isBypassModeName(requested) and
-        permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd))
+        permission_rules_mod.bypassPermissionsDisabledAnyScope(allocator, runtime.shell_cwd))
     {
         return allocator.dupe(
             u8,
-            "permission bypass is disabled on this machine by managed settings " ++
-                "(permissions.disableBypassPermissionsMode). The permission mode is unchanged.",
+            "permission bypass is disabled by permissions.disableBypassPermissionsMode " ++
+                "in this machine's settings. The permission mode is unchanged.",
         );
     }
 
@@ -4526,16 +4534,54 @@ fn updateContextWindowForModel(_: std.mem.Allocator, runtime: *AgentRuntime, cat
     );
 }
 
+/// Where a catalog entry's context window came from, which is what
+/// decides who wins when the same model id arrives twice.
+const CatalogSource = enum {
+    /// `model_context_window` from config: one global number attached to
+    /// every id the configuration happens to name.
+    configured,
+    /// The provider's own `/v1/models` (or `/api/tags`) answer, but the
+    /// window on it is the ADAPTER's fallback: no server field carried
+    /// one. Every adapter has to write something (the Anthropic one
+    /// reports 200_000 for every model, the OpenAI one 128_000), and
+    /// that guess is not better information than the number the operator
+    /// configured, so it does not displace it.
+    discovered,
+    /// Discovery, and the window came from a field the server reported
+    /// for that model: vLLM's `max_model_len`, llama.cpp's
+    /// `context_length`. This is the window the model is actually served
+    /// with -- routinely smaller than the family's nominal one (a
+    /// 262144-token model served with `--max-model-len 32768`) and
+    /// routinely larger than the config default (a self-hosted 262144).
+    /// It is the one case that outranks `.configured`.
+    discovered_authoritative,
+};
+
 fn appendCatalogModel(
     allocator: std.mem.Allocator,
     list: *std.array_list.Managed(ModelCatalogItem),
     model_id_raw: []const u8,
     context_window: usize,
+    source: CatalogSource,
 ) !void {
     const model_id = std.mem.trim(u8, model_id_raw, " \t\r\n");
     if (model_id.len == 0) return;
-    for (list.items) |existing| {
-        if (std.mem.eql(u8, existing.id, model_id)) return;
+    for (list.items) |*existing| {
+        if (!std.mem.eql(u8, existing.id, model_id)) continue;
+        // The active model is seeded from config before discovery runs,
+        // so without this the server's own window was always dropped as
+        // a duplicate and every discovered model reported the config
+        // default instead.
+        //
+        // Only a window the server actually stated gets that privilege.
+        // `updateContextWindowForModel` writes whatever wins here
+        // straight back into `cfg.model_context_window`, which drives
+        // the compaction budget, so letting an adapter's hardcoded
+        // fallback win would silently shrink `model_context_window = …`
+        // to 200000 (anthropic) or 128000 (openai) for any configured id
+        // that also shows up in discovery.
+        if (source == .discovered_authoritative and context_window > 0) existing.context_window = context_window;
+        return;
     }
     try list.ensureUnusedCapacity(1);
     const dup_id = try allocator.dupe(u8, model_id);
@@ -4620,7 +4666,7 @@ fn appendConfiguredCatalogFromString(
             }
         }
 
-        try appendCatalogModel(allocator, list, model_id, context_window);
+        try appendCatalogModel(allocator, list, model_id, context_window, .configured);
     }
 }
 
@@ -4633,17 +4679,17 @@ fn appendConfiguredCatalogModels(
 ) !void {
     const ctx = cfg.model_context_window;
 
-    try appendCatalogModel(allocator, list, active_model, ctx);
+    try appendCatalogModel(allocator, list, active_model, ctx, .configured);
     try appendConfiguredCatalogFromString(allocator, list, cfg.available_models, ctx);
 
     if (std.mem.eql(u8, cfg.default_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.default_model, ctx);
+        try appendCatalogModel(allocator, list, cfg.default_model, ctx, .configured);
     }
     if (cfg.fallback_model.len > 0 and std.mem.eql(u8, cfg.fallback_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.fallback_model, ctx);
+        try appendCatalogModel(allocator, list, cfg.fallback_model, ctx, .configured);
     }
     if (cfg.preprocessor_enabled and cfg.preprocessor_model.len > 0 and std.mem.eql(u8, cfg.preprocessor_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx);
+        try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx, .configured);
     }
 }
 
@@ -4715,7 +4761,13 @@ pub fn resolveModelCatalogForProvider(
             const ignore_placeholders = has_configured_models and looksLikeStaticPlaceholderCatalog(provider_name, discovered);
             if (!ignore_placeholders) {
                 for (discovered) |model| {
-                    try appendCatalogModel(allocator, &catalog, model.id, model.context_window);
+                    try appendCatalogModel(
+                        allocator,
+                        &catalog,
+                        model.id,
+                        model.context_window,
+                        if (model.window_is_authoritative) .discovered_authoritative else .discovered,
+                    );
                 }
             }
         } else |_| {}
@@ -4732,7 +4784,7 @@ pub fn resolveModelCatalogForProvider(
     }
 
     if (catalog.items.len == 0) {
-        try appendCatalogModel(allocator, &catalog, active_model, cfg.model_context_window);
+        try appendCatalogModel(allocator, &catalog, active_model, cfg.model_context_window, .configured);
     }
 
     return catalog.toOwnedSlice();
@@ -8591,6 +8643,89 @@ test "switchReplModel allowlist gate refuses a disallowed model" {
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
+test "a discovered context window replaces the config default for the same model" {
+    // The regression this pins: the active model is seeded into the
+    // catalog from config before discovery runs, so a server that
+    // reports max_model_len for that exact id had its number dropped as
+    // a duplicate. An operator serving a 262144-token model saw the
+    // 200k config default in `zcode models list` and adopted it on
+    // `/model`.
+    const alloc = testing.allocator;
+    var catalog = std.array_list.Managed(ModelCatalogItem).init(alloc);
+    defer {
+        for (catalog.items) |item| alloc.free(item.id);
+        catalog.deinit();
+    }
+
+    try appendCatalogModel(alloc, &catalog, "served-model", 200_000, .configured);
+    try testing.expectEqual(@as(usize, 1), catalog.items.len);
+    try testing.expectEqual(@as(usize, 200_000), catalog.items[0].context_window);
+
+    try appendCatalogModel(alloc, &catalog, "served-model", 262_144, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 1), catalog.items.len);
+    try testing.expectEqual(@as(usize, 262_144), catalog.items[0].context_window);
+
+    // Smaller is just as important: a model served with
+    // --max-model-len 8192 must not be treated as a 200k one.
+    try appendCatalogModel(alloc, &catalog, "served-model", 8_192, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 8_192), catalog.items[0].context_window);
+
+    // A second configured mention does not overwrite what was
+    // discovered, and a discovery with no window is ignored.
+    try appendCatalogModel(alloc, &catalog, "served-model", 200_000, .configured);
+    try testing.expectEqual(@as(usize, 8_192), catalog.items[0].context_window);
+    try appendCatalogModel(alloc, &catalog, "served-model", 0, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 8_192), catalog.items[0].context_window);
+}
+
+test "an adapter's hardcoded window never displaces the configured one" {
+    // The regression: `.discovered` beat `.configured` for EVERY
+    // provider, and every adapter hardcodes a window when it cannot
+    // discover a real one -- `providers/anthropic.zig` reports 200_000
+    // for every model it lists, `providers/openai.zig` falls back to
+    // 128_000. So an operator with
+    //
+    //   default_model = "claude-sonnet-4-6"
+    //   model_context_window = 1000000
+    //
+    // had the catalog seeded at 1000000 from config, overwritten with
+    // the adapter's 200_000 by discovery, and then
+    // `updateContextWindowForModel` wrote that back into
+    // `cfg.model_context_window` -- which is the compaction budget. A
+    // documented key silently lost three quarters of its value on the
+    // first `/model` switch. `looksLikeStaticPlaceholderCatalog` does
+    // not save it: the static anthropic list has four ids and
+    // `staticPlaceholderIds` expects two, so `ignore_placeholders` is
+    // false.
+    const alloc = testing.allocator;
+    var catalog = std.array_list.Managed(ModelCatalogItem).init(alloc);
+    defer {
+        for (catalog.items) |item| alloc.free(item.id);
+        catalog.deinit();
+    }
+
+    try appendCatalogModel(alloc, &catalog, "claude-sonnet-4-6", 1_000_000, .configured);
+    try appendCatalogModel(alloc, &catalog, "claude-sonnet-4-6", 200_000, .discovered);
+    try testing.expectEqual(@as(usize, 1), catalog.items.len);
+    try testing.expectEqual(@as(usize, 1_000_000), catalog.items[0].context_window);
+
+    // Same for the cloud OpenAI fallback.
+    try appendCatalogModel(alloc, &catalog, "gpt-4.1", 1_000_000, .configured);
+    try appendCatalogModel(alloc, &catalog, "gpt-4.1", 128_000, .discovered);
+    try testing.expectEqual(@as(usize, 1_000_000), catalog.items[1].context_window);
+
+    // The number the SERVER stated for that model still wins, in both
+    // directions -- that is the case the override was added for.
+    try appendCatalogModel(alloc, &catalog, "gpt-4.1", 262_144, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 262_144), catalog.items[1].context_window);
+
+    // A model only discovery knows about is still seeded from whatever
+    // window came with it, authoritative or not.
+    try appendCatalogModel(alloc, &catalog, "only-discovered", 32_768, .discovered);
+    try testing.expectEqual(@as(usize, 3), catalog.items.len);
+    try testing.expectEqual(@as(usize, 32_768), catalog.items[2].context_window);
+}
+
 test "resolveContextWindowForModel: [1m] suffix yields 1,000,000" {
     const catalog = [_]ModelCatalogItem{
         .{ .id = @constCast("claude-sonnet-4-6"), .context_window = 200_000 },
@@ -8878,9 +9013,44 @@ test "resolveCustomOrSkill resolves a custom command file as /<name>" {
 
     const outcome = try resolveCustomOrSkill(allocator, cwd, "/deploy staging", "");
     switch (outcome) {
-        .prompt => |prompt| {
-            defer allocator.free(prompt);
-            try testing.expect(std.mem.indexOf(u8, prompt, "staging") != null);
+        .prompt => |resolved| {
+            var owned = resolved;
+            defer owned.deinit(allocator);
+            try testing.expect(std.mem.indexOf(u8, owned.text, "staging") != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolveCustomOrSkill carries the command's allowed-tools through to the caller" {
+    // Regression: the wrapper dropped `allowed_tools`, so the REPL had nothing
+    // to grant and the same `/name` bought different permissions interactively
+    // than it did under `--print`.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/commands/stamp.md",
+        .data =
+        \\---
+        \\allowed-tools: Bash(touch:*)
+        \\---
+        \\Stamp the file.
+        ,
+    });
+
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    const outcome = try resolveCustomOrSkill(allocator, cwd, "/stamp", "");
+    switch (outcome) {
+        .prompt => |resolved| {
+            var owned = resolved;
+            defer owned.deinit(allocator);
+            try testing.expectEqual(@as(usize, 1), owned.allowed_tools.len);
+            try testing.expectEqualStrings("Bash(touch:*)", owned.allowed_tools[0]);
         },
         else => return error.TestUnexpectedResult,
     }
@@ -9889,9 +10059,11 @@ test "permissions-settings-006: __yolo_on is refused when managed settings disab
     try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", "/nonexistent/no-managed-settings.json");
 
     // Baseline: with nothing managed, `/yolo` still turns auto-approval on.
-    // (Skipped on a machine whose own policy file really does set the key --
-    // the point of the key is that a test cannot talk it out of applying.)
-    if (!permission_rules_mod.bypassPermissionsDisabled(allocator, runtime.shell_cwd)) {
+    // (Skipped on a machine whose own policy OR settings file really does set
+    // the key -- the point of the key is that a test cannot talk it out of
+    // applying, so this guard has to ask the same question the chokepoint
+    // asks, in the same scopes.)
+    if (!permission_rules_mod.bypassPermissionsDisabledAnyScope(allocator, runtime.shell_cwd)) {
         try testing.expect((try replCommandCallback(runtime, allocator, "__yolo_on")) == null);
         try testing.expect(runtime.yolo_mode);
         try testing.expect(runtime.auto_approve_high);

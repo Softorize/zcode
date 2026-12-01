@@ -10,10 +10,14 @@ pub const ToolExecutionRequest = tool_dispatch.ToolExecutionRequest;
 /// Pure dispatch entry point. The single tool gate
 /// (`agent_tools.executeToolCall`) calls this after every gate passes.
 pub const dispatch = tool_dispatch.dispatch;
+pub const dispatchDetailed = tool_dispatch.dispatchDetailed;
+pub const DispatchOutcome = tool_dispatch.DispatchOutcome;
 
 pub const builtinSchemas = tool_schemas.builtinSchemas;
 pub const collectSchemas = tool_schemas.collectSchemas;
 pub const freeSchemas = tool_schemas.freeSchemas;
+pub const hasStructuredOutput = tool_schemas.hasStructuredOutput;
+pub const withEagerStructuredOutput = tool_schemas.withEagerStructuredOutput;
 pub const maxResultSizeForTool = tool_schemas.maxResultSizeForTool;
 pub const getArg = arg_parse.getArg;
 
@@ -91,33 +95,36 @@ fn isExplorationToolName(name: []const u8) bool {
     return false;
 }
 
-/// True when the shell command is a file-discovery shape that adds
-/// nothing on an empty workspace (ls/find/cat/grep/tree/stat/wc/du/
-/// file/head/tail). The check is whitespace-tolerant prefix match
-/// against the first command token.
+/// True when the shell command walks the workspace looking for what is in it
+/// (ls / find / tree / du / grep / rg), which is the shape that adds nothing on
+/// an empty workspace: there is nothing to find, so the round is spent learning
+/// what the dispatch layer already knows.
+///
+/// Deliberately NOT included: a command that NAMES its target -- `cat report.txt`,
+/// `head x`, `wc -l x`, `stat x`, `file x`. Those are not discovery. They answer
+/// a definite question in one round, and on an empty workspace the answer ("no
+/// such file or directory") is the useful result rather than a wasted round --
+/// which is exactly what a user who asked "show me the contents of the report"
+/// needs to hear. Blocking them instead told the model the workspace was empty
+/// and asked it to write a file, which is not an answer to that question.
+///
+/// The check is a whitespace-tolerant prefix match on the first command token.
 fn isExplorationShellCommand(command: []const u8) bool {
     const trimmed = std.mem.trimStart(u8, command, " \t");
     const prefixes = [_][]const u8{
-        "ls ",    "ls\n",   "ls\t",   "ls",
-        "find ",  "find\n", "find\t", "cat ",
-        "cat\n",  "cat\t",  "grep ",  "grep\n",
-        "grep\t", "rg ",    "rg\n",   "rg\t",
-        "tree ",  "tree\n", "tree\t", "tree",
-        "stat ",  "stat\n", "stat\t", "wc ",
-        "wc\n",   "wc\t",   "du ",    "du\n",
-        "du\t",   "file ",  "file\n", "file\t",
-        "head ",  "head\n", "head\t", "tail ",
-        "tail\n", "tail\t",
+        "ls ",   "ls\n",   "ls\t",
+        "find ", "find\n", "find\t",
+        "grep ", "grep\n", "grep\t",
+        "rg ",   "rg\n",   "rg\t",
+        "tree ", "tree\n", "tree\t",
+        "du ",   "du\n",   "du\t",
     };
     for (prefixes) |p| {
-        if (std.mem.startsWith(u8, trimmed, p)) {
-            // Bare "ls" / "tree" with no args also counts.
-            const tail = trimmed[p.len - 1 ..];
-            _ = tail;
-            return true;
-        }
+        if (std.mem.startsWith(u8, trimmed, p)) return true;
     }
-    if (std.mem.eql(u8, trimmed, "ls") or std.mem.eql(u8, trimmed, "tree")) return true;
+    // Bare "ls" / "tree" with no args at all.
+    const bare = std.mem.trimEnd(u8, trimmed, " \t\r\n");
+    if (std.mem.eql(u8, bare, "ls") or std.mem.eql(u8, bare, "tree")) return true;
     return false;
 }
 
@@ -177,17 +184,29 @@ test "isExplorationToolName covers both snake and Pascal names" {
     try testing.expect(!isExplorationToolName("Bash"));
 }
 
-test "isExplorationShellCommand catches file-discovery shapes" {
+test "isExplorationShellCommand catches commands that walk the workspace" {
     try testing.expect(isExplorationShellCommand("ls -la"));
     try testing.expect(isExplorationShellCommand("ls"));
     try testing.expect(isExplorationShellCommand("find . -name '*.zig'"));
-    try testing.expect(isExplorationShellCommand("cat README.md"));
     try testing.expect(isExplorationShellCommand("tree"));
     try testing.expect(isExplorationShellCommand("  grep -r foo ."));
+    try testing.expect(isExplorationShellCommand("du -sh ."));
     try testing.expect(!isExplorationShellCommand("mkdir -p src"));
     try testing.expect(!isExplorationShellCommand("mix new myapp"));
     try testing.expect(!isExplorationShellCommand("npm init -y"));
     try testing.expect(!isExplorationShellCommand("git init"));
+}
+
+test "isExplorationShellCommand lets a command that names its target through" {
+    // These answer a definite question in one round. On an empty workspace the
+    // answer is "no such file or directory", which is the result the user asked
+    // for -- not a wasted round that needs steering toward Write.
+    try testing.expect(!isExplorationShellCommand("cat report.txt"));
+    try testing.expect(!isExplorationShellCommand("head -n 5 notes.md"));
+    try testing.expect(!isExplorationShellCommand("tail -f app.log"));
+    try testing.expect(!isExplorationShellCommand("wc -l data.csv"));
+    try testing.expect(!isExplorationShellCommand("stat build.zig"));
+    try testing.expect(!isExplorationShellCommand("file archive.zip"));
 }
 
 test "renderEmptyWorkspaceBlock surfaces the tool name and three next steps" {

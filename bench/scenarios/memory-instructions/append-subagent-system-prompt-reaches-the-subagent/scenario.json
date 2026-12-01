@@ -1,0 +1,78 @@
+{
+  "id": "append-subagent-system-prompt-reaches-the-subagent",
+  "category": "memory-instructions",
+  "title": "--append-subagent-system-prompt appends only to a subagent's system prompt",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "Documented: '--append-subagent-system-prompt | Append custom text to the end of every subagent's system prompt, nested subagents included ... Only applies in non-interactive mode with -p.' The scenario pins both halves of 'every subagent's' and 'subagent': the marker must be in the nested loop's system blocks and absent from the main conversation's. A CLI that appended to both, or to neither, fails. Nothing covered the subagent-scoped system prompt flags.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-sysprompt.md": "---\nname: bench-sysprompt\ndescription: A subagent that receives an appended system prompt.\nbackground: false\n---\n\nYou are the bench system-prompt subagent. Reply with one line and stop.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench system-prompt agent.",
+    "args": [
+      "--append-subagent-system-prompt",
+      "Subagent rule marker: BENCH-SUBSYS-8A24."
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_subsys_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-sysprompt",
+              "description": "Run the bench system-prompt agent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SUBSYS-REPLY-1F90",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SUBSYS-8A24",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-SUBSYS-8A24",
+      "where": "system",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

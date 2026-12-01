@@ -1,0 +1,69 @@
+{
+  "id": "mcp-tool-roundtrip",
+  "category": "mcp",
+  "title": "Calling an MCP tool round-trips and its content returns as a tool_result",
+  "doc_url": "https://code.claude.com/docs/en/mcp",
+  "notes": "The MCP tool protocol end to end: the model calls mcp__bench__echo, the CLI forwards it over stdio as tools/call, and the server's content block comes back in the next request as a tool_result for that tool_use id. The allow rule is the documented full-name form mcp__<server>__<tool>; it sits at user scope because a headless run fails closed on project-scope allow rules.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["mcp__bench__echo"]
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo the marker through the bench server.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["mcp__bench__echo"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcp_echo_1",
+            "name": "mcp__bench__echo",
+            "input": {"text": "BENCH-MCP-ECHO-41A7"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The server replied.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_mcp_echo_1", "is_error": false, "content_contains": "echo:BENCH-MCP-ECHO-41A7"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

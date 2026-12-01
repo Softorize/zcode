@@ -1,0 +1,58 @@
+{
+  "id": "command-positional-arguments",
+  "category": "skills-commands-agents",
+  "title": "$0/$1/$2 in a command body take the individual arguments",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "The docs define the positional placeholders as 0-based: $N is shorthand for $ARGUMENTS[N], so $0 is the FIRST argument. Calibration against the reference confirmed exactly that, and that an index with no argument is left untouched -- which is why the scenario only names $0..$2 for three arguments.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/commands/bench-pos.md": "---\ndescription: Echo positional arguments\nargument-hint: [one] [two] [three]\n---\n\nPOS0[$0] POS1[$1] POS2[$2] -- reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-pos alpha bravo charlie"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Positions received.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "POS0[alpha] POS1[bravo] POS2[charlie]",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

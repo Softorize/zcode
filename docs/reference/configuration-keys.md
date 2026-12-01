@@ -87,6 +87,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `preferred_notif_channel` | string | `auto`, `iterm2`, `iterm2_with_bell`, `kitty`, `ghostty`, `terminal_bell`, `notifications_disabled` |
 | `output_style` | string | any |
 | `append_system_prompt` | string | any |
+| `append_subagent_system_prompt` | string | any |
 | `max_history_turns` | integer | any |
 | `max_tool_rounds` | integer | any |
 | `max_budget_usd` | number | any |
@@ -130,4 +131,4 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `spinner_tips_exclude_default` | boolean | any |
 | `reasoning_effort` | string | `auto`, `low`, `medium`, `high`, `max` |
 
-118 keys accepted.
+119 keys accepted.

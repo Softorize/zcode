@@ -1,0 +1,96 @@
+{
+  "id": "skill-tool-loads-body",
+  "category": "skills-commands-agents",
+  "title": "A Skill tool call loads the named skill's body into the next request",
+  "doc_url": "https://code.claude.com/docs/en/skills",
+  "notes": "The model-driven half of skill invocation: the CLI advertises a Skill tool whose required input is the skill name, and answering it must put that skill's SKILL.md body into the following request and hand back a non-error tool_result. Only the tool name and its input FIELD name are used here, the same structural footing as file_path/content for Write.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-notes/SKILL.md": "---\nname: bench-notes\ndescription: SKILL-DESC-61F7 -- summarise the bench notes. Use when the user asks about bench notes.\n---\n\nSKILL-BODY-C40D is the body of the bench-notes skill. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Summarise the bench notes."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Skill"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_skill_1",
+            "name": "Skill",
+            "input": {
+              "skill": "bench-notes"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Notes summarised via the Skill tool.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Skill"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKILL-BODY-C40D",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_skill_1",
+      "is_error": false
+    },
+    {
+      "type": "request_marker",
+      "value": "SKILL-BODY-C40D",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

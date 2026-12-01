@@ -1,0 +1,90 @@
+{
+  "id": "grep-head-limit-truncates",
+  "category": "search-tools",
+  "title": "Grep's head_limit caps how many entries come back",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript",
+  "notes": "Glob and Grep are absent from the default tool set on macOS/Linux/WSL, and the documented way to get them back is to name one of them in --tools or --allowedTools (an allow rule in a settings file does not do it), which is why every scenario in this category passes --allowedTools Glob,Grep. The published GrepInput schema lists head_limit ('limit output to first N lines/entries'). One file holds the pattern on lines 1, 3 and 5, so the entries are in line order and head_limit 1 must return the line-1 match and neither of the others -- no dependence on how the CLI orders files.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "many.txt": "NEEDLE first marker\nfiller\nNEEDLE second marker\nfiller\nNEEDLE third marker\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Grep"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_grep_1",
+            "name": "Grep",
+            "input": {
+              "pattern": "NEEDLE",
+              "output_mode": "content",
+              "head_limit": 1
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "is_error": false,
+      "content_contains": "NEEDLE first marker"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_not_contains": "NEEDLE second marker"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_1",
+      "content_not_contains": "NEEDLE third marker"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    }
+  ]
+}

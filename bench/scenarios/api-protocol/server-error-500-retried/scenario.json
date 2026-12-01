@@ -1,0 +1,59 @@
+{
+  "id": "server-error-500-retried",
+  "category": "api-protocol",
+  "title": "A 500 api_error is retried and the run still succeeds",
+  "doc_url": "https://platform.claude.com/docs/en/api/errors",
+  "notes": "'Otherwise, the SDK retries connection errors, timeouts, and the statuses 408, 409, 429, and 500 and above.' A single 500 must not end the run: the retry gets a normal reply. A CLI that treats 5xx as fatal fails the exit code; one that retries forever fails the request-count ceiling.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply after the server error."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "http_error",
+        "status": 500,
+        "error_type": "api_error",
+        "message": "bench internal error",
+        "retry_after": "0"
+      },
+      {
+        "type": "assistant",
+        "text": "Recovered from the 500.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Recovered from the 500."
+    },
+    {
+      "type": "request_count",
+      "min": 2,
+      "max": 6
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

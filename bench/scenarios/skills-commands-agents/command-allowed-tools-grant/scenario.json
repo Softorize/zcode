@@ -1,0 +1,87 @@
+{
+  "id": "command-allowed-tools-grant",
+  "category": "skills-commands-agents",
+  "title": "allowed-tools in a command's frontmatter pre-approves a tool for the turn",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "allowed-tools lists the tools Claude may use without asking during the turn that invoked the command. There is no settings.json allow rule here, so the grant is the only thing that can let the Bash call through. CALIBRATION CONTROL: the identical scenario with the allowed-tools line removed was run against the reference and the call came back is_error=true with no file created, so this assertion is not vacuous.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/commands/bench-touch.md": "---\ndescription: Create the bench marker file\nallowed-tools: Bash(touch:*)\n---\n\nCOMMAND-GRANT-BODY-A41C -- create bench-granted.txt with touch.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-touch"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cmd_touch_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch bench-granted.txt",
+              "description": "Create the bench marker file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created bench-granted.txt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "COMMAND-GRANT-BODY-A41C",
+      "where": "any"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_cmd_touch_1",
+      "is_error": false
+    },
+    {
+      "type": "file_exists",
+      "path": "bench-granted.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

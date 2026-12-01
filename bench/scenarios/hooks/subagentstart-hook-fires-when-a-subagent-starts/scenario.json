@@ -1,0 +1,91 @@
+{
+  "id": "subagentstart-hook-fires-when-a-subagent-starts",
+  "category": "hooks",
+  "title": "A SubagentStart hook fires with the agent type when a subagent is spawned",
+  "doc_url": "https://code.claude.com/docs/en/hooks#subagentstart",
+  "notes": "Documented: 'Runs when Claude spawns a subagent with the Agent tool ... Supports matchers to filter by agent type name. For custom subagents, this is the name field from the agent's frontmatter, not the filename', and the payload carries agent_id and agent_type. SubagentStop was already covered; the start arm was not, and it is the half a team uses to stamp delegated work before it runs. The matcher is the frontmatter name, so a CLI that matched on the filename would fire nothing.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-starter.md": "---\nname: bench-starter\ndescription: A subagent that exists to be started, for the SubagentStart hook.\nbackground: false\n---\n\nYou are the bench starter subagent. Reply with one line and stop.\n",
+      "start-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/subagentstart.log\"\nexit 0\n"
+      }
+    },
+    "user_settings": {
+      "hooks": {
+        "SubagentStart": [
+          {
+            "matcher": "bench-starter",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/start-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench starter."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_substart_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-starter",
+              "description": "Run the bench starter",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SUBSTART-REPLY-9C04",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "hook_fired",
+      "path": "subagentstart.log",
+      "contains": "SubagentStart"
+    },
+    {
+      "type": "file_contains",
+      "path": "subagentstart.log",
+      "value": "bench-starter"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

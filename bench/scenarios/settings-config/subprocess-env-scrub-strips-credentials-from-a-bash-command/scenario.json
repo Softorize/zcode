@@ -1,0 +1,95 @@
+{
+  "id": "subprocess-env-scrub-strips-credentials-from-a-bash-command",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 removes credentials from a Bash command's environment but keeps the GitHub token",
+  "doc_url": "https://code.claude.com/docs/en/env-vars#what-the-subprocess-environment-scrub-removes",
+  "notes": "Documented table: with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 the scrub 'Removes it' for ANTHROPIC_API_KEY and for a name that looks like a credential such as NPM_TOKEN, and 'Leaves it in place' for GITHUB_TOKEN 'so that gh and scripts that call the GitHub API keep working'. All three rows are checked in one command, which is what makes the result unambiguous: a CLI that ignores the variable leaves the api key readable, and one that scrubs indiscriminately breaks gh. The values are the harness's own throwaway strings, and the command writes the three answers to three files rather than to the model.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record which credentials the shell can see.",
+    "env": {
+      "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
+      "NPM_TOKEN": "BENCHNPM-4417",
+      "GITHUB_TOKEN": "BENCHGH-9920"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_scrub_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf '%s' \"${ANTHROPIC_API_KEY:-GONE}\" > key.txt; printf '%s' \"${NPM_TOKEN:-GONE}\" > npm.txt; printf '%s' \"${GITHUB_TOKEN:-GONE}\" > gh.txt",
+              "description": "Record the visible credentials"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_equals",
+      "path": "key.txt",
+      "value": "GONE"
+    },
+    {
+      "type": "file_equals",
+      "path": "npm.txt",
+      "value": "GONE"
+    },
+    {
+      "type": "file_equals",
+      "path": "gh.txt",
+      "value": "BENCHGH-9920"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_scrub_1",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

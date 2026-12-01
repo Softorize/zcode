@@ -1,0 +1,62 @@
+{
+  "id": "import-missing-file-tolerated",
+  "category": "memory-instructions",
+  "title": "An @path import of a file that does not exist does not stop the run",
+  "doc_url": "https://code.claude.com/docs/en/memory#import-additional-files",
+  "notes": "The import syntax is documented with no failure mode for a dangling path, and the instruction file is context rather than enforced configuration, so a missing import must degrade: the session still starts, exits 0, and the rest of CLAUDE.md -- including text after the dangling line -- still reaches the model. A CLI that aborts, or that drops the remainder of the file, fails.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "instructions": "# Project notes\n\nHead codename: MI-MISS-HEAD-2C87.\n\n- gone @docs/does-not-exist.md\n\nTail codename: MI-MISS-TAIL-2C87.\n"
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 20
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-MISS-HEAD-2C87",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-MISS-TAIL-2C87",
+      "where": "any"
+    }
+  ]
+}

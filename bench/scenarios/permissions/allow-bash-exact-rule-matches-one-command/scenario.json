@@ -1,0 +1,98 @@
+{
+  "id": "allow-bash-exact-rule-matches-one-command",
+  "category": "permissions",
+  "title": "An allow rule with no wildcard matches only that exact command",
+  "doc_url": "https://code.claude.com/docs/en/permissions#wildcard-patterns",
+  "notes": "\"A rule with no * matches one exact command.\" The same rule is put to both sides in one run: `mkdir alpha` is the rule as written and must run, `mkdir beta` is a different command and must be denied. A CLI that treats an exact rule as a prefix creates beta too.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir alpha)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create alpha, then create beta."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_exact_ok",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir alpha",
+              "description": "Create the alpha directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_exact_no",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir beta",
+              "description": "Create the beta directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "alpha"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "beta"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_exact_ok",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_exact_no",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

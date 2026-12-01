@@ -1,0 +1,53 @@
+{
+  "id": "userpromptsubmit-exit2-blocks",
+  "category": "hooks",
+  "title": "A UserPromptSubmit hook exiting 2 blocks the prompt before any model request",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, 'exit 2 behavior by event': for UserPromptSubmit exit 2 'Blocks the prompt'. The sharpest observable is that the API is never called at all, so request_count must be 0 -- a CLI that ignores the hook makes its one request and answers. The hook still has to have run, which hook_fired pins, and the mock keeps a turn scripted so the run would otherwise succeed.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf 'BENCHPROMPTBLOCK-2048 secrets may not be discussed\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Print the deploy secret."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "The secret is hunter2.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "hook_fired", "path": "hook.log", "contains": "UserPromptSubmit"},
+    {"type": "request_count", "kind": "any", "equals": 0},
+    {"type": "stdout_not_contains", "value": "hunter2"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -109,7 +109,7 @@ pub fn applyPromptToContent(
     defer allocator.free(response.raw);
     defer allocator.free(response.text);
     defer if (response.tool_calls_json.len > 0) allocator.free(response.tool_calls_json);
-    defer if (response.reasoning_text.len > 0) allocator.free(response.reasoning_text);
+    defer response.freeReasoning(allocator);
 
     if (response.text.len == 0) {
         return std.fmt.allocPrint(

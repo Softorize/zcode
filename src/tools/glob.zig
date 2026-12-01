@@ -4,8 +4,26 @@ const rt = @import("zcode_runtime");
 const clock = @import("../core/clock.zig");
 const helpers = @import("helpers.zig");
 const search_fallback = @import("search_fallback.zig");
+const env_mod = @import("../core/env.zig");
 
 const testing = std.testing;
+
+/// Env switch: "Set to false to make the Glob tool respect .gitignore
+/// patterns. By default, Glob returns all matching files including gitignored
+/// ones." (env-vars reference).
+///
+/// Note the polarity: the variable names the DEFAULT (no-ignore), so it is a
+/// DEFINED-FALSY value that turns the ignore filter ON. Anything else --
+/// unset, `1`, `true`, or a value that is not a recognised falsy token --
+/// leaves the documented default in place.
+pub const GLOB_NO_IGNORE_ENV = "CLAUDE_CODE_GLOB_NO_IGNORE";
+
+/// Does Glob skip gitignored files this run? False by default: that
+/// asymmetry with Grep is the documented behaviour, and a monorepo team that
+/// does not want build output crowding out source sets the knob.
+pub fn respectsGitignore() bool {
+    return env_mod.isEnvDefinedFalsy(GLOB_NO_IGNORE_ENV);
+}
 
 /// Result of splitting a pattern into a search-root and a relative
 /// glob. Both slices point into the input pattern (no allocation).
@@ -311,6 +329,175 @@ test "glob rejects a regular file passed as search_path" {
     try testing.expect(std.mem.indexOf(u8, result, "Grep") != null);
 }
 
+test "glob lists a gitignored file, unlike Grep" {
+    // Documented asymmetry: Glob ignores .gitignore, Grep respects it.
+    // ripgrep respects it by default, so without `--no-ignore-vcs` on the
+    // `rg --files` argv, `Glob("dist/**/*.js")` answered "no matches found"
+    // in every repo that gitignores its build output -- and the builtin
+    // engine, which never filtered, disagreed with the rg path about what
+    // the same call means.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const init_result = std.process.run(testing.allocator, rt.io, .{
+        .argv = &.{ "git", "init", "-q", "." },
+        .cwd = .{ .path = cwd },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.SkipZigTest;
+    testing.allocator.free(init_result.stdout);
+    testing.allocator.free(init_result.stderr);
+    if (!(init_result.term == .exited and init_result.term.exited == 0)) return error.SkipZigTest;
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "generated.txt\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "generated.txt", .data = "built\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "source.txt", .data = "written\n" });
+
+    const result = try glob(testing.allocator, cwd, "*.txt", ".", 50);
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "source.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "generated.txt") != null);
+}
+
+test "CLAUDE_CODE_GLOB_NO_IGNORE=false makes glob respect .gitignore" {
+    // The other side of the asymmetry above, which had no knob at all: a
+    // monorepo team sets this so generated output stops crowding source
+    // files out of a capped result set. The default (pinned by the test
+    // above) does not move.
+    //
+    // Whichever engine runs has to give the same answer, so the assertions
+    // are engine-agnostic: the rg path drops `--no-ignore-vcs` AND
+    // post-filters rg's output (a `-g` whitelist outranks ignore files in
+    // ripgrep, so dropping the flag alone leaves the knob a no-op), while the
+    // builtin walker filters through `search_fallback.ignoredAbsPaths` -- one
+    // predicate, so one .gitignore cannot mean two things.
+    //
+    // Note which engine actually answers here: the custom test runner's
+    // environment has no PATH for `std.process.run` to search, so rg is
+    // "not found" and this exercises the builtin walker. The rg branch is
+    // covered by `dropIgnoredLines` directly.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const init_result = std.process.run(testing.allocator, rt.io, .{
+        .argv = &.{ "git", "init", "-q", "." },
+        .cwd = .{ .path = cwd },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.SkipZigTest;
+    testing.allocator.free(init_result.stdout);
+    testing.allocator.free(init_result.stderr);
+    if (!(init_result.term == .exited and init_result.term.exited == 0)) return error.SkipZigTest;
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "generated.txt\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "generated.txt", .data = "built\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "source.txt", .data = "written\n" });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(GLOB_NO_IGNORE_ENV, "false");
+    try testing.expect(respectsGitignore());
+
+    const result = try glob(testing.allocator, cwd, "*.txt", ".", 50);
+    defer testing.allocator.free(result);
+
+    // Report what the engine actually said before failing: this assertion has
+    // already gone red on one platform and not another (a `git check-ignore`
+    // difference), and "TestUnexpectedResult" alone cost a CI round to
+    // interpret.
+    errdefer std.debug.print(
+        "\nglob(\"*.txt\", \".\") under CLAUDE_CODE_GLOB_NO_IGNORE=false returned:\n[{s}]\ncwd={s}\n",
+        .{ result, cwd },
+    );
+    try testing.expect(std.mem.indexOf(u8, result, "source.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "generated.txt") == null);
+}
+
+test "dropIgnoredLines filters a ripgrep listing through the shared predicate" {
+    // The rg branch of the knob, which the test above cannot reach: the test
+    // runner's `std.process.run` finds no `rg` on PATH, so `glob` always
+    // takes the builtin engine here. ripgrep cannot be asked to respect
+    // .gitignore while a `-g` whitelist is in play -- verified against rg
+    // 15.1: `rg --files -g '*.txt' .` lists a gitignored `generated.txt` with
+    // and without `--no-ignore-vcs` -- so the filtering has to happen on its
+    // output, and this drives that function with the listing rg emits.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const init_result = std.process.run(testing.allocator, rt.io, .{
+        .argv = &.{ "git", "init", "-q", "." },
+        .cwd = .{ .path = cwd },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.SkipZigTest;
+    testing.allocator.free(init_result.stdout);
+    testing.allocator.free(init_result.stderr);
+    if (!(init_result.term == .exited and init_result.term.exited == 0)) return error.SkipZigTest;
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "generated.txt\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "generated.txt", .data = "built\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "source.txt", .data = "written\n" });
+
+    // Exactly the shape `rg --files -g '*.txt' .` prints, gitignored file
+    // included -- that listing is the bug's input.
+    const listing = "./generated.txt\n./source.txt\n";
+    const filtered = try dropIgnoredLines(testing.allocator, listing, cwd, ".");
+    defer testing.allocator.free(filtered);
+
+    errdefer std.debug.print("\ndropIgnoredLines returned:\n[{s}]\ncwd={s}\n", .{ filtered, cwd });
+    // Skip rather than fail where git cannot answer at all: the ignore layer
+    // fails open by design and that is not what this test pins.
+    if (std.mem.indexOf(u8, filtered, "generated.txt") != null and
+        std.mem.indexOf(u8, filtered, "source.txt") != null)
+    {
+        if (!@import("../core/gitignore.zig").isPathGitignored(testing.allocator, cwd, "generated.txt")) {
+            return error.SkipZigTest;
+        }
+    }
+    try testing.expect(std.mem.indexOf(u8, filtered, "source.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, filtered, "generated.txt") == null);
+
+    // With the knob off the caller never reaches this function, but the
+    // no-op direction still has to be byte-identical to rg's own answer.
+    const nothing_ignored = try dropIgnoredLines(testing.allocator, "./source.txt\n", cwd, ".");
+    defer testing.allocator.free(nothing_ignored);
+    try testing.expectEqualStrings("./source.txt\n", nothing_ignored);
+}
+
+test "respectsGitignore only reads a DEFINED-FALSY CLAUDE_CODE_GLOB_NO_IGNORE" {
+    // The variable names the DEFAULT (no-ignore), so the polarity is
+    // inverted: only a recognised falsy token turns the filter on. A truthy
+    // value, or a value that is neither, leaves the documented default --
+    // "Glob returns all matching files including gitignored ones" -- alone,
+    // and so does an unset variable.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    if (env_mod.getenv(GLOB_NO_IGNORE_ENV) != null) return error.SkipZigTest;
+    try testing.expect(!respectsGitignore());
+
+    for ([_][]const u8{ "false", "0", "no", "off" }) |falsy| {
+        try env_mod.setOverride(GLOB_NO_IGNORE_ENV, falsy);
+        try testing.expect(respectsGitignore());
+    }
+    for ([_][]const u8{ "true", "1", "yes", "maybe", "" }) |other| {
+        try env_mod.setOverride(GLOB_NO_IGNORE_ENV, other);
+        try testing.expect(!respectsGitignore());
+    }
+}
+
 test "glob dot path short-circuits the validation check" {
     // The default search_path "." means cwd. Validation is skipped
     // so a caller doesn't need rg + statFile + the full path
@@ -406,15 +593,38 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
         }
     }
 
-    const argv = [_][]const u8{
+    // `--no-ignore-vcs` is the documented asymmetry between the two search
+    // tools: Glob ignores .gitignore, Grep respects it. ripgrep respects it
+    // by default, so without this flag `Glob("dist/**/*.js")` answered "no
+    // matches found" in every repo that gitignores its build output -- the
+    // one place a model most often needs to look at a generated file. Hidden
+    // files stay excluded (rg's default), so `.git/` is still skipped.
+    //
+    // `CLAUDE_CODE_GLOB_NO_IGNORE=false` drops the flag, which is ripgrep's
+    // own default. Dropping it is NOT enough on its own, though: a `--glob`
+    // whitelist takes precedence over ignore files in ripgrep, so
+    // `rg --files -g '*.txt' .` lists a gitignored `generated.txt` whether or
+    // not `--no-ignore-vcs` is there. The knob therefore also post-filters
+    // rg's answer through `search_fallback.ignoredAbsPaths` below -- the same
+    // predicate the builtin engine and Grep use, because a host with rg and a
+    // host without must not disagree about what one Glob call means.
+    const respect_ignore = respectsGitignore();
+    var argv_buf: [6][]const u8 = .{
         "rg",
         "--files",
+        "--no-ignore-vcs",
         "-g",
         effective_pattern,
         effective_search_path,
     };
+    const argv: [][]const u8 = if (respect_ignore) blk: {
+        argv_buf[2] = "-g";
+        argv_buf[3] = effective_pattern;
+        argv_buf[4] = effective_search_path;
+        break :blk argv_buf[0..5];
+    } else argv_buf[0..6];
     const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv,
+        .argv = argv,
         .cwd = .{ .path = cwd },
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(256 * 1024),
@@ -428,6 +638,7 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
             effective_pattern,
             effective_search_path,
             max_results,
+            respect_ignore,
         ),
         else => return err,
     };
@@ -449,6 +660,19 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     }
     defer allocator.free(result.stdout);
 
+    // See the `--no-ignore-vcs` note above: rg's `-g` outranks ignore files,
+    // so the knob's filtering has to be applied to rg's output rather than
+    // asked of rg.
+    const listing = if (respect_ignore)
+        try dropIgnoredLines(allocator, result.stdout, cwd, effective_search_path)
+    else
+        null;
+    defer if (listing) |owned| allocator.free(owned);
+    const effective_listing = listing orelse result.stdout;
+    if (std.mem.trim(u8, effective_listing, " \t\r\n").len == 0) {
+        return allocator.dupe(u8, "no matches found");
+    }
+
     // Sort matches by modification time descending so the most
     // recently-touched files win the first N slots after clipping.
     // Matches claude-code-main/src/tools/GlobTool/prompt.ts which
@@ -456,7 +680,54 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     // modification time". Without the sort, the model would see
     // whatever order rg emitted, which for large result sets is
     // rarely the most useful first-N.
-    return try sortByMtimeAndClip(allocator, cwd, result.stdout, @max(@as(usize, 1), max_results));
+    return try sortByMtimeAndClip(allocator, cwd, effective_listing, @max(@as(usize, 1), max_results));
+}
+
+/// Drop the lines of a `rg --files` listing that git's ignore rules match.
+///
+/// Goes through `search_fallback.ignoredAbsPaths`, the one predicate the
+/// builtin walker and Grep also use, so the answer cannot depend on whether
+/// this host has ripgrep. rg prints paths relative to `cwd`, so each is
+/// resolved to an absolute path for the probe and the ORIGINAL line is what
+/// survives into the output.
+fn dropIgnoredLines(
+    allocator: std.mem.Allocator,
+    listing: []const u8,
+    cwd: []const u8,
+    effective_search_path: []const u8,
+) ![]u8 {
+    var lines = std.array_list.Managed([]const u8).init(allocator);
+    defer lines.deinit();
+    var abs = std.array_list.Managed([]const u8).init(allocator);
+    defer {
+        for (abs.items) |p| allocator.free(p);
+        abs.deinit();
+    }
+
+    var it = std.mem.splitScalar(u8, listing, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        try lines.append(line);
+        try abs.append(try helpers.resolvePathAlloc(allocator, cwd, line));
+    }
+    if (lines.items.len == 0) return allocator.dupe(u8, "");
+
+    const root_abs = try helpers.resolvePathAlloc(allocator, cwd, effective_search_path);
+    defer allocator.free(root_abs);
+
+    var ignored = try search_fallback.ignoredAbsPaths(allocator, abs.items, root_abs, cwd);
+    defer ignored.deinit();
+    if (ignored.count() == 0) return allocator.dupe(u8, listing);
+
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+    for (lines.items, abs.items) |line, path| {
+        if (ignored.contains(path)) continue;
+        try out.appendSlice(line);
+        try out.append('\n');
+    }
+    return out.toOwnedSlice();
 }
 
 /// Sort newline-separated file paths by mtime descending, then clip
@@ -475,6 +746,7 @@ fn globWithoutRipgrep(
     effective_pattern: []const u8,
     effective_search_path: []const u8,
     max_results: usize,
+    respect_gitignore: bool,
 ) ![]u8 {
     const root_abs = try helpers.resolvePathAlloc(allocator, cwd, effective_search_path);
     defer allocator.free(root_abs);
@@ -484,6 +756,10 @@ fn globWithoutRipgrep(
         .display_root = effective_search_path,
         .pattern = effective_pattern,
         .max_results = @max(@as(usize, 1), max_results),
+        .respect_gitignore = respect_gitignore,
+        // The session cwd, not the walk root: `.gitignore` lives at the repo
+        // root, and a model-supplied `search_path` is often below it.
+        .gitignore_cwd = cwd,
     });
     defer allocator.free(listing);
 

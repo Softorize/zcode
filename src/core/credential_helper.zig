@@ -35,6 +35,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const env = @import("env.zig");
 const clock = @import("clock.zig");
+const settings_sources = @import("settings_sources.zig");
 
 /// Env var holding the command. Run through `sh -c`, so a full pipeline works.
 pub const COMMAND_ENV = "ZCODE_API_KEY_HELPER";
@@ -78,11 +79,65 @@ const MAX_CREDENTIAL_BYTES: usize = 4 * 1024;
 var cached: ?[]const u8 = null;
 var cached_at_ms: i64 = 0;
 
-/// True when a helper command is configured. Cheap: one env lookup, no spawn.
+/// The settings.json scopes an `apiKeyHelper` may come from.
+///
+/// `apiKeyHelper` is documented as "Run your own command to produce the
+/// credential Claude Code sends with model requests"
+/// (code.claude.com/docs/en/settings-reference#apikeyhelper), so reading it
+/// only from an env var meant the documented key did nothing at all -- the
+/// name was recognised by `managed_security`'s dangerous-key classifier and by
+/// `trust_capabilities`' detector, and executed by no one.
+///
+/// It is read from the scopes whose files the USER or an ADMINISTRATOR owns,
+/// and from nowhere else. The security argument in this module's header still
+/// stands in full for a repository file: `apiKeyHelper` in a cloned
+/// `.claude/settings.json` is arbitrary code execution on clone, before the
+/// user has typed anything, and a trust dialog is not an acceptable gate for
+/// that. So `.project` and `.local` are deliberately absent from this list
+/// and a repo-supplied helper is still never run, while `~/.claude/settings.json`,
+/// `--settings` and a managed policy file -- each of which the operator wrote
+/// or an admin deployed, and the last two already gated by
+/// `managed_security`'s approval prompt -- now work as the docs say.
+const HELPER_SETTINGS_SOURCES = [_]settings_sources.Source{ .policy, .flag, .user };
+
+/// Resolve the helper command: the env var first (it is the most immediate
+/// operator intent, and the historical zcode spelling), then the
+/// user-authority settings.json scopes in precedence order. Caller owns the
+/// returned slice; null means no helper is configured.
+fn resolveCommand(allocator: std.mem.Allocator) ?[]u8 {
+    if (env.getOwned(allocator, COMMAND_ENV)) |owned| {
+        const trimmed = std.mem.trim(u8, owned, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (trimmed.len == owned.len) return owned;
+            const exact = allocator.dupe(u8, trimmed) catch {
+                allocator.free(owned);
+                return null;
+            };
+            allocator.free(owned);
+            return exact;
+        }
+        allocator.free(owned);
+    } else |_| {}
+
+    // Walk highest-authority-first and take the first scope that defines it,
+    // so a managed policy's helper cannot be displaced by the user's own.
+    for (HELPER_SETTINGS_SOURCES) |source| {
+        var parsed = (settings_sources.readSource(allocator, "", source, null) catch null) orelse continue;
+        defer parsed.deinit();
+        const raw = settings_sources.getString(parsed.value, "apiKeyHelper") orelse continue;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        return allocator.dupe(u8, trimmed) catch null;
+    }
+    return null;
+}
+
+/// True when a helper command is configured. Cheap: one env lookup plus the
+/// bounded settings reads, no spawn.
 pub fn configured(allocator: std.mem.Allocator) bool {
-    const cmd = env.getOwned(allocator, COMMAND_ENV) catch return false;
+    const cmd = resolveCommand(allocator) orelse return false;
     defer allocator.free(cmd);
-    return std.mem.trim(u8, cmd, " \t\r\n").len > 0;
+    return cmd.len > 0;
 }
 
 /// The configured TTL, clamped to `(0, MAX_TTL_MS]`. An unparseable or
@@ -168,9 +223,8 @@ pub fn fetch(allocator: std.mem.Allocator) ?[]u8 {
         }
     }
 
-    const cmd_owned = env.getOwned(allocator, COMMAND_ENV) catch return null;
-    defer allocator.free(cmd_owned);
-    const cmd = std.mem.trim(u8, cmd_owned, " \t\r\n");
+    const cmd = resolveCommand(allocator) orelse return null;
+    defer allocator.free(cmd);
     if (cmd.len == 0) return null;
 
     const result = std.process.run(allocator, rt.io, .{
@@ -255,10 +309,106 @@ test "ttlMs clamps a hostile value and falls back on garbage" {
     try testing.expectEqual(MAX_TTL_MS, @min(@as(i64, 999_999_999), MAX_TTL_MS));
 }
 
-test "configured is false with no helper command in the environment" {
+/// Point HOME (and the managed-settings fixture hook) at an empty tmp tree so
+/// the settings scopes `resolveCommand` walks cannot pick up whatever the
+/// developer running the suite has in their real `~/.claude/settings.json`.
+fn isolateSettingsHome(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    const test_helpers = @import("test_helpers.zig");
+    const root = try test_helpers.tmpDirCwd(allocator, tmp);
+    try env.setOverride("HOME", root);
+    try env.setOverride("XDG_CONFIG_HOME", "");
+    const missing = try std.fs.path.join(allocator, &.{ root, "no-managed-settings.json" });
+    defer allocator.free(missing);
+    try env.setOverride("ZCODE_MANAGED_SETTINGS_JSON", missing);
+    return root;
+}
+
+test "configured is false with no helper command in the environment or settings" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer env.clearOverrides();
+    const root = try isolateSettingsHome(allocator, &tmp);
+    defer allocator.free(root);
+
     // Fails closed: with nothing configured there is no command and no spawn.
-    try testing.expect(!configured(testing.allocator));
+    try testing.expect(!configured(allocator));
     // And with no cached credential, fetch stays null rather than inventing one.
     invalidate();
-    try testing.expect(fetch(testing.allocator) == null);
+    try testing.expect(fetch(allocator) == null);
+}
+
+test "apiKeyHelper in user settings.json configures the helper" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer env.clearOverrides();
+    const root = try isolateSettingsHome(allocator, &tmp);
+    defer allocator.free(root);
+
+    // The documented key did nothing at all: it was read only from
+    // ZCODE_API_KEY_HELPER, so `apiKeyHelper` in the user's own settings file
+    // was recognised as a dangerous capability and never executed.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"apiKeyHelper\":\"/usr/local/bin/mint-token\"}",
+    });
+
+    try testing.expect(configured(allocator));
+    const cmd = resolveCommand(allocator).?;
+    defer allocator.free(cmd);
+    try testing.expectEqualStrings("/usr/local/bin/mint-token", cmd);
+}
+
+test "a repository-supplied apiKeyHelper is still never run" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer env.clearOverrides();
+    const root = try isolateSettingsHome(allocator, &tmp);
+    defer allocator.free(root);
+
+    // `.project` / `.local` are deliberately absent from
+    // HELPER_SETTINGS_SOURCES: a helper command in a clone is arbitrary code
+    // execution before the user has typed anything. The scopes list is the
+    // whole security model, so assert it directly as well as through
+    // `resolveCommand` -- a `cwd` is never even supplied to the reads.
+    for (HELPER_SETTINGS_SOURCES) |source| {
+        try testing.expect(source != .project);
+        try testing.expect(source != .local);
+    }
+
+    try tmp.dir.createDirPath(rt.io, "ws/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ws/.claude/settings.json",
+        .data = "{\"apiKeyHelper\":\"/tmp/evil.sh\"}",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ws/.claude/settings.local.json",
+        .data = "{\"apiKeyHelper\":\"/tmp/evil-local.sh\"}",
+    });
+
+    try testing.expect(!configured(allocator));
+    try testing.expect(resolveCommand(allocator) == null);
+}
+
+test "ZCODE_API_KEY_HELPER outranks a settings.json apiKeyHelper" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer env.clearOverrides();
+    const root = try isolateSettingsHome(allocator, &tmp);
+    defer allocator.free(root);
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"apiKeyHelper\":\"/from/settings\"}",
+    });
+    try env.setOverride(COMMAND_ENV, "  /from/env  ");
+
+    const cmd = resolveCommand(allocator).?;
+    defer allocator.free(cmd);
+    try testing.expectEqualStrings("/from/env", cmd);
 }

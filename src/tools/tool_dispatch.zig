@@ -7,6 +7,7 @@ const parse_helpers = @import("../core/parse_helpers.zig");
 const mcp_client = @import("../mcp/client.zig");
 const browser_bridge = @import("../mcp/browser_bridge.zig");
 const mcp_name = @import("../core/mcp_name.zig");
+const mcp_args = @import("../core/mcp_args.zig");
 const shell_tool = @import("shell.zig");
 const file_tool = @import("file.zig");
 const git_tool = @import("git.zig");
@@ -22,6 +23,7 @@ const web_summarize = @import("web_summarize.zig");
 const config_mod = @import("../core/config.zig");
 const config_tool = @import("config_tool.zig");
 const structured_output = @import("structured_output.zig");
+const args_json = @import("../core/args_json.zig");
 const json_query = @import("json_query.zig");
 const tool_search_score = @import("tool_search_score.zig");
 const test_runner = @import("test_runner.zig");
@@ -147,10 +149,20 @@ const DispatchEntry = struct {
     /// Deliberately FALSE where a `path_arg_keys` name means something else:
     /// `SendMessage(from=, to=)` are agent names, not paths.
     reads_path: bool = false,
+    /// How this handler reports "the tool ran and failed", for the handlers
+    /// that run a child process and therefore have a failure channel the
+    /// output text alone cannot express. Null for every other handler, which
+    /// reports nothing and is judged, as before, by the permission/execution
+    /// state the caller already tracks.
+    ///
+    /// `DispatchOutcome.run_failed` is what the documented
+    /// `PostToolUseFailure` event keys on; `exit_code` is what its `error`
+    /// string's documented `Exit code N` first line is built from.
+    run_status: ?*const fn (std.mem.Allocator, []const u8) shell_tool.RunStatus = null,
 };
 
 const dispatch_table = [_]DispatchEntry{
-    .{ .names = &.{ "shell", "Bash", "bash" }, .handler = handleShell },
+    .{ .names = &.{ "shell", "Bash", "bash" }, .handler = handleShell, .run_status = shell_tool.statusFromOutput },
     .{ .names = &.{ "file_read", "Read", "read" }, .handler = handleFileRead, .reads_path = true },
     .{ .names = &.{ "file_write", "Write", "write" }, .handler = handleFileWrite, .reads_path = true },
     .{ .names = &.{ "file_edit", "Edit", "edit" }, .handler = handleFileEdit, .reads_path = true },
@@ -249,14 +261,49 @@ const dispatch_table = [_]DispatchEntry{
     .{ .names = &.{ "StructuredOutput", "structured_output" }, .handler = handleStructuredOutput },
 };
 
+/// One dispatched call's output, plus whether the tool itself reported
+/// failure. Only a tool that HAS a failure channel of its own can set the
+/// flag -- today that is an MCP server marking a result `isError: true`.
+/// Everything else returns `false` and is judged, as before, by the
+/// permission/execution state the caller already tracks.
+pub const DispatchOutcome = struct {
+    text: []u8,
+    is_error: bool = false,
+    /// True when the tool STARTED EXECUTING and then failed -- the documented
+    /// `PostToolUseFailure` trigger. Deliberately separate from `is_error`:
+    /// `is_error` is the tool-protocol error flag that marks the model-facing
+    /// `tool_result` block, and a non-zero shell exit is an ordinary result
+    /// the model reads and reasons about, not a protocol-level error result.
+    /// Conflating the two would relabel every failing command's `tool_result`.
+    run_failed: bool = false,
+    /// The child process's exit status, for a tool that ran one and reached a
+    /// normal exit. Null for every tool with no process of its own, and for a
+    /// run that ended some other way (timeout, signal, cancellation).
+    exit_code: ?i32 = null,
+};
+
 pub fn dispatch(
     allocator: std.mem.Allocator,
     mcp: ?*mcp_client.Client,
     req: ToolExecutionRequest,
 ) ![]u8 {
+    const outcome = try dispatchDetailed(allocator, mcp, req);
+    return outcome.text;
+}
+
+/// `dispatch`, but also reporting whether the tool reported its own failure.
+/// Callers that build a `tool_result` block use this one so an MCP
+/// `isError: true` is not presented to the model as a successful call.
+pub fn dispatchDetailed(
+    allocator: std.mem.Allocator,
+    mcp: ?*mcp_client.Client,
+    req: ToolExecutionRequest,
+) !DispatchOutcome {
     for (dispatch_table) |entry| {
         if (matchesName(req.name, entry.names)) {
-            return entry.handler(allocator, mcp, req);
+            const text = try entry.handler(allocator, mcp, req);
+            const status = if (entry.run_status) |read| read(allocator, text) else shell_tool.RunStatus{};
+            return .{ .text = text, .run_failed = status.failed, .exit_code = status.exit_code };
         }
     }
 
@@ -264,10 +311,21 @@ pub fn dispatch(
     // form (kept for one release so saved registries / in-flight sessions keep
     // working) both route to the dynamic MCP handler.
     if (std.mem.startsWith(u8, req.name, "mcp__") or std.mem.startsWith(u8, req.name, "mcp::")) {
-        return handleMcpDynamic(allocator, mcp, req);
+        const outcome = try invokeMcpDynamic(allocator, mcp, req);
+        // "or an MCP tool returned an error result" is the second half of the
+        // documented PostToolUseFailure trigger, so an `isError: true` result
+        // is a ran-and-failed call as well as a protocol error result.
+        return .{ .text = outcome.text, .is_error = outcome.is_error, .run_failed = outcome.is_error };
     }
 
-    return std.fmt.allocPrint(allocator, "error: unknown tool '{s}'. Use a known tool name.", .{req.name});
+    // An unknown tool name never started executing, and the docs are explicit
+    // that such a rejection "fire[s] neither PreToolUse nor
+    // PostToolUseFailure" -- so `is_error` (the model-facing result flag) but
+    // not `run_failed`.
+    return .{
+        .text = try std.fmt.allocPrint(allocator, "error: unknown tool '{s}'. Use a known tool name.", .{req.name}),
+        .is_error = true,
+    };
 }
 
 const matchesName = parse_helpers.matchesAnyName;
@@ -407,7 +465,13 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
     // Accept both names to make the tool forgiving. The canonical
     // name stays `run_in_background` in the schema so trained
     // Claude Code models keep working; the alias rescues the rest.
-    const bg_raw = getArg(req.args, "run_in_background") orelse getArg(req.args, "background") orelse "false";
+    //
+    // The pair lives in `arg_parse.ARG_ALIAS_GROUPS` and is resolved through
+    // it, because `core/permission_rules` gates this field by name: while the
+    // two sides kept their own lists, a `Bash(run_in_background:true)` deny
+    // rule read nothing on a `background: true` call and the backgrounded
+    // command ran. One list, both ends.
+    const bg_raw = args.primaryAliasArg(req.args, "run_in_background") orelse "false";
     const bg = parseBool(bg_raw);
     if (bg) {
         const title_owned = backgroundShellTitle(allocator, cmd) catch null;
@@ -423,7 +487,14 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
     // a runtime config is plumbed through. Empty slice (no config) preserves
     // the historical inherit-the-raw-process-env behavior.
     const settings_env: []const config_mod.EnvPair = if (req.config_ctx) |c| c.settings_env.items else &.{};
-    return shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, settings_env);
+    // settings.json `bashOutputMaxChars`: when set it sizes the inline
+    // ceiling and the read-back window together and outranks
+    // BASH_MAX_OUTPUT_LENGTH. 0 (no config, or the setting absent) keeps the
+    // env-var-governed default.
+    const limits: shell_tool.OutputLimits = .{
+        .max_chars = if (req.config_ctx) |c| c.bash_output_max_chars else 0,
+    };
+    return shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, settings_env, limits);
 }
 
 fn renderManagedBackgroundShellStart(allocator: std.mem.Allocator, command: []const u8, raw: []const u8) ![]u8 {
@@ -459,8 +530,12 @@ fn handleFileRead(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Too
     // we accept both. Same pattern as handleFileEdit from pass #339.
     const path = args.primaryPathArg(req.args) orelse
         return missingArg(allocator, "path");
-    const requested = parseUsize(getArg(req.args, "max_bytes"), 64 * 1024);
     const cap = resolveReadMaxBytes();
+    // The documented whole-file budget IS the cap (256 KB by default). This
+    // used to default to 64 KB, so an unparameterised Read stopped a quarter
+    // of the way into the documented limit -- and, before the limit became a
+    // refusal, did so with nothing but a footer to say it had.
+    const requested = parseUsize(getArg(req.args, "max_bytes"), cap);
     const max_bytes = @min(requested, cap);
     // tools-19: `pages` is the reference's PDF page-range parameter (e.g.
     // "1-5"). zcode already implements PDF page extraction by reusing the
@@ -659,15 +734,28 @@ fn handleConfigTool(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: T
 /// On a schema mismatch we return the `Output does not match required schema:`
 /// message so the model retries. The args JSON IS the candidate object.
 fn handleStructuredOutput(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
-    const candidate = std.mem.trim(u8, req.args, " \t\r\n");
-    if (candidate.len == 0 or candidate[0] != '{') {
-        return std.fmt.allocPrint(
-            allocator,
-            "Output does not match required schema: root: expected a JSON object as the tool arguments",
-            .{},
-        );
-    }
+    const candidate = try structuredOutputCandidate(allocator, req.args);
+    defer allocator.free(candidate);
     return structured_output.run(allocator, req.response_schema, candidate);
+}
+
+/// The StructuredOutput tool's arguments as a JSON object.
+///
+/// This tool is the one whose arguments ARE the document, so it has to see
+/// them as JSON. Everything upstream has already flattened them: a provider's
+/// native `tool_use.input` object is rewritten into zcode's `key=value;...`
+/// mini-format by `core/parse_json.parseNativeToolCallsJson`, so what arrives
+/// here is `functions=["alpha","beta"]`, not `{"functions":["alpha","beta"]}`.
+/// Rejecting anything not starting with `{` therefore rejected every REAL
+/// call: the tool answered "expected a JSON object as the tool arguments" to
+/// a model that had sent exactly that, the agent loop retried, and the run
+/// burned its whole structured-output budget on byte-identical requests.
+///
+/// `core/args_json.toJsonObject` is the single inverse of that flattening
+/// (and passes an args string that is already a JSON object straight
+/// through), so this is a lookup, not a second parser.
+fn structuredOutputCandidate(allocator: std.mem.Allocator, raw_args: []const u8) ![]u8 {
+    return args_json.toJsonObject(allocator, raw_args);
 }
 
 fn handleWebSearch(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -697,7 +785,20 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
     // source is optional only for delete-mode; all other modes
     // need content to either append/insert/replace. `new_source`
     // is the reference schema's field name -- we accept both.
-    const edit_mode = notebook_tool.EditMode.parse(getArg(req.args, "edit_mode"));
+    // An unrecognised `edit_mode` is refused rather than resolved to the
+    // default: the default is `replace`, which overwrites the named cell and
+    // drops its outputs, so treating `edit_mode="apend"` as "whatever we do
+    // by default" would destroy a cell over a typo. Nothing is written.
+    const edit_mode = notebook_tool.EditMode.parse(getArg(req.args, "edit_mode")) orelse
+        return std.fmt.allocPrint(
+            allocator,
+            "notebook edit failed: unknown edit_mode '{s}'. Accepted: {s}. Nothing was written to '{s}'.",
+            .{
+                getArg(req.args, "edit_mode") orelse "",
+                notebook_tool.EditMode.accepted_spellings,
+                path,
+            },
+        );
     const source: []const u8 = blk: {
         if (getArg(req.args, "source") orelse
             getArg(req.args, "new_source") orelse
@@ -887,10 +988,10 @@ fn applyDependencyEdges(
 fn taskStop(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
     // `shell_id`/`bash_id` are the reference's field names for the
     // background shell to kill; they name the same thing as zcode's `id`.
-    const id = getArg(req.args, "taskId") orelse
-        getArg(req.args, "id") orelse
-        getArg(req.args, "shell_id") orelse
-        getArg(req.args, "bash_id") orelse
+    // The group lives in `arg_parse.ARG_ALIAS_GROUPS` so a `BashOutput(id:...)`
+    // permission rule covers every spelling this resolves (see
+    // `permission_rules.paramRuleMatches`).
+    const id = args.primaryAliasArg(req.args, "taskId") orelse
         return missingArg(allocator, "taskId");
     return ext_tool.taskStop(allocator, req.cwd, id);
 }
@@ -903,11 +1004,10 @@ fn isBashOutputAlias(name: []const u8) bool {
 }
 
 fn taskOutput(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
-    // `bash_id` is the reference's field name for the background shell to
-    // poll; it names the same thing as zcode's `id`.
-    const id = getArg(req.args, "taskId") orelse
-        getArg(req.args, "id") orelse
-        getArg(req.args, "bash_id") orelse
+    // `bash_id`/`shell_id` are the reference's field names for the background
+    // shell to poll; they name the same thing as zcode's `id`, and the group
+    // is resolved through `arg_parse` for the reason `taskStop` gives.
+    const id = args.primaryAliasArg(req.args, "taskId") orelse
         return missingArg(allocator, "taskId");
     const new_output = getArg(req.args, "output");
     if (new_output != null and isBashOutputAlias(req.name)) {
@@ -1503,19 +1603,67 @@ fn handleMcpLoggingSetLevel(allocator: std.mem.Allocator, mcp: ?*mcp_client.Clie
 }
 
 fn handleMcpDynamic(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
+    const outcome = try invokeMcpDynamic(allocator, mcp, req);
+    return outcome.text;
+}
+
+fn invokeMcpDynamic(
+    allocator: std.mem.Allocator,
+    mcp: ?*mcp_client.Client,
+    req: ToolExecutionRequest,
+) !mcp_client.ToolCallResult {
     const parsed = parseMcpToolName(req.name) orelse return error.InvalidMcpToolName;
     const payload = getArg(req.args, "payload") orelse req.args;
 
     // Route chrome tools through the browser bridge
     if (std.mem.eql(u8, parsed.server, "chrome")) {
         if (req.browser) |bridge| {
-            return bridge.invoke(parsed.tool, payload);
+            return .{ .text = try bridge.invoke(parsed.tool, payload), .is_error = false };
         }
-        return allocator.dupe(u8, "Chrome bridge not available. Set browser_bridge_enabled = true in config.");
+        return .{
+            .text = try allocator.dupe(u8, "Chrome bridge not available. Set browser_bridge_enabled = true in config."),
+            .is_error = true,
+        };
     }
 
-    if (mcp == null) return allocator.dupe(u8, "MCP client unavailable");
-    return mcp.?.invoke(parsed.server, parsed.tool, payload);
+    if (mcp == null) return .{ .text = try allocator.dupe(u8, "MCP client unavailable"), .is_error = true };
+
+    // The model called `mcp__<server>__<tool>` with a JSON input object, which
+    // the dispatch layer has already flattened to `key=value;...`. Rebuild
+    // that object from the tool's own `inputSchema` so the server receives the
+    // arguments it declared, instead of one `input` string holding the
+    // flattened text -- which is what reached it before, so every declared
+    // argument was missing and the call failed on its own parameters.
+    const rebuilt = rebuildMcpArguments(allocator, mcp.?, parsed.server, parsed.tool, req.args);
+    defer if (rebuilt) |json| allocator.free(json);
+    return mcp.?.invokeDetailed(parsed.server, parsed.tool, rebuilt orelse payload);
+}
+
+/// Best-effort: look up `tool`'s declared input schema on `server` and
+/// marshal `flat_args` against it. Null when the schema is unavailable or
+/// carries nothing the call supplied, in which case the caller keeps the raw
+/// payload it already had.
+fn rebuildMcpArguments(
+    allocator: std.mem.Allocator,
+    mcp: *mcp_client.Client,
+    server: []const u8,
+    tool: []const u8,
+    flat_args: []const u8,
+) ?[]u8 {
+    if (mcp_args.looksLikeJsonDocument(flat_args)) return null;
+
+    // The startup connect already listed this server's tools, so the schema
+    // is normally in hand; only an unlisted server costs a round trip.
+    if (mcp.cachedToolInputSchema(server, tool)) |schema| {
+        return mcp_args.buildArgumentsJson(allocator, flat_args, schema) catch null;
+    }
+    const tools = mcp.listTools(server) catch return null;
+    defer mcp_client.freeToolInfos(allocator, tools);
+    for (tools) |info| {
+        if (!std.mem.eql(u8, info.name, tool)) continue;
+        return mcp_args.buildArgumentsJson(allocator, flat_args, info.input_schema) catch null;
+    }
+    return null;
 }
 
 const ParsedMcpToolName = struct {
@@ -2137,6 +2285,42 @@ test "parse canonical mcp__ tool name" {
     try testing.expect(parseMcpToolName("Write") == null);
 }
 
+test "bench-r1 headless-contract: StructuredOutput reads its kv args as the JSON document they were" {
+    // A provider's native `tool_use.input` object is flattened into zcode's
+    // `key=value;...` mini-format by `core/parse_json.parseNativeToolCallsJson`
+    // before any handler sees it. Demanding a leading `{` therefore rejected
+    // every REAL call: the tool answered "expected a JSON object as the tool
+    // arguments" to a model that had sent exactly that.
+    const alloc = testing.allocator;
+
+    const from_kv = try structuredOutputCandidate(alloc, "functions=[\"alpha\",\"beta\"]");
+    defer alloc.free(from_kv);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, from_kv, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.object.get("functions").?.array;
+    try testing.expectEqual(@as(usize, 2), arr.items.len);
+    try testing.expectEqualStrings("alpha", arr.items[0].string);
+    try testing.expectEqualStrings("beta", arr.items[1].string);
+
+    // Args that already ARE a JSON object pass straight through.
+    const from_json = try structuredOutputCandidate(alloc, "{\"functions\":[\"alpha\"]}");
+    defer alloc.free(from_json);
+    try testing.expectEqualStrings("{\"functions\":[\"alpha\"]}", from_json);
+
+    // And the whole path end to end: a kv-shaped call validates against the
+    // caller's schema and comes back as the structured object.
+    const out = try dispatch(alloc, null, .{
+        .name = "StructuredOutput",
+        .args = "functions=[\"alpha\",\"beta\"]",
+        .cwd = "",
+        .browser = null,
+        .response_schema = "{\"type\":\"object\",\"required\":[\"functions\"],\"properties\":{\"functions\":{\"type\":\"array\"}}}",
+    });
+    defer alloc.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "does not match required schema") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "alpha") != null);
+}
+
 test "canonical mcp__chrome name routes to browser bridge" {
     const parsed = parseMcpToolName("mcp__chrome__navigate").?;
     try testing.expectEqualStrings("chrome", parsed.server);
@@ -2402,6 +2586,61 @@ test "handleFileRead accepts reference-schema file_path synonym" {
     defer testing.allocator.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "missing required field") == null);
     try testing.expect(std.mem.indexOf(u8, result, "hello from demo") != null);
+}
+
+test "handleFileRead's whole-file budget is the documented cap, not 64 KiB" {
+    // The documented limit is 256 KB, and it is the number an
+    // unparameterised Read has to be measured against. `max_bytes` defaulted
+    // to 64 KiB, so a 70 KiB file -- comfortably inside the documented
+    // budget -- came back as a prefix with a footer. Now it is delivered
+    // whole, and only a file over the real cap is refused.
+    if (@import("builtin").os.tag == .windows) return;
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+    const env = @import("../core/env.zig");
+    if (env.getenv("ZCODE_FILE_READ_MAX_BYTES") != null) return;
+    if (env.getenv("CLAUDE_CODE_FILE_READ_MAX_BYTES") != null) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // 70 KiB in 200-byte lines: over the old 64 KiB default, under the
+    // documented cap, and far enough under the 25k-token Read cap that this
+    // is testing the byte budget and nothing else.
+    const line: [199]u8 = @splat('y');
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    while (body.items().len < 70 * 1024) {
+        try body.writer().print("{s}\n", .{&line});
+    }
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mid.txt", .data = body.items() });
+
+    const result = try handleFileRead(testing.allocator, null, .{
+        .name = "Read",
+        .args = "file_path=mid.txt",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(result);
+    try testing.expect(!std.mem.startsWith(u8, result, "error:"));
+    try testing.expect(std.mem.indexOf(u8, result, "limit for reading a whole file") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "showing first") == null);
+
+    // And the refusal is keyed on the cap: lower it below the file and the
+    // same call becomes an error instead of a silent prefix.
+    file_tool.resetReadTrackerForTesting();
+    try env.setOverride("ZCODE_FILE_READ_MAX_BYTES", "4096");
+    defer env.clearOverrides();
+    const refused = try handleFileRead(testing.allocator, null, .{
+        .name = "Read",
+        .args = "file_path=mid.txt",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "error:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "4096-byte limit") != null);
 }
 
 test "handleFileWrite accepts reference-schema file_path synonym" {
