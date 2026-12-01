@@ -9,6 +9,7 @@ const telemetry_attributes = @import("core/telemetry_attributes.zig");
 const types = @import("core/types.zig");
 const parse_helpers = @import("core/parse_helpers.zig");
 const model_output = @import("core/model_output.zig");
+const textual_tool_call = @import("core/textual_tool_call.zig");
 const approval_mod = @import("core/approval.zig");
 const permission_decision = @import("core/permission_decision.zig");
 const bash_mode_allow = @import("core/bash_mode_allow.zig");
@@ -4148,6 +4149,18 @@ pub fn shouldRepromptForToolCalls(
     control: model_output.ControlActions,
 ) bool {
     if (control.continue_requested) return true;
+    // A tool call the model TYPED INTO THE MESSAGE BODY is the most literal
+    // form of "announced an action without emitting a tool call" there is:
+    // the markup is right there, and the structured tool-call channel is
+    // empty. Checked ahead of every phrasing heuristic below because this one
+    // needs no interpretation -- the text contains a tool-call token, so the
+    // model was mid-call when it ended its turn, whatever words wrapped it.
+    //
+    // Live-seen on a local GLM model: a turn ended on "...I'll wait for the
+    // background task to exit using Monitor.<tool_call>Monitor<arg_key>..."
+    // and exited 0 with nothing executed, because the narration heuristics
+    // have no notion of literal markup. See core/textual_tool_call.zig.
+    if (textual_tool_call.contains(assistant_text)) return true;
     // A pure conversational greeting reply ("Hello! How can I help you
     // today?") is the correct terminal response to "hi" / "hey" / etc.
     // and must not trigger the tool-call reprompt loop -- the heuristic
@@ -5615,6 +5628,51 @@ test "action narration: a stop declaration does not reprompt for tool calls" {
     const none: model_output.ControlActions = .{};
     try testing.expect(!shouldRepromptForToolCalls("Run the shell command.", "I will stop there.", none));
     try testing.expect(shouldRepromptForToolCalls("Run the shell command.", "I'll run it now.", none));
+}
+
+test "a tool call typed into the message body reprompts for a real one" {
+    const none: model_output.ControlActions = .{};
+    // The live GLM stall: an exit-0 turn whose "answer" was unexecuted
+    // markup. Nothing in the narration heuristics could see it, so the turn
+    // ended as though the work were done.
+    try testing.expect(shouldRepromptForToolCalls(
+        "run the build in the background and wait for it",
+        "I've started the build. I'll wait for the background task to exit using Monitor." ++
+            "<tool_call>Monitor<arg_key>command</arg_key><arg_value>wait</arg_value></tool_call>",
+        none,
+    ));
+    // It reprompts regardless of how the user phrased the request: markup in
+    // the body means the model was mid-call, not finished, even when the
+    // prompt reads as a question and the text has no narration opener.
+    try testing.expect(shouldRepromptForToolCalls(
+        "what does the config say?",
+        "<tool_call>Read<arg_key>file_path</arg_key><arg_value>/w/config.toml",
+        none,
+    ));
+    // And it is not fooled by a "stopping" phrase: the markup outranks it,
+    // because a model that wrote a tool call has not ended its turn.
+    try testing.expect(shouldRepromptForToolCalls(
+        "run the shell command",
+        "I'll stop there.<tool_call>Bash<arg_key>command</arg_key>",
+        none,
+    ));
+}
+
+test "an answer that merely discusses tool-call markup is a finished answer" {
+    const none: model_output.ControlActions = .{};
+    // A coding agent working on a tool-call parser writes this sentence
+    // often. Quoted markup must not drag it into a reprompt loop.
+    try testing.expect(!shouldRepromptForToolCalls(
+        "why did the turn exit 0?",
+        "Because the model emitted `<tool_call>` as text and the extractor " ++
+            "only reads the structured field, so the loop saw no tool call.",
+        none,
+    ));
+    try testing.expect(!shouldRepromptForToolCalls(
+        "why did the turn exit 0?",
+        "Because of this, which the extractor never saw:\n\n```\n<tool_call>Monitor<arg_key>command</arg_key>\n```\n",
+        none,
+    ));
 }
 
 test "isGitTool recognizes git tools (for non-git workspace filtering)" {

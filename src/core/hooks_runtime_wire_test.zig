@@ -31,6 +31,7 @@ const env = @import("env.zig");
 const test_helpers = @import("test_helpers.zig");
 const cost_mod = @import("cost.zig");
 const budget_control_mod = @import("budget_control.zig");
+const sdk_headless = @import("../sdk/headless.zig");
 
 const testing = std.testing;
 
@@ -857,6 +858,138 @@ test "agent-loop-deep-11: max-rounds stop reports terminal_reason max_turns" {
     defer result.deinit(alloc);
 
     try testing.expectEqual(agent_runtime.TerminalReason.max_turns, result.terminal_reason);
+}
+
+// ── Output contract: no turn ends on an unexecuted, typed-out tool call ──────
+//
+// A model that writes its tool call into the MESSAGE BODY leaves the
+// structured tool-call channel empty, so every extractor reports "no tool
+// calls" and the loop reads that as a finished answer. Live-seen on a local
+// GLM model driven through the OpenAI-shaped path: the turn ended on raw
+// `<tool_call>Monitor<arg_key>...` markup and the process exited 0 with
+// nothing executed. These drive the real turn loop through the scripted mock
+// provider and pin both halves of the fix -- the reprompt that recovers, and
+// the end-of-turn contract that refuses to call it a success.
+
+test "output contract: a turn never ends with typed-out tool-call markup as its answer" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // The verbatim shape of the live stall: narration, then a tool call typed
+    // into the body, reaching for a `Monitor` tool that does not exist. The
+    // structured `tool_calls` array is empty, exactly as the provider saw it.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"I'll wait for the background task to exit using Monitor.<tool_call>Monitor<arg_key>command</arg_key><arg_value>wait</arg_value></tool_call>\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    // useMockProvider turns the reprompt off, which is the point: the
+    // contract must hold even when no recovery was attempted at all.
+    try h.useMockProvider();
+
+    var result = try h.runtime.handlePromptDetailed("run the build in the background and wait for it");
+    defer result.deinit(alloc);
+
+    // 1. The markup is gone from the answer -- it was never an answer.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "<tool_call>") == null);
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "<arg_key>") == null);
+    // 2. The turn reports a failure, so `--print` exits non-zero instead of
+    //    telling an automated caller the work was done.
+    try testing.expectEqual(
+        agent_runtime.TerminalReason.output_contract_violation,
+        result.terminal_reason,
+    );
+    try testing.expect(sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
+    // 3. The diagnostic says what happened and names the tool the model was
+    //    reaching for, which is the one clue a user needs here.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "Monitor") != null);
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "nothing ran") != null);
+}
+
+test "output contract: a plain final answer still completes untouched" {
+    // The discriminating half: the guard must not fire on an ordinary answer,
+    // nor on one that merely QUOTES tool-call markup in a code span.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"The loop ended because the model wrote `<tool_call>` as text and QUOTED_ANSWER_KEPT.\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    var result = try h.runtime.handlePromptDetailed("why did the turn exit 0?");
+    defer result.deinit(alloc);
+
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "QUOTED_ANSWER_KEPT") != null);
+}
+
+test "output contract: typed-out markup reprompts for a real tool call first" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // First response types the call into the body; the second is a real
+    // answer. The loop ending on the SECOND proves the markup was treated as
+    // an unfinished action rather than a final answer.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"<tool_call>Read<arg_key>file_path</arg_key><arg_value>/w/config.toml</arg_value></tool_call>\",\"tool_calls\":[]}",
+        \\ "{\"assistant\":\"RECOVERED_REAL_ANSWER\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+    // Opt the reprompt back in -- this test is about the recovery path.
+    h.cfg.intent_reprompt_enabled = true;
+
+    var result = try h.runtime.handlePromptDetailed("what does the config say?");
+    defer result.deinit(alloc);
+
+    // The nudge names the real mistake ("markup written as ordinary message
+    // text"), not the generic "no tool_calls were emitted" -- which reads as
+    // false to a model that can see the call it just wrote.
+    try testing.expect(h.historyContains("written as ordinary message text"));
+    // And the loop ran another round and ended on the real answer, with no
+    // contract violation left to report.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "RECOVERED_REAL_ANSWER") != null);
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
 }
 
 // --- hooks-permissions-02 (CORRECTED): StopFailure fires instead of Stop ----

@@ -585,6 +585,11 @@ pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
         },
         .aborted => .{ .subtype = .error_during_execution, .stop_reason = "abort" },
         .api_error => .{ .subtype = .error_during_execution, .stop_reason = "error" },
+        // The model ended its turn on a tool call it wrote as message text,
+        // so nothing ran and there is no answer. Mapped to an error for the
+        // same reason `.aborted` is: a `--print` caller that reads exit 0 and
+        // the final text would be handed raw tool-call markup as its result.
+        .output_contract_violation => .{ .subtype = .error_during_execution, .stop_reason = "error" },
     };
 }
 
