@@ -12,6 +12,8 @@ const memory_prompt = @import("memory_prompt.zig");
 const session_date = @import("session_date.zig");
 const platform = @import("platform.zig");
 const system_prompt = @import("system_prompt.zig");
+const prompt_cache_env = @import("prompt_cache_env.zig");
+const env_mod = @import("env.zig");
 const rt = @import("zcode_runtime");
 
 // ---------------------------------------------------------------------------
@@ -976,7 +978,13 @@ pub fn buildCacheHints(
     history: []const types.HistoryTurn,
     context_blocks: []const types.ContextBlock,
 ) ![]types.CacheHint {
-    if (!cfg.prompt_cache_hints_enabled) {
+    // An empty hint set is how this seam says "no cache breakpoints this
+    // turn": every adapter gates its `cache_control` emission on
+    // `request.cache_hints.len > 0`. `DISABLE_PROMPT_CACHING` is documented to
+    // hold "for all models (takes precedence over per-model settings)", so it
+    // is OR-ed in here -- the one place every provider reads -- rather than in
+    // an adapter, which would leave the other providers caching.
+    if (!cfg.prompt_cache_hints_enabled or prompt_cache_env.cachingDisabledByEnv()) {
         return allocator.alloc(types.CacheHint, 0);
     }
 
@@ -1991,4 +1999,42 @@ test "renderDynamicSystemPolicy includes the autonomy paragraph only when is_hea
     defer allocator.free(interactive_rendered);
 
     try testing.expect(std.mem.indexOf(u8, interactive_rendered, "operating autonomously") == null);
+}
+
+test "DISABLE_PROMPT_CACHING empties the cache hints, which is how every provider loses its breakpoints" {
+    // "Set to 1 to disable prompt caching for all models (takes precedence
+    // over per-model settings)." Every adapter gates its `cache_control`
+    // emission on `request.cache_hints.len > 0`, so an empty hint set here is
+    // the switch -- for the Anthropic system/tools/messages breakpoints and
+    // for every other provider at once.
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    // buildCacheHints' keys are arena-owned at every production call site.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // Unset: an ordinary run still gets its hints, so the assertion below is
+    // about the switch and not about caching being broken outright.
+    try testing.expect((try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len > 0);
+
+    try env_mod.setOverride("DISABLE_PROMPT_CACHING", "1");
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len,
+    );
+
+    // It takes precedence over configuration rather than being a default that
+    // configuration overrides: with caching already off in settings, a falsy
+    // value does not switch it back on.
+    try env_mod.setOverride("DISABLE_PROMPT_CACHING", "0");
+    cfg.prompt_cache_hints_enabled = false;
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len,
+    );
 }

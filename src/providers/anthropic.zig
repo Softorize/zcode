@@ -13,6 +13,7 @@ const wire_protocol = @import("../core/wire_protocol.zig");
 const retry_after = @import("../core/retry_after.zig");
 const wire_limits = @import("../core/wire_limits.zig");
 const extra_body = @import("../core/extra_body.zig");
+const system_prompt_mod = @import("../core/system_prompt.zig");
 
 /// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
 /// modifier that both widens the local context budget AND has to be asked for
@@ -675,6 +676,17 @@ fn planThinking(request: types.ModelRequest) ThinkingPlan {
     };
 }
 
+/// The system prompt's cache split, but only when both halves can be sent as
+/// their own `text` block -- i.e. both hold something other than whitespace.
+/// Null otherwise, which the caller reads as "one block".
+fn usableCacheSplit(system_prompt: []const u8) ?system_prompt_mod.CacheSplit {
+    const split = system_prompt_mod.splitAtCacheBoundary(system_prompt) orelse return null;
+    const blank = " \t\r\n";
+    if (std.mem.trim(u8, split.head, blank).len == 0) return null;
+    if (std.mem.trim(u8, split.tail, blank).len == 0) return null;
+    return split;
+}
+
 fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: types.ModelRequest, use_cache_directive: bool) !void {
     const split = splitPromptForCache(request.prompt);
     const can_cache = use_cache_directive and split.stable_prefix.len > 0 and split.volatile_suffix.len > 0;
@@ -730,6 +742,22 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         try writer.print(",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}", .{budget});
     }
     if (request.system_prompt.len > 0 or has_reprompt) {
+        // The cache boundary is a marker for THIS function, not prompt content.
+        // The branch that can act on it splits there and drops it; every other
+        // branch goes through `common.writeSystemPromptJsonString`, which drops
+        // it too -- so no shape of request carries it out to the model.
+        //
+        // A split is only usable when there is text on both sides of it. The
+        // sentinel belongs to neither half, so a boundary on the prompt's
+        // first or last line leaves a half that is empty or nothing but the
+        // newline around it, and the Messages API rejects a content block with
+        // no text in it. Nothing upstream rules that out -- the cacheability
+        // gate measures the USER packet, not this one -- so an operator who
+        // opens `--system-prompt` with the documented boundary line would
+        // otherwise get a 400 on every request. An unusable split is treated
+        // as no split at all: the whole prompt becomes one block below.
+        const sp_split = usableCacheSplit(request.system_prompt);
+
         if (can_cache and !has_reprompt) {
             // PRD #533: cache the STATIC system prefix only. Split at the
             // static/dynamic boundary marker so per-turn dynamic content (env,
@@ -737,23 +765,21 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
             // whole system was one cached block, so any dynamic change missed
             // the cache every turn. Falls back to caching the whole system when
             // the marker is absent.
-            const sp_boundary = "__SYSTEM_PROMPT_STATIC_BOUNDARY__";
-            if (std.mem.indexOf(u8, request.system_prompt, sp_boundary)) |bidx| {
-                const sp_split = bidx + sp_boundary.len;
+            if (sp_split) |sys| {
                 try writer.writeAll(",\"system\":[{\"type\":\"text\",\"text\":");
-                try writer.print("{f}", .{std.json.fmt(request.system_prompt[0..sp_split], .{})});
+                try writer.print("{f}", .{std.json.fmt(sys.head, .{})});
                 try writer.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":");
-                try writer.print("{f}", .{std.json.fmt(request.system_prompt[sp_split..], .{})});
+                try writer.print("{f}", .{std.json.fmt(sys.tail, .{})});
                 try writer.writeAll("}]");
             } else {
                 try writer.writeAll(",\"system\":[{\"type\":\"text\",\"text\":");
-                try writer.print("{f}", .{std.json.fmt(request.system_prompt, .{})});
+                try common.writeSystemPromptJsonString(writer, request.system_prompt);
                 try writer.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}}]");
             }
         } else if (can_cache and has_reprompt) {
             // Two blocks: stable base (cached) + dynamic reprompt (not cached).
             try writer.writeAll(",\"system\":[{\"type\":\"text\",\"text\":");
-            try writer.print("{f}", .{std.json.fmt(request.system_prompt, .{})});
+            try common.writeSystemPromptJsonString(writer, request.system_prompt);
             try writer.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":");
             try writer.print("{f}", .{std.json.fmt(reprompt_buf.items()[2..], .{})});
             try writer.writeAll("}]");
@@ -763,9 +789,9 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
             if (has_reprompt) {
                 const combined = try std.fmt.allocPrint(allocator, "{s}{s}", .{ request.system_prompt, reprompt_buf.items() });
                 defer allocator.free(combined);
-                try writer.print("{f}", .{std.json.fmt(combined, .{})});
+                try common.writeSystemPromptJsonString(writer, combined);
             } else {
-                try writer.print("{f}", .{std.json.fmt(request.system_prompt, .{})});
+                try common.writeSystemPromptJsonString(writer, request.system_prompt);
             }
         }
     }
@@ -1360,6 +1386,120 @@ test "writeRequestBody splits system at the static boundary and caches the prefi
     const cc = std.mem.indexOf(u8, body, "\"cache_control\"") orelse return error.NoCacheControl;
     const dyn = std.mem.indexOf(u8, body, "DYNAMIC TAIL") orelse return error.NoDynamic;
     try testing.expect(cc < dyn);
+    // The marker addresses this function; it is not text the model reads.
+    try testing.expect(std.mem.indexOf(u8, body, system_prompt_mod.CACHE_BOUNDARY_SENTINEL) == null);
+}
+
+test "no shape of request carries a boundary marker out as prompt text" {
+    // Four shapes reach the system field: the two-block cache split, a single
+    // cached block, the cached-base + reprompt pair, and the plain string a
+    // short or uncacheable turn gets. The marker is an instruction to this
+    // writer, so none of them may serialise it -- and the operator-facing
+    // `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` is folded into it upstream, so a
+    // leak here is a leak of the documented token too.
+    const sentinel = system_prompt_mod.CACHE_BOUNDARY_SENTINEL;
+    const with_marker = "HEAD TEXT\n" ++ sentinel ++ "\nTAIL TEXT";
+    const reprompt = [_]types.HistoryTurn{.{ .role = .system, .content = "reprompt directive", .timestamp = 0 }};
+    const long_user = "[SYSTEM]\nsys\n\n" ++ comptime_str.repeat("x", 6000) ++ "\n[USER]\nhello";
+
+    const shapes = [_]types.ModelRequest{
+        // Cacheable, no reprompt: the two-block split.
+        .{
+            .model = "claude-sonnet-4-5",
+            .prompt = long_user,
+            .system_prompt = with_marker,
+            .max_output_tokens = 256,
+            .cache_hints = &.{.{ .key = "prefix", .ttl_seconds = 300 }},
+        },
+        // Cacheable WITH a reprompt: base in one cached block, no split.
+        .{
+            .model = "claude-sonnet-4-5",
+            .prompt = long_user,
+            .system_prompt = with_marker,
+            .history = &reprompt,
+            .max_output_tokens = 256,
+            .cache_hints = &.{.{ .key = "prefix", .ttl_seconds = 300 }},
+        },
+        // Not worth caching: a plain string, which is the path a short custom
+        // system prompt takes and the one that used to leak the token.
+        .{
+            .model = "claude-sonnet-4-5",
+            .prompt = "[USER]\nhi",
+            .system_prompt = with_marker,
+            .max_output_tokens = 256,
+        },
+        // Not worth caching, with a reprompt: the concatenated string.
+        .{
+            .model = "claude-sonnet-4-5",
+            .prompt = "[USER]\nhi",
+            .system_prompt = with_marker,
+            .history = &reprompt,
+            .max_output_tokens = 256,
+        },
+    };
+
+    for (shapes, 0..) |req, i| {
+        for ([_]bool{ true, false }) |use_cache| {
+            var buf = std_io.StringBuilder.init(testing.allocator);
+            defer buf.deinit();
+            try writeRequestBody(buf.writer(), testing.allocator, req, use_cache);
+            const body = buf.items();
+            if (std.mem.indexOf(u8, body, sentinel) != null) {
+                std.debug.print("shape {d} (use_cache={}) leaked the boundary marker\n", .{ i, use_cache });
+                return error.BoundaryMarkerLeaked;
+            }
+            // Both halves of the prompt still arrive -- the marker is removed,
+            // not the text around it.
+            try testing.expect(std.mem.indexOf(u8, body, "HEAD TEXT") != null);
+            try testing.expect(std.mem.indexOf(u8, body, "TAIL TEXT") != null);
+        }
+    }
+}
+
+test "a boundary at the edge of the system prompt does not emit an empty text block" {
+    // `splitAtCacheBoundary` keeps the sentinel out of both halves, so a
+    // boundary on the prompt's first or last line leaves one half empty (or
+    // holding nothing but the newline the fold wrote after the sentinel).
+    // The Messages API rejects a `text` block with no text in it, so such a
+    // split is not usable: the request has to fall back to the single-block
+    // shape. The cacheability gate upstream measures the USER packet, which a
+    // session with tool schemas clears every turn, so nothing else stands
+    // between an operator writing `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` as the
+    // first line of `--system-prompt` and a 400 on every request.
+    const sentinel = system_prompt_mod.CACHE_BOUNDARY_SENTINEL;
+    const long_user = "[SYSTEM]\nsys\n\n" ++ comptime_str.repeat("x", 6000) ++ "\n[USER]\nhello";
+
+    const cases = [_]struct { system_prompt: []const u8, keep: []const u8 }{
+        // Boundary opens the prompt: empty head.
+        .{ .system_prompt = sentinel ++ "\nall dynamic", .keep = "all dynamic" },
+        // Boundary closes it: the tail is only the fold's newline.
+        .{ .system_prompt = "all static\n" ++ sentinel ++ "\n", .keep = "all static" },
+    };
+
+    for (cases, 0..) |case, i| {
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, .{
+            .model = "claude-sonnet-4-5",
+            .prompt = long_user,
+            .system_prompt = case.system_prompt,
+            .max_output_tokens = 256,
+            .cache_hints = &.{.{ .key = "prefix", .ttl_seconds = 300 }},
+        }, true);
+        const body = buf.items();
+
+        if (std.mem.indexOf(u8, body, "\"text\":\"\"") != null) {
+            std.debug.print("case {d}: emitted an empty system text block\n", .{i});
+            return error.EmptySystemTextBlock;
+        }
+        if (std.mem.indexOf(u8, body, "\"text\":\"\\n\"") != null) {
+            std.debug.print("case {d}: emitted a whitespace-only system text block\n", .{i});
+            return error.BlankSystemTextBlock;
+        }
+        // The prompt itself still arrives, and the marker still does not.
+        try testing.expect(std.mem.indexOf(u8, body, case.keep) != null);
+        try testing.expect(std.mem.indexOf(u8, body, sentinel) == null);
+    }
 }
 
 test "writeRequestBody emits Anthropic tool_choice shapes" {

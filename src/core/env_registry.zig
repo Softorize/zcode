@@ -125,6 +125,8 @@ pub const entries = [_]EnvEntry{
     .{ .name = "CLAUDE_CODE_MAX_TURNS", .category = .zcode_config, .description = "Cap the agentic turns when no --max-turns flag is passed; exceeding it ends the run with the error_max_turns subtype, and the flag wins when both are set", .sensitive = false },
     .{ .name = "ZCODE_DISABLE_INSTRUCTION_FILES", .category = .zcode_config, .description = "Truthy: load no instruction/memory files at all this run (project and user scope, ZCODE.md/CLAUDE.md/AGENTS.md/GEMINI.md and their .local variants, plus the auto-memory taxonomy/MEMORY.md index/recalled entries); a defined-falsy value forces them back on", .sensitive = false },
     .{ .name = "CLAUDE_CODE_DISABLE_CLAUDE_MDS", .category = .zcode_config, .description = "Alias for ZCODE_DISABLE_INSTRUCTION_FILES: set to 1 to keep every CLAUDE.md memory file (user, project and auto memory) out of context", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", .category = .zcode_config, .description = "Set to 1 to load memory files (CLAUDE.md, .claude/CLAUDE.md, .claude/rules/*.md, CLAUDE.local.md) from the roots added with --add-dir; by default an added directory grants file access only and contributes no instructions", .sensitive = false },
+    .{ .name = "DISABLE_PROMPT_CACHING", .category = .zcode_config, .description = "Set to 1 to disable prompt caching for every model and provider: the request carries no cache_control breakpoint anywhere, which is what a gateway or non-Anthropic upstream that rejects those blocks needs. Takes precedence over per-model settings", .sensitive = false },
     .{ .name = "CLAUDE_CODE_SUBAGENT_MODEL", .category = .zcode_config, .description = "Default model for subagents that are not assigned one another way (alias such as haiku, or a full model name); a model passed with the Agent call and the agent definition's own model field both outrank it, and 'inherit' is the same as unset", .sensitive = false },
     .{ .name = "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", .category = .zcode_config, .description = "Number of subagent layers allowed below the main conversation (default 3); 1 turns nesting off, and a non-positive or non-digit value is ignored so the limit can be adjusted but not removed", .sensitive = false },
 
@@ -307,6 +309,8 @@ test "registry documents every ZCODE_* / NO_* / proxy env var the code reads" {
         "API_TARGET_INPUT_TOKENS",
         "ZCODE_DISABLE_INSTRUCTION_FILES",
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+        "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+        "DISABLE_PROMPT_CACHING",
         "CLAUDE_CODE_EXTRA_BODY",
         "CLAUDE_CODE_MAX_RETRIES",
         "CLAUDE_CODE_MAX_TURNS",

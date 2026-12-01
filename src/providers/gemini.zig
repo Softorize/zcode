@@ -104,7 +104,7 @@ fn buildGeminiBody(body_buf: *std_io.StringBuilder, allocator: std.mem.Allocator
     // Write systemInstruction if present
     if (final_system.len > 0) {
         try w.writeAll("\"systemInstruction\":{\"parts\":[{\"text\":");
-        try w.print("{f}", .{std.json.fmt(final_system, .{})});
+        try common.writeSystemPromptJsonString(w, final_system);
         try w.writeAll("}]},");
     }
 

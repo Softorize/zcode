@@ -2918,6 +2918,7 @@ pub const AgentRuntime = struct {
                     prompt_mode,
                     !self.interactive,
                     &self.permission_rules,
+                    self.additional_directories,
                 );
                 defer built.envelope.deinit();
 
@@ -8586,6 +8587,7 @@ pub const AgentRuntime = struct {
             @fromBackingInt(@intCast(@backingInt(effective_mode))),
             !self.interactive,
             &self.permission_rules,
+            self.additional_directories,
         );
         defer built.envelope.deinit();
 
