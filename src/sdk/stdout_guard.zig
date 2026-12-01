@@ -14,6 +14,13 @@
 //! The blessed JSON path (the Task B serializers) always emits valid NDJSON,
 //! so it passes straight through; only out-of-band writes are diverted.
 //!
+//! Diversions are COUNTED (`diverted_lines`) as well as handled. Keeping the
+//! stream parseable is not the same as keeping it complete: when a serializer
+//! bug split one `tool_use` line in two, the guard dutifully diverted both
+//! halves and the host lost the event while the run still exited 0. Only
+//! zcode's own serializers write through this guard, so a diverted line is
+//! always zcode's defect and the caller is expected to fail the run on it.
+//!
 //! Ported from claude-code-main/src/utils/streamJsonStdoutGuard.ts
 //! (`STDOUT_GUARD_MARKER`, buffer-to-newline, `JSON.parse` per line, divert
 //! non-JSON, flush residual on close). zcode has no `process.stdout.write`
@@ -66,6 +73,19 @@ pub fn Guard(comptime Stdout: type, comptime Stderr: type) type {
         stdout: Stdout,
         stderr: Stderr,
         buffer: std.array_list.Managed(u8),
+        /// How many lines this guard had to divert. The guard's job is to keep
+        /// stdout parseable, and it always succeeds at that -- which used to
+        /// mean a serializer bug was indistinguishable from a clean run. A
+        /// `"49\n"` tool argument once split one `tool_use` line in two; both
+        /// halves were diverted, so a host received a `tool_result` with no
+        /// `tool_use` to pair it with and the process still exited 0.
+        ///
+        /// A diversion is therefore reported, not just handled: everything
+        /// written through this guard comes from zcode's own NDJSON
+        /// serializers, so a non-JSON line is always zcode's defect and the
+        /// caller must be able to fail loud. See `src/main.zig`'s stream-json
+        /// dispatch.
+        diverted_lines: usize = 0,
 
         pub fn init(allocator: std.mem.Allocator, stdout: Stdout, stderr: Stderr) Self {
             return .{
@@ -114,6 +134,7 @@ pub fn Guard(comptime Stdout: type, comptime Stderr: type) type {
                 try self.stdout.writeAll(line);
                 try self.stdout.writeAll("\n");
             } else {
+                self.diverted_lines += 1;
                 try self.stderr.writeAll(marker);
                 try self.stderr.writeAll(" ");
                 try self.stderr.writeAll(line);
@@ -230,6 +251,34 @@ test "stdout-guard flushes a residual partial JSON line to stdout" {
 
     try testing.expectEqualStrings("{\"x\":42}\n", out_sb.items());
     try testing.expectEqualStrings("", err_sb.items());
+}
+
+test "stdout-guard counts diverted lines so the caller can fail loud" {
+    const allocator = testing.allocator;
+
+    var out_sb = std_io.StringBuilder.init(allocator);
+    defer out_sb.deinit();
+    var err_sb = std_io.StringBuilder.init(allocator);
+    defer err_sb.deinit();
+
+    var guard = Guard(CaptureWriter, CaptureWriter).init(
+        allocator,
+        .{ .sb = &out_sb },
+        .{ .sb = &err_sb },
+    );
+    defer guard.deinit();
+
+    // A clean stream reports nothing to fail on.
+    try guard.write("{\"a\":1}\n\n");
+    try testing.expectEqual(@as(usize, 0), guard.diverted_lines);
+
+    // The shape of the real fault: one NDJSON line carrying a raw newline
+    // arrives as two halves, neither of which parses. Both are diverted, and
+    // both are counted -- a run that loses a `tool_use` this way must not be
+    // able to exit 0.
+    try guard.write("{\"type\":\"tool_use\",\"input\":{\"timeout\":49\n}}\n");
+    try testing.expectEqual(@as(usize, 2), guard.diverted_lines);
+    try testing.expectEqualStrings("{\"a\":1}\n\n", out_sb.items());
 }
 
 test "stdout-guard isJsonLine classifies empty, valid, and invalid lines" {

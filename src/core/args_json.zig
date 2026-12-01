@@ -27,6 +27,13 @@
 //! anything else is embedded as a JSON string. Malformed input degrades
 //! gracefully (an unparseable segment is skipped) rather than failing the
 //! whole line.
+//!
+//! The one place the inverse IS exact is the length-prefixed pair: there the
+//! encoder has already decided the bytes matter, so a scalar-LOOKING string
+//! stays a string (`"49\n"` comes back as `"49\n"`, not the number 49) and a
+//! structural value is re-serialized rather than echoed. See
+//! `writeArgValueExact`. Nothing this module emits may contain a raw newline:
+//! every caller splices the result into one NDJSON line.
 
 const std = @import("std");
 const std_io = @import("std_io.zig");
@@ -142,12 +149,32 @@ fn writeArgValue(w: *std.Io.Writer, allocator: std.mem.Allocator, value: []const
     try writeArgValueExact(w, allocator, std.mem.trim(u8, value, " \t\r\n"));
 }
 
-/// `writeArgValue` without the trim: the value's bytes are written as they
-/// are. Used for the length-prefixed form, whose entire purpose is that the
-/// payload survives byte-for-byte.
+/// `writeArgValue` without the trim: the value's bytes are the payload, so a
+/// leading or trailing space is significant. Used for the length-prefixed
+/// form, which `writeKvPair` reaches for precisely when the exact bytes
+/// matter.
+///
+/// Two rules keep that promise, both learned from a stream-json corruption:
+/// a `"49\n"` string argument used to come out as the bare token `49` plus a
+/// raw newline, which split the NDJSON line in half and cost the host the
+/// whole `tool_use` event (its `tool_result` then had nothing to pair with).
+///
+///  1. Surrounding whitespace means the value is a STRING. The producers of
+///     the non-string branches (`parse_helpers.valueToString` /
+///     `stringifyJsonValueAlloc`) never pad a number, bool, null, object or
+///     array, so padding can only have come from a JSON string the model
+///     sent -- and JSON's own tolerance of trailing whitespace must not be
+///     allowed to retype it.
+///  2. A structural value is RE-SERIALIZED from the parse, never echoed.
+///     Echoing let any byte JSON permits between tokens -- a newline inside
+///     `[1,\n2]` above all -- escape into a line-oriented format.
 fn writeArgValueExact(w: *std.Io.Writer, allocator: std.mem.Allocator, value: []const u8) !void {
     if (value.len == 0) {
         try w.writeAll("\"\"");
+        return;
+    }
+    if (std.mem.trim(u8, value, " \t\r\n").len != value.len) {
+        try w.print("{f}", .{std.json.fmt(value, .{})});
         return;
     }
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, value, .{}) catch {
@@ -156,7 +183,7 @@ fn writeArgValueExact(w: *std.Io.Writer, allocator: std.mem.Allocator, value: []
     };
     defer parsed.deinit();
     switch (parsed.value) {
-        .object, .array, .integer, .float, .bool, .null => try w.writeAll(value),
+        .object, .array, .integer, .float, .bool, .null => try w.print("{f}", .{std.json.fmt(parsed.value, .{})}),
         else => try w.print("{f}", .{std.json.fmt(value, .{})}),
     }
 }
@@ -292,6 +319,56 @@ fn encodeKv(allocator: std.mem.Allocator, pairs: []const struct { []const u8, []
         needs_sep = !try parse_helpers.writeKvPair(allocator, out.writer(), pair[0], pair[1]);
     }
     return out.toOwnedSlice();
+}
+
+test "toJsonObject: a scalar-looking string with a trailing newline stays that string" {
+    const allocator = testing.allocator;
+    // The stream-json corruption this guards: `writeKvPair` escapes `"49\n"`
+    // to the length-prefixed form (the bare scanner breaks on `\n`), and the
+    // decoder used to hand the payload to `std.json.parseFromSlice`, which
+    // tolerates trailing whitespace -- so `49\n` parsed as the integer 49 and
+    // the ORIGINAL bytes were echoed verbatim. That cost the value its string
+    // type AND put a raw newline in an NDJSON line, splitting the host's
+    // `tool_use` event in two so its `tool_result` had nothing to pair with.
+    // `READY\n` never parsed, so it was always safe -- which is exactly why
+    // the fault only showed up for scalar-looking values.
+    const cases = [_][]const u8{ "49\n", "144\n", "true\n", "1.5\n", "null\n", "READY\n", " 49", "49 " };
+    for (cases) |raw| {
+        const encoded = try encodeKv(allocator, &.{.{ "content", raw }});
+        defer allocator.free(encoded);
+
+        const out = try toJsonObject(allocator, encoded);
+        defer allocator.free(out);
+        // No raw newline may survive into the JSON: the callers splice this
+        // into a single NDJSON line.
+        try testing.expect(std.mem.indexOfScalar(u8, out, '\n') == null);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+        defer parsed.deinit();
+        const got = parsed.value.object.get("content").?;
+        try testing.expect(got == .string);
+        try testing.expectEqualStrings(raw, got.string);
+    }
+}
+
+test "toJsonObject: a length-prefixed structural value is re-serialized, newlines and all" {
+    const allocator = testing.allocator;
+    // A JSON array with a newline between its tokens is valid JSON, so the
+    // old echo-the-bytes branch passed the newline straight through into the
+    // NDJSON line. Re-serializing from the parse cannot.
+    const encoded = try encodeKv(allocator, &.{.{ "items", "[1,\n2]" }});
+    defer allocator.free(encoded);
+
+    const out = try toJsonObject(allocator, encoded);
+    defer allocator.free(out);
+    try testing.expect(std.mem.indexOfScalar(u8, out, '\n') == null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    defer parsed.deinit();
+    const items = parsed.value.object.get("items").?.array;
+    try testing.expectEqual(@as(usize, 2), items.items.len);
+    try testing.expectEqual(@as(i64, 1), items.items[0].integer);
+    try testing.expectEqual(@as(i64, 2), items.items[1].integer);
 }
 
 test "toJsonObject: an unparseable segment (no '=') is skipped, not fatal" {
