@@ -191,8 +191,17 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]PluginSpec {
     // "Start faster with bare mode"). The three roots below are the installed
     // ones; `--plugin-dir` further down is NOT skipped, because the same page
     // names `--plugin-dir`/`--plugin-url` as the way to load a plugin in bare
-    // mode. (A flag-loaded plugin's hooks still never run -- that is the hook
-    // engine's gate in hooks_snapshot.zig, not this one.)
+    // mode.
+    //
+    // That carve-out only means something if the *consumers* of this list keep
+    // calling it in bare mode, so `skills.appendPluginSkills` and
+    // `agents.appendPluginAgents` both still run under their own bare gates and
+    // inherit the narrowed list from here -- otherwise a
+    // `--bare --plugin-dir foo` run loaded a plugin that could contribute
+    // nothing. Hooks are the one documented exception ("Hooks still don't run
+    // in bare mode [...] in the hooks/hooks.json of a plugin you load with a
+    // flag"), and that is the hook engine's gate in hooks_snapshot.zig -- which
+    // clears `plugin_hooks_allowed` in bare mode -- not this one.
     if (!bare_mode.skipsDiscovery()) {
         if (userPluginsRoot(allocator)) |root| {
             defer allocator.free(root);

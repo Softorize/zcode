@@ -434,8 +434,9 @@ pub fn scopeName(scope: HookScope) []const u8 {
 
 pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]HookSpec {
     // `--bare` skips hook auto-discovery entirely (public docs, "Start faster
-    // with bare mode"). The dispatcher already refuses to run anything in bare
-    // mode via `hooks_snapshot`'s `disable_all` gate; this second gate means no
+    // with bare mode"). Everything this function yields is a user- or
+    // workspace-scope legacy `.sh` file, so bare mode's `policy_scope_only`
+    // gate already drops the whole set at dispatch; this second gate means no
     // caller can get a hook path out of discovery in the first place, so a
     // future dispatch path cannot reintroduce the behaviour by forgetting the
     // snapshot. Deliberately NOT a settings-file skip: see bare_mode.zig.
@@ -4005,6 +4006,76 @@ test "--bare leaves a user settings.json hook unrun while that file's permission
         const denied = store.decideRawCommand(cwd, "Bash", "echo hi") orelse return error.TestExpectedRule;
         try testing.expectEqual(permission_rules.Action.deny, denied.action);
     }
+}
+
+test "--bare cannot switch off an enterprise-managed hook" {
+    // `--bare`/`ZCODE_SIMPLE` is set by whoever launches the CLI, so it must
+    // not be able to do what the policy source exists to make impossible.
+    // `allowManagedHooksOnly` in the managed settings is the admin saying "my
+    // hooks run and nobody else's"; bare mode skipping the *user's* hooks is a
+    // startup-cost choice, not a grant of authority over that. The failure this
+    // pins is a bare run returning `disable_all` -- the decision only the
+    // policy source itself may reach -- which silently removed a managed
+    // audit/guard hook from every bare invocation.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // The managed hook: a PreToolUse guard an enterprise installed, which
+    // blocks and leaves a trace.
+    const managed_stamp = try std.fs.path.join(alloc, &.{ root, "managed-hook-fired" });
+    defer alloc.free(managed_stamp);
+    const policy_settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"allowManagedHooksOnly\":true," ++
+            "\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"touch '{s}'; exit 2\"}}]}}]}}}}",
+        .{managed_stamp},
+    );
+    defer alloc.free(policy_settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/policy/settings.json", policy_settings);
+
+    // The user's own hook in the same run, which bare mode IS documented to
+    // skip -- so the assertion below is about the managed one specifically and
+    // not about hooks generally still running.
+    const user_stamp = try std.fs.path.join(alloc, &.{ root, "user-hook-fired" });
+    defer alloc.free(user_stamp);
+    const user_settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"touch '{s}'\"}}]}}]}}}}",
+        .{user_stamp},
+    );
+    defer alloc.free(user_settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", user_settings);
+
+    @import("env.zig").clearOverrides();
+    defer @import("env.zig").clearOverrides();
+    try @import("env.zig").setOverride("ZCODE_SIMPLE", "1");
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Edit", .tool_args = "x" });
+    defer result.deinit(alloc);
+
+    // The managed hook ran and blocked the tool call.
+    try testing.expect(result.ran);
+    try testing.expect(result.blocked);
+    const stamp = try tmp.dir.readFileAlloc(rt.io, "managed-hook-fired", alloc, .limited(16));
+    alloc.free(stamp);
+
+    // The user-scope hook did not.
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(rt.io, "user-hook-fired", .{}),
+    );
 }
 
 test "a blocking hook with nothing on stdout reports its stderr as the reason" {

@@ -223,18 +223,25 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]AgentSpec {
     try appendBuiltinAgents(allocator, &out);
 
     // `--bare` skips subagent auto-discovery (public docs, "Start faster with
-    // bare mode"). Three things deliberately survive the gate:
+    // bare mode"). Four things deliberately survive the gate:
     //   - the built-in agents appended above: compiled in, not discovered, and
     //     removing them would leave the Agent tool with no types to dispatch
     //     to;
     //   - `--agents <file-or-json>` below, which the docs name as the way to
     //     load custom agents *in* bare mode;
+    //   - the agents of a plugin loaded with `--plugin-dir`/`--plugin-url`,
+    //     which the same page names as the way to load a plugin in bare mode.
+    //     `plugins.list()` has its own bare gate that narrows itself to those
+    //     flag-supplied roots, so calling `appendPluginAgents` here honours
+    //     that promise instead of leaving a flag-loaded plugin inert;
     //   - the sort, so the surviving list keeps its stable order.
-    // What it skips is every disk scan in between -- `.claude/agents`,
+    // What it skips is every other disk scan -- `.claude/agents`,
     // `~/.claude/agents`, `~/.zcode/agents`, the workspace dir, and the
-    // enabled plugins' `agents/` dirs.
+    // *installed* plugins' `agents/` dirs.
     if (!bare_mode.skipsDiscovery()) {
         try appendDiscoveredAgents(allocator, &out, cwd);
+    } else {
+        appendPluginAgents(allocator, &out, cwd) catch {};
     }
 
     // cli-flags-05: --agents <json> agents are appended (and take
@@ -1062,6 +1069,80 @@ test "--bare skips subagent auto-discovery but keeps builtins and --agents defin
         try testing.expect(a.scope == .builtin or a.scope == .cli);
     }
     try testing.expect(builtins > 0);
+}
+
+test "--bare keeps the subagents of a plugin loaded with --plugin-dir, and drops the installed one's" {
+    // Same self-inconsistency as the skills side: `core/plugins.zig` keeps
+    // `--plugin-dir` plugins outside its bare gate because a flag is the
+    // documented way to load a plugin in bare mode, but this module's gate sat
+    // *before* `appendPluginAgents`, so the flag-loaded plugin's subagents were
+    // dropped with the installed ones. `plugins.list()` already narrows itself
+    // to the CLI-supplied roots in bare mode, so the consumer must still run.
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try test_helpers_mod.tmpDirCwd(testing.allocator, &home_tmp);
+    defer testing.allocator.free(home);
+
+    // An INSTALLED plugin: bare mode must drop this one's agents.
+    try home_tmp.dir.createDirPath(rt.io, ".zcode/plugins/installedplug/agents");
+    try home_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/installedplug/plugin.json",
+        .data =
+        \\{"name":"installedplug","version":"1.0.0","description":"installed"}
+        ,
+    });
+    try home_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/installedplug/agents/stale-probe.json",
+        .data =
+        \\{"name":"stale-probe","description":"installed","system_prompt":"From an installed plugin."}
+        ,
+    });
+
+    // A FLAG-loaded plugin: its agents must survive.
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.createDirPath(rt.io, ".claude-plugin");
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude-plugin/plugin.json",
+        .data =
+        \\{"name":"flagplug","version":"0.0.1","description":"from the flag"}
+        ,
+    });
+    try plug_tmp.dir.createDirPath(rt.io, "agents");
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "agents/flag-probe.json",
+        .data =
+        \\{"name":"flag-probe","description":"from the flag","system_prompt":"From the flag-loaded plugin."}
+        ,
+    });
+    const plug_dir = try test_helpers_mod.tmpDirCwd(testing.allocator, &plug_tmp);
+    defer testing.allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try test_helpers_mod.tmpDirCwd(testing.allocator, &cwd_tmp);
+    defer testing.allocator.free(cwd);
+
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(@import("plugins.zig").ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    // Control: both plugins' agents are present without the flag.
+    {
+        const found = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, found);
+        try testing.expect(hasAgentNamed(found, "stale-probe"));
+        try testing.expect(hasAgentNamed(found, "flag-probe"));
+    }
+
+    try env_mod.setOverride("ZCODE_SIMPLE", "1");
+    const bare = try list(testing.allocator, cwd);
+    defer freeList(testing.allocator, bare);
+    try testing.expect(!hasAgentNamed(bare, "stale-probe"));
+    try testing.expect(hasAgentNamed(bare, "flag-probe"));
 }
 
 fn hasAgentNamed(agents: []const AgentSpec, name: []const u8) bool {

@@ -60,7 +60,19 @@ pub fn listWithTouched(
     // dropping them would silently change what the Skill tool can invoke.
     // Everything below this line is a disk scan of a user/workspace/plugin
     // directory, which is exactly what bare mode is documented to skip.
-    if (bare_mode.skipsDiscovery()) return out.toOwnedSlice();
+    //
+    // `appendPluginSkills` is the one exception, and it is not a carve-out
+    // here: `plugins.list()` has its own bare gate, which drops the three
+    // *installed* roots and keeps only the `--plugin-dir`/`--plugin-url`
+    // roots, because the docs name a flag as the way to load a plugin in bare
+    // mode. Returning before this call made that promise empty -- a
+    // `--bare --plugin-dir foo` run loaded a plugin whose skills, subagents
+    // and hooks were all dropped, so it contributed nothing a user could
+    // invoke. So the consumer still runs and inherits the narrowed list.
+    if (bare_mode.skipsDiscovery()) {
+        appendPluginSkills(allocator, &out, cwd) catch {};
+        return out.toOwnedSlice();
+    }
 
     var resolved = try paths.resolve(allocator);
     defer resolved.deinit(allocator);
@@ -1407,6 +1419,86 @@ test "bundled-skills-02: a plugin's skills are namespaced <plugin-name>:<skill>"
     }
     try testing.expect(found_namespaced);
     try testing.expect(!found_bare);
+}
+
+test "--bare keeps the skills of a plugin loaded with --plugin-dir, and drops the installed one's" {
+    // `core/plugins.zig` deliberately keeps `--plugin-dir`/`--plugin-url`
+    // plugins outside its bare gate, on the documented grounds that a flag is
+    // the way to load a plugin in bare mode. This gate sat *before*
+    // `appendPluginSkills`, so the flag-loaded plugin's skills were dropped
+    // along with the installed ones: `--bare --plugin-dir foo` loaded a plugin
+    // that contributed nothing a user could invoke, which is worse than either
+    // honouring it or refusing to load it. `plugins.list()` already returns
+    // only the CLI-supplied roots in bare mode, so the consumer must keep
+    // calling it.
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &home_tmp);
+    defer testing.allocator.free(home);
+
+    // An INSTALLED plugin: bare mode must drop this one's skills.
+    try home_tmp.dir.createDirPath(rt.io, ".zcode/plugins/installedplug/skills/stale");
+    try home_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/installedplug/plugin.json",
+        .data =
+        \\{"name":"installedplug","version":"1.0.0","description":"installed"}
+        ,
+    });
+    try home_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/installedplug/skills/stale/SKILL.md",
+        .data = "# Stale\n\nFrom an installed plugin.\n",
+    });
+
+    // A FLAG-loaded plugin: its skills must survive.
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.createDirPath(rt.io, ".claude-plugin");
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude-plugin/plugin.json",
+        .data =
+        \\{"name":"flagplug","version":"0.0.1","description":"from the flag"}
+        ,
+    });
+    try plug_tmp.dir.createDirPath(rt.io, "skills/ship");
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "skills/ship/SKILL.md",
+        .data = "# Ship\n\nFrom the flag-loaded plugin.\n",
+    });
+    const plug_dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &plug_tmp);
+    defer testing.allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &cwd_tmp);
+    defer testing.allocator.free(cwd);
+
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(@import("plugins.zig").ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    // Control: both plugins' skills are present without the flag.
+    {
+        const found = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, found);
+        try testing.expect(hasSkillNamed(found, "installedplug:stale"));
+        try testing.expect(hasSkillNamed(found, "flagplug:ship"));
+    }
+
+    try env_mod.setOverride("ZCODE_SIMPLE", "1");
+    const bare = try list(testing.allocator, cwd);
+    defer freeList(testing.allocator, bare);
+    try testing.expect(!hasSkillNamed(bare, "installedplug:stale"));
+    try testing.expect(hasSkillNamed(bare, "flagplug:ship"));
+}
+
+fn hasSkillNamed(skills: []const SkillSpec, name: []const u8) bool {
+    for (skills) |s| {
+        if (std.mem.eql(u8, s.name, name)) return true;
+    }
+    return false;
 }
 
 test "bundled-skills-02: most-specific-wins -- a workspace skill beats a same-named plugin skill even though the plugin is appended later" {

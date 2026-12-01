@@ -20,6 +20,25 @@
 //! switch, instruction-file discovery, the auto-memory chain) and never at
 //! the settings reader.
 //!
+//! Two limits on what this switch may do, both load-bearing:
+//!
+//!   - **It is not an authority grant.** Whoever launches the CLI sets it, so
+//!     it may never reach a decision reserved for the policy (enterprise
+//!     managed) scope. In `core/hooks_snapshot.zig` it therefore degrades the
+//!     run to `policy_scope_only` -- the same place every other non-policy
+//!     way of turning hooks off lands -- and never to `disable_all`, so a
+//!     managed audit or guard hook survives a bare run. For the same reason
+//!     `main.zig`'s `appliesLateSafely` refuses to install `ZCODE_SIMPLE` /
+//!     `CLAUDE_CODE_SIMPLE` from a settings `env` block: a checked-out
+//!     repository controls `.claude/settings.json`, and must not be able to
+//!     switch the mode on in-process.
+//!   - **It does not make a flag-loaded extension inert.** `--agents`,
+//!     `--mcp-config` and `--plugin-dir`/`--plugin-url` are what the same docs
+//!     page names as the way to load those things *in* bare mode, so a plugin
+//!     supplied by flag still contributes its skills and subagents (via
+//!     `core/plugins.zig`'s own narrowed `list()`). Its hooks are the one
+//!     documented exception and are stopped by the hook gate above.
+//!
 //! Why an env var rather than `Config`: the gated subsystems are leaf modules
 //! (`core/hooks*.zig`, `core/skills.zig`, `core/commands.zig`,
 //! `core/agents.zig`, `core/plugins.zig`) that deliberately do not depend on
@@ -27,8 +46,15 @@
 //! at parse time for exactly this reason (and so a spawned child sees it too),
 //! the same pattern `core/memory_gate.zig` already keys off. `Config.bare`
 //! carries the same decision in-process for the callers that already hold a
-//! `Config` (`core/prompt_engine.zig`, `main.zig`); the two are set from the
-//! one flag and are documented to agree.
+//! `Config` (`core/prompt_engine.zig`, `main.zig`).
+//!
+//! The two MUST agree, and neither is derived from the other: the flag sets
+//! both, and an operator may also export `ZCODE_SIMPLE=1` with no flag, which
+//! only this module sees. So `main.zig`'s `applyCliFlagCarrierFields` ORs
+//! `enabled()` into `Config.bare`. Without that the run went half-bare --
+//! hooks, skills, commands, subagents, plugins and auto memory skipped, but
+//! CLAUDE.md still injected, the skills listing still rendered and MCP scoped
+//! config still enabled.
 //!
 //! The `CLAUDE_CODE_SIMPLE` alias follows `core/env.zig`'s dual-name
 //! convention. No new toggles are invented here.

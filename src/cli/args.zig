@@ -394,6 +394,10 @@ pub const CliOptions = struct {
     /// agree: the ZCODE_SIMPLE env-equivalent set below (what the leaf
     /// discovery modules and a spawned child see) and `Config.bare` set from
     /// this field in main.zig (what prompt_engine and the MCP wiring see).
+    ///
+    /// The env-equivalent is also an entry point in its own right -- an
+    /// operator may export it with no flag -- so `Config.bare` is set from
+    /// this field OR `bare_mode.enabled()`, never from this field alone.
     bare: bool = false,
     /// --no-memory: force-disable auto-memory for this run, equivalent to
     /// setting auto_memory_enabled = false (memory-10). Read by

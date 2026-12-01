@@ -477,6 +477,11 @@ pub const Config = struct {
     /// through `core/bare_mode.zig`, which keys off the `ZCODE_SIMPLE`
     /// env-equivalent that `src/cli/args.zig` sets from the same flag.
     /// `core/bare_mode.zig` is the module-level contract for both halves.
+    ///
+    /// Set from `--bare` OR `bare_mode.enabled()` (see
+    /// `applyCliFlagCarrierFields`), because an operator may export
+    /// `ZCODE_SIMPLE=1` with no flag and the two carriers are required to
+    /// agree -- a disagreement is a half-bare run.
     bare: bool,
     /// `--brief`: enables the `SendUserMessage` tool (agent-to-user
     /// proactive messaging), which is otherwise hidden from the advertised
