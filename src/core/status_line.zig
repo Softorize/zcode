@@ -31,6 +31,7 @@ const rt = @import("zcode_runtime");
 const clock = @import("clock.zig");
 const std_io = @import("std_io.zig");
 const settings_sources = @import("settings_sources.zig");
+const env_mod = @import("env.zig");
 
 /// A parsed `statusLine` settings object. Only `type: "command"` is
 /// supported (the reference's only documented type).
@@ -174,9 +175,20 @@ pub fn run(
     const full = try std.fmt.allocPrint(allocator, "{s} < '{s}'", .{ cfg.command, tmp_path });
     defer allocator.free(full);
 
+    // Status-line commands are one of the spawn paths the documented env-var
+    // table names for CLAUDECODE. `environ_map` REPLACES the child
+    // environment rather than extending it, so the map has to be seeded from
+    // the parent first: a status-line command is usually a script that shells
+    // out to `git`, and handing it a one-entry environment would take away
+    // PATH, HOME and the rest to add a marker.
+    var env_map = try env_mod.parentEnvMap(allocator);
+    defer env_map.deinit();
+    try env_mod.putSubprocessMarker(&env_map);
+
     const result = std.process.run(allocator, rt.io, .{
         .argv = &.{ "sh", "-c", full },
         .cwd = .{ .path = cwd },
+        .environ_map = &env_map,
         .stdout_limit = .limited(16 * 1024),
         .stderr_limit = .limited(16 * 1024),
         .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = timeout_ms * std.time.ns_per_ms }, .clock = .awake } },
@@ -231,7 +243,6 @@ test "readConfig returns null when no source defines statusLine" {
     const cwd = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    const env_mod = @import("env.zig");
     defer env_mod.clearOverrides();
     try env_mod.setOverride("HOME", cwd);
     try env_mod.setOverride("XDG_CONFIG_HOME", "");
@@ -246,7 +257,6 @@ test "readConfig parses a project .claude/settings.json command statusLine" {
     const cwd = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    const env_mod = @import("env.zig");
     defer env_mod.clearOverrides();
     try env_mod.setOverride("HOME", cwd);
     try env_mod.setOverride("XDG_CONFIG_HOME", "");
@@ -271,7 +281,6 @@ test "readConfig ignores a non-command type" {
     const cwd = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    const env_mod = @import("env.zig");
     defer env_mod.clearOverrides();
     try env_mod.setOverride("HOME", cwd);
     try env_mod.setOverride("XDG_CONFIG_HOME", "");
@@ -366,6 +375,42 @@ test "run returns null on a non-zero exit" {
         .project_dir = dir,
     }, 5000);
     try testing.expect(out == null);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "run marks the status-line command with CLAUDECODE=1 without stripping its env" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    // Status-line commands are in the documented CLAUDECODE list, and this
+    // spawn passed no env map at all before -- so the command saw whatever
+    // zcode's own environment happened to hold, which is nothing. Clear the
+    // name from the parent env so a zcode that is itself running under an
+    // agent cannot make this pass by inheritance.
+    _ = unsetenv("CLAUDECODE");
+    // The second half of the fix: `environ_map` REPLACES the child env, so a
+    // marker added to a fresh map would have cost the command PATH -- and a
+    // status line is normally a script that shells out to `git`. `sh -c`
+    // falls back to a built-in PATH when PATH is unset, which would hide
+    // that, so pin a name only inheritance can supply.
+    _ = setenv("ZCODE_STATUSLINE_PARENT_MARKER", "inherited", 1);
+    defer _ = unsetenv("ZCODE_STATUSLINE_PARENT_MARKER");
+
+    var cfg = StatusLineConfig{ .command = try testing.allocator.dupe(u8, "printf '%s/%s\\n' \"$CLAUDECODE\" \"$ZCODE_STATUSLINE_PARENT_MARKER\"") };
+    defer cfg.deinit(testing.allocator);
+
+    const out = try run(testing.allocator, cfg, dir, dir, .{
+        .cwd = dir,
+        .current_dir = dir,
+        .project_dir = dir,
+    }, 5000);
+    defer if (out) |o| testing.allocator.free(o);
+
+    try testing.expectEqualStrings("1/inherited", out.?);
 }
 
 test "run delivers the stdin JSON payload to the command" {

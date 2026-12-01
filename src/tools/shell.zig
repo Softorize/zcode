@@ -1154,6 +1154,12 @@ pub fn buildBackgroundCommandStringWithSnapshot(
     //     and a scrub the model can opt out of by flipping it is not a scrub.
     //     It is reapplied below as an `env -u ...` prefix, which is the one
     //     form of environment control that travels inside a command string.
+    //   * CLAUDECODE is not a convenience either: the documented contract is
+    //     that it marks EVERY subprocess, and a `run_in_background: true` that
+    //     silently unmarked the child would be exactly the one-path-only
+    //     export the marker exists to rule out. It travels as a `NAME=value`
+    //     assignment prefix -- the other form of environment control a command
+    //     string can carry -- so it reaches the child with no env map.
     //
     // The sandbox env map is the remaining gap: a backgrounded command under
     // an enforced profile still inherits the parent environment, because
@@ -1171,6 +1177,13 @@ pub fn buildBackgroundCommandStringWithSnapshot(
         defer if (prefix) |p| allocator.free(p);
         if (prefix) |p| try cmd_buf.appendSlice(p);
     }
+
+    // After the scrub prefix, so the same text works in both shapes: with the
+    // scrub on this is an `env` operand assignment (`env -u A CLAUDECODE=1
+    // /bin/sh ...`), and without it a plain shell assignment prefix
+    // (`CLAUDECODE=1 /bin/sh ...`). Both export it to the one command that
+    // follows and to nothing else.
+    try cmd_buf.appendSlice(env_mod.SUBPROCESS_MARKER_NAME ++ "=" ++ env_mod.SUBPROCESS_MARKER_VALUE ++ " ");
 
     for (plan.argv, 0..) |arg, i| {
         if (i > 0) try cmd_buf.append(' ');
@@ -1419,15 +1432,20 @@ fn wrapWithShellPrefix(allocator: std.mem.Allocator, command: []const u8) ![]u8 
 /// environment rather than extending it, so building from empty stripped
 /// PATH/HOME/LANG/SSH_AUTH_SOCK from the child the moment anything at all
 /// (one session var, one settings `[env]` entry, or merely having tmux on
-/// PATH) triggered the custom-env plan. No-op when nothing needs overriding,
-/// so unsandboxed commands keep inheriting the raw process env without paying
-/// a copy.
+/// PATH) triggered the custom-env plan.
 ///
 /// Precedence: settings env is applied FIRST, then session env on top, so
 /// `/env set FOO=...` overrides a `[env] FOO = ...` config value (matching the
-/// reference, where session overrides settings). `CLAUDE_CODE_SESSION_ID` goes
-/// on after both, because it is not a value anyone configured: it is set
-/// automatically and has to describe the session that is actually running.
+/// reference, where session overrides settings). `CLAUDE_CODE_SESSION_ID` and
+/// the `CLAUDECODE` marker go on after both, because neither is a value
+/// anyone configured: they are set automatically and have to describe the
+/// session and the process that are actually running.
+///
+/// The marker is also why there is no longer a "nothing needs overriding ->
+/// keep inheriting the raw env for free" shortcut. It has to reach EVERY
+/// command the Bash tool runs -- that is the whole point of a variable
+/// scripts branch on -- so a plain command with no session env, no settings
+/// `[env]` and no tmux still pays for one copy of the parent environment.
 ///
 /// Every one of these layers lands AFTER `buildSandboxedEnvMap` has built its
 /// allowlisted map and run the credential scrub, which is what lets a session
@@ -1444,17 +1462,10 @@ fn applySessionEnvToPlan(allocator: std.mem.Allocator, plan: *ExecutionPlan, chi
     };
 
     if (plan.env_map == null) {
-        // Lazily build an env_map only when something needs to override the
-        // inherited env: settings env, session env, the session id, OR the
-        // tmux socket isolation (phase-26 daemon-background-06). The tmux
-        // probe is cheap (a PATH walk) and returns null when tmux is absent,
-        // so an unsandboxed command on a tmux-free host still keeps inheriting
-        // the raw process env without paying a copy.
-        if (session_env.count() == 0 and settings_env.len == 0 and session_id == null and !tmux_socket.tmuxAvailable(allocator)) {
-            return;
-        }
         // Seed from the parent environment, then layer the overrides on top:
         // an override must ADD to the child's environment, not replace it.
+        // Unconditional, because the `CLAUDECODE` marker below is always an
+        // override -- see the doc comment.
         plan.env_map = try env_mod.parentEnvMap(allocator);
     }
     // Settings env first (lower precedence). The backing slices live on
@@ -1468,6 +1479,12 @@ fn applySessionEnvToPlan(allocator: std.mem.Allocator, plan: *ExecutionPlan, chi
     // set` that named it would otherwise hand the child an id that correlates
     // to nothing, which is worse than not setting it at all.
     if (session_id) |sid| try plan.env_map.?.put("CLAUDE_CODE_SESSION_ID", sid);
+    // CLAUDECODE=1, for the same reason and with the same precedence: it is a
+    // statement of fact about the child ("an agent spawned you"), so neither
+    // a settings `[env]` entry nor an `/env set` may answer it. Like the
+    // session id it needs no sandbox-allowlist entry, because it lands after
+    // `buildSandboxedEnvMap` has already filtered and scrubbed.
+    try env_mod.putSubprocessMarker(&plan.env_map.?);
     // tmux socket isolation: redirect agent-issued tmux to a private
     // `-L zcode-<pid>` socket so `tmux kill-server` cannot reach the user's
     // real session. Best-effort -- a no-op when tmux is absent (TMUX stays as
@@ -3211,19 +3228,21 @@ test "an enforced-sandbox plan always carries an env map, read-only included" {
     }
 }
 
-test "settings-02: applySessionEnvToPlan with empty settings and no session is a no-op" {
+test "settings-02: a bare command still gets the parent env plus the marker" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const session_env = @import("../core/session_env.zig");
     session_env.resetForTesting(testing.allocator);
     defer session_env.resetForTesting(testing.allocator);
 
-    // phase-26 daemon-background-06: with empty settings/session env, the only
-    // remaining reason to allocate an env_map is tmux socket isolation. Pin
-    // tmux as absent (PATH -> a dir that cannot hold tmux) so the "no override
-    // needed -> no env_map copy" invariant this test guards holds regardless of
-    // whether the host machine has tmux installed.
-    const env = @import("../core/env.zig");
-    try env.setOverride("PATH", "/nonexistent-zcode-tmux-test-dir");
-    defer env.clearOverrides();
+    // This used to assert the opposite: with empty settings/session env and
+    // tmux absent there was nothing to override, so no env_map was allocated
+    // and the child inherited the raw process env for free. CLAUDECODE ended
+    // that -- the documented marker has to reach every Bash child, so there is
+    // always at least one override and always a map. What the old test really
+    // guarded (an override must ADD to the child env, never replace it) is
+    // what is pinned here instead.
+    _ = setenv("ZCODE_SHELL_ENV_PARENT_MARKER", "inherited", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_PARENT_MARKER");
 
     var plan: ExecutionPlan = .{
         .argv = try duplicateArgv(testing.allocator, &.{ "/bin/sh", "-c", "true" }),
@@ -3233,9 +3252,9 @@ test "settings-02: applySessionEnvToPlan with empty settings and no session is a
 
     try applySessionEnvToPlan(testing.allocator, &plan, .{});
 
-    // No env_map allocated when both sources are empty and tmux is absent: the
-    // child inherits the raw process env.
-    try testing.expect(plan.env_map == null);
+    try testing.expectEqualStrings("1", plan.env_map.?.get("CLAUDECODE").?);
+    try testing.expectEqualStrings("inherited", plan.env_map.?.get("ZCODE_SHELL_ENV_PARENT_MARKER").?);
+    try testing.expect(plan.env_map.?.get("PATH") != null);
 }
 
 // ── Documented subprocess-environment seams ──────────────────────────────
@@ -3395,16 +3414,10 @@ test "CLAUDE_CODE_SESSION_ID reaches the child and outranks a configured value" 
     );
 }
 
-test "a session id is reason enough to build an env map" {
+test "a session id reaches the child, and an empty one is treated as absent" {
     const session_env = @import("../core/session_env.zig");
     session_env.resetForTesting(testing.allocator);
     defer session_env.resetForTesting(testing.allocator);
-
-    // Same tmux pinning as the no-op test above: the session id must be the
-    // only thing that can trigger the copy.
-    const env = @import("../core/env.zig");
-    try env.setOverride("PATH", "/nonexistent-zcode-tmux-test-dir");
-    defer env.clearOverrides();
 
     var plan: ExecutionPlan = .{
         .argv = try duplicateArgv(testing.allocator, &.{ "/bin/sh", "-c", "true" }),
@@ -3417,14 +3430,21 @@ test "a session id is reason enough to build an env map" {
 
     // An empty id is treated as absent -- a script reading
     // `${CLAUDE_CODE_SESSION_ID:-GONE}` should see GONE, not a blank value
-    // that looks like a session.
+    // that looks like a session. The env map itself is always built now
+    // (CLAUDECODE lives in it), so "absent" has to mean the NAME is missing
+    // rather than the map being missing -- and since the map is seeded from
+    // the parent env, "missing" is pinned as "whatever the parent had passes
+    // through untouched" rather than by clearing a name out from under the
+    // other tests in this process.
+    _ = setenv("CLAUDE_CODE_SESSION_ID", "from-parent", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SESSION_ID");
     var plan2: ExecutionPlan = .{
         .argv = try duplicateArgv(testing.allocator, &.{ "/bin/sh", "-c", "true" }),
         .child_cwd = try testing.allocator.dupe(u8, "."),
     };
     defer plan2.deinit(testing.allocator);
     try applySessionEnvToPlan(testing.allocator, &plan2, .{ .session_id = "" });
-    try testing.expect(plan2.env_map == null);
+    try testing.expectEqualStrings("from-parent", plan2.env_map.?.get("CLAUDE_CODE_SESSION_ID").?);
 }
 
 test "the session id survives the sandbox allowlist without widening it" {
@@ -3449,6 +3469,105 @@ test "the session id survives the sandbox allowlist without widening it" {
     // scrubbed, which is why the seam needs no allowlist entry.
     try testing.expect(!sandboxEnvAllowed("CLAUDE_CODE_SESSION_ID"));
     try testing.expectEqualStrings("sess-sandboxed", plan.env_map.?.get("CLAUDE_CODE_SESSION_ID").?);
+}
+
+// ── CLAUDECODE: the documented "an agent spawned me" marker ──────────────
+
+test "CLAUDECODE=1 reaches a Bash child on every plan shape" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // The direct (unsandboxed) plan, which is the shape the overwhelming
+    // majority of commands take and the one that used to build no env map at
+    // all -- so `printenv CLAUDECODE` printed nothing.
+    {
+        var plan = try buildDirectPlan(testing.allocator, cwd, "true", .{});
+        defer plan.deinit(testing.allocator);
+        try testing.expectEqualStrings("1", plan.env_map.?.get("CLAUDECODE").?);
+    }
+
+    // Every enforced sandbox profile. Like the session id, the marker needs no
+    // allowlist entry: it lands after `buildSandboxedEnvMap` has filtered and
+    // scrubbed. Pinning `!sandboxEnvAllowed` here is the point -- a future
+    // pass that "fixes" this by widening the allowlist would also let a
+    // forged inherited CLAUDECODE through on paths that should not have one.
+    if (builtin.os.tag == .macos and sandbox_mod.hasShellSandboxBackend("workspace-write")) {
+        try testing.expect(!sandboxEnvAllowed("CLAUDECODE"));
+        for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
+            var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{});
+            defer plan.deinit(testing.allocator);
+            try testing.expectEqualStrings("1", plan.env_map.?.get("CLAUDECODE").?);
+        }
+    }
+}
+
+test "CLAUDECODE is zcode's statement, not a value settings or /env may answer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    // A workspace `settings.json` env block cannot even reach this far --
+    // config_parse's isPrivilegedEnvFamily rejects the name at parse time --
+    // but `applySessionEnvToPlan` is the layer that decides precedence, so it
+    // gets its own guard: a value that lies about whether an agent is driving
+    // the child is worse than no value at all.
+    const settings_env = [_]config_mod.EnvPair{
+        .{ .name = @constCast("CLAUDECODE"), .value = @constCast("0") },
+    };
+    try session_env.set(testing.allocator, "CLAUDECODE", "no");
+
+    var plan: ExecutionPlan = .{
+        .argv = try duplicateArgv(testing.allocator, &.{ "/bin/sh", "-c", "true" }),
+        .child_cwd = try testing.allocator.dupe(u8, "."),
+    };
+    defer plan.deinit(testing.allocator);
+
+    try applySessionEnvToPlan(testing.allocator, &plan, .{ .settings_env = settings_env[0..] });
+    try testing.expectEqualStrings("1", plan.env_map.?.get("CLAUDECODE").?);
+}
+
+test "CLAUDECODE=1 survives into a backgrounded command, with and without the scrub" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    // `run_in_background` reaches the child through a command STRING with no
+    // env map, so the marker has to travel as an assignment prefix. A
+    // background Bash call is still a Bash tool subprocess; silently
+    // unmarking it would be the one-path-only export the marker exists to
+    // rule out, and `run_in_background` is a field the MODEL chooses.
+    _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+    {
+        const cmd = try buildBackgroundCommandString(testing.allocator, ".", "echo hi", "");
+        defer testing.allocator.free(cmd);
+        // A plain shell assignment prefix: it applies to the one command that
+        // follows and to nothing else in the task script.
+        try testing.expect(std.mem.startsWith(u8, cmd, "CLAUDECODE=1 '/bin/sh'"));
+    }
+
+    // With the scrub on, the same text is an `env` operand assignment sitting
+    // after the `-u` flags, so one spelling covers both shapes.
+    _ = setenv("ANTHROPIC_API_KEY", "sk-bench-key", 1);
+    defer _ = unsetenv("ANTHROPIC_API_KEY");
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+    {
+        const cmd = try buildBackgroundCommandString(testing.allocator, ".", "echo hi", "");
+        defer testing.allocator.free(cmd);
+        try testing.expect(std.mem.startsWith(u8, cmd, "/usr/bin/env -u "));
+        try testing.expect(std.mem.indexOf(u8, cmd, " CLAUDECODE=1 '/bin/sh'") != null);
+        // And the marker is not itself treated as a credential to unset.
+        try testing.expect(std.mem.indexOf(u8, cmd, "-u CLAUDECODE") == null);
+    }
 }
 
 test "the subprocess env scrub keeps a GitHub token and nothing else" {

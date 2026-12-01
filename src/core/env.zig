@@ -169,6 +169,31 @@ pub fn parentEnvMap(allocator: std.mem.Allocator) !std.process.Environ.Map {
     return map;
 }
 
+/// The documented "an agent spawned me" marker. From the published env-var
+/// table: `CLAUDECODE` is set to `1` in the subprocesses the CLI spawns --
+/// Bash/PowerShell tool children, tmux sessions, hook commands, status-line
+/// commands and stdio MCP servers -- so a script can tell "an agent is driving
+/// me" from "a human ran me".
+///
+/// Name and value live here, in one place, because the failure mode this
+/// marker has is drift: a CLI that exports it on one spawn path and not
+/// another is worse than one that never exports it, since a Makefile or CI
+/// script branching on it then behaves differently depending on which seam
+/// reached it. A single constant plus `putSubprocessMarker` means a new spawn
+/// site has one obvious thing to call and nothing to spell wrong.
+///
+/// `config_parse.isPrivilegedEnvFamily` lists this name, so a repo-supplied
+/// settings `env` block cannot forge or clear it: zcode is the only writer.
+pub const SUBPROCESS_MARKER_NAME = "CLAUDECODE";
+pub const SUBPROCESS_MARKER_VALUE = "1";
+
+/// Put the documented marker on a child env map, overwriting whatever was
+/// inherited or configured under that name -- it describes the process we are
+/// actually spawning, so it is not a value anyone else gets a say in.
+pub fn putSubprocessMarker(map: *std.process.Environ.Map) std.mem.Allocator.Error!void {
+    return map.put(SUBPROCESS_MARKER_NAME, SUBPROCESS_MARKER_VALUE);
+}
+
 const TRUTHY_TOKENS = [_][]const u8{ "1", "true", "yes", "on" };
 const FALSY_TOKENS = [_][]const u8{ "0", "false", "no", "off" };
 
@@ -270,4 +295,22 @@ test "getOwned picks up an override" {
     const owned = try getOwned(testing.allocator, key);
     defer testing.allocator.free(owned);
     try testing.expectEqualStrings("owned-value", owned);
+}
+
+test "putSubprocessMarker writes the documented name and value, and overwrites" {
+    var map = std.process.Environ.Map.init(testing.allocator);
+    defer map.deinit();
+
+    // The published table spells it `CLAUDECODE=1`: no underscore, and no
+    // alternative truthy spelling. A script doing `[ "$CLAUDECODE" = "1" ]`
+    // is the whole point of the variable, so neither half may drift.
+    try testing.expectEqualStrings("CLAUDECODE", SUBPROCESS_MARKER_NAME);
+    try testing.expectEqualStrings("1", SUBPROCESS_MARKER_VALUE);
+
+    // Overwriting matters: a child env map seeded from the parent, or layered
+    // over settings/session values, may already carry the name, and the
+    // marker describes the process we are actually about to spawn.
+    try map.put("CLAUDECODE", "0");
+    try putSubprocessMarker(&map);
+    try testing.expectEqualStrings("1", map.get("CLAUDECODE").?);
 }
