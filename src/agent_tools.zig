@@ -592,8 +592,20 @@ pub fn isToolBlockedByCliFlags(cfg: *const @import("core/config.zig").Config, to
     // and it is handled above. Treating `--allowedTools` as a restriction too
     // meant `--allowedTools "Bash(mkdir:*)"` deleted Read, Write, Grep and
     // everything else from the request while still not approving the mkdir.
-    if (cfg.disallowed_tools.len > 0 and
-        permission_rules_mod.toolListHasBareName(cfg.disallowed_tools, tool_name)) return true;
+    if (cfg.disallowed_tools.len > 0) {
+        // bench-r2: a BARE `*` entry is a wildcard, not a tool name. The flag
+        // is documented as "a bare tool name removes the matching tools from
+        // Claude's context: `Edit` removes Edit, `*` removes every tool", and
+        // `*` is never case-insensitively equal to `Bash`/`Read`/..., so
+        // matching it as a literal name filtered nothing at all.
+        //
+        // Only the bare form is a wildcard: a SCOPED entry (`Bash(rm:*)`, or
+        // even `*(rm:*)`) stays a permission rule about one call shape and
+        // must leave the tool advertised, which is why this asks
+        // `toolListHasBareName` rather than scanning the raw CSV for a `*`.
+        if (permission_rules_mod.toolListHasBareName(cfg.disallowed_tools, "*")) return true;
+        if (permission_rules_mod.toolListHasBareName(cfg.disallowed_tools, tool_name)) return true;
+    }
     return false;
 }
 
@@ -7783,6 +7795,58 @@ test "bench-r1 headless-contract: a SCOPED --disallowedTools entry keeps the too
     cfg.disallowed_tools = try testing.allocator.dupe(u8, "Bash");
     try testing.expect(isToolBlockedByCliFlags(&cfg, "Bash"));
     try testing.expect(!isToolBlockedByCliFlags(&cfg, "Read"));
+}
+
+test "bench-r2 disallowed-tools-star: a bare `*` entry removes every tool" {
+    // Documented with the flag: a bare tool name removes the matching tools
+    // from Claude's context, and `*` removes every tool. `*` used to be
+    // compared as a literal tool name, so it matched nothing and the run still
+    // advertised the full set.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+    testing.allocator.free(cfg.disallowed_tools);
+    cfg.disallowed_tools = try testing.allocator.dupe(u8, "*");
+
+    for ([_][]const u8{ "Bash", "Read", "Write", "Edit", "Agent", "Skill", "Grep", "mcp_invoke" }) |name| {
+        try testing.expect(isToolBlockedByCliFlags(&cfg, name));
+    }
+
+    // The advertised set really is empty, not merely "the named one is gone".
+    const schemas = [_]types.ToolSchema{
+        .{ .name = "Read", .description = "d", .json_schema = "{}" },
+        .{ .name = "Bash", .description = "d", .json_schema = "{}" },
+    };
+    const filtered = try filterByCliToolFlags(testing.allocator, &schemas, &cfg);
+    defer {
+        for (filtered) |s| {
+            testing.allocator.free(s.name);
+            testing.allocator.free(s.description);
+            testing.allocator.free(s.json_schema);
+        }
+        testing.allocator.free(filtered);
+    }
+    try testing.expectEqual(@as(usize, 0), filtered.len);
+
+    // `*` wins over a pre-approval: `--allowedTools` only grants permission,
+    // it never puts a removed tool back.
+    testing.allocator.free(cfg.allowed_tools);
+    cfg.allowed_tools = try testing.allocator.dupe(u8, "Read,Bash");
+    try testing.expect(isToolBlockedByCliFlags(&cfg, "Read"));
+    try testing.expect(isToolBlockedByCliFlags(&cfg, "Bash"));
+
+    // A `*` among other entries is still a wildcard...
+    testing.allocator.free(cfg.disallowed_tools);
+    cfg.disallowed_tools = try testing.allocator.dupe(u8, "Write, * ,Edit");
+    try testing.expect(isToolBlockedByCliFlags(&cfg, "Read"));
+
+    // ...but only the BARE form is: a scoped entry whose tool half happens to
+    // be `*` is a permission rule about one call shape, so it must not wipe
+    // the advertised set (the guard rail the scoped-entry contract pins).
+    testing.allocator.free(cfg.disallowed_tools);
+    cfg.disallowed_tools = try testing.allocator.dupe(u8, "*(rm:*)");
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "Read"));
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "Bash"));
 }
 
 test "cli-flags-04: --disallowedTools removes just the named tool" {

@@ -61,6 +61,7 @@
     "disabled-mcpjson-servers-rejects-the-named-server",
     "disallowed-tools-bare-name-removes-tool",
     "disallowed-tools-beats-allowed-tools",
+    "disallowed-tools-star-removes-every-tool",
     "dontask-mode-runs-preapproved-tool",
     "edit-after-file-changed-on-disk",
     "edit-deny-path-blocks-write-tool",

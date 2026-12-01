@@ -46,6 +46,12 @@ means for a bare tool name: `--allowedTools Bash` pre-approves *every* shell
 command for the run, so scope it (`--allowedTools "Bash(git status:*)"`) when
 that is not what you want.
 
+In `--disallowedTools`, a bare `*` is a wildcard and removes **every** tool
+(`zcode --disallowedTools "*" --print "..."` advertises none). Only the bare
+form is a wildcard: a scoped entry stays a permission rule about one call
+shape, so `--disallowedTools "Bash(rm:*)"` leaves Bash advertised and only
+refuses that call.
+
 ## Approval modes
 
 `--approval-mode <mode>`, also spelled `--permission-mode`. Default
