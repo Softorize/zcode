@@ -132,6 +132,7 @@
     "mcp-resource-tools-advertised",
     "mcp-strict-config-ignores-project",
     "mcp-tool-iserror-propagates",
+    "mcp-tool-name-glob-deny-refuses-the-call",
     "mcp-tool-name-glob-deny-removes-every-mcp-tool",
     "mcp-tool-roundtrip",
     "mcp-tool-timeout-no-hang",

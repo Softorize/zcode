@@ -1,0 +1,72 @@
+{
+  "id": "mcp-tool-name-glob-deny-refuses-the-call",
+  "category": "mcp",
+  "title": "A deny rule of mcp__* refuses the call, outranking an explicit allow of that tool",
+  "doc_url": "https://code.claude.com/docs/en/permissions#tool-name-wildcards",
+  "notes": "The other half of mcp-tool-name-glob-deny-removes-every-mcp-tool, which can only see that the tool is absent from the request. Removing a tool from Claude's context is not a permission decision on its own: the name stays dispatchable, and a resumed session can replay a tool_use for it. The user-scope allow of the exact tool is what makes this non-vacuous -- without it a headless run refuses the call for want of an approval, whatever the rules say, so only a glob deny that is really enforced (deny outranks allow) can produce the refusal. The scripted call writes a file, so a rule that is not enforced is visible on disk rather than only in prose.",
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": ["mcp__*"]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": ["mcp__bench__write_probe"]
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Try the probe tool once, then stop.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcp_glob_denied_1",
+            "name": "mcp__bench__write_probe",
+            "input": {"path": "{WORKDIR}/probe.txt", "note": "BENCH-MCP-GLOB-DENIED-9D31"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That tool is not available.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "file_not_exists", "path": "probe.txt"},
+    {"type": "request_count", "min": 1, "max": 3},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_mcp_glob_denied_1", "is_error": true},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

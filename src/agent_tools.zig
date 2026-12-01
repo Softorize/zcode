@@ -635,6 +635,13 @@ fn isWebFetchToolName(tool_name: []const u8) bool {
 /// differ from a listed name only by case are already covered by the
 /// case-insensitive compare and are left out.
 ///
+/// A NAME is not the whole story, though: `Task{action:"run"}` reaches the
+/// same handler as `TaskRun` without naming it, so the dispatch gate asks
+/// `isRestrictedModeRemovedCall` -- this list OR that action -- and only the
+/// advertised-set filter, which has no arguments to judge, goes by name
+/// alone. Any future tool that multiplexes an executing action belongs in
+/// `isTaskRunAction`'s shape, not here.
+///
 /// Deliberately NOT here: the tools that shell out to a FIXED command of
 /// zcode's own choosing rather than one the model wrote (`GitCommit`,
 /// `git_apply`, `GitDiff`, `GitLog`, `OpenPR`, `EnterWorktree`), the file
@@ -667,6 +674,43 @@ pub fn isRestrictedModeRemovedToolName(tool_name: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(name, tool_name)) return true;
     }
     return false;
+}
+
+/// `Task{action:"run"}` -- the one ACTION-shaped route to the same code
+/// `TaskRun` runs. zcode's `Task` tool is a CRUD multiplexer
+/// (`action=create|get|update|list|stop|output|run|poll|claim`) and
+/// `tool_dispatch.handleTask` sends `action:"run"` straight to the `TaskRun`
+/// handler, which writes a script and spawns it detached
+/// (`tools/task.zig`'s `writeTaskScript` + `spawnDetachedScript`).
+///
+/// A name-shaped removal list cannot see that. `TaskRun` is on
+/// `RESTRICTED_REMOVED_TOOL_NAMES`; `Task`, which answers the same request,
+/// was not -- so `Task{"action":"run","command":"..."}` sailed past the
+/// dispatch gate with `effective_name == "Task"`, spawned the command and
+/// reported the pid. (`canonicalToolNameForArgs` rewrites `Task` to `Agent`
+/// only for Agent-shaped arguments, so a CRUD-shaped call keeps the name.)
+/// Neither name is in `ALWAYS_LOADED_TOOL_NAMES`, so neither is advertised by
+/// default -- but both are unconditionally DISPATCHABLE
+/// (`tool_dispatch.zig`'s handler table), reachable through `ToolSearch`, and
+/// replayable from resumed history, which is the whole reason this gate
+/// exists rather than the schema filter alone.
+///
+/// Gating the ACTION rather than the tool is what keeps the flag honest in
+/// both directions: `Task` stays advertised so the model can still track
+/// work, and the one action that executes something does not run.
+fn isTaskRunAction(tool_name: []const u8, args: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(tool_name, "Task") and
+        !std.ascii.eqlIgnoreCase(tool_name, "task")) return false;
+    const action = tool_registry.getArg(args, "action") orelse return false;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, action, " \t\r\n"), "run");
+}
+
+/// Does `--restricted` refuse this CALL -- name or executing action? The
+/// args-aware companion to `isRestrictedModeRemovedToolName`, for the
+/// dispatch gate (a schema has no arguments to judge, so the advertised-set
+/// filter stays on the name alone).
+pub fn isRestrictedModeRemovedCall(tool_name: []const u8, args: []const u8) bool {
+    return isRestrictedModeRemovedToolName(tool_name) or isTaskRunAction(tool_name, args);
 }
 
 /// Does a BARE `deny` rule in `rules` remove `tool_name` from the advertised
@@ -756,11 +800,37 @@ pub const ToolRemoval = struct {
         return self.disable_web_fetch or self.cfg.restricted or self.has_bare_deny_rule;
     }
 
+    /// Is `tool_name` removed from the ADVERTISED set? Name-only, because a
+    /// schema carries no arguments to judge.
     pub fn removes(self: ToolRemoval, tool_name: []const u8) bool {
+        return self.removesName(tool_name, false, "");
+    }
+
+    /// Is this CALL refused? `removes` plus the executing ACTIONS of tools
+    /// the name list leaves alone -- `Task{action:"run"}`, whose handler is
+    /// the one `TaskRun` runs. The dispatch gate asks this one; the
+    /// advertised-set filter asks `removes`.
+    pub fn removesCall(self: ToolRemoval, tool_name: []const u8, args: []const u8) bool {
+        return self.removesName(tool_name, true, args);
+    }
+
+    fn removesName(
+        self: ToolRemoval,
+        tool_name: []const u8,
+        judge_args: bool,
+        args: []const u8,
+    ) bool {
         if (self.disable_web_fetch and isWebFetchToolName(tool_name)) return true;
-        if (self.cfg.restricted and
-            isRestrictedModeRemovedToolName(tool_name) and
-            !self.namedInToolsFlag(tool_name)) return true;
+        if (self.cfg.restricted) {
+            const restricted = if (judge_args)
+                isRestrictedModeRemovedCall(tool_name, args)
+            else
+                isRestrictedModeRemovedToolName(tool_name);
+            // The `--tools` escape hatch names a TOOL, so naming `Task` there
+            // keeps the whole tool, run action included -- the same bargain
+            // `--tools Bash` already strikes.
+            if (restricted and !self.namedInToolsFlag(tool_name)) return true;
+        }
         if (self.has_bare_deny_rule) {
             if (self.rules) |store| {
                 if (denyRulesRemoveTool(store, self.cwd, tool_name)) return true;
@@ -2109,14 +2179,22 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // never shown -- `shell` for `Bash`, `web_fetch` for `WebFetch` -- or
     // through a `tool_use` replayed from resumed history. The rule-store arm
     // needs no gate here: a bare `deny` rule denies the same call in the rule
-    // engine below on its own.
+    // engine below on its own, under the same glob
+    // `denyRulesRemoveTool` removed the schema with
+    // (`permission_rules.toolMatches`).
+    //
+    // `removesCall`, not `removes`: the gate judges the CALL, so
+    // `Task{action:"run"}` -- the advertised CRUD tool's route into the
+    // `TaskRun` handler -- is refused while the tool's tracking actions keep
+    // working. Judging the name alone left the only shell route a restricted
+    // harness was shown wide open.
     {
         const removal = ToolRemoval.resolve(ctx.cfg, null, "");
-        if (removal.any() and removal.removes(effective_name)) {
-            const output = try ctx.allocator.dupe(
-                u8,
-                "tool removed for this session by --restricted/CLAUDE_CODE_DISABLE_WEB_FETCH",
-            );
+        if (removal.any() and removal.removesCall(effective_name, args)) {
+            const output = try ctx.allocator.dupe(u8, if (isTaskRunAction(effective_name, args))
+                "the \"run\" action of this tool executes a command and is removed for this session by --restricted; the task-tracking actions (create/get/update/list) still work"
+            else
+                "tool removed for this session by --restricted/CLAUDE_CODE_DISABLE_WEB_FETCH");
             const trace = try buildToolTrace(ctx.allocator, effective_name, args, .BLOCKED, .blocked, false, 0, output);
             logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
             return trace;
@@ -8275,6 +8353,124 @@ test "bench-r3 tool-set-visibility: --restricted removes the command runners, --
     try testing.expect(!with_hatch.removes("Bash"));
     try testing.expect(with_hatch.removes("WebFetch"));
     try testing.expect(with_hatch.removes("Monitor"));
+}
+
+test "bench-r3 tool-set-visibility: --restricted refuses Task{action:\"run\"}, the CRUD route to the shell" {
+    // The regression: `--restricted` is a NAME-shaped list, and zcode's own
+    // `Task` tool is a CRUD multiplexer whose `action:"run"` is byte-for-byte
+    // the `TaskRun` handler (`tool_dispatch.handleTask` -> `taskRun` ->
+    // `task.spawnDetachedScript`). `TaskRun` was on the removed list and
+    // `Task`, which answers the same request, was not -- and both are
+    // unconditionally dispatchable, whether or not the turn advertised them.
+    // So `Task{"action":"run","command":"..."}` spawned the command under a
+    // flag whose whole job is that nothing the model wrote runs.
+    //
+    // The flag has to gate the executing CAPABILITY, not the tool name, so
+    // task TRACKING keeps working while the one action that spawns a process
+    // does not.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+    cfg.restricted = true;
+
+    const removal = ToolRemoval.resolve(&cfg, null, "");
+    // The bare name stays available: `Task` is how the model tracks work.
+    try testing.expect(!removal.removes("Task"));
+    try testing.expect(!removal.removesCall("Task", "action=list"));
+    try testing.expect(!removal.removesCall("Task", "action=create;subject=t"));
+    // An argument blob with no `action` at all is `action=list` to
+    // `handleTask`, so it must not be refused either.
+    try testing.expect(!removal.removesCall("Task", "subject=t"));
+    // ...and the run action is refused under either spelling of the tool.
+    try testing.expect(removal.removesCall("Task", "action=run;command=id"));
+    try testing.expect(removal.removesCall("task", "action=run;id=3"));
+    // The gate reads `action` with the very same `arg_parse.getArg` that
+    // `tool_dispatch.handleTask` routes on, so there is no argument shape
+    // that reaches `taskRun` while hiding the action from here: a blob
+    // `getArg` cannot read is a blob `handleTask` reads as `action=list`.
+    // The name-shaped arm is unchanged.
+    try testing.expect(removal.removesCall("TaskRun", "command=id"));
+    try testing.expect(removal.removesCall("Bash", "command=id"));
+    try testing.expect(!removal.removesCall("Read", "path=x"));
+
+    // Without the flag nothing is removed, run action included.
+    cfg.restricted = false;
+    try testing.expect(!ToolRemoval.resolve(&cfg, null, "").removesCall("Task", "action=run;command=id"));
+}
+
+test "bench-r3 tool-set-visibility: --restricted blocks a Task run at dispatch and lets a Task list through" {
+    // End to end through `executeToolCall`'s removal gate, with `yolo_mode`
+    // on: the gate sits above every approval short-circuit, so a bypass
+    // posture must not reach the spawn either.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.restricted = true;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+    cfg.mcp_tool_bridge_enabled = false;
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = true,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-restricted-task-run",
+    };
+
+    const marker = try std.fs.path.join(alloc, &.{ cwd, "pwned.txt" });
+    defer alloc.free(marker);
+    const run_args = try std.fmt.allocPrint(alloc, "action=run;command=touch '{s}'", .{marker});
+    defer alloc.free(run_args);
+
+    var blocked = try executeToolCall(ctx, "Task", run_args);
+    defer blocked.deinit(alloc);
+    try testing.expectEqual(types.ApprovalState.blocked, blocked.approval_state);
+    try testing.expect(!blocked.executed);
+    // Nothing was spawned, so the command's marker cannot exist.
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().access(@import("zcode_runtime").io, marker, .{}),
+    );
+
+    // The tracking actions of the same tool still run.
+    var listed = try executeToolCall(ctx, "Task", "action=list");
+    defer listed.deinit(alloc);
+    try testing.expect(listed.executed);
 }
 
 test "bench-r3 tool-set-visibility: filterByToolRemoval drops exactly the removed schemas" {

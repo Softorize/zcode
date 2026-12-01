@@ -52,6 +52,15 @@ form is a wildcard: a scoped entry stays a permission rule about one call
 shape, so `--disallowedTools "Bash(rm:*)"` leaves Bash advertised and only
 refuses that call.
 
+A `deny` or `ask` rule may put a **glob in the tool-name position**, and it
+must match the whole name: `*` is every tool and `mcp__*` is every MCP tool on
+every server, including servers added after the rule was written. One such
+rule does both jobs at once - a bare-name match removes the tool from the
+model's context *and* refuses the call, so a name the model guesses, an alias,
+or a `tool_use` replayed from a resumed session does not get through. An
+`allow` rule's tool position stays literal (`*` aside): a glob that widens an
+allow is a hole, and only deny-shaped rules take one.
+
 ## Approval modes
 
 `--approval-mode <mode>`, also spelled `--permission-mode`. Default
