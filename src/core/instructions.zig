@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const env = @import("env.zig");
 const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
 const types = @import("types.zig");
@@ -173,7 +174,75 @@ const local_candidates = [_]Candidate{
     .{ .name = "GEMINI.local.md", .precedence = 75 },
 };
 
+/// Whether instruction-file discovery is switched off for this run by the
+/// environment. Enabled by default. Priority chain (first defined wins), in
+/// the same shape as `core/memory_gate.zig`'s `isAutoMemoryEnabled`:
+///
+///   1. ZCODE_DISABLE_INSTRUCTION_FILES / CLAUDE_CODE_DISABLE_CLAUDE_MDS
+///      truthy => OFF (no instruction file is opened this run).
+///   2. Either name *defined-falsy* => ON, unconditionally. An explicit
+///      `=0` is how a wrapper script turns the switch back off for a child it
+///      spawns, so it must not read as "set, therefore disabled".
+///   3. Default: ON.
+///
+/// "CLAUDE_CODE_DISABLE_CLAUDE_MDS | Set to 1 to prevent loading any CLAUDE.md
+/// memory files into context, including user, project, and auto memory files"
+/// (code.claude.com/docs/en/env-vars). The `ZCODE_`-prefixed primary plus the
+/// `CLAUDE_CODE_` alias follows `core/env.zig`'s dual-name convention; no new
+/// toggle is invented here.
+///
+/// **Scope: the whole instruction table, not just the file literally named
+/// `CLAUDE.md`.** The switch is named after one filename, but in zcode
+/// `ZCODE.md`, `AGENTS.md`, `GEMINI.md` and the `.local.md` variants sit in the
+/// very same precedence table (`candidates` / `dot_claude_candidates` /
+/// `local_candidates`) and are loaded by the same walk into the same prompt
+/// section -- they are not a different feature, they are other spellings of
+/// the project/user memory file. Suppressing only the literal `CLAUDE.md`
+/// would mean an admin who sets this fleet-wide to keep repository-supplied
+/// instructions out of the model's context is defeated by any repository that
+/// ships `AGENTS.md` instead, which is the opposite of what the switch is for.
+/// So this gate fails closed over the whole table.
+///
+/// **The third documented scope -- the auto-memory directory -- is covered
+/// too, from the other side.** This function is the single switch; the
+/// auto-memory half of the sentence is enforced by
+/// `core/memory_gate.zig`'s `isAutoMemoryEnabled`, which calls this and
+/// returns false when it is true. That is what keeps the memory taxonomy
+/// block, the always-loaded `MEMORY.md` index and the relevance-recalled
+/// entries out of the request as well -- suppressing only discovery would
+/// leave the whole memory section in context while looking fixed. The
+/// narrower `CLAUDE_CODE_DISABLE_AUTO_MEMORY` still exists for the case where
+/// only auto-memory should go and instruction files should stay.
+pub fn instructionFilesDisabled() bool {
+    // 1. Explicit disable (zcode-native primary, claude-code alias).
+    if (env.isEnvTruthy("ZCODE_DISABLE_INSTRUCTION_FILES") or
+        env.isEnvTruthy("CLAUDE_CODE_DISABLE_CLAUDE_MDS"))
+    {
+        return true;
+    }
+    // 2. Defined-falsy forces discovery back ON.
+    if (env.isEnvDefinedFalsy("ZCODE_DISABLE_INSTRUCTION_FILES") or
+        env.isEnvDefinedFalsy("CLAUDE_CODE_DISABLE_CLAUDE_MDS"))
+    {
+        return false;
+    }
+    // 3. Default: discovery is on.
+    return false;
+}
+
 pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOptions) ![]types.InstructionEntry {
+    // The env kill switch sits ABOVE everything below, including the cache
+    // fast path: a cached entry set from a turn taken before the override was
+    // installed must not be replayed, and a disabled run must not even stat an
+    // instruction file. It also sits above the per-scope walks on purpose --
+    // the one gate suppresses the upward cwd->repo-root walk, the on-demand
+    // subdirectory scan AND the `$HOME` user scope, because the documented
+    // switch covers "user, project" alike and a project-only skip would leave
+    // the user's own file in context.
+    if (instructionFilesDisabled()) {
+        return allocator.alloc(types.InstructionEntry, 0);
+    }
+
     // Fast path: if the caller supplied a cache, first compute
     // the cheap stat-only fingerprint. When it matches the
     // cached one AND the invalidation epoch is unchanged, hand
@@ -2401,6 +2470,118 @@ test "discover cache hit produces entries equal to a fresh discover" {
         try testing.expectEqualStrings(f.content, cached[i].content);
         try testing.expectEqual(f.precedence, cached[i].precedence);
     }
+}
+
+test "CLAUDE_CODE_DISABLE_CLAUDE_MDS suppresses both the project and the user scope" {
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    // Two independent temp dirs: one is the project cwd, the other stands in
+    // for $HOME. They are siblings, so the upward walk from the project never
+    // passes through the home scope -- the two have to be suppressed by the
+    // gate independently, which is the whole point of this test.
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+
+    const helpers = @import("test_helpers.zig");
+    const cwd = try helpers.tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    const home_path = try helpers.tmpDirCwd(testing.allocator, &home);
+    defer testing.allocator.free(home_path);
+
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "PROJECT-MARKER\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "AGENTS.md", .data = "AGENTS-MARKER\n" });
+    try home.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "USER-MARKER\n" });
+
+    try env.setOverride("HOME", home_path);
+
+    const project_md = try std.fs.path.join(testing.allocator, &.{ cwd, "CLAUDE.md" });
+    defer testing.allocator.free(project_md);
+    const project_agents = try std.fs.path.join(testing.allocator, &.{ cwd, "AGENTS.md" });
+    defer testing.allocator.free(project_agents);
+    const user_md = try std.fs.path.join(testing.allocator, &.{ home_path, "CLAUDE.md" });
+    defer testing.allocator.free(user_md);
+
+    const opts: DiscoverOptions = .{ .per_file_cap = 10_000, .total_cap = 100_000 };
+
+    // Baseline: both scopes load, so the suppression assertions below are not
+    // vacuous.
+    {
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, project_md));
+        try testing.expect(entriesContainSource(entries, project_agents));
+        try testing.expect(entriesContainSource(entries, user_md));
+    }
+
+    // Truthy claude-code alias: nothing at all is discovered. Not "the project
+    // file is dropped" -- the user-scope file goes too, and so does the
+    // AGENTS.md spelling of the same instruction table.
+    {
+        try env.setOverride("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
+        try testing.expect(instructionFilesDisabled());
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expectEqual(@as(usize, 0), entries.len);
+    }
+
+    // Defined-falsy turns discovery back on (a wrapper script re-enabling it
+    // for a child must not read as "set, therefore disabled").
+    {
+        try env.setOverride("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "0");
+        try testing.expect(!instructionFilesDisabled());
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, project_md));
+        try testing.expect(entriesContainSource(entries, user_md));
+    }
+
+    // The zcode-native primary name works the same way.
+    {
+        try env.setOverride("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "");
+        try env.setOverride("ZCODE_DISABLE_INSTRUCTION_FILES", "true");
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expectEqual(@as(usize, 0), entries.len);
+    }
+}
+
+test "the instruction kill switch is not defeated by a warm discovery cache" {
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "CACHED-MARKER\n" });
+
+    var cache = DiscoveryCache.init(testing.allocator);
+    defer cache.deinit();
+
+    const opts: DiscoverOptions = .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .cache = &cache,
+    };
+
+    // Warm the cache with the file present and the gate off.
+    {
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, "CLAUDE.md"));
+    }
+
+    // Flip the gate mid-session. The cache fingerprint is unchanged (no file
+    // moved), so a gate placed below the fast path would happily replay the
+    // cached entry set and the marker would still reach the request.
+    try env.setOverride("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
+    const entries = try discover(testing.allocator, cwd, opts);
+    defer freeEntries(testing.allocator, entries);
+    try testing.expectEqual(@as(usize, 0), entries.len);
 }
 
 // ── memory-09: path-scoped conditional instruction rules ──────────────

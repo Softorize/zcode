@@ -119,6 +119,8 @@ pub const entries = [_]EnvEntry{
     .{ .name = "CLAUDE_CODE_MAX_OUTPUT_TOKENS", .category = .zcode_config, .description = "Ceiling on every request's max_tokens; lowers a caller's cap but never raises it (reserved_output_tokens still sets the main loop's cap, since it also sizes the prompt window), and is itself lowered to 128000 if higher", .sensitive = false },
     .{ .name = "MAX_THINKING_TOKENS", .category = .zcode_config, .description = "Fixed extended-thinking budget (budget_tokens), applied even at the default effort; capped one token below max output tokens and never below 1024, and 0 turns thinking off", .sensitive = false },
     .{ .name = "CLAUDE_CODE_DISABLE_THINKING", .category = .zcode_config, .description = "Truthy: omit the thinking parameter from every request; compatibility option for proxies and gateways that reject it", .sensitive = false },
+    .{ .name = "ZCODE_DISABLE_INSTRUCTION_FILES", .category = .zcode_config, .description = "Truthy: load no instruction/memory files at all this run (project and user scope, ZCODE.md/CLAUDE.md/AGENTS.md/GEMINI.md and their .local variants, plus the auto-memory taxonomy/MEMORY.md index/recalled entries); a defined-falsy value forces them back on", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_DISABLE_CLAUDE_MDS", .category = .zcode_config, .description = "Alias for ZCODE_DISABLE_INSTRUCTION_FILES: set to 1 to keep every CLAUDE.md memory file (user, project and auto memory) out of context", .sensitive = false },
 
     // ── XDG base dirs ─────────────────────────────────────────────
     .{ .name = "XDG_CONFIG_HOME", .category = .xdg, .description = "Config directory root (default: ~/.config)", .sensitive = false },
@@ -295,6 +297,8 @@ test "registry documents every ZCODE_* / NO_* / proxy env var the code reads" {
         "USE_API_CLEAR_TOOL_USES",
         "API_MAX_INPUT_TOKENS",
         "API_TARGET_INPUT_TOKENS",
+        "ZCODE_DISABLE_INSTRUCTION_FILES",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
     };
 
     for (expected) |name| {

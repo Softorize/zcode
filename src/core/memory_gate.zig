@@ -21,6 +21,7 @@ const env = @import("env.zig");
 const config = @import("config.zig");
 const memory = @import("memory.zig");
 const bare_mode = @import("bare_mode.zig");
+const instructions = @import("instructions.zig");
 
 /// Whether auto-memory features are enabled. Enabled by default. Priority
 /// chain (first defined wins), porting paths.ts:30-55, plus a zcode-native
@@ -31,23 +32,47 @@ const bare_mode = @import("bare_mode.zig");
 ///      everything below -- it is an explicit, session-scoped user action
 ///      that should suppress automemory regardless of settings/env disable
 ///      state, and does not persist past the process.
-///   1. ZCODE_DISABLE_AUTO_MEMORY / CLAUDE_CODE_DISABLE_AUTO_MEMORY env:
+///   1. instructions.instructionFilesDisabled() (ZCODE_DISABLE_INSTRUCTION_FILES
+///      / CLAUDE_CODE_DISABLE_CLAUDE_MDS) => OFF. The documented switch covers
+///      "user, project, and auto memory files", and this gate IS the auto-memory
+///      scope, so it has to be read here too -- see the note below.
+///   2. ZCODE_DISABLE_AUTO_MEMORY / CLAUDE_CODE_DISABLE_AUTO_MEMORY env:
 ///      truthy => OFF, defined-falsy => ON (the explicit env always wins).
-///   2. ZCODE_SIMPLE / CLAUDE_CODE_SIMPLE (--bare) truthy => OFF.
-///   3. cfg.auto_memory_enabled (settings.json autoMemoryEnabled): if the
+///   3. ZCODE_SIMPLE / CLAUDE_CODE_SIMPLE (--bare) truthy => OFF.
+///   4. cfg.auto_memory_enabled (settings.json autoMemoryEnabled): if the
 ///      user explicitly set it, that decision wins over the default.
-///   4. Default: ON.
+///   5. Default: ON.
 ///
 /// Note on ordering vs the reference: the env disable flag is checked before
 /// SIMPLE and before the setting, exactly as paths.ts does, so a defined-falsy
 /// ZCODE_DISABLE_AUTO_MEMORY=0 forces ON even when the setting says false.
+///
+/// Note on the instruction-file kill switch (step 1): it sits ABOVE the
+/// auto-memory env flag on purpose, so it is the one place in this chain whose
+/// decision a defined-falsy `ZCODE_DISABLE_AUTO_MEMORY=0` cannot reverse.
+/// "CLAUDE_CODE_DISABLE_CLAUDE_MDS | Set to 1 to prevent loading any CLAUDE.md
+/// memory files into context, including user, project, and auto memory files"
+/// (code.claude.com/docs/en/env-vars) -- it is the broad, fleet-wide switch,
+/// and the narrow flag below it must not punch a hole in it, so this gate fails
+/// closed. The escape hatch is the broad switch's own defined-falsy value
+/// (`=0`), which makes `instructionFilesDisabled()` false and leaves the rest
+/// of the chain to decide.
 pub fn isAutoMemoryEnabled(cfg: *const config.Config) bool {
     // 0. Session-scoped /pause-memory toggle. Highest priority: an explicit
     // in-session command always wins.
     if (env.isEnvTruthy("ZCODE_AUTOMEMORY_PAUSED")) {
         return false;
     }
-    // 1. Explicit disable env (with claude alias). Truthy wins => OFF.
+    // 1. The instruction-file kill switch covers this scope too. Without it,
+    // a run with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 still shipped the memory
+    // taxonomy block, the always-loaded MEMORY.md index and the
+    // relevance-recalled entries -- i.e. the "auto memory files" third of the
+    // documented sentence was unimplemented while the other two thirds looked
+    // fixed. One switch, read by both gates (see core/instructions.zig).
+    if (instructions.instructionFilesDisabled()) {
+        return false;
+    }
+    // 2. Explicit disable env (with claude alias). Truthy wins => OFF.
     if (envTruthyEither("ZCODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_AUTO_MEMORY")) {
         return false;
     }
@@ -55,16 +80,16 @@ pub fn isAutoMemoryEnabled(cfg: *const config.Config) bool {
     if (envDefinedFalsyEither("ZCODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_AUTO_MEMORY")) {
         return true;
     }
-    // 2. --bare / SIMPLE => OFF. The same decision every other bare-mode gate
+    // 3. --bare / SIMPLE => OFF. The same decision every other bare-mode gate
     // reads, so auto-memory cannot drift from hooks/skills/CLAUDE.md.
     if (bare_mode.enabled()) {
         return false;
     }
-    // 3. Explicit setting (tri-state). Only decisive when the user set it.
+    // 4. Explicit setting (tri-state). Only decisive when the user set it.
     if (cfg.auto_memory_enabled) |enabled| {
         return enabled;
     }
-    // 4. Default ON.
+    // 5. Default ON.
     return true;
 }
 
@@ -275,6 +300,8 @@ fn clearGateEnv() void {
     _ = unsetenv("ZCODE_MEMORY_PATH_OVERRIDE");
     _ = unsetenv("CLAUDE_COWORK_MEMORY_PATH_OVERRIDE");
     _ = unsetenv("ZCODE_AUTOMEMORY_PAUSED");
+    _ = unsetenv("ZCODE_DISABLE_INSTRUCTION_FILES");
+    _ = unsetenv("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
 }
 
 test "isAutoMemoryEnabled: /pause-memory session override beats everything else" {
@@ -326,6 +353,49 @@ test "isAutoMemoryEnabled honors the env disable flag over the setting" {
     // Everything unset => default ON.
     cfg.auto_memory_enabled = null;
     try testing.expect(isAutoMemoryEnabled(&cfg));
+}
+
+test "isAutoMemoryEnabled: the instruction-file kill switch covers auto memory" {
+    clearGateEnv();
+    defer clearGateEnv();
+
+    var cfg = try config.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    // Baseline ON, so the suppression assertions below are not vacuous.
+    try testing.expect(isAutoMemoryEnabled(&cfg));
+
+    // "CLAUDE_CODE_DISABLE_CLAUDE_MDS | Set to 1 to prevent loading any
+    // CLAUDE.md memory files into context, including user, project, and AUTO
+    // MEMORY files" (code.claude.com/docs/en/env-vars). The third scope is
+    // this gate, so the switch has to reach it: otherwise the taxonomy block,
+    // the MEMORY.md index and the recalled entries all still ship.
+    _ = setenv("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1", 1);
+    try testing.expect(!isAutoMemoryEnabled(&cfg));
+
+    // The zcode-native primary name works the same way.
+    _ = unsetenv("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
+    _ = setenv("ZCODE_DISABLE_INSTRUCTION_FILES", "1", 1);
+    try testing.expect(!isAutoMemoryEnabled(&cfg));
+
+    // It beats an explicit setting that says "on"...
+    cfg.auto_memory_enabled = true;
+    try testing.expect(!isAutoMemoryEnabled(&cfg));
+
+    // ...and it fails closed over the narrower auto-memory flag: an admin who
+    // sets the documented switch fleet-wide is not undone by a defined-falsy
+    // ZCODE_DISABLE_AUTO_MEMORY=0 in a child environment.
+    _ = setenv("ZCODE_DISABLE_AUTO_MEMORY", "0", 1);
+    try testing.expect(!isAutoMemoryEnabled(&cfg));
+
+    // A defined-falsy value on the broad switch itself leaves the rest of the
+    // chain to decide (same contract as instruction discovery).
+    _ = unsetenv("ZCODE_DISABLE_AUTO_MEMORY");
+    _ = setenv("ZCODE_DISABLE_INSTRUCTION_FILES", "0", 1);
+    cfg.auto_memory_enabled = null;
+    try testing.expect(isAutoMemoryEnabled(&cfg));
+    cfg.auto_memory_enabled = false;
+    try testing.expect(!isAutoMemoryEnabled(&cfg));
 }
 
 test "isAutoMemoryEnabled: --bare / SIMPLE disables" {
