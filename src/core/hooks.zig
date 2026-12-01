@@ -558,6 +558,143 @@ pub fn eventObserver() ?EventObserver {
     return event_observer;
 }
 
+// ── the universal `continue: false` stop latch ────────────────────────────
+//
+// `continue` is a hook output field that belongs to EVERY hook event, not to
+// one handler: "If false, Claude stops processing entirely after the hook
+// runs", with "`stopReason` -- message shown to the user when `continue` is
+// false". The field was parsed (`hook_io`), carried on `HookRunResult`, and
+// then read by nobody: a tree-wide grep for `continue_run` outside this file
+// and `hook_io.zig` found zero consumers, so a CI-guard hook could nag but
+// never actually stop the agent.
+//
+// A latch here rather than a check in each event's caller, because `run` is
+// the ONE funnel every hook event of every source passes through. Any loop
+// that is about to ask the model for more work asks `stopRequested()` at its
+// own round boundary; nothing has to be threaded through the dozens of
+// lifecycle call sites, and a new hook event gets the behaviour for free.
+//
+// The latch is per RUN, not per process. Background sub-agents run their own
+// `AgentRuntime` round loop on a real thread in the same process and fire
+// their hooks through this same funnel, so a single module-level flag made
+// every concurrent run share one stop signal: a `continue: false` inside a
+// background agent broke the FOREGROUND turn at its next round boundary --
+// reported `.completed` (exit 0) with the background agent's `stopReason` as
+// the user-visible final text, i.e. a turn silently truncated mid-work and
+// still called a success -- while the foreground run's own latch killed
+// in-flight background agents and its start-of-turn clear could erase a
+// background agent's stop before that agent's loop had observed it.
+//
+// So each loop OWNS a `StopLatch` (a field on `AgentRuntime`) and installs it
+// for the duration of its turn; `run` writes into the latch installed on the
+// thread it is called from, and a loop reads only its own. The install is
+// first-one-wins per thread, which is exactly the nesting rule the contract
+// wants: a FOREGROUND sub-agent runs its loop on the caller's thread and so
+// shares the parent's latch -- "Claude stops processing entirely" covers the
+// whole synchronous chain -- while a background agent, being a fresh thread,
+// gets a latch of its own and cannot reach anybody else's.
+//
+// Inline fixed-size storage rather than an allocation: the reason is at most
+// one line of text, and the latch's owner is a long-lived loop frame.
+const stop_reason_cap = 1024;
+
+/// A hook asked for the run to stop. `reason` is the hook's `stopReason`
+/// (or, lacking one, whatever it wrote on stdout), borrowed from the owning
+/// latch and valid until that latch is cleared.
+pub const StopRequest = struct { reason: []const u8 };
+
+/// One run's `continue: false` latch, owned by the loop that will honor it.
+/// Default-initialized means "no stop requested", so a fresh runtime starts
+/// clean without any explicit reset.
+pub const StopLatch = struct {
+    requested: bool = false,
+    reason_buf: [stop_reason_cap]u8 = undefined,
+    reason_len: usize = 0,
+    /// A background agent's hooks are dispatched from its own thread while the
+    /// foreground thread may be reading its own latch; each latch still guards
+    /// itself so a read can never observe a half-written reason.
+    lock: std.Io.Mutex = .init,
+
+    /// First writer wins: the reason the user is shown is the one that
+    /// actually stopped the run, not a later hook's.
+    fn note(self: *StopLatch, reason: []const u8) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        if (self.requested) return;
+        self.requested = true;
+        const trimmed = std.mem.trim(u8, reason, " \t\r\n");
+        const len = @min(trimmed.len, stop_reason_cap);
+        @memcpy(self.reason_buf[0..len], trimmed[0..len]);
+        self.reason_len = len;
+    }
+
+    /// Has a hook of THIS run asked it to stop?
+    pub fn get(self: *StopLatch) ?StopRequest {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        if (!self.requested) return null;
+        return .{ .reason = self.reason_buf[0..self.reason_len] };
+    }
+
+    /// Drop a recorded stop so the owner's next turn starts clean.
+    pub fn clear(self: *StopLatch) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        self.requested = false;
+        self.reason_len = 0;
+    }
+};
+
+/// The latch that hooks fired on THIS thread report into. Thread-local, so
+/// concurrent runs cannot see each other's stop; null on a thread that owns no
+/// round loop (nothing there is about to ask the model for more work).
+threadlocal var current_stop_latch: ?*StopLatch = null;
+
+/// What `installStopLatch` hands back. `installed` is false when an enclosing
+/// loop on this thread already owns the latch -- the nested loop shares it and
+/// must not uninstall it on the way out.
+pub const StopLatchGuard = struct {
+    installed: bool,
+
+    pub fn release(self: StopLatchGuard) void {
+        if (self.installed) current_stop_latch = null;
+    }
+};
+
+/// Make `latch` the stop sink for hooks fired on this thread, unless an
+/// enclosing loop already installed one (first-one-wins; see the block comment
+/// above for why a nested foreground sub-agent sharing its parent's latch is
+/// the behaviour the contract wants). The caller must `release()` the guard.
+pub fn installStopLatch(latch: *StopLatch) StopLatchGuard {
+    if (current_stop_latch != null) return .{ .installed = false };
+    current_stop_latch = latch;
+    return .{ .installed = true };
+}
+
+/// Record `continue: false` from a hook result, whatever event produced it,
+/// against the run the hook fired in.
+fn noteStopRequest(result: HookRunResult) void {
+    if ((result.continue_run orelse true) != false) return;
+    const latch = current_stop_latch orelse return;
+    latch.note(result.stop_reason orelse result.output);
+}
+
+/// Has a hook asked THIS run to stop? Read at a loop's round boundary,
+/// BEFORE the next model request -- `continue: false` is "no further model
+/// request", not "undo the tool call that already ran".
+pub fn stopRequested() ?StopRequest {
+    const latch = current_stop_latch orelse return null;
+    return latch.get();
+}
+
+/// Drop this run's recorded stop so its next turn starts clean. Called by the
+/// latch's owner at the start of its own turn (and by tests), never instead of
+/// honoring one, and never reaching another run's latch.
+pub fn clearStopRequest() void {
+    const latch = current_stop_latch orelse return;
+    latch.clear();
+}
+
 /// Outcome of a `TaskCreated` hook gate (swarm-tasks-15). `blocked` is true when
 /// a configured TaskCreated hook returned a blocking error (exit 2 or a
 /// `decision:"block"` stdout); `message` is the owned block reason (empty when
@@ -633,6 +770,9 @@ pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
         .ran = result.ran,
         .blocked = result.blocked,
     });
+    // The one funnel every hook event passes through, hence the one place the
+    // universal `continue: false` contract can be observed for all of them.
+    noteStopRequest(result);
     return result;
 }
 
@@ -2867,6 +3007,68 @@ test "hooks-04: continue false with stopReason is surfaced" {
     try testing.expect(result.ran);
     try testing.expectEqual(@as(?bool, false), result.continue_run);
     try testing.expectEqualStrings("halt", result.stop_reason.?);
+}
+
+test "hooks: continue:false latches a stop request every event funnels into" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    // Stand in for the round loop that owns the latch: `run` reports into
+    // whichever latch is installed on the firing thread.
+    var latch: StopLatch = .{};
+    const guard = installStopLatch(&latch);
+    defer guard.release();
+    try testing.expect(guard.installed);
+    try testing.expect(stopRequested() == null);
+
+    // A plain hook (no `continue` field) latches nothing.
+    {
+        var ok = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"systemMessage\":\"fyi\"}'"}]}]}}
+        );
+        defer ok.deinit(alloc);
+        try testing.expect(stopRequested() == null);
+    }
+
+    // `continue:false` does, with `stopReason` as the message the user sees.
+    {
+        var stopper = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"continue\":false,\"stopReason\":\"LATCH-HALT\"}'"}]}]}}
+        );
+        defer stopper.deinit(alloc);
+        const stop = stopRequested() orelse return error.StopNotLatched;
+        try testing.expectEqualStrings("LATCH-HALT", stop.reason);
+    }
+
+    // First writer wins: the reason shown is the one that stopped the run.
+    {
+        var later = try runContractHook(alloc, &tmp,
+            \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"continue\":false,\"stopReason\":\"LATCH-LATER\"}'"}]}]}}
+        );
+        defer later.deinit(alloc);
+        try testing.expectEqualStrings("LATCH-HALT", stopRequested().?.reason);
+    }
+
+    clearStopRequest();
+    try testing.expect(stopRequested() == null);
+}
+
+test "hooks: a continue:false hook with no stopReason falls back to its stdout" {
+    var latch: StopLatch = .{};
+    const guard = installStopLatch(&latch);
+    defer guard.release();
+
+    // Driven through the private recorder rather than a spawned hook: the
+    // point under test is the reason-selection rule, not the dispatch.
+    var out = [_]u8{ 'S', 'T', 'D', 'O', 'U', 'T', '-', 'W', 'H', 'Y', '\n' };
+    noteStopRequest(.{ .ran = true, .blocked = false, .output = &out, .continue_run = false });
+    try testing.expectEqualStrings("STDOUT-WHY", stopRequested().?.reason);
 }
 
 test "hooks-04: additionalContext is carried into the result" {

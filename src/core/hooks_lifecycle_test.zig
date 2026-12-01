@@ -266,3 +266,89 @@ test "Task 3: SessionStart matcher selects on source field" {
     try testing.expect(hit.ran);
     try testing.expect(std.mem.indexOf(u8, hit.output, "RESUME_ONLY") != null);
 }
+
+// ── the `continue: false` latch is per RUN, not per PROCESS ───────────────
+//
+// Background sub-agents run their own `AgentRuntime` round loop on a real
+// thread in the same process, and their hooks go through the same `hooks.run`
+// funnel. A `continue: false` hook firing inside one of them must stop THAT
+// run and nothing else: with a process-wide latch the foreground turn broke at
+// its next round boundary, reported `terminal_reason = .completed` (exit 0),
+// and printed the background agent's `stopReason` as the user-visible final
+// text -- a turn silently truncated mid-work and still called a success. The
+// reverse held too, and the foreground turn's start-of-turn
+// `clearStopRequest()` could erase a background agent's stop before that
+// agent's own loop had observed it.
+
+/// Fires one hook event on a thread of its own, the way a background agent's
+/// round loop does, with its own latch installed, and records what that latch
+/// saw afterwards.
+const StopLatchWorker = struct {
+    alloc: std.mem.Allocator,
+    cwd: []const u8,
+    /// Set when the hook really did return `continue: false`, so a null
+    /// observation elsewhere is scoping rather than a hook that never fired.
+    hook_asked_to_stop: bool = false,
+    /// What this run's OWN latch reported after the hook ran.
+    own_stop_reason: ?[]const u8 = null,
+    latch: hooks.StopLatch = .{},
+
+    fn run(self: *StopLatchWorker) void {
+        const guard = hooks.installStopLatch(&self.latch);
+        defer guard.release();
+        var result = hooks.runEvent(self.alloc, .{
+            .event = .session_start,
+            .cwd = self.cwd,
+            .source = "startup",
+        }) catch return;
+        defer result.deinit(self.alloc);
+        self.hook_asked_to_stop = result.ran and (result.continue_run orelse true) == false;
+        if (hooks.stopRequested()) |stop| self.own_stop_reason = stop.reason;
+    }
+};
+
+test "hooks: a continue:false latched by one run does not stop another run" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"SessionStart":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"continue\":false,\"stopReason\":\"OTHER_RUN_STOP\"}'"}]}]}}
+    );
+
+    // The foreground run: a loop that owns a latch and asks it at every round
+    // boundary. It fires no `continue: false` hook of its own.
+    var foreground: hooks.StopLatch = .{};
+    const fg_guard = hooks.installStopLatch(&foreground);
+    defer fg_guard.release();
+    try testing.expect(fg_guard.installed);
+
+    var worker = StopLatchWorker{ .alloc = alloc, .cwd = cwd };
+    const thread = try std.Thread.spawn(.{}, StopLatchWorker.run, .{&worker});
+    thread.join();
+
+    // The hook really did ask for a stop...
+    try testing.expect(worker.hook_asked_to_stop);
+    // ...and the worker's own loop sees it, so the stop is honored, not dropped.
+    try testing.expect(worker.own_stop_reason != null);
+    try testing.expectEqualStrings("OTHER_RUN_STOP", worker.own_stop_reason.?);
+
+    // The discriminating observation: the foreground run was never asked to
+    // stop, so its round boundary must not break.
+    try testing.expect(hooks.stopRequested() == null);
+
+    // And a foreground turn starting clean clears only ITS own latch -- it
+    // cannot erase a stop another run has yet to observe.
+    hooks.clearStopRequest();
+    try testing.expect(worker.latch.get() != null);
+}
