@@ -1052,7 +1052,7 @@ pub fn runBackground(allocator: std.mem.Allocator, cwd: []const u8, command: []c
 
     // Use nohup + & via sh -c so the process detaches properly and
     // is reparented to init (no zombie when zcode exits)
-    const bg_cmd = try std.fmt.allocPrint(allocator, "nohup {s} >/dev/null 2>&1 & echo $!", .{sandboxed_command});
+    const bg_cmd = try composeBackgroundLaunch(allocator, sandboxed_command);
     defer allocator.free(bg_cmd);
 
     const result = std.process.run(allocator, rt.io, .{
@@ -1118,6 +1118,20 @@ pub fn runBackground(allocator: std.mem.Allocator, cwd: []const u8, command: []c
     );
 }
 
+/// Compose the detached launch line `runBackground` hands to `/bin/sh -c`.
+///
+/// Split out of `runBackground` so a test can execute the exact text the
+/// production path executes, because this composition puts a hard shape
+/// constraint on `buildBackgroundCommandString`'s output: the string lands
+/// AFTER a command name, and `nohup` is the process that then has to exec its
+/// first word. A string starting with a `NAME=value` assignment -- perfectly
+/// valid as a line in a shell script, which is where the OTHER consumer
+/// (`task.taskRun`) puts it -- makes `nohup` look for a program literally
+/// called `NAME=value`, and the child never starts at all.
+fn composeBackgroundLaunch(allocator: std.mem.Allocator, sandboxed_command: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "nohup {s} >/dev/null 2>&1 & echo $!", .{sandboxed_command});
+}
+
 pub fn buildBackgroundCommandString(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -1157,9 +1171,8 @@ pub fn buildBackgroundCommandStringWithSnapshot(
     //   * CLAUDECODE is not a convenience either: the documented contract is
     //     that it marks EVERY subprocess, and a `run_in_background: true` that
     //     silently unmarked the child would be exactly the one-path-only
-    //     export the marker exists to rule out. It travels as a `NAME=value`
-    //     assignment prefix -- the other form of environment control a command
-    //     string can carry -- so it reaches the child with no env map.
+    //     export the marker exists to rule out. It rides the same `env`
+    //     prefix, as an operand assignment.
     //
     // The sandbox env map is the remaining gap: a backgrounded command under
     // an enforced profile still inherits the parent environment, because
@@ -1172,18 +1185,9 @@ pub fn buildBackgroundCommandStringWithSnapshot(
     var cmd_buf = std_io.StringBuilder.init(allocator);
     defer cmd_buf.deinit();
 
-    if (subprocessEnvScrubEnabled()) {
-        const prefix = try scrubEnvUnsetPrefix(allocator);
-        defer if (prefix) |p| allocator.free(p);
-        if (prefix) |p| try cmd_buf.appendSlice(p);
-    }
-
-    // After the scrub prefix, so the same text works in both shapes: with the
-    // scrub on this is an `env` operand assignment (`env -u A CLAUDECODE=1
-    // /bin/sh ...`), and without it a plain shell assignment prefix
-    // (`CLAUDECODE=1 /bin/sh ...`). Both export it to the one command that
-    // follows and to nothing else.
-    try cmd_buf.appendSlice(env_mod.SUBPROCESS_MARKER_NAME ++ "=" ++ env_mod.SUBPROCESS_MARKER_VALUE ++ " ");
+    const prefix = try backgroundEnvPrefix(allocator);
+    defer allocator.free(prefix);
+    try cmd_buf.appendSlice(prefix);
 
     for (plan.argv, 0..) |arg, i| {
         if (i > 0) try cmd_buf.append(' ');
@@ -1194,10 +1198,24 @@ pub fn buildBackgroundCommandStringWithSnapshot(
     return cmd_buf.toOwnedSlice();
 }
 
-/// Render the `/usr/bin/env -u NAME ... ` prefix that reproduces the
-/// subprocess env scrub for a child we can only reach through a command
+/// Render the `/usr/bin/env [-u NAME]... CLAUDECODE=1 ` prefix that carries
+/// both environment seams into a child we can only reach through a command
 /// STRING -- the `run_in_background` and `Monitor` paths, whose spawn goes
-/// through `task.taskRun` and takes no env map.
+/// through `task.taskRun` or `nohup` and takes no env map. The subprocess env
+/// scrub supplies the `-u` names; the documented subprocess marker is the
+/// operand assignment.
+///
+/// It is ONE `env` invocation, and it is always an `env` invocation even with
+/// nothing to unset, because this prefix is not free to be a bare `NAME=value`
+/// shell assignment. The string it opens is composed after a command name:
+/// `runBackground` writes `nohup <string> >/dev/null 2>&1 &`, so whatever word
+/// comes first is what `nohup` execs. `nohup CLAUDECODE=1 /bin/sh -c ...`
+/// fails with `nohup: CLAUDECODE=1: No such file or directory` and starts no
+/// child at all -- a shell assignment prefix is shell syntax, which only the
+/// task-script consumer parses. Going through a real utility makes the string
+/// self-contained for every consumer, and `env` is the utility that applies
+/// `NAME=value` operands to the command it then execs, which is exactly the
+/// semantics the assignment prefix had.
 ///
 /// `env -u` rather than `env -i K=V ...`: unsetting the credential names is
 /// exactly parent-env-minus-credentials, the same semantics
@@ -1207,44 +1225,44 @@ pub fn buildBackgroundCommandStringWithSnapshot(
 /// busybox all have it, which covers every platform zcode builds for. The
 /// absolute path keeps a PATH entry from deciding what `env` means.
 ///
-/// Returns null when the parent environment holds no scrubbable name, so the
-/// common case adds no wrapper at all. Names are sorted for a stable,
-/// reviewable command string, and any name that is not a plain shell word is
-/// quoted, because the parent environment is not ours to trust.
-///
 /// Scope note: the names come from ZCODE's environment, which is what the
 /// scrub is defined over. `taskRun` launches through `/bin/sh -lc`, so a login
 /// profile could export a credential zcode never had; because `env -u` runs
 /// last, inside the script, it still removes any such name we know of, but a
 /// name only the profile introduces is outside what this can see.
-fn scrubEnvUnsetPrefix(allocator: std.mem.Allocator) !?[]u8 {
-    var parent = try env_mod.parentEnvMap(allocator);
-    defer parent.deinit();
+fn backgroundEnvPrefix(allocator: std.mem.Allocator) ![]u8 {
+    // Nothing to unset unless the operator asked for the scrub, and then the
+    // marker alone is the whole prefix -- no need to read the environment.
+    if (!subprocessEnvScrubEnabled()) return renderBackgroundEnvPrefix(allocator, &.{});
 
     var names = std.array_list.Managed([]const u8).init(allocator);
     defer names.deinit();
+
+    var parent = try env_mod.parentEnvMap(allocator);
+    defer parent.deinit();
+
     var it = parent.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         if (subprocessEnvScrubRemoves(key)) try names.append(key);
     }
-    if (names.items.len == 0) return null;
+    // Sorted for a stable, reviewable command string.
     std.mem.sort([]const u8, names.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }
     }.lessThan);
 
-    return try renderEnvUnsetPrefix(allocator, names.items);
+    return try renderBackgroundEnvPrefix(allocator, names.items);
 }
 
-/// String half of `scrubEnvUnsetPrefix`, split out so the rendering is
+/// String half of `backgroundEnvPrefix`, split out so the rendering is
 /// testable without touching the process environment.
-fn renderEnvUnsetPrefix(allocator: std.mem.Allocator, names: []const []const u8) ![]u8 {
+fn renderBackgroundEnvPrefix(allocator: std.mem.Allocator, unset_names: []const []const u8) ![]u8 {
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
     try buf.appendSlice("/usr/bin/env");
-    for (names) |name| {
+    for (unset_names) |name| {
         try buf.appendSlice(" -u ");
         // A normal environment-variable name is already a single shell word,
         // and leaving it bare keeps the generated line readable in the
@@ -1259,7 +1277,10 @@ fn renderEnvUnsetPrefix(allocator: std.mem.Allocator, names: []const []const u8)
             try buf.appendSlice(quoted);
         }
     }
-    try buf.append(' ');
+    // The marker goes after the `-u` flags, where `env` expects its operands.
+    // Name and value are compile-time constants from `core/env.zig`, so there
+    // is nothing here a hostile environment could inject.
+    try buf.appendSlice(" " ++ env_mod.SUBPROCESS_MARKER_NAME ++ "=" ++ env_mod.SUBPROCESS_MARKER_VALUE ++ " ");
     return buf.toOwnedSlice();
 }
 
@@ -2009,7 +2030,7 @@ fn copyAllowlistedParentEnv(env_map: *std.process.Environ.Map) !void {
 ///
 /// The single predicate behind both scrub shapes -- the env map
 /// `buildScrubbedParentEnvMap` hands `std.process.run`, and the `env -u ...`
-/// prefix `scrubEnvUnsetPrefix` renders for a child we can only reach through
+/// prefix `backgroundEnvPrefix` renders for a child we can only reach through
 /// a command string -- so the two can never drift into scrubbing different
 /// names.
 fn subprocessEnvScrubRemoves(name: []const u8) bool {
@@ -2725,16 +2746,13 @@ test "runBackground reports success for a long-lived command" {
     const result = try runBackground(testing.allocator, ".", "sleep 5", "danger-full-access");
     defer testing.allocator.free(result);
 
-    // "background failed" and "FAILED" are both possible sandbox
-    // refusal paths on CI. Treat those as a skip rather than a
-    // hard failure since this test is really about the liveness
-    // check, not about the sandbox.
-    if (std.mem.indexOf(u8, result, "background failed") != null or
-        std.mem.indexOf(u8, result, "FAILED") != null)
-    {
-        return error.SkipZigTest;
-    }
-
+    // No skip arm. This used to treat "background failed" and "FAILED" as a
+    // CI sandbox refusal and skip, which turned the only positive test of
+    // this path into one that reported success for a `nohup` that could not
+    // exec its argument at all -- the string's first word was a `NAME=value`
+    // assignment, so no child ever started and the suite stayed green. The
+    // profile here is `danger-full-access`: there is no sandbox to refuse,
+    // and a failure on this path is a failure.
     try testing.expect(std.mem.indexOf(u8, result, "[backgrounded]") != null);
     try testing.expect(std.mem.indexOf(u8, result, "verified alive") != null);
 
@@ -3541,21 +3559,24 @@ test "CLAUDECODE=1 survives into a backgrounded command, with and without the sc
     defer session_env.resetForTesting(testing.allocator);
 
     // `run_in_background` reaches the child through a command STRING with no
-    // env map, so the marker has to travel as an assignment prefix. A
-    // background Bash call is still a Bash tool subprocess; silently
-    // unmarking it would be the one-path-only export the marker exists to
-    // rule out, and `run_in_background` is a field the MODEL chooses.
+    // env map, so the marker has to travel as an `env` operand. A background
+    // Bash call is still a Bash tool subprocess; silently unmarking it would
+    // be the one-path-only export the marker exists to rule out, and
+    // `run_in_background` is a field the MODEL chooses.
     _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
     {
         const cmd = try buildBackgroundCommandString(testing.allocator, ".", "echo hi", "");
         defer testing.allocator.free(cmd);
-        // A plain shell assignment prefix: it applies to the one command that
-        // follows and to nothing else in the task script.
-        try testing.expect(std.mem.startsWith(u8, cmd, "CLAUDECODE=1 '/bin/sh'"));
+        // `env` applies the assignment to the one command it execs and to
+        // nothing else. It is deliberately not a bare `CLAUDECODE=1 ` shell
+        // assignment: this string gets composed after a command name
+        // (`nohup <string>`), which execs the first word rather than parsing
+        // it as shell syntax.
+        try testing.expect(std.mem.startsWith(u8, cmd, "/usr/bin/env CLAUDECODE=1 '/bin/sh'"));
     }
 
-    // With the scrub on, the same text is an `env` operand assignment sitting
-    // after the `-u` flags, so one spelling covers both shapes.
+    // With the scrub on, the same operand sits after the `-u` flags of the
+    // same single `env`, so one spelling covers both shapes.
     _ = setenv("ANTHROPIC_API_KEY", "sk-bench-key", 1);
     defer _ = unsetenv("ANTHROPIC_API_KEY");
     _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
@@ -3567,6 +3588,87 @@ test "CLAUDECODE=1 survives into a backgrounded command, with and without the sc
         try testing.expect(std.mem.indexOf(u8, cmd, " CLAUDECODE=1 '/bin/sh'") != null);
         // And the marker is not itself treated as a credential to unset.
         try testing.expect(std.mem.indexOf(u8, cmd, "-u CLAUDECODE") == null);
+    }
+}
+
+test "the backgrounded command string still runs after nohup execs it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    // The test above reads the string; this one RUNS it, through the same
+    // composition `runBackground` uses. That gap is where a real regression
+    // hid: the marker went on as a bare `CLAUDECODE=1 ` assignment prefix,
+    // which is valid as a line in the task script `task.taskRun` writes but
+    // not as the operand of a utility, so `nohup CLAUDECODE=1 /bin/sh ...`
+    // printed `nohup: CLAUDECODE=1: No such file or directory` and no child
+    // ever started. Every assertion that only looks at the string's text --
+    // including the one above -- passes right through that.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // A scrubbable name so the scrub-on arm really renders `-u` flags rather
+    // than degenerating into the same string as the scrub-off arm.
+    _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
+    defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+
+    for ([_][*:0]const u8{ "0", "1" }) |scrub| {
+        _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", scrub, 1);
+        const out_name = if (scrub[0] == '1') "marked-scrub.txt" else "marked-plain.txt";
+
+        const inner = try std.fmt.allocPrint(
+            testing.allocator,
+            "printenv CLAUDECODE > {s}",
+            .{out_name},
+        );
+        defer testing.allocator.free(inner);
+
+        const cmd = try buildBackgroundCommandString(testing.allocator, cwd, inner, "");
+        defer testing.allocator.free(cmd);
+
+        // The invariant the composition needs, stated directly: the first word
+        // is a program `nohup` can exec, not a variable assignment.
+        const first_word_end = std.mem.indexOfScalar(u8, cmd, ' ') orelse cmd.len;
+        const first_word = cmd[0..first_word_end];
+        try testing.expect(first_word.len > 0);
+        try testing.expect(std.mem.indexOfScalar(u8, first_word, '=') == null);
+
+        const launch = try composeBackgroundLaunch(testing.allocator, cmd);
+        defer testing.allocator.free(launch);
+
+        const result = try std.process.run(testing.allocator, rt.io, .{
+            .argv = &.{ "/bin/sh", "-c", launch },
+            .cwd = .{ .path = cwd },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+        });
+        defer testing.allocator.free(result.stdout);
+        defer testing.allocator.free(result.stderr);
+
+        // The child is detached, so poll for its output rather than racing it.
+        var attempt: usize = 0;
+        const marker = while (attempt < 100) : (attempt += 1) {
+            if (tmp.dir.readFileAlloc(rt.io, out_name, testing.allocator, .limited(64))) |bytes| {
+                if (std.mem.trim(u8, bytes, " \t\r\n").len > 0) break bytes;
+                testing.allocator.free(bytes);
+            } else |_| {}
+            clock.sleepNanos(20 * std.time.ns_per_ms);
+        } else {
+            std.debug.print(
+                "no child output after 2s\n  scrub={s}\n  cmd={s}\n  launch stderr={s}\n",
+                .{ scrub, cmd, result.stderr },
+            );
+            return error.BackgroundChildNeverRan;
+        };
+        defer testing.allocator.free(marker);
+
+        // And it ran WITH the marker: the fix may not buy a working spawn by
+        // dropping the thing the spawn was supposed to carry.
+        try testing.expectEqualStrings("1", std.mem.trim(u8, marker, " \t\r\n"));
     }
 }
 
@@ -3829,17 +3931,26 @@ test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB scrubs an unsandboxed command too" {
     }
 }
 
-test "renderEnvUnsetPrefix names each variable once, quoted, with an absolute env" {
-    const prefix = try renderEnvUnsetPrefix(testing.allocator, &.{ "ANTHROPIC_API_KEY", "NPM_TOKEN" });
+test "renderBackgroundEnvPrefix names each variable once, quoted, with an absolute env" {
+    const prefix = try renderBackgroundEnvPrefix(testing.allocator, &.{ "ANTHROPIC_API_KEY", "NPM_TOKEN" });
     defer testing.allocator.free(prefix);
-    // Absolute path so a PATH entry cannot decide what `env` means, and a
-    // trailing space so the argv that follows is a separate word.
-    try testing.expectEqualStrings("/usr/bin/env -u ANTHROPIC_API_KEY -u NPM_TOKEN ", prefix);
+    // Absolute path so a PATH entry cannot decide what `env` means, the marker
+    // as the last operand before the command, and a trailing space so the argv
+    // that follows is a separate word.
+    try testing.expectEqualStrings("/usr/bin/env -u ANTHROPIC_API_KEY -u NPM_TOKEN CLAUDECODE=1 ", prefix);
+
+    // With nothing to unset it is still an `env` invocation, not a bare
+    // `CLAUDECODE=1 ` assignment: the caller composes this after a command
+    // name, where shell assignment syntax is not parsed and the first word is
+    // simply exec'd.
+    const no_unsets = try renderBackgroundEnvPrefix(testing.allocator, &.{});
+    defer testing.allocator.free(no_unsets);
+    try testing.expectEqualStrings("/usr/bin/env CLAUDECODE=1 ", no_unsets);
 
     // A plain name stays bare so the line is readable, but the parent
     // environment is not ours to trust: a name with shell metacharacters must
     // not become shell syntax.
-    const nasty = try renderEnvUnsetPrefix(testing.allocator, &.{"A'; rm -rf /; '"});
+    const nasty = try renderBackgroundEnvPrefix(testing.allocator, &.{"A'; rm -rf /; '"});
     defer testing.allocator.free(nasty);
     // Unquoted, the name would appear verbatim and its `;` would end the
     // `env` command; quoted, the literal never survives as typed.
@@ -3867,10 +3978,13 @@ test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB reaches a backgrounded Bash command" {
     defer _ = unsetenv("GITHUB_TOKEN");
 
     {
-        // Unset: byte-for-byte the old string, so the default is untouched.
+        // Unset: no name is unset, so the scrub's default is untouched. The
+        // `/usr/bin/env` wrapper is still there -- it is how the subprocess
+        // marker travels, and it is unconditional -- so what this asserts is
+        // the absence of any `-u`, not the absence of `env`.
         const cmd = try buildBackgroundCommandString(testing.allocator, ".", "echo hi", "");
         defer testing.allocator.free(cmd);
-        try testing.expect(std.mem.indexOf(u8, cmd, "/usr/bin/env") == null);
+        try testing.expect(std.mem.indexOf(u8, cmd, " -u ") == null);
         try testing.expect(std.mem.indexOf(u8, cmd, "echo hi") != null);
     }
 
@@ -3902,8 +4016,12 @@ test "the background scrub prefix unsets exactly what the foreground scrub remov
     defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
     _ = setenv("GITHUB_TOKEN", "gh-bench", 1);
     defer _ = unsetenv("GITHUB_TOKEN");
+    // The `-u` names exist only when the operator asked for the scrub, and the
+    // foreground map this is compared against is the scrub-on one.
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
 
-    const prefix = (try scrubEnvUnsetPrefix(testing.allocator)).?;
+    const prefix = try backgroundEnvPrefix(testing.allocator);
     defer testing.allocator.free(prefix);
 
     // One predicate behind both shapes, so the two can never drift into
@@ -3919,7 +4037,7 @@ test "the background scrub prefix unsets exactly what the foreground scrub remov
         const name = entry.key_ptr.*;
         // A name that needs shell quoting appears in the prefix in quoted
         // form, so the plain-substring check below would not find it. Those
-        // are `renderEnvUnsetPrefix`'s business and are tested there.
+        // are `renderBackgroundEnvPrefix`'s business and are tested there.
         if (!envNameIsShellWord(name)) continue;
         const unset_arg = try std.fmt.allocPrint(testing.allocator, " -u {s} ", .{name});
         defer testing.allocator.free(unset_arg);
