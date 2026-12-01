@@ -112,6 +112,7 @@ pub const entries = [_]EnvEntry{
     .{ .name = "CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE", .category = .zcode_config, .description = "Force the absolute-token blocking limit (tokens) for the context warning UI; for testing", .sensitive = false },
     .{ .name = "CLAUDE_CODE_DISABLE_WEB_FETCH", .category = .zcode_config, .description = "Truthy: remove the WebFetch tool from the advertised tool set (WebSearch stays available)", .sensitive = false },
     .{ .name = "CLAUDE_CODE_ENABLE_TASKS", .category = .zcode_config, .description = "Which task-tracking tools the session gets: default is TaskCreate/TaskUpdate/TaskGet/TaskList; set to a falsy value (0/false/no/off) for the legacy TodoWrite instead", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_GLOB_NO_IGNORE", .category = .zcode_config, .description = "Set to a falsy value (0/false/no/off) to make the Glob tool respect .gitignore patterns; by default Glob returns all matching files including gitignored ones", .sensitive = false },
     .{ .name = "USE_API_CLEAR_TOOL_RESULTS", .category = .zcode_config, .description = "Truthy: opt in to native Anthropic context-management clearing of read-tool results (clear_tool_uses); requires the matching anthropic-beta token", .sensitive = false },
     .{ .name = "USE_API_CLEAR_TOOL_USES", .category = .zcode_config, .description = "Truthy: opt in to native Anthropic context-management clearing of tool uses (excluding write tools); requires the matching anthropic-beta token", .sensitive = false },
     .{ .name = "API_MAX_INPUT_TOKENS", .category = .zcode_config, .description = "Trigger threshold (input tokens) for native API context-management clearing; default 180000", .sensitive = false },
@@ -311,6 +312,7 @@ test "registry documents every ZCODE_* / NO_* / proxy env var the code reads" {
         "CLAUDE_CODE_MAX_TURNS",
         "ZCODE_ANTHROPIC_BETA",
         "ANTHROPIC_BETAS",
+        "CLAUDE_CODE_GLOB_NO_IGNORE",
     };
 
     for (expected) |name| {

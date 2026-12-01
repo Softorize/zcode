@@ -900,6 +900,33 @@ pub fn readRange(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
             }
         }
 
+        // Documented tool limit: Read refuses a whole file over the byte
+        // limit (256 KB by default, `resolveReadMaxBytes` in
+        // tool_dispatch.zig), and a larger file is read in pages with
+        // offset/limit instead.
+        //
+        // A whole-file read -- offset == 0 and limit == 0 -- asks for the
+        // file, all of it. Handing back a prefix instead, which is what this
+        // used to do with a truncation footer, lets the model believe it has
+        // seen a file it has seen only the start of; every later Edit, review
+        // or "does X appear anywhere" answer is then built on that belief,
+        // and the footer is one line of prose against a whole file's worth of
+        // content saying otherwise. So the over-limit whole-file read is an
+        // error, and it names both escape hatches.
+        //
+        // A WINDOWED read (offset or limit set) is a request for a slice and
+        // still delivers one, truncation footer included: that caller already
+        // knows it is not getting the whole file. The limit is checked here
+        // rather than after the read because the size is the whole question,
+        // and `statFile` has already answered it.
+        if (offset == 0 and limit == 0 and st.size > max_bytes) {
+            return std.fmt.allocPrint(
+                allocator,
+                "error: file '{s}' is {d} bytes, over the {d}-byte limit for reading a whole file in one result. Read it in pages instead -- Read with offset=1, limit=2000 (1-indexed start line, max lines) and walk forward -- or raise ZCODE_FILE_READ_MAX_BYTES if you genuinely need all of it at once.",
+                .{ path, st.size, max_bytes },
+            );
+        }
+
         // File-unchanged short-circuit. Ports the
         // FILE_UNCHANGED_STUB path from
         // claude-code-main/src/tools/FileReadTool/FileReadTool.ts.
@@ -4434,10 +4461,12 @@ test "readRange rejects directory paths with a Glob-first hint" {
     try testing.expect(std.mem.indexOf(u8, result, "IsDir") == null);
 }
 
-test "readRange truncates files larger than max_bytes with a clear footer" {
-    // Before this fix, a file bigger than the Read tool's cap
-    // bubbled up a raw FileTooBig error. Now we truncate to
-    // max_bytes and append a footer telling the model how to page.
+test "readRange refuses a whole file over the byte limit and names the escape hatches" {
+    // Documented tool limit: Read refuses a whole file over 256 KB, so a
+    // larger file is read in pages with offset/limit. This used to be a
+    // TRUNCATION cap -- the model got the first `max_bytes` with a footer
+    // and a successful tool_result -- which reads to the model as "here is
+    // the file" for a file it has only seen the start of.
     if (builtin.os.tag == .windows) return;
 
     resetReadTrackerForTesting();
@@ -4455,14 +4484,47 @@ test "readRange truncates files larger than max_bytes with a clear footer" {
     const result = try readRange(testing.allocator, cwd, "big.txt", 512, 0, 0);
     defer testing.allocator.free(result);
 
-    // Must contain the truncation footer with the original size.
+    // `error:` is the prefix `agent_tools.traceIsError` reads, so the
+    // tool_result carries is_error:true rather than looking like a success.
+    try testing.expect(std.mem.startsWith(u8, result, "error:"));
+    // Both numbers, so the model can tell how far over the limit it is.
     try testing.expect(std.mem.indexOf(u8, result, "5000 bytes") != null);
-    try testing.expect(std.mem.indexOf(u8, result, "first 512 bytes") != null);
-    // Must NOT contain the raw "FileTooBig" error.
+    try testing.expect(std.mem.indexOf(u8, result, "512-byte limit") != null);
+    // Both escape hatches the refusal is only honest with.
+    try testing.expect(std.mem.indexOf(u8, result, "offset=1") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "ZCODE_FILE_READ_MAX_BYTES") != null);
+    // Must NOT leak Zig's raw error name, and must not carry content.
     try testing.expect(std.mem.indexOf(u8, result, "FileTooBig") == null);
-    // The content body must be truncated -- no room for all 5000 x's
-    // plus line-number prefixes plus footer.
-    try testing.expect(result.len < 4096);
+    try testing.expect(std.mem.indexOf(u8, result, "xxxx") == null);
+}
+
+test "readRange still truncates a WINDOWED read with a clear footer" {
+    // The other half of the rule above: a read with offset/limit asked for a
+    // slice, so clipping it at `max_bytes` and saying so is the honest
+    // answer -- that caller never believed it was getting the whole file.
+    // Without this the oversized-whole-file refusal would have taken the
+    // truncation footer out of reach entirely.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 500 lines of 10 bytes each = 5000 bytes, well over the 512 cap.
+    const body = comptime_str.repeat("abcdefghi\n", 500);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = body });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try readRange(testing.allocator, cwd, "big.txt", 512, 1, 5);
+    defer testing.allocator.free(result);
+
+    try testing.expect(!std.mem.startsWith(u8, result, "error:"));
+    try testing.expect(std.mem.indexOf(u8, result, "abcdefghi") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "5000 bytes total") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "FileTooBig") == null);
 }
 
 test "readRange passes through small files untouched" {
@@ -4830,10 +4892,12 @@ test "readRange full read after a sliced read returns the real content, not the 
     try testing.expect(std.mem.indexOf(u8, full, "line30") != null);
 }
 
-test "readRange retry after a truncated read is not answered with the stub" {
-    // The truncation footer tells the model to re-issue with a larger
-    // max_bytes. That retry used to hit the mtime-only stub, so the rest of
-    // the file was unreachable no matter what the model did.
+test "readRange retry after an over-limit refusal is not answered with the stub" {
+    // The refusal tells the model to raise the limit (or page). That retry
+    // used to hit the mtime-only stub, so the rest of the file was
+    // unreachable no matter what the model did. A refused read delivers
+    // nothing, so it must record nothing: `trackerRecordCompleteDelivery`
+    // is only reached on the whole-file success path below it.
     if (builtin.os.tag == .windows) return;
 
     resetReadTrackerForTesting();
@@ -4849,9 +4913,10 @@ test "readRange retry after a truncated read is not answered with the stub" {
     const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    const truncated = try readRange(testing.allocator, cwd, "wide.txt", 40, 0, 0);
-    defer testing.allocator.free(truncated);
-    try testing.expect(std.mem.indexOf(u8, truncated, "showing first") != null);
+    const refused = try readRange(testing.allocator, cwd, "wide.txt", 40, 0, 0);
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "error:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "40-byte limit") != null);
 
     const retried = try readRange(testing.allocator, cwd, "wide.txt", 64 * 1024, 0, 0);
     defer testing.allocator.free(retried);

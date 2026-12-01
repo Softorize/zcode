@@ -1137,7 +1137,20 @@ fn runTurn(
     // prompt can legitimately start with a slash (`/usr/bin/env is missing --
     // why?`), and this path has no interactive unknown-command UX to fall
     // through to.
-    var expansion = try slash_expansion.resolve(allocator, runtime.cwd, prompt, runtime.session_id);
+    //
+    // cli-flags-15: `--disable-slash-commands` ("Disable all skills and
+    // commands for this session") gates the expansion here, exactly as the
+    // REPL's custom-command fallthrough gates its own resolver call. With the
+    // flag set the prompt is handed to the model verbatim -- a `/name` is
+    // ordinary user text and nothing more -- which also means no
+    // `allowed-tools` grant, because the grant below hangs off this very
+    // `expansion`. That is the point of the switch: an unattended job over a
+    // shared checkout must not have a workspace-supplied `commands/*.md` body
+    // (or its tool grant) reach the model.
+    var expansion: slash_expansion.Outcome = if (rc.cfg.disable_slash_commands)
+        .none
+    else
+        try slash_expansion.resolve(allocator, runtime.cwd, prompt, runtime.session_id);
     defer switch (expansion) {
         .none => {},
         .message => |m| allocator.free(m),
@@ -3971,6 +3984,91 @@ test "LIVE: without --no-session-persistence, the session file IS left behind" {
     const path = try h.store.sessionPath("223e4567-e89b-12d3-a456-426614174000");
     defer alloc.free(path);
     _ = try std.Io.Dir.cwd().statFile(rt.io, path, .{});
+}
+
+// cli-flags-15: `--disable-slash-commands` ("Disable all skills and commands
+// for this session") had exactly one production reader, the REPL's
+// custom-command fallthrough. The headless path called
+// `slash_expansion.resolve` unconditionally, so `--print "/name"
+// --disable-slash-commands` expanded the command anyway -- which is the mode
+// an unattended job over a shared checkout runs in, and the one place the
+// switch is actually for.
+//
+// Observed on the session's own `user` turns, because that is where the
+// prompt the turn actually ran on lands. The two arms are asserted against
+// each other: with the flag off the command body must reach the model, or the
+// flag-on assertion would hold for a run that expanded nothing either way.
+test "LIVE cli-flags-15: --disable-slash-commands leaves a headless /name prompt verbatim" {
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // A workspace command whose body carries a marker nothing else emits.
+    try tmp.dir.createDirPath(rt.io, ".claude/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/commands/probecmd.md",
+        .data = "Command body marker: ZCODE-SLASHOFF-PROBE.\n",
+    });
+
+    // Pin HOME into the tmp tree so the developer's own ~/.zcode/commands
+    // cannot resolve `/probecmd` out from under either arm.
+    try tmp.dir.createDirPath(rt.io, "home");
+    const home = try test_helpers.tmpDirPath(alloc, &tmp, "home");
+    defer alloc.free(home);
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("ZCODE_MOCK_RESPONSE", "ok");
+    defer env_mod.clearOverrides();
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+
+    // The session's own `user` turns, which is where the prompt the turn
+    // actually ran on is recorded. Read back through the store rather than
+    // off the raw `.jsonl`, because the transcript is encrypted at rest.
+    const Arm = struct {
+        fn userTurns(a: std.mem.Allocator, harness: *LiveHarness, sid: []const u8, disable: bool) ![]u8 {
+            harness.cfg.disable_slash_commands = disable;
+            var buf = std_io.StringBuilder.init(a);
+            defer buf.deinit();
+            var rc = harness.runContext();
+            rc.caps.session_id_override = sid;
+            _ = try runOutput(rc, .json, "/probecmd", Sink{ .sb = &buf });
+
+            var loaded = try harness.store.load(sid);
+            defer loaded.deinit(a);
+            var joined = std_io.StringBuilder.init(a);
+            errdefer joined.deinit();
+            for (loaded.history) |turn| {
+                if (turn.role != .user) continue;
+                try joined.appendSlice(turn.content);
+                try joined.appendSlice("\n");
+            }
+            return joined.toOwnedSlice();
+        }
+    };
+
+    // Control arm: the switch is off, so the command expands and its body is
+    // what the turn ran on.
+    const expanded = try Arm.userTurns(alloc, h, "11111111-1111-4111-8111-111111111111", false);
+    defer alloc.free(expanded);
+    try testing.expect(std.mem.indexOf(u8, expanded, "ZCODE-SLASHOFF-PROBE") != null);
+
+    // Switched on: the body must not reach the model, and the characters the
+    // caller actually typed must -- "not expanded" and "dropped the prompt"
+    // are different outcomes, and only one of them is correct.
+    const verbatim = try Arm.userTurns(alloc, h, "22222222-2222-4222-8222-222222222222", true);
+    defer alloc.free(verbatim);
+    try testing.expect(std.mem.indexOf(u8, verbatim, "ZCODE-SLASHOFF-PROBE") == null);
+    try testing.expect(std.mem.indexOf(u8, verbatim, "/probecmd") != null);
 }
 
 test "LIVE: --output-format stream-json emits system:init first then result" {

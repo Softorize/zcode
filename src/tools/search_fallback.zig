@@ -502,6 +502,45 @@ fn looksBinary(bytes: []const u8) bool {
     return std.mem.indexOfScalar(u8, sample, 0) != null;
 }
 
+/// Which of `found` git's ignore rules match, as a set of the entries' own
+/// `abs` slices. The walker itself knows nothing about .gitignore, so every
+/// ignore-respecting caller applies the skip here, against git's answer for
+/// the whole candidate set at once (see `core/gitignore.ignoredPathSet`).
+///
+/// Fails open in every direction: a host without git, a directory that is not
+/// a repo, or an unanswerable path filters nothing. Both search tools share
+/// this so a `.gitignore` can never mean one thing to Grep and another to
+/// Glob.
+///
+/// An explicitly-named search root is searched whatever the ignore rules say
+/// about it -- which is ripgrep's rule, verified against it: `rg NEEDLE
+/// ignored/` returns every match under `ignored/` even with `ignored/` in
+/// .gitignore, and so does `cd ignored && rg NEEDLE .`. Ignore rules describe
+/// what a walk should not WANDER into, not what the caller may ask about by
+/// name. Without this, searching inside a gitignored directory answered "no
+/// matches" for what was plainly there.
+fn ignoredAmong(
+    allocator: std.mem.Allocator,
+    found: []const Found,
+    root_abs: []const u8,
+    gitignore_cwd: []const u8,
+) !std.StringHashMap(void) {
+    const none = std.StringHashMap(void).init(allocator);
+    if (found.len == 0) return none;
+
+    const probe_cwd = if (gitignore_cwd.len > 0) gitignore_cwd else root_abs;
+    {
+        var root_probe = gitignore.ignoredPathSet(allocator, probe_cwd, &.{root_abs});
+        defer root_probe.deinit();
+        if (root_probe.count() > 0) return none;
+    }
+
+    const candidates = try allocator.alloc([]const u8, found.len);
+    defer allocator.free(candidates);
+    for (found, 0..) |f, i| candidates[i] = f.abs;
+    return gitignore.ignoredPathSet(allocator, probe_cwd, candidates);
+}
+
 pub const GlobRequest = struct {
     /// Absolute directory to walk.
     root_abs: []const u8,
@@ -511,6 +550,16 @@ pub const GlobRequest = struct {
     pattern: []const u8,
     max_results: usize,
     limits: Limits = .{},
+    /// Skip files git ignores. Glob is documented NOT to by default ("By
+    /// default, Glob returns all matching files including gitignored ones"),
+    /// which is the one place it is meant to differ from Grep -- so unlike
+    /// `GrepRequest` this defaults to false, and it is
+    /// `CLAUDE_CODE_GLOB_NO_IGNORE=false` that turns it on.
+    respect_gitignore: bool = false,
+    /// Directory to run `git check-ignore` from. Defaults to `root_abs`; the
+    /// caller passes the session cwd so the probe lands inside the repo even
+    /// when the walk root is a subdirectory handed in by the model.
+    gitignore_cwd: []const u8 = "",
 };
 
 /// Glob fallback: newline-separated paths, in the shape `rg --files -g` emits
@@ -519,11 +568,18 @@ pub fn globFiles(allocator: std.mem.Allocator, req: GlobRequest) ![]u8 {
     var found = try collectFiles(allocator, req.root_abs, req.display_root, req.limits);
     defer freeFound(allocator, &found);
 
+    var ignored = if (req.respect_gitignore)
+        try ignoredAmong(allocator, found.items, req.root_abs, req.gitignore_cwd)
+    else
+        std.StringHashMap(void).init(allocator);
+    defer ignored.deinit();
+
     var out = std.array_list.Managed(u8).init(allocator);
     errdefer out.deinit();
     var kept: usize = 0;
     for (found.items) |f| {
         if (req.pattern.len > 0 and !globMatchBraces(req.pattern, f.display)) continue;
+        if (ignored.contains(f.abs)) continue;
         if (out.items.len + f.display.len + 1 > req.limits.max_output_bytes) break;
         try out.appendSlice(f.display);
         try out.append('\n');
@@ -554,9 +610,10 @@ pub const GrepRequest = struct {
     after_lines: usize = 0,
     output_mode: OutputMode = .content,
     /// Skip files git ignores, which is what ripgrep does by default and what
-    /// Grep is documented to do. Glob is documented NOT to, which is the one
-    /// place the two tools are meant to differ, so the flag lives here and
-    /// `globFiles` has no equivalent.
+    /// Grep is documented to do -- hence the `true` default, which is where
+    /// `GlobRequest`'s identically-named field differs from this one: Glob is
+    /// documented NOT to, and only `CLAUDE_CODE_GLOB_NO_IGNORE=false` turns
+    /// it on there. Both go through `ignoredAmong`.
     respect_gitignore: bool = true,
     /// Where to ask git about ignore rules. Empty means `root_abs`; the
     /// caller passes its cwd when the search root is a file or a
@@ -604,34 +661,12 @@ pub fn grepContent(allocator: std.mem.Allocator, req: GrepRequest) !GrepResult {
     var found = try collectFiles(allocator, req.root_abs, req.display_root, req.limits);
     defer freeFound(allocator, &found);
 
-    // Grep respects .gitignore. The walker itself does not, so the skip is
-    // applied here, against git's own answer for the whole candidate set at
-    // once (see `core/gitignore.ignoredPathSet`). Fails open: a host without
-    // git, or a directory that is not a repo, filters nothing.
-    var ignored = blk: {
-        const empty = std.StringHashMap(void).init(allocator);
-        if (!req.respect_gitignore or found.items.len == 0) break :blk empty;
-        const probe_cwd = if (req.gitignore_cwd.len > 0) req.gitignore_cwd else req.root_abs;
-
-        // An explicitly-named search root is searched whatever the ignore
-        // rules say about it -- which is ripgrep's rule, verified against
-        // it: `rg NEEDLE ignored/` returns every match under `ignored/`
-        // even with `ignored/` in .gitignore, and so does `cd ignored && rg
-        // NEEDLE .`. Ignore rules describe what a walk should not WANDER
-        // into, not what the caller may ask about by name. Without this,
-        // grepping inside a gitignored directory answered "no matches" for
-        // text that was plainly there.
-        {
-            var root_probe = gitignore.ignoredPathSet(allocator, probe_cwd, &.{req.root_abs});
-            defer root_probe.deinit();
-            if (root_probe.count() > 0) break :blk empty;
-        }
-
-        const candidates = try allocator.alloc([]const u8, found.items.len);
-        defer allocator.free(candidates);
-        for (found.items, 0..) |f, i| candidates[i] = f.abs;
-        break :blk gitignore.ignoredPathSet(allocator, probe_cwd, candidates);
-    };
+    // Grep respects .gitignore by default -- see `ignoredAmong`, which Glob
+    // shares so one `.gitignore` means one thing to both tools.
+    var ignored = if (req.respect_gitignore)
+        try ignoredAmong(allocator, found.items, req.root_abs, req.gitignore_cwd)
+    else
+        std.StringHashMap(void).init(allocator);
     defer ignored.deinit();
 
     var out = std.array_list.Managed(u8).init(allocator);
@@ -1207,6 +1242,22 @@ test "grepContent skips a gitignored file but Glob does not" {
     defer testing.allocator.free(globbed);
     try testing.expect(std.mem.indexOf(u8, globbed, "tracked/kept.txt") != null);
     try testing.expect(std.mem.indexOf(u8, globbed, "ignored/hidden.txt") != null);
+
+    // ... and the knob that closes the asymmetry
+    // (`CLAUDE_CODE_GLOB_NO_IGNORE=false`, resolved in `tools/glob.zig`).
+    // Glob then filters through the same `ignoredAmong` Grep used above, so
+    // the two tools cannot read one .gitignore two ways.
+    const filtered = try globFiles(testing.allocator, .{
+        .root_abs = root,
+        .display_root = ".",
+        .pattern = "*.txt",
+        .max_results = 100,
+        .respect_gitignore = true,
+        .gitignore_cwd = root,
+    });
+    defer testing.allocator.free(filtered);
+    try testing.expect(std.mem.indexOf(u8, filtered, "tracked/kept.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, filtered, "ignored/hidden.txt") == null);
 }
 
 test "an explicitly named gitignored root is searched anyway" {
