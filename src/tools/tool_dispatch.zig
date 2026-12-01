@@ -500,8 +500,12 @@ fn handleFileRead(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Too
     // we accept both. Same pattern as handleFileEdit from pass #339.
     const path = args.primaryPathArg(req.args) orelse
         return missingArg(allocator, "path");
-    const requested = parseUsize(getArg(req.args, "max_bytes"), 64 * 1024);
     const cap = resolveReadMaxBytes();
+    // The documented whole-file budget IS the cap (256 KB by default). This
+    // used to default to 64 KB, so an unparameterised Read stopped a quarter
+    // of the way into the documented limit -- and, before the limit became a
+    // refusal, did so with nothing but a footer to say it had.
+    const requested = parseUsize(getArg(req.args, "max_bytes"), cap);
     const max_bytes = @min(requested, cap);
     // tools-19: `pages` is the reference's PDF page-range parameter (e.g.
     // "1-5"). zcode already implements PDF page extraction by reusing the
@@ -2552,6 +2556,61 @@ test "handleFileRead accepts reference-schema file_path synonym" {
     defer testing.allocator.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "missing required field") == null);
     try testing.expect(std.mem.indexOf(u8, result, "hello from demo") != null);
+}
+
+test "handleFileRead's whole-file budget is the documented cap, not 64 KiB" {
+    // The documented limit is 256 KB, and it is the number an
+    // unparameterised Read has to be measured against. `max_bytes` defaulted
+    // to 64 KiB, so a 70 KiB file -- comfortably inside the documented
+    // budget -- came back as a prefix with a footer. Now it is delivered
+    // whole, and only a file over the real cap is refused.
+    if (@import("builtin").os.tag == .windows) return;
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+    const env = @import("../core/env.zig");
+    if (env.getenv("ZCODE_FILE_READ_MAX_BYTES") != null) return;
+    if (env.getenv("CLAUDE_CODE_FILE_READ_MAX_BYTES") != null) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // 70 KiB in 200-byte lines: over the old 64 KiB default, under the
+    // documented cap, and far enough under the 25k-token Read cap that this
+    // is testing the byte budget and nothing else.
+    const line: [199]u8 = @splat('y');
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    while (body.items().len < 70 * 1024) {
+        try body.writer().print("{s}\n", .{&line});
+    }
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mid.txt", .data = body.items() });
+
+    const result = try handleFileRead(testing.allocator, null, .{
+        .name = "Read",
+        .args = "file_path=mid.txt",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(result);
+    try testing.expect(!std.mem.startsWith(u8, result, "error:"));
+    try testing.expect(std.mem.indexOf(u8, result, "limit for reading a whole file") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "showing first") == null);
+
+    // And the refusal is keyed on the cap: lower it below the file and the
+    // same call becomes an error instead of a silent prefix.
+    file_tool.resetReadTrackerForTesting();
+    try env.setOverride("ZCODE_FILE_READ_MAX_BYTES", "4096");
+    defer env.clearOverrides();
+    const refused = try handleFileRead(testing.allocator, null, .{
+        .name = "Read",
+        .args = "file_path=mid.txt",
+        .cwd = cwd,
+    });
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "error:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "4096-byte limit") != null);
 }
 
 test "handleFileWrite accepts reference-schema file_path synonym" {
