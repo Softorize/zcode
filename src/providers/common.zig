@@ -587,13 +587,18 @@ pub const EgressTransport = struct {
     /// classified.
     refuse_redirects: bool = false,
     /// From `egress.Verdict.bypassProxy`: this request was permitted
-    /// because of WHERE its address is, and a proxy would make that
-    /// classification meaningless -- curl hands the proxy an
-    /// absolute-URI request and the proxy resolves the host itself, so
-    /// `resolve` is never consulted and the plaintext body crosses
-    /// whatever network the proxy sits on. The curl child inherits the
-    /// shell's `http_proxy` / `ALL_PROXY`, which on an on-prem
-    /// enterprise machine is normally set, so the config has to say no.
+    /// because its address is on the operator's own LAN, and a proxy
+    /// would make that classification meaningless -- curl hands the
+    /// proxy an absolute-URI request and the proxy resolves the host
+    /// itself, so `resolve` is never consulted and the plaintext body
+    /// crosses whatever network the proxy sits on. The curl child
+    /// inherits the shell's `http_proxy` / `ALL_PROXY`, which on an
+    /// on-prem enterprise machine is normally set, so the config has to
+    /// say no.
+    ///
+    /// Scoped to that LAN grant, NOT to plaintext loopback: see
+    /// `egress.Verdict.bypassProxy` for why overriding the documented
+    /// `HTTP_PROXY` / `HTTPS_PROXY` cost more than it bought there.
     bypass_proxy: bool = false,
 
     fn fromVerdict(verdict: *const egress.Verdict) EgressTransport {
@@ -676,11 +681,34 @@ pub fn writeCurlRequestFiles(
         // state of the shell.
         //
         // `*` is curl's documented "no proxy for any host", and it
-        // overrides both the environment and `~/.curlrc`. Only requests
-        // carrying the plaintext-by-address grant get this line; an
-        // https:// request is end-to-end confidential whoever forwards
-        // it, and keeps working through the operator's proxy.
+        // overrides both the environment and `~/.curlrc`. Only a
+        // private-LAN plaintext request gets this line; see
+        // `egress.Verdict.bypassProxy` for the two cases it is scoped
+        // away from, loopback among them.
         try writer.writeAll("noproxy = \"*\"\n");
+    } else {
+        // Every other request takes the operator's proxy configuration as
+        // written. Stating it here rather than leaving the curl child to
+        // inherit it is what makes the documented `HTTP_PROXY` work at all:
+        // curl reads `http_proxy` in lower case ONLY, so the uppercase
+        // spelling the docs give was silently ignored for every `http://`
+        // URL and the request went direct. See `core/proxy_env.zig`.
+        //
+        // `noproxy` is written whenever `NO_PROXY` is set, even with no proxy
+        // resolved, because a proxy can also come from `~/.curlrc` and the
+        // exemption has to reach that one too. Its matching rules stay
+        // curl's -- the list is passed on verbatim.
+        const proxy = @import("../core/proxy_env.zig").resolve(url);
+        if (proxy.proxy) |value| {
+            const escaped = try escapeCurlConfigQuoted(allocator, value);
+            defer allocator.free(escaped);
+            try writer.print("proxy = \"{s}\"\n", .{escaped});
+        }
+        if (proxy.no_proxy) |value| {
+            const escaped = try escapeCurlConfigQuoted(allocator, value);
+            defer allocator.free(escaped);
+            try writer.print("noproxy = \"{s}\"\n", .{escaped});
+        }
     }
 
     var has_content_type = false;
@@ -3047,7 +3075,7 @@ test "the curl config carries the egress decision's pin and redirect clamp" {
     }
 }
 
-test "a plaintext-by-address request is kept off the inherited proxy" {
+test "a private-LAN plaintext request is kept off the inherited proxy" {
     // The regression: the curl child inherits the whole environment
     // (`std.process.run` passes no env_map), and with `http_proxy` or
     // `ALL_PROXY` set -- the normal state of an on-prem enterprise shell
@@ -3075,17 +3103,25 @@ test "a plaintext-by-address request is kept off the inherited proxy" {
         try testing.expect(std.mem.indexOf(u8, conf, "noproxy = \"*\"") != null);
     }
 
-    // Plaintext loopback is on the same footing: a proxy would carry the
-    // prompt off the machine a 127.0.0.1 URL promised to stay on.
+    // Plaintext loopback is NOT on the same footing, and the config must
+    // carry no `noproxy` line for it. Reaching 127.0.0.1 at all already means
+    // running on this machine, so no proxy in front of it can carry the body
+    // across a boundary the classification was protecting -- while
+    // `noproxy = "*"` overrides both the environment and `~/.curlrc`, so it
+    // silently discarded the `HTTP_PROXY` / `HTTPS_PROXY` the docs say are
+    // honoured, in the one configuration where an operator is most likely to
+    // have meant them (a local gateway, model server or recording proxy).
+    // `NO_PROXY` is the documented exemption and curl applies it for us.
     {
         const loopback = "http://127.0.0.1:11434/v1/chat/completions";
         const lv = egress.checkUrlVerdict(allocator, loopback, .{});
         try testing.expectEqual(egress.Decision.allow, lv.decision);
+        try testing.expect(!lv.bypassProxy());
         const secrets = try writeCurlRequestFiles(allocator, "POST", loopback, &.{}, "{}", .POST, .present, EgressTransport.fromVerdict(&lv));
         defer secrets.cleanup(allocator);
         const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
         defer allocator.free(conf);
-        try testing.expect(std.mem.indexOf(u8, conf, "noproxy = \"*\"") != null);
+        try testing.expect(std.mem.indexOf(u8, conf, "noproxy = \"*\"") == null);
     }
 
     // An https:// request is confidential and authenticated end to end
@@ -3099,7 +3135,71 @@ test "a plaintext-by-address request is kept off the inherited proxy" {
         defer secrets.cleanup(allocator);
         const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
         defer allocator.free(conf);
-        try testing.expect(std.mem.indexOf(u8, conf, "noproxy") == null);
+        try testing.expect(std.mem.indexOf(u8, conf, "noproxy = \"*\"") == null);
+    }
+}
+
+test "the curl config states the operator's HTTP_PROXY, which curl alone would ignore" {
+    // The regression: the curl child inherits the environment, so leaving the
+    // proxy to it looked sufficient -- but curl documents `http_proxy` as
+    // "only available in lower case", and `HTTP_PROXY` is the only spelling
+    // the public docs give. So every `http://` request went DIRECT with the
+    // operator's proxy set, which is the opposite of fail-closed: the point of
+    // naming a proxy is usually that the direct route is blocked or audited.
+    //
+    // `core/proxy_env.zig` owns the precedence; this pins that the resolved
+    // configuration actually reaches the request.
+    const allocator = testing.allocator;
+    const env_mod = @import("../core/env.zig");
+    defer env_mod.clearOverrides();
+
+    const url = "http://127.0.0.1:11434/v1/chat/completions";
+
+    {
+        env_mod.clearOverrides();
+        try env_mod.setOverride("HTTP_PROXY", "http://proxy.internal:3128");
+        try env_mod.setOverride("NO_PROXY", "metadata.internal,.corp");
+        const verdict = egress.checkUrlVerdict(allocator, url, .{});
+        const secrets = try writeCurlRequestFiles(allocator, "POST", url, &.{}, "{}", .POST, .present, EgressTransport.fromVerdict(&verdict));
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        // Anchored on the newline, because "noproxy = " contains "proxy = ".
+        try testing.expect(std.mem.indexOf(u8, conf, "\nproxy = \"http://proxy.internal:3128\"\n") != null);
+        // Verbatim: the matching rules stay curl's.
+        try testing.expect(std.mem.indexOf(u8, conf, "\nnoproxy = \"metadata.internal,.corp\"\n") != null);
+    }
+
+    // The private-LAN plaintext clamp still wins outright. Its body may not
+    // cross a proxy whatever the environment says, so no `proxy` line is
+    // written for it at all.
+    {
+        env_mod.clearOverrides();
+        try env_mod.setOverride("HTTP_PROXY", "http://proxy.internal:3128");
+        const lan = "http://192.168.1.50:8080/v1/chat/completions";
+        const verdict = egress.checkUrlVerdict(allocator, lan, .{ .allow_private_network_plaintext = true });
+        try testing.expect(verdict.bypassProxy());
+        const secrets = try writeCurlRequestFiles(allocator, "POST", lan, &.{}, "{}", .POST, .present, EgressTransport.fromVerdict(&verdict));
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "\nnoproxy = \"*\"\n") != null);
+        try testing.expect(std.mem.indexOf(u8, conf, "\nproxy = ") == null);
+    }
+
+    // And a value that could break out of the config file's quoting is
+    // refused rather than written, so no `output =` of someone else's
+    // choosing lands in a file curl is about to obey.
+    {
+        env_mod.clearOverrides();
+        try env_mod.setOverride("HTTP_PROXY", "http://p:1\noutput = \"/tmp/zcode-proxy-injection\"");
+        const verdict = egress.checkUrlVerdict(allocator, url, .{});
+        const secrets = try writeCurlRequestFiles(allocator, "POST", url, &.{}, "{}", .POST, .present, EgressTransport.fromVerdict(&verdict));
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "\nproxy = ") == null);
+        try testing.expect(std.mem.indexOf(u8, conf, "zcode-proxy-injection") == null);
     }
 }
 

@@ -70,9 +70,13 @@ pub const Verdict = struct {
     /// operator's own LAN". A transport that follows redirects must stop
     /// following them for such a request: see `refuseRedirects`.
     refuse_redirects: bool = false,
-    /// Set when plaintext was permitted on the strength of WHERE the
-    /// destination address is -- see `bypassProxy`.
-    plaintext_by_address: bool = false,
+    /// Set when the grant was "plaintext, because this address is on the
+    /// operator's own LAN". A transport must keep such a request off every
+    /// proxy: see `bypassProxy`. Set from the same condition as
+    /// `refuse_redirects`, and for the same reason -- they are the two ways out
+    /// of a classified address -- but kept a separate field so each clamp is
+    /// documented and tested on its own terms.
+    bypass_proxy: bool = false,
 
     /// `<host>:<port>:<address>`, the argument shape curl's `--resolve`
     /// takes, or null when the connection needs no redirection.
@@ -115,11 +119,29 @@ pub const Verdict = struct {
     /// proxy sits on, which may be a public one, and nothing classified
     /// the proxy host.
     ///
-    /// Scoped to the plaintext-by-address grant: an https:// request is
-    /// confidential and authenticated end to end whoever forwards it, so
-    /// proxy support there is untouched.
+    /// Scoped to the private-LAN plaintext grant, exactly as
+    /// `refuseRedirects` is, and for the reason stated there: a proxy is the
+    /// other way out of the one classified address, and the LAN body it would
+    /// carry in clear across an unclassified network is what this clamp
+    /// protects. Two cases are deliberately left alone.
+    ///
+    /// An https:// request is confidential and authenticated end to end
+    /// whoever forwards it, so the operator's proxy keeps working.
+    ///
+    /// Plaintext loopback predates the grant, and the argument is the one
+    /// `refuseRedirects` already makes: reaching loopback at all already means
+    /// running on this machine, so there is no network boundary left for a
+    /// proxy to leak across. Overriding the proxy configuration there cost
+    /// more than it bought, because `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`
+    /// are documented as honoured and the whole point of pointing zcode at
+    /// `http://127.0.0.1:<port>` is a local gateway, model server or recording
+    /// proxy the operator put there -- and `noproxy = "*"` made every one of
+    /// those unreachable, with nothing on screen to say a variable had been
+    /// discarded. A proxy an operator configures for loopback is a proxy they
+    /// can only have configured deliberately; `NO_PROXY` remains the documented
+    /// way to exempt a host, and curl applies it for us.
     pub fn bypassProxy(self: *const Verdict) bool {
-        return self.plaintext_by_address;
+        return self.bypass_proxy;
     }
 };
 
@@ -228,8 +250,13 @@ fn checkUrlInternal(
 
     var verdict = Verdict{ .decision = .allow };
     if (scheme.plaintext_class) |class| {
-        verdict.plaintext_by_address = true;
+        // Both clamps belong to the private-LAN grant alone. A loopback
+        // destination is already on this machine, so neither a redirect off it
+        // nor a proxy in front of it crosses a network boundary the
+        // classification was protecting -- see `refuseRedirects` and
+        // `bypassProxy`.
         verdict.refuse_redirects = class == .private;
+        verdict.bypass_proxy = class == .private;
     }
     if (scheme.target) |target| {
         if (target.pinnedAddress()) |address| {
@@ -528,7 +555,7 @@ test "localhost is the one plaintext name the decision-only gate still accepts" 
     );
 }
 
-test "a plaintext-by-address grant tells the transport to keep off every proxy" {
+test "a private-LAN plaintext grant tells the transport to keep off every proxy" {
     // The grant's whole content is "the address that was classified is
     // the address connected to". A proxy ends that: curl sends the
     // absolute URI to the proxy, which resolves the host itself, so the
@@ -538,13 +565,43 @@ test "a plaintext-by-address grant tells the transport to keep off every proxy" 
     const opt_in: Policy = .{ .allow_private_network_plaintext = true };
     try testing.expect(checkUrlVerdict(testing.allocator, "http://192.168.1.50:8080/v1", opt_in).bypassProxy());
     try testing.expect(checkUrlVerdict(testing.allocator, "http://[fd12:3456::1]:8080/v1", opt_in).bypassProxy());
-    try testing.expect(checkUrlVerdict(testing.allocator, "http://127.0.0.1:11434/v1", .{}).bypassProxy());
-    try testing.expect(checkUrlVerdict(testing.allocator, "http://localhost:11434/v1", .{}).bypassProxy());
 
     // https:// is confidential and authenticated end to end whoever
     // forwards it, so the operator's proxy keeps working.
     try testing.expect(!checkUrlVerdict(testing.allocator, "https://api.openai.com/v1", .{}).bypassProxy());
     try testing.expect(!checkUrlVerdict(testing.allocator, "https://192.168.1.50:8443/v1", opt_in).bypassProxy());
+}
+
+test "loopback plaintext does not override the operator's proxy configuration" {
+    // The regression this pins: the clamp was scoped to "plaintext was
+    // permitted because of the address", which is true of loopback too, so
+    // every `http://127.0.0.1:<port>` base URL wrote `noproxy = "*"` into the
+    // curl config -- a line curl documents as overriding BOTH the environment
+    // and `~/.curlrc`. `HTTP_PROXY` / `HTTPS_PROXY` are documented as honoured
+    // for network connections, and pointing zcode at loopback is precisely how
+    // a local gateway, model server or recording proxy is used, so the
+    // variables were being discarded exactly where they were most likely to be
+    // meant, with nothing on screen to say so.
+    //
+    // Scoping both clamps to `.private` is what `refuseRedirects` already
+    // argued for itself: reaching loopback at all already means running on
+    // this machine, so there is no network boundary left for a proxy to leak
+    // the plaintext body across. `NO_PROXY` stays the documented way to exempt
+    // a host, and curl applies it without this process guessing.
+    try testing.expect(!checkUrlVerdict(testing.allocator, "http://127.0.0.1:11434/v1", .{}).bypassProxy());
+    try testing.expect(!checkUrlVerdict(testing.allocator, "http://[::1]:11434/v1", .{}).bypassProxy());
+    try testing.expect(!checkUrlVerdict(testing.allocator, "http://localhost:11434/v1", .{}).bypassProxy());
+
+    // The grant itself is untouched -- only the proxy clamp narrowed.
+    try testing.expectEqual(
+        Decision.allow,
+        checkUrlVerdict(testing.allocator, "http://127.0.0.1:11434/v1", .{}).decision,
+    );
+
+    // And the LAN case the clamp exists for still keeps its body off every
+    // proxy, which is the half that must not weaken.
+    const opt_in: Policy = .{ .allow_private_network_plaintext = true };
+    try testing.expect(checkUrlVerdict(testing.allocator, "http://192.168.1.50:8080/v1", opt_in).bypassProxy());
 }
 
 test "loopback-looking hostnames are not treated as loopback" {
