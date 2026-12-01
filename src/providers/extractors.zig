@@ -866,6 +866,18 @@ fn extractOpenAI(obj: std.json.ObjectMap) ?[]const u8 {
         if (content == .string and content.string.len > 0) {
             return content.string;
         }
+        // A few gateways answer with the content-parts array shape
+        // (`[{"type":"text","text":"..."}]`) rather than a bare string.
+        // Take the first text part; a multi-part text answer from a chat
+        // completion is not something these servers emit, and the
+        // alternative here is reporting no answer at all.
+        if (content == .array) {
+            for (content.array.items) |part| {
+                if (part != .object) continue;
+                const text = part.object.get("text") orelse continue;
+                if (text == .string and text.string.len > 0) return text.string;
+            }
+        }
     }
     if (message.object.get("reasoning_content")) |reasoning| {
         if (reasoning == .string and reasoning.string.len > 0) {
@@ -873,15 +885,25 @@ fn extractOpenAI(obj: std.json.ObjectMap) ?[]const u8 {
         }
     }
 
-    // If content is null/empty but tool_calls exist, return empty string
-    // (not null) so the caller knows this is a valid OpenAI response
-    if (message.object.get("tool_calls")) |tc| {
-        if (tc == .array and tc.array.items.len > 0) {
-            return "";
-        }
-    }
-
-    return null;
+    // Everything below here is "a well-formed chat completion whose
+    // message carries no text". That is an empty answer, and the only
+    // correct extraction is the empty string.
+    //
+    // Returning null instead sent the caller on to the Anthropic, Gemini
+    // and Ollama extractors, none of which match, and out the far end of
+    // `extractFirstText`, which dupes the WHOLE RESPONSE BODY as the
+    // answer. So a reply like
+    //   {"choices":[{"message":{"role":"assistant","content":""},
+    //    "finish_reason":"stop"}],"usage":{...}}
+    // -- which an OpenAI-compatible server produces readily, e.g. when a
+    // reasoning model spends its entire max_tokens budget before
+    // emitting content -- was rendered to the user as a page of JSON,
+    // and the retry-on-empty logic never saw an empty response to retry.
+    //
+    // A tool-only turn (`tool_calls` with no content) used to be special
+    // cased here to return "" for exactly this reason. It no longer
+    // needs to be: it is the same case.
+    return "";
 }
 
 fn extractAnthropic(allocator: std.mem.Allocator, obj: std.json.ObjectMap) ?[]u8 {
@@ -1598,6 +1620,84 @@ test "extractFirstText concatenates Anthropic text blocks" {
     defer allocator.free(parsed);
 
     try testing.expectEqualStrings("Hello world", parsed);
+}
+
+test "extractFirstText reads an OpenAI-compatible reply's content" {
+    const allocator = testing.allocator;
+    const raw =
+        "{\"id\":\"c1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0," ++
+        "\"message\":{\"role\":\"assistant\",\"content\":\"Hello.\"},\"finish_reason\":\"stop\"}]}";
+
+    const parsed = try extractFirstText(allocator, raw);
+    defer allocator.free(parsed);
+
+    try testing.expectEqualStrings("Hello.", parsed);
+}
+
+test "extractFirstText falls back to reasoning_content when content is empty" {
+    // GLM, DeepSeek-R1 and Qwen3-thinking put a turn's only output in
+    // reasoning_content when the answer never materialised. Reporting
+    // nothing would send the agent loop into its empty-response retry;
+    // the text is what the model produced.
+    const allocator = testing.allocator;
+    const raw =
+        "{\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":" ++
+        "{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"Let me think.\"}," ++
+        "\"finish_reason\":\"stop\"}]}";
+
+    const parsed = try extractFirstText(allocator, raw);
+    defer allocator.free(parsed);
+
+    try testing.expectEqualStrings("Let me think.", parsed);
+}
+
+test "extractFirstText reports an empty OpenAI reply as empty, never as its own JSON" {
+    // The regression: a well-formed completion with no text fell through
+    // every extractor and `extractFirstText` duped the whole body, so a
+    // page of JSON was rendered to the user as the assistant's answer
+    // and the retry-on-empty path never saw an empty answer.
+    const allocator = testing.allocator;
+    const cases = [_][]const u8{
+        "{\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":" ++
+            "{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}]," ++
+            "\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":0}}",
+        "{\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":" ++
+            "{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"length\"}]}",
+        "{\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":" ++
+            "{\"role\":\"assistant\"},\"finish_reason\":\"stop\"}]}",
+    };
+    for (cases) |raw| {
+        const parsed = try extractFirstText(allocator, raw);
+        defer allocator.free(parsed);
+        try testing.expectEqualStrings("", parsed);
+    }
+}
+
+test "extractFirstText reads the content-parts array shape some gateways use" {
+    const allocator = testing.allocator;
+    const raw =
+        "{\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":" ++
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hello.\"}]}," ++
+        "\"finish_reason\":\"stop\"}]}";
+
+    const parsed = try extractFirstText(allocator, raw);
+    defer allocator.free(parsed);
+
+    try testing.expectEqualStrings("Hello.", parsed);
+}
+
+test "extractFirstText still reaches the other providers' shapes" {
+    // The empty-string return above must not shadow a non-OpenAI reply:
+    // nothing else carries choices[0].message, and this pins that.
+    const allocator = testing.allocator;
+    const ollama = try extractFirstText(allocator, "{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"}}");
+    defer allocator.free(ollama);
+    try testing.expectEqualStrings("Hi", ollama);
+
+    // `choices` present but not the OpenAI chat shape -> not claimed.
+    const other = try extractFirstText(allocator, "{\"choices\":[{\"text\":\"legacy completion\"}]}");
+    defer allocator.free(other);
+    try testing.expectEqualStrings("{\"choices\":[{\"text\":\"legacy completion\"}]}", other);
 }
 
 test "extractFirstText concatenates Gemini text parts" {

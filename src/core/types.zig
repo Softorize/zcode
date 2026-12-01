@@ -364,6 +364,20 @@ pub const ModelInfo = struct {
     id: []const u8,
     provider: []const u8,
     context_window: usize,
+    /// Did `context_window` come from a field the SERVER reported for
+    /// this model (vLLM's `max_model_len`, llama.cpp's
+    /// `context_length`), or is it the adapter's hardcoded fallback?
+    ///
+    /// Every adapter has to put *some* number here -- the Anthropic
+    /// adapter writes 200_000 for every model it lists, the OpenAI one
+    /// 128_000 -- and that guess must not be allowed to overwrite an
+    /// operator's `model_context_window`, which is the one number they
+    /// explicitly chose. Only a window the server actually stated is
+    /// better information than the configuration, so only that one
+    /// wins; see `repl_commands.appendCatalogModel`. Defaults to false,
+    /// which is the safe direction: an adapter that says nothing is
+    /// taken to be guessing.
+    window_is_authoritative: bool = false,
 };
 
 pub const ReasoningEffort = enum {

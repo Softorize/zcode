@@ -656,6 +656,7 @@ fn callHttpWithHeaders(
         body,
         curl_method,
         .withhold,
+        .{},
     );
     defer secrets.cleanup(allocator);
 

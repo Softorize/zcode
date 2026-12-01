@@ -213,7 +213,13 @@ fn writeToolRequestFiles(
     body: ?[]const u8,
     curl_method: http_common.HttpMethod,
 ) !http_common.CurlRequestFiles {
-    return http_common.writeCurlRequestFiles(allocator, method_name, url, headers, body, curl_method, .withhold);
+    // No address pin: WebFetch connects to the URL as resolved at
+    // connect time. Pinning is only for the private-LAN plaintext grant
+    // (see `core/private_net.zig`), which this path does not hold -- and
+    // because it cannot pin, `egress.checkUrl` above does not resolve a
+    // plaintext host name for it either, so the only plain HTTP it
+    // reaches is an IP literal or `localhost`.
+    return http_common.writeCurlRequestFiles(allocator, method_name, url, headers, body, curl_method, .withhold, .{});
 }
 
 const CurlResponseWithStatus = struct {

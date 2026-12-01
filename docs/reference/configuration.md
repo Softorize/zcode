@@ -96,7 +96,7 @@ not taking effect.
 | `provider_retry_count` | `2` | Retries per request. |
 | `approval_mode` | `tiered-auto` | `tiered-auto`, `manual` or `strict`. See the permissions guide. |
 | `sandbox` | `workspace-write` | `read-only`, `workspace-write`, `no-network`, `danger-full-access`. |
-| `model_context_window` | `200000` | Budget used for context selection. |
+| `model_context_window` | `200000` | Budget used for context selection. Kept as set, except when the provider reports a real window for that exact model id (vLLM's `max_model_len`, llama.cpp's `context_length`), which wins because it is the window the model is actually served with. A provider adapter's own default never overrides it. |
 | `reserved_output_tokens` | `16384` | Headroom reserved for the reply. |
 | `reserved_reasoning_tokens` | `2048` | Headroom reserved for reasoning. |
 | `max_history_turns` | `24` | Conversation turns kept in the prompt. |

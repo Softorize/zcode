@@ -1,5 +1,5 @@
 const std = @import("std");
-const rt = @import("zcode_runtime");
+const private_net = @import("private_net.zig");
 
 /// SSRF (Server-Side Request Forgery) guard for outbound HTTP tools.
 /// Ported from claude-code-main/src/utils/hooks/ssrfGuard.ts and
@@ -18,18 +18,19 @@ const rt = @import("zcode_runtime");
 ///   Alibaba Cloud        http://100.100.100.200/latest/meta-data/...
 ///   Kubernetes API       private ranges (10.*, 172.16-31.*, 192.168.*)
 ///
-/// This module defends by:
+/// Which address ranges count as what is not decided here: it comes
+/// from `core/private_net.zig`, so this guard and the plaintext gate in
+/// `core/egress.zig` read one table instead of two. What this module
+/// adds is the SSRF policy on top of that classification.
 ///
-/// 1. `isBlockedIpv4` / `isBlockedIpv6` — byte-level address-in-
-///    range checks for literal IP URLs (the easy case; matches
-///    the reference's isBlockedV4 / isBlockedV6).
-/// 2. `hostnameIsBlocked` — resolves a hostname via getAddressList
-///    and returns true when ANY resolved address falls in a
-///    blocked range. Catches DNS-name attacks like
-///    metadata.google.internal which resolve to 169.254.*.
+/// 1. `isBlockedIpv4` / `isBlockedIpv6` — byte-level address checks for
+///    literal IP URLs (the easy case).
+/// 2. `hostnameIsBlocked` — classifies a host. Read its own comment
+///    before relying on it: it does not resolve a DNS name today, so a
+///    name pointing at 169.254.* is not caught here.
 /// 3. `urlIsBlocked` — all-in-one entry point that extracts the
-///    host from an http/https URL and runs whichever of the two
-///    checks applies. WebFetch calls this before spawning curl.
+///    host from an http/https URL and classifies it. WebFetch calls
+///    this before spawning curl.
 ///
 /// Loopback (127.0.0.0/8, ::1) is INTENTIONALLY ALLOWED: local
 /// dev policy servers are a primary WebFetch use case on
@@ -43,13 +44,27 @@ pub const BlockOptions = struct {
     allow_private_networks: bool = false,
 };
 
+/// Which ranges are which lives in `core/private_net.zig`, so the
+/// block list below and the plaintext gate in `core/egress.zig` cannot
+/// drift apart. `blockedFromClass` is the whole mapping: this guard
+/// blocks a destination when `private_net` says it is reserved, and also
+/// when it is private and the caller has not opted into private
+/// networking.
+fn blockedFromClass(class: private_net.Class, options: BlockOptions) bool {
+    return switch (class) {
+        .loopback, .public => false,
+        .blocked => true,
+        .private => !options.allow_private_networks,
+        // A name the resolver could not answer for is left to the
+        // transport, which reports its own connection error; see
+        // `hostnameIsBlockedWithOptions`.
+        .unresolved => false,
+    };
+}
+
 /// True when `a.b.c.d` is inside an RFC1918 private LAN range.
 pub fn isPrivateIpv4(octets: [4]u8) bool {
-    const a = octets[0];
-    const b = octets[1];
-    return a == 10 or
-        (a == 172 and b >= 16 and b <= 31) or
-        (a == 192 and b == 168);
+    return private_net.classifyIpv4(octets) == .private;
 }
 
 /// True when `a.b.c.d` is inside any of the cloud-metadata or
@@ -69,32 +84,11 @@ pub fn isBlockedIpv4(octets: [4]u8) bool {
 }
 
 pub fn isBlockedIpv4WithOptions(octets: [4]u8, options: BlockOptions) bool {
-    const a = octets[0];
-    const b = octets[1];
-
-    // Loopback explicitly allowed.
-    if (a == 127) return false;
-    if (options.allow_private_networks and isPrivateIpv4(octets)) return false;
-
-    // 0.0.0.0/8
-    if (a == 0) return true;
-    // 10.0.0.0/8
-    if (a == 10) return true;
-    // 169.254.0.0/16 -- link-local, cloud metadata
-    if (a == 169 and b == 254) return true;
-    // 172.16.0.0/12
-    if (a == 172 and b >= 16 and b <= 31) return true;
-    // 100.64.0.0/10 -- CGNAT / Alibaba Cloud metadata
-    if (a == 100 and b >= 64 and b <= 127) return true;
-    // 192.168.0.0/16
-    if (a == 192 and b == 168) return true;
-
-    return false;
+    return blockedFromClass(private_net.classifyIpv4(octets), options);
 }
 
 pub fn isPrivateIpv6(bytes: [16]u8) bool {
-    // fc00::/7 -- unique local address space.
-    return bytes[0] == 0xfc or bytes[0] == 0xfd;
+    return private_net.classifyIpv6(bytes) == .private;
 }
 
 /// True when the IPv6 bytes fall in a blocked range. Accepts a
@@ -112,27 +106,7 @@ pub fn isBlockedIpv6(bytes: [16]u8) bool {
 }
 
 pub fn isBlockedIpv6WithOptions(bytes: [16]u8, options: BlockOptions) bool {
-    // Loopback (::1) explicitly allowed.
-    if (std.mem.eql(u8, &bytes, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 })) return false;
-
-    // :: unspecified.
-    const all_zero: [16]u8 = @splat(0);
-    if (std.mem.eql(u8, &bytes, &all_zero)) return true;
-
-    // IPv4-mapped IPv6: first 10 bytes zero, next 2 bytes 0xff,
-    // last 4 bytes are the v4 address.
-    const mapped_prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-    if (std.mem.eql(u8, bytes[0..12], &mapped_prefix)) {
-        return isBlockedIpv4WithOptions(.{ bytes[12], bytes[13], bytes[14], bytes[15] }, options);
-    }
-
-    // fc00::/7 -- first byte's high 7 bits are 1111110 (0xfc or 0xfd).
-    if (isPrivateIpv6(bytes)) return !options.allow_private_networks;
-
-    // fe80::/10 -- first byte 0xfe, second byte top 2 bits 10 (0x80..0xbf).
-    if (bytes[0] == 0xfe and bytes[1] >= 0x80 and bytes[1] <= 0xbf) return true;
-
-    return false;
+    return blockedFromClass(private_net.classifyIpv6(bytes), options);
 }
 
 /// Classify a parsed std.Io.net.IpAddress. Returns true for any of the
@@ -143,54 +117,42 @@ pub fn isBlockedAddress(addr: std.Io.net.IpAddress) bool {
 }
 
 pub fn isBlockedAddressWithOptions(addr: std.Io.net.IpAddress, options: BlockOptions) bool {
-    switch (addr) {
-        .ip4 => |ip4| return isBlockedIpv4WithOptions(ip4.bytes, options),
-        .ip6 => |ip6| return isBlockedIpv6WithOptions(ip6.bytes, options),
-    }
+    return blockedFromClass(private_net.classifyAddress(addr), options);
 }
 
-pub fn isPrivateNetworkAddress(addr: std.Io.net.IpAddress) bool {
-    switch (addr) {
-        .ip4 => |ip4| return isPrivateIpv4(ip4.bytes),
-        .ip6 => |ip6| return isPrivateIpv6(ip6.bytes),
-    }
-}
-
-/// Resolve `host` via std.Io.net.getAddressList and return true if
-/// ANY resolved address falls in a blocked range. On DNS failure
-/// the function returns `false` so the existing fetch path still
-/// runs -- zcode's curl will then report its own error. We do NOT
-/// fail-open on resolvable-but-blocked, because that's the whole
-/// point of the guard.
+/// Classify `host` and return true when it falls in a blocked range.
+///
+/// KNOWN GAP, unchanged by the move to `private_net`: this does not
+/// resolve a DNS NAME. `std.Io.net.IpAddress.resolve` parses literals
+/// and issues no query whatever its name suggests, so a name has always
+/// been classified as "no address, not blocked" here, and a hostname
+/// pointing at 169.254.169.254 reaches the transport. Resolving it for
+/// real is a one-line change to this function (`private_net.classifyHost`
+/// does exactly that), and it belongs with a look at what it would newly
+/// refuse for WebFetch -- a public site with one unique-local AAAA
+/// record would start being blocked, and the error a denylisted host
+/// reports changes from `deny_denylist` to `deny_ssrf` whenever its name
+/// sinkholes to 0.0.0.0. It is deliberately NOT bundled into the
+/// private-LAN provider change.
+///
+/// The plaintext gate in `core/egress.zig`, which is what decides
+/// whether an on-prem endpoint may be spoken to in clear, does resolve
+/// for real: see `private_net.resolveTarget`.
 pub fn hostnameIsBlocked(allocator: std.mem.Allocator, host: []const u8) bool {
     return hostnameIsBlockedWithOptions(allocator, host, .{});
 }
 
 pub fn hostnameIsBlockedWithOptions(allocator: std.mem.Allocator, host: []const u8, options: BlockOptions) bool {
     _ = allocator;
-    // First-resolution coverage only. In 0.16 std.Io.net dropped
-    // getAddressList; IpAddress.resolve returns a single address per call.
-    // This still blocks the common SSRF cases (DNS rebinding to a single
-    // private IP, hostnames that point at 127.0.0.1 / 169.254.169.254,
-    // etc.) but no longer enumerates every A/AAAA record. A multi-IP
-    // hostname where some addresses are public and some private will
-    // pass the check based on whichever resolve() returns first.
-    if (std.Io.net.IpAddress.resolve(rt.io, host, 0)) |addr| {
-        return isBlockedAddressWithOptions(addr, options);
-    } else |_| {}
-    return false;
+    const class = private_net.classifyLiteral(host) orelse return false;
+    return blockedFromClass(class, options);
 }
 
-pub fn hostnameIsPrivateNetwork(allocator: std.mem.Allocator, host: []const u8) bool {
-    _ = allocator;
-    if (std.Io.net.IpAddress.parse(host, 0)) |addr| {
-        return isPrivateNetworkAddress(addr);
-    } else |_| {}
-    if (std.Io.net.IpAddress.resolve(rt.io, host, 0)) |addr| {
-        return isPrivateNetworkAddress(addr);
-    } else |_| {}
-    return false;
-}
+// There is deliberately no "is this host private" predicate here. The
+// plaintext gate needs the ADDRESS it classified, not just a yes, so
+// that the connection can be pinned to it; a bool-returning wrapper
+// invites exactly the version of the check that throws that away. Ask
+// `private_net.resolveTarget` or `private_net.classifyHost`.
 
 /// All-in-one entry point for WebFetch and friends. Given an
 /// http:// or https:// URL, extract the host and decide whether
@@ -205,12 +167,6 @@ pub fn urlIsBlocked(allocator: std.mem.Allocator, url: []const u8) bool {
 pub fn urlIsBlockedWithOptions(allocator: std.mem.Allocator, url: []const u8, options: BlockOptions) bool {
     const host = extractHost(url) orelse return false;
     if (host.len == 0) return false;
-
-    // Try parsing the host as an IP literal first (cheap, no DNS).
-    if (std.Io.net.IpAddress.parse(host, 0)) |addr| {
-        return isBlockedAddressWithOptions(addr, options);
-    } else |_| {}
-
     return hostnameIsBlockedWithOptions(allocator, host, options);
 }
 

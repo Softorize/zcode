@@ -146,6 +146,14 @@ jobs:
           ZCODE_LIVE_LOCAL_REQUIRED: "1"
         run: bash scripts/ci/live_local_provider_smoke.sh
 
+      - name: Run live openai-compatible provider smoke
+        if: vars.ZCODE_LIVE_COMPAT_SMOKE == '1'
+        env:
+          ZCODE_LIVE_COMPAT_BASE_URL: ${{ vars.ZCODE_LIVE_COMPAT_BASE_URL }}
+          ZCODE_LIVE_COMPAT_MODEL: ${{ vars.ZCODE_LIVE_COMPAT_MODEL }}
+          ZCODE_LIVE_COMPAT_REQUIRED: "1"
+        run: bash scripts/ci/live_openai_compatible_smoke.sh
+
       - name: Build VS Code extension
         run: |
           cd extensions/vscode

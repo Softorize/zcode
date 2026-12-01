@@ -567,6 +567,42 @@ fn writeTlsConfigLines(allocator: std.mem.Allocator, writer: anytype, client_cer
     }
 }
 
+/// What the egress chokepoint decided about this request's destination,
+/// for the parts of the decision the transport has to carry out.
+/// `.{}` is "nothing to enforce", which is every https:// request and
+/// every call site whose URL is used exactly as given.
+pub const EgressTransport = struct {
+    /// The `<host>:<port>:<address>` entry from `egress.Verdict.pin`.
+    /// When set it becomes curl's `--resolve`, which is what makes the
+    /// egress decision and the connection be about the same address: the
+    /// host was permitted because one of its addresses is on the user's
+    /// own network, so the request has to go to that address and not to
+    /// whichever other record the resolver hands curl.
+    /// See `core/private_net.zig`.
+    address_pin: ?[]const u8 = null,
+    /// From `egress.Verdict.refuseRedirects`: a 3xx would send the next
+    /// request, Authorization header included, to a host nothing
+    /// classified.
+    refuse_redirects: bool = false,
+    /// From `egress.Verdict.bypassProxy`: this request was permitted
+    /// because of WHERE its address is, and a proxy would make that
+    /// classification meaningless -- curl hands the proxy an
+    /// absolute-URI request and the proxy resolves the host itself, so
+    /// `resolve` is never consulted and the plaintext body crosses
+    /// whatever network the proxy sits on. The curl child inherits the
+    /// shell's `http_proxy` / `ALL_PROXY`, which on an on-prem
+    /// enterprise machine is normally set, so the config has to say no.
+    bypass_proxy: bool = false,
+
+    fn fromVerdict(verdict: *const egress.Verdict) EgressTransport {
+        return .{
+            .address_pin = verdict.pin(),
+            .refuse_redirects = verdict.refuseRedirects(),
+            .bypass_proxy = verdict.bypassProxy(),
+        };
+    }
+};
+
 pub fn writeCurlRequestFiles(
     allocator: std.mem.Allocator,
     method_name: []const u8,
@@ -575,6 +611,7 @@ pub fn writeCurlRequestFiles(
     body: ?[]const u8,
     method: HttpMethod,
     client_cert: ClientCert,
+    transport: EgressTransport,
 ) !CurlRequestFiles {
     // Body tempfile: only created when the request actually has a body.
     var body_path: ?[]u8 = null;
@@ -610,6 +647,38 @@ pub fn writeCurlRequestFiles(
         const escaped_url = try escapeCurlConfigQuoted(allocator, url);
         defer allocator.free(escaped_url);
         try writer.print("url = \"{s}\"\n", .{escaped_url});
+    }
+    if (transport.address_pin) |pin| {
+        const escaped_pin = try escapeCurlConfigQuoted(allocator, pin);
+        defer allocator.free(escaped_pin);
+        try writer.print("resolve = \"{s}\"\n", .{escaped_pin});
+    }
+    if (transport.refuse_redirects) {
+        // The argv carries `-L`; this takes the follow count back to
+        // zero for this request alone. A redirect is the one way a
+        // destination can leave the address the egress check approved.
+        try writer.writeAll("max-redirs = 0\n");
+    }
+    if (transport.bypass_proxy) {
+        // The other way out of the classified address, and the one that
+        // needs no cooperation from the server: an inherited
+        // `http_proxy` / `https_proxy` / `ALL_PROXY` in the environment,
+        // or a `proxy =` line in `~/.curlrc`. With any of them curl
+        // stops resolving the host at all -- it opens a connection to
+        // the PROXY and sends `GET http://vllm.local:8080/... HTTP/1.1`
+        // as an absolute URI, so `resolve` above is never consulted and
+        // the Authorization header plus the whole prompt body travel in
+        // clear across whatever network the proxy sits on. Nothing
+        // classified the proxy host, and on the on-prem enterprise
+        // machines this grant exists for a proxy variable is the normal
+        // state of the shell.
+        //
+        // `*` is curl's documented "no proxy for any host", and it
+        // overrides both the environment and `~/.curlrc`. Only requests
+        // carrying the plaintext-by-address grant get this line; an
+        // https:// request is end-to-end confidential whoever forwards
+        // it, and keeps working through the operator's proxy.
+        try writer.writeAll("noproxy = \"*\"\n");
     }
 
     var has_content_type = false;
@@ -765,7 +834,8 @@ pub fn callHttpWithHeadersAndPolicy(
     // Provider-side enforcement -- a hostile config or
     // OPENAI_BASE_URL=http://evil.example.com cannot exfiltrate
     // the API key over plaintext.
-    switch (egress.checkUrl(allocator, url, policy)) {
+    const verdict = egress.checkUrlVerdict(allocator, url, policy);
+    switch (verdict.decision) {
         .allow => {},
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.UrlPolicyDenied,
     }
@@ -808,7 +878,7 @@ pub fn callHttpWithHeadersAndPolicy(
     // tool output, user PII) out of argv, where they would otherwise be visible
     // to any same-UID process via `ps auxww` / /proc/<pid>/cmdline. The
     // tempfiles are created 0600 and deleted as soon as the request finishes.
-    const secrets = try writeCurlRequestFiles(allocator, method_name, url, headers, body, method, client_cert);
+    const secrets = try writeCurlRequestFiles(allocator, method_name, url, headers, body, method, client_cert, EgressTransport.fromVerdict(&verdict));
     defer secrets.cleanup(allocator);
 
     // Dump inbound response headers to a private 0600 tempfile via curl `-D`.
@@ -969,7 +1039,8 @@ pub fn callHttpStreamingWithPolicy(
     // want a misconfigured base_url to leak streamed prompt content
     // over plaintext HTTP just because the streaming code path is
     // separate.
-    switch (egress.checkUrl(allocator, url, policy)) {
+    const verdict = egress.checkUrlVerdict(allocator, url, policy);
+    switch (verdict.decision) {
         .allow => {},
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.UrlPolicyDenied,
     }
@@ -994,7 +1065,7 @@ pub fn callHttpStreamingWithPolicy(
     // `.present`: the only callers of the streaming transport are provider
     // adapters posting to the configured base URL, which is a peer the
     // operator named (see `ClientCert`).
-    const secrets = try writeCurlRequestFiles(allocator, "POST", url, headers, body, .POST, .present);
+    const secrets = try writeCurlRequestFiles(allocator, "POST", url, headers, body, .POST, .present, EgressTransport.fromVerdict(&verdict));
     defer secrets.cleanup(allocator);
 
     // Dump inbound response headers to a private 0600 tempfile (same rationale
@@ -1345,12 +1416,24 @@ pub fn callHttpJsonStreamWithCallback(
     timeout_ms: u32,
     chunk_cb: ?StreamChunkCallback,
 ) ![]u8 {
+    return callHttpJsonStreamWithCallbackAndPolicy(allocator, url, headers, body, timeout_ms, chunk_cb, .{});
+}
+
+pub fn callHttpJsonStreamWithCallbackAndPolicy(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    body: []const u8,
+    timeout_ms: u32,
+    chunk_cb: ?StreamChunkCallback,
+    policy: egress.Policy,
+) ![]u8 {
     if (chunk_cb == null) {
         // No callback - identical to existing callHttpJsonStream behavior
-        return callHttpJsonStream(allocator, url, headers, body, timeout_ms);
+        return callHttpJsonStreamWithPolicy(allocator, url, headers, body, timeout_ms, policy);
     }
 
-    const raw = try callHttpStreaming(allocator, url, headers, body, timeout_ms, chunk_cb);
+    const raw = try callHttpStreamingWithPolicy(allocator, url, headers, body, timeout_ms, chunk_cb, policy);
     defer allocator.free(raw);
 
     return parseSseText(allocator, raw);
@@ -1908,8 +1991,13 @@ pub fn describeProviderError(err: anyerror) []const u8 {
             "  - Verify the server is running and accessible\n" ++
             "  - Check firewall/proxy settings",
         error.UrlPolicyDenied => "Provider URL refused by egress policy.\n" ++
+            "  - Run `zcode doctor` for the verdict on this exact base URL, including what its host resolves to.\n" ++
             "  - HTTPS is required for cloud/non-local provider hosts (plaintext HTTP would leak the API key and prompt body to any network observer).\n" ++
             "  - Set provider_base_url / OPENAI_BASE_URL / ANTHROPIC_BASE_URL to an https:// URL.\n" ++
+            "  - For an on-prem OpenAI-compatible server (vLLM, llama.cpp, LM Studio) use the `openai-compatible` provider, which permits plain HTTP to a host that resolves to loopback or a private LAN address:\n" ++
+            "      zcode --provider openai-compatible --model <model-id>\n" ++
+            "      export OPENAI_COMPAT_BASE_URL=http://vllm.your-lan.local:8080/v1   # with or without /v1\n" ++
+            "    A public address, or a name that resolves to one, is still refused -- put TLS in front of it. See docs/reference/providers.md.\n" ++
             "  - Local/Ollama endpoints may use http://127.0.0.1, http://localhost, http://[::1], or a private-LAN local_base_url such as http://192.168.x.x:11434.",
         error.HttpStatusCode => "The model server returned an unexpected error.\n" ++
             "  - Check server logs for details\n" ++
@@ -2112,7 +2200,18 @@ pub fn callHttpJsonStream(
     body: []const u8,
     timeout_ms: u32,
 ) ![]u8 {
-    const raw = try callHttpJson(allocator, url, headers, body, timeout_ms);
+    return callHttpJsonStreamWithPolicy(allocator, url, headers, body, timeout_ms, .{});
+}
+
+pub fn callHttpJsonStreamWithPolicy(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    body: []const u8,
+    timeout_ms: u32,
+    policy: egress.Policy,
+) ![]u8 {
+    const raw = try callHttpJsonWithPolicy(allocator, url, headers, body, timeout_ms, policy);
     defer allocator.free(raw);
 
     // Stash the frames for the same reason callHttpStreamingWithPolicy does:
@@ -2156,12 +2255,29 @@ pub fn freeAndDeinitModelList(
 /// infallible, and uses an iteration-scoped errdefer so a mid-row OOM
 /// releases the in-hand dupe before the caller's outer errdefer takes
 /// over.
+/// Append a model whose context window is the adapter's own fallback --
+/// a reasonable number for the family, not one the server stated. See
+/// `types.ModelInfo.window_is_authoritative` for why the difference
+/// matters.
 pub fn appendModelInfoOwned(
     allocator: std.mem.Allocator,
     out: *std.array_list.Managed(types.ModelInfo),
     id: []const u8,
     provider: []const u8,
     context_window: usize,
+) !void {
+    return appendModelInfoOwnedWithWindowAuthority(allocator, out, id, provider, context_window, false);
+}
+
+/// Append a model, saying whether `context_window` is the server's own
+/// answer for it (`max_model_len` and friends) rather than a fallback.
+pub fn appendModelInfoOwnedWithWindowAuthority(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed(types.ModelInfo),
+    id: []const u8,
+    provider: []const u8,
+    context_window: usize,
+    window_is_authoritative: bool,
 ) !void {
     try out.ensureUnusedCapacity(1);
     const id_dupe = try allocator.dupe(u8, id);
@@ -2171,6 +2287,7 @@ pub fn appendModelInfoOwned(
         .id = id_dupe,
         .provider = provider_dupe,
         .context_window = context_window,
+        .window_is_authoritative = window_is_authoritative,
     });
 }
 
@@ -2709,6 +2826,92 @@ test "provider-1: NODE_EXTRA_CA_CERTS never becomes a trust-store-replacing cace
     try testing.expect(std.mem.indexOf(u8, buf.items(), "/etc/corp/internal-service-ca.pem") == null);
 }
 
+test "the curl config carries the egress decision's pin and redirect clamp" {
+    const allocator = testing.allocator;
+    const url = "http://vllm.local:8080/v1/chat/completions";
+
+    // A private-LAN plaintext grant: the connection must go to the
+    // address that was classified, and must not follow a 3xx off it.
+    {
+        const secrets = try writeCurlRequestFiles(allocator, "POST", url, &.{}, "{}", .POST, .present, .{
+            .address_pin = "vllm.local:8080:192.168.1.50",
+            .refuse_redirects = true,
+        });
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "resolve = \"vllm.local:8080:192.168.1.50\"") != null);
+        try testing.expect(std.mem.indexOf(u8, conf, "max-redirs = 0") != null);
+    }
+
+    // Nothing to enforce: no `resolve`, and the argv's `-L` keeps its
+    // default follow count.
+    {
+        const secrets = try writeCurlRequestFiles(allocator, "POST", "https://api.openai.com/v1/chat/completions", &.{}, "{}", .POST, .present, .{});
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "resolve = ") == null);
+        try testing.expect(std.mem.indexOf(u8, conf, "max-redirs") == null);
+    }
+}
+
+test "a plaintext-by-address request is kept off the inherited proxy" {
+    // The regression: the curl child inherits the whole environment
+    // (`std.process.run` passes no env_map), and with `http_proxy` or
+    // `ALL_PROXY` set -- the normal state of an on-prem enterprise shell
+    // -- curl ignores `--resolve` entirely. It opens a connection to the
+    // PROXY and sends `GET http://vllm.local:8080/... HTTP/1.1` as an
+    // absolute URI, so the address the egress check classified is not
+    // the address connected to, and the Authorization header plus the
+    // whole prompt body cross whatever network the proxy sits on,
+    // including a public one. Nothing classifies the proxy host.
+    const allocator = testing.allocator;
+
+    // The decision and the transport directive have to agree, so take
+    // the directive from a real verdict rather than hand-building one.
+    const lan = "http://192.168.1.50:8080/v1/chat/completions";
+    const verdict = egress.checkUrlVerdict(allocator, lan, .{ .allow_private_network_plaintext = true });
+    try testing.expectEqual(egress.Decision.allow, verdict.decision);
+    const transport = EgressTransport.fromVerdict(&verdict);
+    try testing.expect(transport.bypass_proxy);
+
+    {
+        const secrets = try writeCurlRequestFiles(allocator, "POST", lan, &.{}, "{}", .POST, .present, transport);
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "noproxy = \"*\"") != null);
+    }
+
+    // Plaintext loopback is on the same footing: a proxy would carry the
+    // prompt off the machine a 127.0.0.1 URL promised to stay on.
+    {
+        const loopback = "http://127.0.0.1:11434/v1/chat/completions";
+        const lv = egress.checkUrlVerdict(allocator, loopback, .{});
+        try testing.expectEqual(egress.Decision.allow, lv.decision);
+        const secrets = try writeCurlRequestFiles(allocator, "POST", loopback, &.{}, "{}", .POST, .present, EgressTransport.fromVerdict(&lv));
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "noproxy = \"*\"") != null);
+    }
+
+    // An https:// request is confidential and authenticated end to end
+    // whoever forwards it, so the operator's proxy must keep working.
+    {
+        const tls = "https://api.openai.com/v1/chat/completions";
+        const tv = egress.checkUrlVerdict(allocator, tls, .{});
+        try testing.expectEqual(egress.Decision.allow, tv.decision);
+        try testing.expect(!tv.bypassProxy());
+        const secrets = try writeCurlRequestFiles(allocator, "POST", tls, &.{}, "{}", .POST, .present, EgressTransport.fromVerdict(&tv));
+        defer secrets.cleanup(allocator);
+        const conf = try std.Io.Dir.cwd().readFileAlloc(rt.io, secrets.config_path, allocator, .limited(64 * 1024));
+        defer allocator.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "noproxy") == null);
+    }
+}
+
 test "the streaming curl argv carries no credential, url or prompt byte" {
     // The regression: the streaming path used to append `-H <header>` for every
     // provider header and `-d <body>`, so the API key AND the whole prompt were
@@ -2724,7 +2927,7 @@ test "the streaming curl argv carries no credential, url or prompt byte" {
     };
     const body = "{\"model\":\"claude-sonnet-4-6\",\"messages\":[{\"role\":\"user\",\"content\":\"SECRET_PROMPT_TEXT\"}]}";
 
-    const secrets = try writeCurlRequestFiles(allocator, "POST", url, &headers, body, .POST, .present);
+    const secrets = try writeCurlRequestFiles(allocator, "POST", url, &headers, body, .POST, .present, .{});
     defer secrets.cleanup(allocator);
 
     const argv = streamingCurlArgv(secrets.config_path, "/tmp/zcode-test.hdr", "10", "60", "1800");

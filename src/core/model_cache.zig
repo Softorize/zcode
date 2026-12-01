@@ -58,10 +58,20 @@ fn loadCachedInner(allocator: std.mem.Allocator, provider_name: []const u8) ![]t
         if (id_val != .string or prov_val != .string or cw_val != .integer) continue;
         if (cw_val.integer < 0) continue;
 
+        // Absent (a cache written before the field existed) or any
+        // non-bool means "not authoritative", which is the safe
+        // direction: a configured `model_context_window` keeps winning
+        // until a server actually states one.
+        const authoritative = if (item.object.get("window_authoritative")) |v|
+            v == .bool and v.bool
+        else
+            false;
+
         try out.append(.{
             .id = try allocator.dupe(u8, id_val.string),
             .provider = try allocator.dupe(u8, prov_val.string),
             .context_window = @intCast(cw_val.integer),
+            .window_is_authoritative = authoritative,
         });
     }
 
@@ -91,7 +101,11 @@ fn saveCacheInner(allocator: std.mem.Allocator, provider_name: []const u8, model
     try w.print("{{\"ts\":{d},\"models\":[", .{clock.nowSeconds()});
     for (models, 0..) |m, i| {
         if (i > 0) try w.writeByte(',');
-        try w.print("{{\"id\":{f},\"provider\":{f},\"context_window\":{d}}}", .{ std.json.fmt(m.id, .{}), std.json.fmt(m.provider, .{}), m.context_window });
+        // `window_authoritative` has to survive the cache: without it
+        // the second run -- the one that reads the cache rather than the
+        // server -- would forget that `max_model_len` was a real answer
+        // and fall back to the configured window instead.
+        try w.print("{{\"id\":{f},\"provider\":{f},\"context_window\":{d},\"window_authoritative\":{}}}", .{ std.json.fmt(m.id, .{}), std.json.fmt(m.provider, .{}), m.context_window, m.window_is_authoritative });
     }
     try w.writeAll("]}");
 
