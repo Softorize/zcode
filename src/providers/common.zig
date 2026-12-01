@@ -10,6 +10,7 @@ const reactive_compaction = @import("../core/reactive_compaction.zig");
 const max_tokens_overflow = @import("../core/max_tokens_overflow.zig");
 const cancel_reason_mod = @import("../core/cancel_reason.zig");
 const retry_policy = @import("../core/retry_policy.zig");
+const system_prompt_mod = @import("../core/system_prompt.zig");
 const model_alias = @import("../core/model_alias.zig");
 const prompt_engine = @import("../core/prompt_engine.zig");
 /// cli-flags-14: `-d, --debug api,...` category filtering only has real
@@ -2475,6 +2476,36 @@ pub fn appendToolsAndChoiceToBody(
     return;
 }
 
+/// Write a system prompt as a JSON string with zcode's cache-boundary marker
+/// consumed rather than serialised.
+///
+/// `prompt_engine` puts one `__SYSTEM_PROMPT_STATIC_BOUNDARY__` in the
+/// assembled system prompt to tell an adapter where a `cache_control`
+/// breakpoint may go (and `system_prompt.applyOperatorCacheBoundary` folds the
+/// operator's documented `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` line into the
+/// same marker). It addresses the adapter, so it is not text the model should
+/// ever read -- an adapter that splits on it drops it along the way, and every
+/// adapter that sends the prompt as one string goes through here instead of
+/// `std.json.fmt` so it drops it too.
+///
+/// Allocation-free: the marker's two sides are escaped into one JSON string in
+/// place.
+pub fn writeSystemPromptJsonString(writer: anytype, text: []const u8) !void {
+    const marker = system_prompt_mod.CACHE_BOUNDARY_SENTINEL;
+    if (std.mem.indexOf(u8, text, marker) == null) {
+        try writer.print("{f}", .{std.json.fmt(text, .{})});
+        return;
+    }
+    try writer.writeAll("\"");
+    var rest: usize = 0;
+    while (std.mem.indexOfPos(u8, text, rest, marker)) |at| {
+        try std.json.Stringify.encodeJsonStringChars(text[rest..at], .{}, writer);
+        rest = at + marker.len;
+    }
+    try std.json.Stringify.encodeJsonStringChars(text[rest..], .{}, writer);
+    try writer.writeAll("\"");
+}
+
 /// Build a multi-turn messages JSON array from ModelRequest history.
 /// Used by OpenAI-compatible providers (openai, local, groq, deepseek,
 /// azure, openrouter) to construct proper role-alternating message arrays.
@@ -2493,7 +2524,7 @@ pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelReques
     // System message
     if (request.system_prompt.len > 0) {
         try writer.writeAll("{\"role\":\"system\",\"content\":");
-        try writer.print("{f}", .{std.json.fmt(request.system_prompt, .{})});
+        try writeSystemPromptJsonString(writer, request.system_prompt);
         try writer.writeAll("}");
         msg_count += 1;
     }

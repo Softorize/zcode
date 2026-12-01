@@ -8,6 +8,120 @@ const coordinator_mode = @import("coordinator_mode.zig");
 pub const SYSTEM_PROMPT_DYNAMIC_BOUNDARY: []const u8 =
     "\n<!-- system_prompt_dynamic_boundary -->\n";
 
+/// zcode's in-band cache-break sentinel. `prompt_engine` writes exactly one of
+/// these into the assembled system prompt; a provider adapter splits there so
+/// the stable head can carry a `cache_control` breakpoint while the per-turn
+/// tail below stays out of the cached prefix.
+///
+/// It is an implementation detail of the prompt pipeline, not prompt content:
+/// an adapter either splits on it (`splitAtCacheBoundary`, which excludes it
+/// from both halves) or writes the prompt through
+/// `providers/common.writeSystemPromptJsonString`, which drops it -- so it
+/// never reaches the wire.
+pub const CACHE_BOUNDARY_SENTINEL: []const u8 = "__SYSTEM_PROMPT_STATIC_BOUNDARY__";
+
+/// The operator-facing boundary token, documented under the system-prompt
+/// flags: "add a line containing only `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__`
+/// between the instructions and the context. Claude Code splits the prompt at
+/// the first such line and removes that line, so the part above it stays
+/// cached while the part below changes."
+///
+/// It is the same concept as `CACHE_BOUNDARY_SENTINEL`, spelled the way an
+/// operator writes it in `--system-prompt` / `--append-system-prompt` text.
+/// `applyOperatorCacheBoundary` folds one into the other.
+pub const OPERATOR_BOUNDARY_TOKEN: []const u8 = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
+
+/// A system prompt cut in two at its cache boundary, with the boundary itself
+/// already removed from both halves.
+pub const CacheSplit = struct {
+    /// Everything above the boundary: stable across turns, so this is the half
+    /// an adapter attaches its `cache_control` breakpoint to.
+    head: []const u8,
+    /// Everything below it: regenerated per turn.
+    tail: []const u8,
+};
+
+/// Index of a line whose only content is `token`, searching from the start.
+///
+/// "A line containing only the token" is the documented shape, and it has to
+/// be enforced: a prompt that *discusses* the boundary (a CLAUDE.md explaining
+/// the flag, this file's own doc comments quoted into a prompt) must not be
+/// silently cut in half. Leading and trailing spaces/tabs on the line are
+/// tolerated; any other character on it is not.
+///
+/// Returns the half-open byte range of the line including its terminating
+/// newline, so removing the range removes the line and leaves no blank one.
+fn findSoleTokenLine(text: []const u8, token: []const u8, from: usize) ?struct { start: usize, end: usize } {
+    var search: usize = from;
+    while (std.mem.indexOfPos(u8, text, search, token)) |at| {
+        const line_start = if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |nl| nl + 1 else 0;
+        const line_end = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+        const before = std.mem.trim(u8, text[line_start..at], " \t\r");
+        const after = std.mem.trim(u8, text[at + token.len .. line_end], " \t\r");
+        if (before.len == 0 and after.len == 0) {
+            // Consume the newline that ends the line so the boundary leaves no
+            // empty line behind; at end of text there is none to consume.
+            return .{ .start = line_start, .end = if (line_end < text.len) line_end + 1 else line_end };
+        }
+        search = at + token.len;
+    }
+    return null;
+}
+
+/// Fold the operator's documented boundary line into zcode's own cache
+/// boundary, and remove it either way.
+///
+/// The documentation gives ONE split, "at the first such line": when the
+/// assembled prompt has no cache boundary yet -- which is every
+/// `--system-prompt` run, since a full replacement drops the default prompt's
+/// sentinel along with everything else -- the first operator line becomes it.
+/// When one is already present the earlier split wins and the operator's line
+/// is just dropped. Later lines are dropped in both cases.
+///
+/// This runs in prompt assembly rather than in an adapter on purpose. An
+/// adapter only splits when the request is big enough to be worth caching, so
+/// a token removed there would still ride out to the model on every short
+/// prompt; and the removal has to hold for the adapters that have no cache
+/// breakpoint to place at all.
+///
+/// Returns null when `text` carries no operator boundary line, so the common
+/// case costs one scan and no allocation. A non-null result is owned by the
+/// caller.
+pub fn applyOperatorCacheBoundary(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+    const first = findSoleTokenLine(text, OPERATOR_BOUNDARY_TOKEN, 0) orelse return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    const already_split = std.mem.indexOf(u8, text, CACHE_BOUNDARY_SENTINEL) != null;
+    try out.appendSlice(allocator, text[0..first.start]);
+    if (!already_split) {
+        try out.appendSlice(allocator, CACHE_BOUNDARY_SENTINEL);
+        try out.append(allocator, '\n');
+    }
+
+    var rest = first.end;
+    while (findSoleTokenLine(text, OPERATOR_BOUNDARY_TOKEN, rest)) |next| {
+        try out.appendSlice(allocator, text[rest..next.start]);
+        rest = next.end;
+    }
+    try out.appendSlice(allocator, text[rest..]);
+    const owned: []u8 = try out.toOwnedSlice(allocator);
+    return owned;
+}
+
+/// Split `text` at its cache boundary, dropping the sentinel. Null when the
+/// prompt carries none, which means the whole thing is one cache unit.
+///
+/// Both halves are sub-slices of `text`; neither contains the sentinel.
+pub fn splitAtCacheBoundary(text: []const u8) ?CacheSplit {
+    const at = std.mem.indexOf(u8, text, CACHE_BOUNDARY_SENTINEL) orelse return null;
+    return .{
+        .head = text[0..at],
+        .tail = text[at + CACHE_BOUNDARY_SENTINEL.len ..],
+    };
+}
+
 // PRD #533: the shared sections below are ported VERBATIM from Claude Code's
 // constants/prompts.ts (external / non-REPL / non-ant build path), so zcode's
 // core guidance is byte-for-byte Claude Code. Tool-name macros are resolved to
@@ -345,4 +459,115 @@ test "renderStaticPrefix keep_coding flag changes the produced bytes (cache key 
 
 test "SYSTEM_PROMPT_DYNAMIC_BOUNDARY is a sentinel comment" {
     try testing.expect(std.mem.indexOf(u8, SYSTEM_PROMPT_DYNAMIC_BOUNDARY, "system_prompt_dynamic_boundary") != null);
+}
+
+// ---------------------------------------------------------------------------
+// Operator cache boundary (`__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__`)
+// ---------------------------------------------------------------------------
+
+/// Convenience for the tests below: run the fold and the adapter-side split
+/// back to back, which is the whole pipeline a `--system-prompt` goes through.
+fn foldAndSplit(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+) !struct { folded: []u8, head: []const u8, tail: []const u8 } {
+    const folded = (try applyOperatorCacheBoundary(allocator, text)) orelse try allocator.dupe(u8, text);
+    const split = splitAtCacheBoundary(folded) orelse
+        return .{ .folded = folded, .head = folded, .tail = "" };
+    return .{ .folded = folded, .head = split.head, .tail = split.tail };
+}
+
+test "an operator boundary line splits the prompt and is removed from both halves" {
+    // The documented contract: "Claude Code splits the prompt at the first
+    // such line and removes that line, so the part above it stays cached
+    // while the part below changes."
+    const prompt = "House rules.\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\nToday's context.";
+    const r = try foldAndSplit(testing.allocator, prompt);
+    defer testing.allocator.free(r.folded);
+
+    try testing.expectEqualStrings("House rules.\n", r.head);
+    try testing.expectEqualStrings("\nToday's context.", r.tail);
+    // Neither the operator's token nor the sentinel it folds into survives.
+    try testing.expect(std.mem.indexOf(u8, r.head, OPERATOR_BOUNDARY_TOKEN) == null);
+    try testing.expect(std.mem.indexOf(u8, r.tail, OPERATOR_BOUNDARY_TOKEN) == null);
+    try testing.expect(std.mem.indexOf(u8, r.head, CACHE_BOUNDARY_SENTINEL) == null);
+    try testing.expect(std.mem.indexOf(u8, r.tail, CACHE_BOUNDARY_SENTINEL) == null);
+}
+
+test "the operator token is removed even when nothing will split on it" {
+    // The removal is unconditional: an adapter only splits when the request is
+    // worth caching, so a prompt that never gets a breakpoint must still not
+    // carry the token out to the model.
+    const folded = (try applyOperatorCacheBoundary(
+        testing.allocator,
+        "A\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\nB",
+    )).?;
+    defer testing.allocator.free(folded);
+    try testing.expect(std.mem.indexOf(u8, folded, OPERATOR_BOUNDARY_TOKEN) == null);
+}
+
+test "only the FIRST operator boundary line splits; later ones are just removed" {
+    const prompt = "one\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\ntwo\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\nthree";
+    const r = try foldAndSplit(testing.allocator, prompt);
+    defer testing.allocator.free(r.folded);
+
+    try testing.expectEqualStrings("one\n", r.head);
+    try testing.expectEqualStrings("\ntwo\nthree", r.tail);
+    try testing.expect(std.mem.indexOf(u8, r.folded, OPERATOR_BOUNDARY_TOKEN) == null);
+}
+
+test "an operator boundary below an existing cache boundary does not move the split" {
+    // The default prompt already carries zcode's own boundary, and
+    // --append-system-prompt text lands below it. The earlier split wins (it is
+    // the first), and the operator's redundant line is dropped.
+    const prompt = "static\n" ++ CACHE_BOUNDARY_SENTINEL ++ "\ndynamic\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\nappended";
+    const r = try foldAndSplit(testing.allocator, prompt);
+    defer testing.allocator.free(r.folded);
+
+    try testing.expectEqualStrings("static\n", r.head);
+    try testing.expectEqualStrings("\ndynamic\nappended", r.tail);
+    try testing.expect(std.mem.indexOf(u8, r.folded, OPERATOR_BOUNDARY_TOKEN) == null);
+    // Exactly one split happened, so the tail holds no second sentinel.
+    try testing.expect(std.mem.indexOf(u8, r.tail, CACHE_BOUNDARY_SENTINEL) == null);
+}
+
+test "a token that shares its line with other text is prompt content, not a boundary" {
+    // A prompt that DISCUSSES the flag -- a CLAUDE.md explaining it, a quoted
+    // doc paragraph -- must not be silently cut in half.
+    const prompt = "Write __SYSTEM_PROMPT_DYNAMIC_BOUNDARY__ on its own line.\nmore";
+    try testing.expect((try applyOperatorCacheBoundary(testing.allocator, prompt)) == null);
+}
+
+test "surrounding spaces and tabs still make a line a boundary" {
+    const prompt = "head\n  \t__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\t \ntail";
+    const r = try foldAndSplit(testing.allocator, prompt);
+    defer testing.allocator.free(r.folded);
+    try testing.expectEqualStrings("head\n", r.head);
+    try testing.expectEqualStrings("\ntail", r.tail);
+}
+
+test "a boundary line at the very start or very end leaves one empty half" {
+    const leading = (try applyOperatorCacheBoundary(
+        testing.allocator,
+        "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\nall dynamic",
+    )).?;
+    defer testing.allocator.free(leading);
+    const lead_split = splitAtCacheBoundary(leading).?;
+    try testing.expectEqualStrings("", lead_split.head);
+    try testing.expectEqualStrings("\nall dynamic", lead_split.tail);
+
+    // No trailing newline to consume: the boundary ends the text.
+    const trailing = (try applyOperatorCacheBoundary(
+        testing.allocator,
+        "all static\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__",
+    )).?;
+    defer testing.allocator.free(trailing);
+    const trail_split = splitAtCacheBoundary(trailing).?;
+    try testing.expectEqualStrings("all static\n", trail_split.head);
+    try testing.expectEqualStrings("\n", trail_split.tail);
+}
+
+test "a prompt with no boundary line is left alone and is one cache unit" {
+    try testing.expect((try applyOperatorCacheBoundary(testing.allocator, "just a prompt")) == null);
+    try testing.expect(splitAtCacheBoundary("just a prompt") == null);
 }
