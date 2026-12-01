@@ -624,9 +624,13 @@ const TurnEventLog = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayList(Entry) = .empty,
     /// The retry budget to report as an `api_retry` event's `max_retries`:
-    /// the session's configured `provider_retry_count`, which is the same
-    /// number the provider adapter's own retry loop counts against. Set when
-    /// the retry-event sink is installed; 0 when it is not.
+    /// the session's configured `provider_retry_count`, which is both the
+    /// turn-level loop's budget and the number each provider adapter's own
+    /// retry loop counts against. The two loops keep SEPARATE counters, so a
+    /// request that retried in both announces `attempt: 1` once per layer --
+    /// see the note at the `notifyRetryStatus` call in
+    /// `agent_history.callWithAdapter`. Set when the retry-event sink is
+    /// installed; 0 when it is not.
     retry_budget: u32 = 0,
     /// The hook observer is a process-wide callback, and a background
     /// sub-agent spawned by this turn fires its hooks on its own thread, so
@@ -719,9 +723,12 @@ const TurnEventLog = struct {
         self.entries.append(self.allocator, .{ .delta = owned }) catch self.allocator.free(owned);
     }
 
-    /// `http_common.RetryEventCallback.on_retry`, fired by every provider
-    /// adapter's retry loop through `notifyRetryStatus` right before it
-    /// sleeps. Same drop-on-OOM discipline as the other appenders, and the
+    /// `http_common.RetryEventCallback.on_retry`, fired through
+    /// `notifyRetryStatus` right before a backoff sleep by BOTH retry layers:
+    /// each provider adapter's own non-streaming `send` loop, and
+    /// `agent_history.callWithAdapter`'s turn-level loop, which is the only
+    /// one that retries a streaming (`streamLive`) failure. Same
+    /// drop-on-OOM discipline as the other appenders, and the
     /// same lock: a background sub-agent's provider call retries on its own
     /// thread. Nothing is synthesized -- an entry here is a retry that
     /// actually happened.
@@ -1525,9 +1532,12 @@ pub fn runOutput(
     // The `system`/`api_retry` event is NOT behind a flag the way hook events
     // and partial messages are: a stream-json consumer is documented to see
     // one before every retryable provider failure's retry. Subscribing to the
-    // process-wide retry-event sink is what turns the adapters' existing
+    // process-wide retry-event sink is what turns the existing
     // `notifyRetryStatus` fan-out -- previously heard only by the interactive
-    // spinner -- into a line on the wire, for every provider at once.
+    // spinner -- into a line on the wire, for every provider at once. Both
+    // retry layers notify it: each adapter's non-streaming `send` loop, and
+    // `agent_history.callWithAdapter`'s turn-level loop, which is the only one
+    // that retries the `streamLive` branch `--include-partial-messages` forces.
     const log_retries = format == .stream_json;
     if (log_retries) {
         event_log.retry_budget = rc.cfg.provider_retry_count;

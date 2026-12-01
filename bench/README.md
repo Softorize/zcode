@@ -73,20 +73,22 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 210 / 221 = 95%** (zcode 0.12.74, reference `claude` 2.1.333).
+**Current score: 213 / 222 = 96%** (zcode 0.12.74, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
-added 24 scenarios for documented behaviour nothing covered, which is why the
-denominator moved and the percentage fell — the new scenarios are findings, not
-regressions.
+added 24 scenarios for documented behaviour nothing covered, and round 2 added a
+25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
+a documented event missing on the one code path no scenario exercised). That is
+why the denominator moved and the percentage fell — the new scenarios are
+findings, not regressions.
 
-Two of the eleven failures are deliberate divergences where zcode fails closed
+Two of the nine failures are deliberate divergences where zcode fails closed
 and the reference does not: `pretooluse-exit2-blocks-bash` (a hook declared in a
 project-scope `settings.json` does not run in an untrusted workspace) and
 `mcp-project-config-loads` (a project-scope `.mcp.json`'s servers are not spawned
 in one). Both need a workspace-trust product decision rather than a fix; see the
 0.12.74 section of `CHANGELOG.md`. Do not "fix" either by loosening the check.
 
-The other nine are open gaps, each failing against a reference that passes:
+The other seven are open gaps, each failing against a reference that passes:
 
 | scenario | zcode today |
 | --- | --- |
@@ -97,8 +99,6 @@ The other nine are open gaps, each failing against a reference that passes:
 | `disable-bypass-permissions-mode-refuses-the-mode` | `permissions.disableBypassPermissionsMode` does not stop `--permission-mode bypassPermissions` |
 | `bash-output-max-chars-setting-ignores-the-env-var` | `bashOutputMaxChars` does not outrank `BASH_MAX_OUTPUT_LENGTH` |
 | `bash-maintain-project-working-dir-env-resets-cwd` | `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` is not honoured |
-| `api-retry-event-announces-the-retry` | no `system`/`api_retry` event before a retry |
-| `plugin-dir-missing-path-reported-not-fatal` | no `plugin_errors` in the `system`/`init` event |
 
 ### The ratchet
 

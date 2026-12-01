@@ -14,6 +14,7 @@
     "allowed-tools-flag-permits-bash",
     "api-error-becomes-error-result",
     "api-retry-event-announces-the-retry",
+    "api-retry-event-announces-the-retry-while-streaming",
     "apikeyhelper-command-supplies-the-credential",
     "append-system-prompt-flag",
     "ask-rule-outranks-an-allow-rule-in-an-unattended-run",

@@ -1,0 +1,44 @@
+{
+  "id": "api-retry-event-announces-the-retry-while-streaming",
+  "category": "api-protocol",
+  "title": "The api_retry event is still announced when partial messages are streamed",
+  "doc_url": "https://code.claude.com/docs/en/headless#handle-api-retries",
+  "notes": "Same documented behaviour as api-retry-event-announces-the-retry (\"When an API request fails with a retryable error, Claude Code emits a system/api_retry event before retrying\"), but with --include-partial-messages, which the flag table ties to --output-format stream-json. The sibling scenario leaves the flag off, and that is a materially different code path: the flag is what puts a CLI on its live per-chunk streaming transport, so a CLI whose retry loop only wraps its non-streaming request path announces nothing here while passing the sibling. The stream_event assertion is what pins this run to that path rather than silently re-testing the sibling.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--include-partial-messages"]
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded",
+        "retry_after": "0"
+      },
+      {
+        "type": "assistant",
+        "text": "One short line after the streamed retry.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "stdout_contains", "value": "api_retry"},
+    {"type": "stdout_contains", "value": "\"stream_event\""},
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+    {"type": "json_path", "path": "$.subtype", "equals": "success", "jsonl_line": -1},
+    {"type": "request_count", "min": 2, "max": 4},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

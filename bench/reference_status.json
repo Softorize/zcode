@@ -54,6 +54,10 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "api-retry-event-announces-the-retry-while-streaming": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
     "apikeyhelper-command-supplies-the-credential": {
       "category": "settings-config",
       "status": "pass"

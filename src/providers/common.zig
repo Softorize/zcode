@@ -1589,6 +1589,16 @@ pub fn globalRetryStatusCallback() ?RetryStatusCallback {
 /// retry loops.
 pub const RetryEvent = struct {
     /// 1-based attempt about to be retried, same numbering as the status line.
+    ///
+    /// Numbered per retry LAYER, not per request. zcode retries in two places
+    /// -- each adapter's own non-streaming `send` loop (budget: the adapter's
+    /// `retry_count`) and `agent_history.callWithAdapter`'s turn-level loop,
+    /// which wraps both adapter branches and is the only thing that retries a
+    /// streaming `streamLive` failure (budget: `provider_retry_count`). Each
+    /// counts its own attempts against its own budget, so a request that
+    /// retried in both layers announces `attempt: 1` once per layer. See the
+    /// note at the turn-level `notifyRetryStatus` call for why they are not
+    /// merged into one counter.
     attempt: u32,
     /// Backoff about to be slept, in milliseconds.
     retry_delay_ms: u64,

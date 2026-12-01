@@ -822,6 +822,12 @@ fn callWithAdapter(
                 const delay_ms = retry_after.effectiveDelayMs(headers, clock.nowMillis(), computed_ms);
                 persistent_attempt +%= 1;
                 emitPersistentRetryProgress(current_reporter, persistent_attempt, delay_ms);
+                // Same reason as the normal-mode branch below: this is a real
+                // retryable provider failure being retried, so a stream-json
+                // consumer is owed an `api_retry` event for it. The reporter
+                // line above is the interactive channel and reaches a headless
+                // run's no-op `update`; this is the wire channel.
+                common.notifyRetryStatus(delay_ms, persistent_attempt);
                 // Chunk the wait so ESC stays responsive; a cancel between chunks
                 // surfaces UserCancelled and breaks the loop.
                 try chunkedSleep(delay_ms, current_reporter);
@@ -855,6 +861,31 @@ fn callWithAdapter(
             // lifts this cap in the env-gated unattended retry mode.
             const NORMAL_MODE_MAX_DELAY_MS: u64 = 60 * 1000;
             const delay_ms: u64 = @min(header_delay, NORMAL_MODE_MAX_DELAY_MS);
+            // Announce the retry before sleeping, the same way every adapter's
+            // own `send` retry loop does. This loop wraps BOTH branches of
+            // `callWithAdapterOnce`, and the streaming branch (`streamLive`)
+            // has no retry loop of its own -- so without this call a
+            // `--output-format stream-json --include-partial-messages` run,
+            // whose `chunks_requested` reporter forces exactly that branch,
+            // retried a 529 in complete silence and emitted zero of the
+            // documented `system`/`api_retry` events.
+            //
+            // Two-level attempt numbering, deliberately not unified: `attempt`
+            // here counts this loop's retries against `cfg.provider_retry_count`,
+            // while the adapter's inner loop counts its own against the
+            // adapter's `retry_count`. A request that retries in both layers
+            // therefore announces `attempt: 1` once per layer. Threading a
+            // single counter would mean either a new vtable parameter on
+            // `send`/`stream`/`streamLive` or a process-global sequence whose
+            // reset point (`beginNewRequest`, once per turn) does not line up
+            // with either budget, so the honest report is each layer's own
+            // number beside the budget it is spending.
+            //
+            // The interactive status line is unaffected: `callWithAdapterOnce`
+            // installs and clears the status sink around the adapter call, so
+            // it is null out here and only the retry-EVENT sink (installed for
+            // the whole headless turn) hears this.
+            common.notifyRetryStatus(delay_ms, attempt);
             try chunkedSleep(delay_ms, current_reporter);
             continue;
         };
@@ -2577,8 +2608,10 @@ test "parseElicitationCompleteId extracts elicitationId" {
 // A scripted fake adapter whose send() returns a pre-set list of errors (one
 // per call) and a success after the script is exhausted. Used to drive
 // callWithAdapter through the consecutive-529 -> fallback path without a live
-// provider. The non-interactive path in callWithAdapterOnce calls adapter.send
-// directly, so no streaming machinery is exercised.
+// provider. A plain non-interactive turn takes adapter.send, so most tests here
+// exercise no streaming machinery; `streamLive` is scripted from the same list
+// so a test that supplies a `stream_chunks_requested` reporter can drive the
+// streaming branch with identical failures.
 const FallbackTestAdapter = struct {
     script: []const anyerror,
     call_count: usize = 0,
@@ -2593,6 +2626,7 @@ const FallbackTestAdapter = struct {
         .send = sendImpl,
         .stream = streamImpl,
         .healthcheck = healthcheckImpl,
+        .stream_live = streamLiveImpl,
     };
 
     fn deinitImpl(_: *anyopaque, _: std.mem.Allocator) void {}
@@ -2618,7 +2652,66 @@ const FallbackTestAdapter = struct {
         return allocator.dupe(u8, "");
     }
 
+    /// The STREAMING branch of `callWithAdapterOnce`, scripted from the same
+    /// list as `send` so one test can drive either branch with identical
+    /// failures. No real adapter's `streamLive` has a retry loop, and this one
+    /// has none either -- which is the point: whatever retries a streaming
+    /// failure has to be the turn-level loop in `callWithAdapter`.
+    fn streamLiveImpl(ctx: *anyopaque, allocator: std.mem.Allocator, _: types.ModelRequest, _: ?common.StreamChunkCallback) anyerror![]const u8 {
+        const self: *FallbackTestAdapter = @ptrCast(@alignCast(ctx));
+        const idx = self.call_count;
+        self.call_count += 1;
+        if (idx < self.script.len) return self.script[idx];
+        return allocator.dupe(u8, "ok");
+    }
+
     fn healthcheckImpl(_: *anyopaque, _: std.mem.Allocator) anyerror!void {}
+};
+
+/// Counting sink for the process-wide `api_retry` event seam, so a test can
+/// assert what a stream-json consumer would actually have seen.
+const RetryEventRecorder = struct {
+    var count: usize = 0;
+    var last: common.RetryEvent = .{
+        .attempt = 0,
+        .retry_delay_ms = 0,
+        .error_status = 0,
+        .error_category = "",
+    };
+
+    fn onRetry(_: ?*anyopaque, event: common.RetryEvent) void {
+        count += 1;
+        last = event;
+    }
+
+    fn install() void {
+        count = 0;
+        last = .{ .attempt = 0, .retry_delay_ms = 0, .error_status = 0, .error_category = "" };
+        common.setGlobalRetryEventCallback(.{ .ctx = null, .on_retry = onRetry });
+    }
+
+    fn uninstall() void {
+        common.setGlobalRetryEventCallback(null);
+    }
+};
+
+/// A reporter shaped like the headless `--include-partial-messages` one: its
+/// only job is to set `stream_chunks_requested`, which is what makes a
+/// NON-interactive turn take the streaming provider branch.
+const chunk_requesting_reporter = struct {
+    var ctx_slot: u8 = 0;
+
+    fn update(_: *anyopaque, _: []const u8) void {}
+    fn chunk(_: *anyopaque, _: []const u8) void {}
+
+    fn get() repl.ProgressReporter {
+        return .{
+            .ctx = @ptrCast(&ctx_slot),
+            .update = update,
+            .emit_stream_chunk = chunk,
+            .stream_chunks_requested = true,
+        };
+    }
 };
 
 fn setFallbackModel(alloc: std.mem.Allocator, cfg: *config_mod.Config, value: []const u8) !void {
@@ -3360,6 +3453,76 @@ test "unattended flag parses env-truthy vocabulary" {
     try testing.expect(!env_mod.isTruthy(null));
 }
 
+// bench-r2/headless-stream-events: the documented `system`/`api_retry` event
+// has to announce a retry on the STREAMING branch too, not just inside each
+// adapter's non-streaming `send` loop.
+//
+// A headless `--output-format stream-json --include-partial-messages` run
+// hands `agent_history` a reporter with `stream_chunks_requested` set, and
+// that is precisely what forces `callWithAdapterOnce` down `adapter.streamLive`
+// (see the `chunks_requested` gate there). No adapter's `streamLive` has a
+// retry loop, so the turn-level loop in `callWithAdapter` is the only thing
+// that retries a streaming failure -- and it used to retry in silence. The
+// configuration that asks for the most detailed stream therefore saw ZERO
+// `api_retry` lines for a retried 529, while the plain `print-stream-json`
+// configuration (which takes `send`) saw one.
+test "callWithAdapter: a retried STREAMING turn announces the retry on the api_retry seam" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    // Non-interactive AND `interactive_streaming` off, so the reporter's
+    // `stream_chunks_requested` is the only reason the streaming branch runs.
+    cfg.interactive_streaming = false;
+    cfg.provider_retry_count = 2;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+
+    // beginNewRequest first (it clears the per-attempt status stash), then
+    // plant the status a real 529 response would have left behind for
+    // `error_status` to read.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    common.setLastAttemptErrorStatusForTest(529);
+
+    RetryEventRecorder.install();
+    defer RetryEventRecorder.uninstall();
+
+    var fake = FallbackTestAdapter{ .script = &.{error.ServerOverloaded} };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(
+        alloc,
+        &cfg,
+        "anthropic",
+        "opus",
+        false,
+        chunk_requesting_reporter.get(),
+        &adapter,
+        fallbackTestRequest(),
+        &fb_out,
+        null,
+    );
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+        alloc.free(response.tool_calls_json);
+        response.freeReasoning(alloc);
+    }
+
+    // The streaming branch really ran: one scripted failure, then the success.
+    try testing.expectEqual(@as(usize, 2), fake.call_count);
+    try testing.expectEqualStrings("ok", response.text);
+    // And the retry it performed reached the wire sink exactly once, carrying
+    // the failed attempt's real status rather than a guessed 5xx.
+    try testing.expectEqual(@as(usize, 1), RetryEventRecorder.count);
+    try testing.expectEqual(@as(u32, 1), RetryEventRecorder.last.attempt);
+    try testing.expectEqual(@as(u16, 529), RetryEventRecorder.last.error_status);
+    try testing.expectEqualStrings("overloaded", RetryEventRecorder.last.error_category);
+    try testing.expect(RetryEventRecorder.last.retry_delay_ms > 0);
+}
+
 test "callWithAdapter: persistent mode retries RateLimited past the retry budget" {
     const alloc = testing.allocator;
     var cfg = try config_mod.Config.init(alloc);
@@ -3372,6 +3535,8 @@ test "callWithAdapter: persistent mode retries RateLimited past the retry budget
     installSleepRecorder();
     defer resetSleepRecorder();
     setUnattendedRetryForTest(true);
+    RetryEventRecorder.install();
+    defer RetryEventRecorder.uninstall();
 
     // Five RateLimited responses (well past provider_retry_count) then success.
     var fake = FallbackTestAdapter{ .script = &.{
@@ -3396,6 +3561,11 @@ test "callWithAdapter: persistent mode retries RateLimited past the retry budget
     // At least one sleep chunk was recorded (the loop actually waited between
     // retries rather than busy-spinning).
     try testing.expect(test_recorded_sleeps.items.len > 0);
+    // Each of those five waits was announced on the `api_retry` seam, so an
+    // unattended stream-json run can see the capacity cascade it is riding
+    // out instead of staring at a silent stream.
+    try testing.expectEqual(@as(usize, 5), RetryEventRecorder.count);
+    try testing.expectEqual(@as(u32, 5), RetryEventRecorder.last.attempt);
 }
 
 test "callWithAdapter: persistent mode keeps retrying ServerOverloaded with no fallback configured" {
