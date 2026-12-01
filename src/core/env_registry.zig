@@ -119,6 +119,9 @@ pub const entries = [_]EnvEntry{
     .{ .name = "CLAUDE_CODE_MAX_OUTPUT_TOKENS", .category = .zcode_config, .description = "Ceiling on every request's max_tokens; lowers a caller's cap but never raises it (reserved_output_tokens still sets the main loop's cap, since it also sizes the prompt window), and is itself lowered to 128000 if higher", .sensitive = false },
     .{ .name = "MAX_THINKING_TOKENS", .category = .zcode_config, .description = "Fixed extended-thinking budget (budget_tokens), applied even at the default effort; capped one token below max output tokens and never below 1024, and 0 turns thinking off", .sensitive = false },
     .{ .name = "CLAUDE_CODE_DISABLE_THINKING", .category = .zcode_config, .description = "Truthy: omit the thinking parameter from every request; compatibility option for proxies and gateways that reject it", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_EXTRA_BODY", .category = .zcode_config, .description = "JSON object merged into the top level of each model request body, for a gateway parameter with no flag of its own; a key the CLI computes (system/messages/tools/model/max_tokens/...) is refused, so it can only add a parameter", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_MAX_RETRIES", .category = .zcode_config, .description = "One ceiling on the requests a failing API call may cost: divided across the adapter's own retry loop and the turn-level one where they nest, spent whole on the streaming path where they do not; replaces provider_retry_count when set", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_MAX_TURNS", .category = .zcode_config, .description = "Cap the agentic turns when no --max-turns flag is passed; exceeding it ends the run with the error_max_turns subtype, and the flag wins when both are set", .sensitive = false },
     .{ .name = "ZCODE_DISABLE_INSTRUCTION_FILES", .category = .zcode_config, .description = "Truthy: load no instruction/memory files at all this run (project and user scope, ZCODE.md/CLAUDE.md/AGENTS.md/GEMINI.md and their .local variants, plus the auto-memory taxonomy/MEMORY.md index/recalled entries); a defined-falsy value forces them back on", .sensitive = false },
     .{ .name = "CLAUDE_CODE_DISABLE_CLAUDE_MDS", .category = .zcode_config, .description = "Alias for ZCODE_DISABLE_INSTRUCTION_FILES: set to 1 to keep every CLAUDE.md memory file (user, project and auto memory) out of context", .sensitive = false },
     .{ .name = "CLAUDE_CODE_SUBAGENT_MODEL", .category = .zcode_config, .description = "Default model for subagents that are not assigned one another way (alias such as haiku, or a full model name); a model passed with the Agent call and the agent definition's own model field both outrank it, and 'inherit' is the same as unset", .sensitive = false },
@@ -150,6 +153,8 @@ pub const entries = [_]EnvEntry{
     .{ .name = "ZCODE_CLIENT_KEY_PASSPHRASE", .category = .system, .description = "Passphrase for ZCODE_CLIENT_KEY; travels in curl's 0600 config file so it stays off the command line", .sensitive = true },
     .{ .name = "ZCODE_CUSTOM_HEADERS", .category = .provider_endpoint, .description = "Newline-separated 'Name: Value' headers added to every provider request (gateway routing/tenant attribution)", .sensitive = false },
     .{ .name = "ANTHROPIC_CUSTOM_HEADERS", .category = .provider_endpoint, .description = "Alias for ZCODE_CUSTOM_HEADERS, so a gateway runbook written for the Anthropic env names works verbatim", .sensitive = false },
+    .{ .name = "ZCODE_ANTHROPIC_BETA", .category = .provider_endpoint, .description = "Comma-separated anthropic-beta tokens appended to the header zcode builds, for opting into an API beta it has no native switch for", .sensitive = false },
+    .{ .name = "ANTHROPIC_BETAS", .category = .provider_endpoint, .description = "Alias for ZCODE_ANTHROPIC_BETA (the documented spelling); both are read, and a token listed twice is sent once", .sensitive = false },
     .{ .name = "REDUCE_MOTION", .category = .system, .description = "Any non-empty value disables animations (same effect as ZCODE_REDUCE_MOTION)", .sensitive = false },
     .{ .name = "PATH", .category = .system, .description = "Searched when launching subprocesses (shell tool, MCP servers)", .sensitive = false },
     .{ .name = "PATHEXT", .category = .system, .description = "Windows-only: executable-extension search list used by zcode's PATH-lookup helper", .sensitive = false },
@@ -301,6 +306,11 @@ test "registry documents every ZCODE_* / NO_* / proxy env var the code reads" {
         "API_TARGET_INPUT_TOKENS",
         "ZCODE_DISABLE_INSTRUCTION_FILES",
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+        "CLAUDE_CODE_EXTRA_BODY",
+        "CLAUDE_CODE_MAX_RETRIES",
+        "CLAUDE_CODE_MAX_TURNS",
+        "ZCODE_ANTHROPIC_BETA",
+        "ANTHROPIC_BETAS",
     };
 
     for (expected) |name| {

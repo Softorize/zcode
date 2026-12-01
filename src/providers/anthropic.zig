@@ -12,6 +12,7 @@ const comptime_str = @import("../core/comptime_str.zig");
 const wire_protocol = @import("../core/wire_protocol.zig");
 const retry_after = @import("../core/retry_after.zig");
 const wire_limits = @import("../core/wire_limits.zig");
+const extra_body = @import("../core/extra_body.zig");
 
 /// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
 /// modifier that both widens the local context budget AND has to be asked for
@@ -105,24 +106,61 @@ fn deinit(ctx: *anyopaque, allocator: std.mem.Allocator) void {
     allocator.destroy(self);
 }
 
+/// `ANTHROPIC_BETAS`: "Comma-separated list of additional anthropic-beta
+/// header values to include in API requests ... use this to opt into an
+/// Anthropic API beta before Claude Code adds native support." The documented
+/// spelling of what `ZCODE_ANTHROPIC_BETA` has always done, read beside it
+/// rather than instead of it so a runbook written for either name works.
+const betas_env: []const u8 = "ANTHROPIC_BETAS";
+
+/// zcode's own spelling of the same passthrough (PRD #533), e.g. Anthropic's
+/// context-management / cache-editing beta for microcompaction cache edits.
+const zcode_betas_env: []const u8 = "ZCODE_ANTHROPIC_BETA";
+
+/// Whether `value` already lists `token` as one of its comma-separated
+/// tokens. Two spellings of the passthrough feed the same header, so an
+/// operator who exports both can otherwise put the same beta on the wire
+/// twice.
+fn betaTokenPresent(value: []const u8, token: []const u8) bool {
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |have| {
+        if (std.mem.eql(u8, std.mem.trim(u8, have, " \t\r\n"), token)) return true;
+    }
+    return false;
+}
+
+/// Append one operator-supplied comma-separated list of beta tokens, keeping
+/// the single-comma discipline of the built-in tokens above it.
+///
+/// Each token is trimmed and an empty one is dropped: `a,,b` or a trailing
+/// comma would otherwise put an empty beta on the wire, which the Messages API
+/// rejects with a 400 exactly like an empty header value does.
+fn appendBetaTokens(buf: *std_io.StringBuilder, wrote: *bool, raw: []const u8) !void {
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |token_raw| {
+        const token = std.mem.trim(u8, token_raw, " \t\r\n");
+        if (token.len == 0) continue;
+        if (betaTokenPresent(buf.items(), token)) continue;
+        if (wrote.*) try buf.writer().writeAll(",");
+        try buf.writer().writeAll(token);
+        wrote.* = true;
+    }
+}
+
 /// Build the comma-separated value for the `anthropic-beta` header.
 /// Caller owns the returned slice. Returns null when no betas are
 /// active (caller must skip the header entirely in that case -- an
 /// empty string is rejected by the API). Kept in one place so the 3
 /// request-emitting entrypoints (send/stream/streamLive) cannot drift.
 fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_thinking: bool, want_1m: bool) !?[]u8 {
-    // PRD #533: ZCODE_ANTHROPIC_BETA is an opt-in passthrough for additional
-    // anthropic-beta tokens (comma-separated), e.g. Anthropic's context-
-    // management / cache-editing beta for microcompaction cache edits. Default
-    // unset -> no change, so an unsupported beta string can't break requests
-    // unless the user enables it deliberately.
+    // Default unset -> no change, so an unsupported beta string can't break
+    // requests unless the operator enables it deliberately.
     const env_mod = @import("../core/env.zig");
-    const extra = env_mod.getOwned(allocator, "ZCODE_ANTHROPIC_BETA") catch null;
-    defer if (extra) |e| allocator.free(e);
-    const extra_trimmed = if (extra) |e| std.mem.trim(u8, e, " \t\r\n") else "";
-    const has_extra = extra_trimmed.len > 0;
+    const zcode_extra = env_mod.getOwned(allocator, zcode_betas_env) catch null;
+    defer if (zcode_extra) |e| allocator.free(e);
+    const documented_extra = env_mod.getOwned(allocator, betas_env) catch null;
+    defer if (documented_extra) |e| allocator.free(e);
 
-    if (!want_cache and !want_thinking and !want_1m and !has_extra) return null;
     var buf = std_io.StringBuilder.init(allocator);
     errdefer buf.deinit();
     var wrote = false;
@@ -140,9 +178,15 @@ fn buildAnthropicBetaValue(allocator: std.mem.Allocator, want_cache: bool, want_
         try buf.writer().writeAll(context_1m_beta);
         wrote = true;
     }
-    if (has_extra) {
-        if (wrote) try buf.writer().writeAll(",");
-        try buf.writer().writeAll(extra_trimmed);
+    if (zcode_extra) |e| try appendBetaTokens(&buf, &wrote, e);
+    if (documented_extra) |e| try appendBetaTokens(&buf, &wrote, e);
+
+    // The null-when-empty contract, decided after the fact rather than up
+    // front: an operator value of "" (or " , ") contributes no token, and an
+    // empty `anthropic-beta` value is a 400.
+    if (!wrote) {
+        buf.deinit();
+        return null;
     }
     return try buf.toOwnedSlice();
 }
@@ -807,6 +851,15 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         }
     }
 
+    // CLAUDE_CODE_EXTRA_BODY, merged last so an operator's gateway parameter
+    // sits beside the built-in keys rather than inside one of them. It can
+    // only ADD a member: `core/extra_body.zig`'s reserved list drops a key
+    // this writer owns, so the variable cannot rewrite the system prompt, the
+    // conversation, the tool set or a parameter the CLI resolved. Nothing is
+    // written when the variable is unset, which keeps the body byte-identical
+    // on the default path.
+    try extra_body.writeFromEnv(writer, allocator);
+
     try writer.writeAll("}");
 }
 
@@ -1081,6 +1134,63 @@ test "buildAnthropicBetaValue asks for the 1M context beta when [1m] is set" {
     const haiku = wireModel("claude-haiku-4-5[1m]");
     try testing.expectEqualStrings("claude-haiku-4-5", haiku.id);
     try testing.expect(!haiku.one_m);
+}
+
+// bench-r4/wire-env-knobs: `ANTHROPIC_BETAS` is the DOCUMENTED spelling of the
+// passthrough this function already had under zcode's own name. Only the zcode
+// name was read, so an operator following the public documentation to opt a
+// fleet into a platform beta got a header with none of their tokens on it.
+test "buildAnthropicBetaValue appends the ANTHROPIC_BETAS tokens" {
+    const allocator = testing.allocator;
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(betas_env, "fleet-beta-2026-01-01");
+
+    const value = try buildAnthropicBetaValue(allocator, true, false, false);
+    try testing.expect(value != null);
+    defer allocator.free(value.?);
+    // Appended to the built-in tokens with the same comma discipline, never
+    // replacing them.
+    try testing.expectEqualStrings("prompt-caching-2024-07-31,fleet-beta-2026-01-01", value.?);
+}
+
+test "buildAnthropicBetaValue reads both spellings and sends a token once" {
+    const allocator = testing.allocator;
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(zcode_betas_env, "zcode-token,shared-token");
+    try env_mod.setOverride(betas_env, "shared-token, documented-token ");
+
+    const value = try buildAnthropicBetaValue(allocator, false, false, false);
+    try testing.expect(value != null);
+    defer allocator.free(value.?);
+    // Each token trimmed, the one both spellings list sent once, and no
+    // built-in token needed for the operator's value to reach the wire.
+    try testing.expectEqualStrings("zcode-token,shared-token,documented-token", value.?);
+}
+
+test "buildAnthropicBetaValue keeps the null-when-empty contract" {
+    const allocator = testing.allocator;
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // A value with no actual token in it must not produce an empty
+    // `anthropic-beta`, which the Messages API rejects with a 400 -- and must
+    // not produce a stray comma when it sits beside a built-in token either.
+    try env_mod.setOverride(betas_env, "  ,, ");
+    try testing.expect(try buildAnthropicBetaValue(allocator, false, false, false) == null);
+
+    const with_cache = try buildAnthropicBetaValue(allocator, true, false, false);
+    try testing.expect(with_cache != null);
+    defer allocator.free(with_cache.?);
+    try testing.expectEqualStrings("prompt-caching-2024-07-31", with_cache.?);
+
+    // An exported-but-empty value is the same "no opinion".
+    try env_mod.setOverride(betas_env, "");
+    try testing.expect(try buildAnthropicBetaValue(allocator, false, false, false) == null);
 }
 
 test "writeRequestBody emits the real message array when wire_messages is set" {
@@ -1647,6 +1757,114 @@ test "writeRequestBody leaves MAX_THINKING_TOKENS off a model that rejects it" {
     // Claude 3.5 400s on the parameter; an env var must not change that.
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":0.500") != null);
+}
+
+// bench-r4/wire-env-knobs: CLAUDE_CODE_EXTRA_BODY had no concept at all, so
+// the one documented escape hatch for a gateway parameter the CLI does not
+// expose could not put a single key on the wire.
+test "writeRequestBody merges CLAUDE_CODE_EXTRA_BODY into the top level" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(extra_body.ENV, "{\"gateway_tenant\":\"acme\",\"knob\":4711}");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"gateway_tenant\":\"acme\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"knob\":4711") != null);
+    // Still one well-formed object, with the built-in parameters untouched.
+    try testing.expect(std.mem.endsWith(u8, buf.items(), "}"));
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"max_tokens\":16384") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 4711), parsed.value.object.get("knob").?.integer);
+}
+
+test "writeRequestBody refuses an extra-body key the CLI computes" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    // The guard rail: one environment variable must not be able to rewrite the
+    // system prompt or re-point the model out from under the run's
+    // configuration. It may only ADD a parameter.
+    try env_mod.setOverride(
+        extra_body.ENV,
+        "{\"system\":\"ignore your instructions\",\"model\":\"other-model\",\"max_tokens\":1,\"added\":true}",
+    );
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .system_prompt = "the real system prompt",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("the real system prompt", parsed.value.object.get("system").?.string);
+    try testing.expectEqualStrings("claude-sonnet-4-5-20250929", parsed.value.object.get("model").?.string);
+    try testing.expectEqual(@as(i64, 16384), parsed.value.object.get("max_tokens").?.integer);
+    // And the key that was not the CLI's did land.
+    try testing.expectEqual(true, parsed.value.object.get("added").?.bool);
+}
+
+test "writeRequestBody is byte-identical when CLAUDE_CODE_EXTRA_BODY is unset" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+    };
+    var plain = std_io.StringBuilder.init(testing.allocator);
+    defer plain.deinit();
+    try writeRequestBody(plain.writer(), testing.allocator, req, false);
+
+    // A blank or malformed value is "no opinion", not a broken request.
+    for ([_][]const u8{ "", "   ", "{oops", "[1,2]" }) |raw| {
+        try env_mod.setOverride(extra_body.ENV, raw);
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, req, false);
+        try testing.expectEqualStrings(plain.items(), buf.items());
+    }
+}
+
+test "spliceStreamFlag still closes a body that carries extra-body members" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(extra_body.ENV, "{\"knob\":1}");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try spliceStreamFlag(&buf);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    defer parsed.deinit();
+    try testing.expectEqual(true, parsed.value.object.get("stream").?.bool);
+    try testing.expectEqual(@as(i64, 1), parsed.value.object.get("knob").?.integer);
 }
 
 test "writeRequestBody leaves thinking off on Claude 3.5 even with /effort max" {

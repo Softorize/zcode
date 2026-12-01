@@ -7,6 +7,7 @@ const retry_after = @import("core/retry_after.zig");
 const backoff = @import("core/backoff.zig");
 const fallback_model = @import("core/fallback_model.zig");
 const wire_limits = @import("core/wire_limits.zig");
+const env_budgets = @import("core/env_budgets.zig");
 const reactive_compaction = @import("core/reactive_compaction.zig");
 const max_tokens_overflow = @import("core/max_tokens_overflow.zig");
 const env_mod = @import("core/env.zig");
@@ -652,6 +653,23 @@ fn callWithAdapter(
     reactive_applied_out: ?*bool,
 ) !types.ModelResponse {
     _ = active_provider;
+
+    // This loop's retry budgets, per error class. Unpinned, each layer gets
+    // `cfg.provider_retry_count` (and the overload class its escalated
+    // budget) exactly as before; once an operator exports
+    // CLAUDE_CODE_MAX_RETRIES, their number is ONE budget that must not be
+    // spent twice over by the two nested layers -- see core/env_budgets.zig.
+    // `providerAdapterOverrides` feeds the adapter's share to the adapter's
+    // own `send` loop from the same module.
+    //
+    // Which budget this loop gets depends on whether its attempt nests that
+    // adapter loop, and `callWithAdapterOnce` picks its branch from
+    // `interactive` / `cfg` / `current_reporter` -- all fixed for this turn,
+    // so the shape is decided once here from the same predicate it uses.
+    const call_shape: env_budgets.CallShape =
+        if (streamingBranchSelected(interactive, cfg, current_reporter)) .streaming else .nested;
+    const turn_budget = env_budgets.turnBudget(cfg.provider_retry_count, call_shape);
+
     var attempt: u8 = 0;
     // Run of consecutive overload (529/503 -> ServerOverloaded) errors. Reset to
     // 0 on any non-overload error class or a success. The reference counts 529s
@@ -868,20 +886,27 @@ fn callWithAdapter(
             const retriable = retry_header orelse isRetriableProviderError(err);
             if (!retriable) return err;
 
-            // Overload (529 / 503) retries are this loop's alone: the provider
-            // adapter hands the first one straight up so the
-            // consecutive-overload run above can arm the configured fallback
-            // swap. Arming that swap must not cost the DEFAULT configuration
-            // -- which has no fallback_model at all -- the resilience it had,
-            // so this layer carries the budget AND the schedule the two nested
-            // layers spent between them (backoff.overloadRetryBudget, and the
-            // adapter's own exponential 100ms->30s). Falling through to the
+            // Overload (529 / 503) retries are this loop's alone on the
+            // Anthropic path: that adapter hands the first one straight up so
+            // the consecutive-overload run above can arm the configured
+            // fallback swap. Arming that swap must not cost the DEFAULT
+            // configuration -- which has no fallback_model at all -- the
+            // resilience it had, so this layer carries the budget AND the
+            // schedule the two nested layers spent between them
+            // (backoff.overloadRetryBudget, and the adapter's own exponential
+            // 100ms->30s). Falling through to the
             // generic path below would instead have ridden out a capacity
             // burst on `attempt * 300` linear waits bounded by
             // provider_retry_count: 3 attempts and under a second of waiting.
+            // That escalation is the DEFAULT configuration's, which has no
+            // operator opinion to respect; `env_budgets.turnBudget` hands the
+            // class over to CLAUDE_CODE_MAX_RETRIES once one is pinned -- and
+            // hands it the pin factorised, because only ANTHROPIC's adapter
+            // surfaces the first overload: every other adapter's `send` loop
+            // retries `error.ServerOverloaded` itself, so on the nested branch
+            // this budget multiplies with the adapter's.
             if (err == error.ServerOverloaded) {
-                const overload_budget = backoff.overloadRetryBudget(cfg.provider_retry_count);
-                if (overload_retries >= overload_budget) return err;
+                if (overload_retries >= turn_budget.overload) return err;
                 const headers = common.lastResponseHeaders();
                 const computed_ms = backoff.delayMs(
                     overload_retries,
@@ -901,7 +926,7 @@ fn callWithAdapter(
                 continue;
             }
 
-            if (attempt >= cfg.provider_retry_count) return err;
+            if (attempt >= turn_budget.generic) return err;
 
             attempt += 1;
             // Honor a provider-supplied wait when present (the `retry-after`
@@ -927,10 +952,14 @@ fn callWithAdapter(
             // documented `system`/`api_retry` events.
             //
             // Two-level attempt numbering, deliberately not unified: `attempt`
-            // here counts this loop's retries against `cfg.provider_retry_count`,
+            // here counts this loop's retries against `turn_budget.generic`,
             // while the adapter's inner loop counts its own against the
-            // adapter's `retry_count`. A request that retries in both layers
-            // therefore announces `attempt: 1` once per layer. Threading a
+            // adapter's `retry_count` (the adapter's share of the same
+            // operator budget, which is why this loop only gets a factor of
+            // it on the nested branch). A request that
+            // retries in both layers therefore announces `attempt: 1` once per
+            // layer -- the BUDGET is one number when an operator pins it, the
+            // reported attempt counters still are not. Threading a
             // single counter would mean either a new vtable parameter on
             // `send`/`stream`/`streamLive` or a process-global sequence whose
             // reset point (`beginNewRequest`, once per turn) does not line up
@@ -1153,6 +1182,34 @@ fn debugLlmLog(allocator: std.mem.Allocator, provider: []const u8, request: type
     _ = log.writeStreamingAll(rt.io, record) catch {};
 }
 
+/// Whether this turn's request will go out through the adapter's STREAMING
+/// entrypoint (`streamLive`) rather than `send`.
+///
+/// Read twice, which is why it is a function: `callWithAdapterOnce` branches
+/// on it, and `callWithAdapter` sizes its retry budget by it -- the two
+/// branches do not have the same retry layers under them, so a budget sized by
+/// a stale copy of this predicate would be the wrong number. Every input is
+/// fixed for the whole turn, so both reads agree.
+///
+/// cli-headless-07: a headless `--include-partial-messages` run supplies a
+/// reporter that explicitly asks for the provider's per-chunk deltas
+/// (`stream_chunks_requested`); without honoring it the flag could never emit a
+/// single real `stream_event`, because a non-interactive turn always took
+/// `adapter.send`. Keyed on the explicit request, NOT on the mere presence of
+/// `emit_stream_chunk`, so an interactive session that turned
+/// `interactive_streaming` off still gets the non-streaming path.
+fn streamingBranchSelected(
+    interactive: bool,
+    cfg: *const config_mod.Config,
+    current_reporter: ?repl.ProgressReporter,
+) bool {
+    const chunks_requested = if (current_reporter) |r|
+        r.stream_chunks_requested and r.emit_stream_chunk != null
+    else
+        false;
+    return (interactive and cfg.interactive_streaming) or chunks_requested;
+}
+
 fn callWithAdapterOnce(
     allocator: std.mem.Allocator,
     cfg: *const config_mod.Config,
@@ -1175,18 +1232,7 @@ fn callWithAdapterOnce(
     }
     defer if (current_reporter != null) common.setGlobalRetryStatusCallback(null);
 
-    // cli-headless-07: a headless `--include-partial-messages` run supplies a
-    // reporter that explicitly asks for the provider's per-chunk deltas
-    // (`stream_chunks_requested`); without honoring it here the flag could
-    // never emit a single real `stream_event`, because a non-interactive turn
-    // always took `adapter.send`. Keyed on the explicit request, NOT on the
-    // mere presence of `emit_stream_chunk`, so an interactive session that
-    // turned `interactive_streaming` off still gets the non-streaming path.
-    const chunks_requested = if (current_reporter) |r|
-        r.stream_chunks_requested and r.emit_stream_chunk != null
-    else
-        false;
-    if ((!interactive or !cfg.interactive_streaming) and !chunks_requested) {
+    if (!streamingBranchSelected(interactive, cfg, current_reporter)) {
         const response = try adapter.send(allocator, request);
         debugLlmLog(allocator, adapter.name, request, &response);
         return response;
@@ -1400,7 +1446,20 @@ pub fn providerAdapterOverrides(cfg: *const config_mod.Config, provider_name: []
         .api_key = api_key,
         .base_url = base_url,
         .timeout_ms = cfg.provider_timeout_ms,
-        .retry_count = cfg.provider_retry_count,
+        // The inner half of the retry budget. Unpinned this is
+        // `cfg.provider_retry_count`; with CLAUDE_CODE_MAX_RETRIES set it is
+        // the adapter's share of the operator's single budget, so the
+        // adapter's own `send` loop and `callWithAdapter`'s turn-level loop
+        // cannot multiply it between them -- on either error class, including
+        // the 529/503 one every adapter but Anthropic's also retries here
+        // (`env_budgets.effectiveTurnBudget`). The share is shape-independent
+        // because the adapter is built once per session, before any one call's
+        // branch is known, and is only ever SPENT on the non-streaming branch.
+        // Every adapter is created through
+        // this one function, so the knob is CLI-wide rather than
+        // Anthropic-only -- unlike the body knobs in core/wire_limits.zig, it
+        // names a count of requests, not a parameter only one provider writes.
+        .retry_count = env_budgets.retrySplit(cfg.provider_retry_count).adapter,
     };
 }
 
@@ -2768,6 +2827,13 @@ const chunk_requesting_reporter = struct {
             .stream_chunks_requested = true,
         };
     }
+
+    /// The same reporter WITHOUT the chunk request: a plain headless progress
+    /// sink, which must not pull a non-interactive turn onto the streaming
+    /// branch.
+    fn getWithoutChunks() repl.ProgressReporter {
+        return .{ .ctx = @ptrCast(&ctx_slot), .update = update };
+    }
 };
 
 fn setFallbackModel(alloc: std.mem.Allocator, cfg: *config_mod.Config, value: []const u8) !void {
@@ -3815,6 +3881,270 @@ test "callWithAdapter: persistent mode keeps retrying ServerOverloaded with no f
     try testing.expect(fb_out == null); // no swap: none configured
     try testing.expectEqualStrings("ok", response.text);
     try testing.expectEqual(@as(usize, 5), fake.call_count); // 4 failures + 1 success
+}
+
+// bench-r4/wire-env-knobs: CLAUDE_CODE_MAX_RETRIES has to be ONE effective
+// budget, not one per layer. zcode retries a request in two nested places, so
+// a knob read into both of them is spent twice over: against an endpoint that
+// never recovers, `=1` still cost four requests (and the default cost nine
+// before the adapter's circuit breaker cut it off at five).
+test "callWithAdapter: CLAUDE_CODE_MAX_RETRIES bounds the turn-level retries" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    // A configured budget the pin has to override, not add to.
+    cfg.provider_retry_count = 5;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(env_budgets.MAX_RETRIES_ENV, "1");
+
+    // This fake has no retry loop of its own, so `call_count` is exactly the
+    // turn-level layer's attempts.
+    var fake = FallbackTestAdapter{ .script = &.{
+        error.HttpTransport,
+        error.HttpTransport,
+        error.HttpTransport,
+        error.HttpTransport,
+    } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    try testing.expectError(error.HttpTransport, result);
+    // One retry means two attempts, whatever provider_retry_count says.
+    try testing.expectEqual(@as(usize, 2), fake.call_count);
+}
+
+test "callWithAdapter: an unpinned run keeps the configured per-layer budget" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    cfg.provider_retry_count = 2;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var fake = FallbackTestAdapter{ .script = &.{
+        error.HttpTransport,
+        error.HttpTransport,
+        error.HttpTransport,
+        error.HttpTransport,
+    } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    try testing.expectError(error.HttpTransport, result);
+    // provider_retry_count 2 -> 3 attempts at this layer, as before.
+    try testing.expectEqual(@as(usize, 3), fake.call_count);
+}
+
+test "providerAdapterOverrides hands the adapter its share of the pinned budget" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.provider_retry_count = 2;
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    // Unpinned: the configured value reaches the adapter untouched.
+    try testing.expectEqual(@as(u8, 2), providerAdapterOverrides(&cfg, "anthropic", false).retry_count);
+
+    // Pinned at 1: the whole budget goes to the turn-level layer, so the
+    // adapter's own loop gets none of it and the two cannot multiply.
+    try env_mod.setOverride(env_budgets.MAX_RETRIES_ENV, "1");
+    try testing.expectEqual(@as(u8, 0), providerAdapterOverrides(&cfg, "anthropic", false).retry_count);
+
+    // Pinned large enough to split: both layers retry again.
+    try env_mod.setOverride(env_budgets.MAX_RETRIES_ENV, "3");
+    try testing.expectEqual(@as(u8, 1), providerAdapterOverrides(&cfg, "anthropic", false).retry_count);
+}
+
+test "callWithAdapter: the escalated overload budget survives an unpinned run" {
+    // The 529 path has its own, deliberately larger budget
+    // (backoff.overloadRetryBudget) because the turn-level loop is the only
+    // layer retrying overloads. Reading CLAUDE_CODE_MAX_RETRIES must not have
+    // quietly taken that away from a default configuration.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    cfg.provider_retry_count = 1;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // overloadRetryBudget(1) == 3 retries, so three failures then success.
+    var fake = FallbackTestAdapter{ .script = &.{
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+    } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expectEqualStrings("ok", response.text);
+    try testing.expectEqual(@as(usize, 4), fake.call_count);
+}
+
+test "callWithAdapter: a pinned budget bounds overload retries too" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    cfg.provider_retry_count = 5;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(env_budgets.MAX_RETRIES_ENV, "1");
+
+    var fake = FallbackTestAdapter{ .script = &.{
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+    } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    try testing.expectError(error.ServerOverloaded, result);
+    try testing.expectEqual(@as(usize, 2), fake.call_count);
+}
+
+// The pin is a CEILING on the 529/503 class for every provider, not just
+// Anthropic's. `providers/anthropic.zig` surfaces the first overload, but
+// `providers/common.zig`'s `shouldRetryHttpError` lists
+// `error.ServerOverloaded` as retriable, so openai / azure / gemini / groq /
+// deepseek / local / openrouter all retry overloads inside their own `send`
+// loop first. Handing this loop the whole pin while
+// `providerAdapterOverrides` handed the adapter its own share let the two
+// multiply again on exactly the class the knob claims to bound: pinned at 10,
+// the adapter's 3 attempts inside 11 overload attempts was up to 33 requests
+// for one turn -- 32 retries against a declared ceiling of 10, failing open.
+test "callWithAdapter: a pin bounds the overload class the nesting layer also retries" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    cfg.provider_retry_count = 5;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(env_budgets.MAX_RETRIES_ENV, "10");
+    // Clear any header stash a previous test left behind: a lingering
+    // `x-should-retry` would decide this loop's retries instead of the budget.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+
+    // Ten scripted overloads: far more than the pin allows, so the budget is
+    // what ends the loop rather than the script running out.
+    const overloads: [10]anyerror = @splat(error.ServerOverloaded);
+    var fake = FallbackTestAdapter{ .script = &overloads };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    try testing.expectError(error.ServerOverloaded, result);
+    // This is the non-streaming branch, so the adapter's own loop nests inside
+    // each of these attempts: 3 here times the 3 the adapter is given below is
+    // 9 requests, inside the 11 the operator allowed.
+    try testing.expectEqual(@as(usize, 3), fake.call_count);
+    try testing.expectEqual(@as(u8, 2), providerAdapterOverrides(&cfg, "anthropic", false).retry_count);
+}
+
+// ...and it is a ceiling the STREAMING branch must actually reach, which is
+// the branch the larger factor existed for. `streamLive` has no retry loop of
+// its own (no in-tree adapter's does), so this loop is the only layer and
+// nothing multiplies under it -- yet it was handed the factorised share, so a
+// `--output-format stream-json --include-partial-messages` run pinned at the
+// documented default of 10 got a budget of 2: byte-identical to the unpinned
+// `provider_retry_count`, i.e. no change at all for the operator who raised
+// the knob to survive a rough patch.
+test "callWithAdapter: a pinned budget reaches the streaming branch in full" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    // Non-interactive AND `interactive_streaming` off, so the reporter's
+    // `stream_chunks_requested` is the only reason the streaming branch runs.
+    cfg.interactive_streaming = false;
+    cfg.provider_retry_count = 2;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(env_budgets.MAX_RETRIES_ENV, "10");
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+
+    // Exactly the pinned number of failures, so the eleventh attempt is the
+    // one that must still be allowed to happen.
+    const transport_failures: [10]anyerror = @splat(error.HttpTransport);
+    var fake = FallbackTestAdapter{ .script = &transport_failures };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(
+        alloc,
+        &cfg,
+        "anthropic",
+        "opus",
+        false,
+        chunk_requesting_reporter.get(),
+        &adapter,
+        fallbackTestRequest(),
+        &fb_out,
+        null,
+    );
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+        alloc.free(response.tool_calls_json);
+        response.freeReasoning(alloc);
+    }
+
+    // Ten retries spent, the eleventh attempt succeeded: the operator's whole
+    // number, not its square root.
+    try testing.expectEqual(@as(usize, 11), fake.call_count);
+    try testing.expectEqualStrings("ok", response.text);
+}
+
+test "streamingBranchSelected agrees with the branch callWithAdapterOnce takes" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+
+    // A headless turn with no reporter never streams, whatever the config says.
+    cfg.interactive_streaming = true;
+    try testing.expect(!streamingBranchSelected(false, &cfg, null));
+    // An interactive turn streams unless the session opted out.
+    try testing.expect(streamingBranchSelected(true, &cfg, null));
+    cfg.interactive_streaming = false;
+    try testing.expect(!streamingBranchSelected(true, &cfg, null));
+    // `--include-partial-messages` forces the streaming branch on a headless
+    // turn even with `interactive_streaming` off -- the case that makes the
+    // turn-level loop the only retry layer.
+    try testing.expect(streamingBranchSelected(false, &cfg, chunk_requesting_reporter.get()));
+    // A reporter that did NOT ask for chunks does not force it.
+    try testing.expect(!streamingBranchSelected(false, &cfg, chunk_requesting_reporter.getWithoutChunks()));
 }
 
 test "callWithAdapter: a cancel between chunks breaks the persistent retry loop" {
