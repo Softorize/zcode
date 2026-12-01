@@ -839,6 +839,7 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
     // bare", so `ZCODE_SIMPLE=0` still turns the mode back off for a child.
     cfg.bare = cfg.bare or opts.bare or @import("core/bare_mode.zig").enabled();
     cfg.brief = cfg.brief or opts.brief;
+    cfg.restricted = cfg.restricted or opts.restricted;
 }
 
 /// Make the settings `env` block visible to zcode's OWN process, not just to

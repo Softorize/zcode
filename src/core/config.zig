@@ -502,6 +502,15 @@ pub const Config = struct {
     /// tool used to be named `Brief`; a naming collision this flag's own
     /// help text could be mistaken for, hence the callout).
     brief: bool,
+    /// `--restricted`: "Restricted mode for evaluation harnesses: removes
+    /// WebFetch and built-in tools that run commands or code"
+    /// (cli-reference). A REMOVAL switch, not a permission mode -- the tools
+    /// never reach the request, so there is nothing for the model to be
+    /// refused for calling. Documented escape hatch: naming a removed tool
+    /// in `--tools` keeps it. See `agent_tools.ToolRemoval` for the set and
+    /// `agent_tools.RESTRICTED_REMOVED_TOOL_NAMES` for why each name is on
+    /// (or off) the list.
+    restricted: bool,
 
     /// Settings-sourced environment variables from a `[env]` table in any
     /// config layer (settings-02). Applied to spawned tools (shell, grep)
@@ -654,6 +663,7 @@ pub const Config = struct {
             .safe_mode = false,
             .bare = false,
             .brief = false,
+            .restricted = false,
             .settings_env = std.array_list.Managed(EnvPair).init(allocator),
         };
     }

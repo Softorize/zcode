@@ -2682,6 +2682,23 @@ pub const AgentRuntime = struct {
                         tool_schemas = filtered;
                     }
 
+                    // bench-r3: the switches that REMOVE a tool from the
+                    // request -- a bare `permissions.deny` entry (tool
+                    // position may be a glob), `CLAUDE_CODE_DISABLE_WEB_FETCH`
+                    // and `--restricted`. A separate pass from the flag one
+                    // above because it reads the settings rule store and the
+                    // environment, and because it has to run even when no
+                    // tool flag was passed. See `agent_tools.ToolRemoval`.
+                    {
+                        const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
+                        if (removal.any()) {
+                            const filtered = try agent_tools.filterByToolRemoval(self.allocator, tool_schemas, removal);
+                            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
+                            owned_tool_schemas = filtered;
+                            tool_schemas = filtered;
+                        }
+                    }
+
                     // A run with an active response schema (`--json-schema`)
                     // REQUIRES one StructuredOutput call, so the tool is
                     // advertised eagerly instead of sitting in the deferred
@@ -8236,6 +8253,19 @@ pub const AgentRuntime = struct {
             if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
             owned_tool_schemas = filtered;
             tool_schemas = filtered;
+        }
+
+        // bench-r3: and the same removal pass a real turn applies, so the
+        // oracle reports the tool set a turn would actually advertise under
+        // a bare deny rule / `CLAUDE_CODE_DISABLE_WEB_FETCH` / `--restricted`.
+        {
+            const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
+            if (removal.any()) {
+                const filtered = try agent_tools.filterByToolRemoval(self.allocator, tool_schemas, removal);
+                if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
+                owned_tool_schemas = filtered;
+                tool_schemas = filtered;
+            }
         }
 
         const working_context = try self.buildWorkingContext(user_turn, .{

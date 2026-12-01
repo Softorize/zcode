@@ -18,6 +18,7 @@ const hooks_mod = @import("core/hooks.zig");
 const security_mod = @import("core/security.zig");
 const agents_mod = @import("core/agents.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
+const env_mod = @import("core/env.zig");
 const bash_segment_permission = @import("core/bash_segment_permission.zig");
 const command_prefix = @import("core/command_prefix.zig");
 const destructive_warning = @import("core/destructive_warning.zig");
@@ -609,6 +610,177 @@ pub fn isToolBlockedByCliFlags(cfg: *const @import("core/config.zig").Config, to
     return false;
 }
 
+/// Env switch: "Set to 1 to turn off the WebFetch tool. The WebSearch tool
+/// stays available." (env-vars reference). A FLEET-level switch -- an admin
+/// pushes it through MDM or bakes it into a container image -- so it has to
+/// remove the tool, not merely refuse each fetch.
+pub const DISABLE_WEB_FETCH_ENV = "CLAUDE_CODE_DISABLE_WEB_FETCH";
+
+/// Is `tool_name` the WebFetch tool, under either name dispatch answers to
+/// (`tool_dispatch.zig`'s `{ "WebFetch", "web_fetch" }` entry)?
+fn isWebFetchToolName(tool_name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(tool_name, "WebFetch") or
+        std.ascii.eqlIgnoreCase(tool_name, "web_fetch");
+}
+
+/// `--restricted` ("Restricted mode for evaluation harnesses: removes
+/// WebFetch and built-in tools that run commands or code", cli-reference):
+/// the built-in tools whose OWN JOB is to execute a command or a block of
+/// code the model supplied, plus WebFetch, which the flag names outright.
+///
+/// Every dispatch alias each tool answers to is listed (see
+/// `tool_dispatch.zig`'s handler table), because this same predicate closes
+/// the dispatch gate as well as the advertised set -- a harness that removed
+/// `Bash` but still ran `shell` would not be restricted at all. Aliases that
+/// differ from a listed name only by case are already covered by the
+/// case-insensitive compare and are left out.
+///
+/// Deliberately NOT here: the tools that shell out to a FIXED command of
+/// zcode's own choosing rather than one the model wrote (`GitCommit`,
+/// `git_apply`, `GitDiff`, `GitLog`, `OpenPR`, `EnterWorktree`), the file
+/// tools, and `Agent` -- a subagent inherits this same `Config`, so its own
+/// dispatch gate refuses the shell for exactly the same reason.
+const RESTRICTED_REMOVED_TOOL_NAMES = [_][]const u8{
+    // Named outright by the flag's documentation.
+    "WebFetch",
+    "web_fetch",
+    // The shell itself.
+    "Bash",
+    "shell",
+    // "Run a shell command that streams events."
+    "Monitor",
+    // "Execute a batch of primitive tool calls (Read/Write/Edit/Glob/Grep/
+    // Bash) in one round-trip" -- a shell by another name.
+    "REPL",
+    // Runs the project's test command.
+    "RunTests",
+    "run_tests",
+    // Runs a task's `command` as a background process.
+    "TaskRun",
+    "task_run",
+};
+
+/// Does `--restricted` remove `tool_name`? Name-only; the `--tools` escape
+/// hatch is applied by the caller (`ToolRemoval.removes`).
+pub fn isRestrictedModeRemovedToolName(tool_name: []const u8) bool {
+    for (RESTRICTED_REMOVED_TOOL_NAMES) |name| {
+        if (std.ascii.eqlIgnoreCase(name, tool_name)) return true;
+    }
+    return false;
+}
+
+/// Does a BARE `deny` rule in `rules` remove `tool_name` from the advertised
+/// set? ("A tool matched by a bare-name glob deny rule is removed from
+/// Claude's context", permissions reference.)
+///
+/// Only the bare form removes. A SCOPED entry -- `WebFetch(domain:*)`,
+/// `Bash(rm:*)`, even `*(rm:*)` -- stays a rule about one CALL SHAPE and must
+/// leave the tool advertised so the model can still make the calls the rule
+/// does not cover; that half is pinned by the
+/// `webfetch-domain-deny-keeps-tool` parity scenario and by
+/// `isToolBlockedByCliFlags`'s identical `toolListHasBareName` reasoning for
+/// `--disallowedTools`.
+///
+/// The tool position is a glob (`permission_rules.globMatch`), so `mcp__*`
+/// removes every MCP tool across every server -- including servers the admin
+/// who wrote the rule has never heard of -- and `*` removes everything.
+pub fn denyRulesRemoveTool(
+    rules: *const permission_rules_mod.Store,
+    cwd: []const u8,
+    tool_name: []const u8,
+) bool {
+    for (rules.rules.items) |*rule| {
+        if (rule.action != .deny) continue;
+        if (rule.args_contains.len > 0) continue;
+        switch (rule.scope) {
+            .global => {},
+            .workspace => |root| if (!permission_rules_mod.pathWithin(cwd, root)) continue,
+        }
+        // Case-insensitive to match `toolListHasBareName`, the sibling
+        // bare-name test the flag path uses, so one spelling of a tool name
+        // does not mean two different things in two rule sources.
+        if (permission_rules_mod.globMatchCase(rule.tool, tool_name, true)) return true;
+    }
+    return false;
+}
+
+/// The four documented switches that REMOVE a tool from the request's tool
+/// set, rather than letting the call through to be refused at dispatch:
+///
+///   1. a BARE `permissions.deny` entry (tool position may be a glob),
+///   2. `CLAUDE_CODE_DISABLE_WEB_FETCH`,
+///   3. `--restricted`,
+///   4. `--disallowedTools` (already handled by `isToolBlockedByCliFlags`;
+///      its rules land in the same store, so (1) covers it a second time).
+///
+/// Resolved once per turn so the env read and the "is there anything to do at
+/// all" scan do not repeat per schema. `rules`/`cwd` are optional: a caller
+/// with no rule store in hand (a unit test, a surface that has not loaded
+/// settings) still gets (2) and (3).
+pub const ToolRemoval = struct {
+    cfg: *const @import("core/config.zig").Config,
+    rules: ?*const permission_rules_mod.Store = null,
+    cwd: []const u8 = "",
+    /// `CLAUDE_CODE_DISABLE_WEB_FETCH` truthy, read once.
+    disable_web_fetch: bool = false,
+    /// Is there at least one bare `deny` rule in `rules`? Scanned once so
+    /// `any()` is O(rules) per turn rather than O(rules x schemas).
+    has_bare_deny_rule: bool = false,
+
+    pub fn resolve(
+        cfg: *const @import("core/config.zig").Config,
+        rules: ?*const permission_rules_mod.Store,
+        cwd: []const u8,
+    ) ToolRemoval {
+        var bare_deny = false;
+        if (rules) |store| {
+            for (store.rules.items) |*rule| {
+                if (rule.action == .deny and rule.args_contains.len == 0) {
+                    bare_deny = true;
+                    break;
+                }
+            }
+        }
+        return .{
+            .cfg = cfg,
+            .rules = rules,
+            .cwd = cwd,
+            .disable_web_fetch = env_mod.isEnvTruthy(DISABLE_WEB_FETCH_ENV),
+            .has_bare_deny_rule = bare_deny,
+        };
+    }
+
+    /// Can this removal pass drop anything at all? Lets a caller skip the
+    /// filter (and its allocation) entirely in the common case.
+    pub fn any(self: ToolRemoval) bool {
+        return self.disable_web_fetch or self.cfg.restricted or self.has_bare_deny_rule;
+    }
+
+    pub fn removes(self: ToolRemoval, tool_name: []const u8) bool {
+        if (self.disable_web_fetch and isWebFetchToolName(tool_name)) return true;
+        if (self.cfg.restricted and
+            isRestrictedModeRemovedToolName(tool_name) and
+            !self.namedInToolsFlag(tool_name)) return true;
+        if (self.has_bare_deny_rule) {
+            if (self.rules) |store| {
+                if (denyRulesRemoveTool(store, self.cwd, tool_name)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// `--restricted`'s documented escape hatch: "To keep a removed tool,
+    /// name it individually in `--tools`." Scoped to `--restricted` on
+    /// purpose -- a `permissions.deny` entry and
+    /// `CLAUDE_CODE_DISABLE_WEB_FETCH` are not overridable this way, and both
+    /// parity scenarios that pin them pass a `--tools` list naming the tool
+    /// they expect to be gone.
+    fn namedInToolsFlag(self: ToolRemoval, tool_name: []const u8) bool {
+        if (!self.cfg.tools_flag_set) return false;
+        return toolNameListContains(self.cfg.tools_allowlist, tool_name);
+    }
+};
+
 /// mcp-ide-02: the deny-shaped half of `isToolBlockedByCliFlags` --
 /// `--disallowedTools` only. A second name for the same call (the canonical
 /// `mcp__server__tool` behind an `mcp_invoke` wrapper) must be able to be
@@ -709,6 +881,62 @@ pub fn filterByCliToolFlags(
             .description = dup_description,
             .json_schema = dup_schema,
             .usage_hint = dup_hint,
+        });
+    }
+
+    return out.toOwnedSlice();
+}
+
+/// The removal pass that runs alongside `filterByCliToolFlags`: drop every
+/// schema one of the documented REMOVE switches takes out (see
+/// `ToolRemoval`). Separate from the flag pass because its inputs are
+/// different -- the settings rule store and the process environment, not just
+/// `cfg`'s flag carriers -- and because it must run even when no tool flag
+/// was passed at all.
+///
+/// Guard the call with `removal.any()` to skip the allocation when nothing
+/// applies.
+pub fn filterByToolRemoval(
+    allocator: std.mem.Allocator,
+    schemas: []const types.ToolSchema,
+    removal: ToolRemoval,
+) ![]types.ToolSchema {
+    var out = std.array_list.Managed(types.ToolSchema).init(allocator);
+    errdefer {
+        for (out.items) |schema| {
+            allocator.free(schema.name);
+            allocator.free(schema.description);
+            allocator.free(schema.json_schema);
+            if (schema.usage_hint.len > 0) allocator.free(schema.usage_hint);
+            if (schema.search_hint.len > 0) allocator.free(schema.search_hint);
+            if (schema.output_schema.len > 0) allocator.free(schema.output_schema);
+        }
+        out.deinit();
+    }
+
+    for (schemas) |schema| {
+        if (removal.removes(schema.name)) continue;
+
+        try out.ensureUnusedCapacity(1);
+        const dup_name = try allocator.dupe(u8, schema.name);
+        errdefer allocator.free(dup_name);
+        const dup_description = try allocator.dupe(u8, schema.description);
+        errdefer allocator.free(dup_description);
+        const dup_schema = try allocator.dupe(u8, schema.json_schema);
+        errdefer allocator.free(dup_schema);
+        const dup_hint = try allocator.dupe(u8, schema.usage_hint);
+        errdefer allocator.free(dup_hint);
+        const dup_search_hint = try allocator.dupe(u8, schema.search_hint);
+        errdefer allocator.free(dup_search_hint);
+        const dup_output_schema = try allocator.dupe(u8, schema.output_schema);
+        out.appendAssumeCapacity(.{
+            .name = dup_name,
+            .description = dup_description,
+            .json_schema = dup_schema,
+            .usage_hint = dup_hint,
+            .search_hint = dup_search_hint,
+            .output_schema = dup_output_schema,
+            .max_result_size_chars = schema.max_result_size_chars,
         });
     }
 
@@ -1872,6 +2100,27 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         const trace = try buildToolTrace(ctx.allocator, effective_name, args, .BLOCKED, .blocked, false, 0, output);
         logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
         return trace;
+    }
+
+    // bench-r3: the dispatch gate matching `filterByToolRemoval`'s two
+    // switch-shaped arms (`--restricted`, `CLAUDE_CODE_DISABLE_WEB_FETCH`).
+    // The tools are gone from the advertised set, but an evaluation harness
+    // is exactly the caller that must not be reachable through a name it was
+    // never shown -- `shell` for `Bash`, `web_fetch` for `WebFetch` -- or
+    // through a `tool_use` replayed from resumed history. The rule-store arm
+    // needs no gate here: a bare `deny` rule denies the same call in the rule
+    // engine below on its own.
+    {
+        const removal = ToolRemoval.resolve(ctx.cfg, null, "");
+        if (removal.any() and removal.removes(effective_name)) {
+            const output = try ctx.allocator.dupe(
+                u8,
+                "tool removed for this session by --restricted/CLAUDE_CODE_DISABLE_WEB_FETCH",
+            );
+            const trace = try buildToolTrace(ctx.allocator, effective_name, args, .BLOCKED, .blocked, false, 0, output);
+            logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+            return trace;
+        }
     }
 
     // Phase 10 Task 5 (memory-01): auto-memory extraction fork allowlist.
@@ -6746,7 +6995,6 @@ const PreToolHookTestEnv = struct {
     extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
     fn install(allocator: std.mem.Allocator, home: []const u8) !PreToolHookTestEnv {
-        const env_mod = @import("core/env.zig");
         const paths_mod = @import("core/paths.zig");
         const prev_home = if (env_mod.getOwned(allocator, "HOME")) |v| v else |_| null;
         const prev_xdg = if (env_mod.getOwned(allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
@@ -7900,6 +8148,162 @@ test "cli-flags-04: --tools \"\" disables every tool while unset --tools leaves 
     testing.allocator.free(cfg.tools_allowlist);
     cfg.tools_allowlist = try testing.allocator.dupe(u8, "default");
     try testing.expect(!isToolBlockedByCliFlags(&cfg, "Bash"));
+}
+
+test "bench-r3 tool-set-visibility: only a BARE deny rule removes a tool" {
+    // Documented (permissions): a bare `WebFetch` deny rule "removes the
+    // WebFetch tool, so Claude can't fetch at all", while the `domain:` form
+    // "keeps the tool and refuses each fetch". The two spellings are NOT
+    // interchangeable, which is the whole point of this predicate.
+    var rules = permission_rules_mod.Store.init(testing.allocator);
+    defer rules.deinit();
+
+    try rules.addRuleString(.deny, .global, "WebFetch", "settings.json", "project");
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "WebFetch"));
+
+    // The scoped form must leave the tool advertised.
+    rules.clear();
+    try rules.addRuleString(.deny, .global, "WebFetch(domain:127.0.0.1)", "settings.json", "project");
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "WebFetch"));
+
+    // So must a scoped Bash rule, and the `*(...)` spelling of one -- both
+    // are rules about a call shape, not about the tool.
+    rules.clear();
+    try rules.addRuleString(.deny, .global, "Bash(rm:*)", "settings.json", "project");
+    try rules.addRuleString(.deny, .global, "*(rm:*)", "settings.json", "project");
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Bash"));
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Read"));
+
+    // An `allow` or `ask` rule never removes, however bare.
+    rules.clear();
+    try rules.addRuleString(.allow, .global, "WebFetch", "settings.json", "user");
+    try rules.addRuleString(.ask, .global, "Bash", "settings.json", "user");
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "WebFetch"));
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Bash"));
+}
+
+test "bench-r3 tool-set-visibility: a tool-name glob in the deny position removes" {
+    // Documented (permissions, tool-name wildcards): "the pattern must match
+    // the full tool name: `*` matches every tool, and `mcp__*` matches every
+    // MCP tool across all servers. A tool matched by a bare-name glob deny
+    // rule is removed from Claude's context." One rule an admin writes once
+    // has to cover servers they have never heard of, including ones a
+    // developer adds later -- which it cannot do by refusing calls alone.
+    var rules = permission_rules_mod.Store.init(testing.allocator);
+    defer rules.deinit();
+
+    try rules.addRuleString(.deny, .global, "mcp__*", "settings.json", "project");
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "mcp__bench__echo"));
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "mcp__other__write"));
+    // A built-in is not an MCP tool, so `mcp__*` must leave it alone.
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Read"));
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Bash"));
+
+    rules.clear();
+    try rules.addRuleString(.deny, .global, "*", "settings.json", "project");
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "Read"));
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "mcp__bench__echo"));
+}
+
+test "bench-r3 tool-set-visibility: a workspace-scoped deny rule removes only inside its root" {
+    var rules = permission_rules_mod.Store.init(testing.allocator);
+    defer rules.deinit();
+
+    try rules.addRuleString(.deny, .{ .workspace = "/repo" }, "WebFetch", ".claude/settings.json", "project");
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "WebFetch"));
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo/sub", "WebFetch"));
+    // A different checkout must not inherit another project's removal.
+    try testing.expect(!denyRulesRemoveTool(&rules, "/elsewhere", "WebFetch"));
+}
+
+test "bench-r3 tool-set-visibility: CLAUDE_CODE_DISABLE_WEB_FETCH removes WebFetch only" {
+    // Documented (env-vars): "Set to 1 to turn off the WebFetch tool. The
+    // WebSearch tool stays available."
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    try testing.expect(!ToolRemoval.resolve(&cfg, null, "").any());
+
+    try env_mod.setOverride(DISABLE_WEB_FETCH_ENV, "1");
+    defer env_mod.clearOverrides();
+
+    const removal = ToolRemoval.resolve(&cfg, null, "");
+    try testing.expect(removal.any());
+    try testing.expect(removal.removes("WebFetch"));
+    // The dispatch alias too, so the tool cannot be reached by a name the
+    // request never advertised.
+    try testing.expect(removal.removes("web_fetch"));
+    try testing.expect(!removal.removes("WebSearch"));
+    try testing.expect(!removal.removes("Read"));
+    try testing.expect(!removal.removes("Bash"));
+
+    // Naming it in `--tools` does NOT bring it back: the escape hatch is
+    // `--restricted`'s alone.
+    cfg.tools_flag_set = true;
+    testing.allocator.free(cfg.tools_allowlist);
+    cfg.tools_allowlist = try testing.allocator.dupe(u8, "Bash,Read,WebFetch");
+    try testing.expect(ToolRemoval.resolve(&cfg, null, "").removes("WebFetch"));
+}
+
+test "bench-r3 tool-set-visibility: --restricted removes the command runners, --tools keeps one" {
+    // Documented (cli-reference): "--restricted | Restricted mode for
+    // evaluation harnesses: removes WebFetch and built-in tools that run
+    // commands or code", with "to keep a removed tool, name it individually
+    // in --tools".
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+    cfg.restricted = true;
+
+    const removal = ToolRemoval.resolve(&cfg, null, "");
+    try testing.expect(removal.any());
+    for ([_][]const u8{ "Bash", "shell", "WebFetch", "web_fetch", "Monitor", "REPL", "RunTests", "TaskRun" }) |name| {
+        try testing.expect(removal.removes(name));
+    }
+    // The file and search tools, and WebSearch, are untouched: they run no
+    // command and no code.
+    for ([_][]const u8{ "Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "GitDiff", "TaskCreate" }) |name| {
+        try testing.expect(!removal.removes(name));
+    }
+
+    // The escape hatch: naming Bash in --tools keeps it, and keeps only it.
+    cfg.tools_flag_set = true;
+    testing.allocator.free(cfg.tools_allowlist);
+    cfg.tools_allowlist = try testing.allocator.dupe(u8, "Read,Write,Bash");
+    const with_hatch = ToolRemoval.resolve(&cfg, null, "");
+    try testing.expect(!with_hatch.removes("Bash"));
+    try testing.expect(with_hatch.removes("WebFetch"));
+    try testing.expect(with_hatch.removes("Monitor"));
+}
+
+test "bench-r3 tool-set-visibility: filterByToolRemoval drops exactly the removed schemas" {
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var rules = permission_rules_mod.Store.init(testing.allocator);
+    defer rules.deinit();
+    try rules.addRuleString(.deny, .global, "mcp__*", "settings.json", "project");
+    try rules.addRuleString(.deny, .global, "WebFetch(domain:example.com)", "settings.json", "project");
+
+    const schemas = [_]types.ToolSchema{
+        .{ .name = "Read", .description = "d", .json_schema = "{}" },
+        .{ .name = "WebFetch", .description = "d", .json_schema = "{}" },
+        .{ .name = "mcp__bench__echo", .description = "d", .json_schema = "{}" },
+        .{ .name = "mcp__other__write", .description = "d", .json_schema = "{}" },
+    };
+
+    const removal = ToolRemoval.resolve(&cfg, &rules, "/repo");
+    try testing.expect(removal.any());
+    const filtered = try filterByToolRemoval(testing.allocator, &schemas, removal);
+    defer tool_registry.freeSchemas(testing.allocator, filtered);
+
+    try testing.expectEqual(@as(usize, 2), filtered.len);
+    try testing.expectEqualStrings("Read", filtered[0].name);
+    // The domain-scoped rule left WebFetch advertised, as its own parity
+    // scenario (webfetch-domain-deny-keeps-tool) requires.
+    try testing.expectEqualStrings("WebFetch", filtered[1].name);
 }
 
 test "cli-flags-missed-113/117: --brief gates SendUserMessage, off by default" {
