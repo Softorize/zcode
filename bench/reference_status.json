@@ -46,6 +46,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "allowed-mcp-servers-blocks-a-server-not-on-the-list": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "allowed-tools-flag-permits-bash": {
       "category": "permissions",
       "status": "pass"
@@ -226,6 +230,14 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "claudecode-env-marks-a-hook-command": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "claudecode-env-marks-the-bash-subprocess": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "command-allowed-tools-grant": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -278,12 +290,20 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "debug-logs-dir-env-places-the-debug-log": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "default-headless-denies-bash": {
       "category": "permissions",
       "status": "pass"
     },
     "default-mode-accept-edits-from-settings-writes-a-file": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "denied-mcp-servers-blocks-the-named-server": {
+      "category": "mcp",
       "status": "pass"
     },
     "deny-agent-rule-blocks-that-subagent": {
@@ -406,6 +426,10 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "fallback-model-setting-switches-after-an-overload": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "fork-session-flag-is-accepted-in-print-mode": {
       "category": "sessions",
       "status": "pass"
@@ -419,6 +443,10 @@
       "status": "pass"
     },
     "glob-ignores-gitignore": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "glob-includes-dotfiles-by-default": {
       "category": "search-tools",
       "status": "pass"
     },
@@ -482,6 +510,10 @@
       "category": "search-tools",
       "status": "pass"
     },
+    "haiku-alias-resolves-to-pinned-model-env": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "help-flag-exits-zero-without-an-api-call": {
       "category": "settings-config",
       "status": "pass"
@@ -496,6 +528,10 @@
     },
     "hook-stdin-payload-fields": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "http-proxy-env-is-honoured-for-the-api-host": {
+      "category": "settings-config",
       "status": "pass"
     },
     "import-missing-file-tolerated": {
@@ -574,6 +610,10 @@
       "category": "resilience",
       "status": "pass"
     },
+    "max-structured-output-retries-env-bounds-the-attempts": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "max-thinking-tokens-env-sets-the-thinking-budget": {
       "category": "settings-config",
       "status": "pass"
@@ -623,6 +663,10 @@
       "status": "pass"
     },
     "mcp-large-output-persisted": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-max-result-size-chars-keeps-a-large-result-inline": {
       "category": "mcp",
       "status": "pass"
     },
@@ -682,8 +726,16 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "model-overrides-setting-maps-the-model-id-on-the-wire": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "nested-claude-md-on-demand": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "no-proxy-keeps-the-run-off-a-dead-http-proxy": {
+      "category": "settings-config",
       "status": "pass"
     },
     "no-session-persistence-writes-no-transcript": {
@@ -727,6 +779,22 @@
       "status": "pass"
     },
     "permission-denials-in-stream-json-result": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-prompt-tool-allow-runs-the-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-prompt-tool-deny-refuses-the-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-prompt-tool-invalid-result-does-not-run-the-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-prompt-tool-updated-input-rewrites-the-call": {
       "category": "permissions",
       "status": "pass"
     },
@@ -830,11 +898,23 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "project-dir-name-env-names-the-transcript-directory": {
+      "category": "sessions",
+      "status": "pass"
+    },
     "project-settings-env-beats-user-settings-env": {
       "category": "settings-config",
       "status": "pass"
     },
     "project-settings-env-cannot-set-home": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "prompt-cache-ttl-env-asks-for-the-one-hour-cache": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "prompt-cache-ttl-setting-asks-for-the-one-hour-cache": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -876,6 +956,18 @@
     },
     "replay-user-messages-echoes-the-input-message": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "requires-user-interaction-mcp-tool-is-denied-in-a-print-run": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "restricted-env-is-ignored-from-a-settings-env-block": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "restricted-env-starts-the-session-in-restricted-mode": {
+      "category": "settings-config",
       "status": "pass"
     },
     "restricted-flag-removes-the-command-running-tools": {
@@ -924,6 +1016,10 @@
     },
     "rules-plain-loads-at-launch": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "safe-mode-env-skips-claude-md-and-a-user-hook": {
+      "category": "settings-config",
       "status": "pass"
     },
     "safe-mode-skips-claude-md-and-user-hooks": {

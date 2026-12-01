@@ -1,0 +1,68 @@
+{
+  "id": "claudecode-env-marks-a-hook-command",
+  "category": "hooks",
+  "title": "CLAUDECODE is set to 1 in a hook command's environment",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDECODE | Set to 1 in subprocesses Claude Code spawns (Bash and PowerShell tools, tmux sessions, hook commands, status line commands, stdio MCP server subprocesses)'. Hook commands are named in that list alongside the Bash tool, and a hook script shared with a developer's shell profile branches on it, so the two arms are pinned separately: the sibling claudecode-env-marks-the-bash-subprocess covers the tool subprocess, and a CLI could easily export the variable on one path and not the other. The harness never puts CLAUDECODE in the environment it builds, so a value in the file came from the CLI.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh",
+                "timeout": 30
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'claudecode=%s\\n' \"$CLAUDECODE\" > \"{WORKDIR}/hook.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hook environment checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "claudecode="
+    },
+    {
+      "type": "file_equals",
+      "path": "hook.log",
+      "value": "claudecode=1\n"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

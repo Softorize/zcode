@@ -1,0 +1,47 @@
+{
+  "id": "project-dir-name-env-names-the-transcript-directory",
+  "category": "sessions",
+  "title": "CLAUDE_CODE_PROJECT_DIR_NAME chooses the projects/ directory the transcript lands in",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_PROJECT_DIR_NAME | Set together with CLAUDE_CONFIG_DIR to choose the projects/ directory name Claude Code stores that session's transcripts and auto memory under, in place of one derived from the working directory path ... stores them under /srv/tenant-a/projects/work/ ... reads it only from the environment you start claude from, never from a settings file env block.' transcript-jsonl-named-after-the-session-id pins the file's name; this pins the directory, which is what a multi-tenant or per-job runner sets so one place holds a run's transcripts rather than a path-derived slug nobody can predict. The assertion names the config dir through the harness's own {CONFIG_DIR} placeholder, so it holds for whichever layout a CLI uses.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_PROJECT_DIR_NAME": "bench-tenant"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Transcript directory checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_glob_exists",
+      "min_count": 1,
+      "glob": "{CONFIG_DIR}/projects/bench-tenant/*.jsonl"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

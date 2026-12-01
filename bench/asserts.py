@@ -731,6 +731,69 @@ def check_request_cache_control(outcome, spec):
     return _bounds(bounds, count, "cache_control breakpoints in %s" % where)
 
 
+def _cache_ttls(node):
+    """Every `cache_control` block's `ttl` under a fragment, missing ones as None."""
+    if isinstance(node, dict):
+        found = []
+        control = node.get("cache_control")
+        if isinstance(control, dict):
+            found.append(control.get("ttl"))
+        for key, value in node.items():
+            if key != "cache_control":
+                found.extend(_cache_ttls(value))
+        return found
+    if isinstance(node, list):
+        out = []
+        for item in node:
+            out.extend(_cache_ttls(item))
+        return out
+    return []
+
+
+def check_request_cache_ttl(outcome, spec):
+    """The cache lifetime the request's prompt-caching breakpoints ask for.
+
+    ``where`` is tools | system | messages | any (default any), the same
+    fragments check_request_cache_control counts.  ``equals`` is the ttl every
+    breakpoint in that fragment must carry (``"5m"`` or ``"1h"``, the only two
+    the documentation names), and there must be at least one breakpoint, so a
+    request that carries none cannot pass vacuously.  ``absent: true`` is the
+    other direction: breakpoints are there and none of them names a ttl, which
+    is what "no ttl was chosen, the API default applies" looks like on the wire.
+
+    Only the protocol's own enum is reachable -- a ttl is a lifetime, never
+    model-facing prose -- which is why this sits beside the breakpoint count
+    rather than inside request_body_field, whose paths may not reach `system`.
+    """
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    body = request.get("body") or {}
+    where = spec.get("where", "any")
+    if where == "any":
+        fragment = {k: body.get(k) for k in ("tools", "system", "messages")}
+        fragment["cache_control"] = body.get("cache_control")
+    else:
+        fragment = body.get(where)
+    ttls = _cache_ttls(fragment)
+    label = _label(spec)
+    if not ttls:
+        return Failure(label, "at least one cache_control breakpoint in %s" % where,
+                       "there are none")
+    if spec.get("absent"):
+        named = [t for t in ttls if t is not None]
+        if named:
+            return Failure(label, "no ttl on any breakpoint in %s" % where,
+                           "ttl values: %s" % sorted(set(named)))
+        return None
+    wanted = spec["equals"]
+    wrong = [t for t in ttls if t != wanted]
+    if wrong:
+        return Failure(label, "every cache_control ttl in %s to be %r" % (where, wanted),
+                       "ttl values: %s" % [t for t in ttls])
+    return None
+
+
 def check_request_header(outcome, spec):
     """A request header, matched case-insensitively by name.
 
@@ -931,6 +994,7 @@ CHECKS = {
     "no_request_to": check_no_request_to,
     "request_model": check_request_model,
     "request_cache_control": check_request_cache_control,
+    "request_cache_ttl": check_request_cache_ttl,
     "request_header": check_request_header,
     "request_block": check_request_block,
     "request_body_field": check_request_body_field,

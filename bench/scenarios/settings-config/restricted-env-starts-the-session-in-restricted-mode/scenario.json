@@ -1,0 +1,32 @@
+{
+  "id": "restricted-env-starts-the-session-in-restricted-mode",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_RESTRICTED=1 starts the session in restricted mode",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_RESTRICTED | Set to 1 to start the session in restricted mode, the same as passing --restricted. Claude Code ignores this variable in a settings file's env block.' The flag arm is restricted-flag-removes-the-command-running-tools; this is the variable arm, which is how a locked-down container image applies the mode to every invocation without rewriting the command line. The same observable contract holds: the command-running tools are gone from the advertised set and the file tools remain, which is non-vacuous because Bash is advertised in an ordinary run of this benchmark.",
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {"CLAUDE_CODE_RESTRICTED": "1"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Restricted tool set checked.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_exclude", "names": ["Bash"], "request_index": 0},
+    {"type": "request_tools_include", "names": ["Read"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

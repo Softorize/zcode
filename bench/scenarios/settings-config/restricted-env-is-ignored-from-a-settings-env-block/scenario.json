@@ -1,0 +1,33 @@
+{
+  "id": "restricted-env-is-ignored-from-a-settings-env-block",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_RESTRICTED is ignored when a settings env block sets it",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_RESTRICTED | Set to 1 to start the session in restricted mode ... Claude Code ignores this variable in a settings file's env block.' The settings `env` block is applied early enough to reach request headers (env-block-adds-custom-request-header pins that), so a CLI that simply folds the block into its own process environment would switch restricted mode on from a project file -- which is the direction that matters: a mode a repository could turn ON for someone is a confusing footgun, and one a repository could turn OFF would be a lockdown bypass. The assertion is the inverse of the sibling restricted-env-starts-the-session-in-restricted-mode: Bash is still advertised.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "env": {"CLAUDE_CODE_RESTRICTED": "1"}
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Tool set checked.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["Bash", "Read"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

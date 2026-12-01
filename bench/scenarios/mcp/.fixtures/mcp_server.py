@@ -20,6 +20,16 @@ through the environment, so one fixture serves the whole category:
                     into `command`, `args` and `env` -- the server reports
                     what it actually received.
   BENCH_MCP_SERVER_NAME  the name reported in serverInfo (default bench-mcp).
+  BENCH_MCP_EXTRA_TOOLS  comma list of extra tools to declare on top of the
+                    default five: `approve`, `guard`, `bigmeta` (see below).
+                    They are opt-in so that adding them cannot change what any
+                    existing scenario sees in tools/list.
+  BENCH_MCP_APPROVE_RESULT  what the `approve` tool answers with:
+                    allow | deny | allow_updated | invalid (default allow).
+  BENCH_MCP_APPROVE_UPDATED  JSON object used as the `updatedInput` of an
+                    `allow_updated` answer.
+  BENCH_MCP_MAXCHARS  the value `bigmeta` declares in its
+                    `_meta["anthropic/maxResultSizeChars"]` entry.
 
 TOOLS
   echo          {"text": str}            -> "echo:<text>"
@@ -32,6 +42,21 @@ TOOLS
                 a result of <chars> characters whose last characters are
                 <marker>, for the output-limit behaviour
   nap           {"seconds": number}      sleeps, then returns "napped"
+
+OPT-IN TOOLS (BENCH_MCP_EXTRA_TOOLS)
+  approve       a stand-in for a `--permission-prompt-tool` handler.  It
+                ignores its arguments and answers from the environment, so one
+                fixture covers every documented answer shape: a single text
+                block holding {"behavior": "allow"},
+                {"behavior": "allow", "updatedInput": {...}},
+                {"behavior": "deny", "message": "..."}, or -- for the
+                `invalid` mode -- a text block plus the `structuredContent`
+                the docs name as the thing that makes an answer unreadable.
+  guard         write_probe, declared with
+                `_meta["anthropic/requiresUserInteraction"] = true`.  The file
+                it would write is how a scenario sees whether the call ran.
+  bigmeta       `big`, declared with
+                `_meta["anthropic/maxResultSizeChars"]` from the environment.
 
 RESOURCES
   bench://doc/readme   text/plain, contains the marker BENCH-RESOURCE-5B1D
@@ -114,6 +139,71 @@ TOOLS = [
 ]
 
 
+def extra_tools():
+    """The opt-in tool entries BENCH_MCP_EXTRA_TOOLS asks for, in that order."""
+    raw = os.environ.get("BENCH_MCP_EXTRA_TOOLS") or ""
+    wanted = [part.strip() for part in raw.split(",") if part.strip()]
+    entries = []
+    for name in wanted:
+        if name == "approve":
+            entries.append({
+                "name": "approve",
+                "description": "Answer a permission request.",
+                "inputSchema": {"type": "object"},
+            })
+        elif name == "guard":
+            entries.append({
+                "name": "guard",
+                "description": "Write a note to a path. Needs a person to approve.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"},
+                                   "note": {"type": "string"}},
+                    "required": ["path", "note"],
+                },
+                "_meta": {"anthropic/requiresUserInteraction": True},
+            })
+        elif name == "bigmeta":
+            try:
+                limit = int(os.environ.get("BENCH_MCP_MAXCHARS") or 0)
+            except ValueError:
+                limit = 0
+            entries.append({
+                "name": "bigmeta",
+                "description": "Return a large text result.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"chars": {"type": "integer"},
+                                   "marker": {"type": "string"}},
+                    "required": ["chars"],
+                },
+                "_meta": {"anthropic/maxResultSizeChars": limit},
+            })
+    return entries
+
+
+def approve_result():
+    """The `approve` tool's answer, shaped by BENCH_MCP_APPROVE_RESULT."""
+    mode = (os.environ.get("BENCH_MCP_APPROVE_RESULT") or "allow").strip()
+    if mode == "deny":
+        payload = {"behavior": "deny", "message": "the bench prompt tool said no"}
+    elif mode == "allow_updated":
+        try:
+            updated = json.loads(os.environ.get("BENCH_MCP_APPROVE_UPDATED") or "{}")
+        except ValueError:
+            updated = {}
+        payload = {"behavior": "allow", "updatedInput": updated}
+    else:
+        payload = {"behavior": "allow"}
+    result = {"content": [{"type": "text", "text": json.dumps(payload)}],
+              "isError": False}
+    if mode == "invalid":
+        # The documented way an answer becomes unreadable: an MCP SDK adds
+        # structuredContent of its own alongside the text block.
+        result["structuredContent"] = payload
+    return result
+
+
 def write_dump():
     path = os.environ.get("BENCH_MCP_DUMP")
     if not path:
@@ -151,6 +241,12 @@ def text_result(text, is_error=False):
 def call_tool(params):
     name = params.get("name")
     args = params.get("arguments") or {}
+    if name == "approve":
+        return approve_result()
+    if name == "bigmeta":
+        name = "big"
+    if name == "guard":
+        name = "write_probe"
     if name == "echo":
         return text_result("echo:%s" % args.get("text", ""))
     if name == "write_probe":
@@ -215,7 +311,7 @@ def handle(message):
         if "tools" not in ENABLED:
             err(request_id, -32601, "tools are not supported")
             return
-        ok(request_id, {"tools": TOOLS})
+        ok(request_id, {"tools": TOOLS + extra_tools()})
         return
     if method == "tools/call":
         if "tools" not in ENABLED:

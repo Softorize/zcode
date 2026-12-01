@@ -1,0 +1,60 @@
+{
+  "id": "allowed-mcp-servers-blocks-a-server-not-on-the-list",
+  "category": "mcp",
+  "title": "allowedMcpServers keeps out a server the allowlist does not name",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#allowedmcpservers",
+  "notes": "Documented: 'Allowlist the MCP servers people can add. Claude Code blocks any server that doesn't match an entry wherever it's defined, including plugin servers, servers a user passes with --mcp-config ... Type: array of objects, each with exactly one key. Use serverName, a string limited to letters, numbers, hyphens, and underscores'. Both servers come from the same fixture and only one is named in the allowlist, so a CLI that ignores the key passes neither assertion and a CLI that treats the key as 'block everything' fails the positive one. This is the fail-closed half of the managed-MCP pair whose denylist half is denied-mcp-servers-blocks-the-named-server.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "allowedMcpServers": [
+        {"serverName": "listed"}
+      ]
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "listed": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            },
+            "unlisted": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["mcp__listed__echo"], "request_index": 0},
+    {"type": "request_tools_exclude", "names": ["mcp__unlisted__echo"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

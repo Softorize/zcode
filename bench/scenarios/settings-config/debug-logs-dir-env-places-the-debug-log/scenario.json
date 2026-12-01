@@ -1,0 +1,34 @@
+{
+  "id": "debug-logs-dir-env-places-the-debug-log",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_DEBUG_LOGS_DIR puts the --debug log at the path it names",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_DEBUG_LOGS_DIR | Override the debug log file path. Despite the name, this is a file path, not a directory. Requires debug mode to be enabled separately via --debug, /debug, or the DEBUG environment variable: setting this variable alone does not enable logging.' debug-file-flag-writes-the-log-and-keeps-stdout-machine-readable pins the flag that does both at once; this pins the variable, which is how a fleet collects debug output to a known path while the command line stays the same. Both halves of the documented precondition are asserted: with --debug the file is there, and stdout is still parseable JSON so a pipeline is not broken by the logging.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--debug"],
+    "env": {"CLAUDE_CODE_DEBUG_LOGS_DIR": "{WORKDIR}/bench-debug.log"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Debug log checked.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "{WORKDIR}/bench-debug.log"},
+    {"type": "wall_time", "max_sec": 50}
+  ]
+}
