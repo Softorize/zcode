@@ -367,6 +367,17 @@ pub const CliOptions = struct {
     /// produces an error so a misconfigured pipeline doesn't
     /// silently run with no override.
     _owned_append_system_prompt: ?[]u8 = null,
+    /// CLI-supplied `--append-subagent-system-prompt`: "Append custom text to
+    /// the end of every subagent's system prompt, nested subagents included,
+    /// apart from a forked subagent, which reuses the conversation's own
+    /// prompt." Lands in `cfg.append_subagent_system_prompt`, a field only
+    /// the sub-agent spawn site reads, so it never reaches the main
+    /// conversation's system prompt.
+    append_subagent_system_prompt: ?[]const u8 = null,
+    /// CLI-supplied `--append-subagent-system-prompt-file`, read and merged
+    /// into `append_subagent_system_prompt` at parse time so downstream code
+    /// consults one field. "The two flags can't be combined."
+    _owned_append_subagent_system_prompt: ?[]u8 = null,
     strict: bool = false,
     approve_high: bool = false,
     yolo: bool = false,
@@ -635,6 +646,11 @@ pub const CliOptions = struct {
             self._owned_append_system_prompt = null;
             self.append_system_prompt = null;
         }
+        if (self._owned_append_subagent_system_prompt) |owned| {
+            allocator.free(owned);
+            self._owned_append_subagent_system_prompt = null;
+            self.append_subagent_system_prompt = null;
+        }
         if (self._owned_json_schema) |owned| {
             allocator.free(owned);
             self._owned_json_schema = null;
@@ -886,6 +902,12 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
     }
 
     var options: CliOptions = .{};
+    // A flag that reads a FILE allocates before the parse can still fail on a
+    // later argument (an unknown flag, a conflicting pair). Without this the
+    // bytes leak on every such failure, and a leak is a hard test failure
+    // under the SafeAllocator. The success path returns `options` by value
+    // and the caller's `deinit` takes over, so this only fires on an error.
+    errdefer options.deinit(allocator);
     var positional = std.array_list.Managed([]const u8).init(allocator);
     defer positional.deinit();
 
@@ -1294,6 +1316,69 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 };
                 options._owned_append_system_prompt = bytes;
                 options.append_system_prompt = bytes;
+            } else if (std.mem.eql(u8, arg, "--append-subagent-system-prompt") or std.mem.startsWith(u8, arg, "--append-subagent-system-prompt=")) {
+                const raw = try parseFlagValue(argv, &i, arg, "--append-subagent-system-prompt");
+                // Same 64 KiB inline cap and the same reasoning as
+                // --append-system-prompt: the `-file` form exists for text
+                // too long to pass on the command line.
+                const cap_bytes: usize = 64 * 1024;
+                if (raw.len > cap_bytes) {
+                    try std_io.stderrWriter().print(
+                        "error: --append-subagent-system-prompt: value is {d} bytes, exceeds the {d} KiB inline cap.\n  - Move the text to a file and pass --append-subagent-system-prompt-file <path> instead.\n",
+                        .{ raw.len, cap_bytes / 1024 },
+                    );
+                    return error.FlagValueTooLarge;
+                }
+                // "The two flags can't be combined."
+                if (options._owned_append_subagent_system_prompt != null) {
+                    try std_io.stderrWriter().writeAll(
+                        "error: --append-subagent-system-prompt and --append-subagent-system-prompt-file cannot be combined.\n  - Pass the text inline or point at a file, not both.\n",
+                    );
+                    // The specific line is already out; UsageErrorReported
+                    // makes main.zig exit 2 without a second generic line.
+                    return error.UsageErrorReported;
+                }
+                options.append_subagent_system_prompt = raw;
+            } else if (std.mem.eql(u8, arg, "--append-subagent-system-prompt-file") or std.mem.startsWith(u8, arg, "--append-subagent-system-prompt-file=")) {
+                const path = try parseFlagValue(argv, &i, arg, "--append-subagent-system-prompt-file");
+                // "The two flags can't be combined." Checked before the read
+                // so a conflicting pair fails on the flags, not on the file.
+                if (options.append_subagent_system_prompt != null) {
+                    try std_io.stderrWriter().writeAll(
+                        "error: --append-subagent-system-prompt and --append-subagent-system-prompt-file cannot be combined.\n  - Pass the text inline or point at a file, not both.\n",
+                    );
+                    // The specific line is already out; UsageErrorReported
+                    // makes main.zig exit 2 without a second generic line.
+                    return error.UsageErrorReported;
+                }
+                const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(1 * 1024 * 1024)) catch |err| {
+                    const stderr = std_io.stderrWriter();
+                    switch (err) {
+                        error.FileNotFound => stderr.print(
+                            "error: --append-subagent-system-prompt-file: no such file: {s}\n",
+                            .{path},
+                        ) catch {},
+                        error.AccessDenied => stderr.print(
+                            "error: --append-subagent-system-prompt-file: permission denied reading {s}\n  - Check the file's mode and owner; zcode does not elevate.\n",
+                            .{path},
+                        ) catch {},
+                        error.IsDir => stderr.print(
+                            "error: --append-subagent-system-prompt-file: path is a directory, expected a regular file: {s}\n",
+                            .{path},
+                        ) catch {},
+                        error.StreamTooLong, error.FileTooBig => stderr.print(
+                            "error: --append-subagent-system-prompt-file: file exceeds the 1 MiB cap: {s}\n  - Split it or prune the prompt before feeding it in.\n",
+                            .{path},
+                        ) catch {},
+                        else => stderr.print(
+                            "error: --append-subagent-system-prompt-file: cannot read {s} ({s}).\n",
+                            .{ path, @errorName(err) },
+                        ) catch {},
+                    }
+                    return error.FlagFileUnreadable;
+                };
+                options._owned_append_subagent_system_prompt = bytes;
+                options.append_subagent_system_prompt = bytes;
             } else if (std.mem.eql(u8, arg, "--anthropic") or
                 std.mem.eql(u8, arg, "--openrouter") or
                 std.mem.eql(u8, arg, "--local") or
@@ -3089,6 +3174,8 @@ pub fn printUsage(writer: anytype) !void {
         \\      --transcript-max-lines <n>
         \\      --append-system-prompt <text>         Inline text appended to system prompt for this run
         \\      --append-system-prompt-file <path>    Read append-system-prompt from a file
+        \\      --append-subagent-system-prompt <text>       Text appended to every subagent's system prompt
+        \\      --append-subagent-system-prompt-file <path>  Read append-subagent-system-prompt from a file
         \\      --strict
         \\      --approve-high
         \\  -y, --yolo                      Auto-approve high-risk tool calls (use with care)
@@ -3308,6 +3395,54 @@ test "parse --append-system-prompt-file on missing file errors" {
     // targeted stderr message first, then returns this distinct
     // tag so main can skip the generic catch-block formatting).
     try testing.expectError(error.FlagFileUnreadable, parse(allocator, argv[0..]));
+}
+
+test "parse --append-subagent-system-prompt is its own field, not the conversation's" {
+    const allocator = testing.allocator;
+    const argv = [_][]const u8{
+        "--append-system-prompt",          "main rule",
+        "--append-subagent-system-prompt", "subagent rule",
+        "run",                             "delegate",
+    };
+    var opts = try parse(allocator, argv[0..]);
+    defer opts.deinit(allocator);
+
+    // The two must not bleed into each other: "Append custom text to the end
+    // of every subagent's system prompt" is explicitly not the main
+    // conversation's prompt, and vice versa.
+    try testing.expectEqualStrings("main rule", opts.append_system_prompt.?);
+    try testing.expectEqualStrings("subagent rule", opts.append_subagent_system_prompt.?);
+    try testing.expectEqualStrings("delegate", opts.prompt.?);
+}
+
+test "parse --append-subagent-system-prompt-file reads the file and refuses to combine" {
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub.txt", .data = "Cite file paths.\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer allocator.free(cwd);
+    const file_path = try std.fs.path.join(allocator, &.{ cwd, "sub.txt" });
+    defer allocator.free(file_path);
+
+    {
+        const argv = [_][]const u8{ "--append-subagent-system-prompt-file", file_path, "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings("Cite file paths.\n", opts.append_subagent_system_prompt.?);
+    }
+
+    // "The two flags can't be combined." Both orderings are refused, so the
+    // last flag on the line cannot silently win.
+    {
+        const argv = [_][]const u8{ "--append-subagent-system-prompt", "inline", "--append-subagent-system-prompt-file", file_path, "run", "x" };
+        try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+    }
+    {
+        const argv = [_][]const u8{ "--append-subagent-system-prompt-file", file_path, "--append-subagent-system-prompt", "inline", "run", "x" };
+        try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+    }
 }
 
 test "double-dash does not consume dashes that come before it" {

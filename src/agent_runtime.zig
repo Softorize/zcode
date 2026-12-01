@@ -78,6 +78,10 @@ const extract_memories_mod = @import("core/extract_memories.zig");
 const session_memory_mod = @import("core/session_memory.zig");
 const memory_mod = @import("core/memory.zig");
 const memory_prompt_mod = @import("core/memory_prompt.zig");
+const subagent_scope = @import("core/subagent_scope.zig");
+const workspace_trust_mod = @import("core/workspace_trust.zig");
+const model_alias_mod = @import("core/model_alias.zig");
+const tool_error_mod = @import("tools/tool_error.zig");
 
 // Extracted sub-modules
 const agent_tools = @import("agent_tools.zig");
@@ -990,6 +994,18 @@ pub const AgentRuntime = struct {
     additional_directories: [][]u8,
     original_auto_approve_high: bool,
     depth: u8 = 0,
+    /// The session-level system prompt this runtime contributes, when it is
+    /// NOT simply the active agent definition's own prompt.
+    ///
+    /// Set only on a spawned subagent, by `applySubagentScope`, to carry
+    /// `--append-subagent-system-prompt`: "Append custom text to the end of
+    /// every subagent's system prompt, nested subagents included, apart from
+    /// a forked subagent, which reuses the conversation's own prompt." The
+    /// main conversation never sets it, which is what keeps the appended text
+    /// out of the main loop's request -- the flag is deliberately NOT folded
+    /// into `cfg.append_system_prompt`, which every loop reads.
+    /// Owned; freed in `deinit`. Read through `sessionSystemPrompt()`.
+    session_system_prompt_owned: ?[]u8 = null,
     /// This run's `continue: false` stop latch (see the block comment in
     /// `core/hooks.zig`). Owned here rather than in the hooks module because
     /// background sub-agents run their own round loop on their own thread in
@@ -1612,6 +1628,10 @@ pub const AgentRuntime = struct {
             prompt_sections.setGlobal(null);
         }
         self.prompt_sections_registry.deinit();
+        if (self.session_system_prompt_owned) |v| {
+            self.allocator.free(v);
+            self.session_system_prompt_owned = null;
+        }
         self.instruction_cache.deinit();
         self.git_capture_cache.deinit();
         self.clearMcpInstructionAnnouncementSet();
@@ -2889,10 +2909,7 @@ pub const AgentRuntime = struct {
                     &self.snapshot,
                     hints_ptr,
                     self.output_style,
-                    if (self.active_agent) |agent|
-                        agent.system_prompt
-                    else
-                        "",
+                    self.sessionSystemPrompt(),
                     self.preferred_language,
                     &self.instruction_cache,
                     instruction_epoch,
@@ -5529,7 +5546,7 @@ pub const AgentRuntime = struct {
     }
 
     fn handleAgentRunTool(self: *AgentRuntime, name: []const u8, args: []const u8) !ToolTrace {
-        return agent_tools.handleAgentRunTool(self.allocator, self.audit, self.cfg.cloud_telemetry_opt_in, self.cfg.control_plane_url, self.cfg.control_plane_token, name, args, self.depth, self.current_reporter, spawnChildAgent, @ptrCast(self));
+        return agent_tools.handleAgentRunTool(self.allocator, self.audit, self.cfg.cloud_telemetry_opt_in, self.cfg.control_plane_url, self.cfg.control_plane_token, name, args, self.current_reporter, spawnChildAgent, @ptrCast(self));
     }
 
     /// commands-25 (`/subtask`): spawn a background sub-agent from a slash
@@ -5616,6 +5633,30 @@ pub const AgentRuntime = struct {
     fn spawnChildAgent(opaque_self: *anyopaque, config: @import("tools/agent.zig").AgentRunConfig) anyerror![]u8 {
         const self: *AgentRuntime = @ptrCast(@alignCast(opaque_self));
 
+        // `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`: "Number of subagent layers
+        // allowed below the main conversation (default: 3). ... a subagent at
+        // the third layer can't spawn further; set `1` to turn nesting off."
+        //
+        // This is a BOUNDARY check, not a blanket refusal: it compares the
+        // layer the child WOULD occupy (`self.depth + 1`) against the
+        // ceiling, so the layers below the limit still run and only the
+        // spawn that would cross it is refused. It sits ahead of the fork and
+        // background branches because each of those also creates a layer.
+        //
+        // The refusal carries `tool_error.marker` so it reaches the model as
+        // a `tool_result` with `is_error: true` for this exact `tool_use`,
+        // rather than as prose the model has to interpret.
+        {
+            const max_depth = subagent_scope.maxSpawnDepthFromEnv();
+            if (subagent_scope.spawnExceedsDepth(self.depth, max_depth)) {
+                return std.fmt.allocPrint(
+                    self.allocator,
+                    "{s}\nsubagent spawn depth limit reached: this agent is at layer {d} and {s}={d} allows no deeper nesting.\nDo the work in this agent instead of delegating it.",
+                    .{ tool_error_mod.marker, self.depth, subagent_scope.MAX_SPAWN_DEPTH_ENV, max_depth },
+                );
+            }
+        }
+
         // Permission gate (defense in depth, permissions-15): a deny rule
         // `Agent(<type>)` blocks the sub-agent from being spawned. The activation
         // path also gates, but this stops the denied type before we construct a
@@ -5643,7 +5684,7 @@ pub const AgentRuntime = struct {
         // and writes the result to the task notification file. The
         // parent returns immediately with a status message.
         if (config.run_in_background) {
-            return spawnBackgroundAgent(self, config);
+            return spawnBackgroundAgent(self, config, true);
         }
 
         // swarm-tasks-11: resolve the child's working directory from the
@@ -5678,6 +5719,12 @@ pub const AgentRuntime = struct {
         if (config.model) |model_ref| {
             try child.applyModelOverride(model_ref);
         }
+        // Everything that is scoped to THIS child rather than to the
+        // conversation: the subagent system-prompt append and the
+        // `CLAUDE_CODE_SUBAGENT_MODEL` fallback. Runs after
+        // activateAgentByName / applyModelOverride so both of the sources
+        // that outrank the environment default are already in place.
+        applySubagentScope(&child, self.cfg.append_subagent_system_prompt, config.model);
         // hooks-permissions-09: the child inherits this turn's `prompt_id` by
         // value (same user prompt, same correlator) and gets its own fresh
         // `agent_id` (the reference `Se` base schema's optional per-agent
@@ -5694,13 +5741,65 @@ pub const AgentRuntime = struct {
 
         // Phase 5 (hooks-01): SubagentStart fires before the child agent runs,
         // SubagentStop after it completes (reference: subagent lifecycle hooks).
-        // Observability-only here: we do not block sub-agent execution on them.
+        // Observability-only here: "SubagentStart hooks can't block subagent
+        // creation, but they can inject context into the subagent."
+        //
+        // It is fired on the CHILD, not on `self`, for two reasons the
+        // documentation is explicit about:
+        //
+        //   * `additionalContext` is "String added to the subagent's context
+        //     at the start of its conversation, before its first prompt".
+        //     `fireLifecycleHook` injects it into the runtime it is called
+        //     on, so firing it on the parent seeded the parent's history --
+        //     the hook's context went to the wrong conversation and showed up
+        //     in the main loop's request instead of the child's.
+        //   * `agent_type` is the matcher field, and the child is where the
+        //     resolved agent spec lives (`withSessionFields` fills it from
+        //     `activeAgentType`). The parent's own agent type, if any, is a
+        //     different value: "For subagents, the subagent's type takes
+        //     precedence over the session's `--agent` value."
+        //
+        // Everything about the event that is NOT the child's own identity
+        // still comes from the parent, explicitly, because
+        // `withSessionFields` fills an unset field from whichever runtime
+        // fired and the child is a different session with a different
+        // workspace:
+        //
+        //   * `session_id` / `transcript_path`. The child mints its own
+        //     session id at `init`, so leaving these unset made the two
+        //     halves of one subagent -- SubagentStart here, SubagentStop on
+        //     the parent below -- report different sessions, for the one pair
+        //     of fields the hooks contract documents as always present and as
+        //     what a hook correlates its log lines on.
+        //   * `cwd`. It is not only the payload's working directory: it is
+        //     what enumerates the settings files hooks are discovered in and
+        //     what the project/local trust gate is resolved against. The
+        //     child's cwd is the `worktree`/`cwd` isolation target that the
+        //     Agent tool call chose, so reading discovery off it both hid a
+        //     configured project-scope SubagentStart hook (while
+        //     SubagentStop, fired on the parent, still ran) and widened
+        //     discovery into a directory the model picked. The hook belongs
+        //     to the conversation's workspace.
+        //   * `prompt_id`: same user prompt, same correlator (it was copied
+        //     onto the child above, so this is only explicit for
+        //     readability).
+        //
+        // With no agent spec resolved the child IS the default agent, and
+        // `general-purpose` is the documented matcher value for it, so that
+        // is what the payload reports rather than an absent field.
+        const child_agent_type: []const u8 = if (child.activeAgentType().len > 0)
+            child.activeAgentType()
+        else
+            "general-purpose";
         {
-            const sub_start = self.fireLifecycleHook(.{
+            const sub_start = child.fireLifecycleHook(.{
                 .event = .subagent_start,
                 .cwd = self.cwd,
+                .session_id = self.session_id,
+                .transcript_path = self.transcript_path,
                 .prompt_id = self.promptId(),
                 .agent_id = child.agentId(),
+                .agent_type = child_agent_type,
                 .mcp_ctx = @ptrCast(self.mcp),
             });
             if (sub_start.reason) |r| self.allocator.free(r);
@@ -5726,11 +5825,18 @@ pub const AgentRuntime = struct {
         }
 
         {
+            // Fired on the PARENT: the child has finished, and a
+            // SubagentStop hook's context belongs to the conversation that
+            // will read the handoff. `agent_type` still names the child,
+            // since that is what a `"matcher": "<agent-name>"` selects on
+            // ("`SubagentStop` | agent type | same values as
+            // `SubagentStart`").
             const sub_stop = self.fireLifecycleHook(.{
                 .event = .subagent_stop,
                 .cwd = self.cwd,
                 .prompt_id = self.promptId(),
                 .agent_id = child.agentId(),
+                .agent_type = child_agent_type,
                 .mcp_ctx = @ptrCast(self.mcp),
             });
             if (sub_stop.reason) |r| self.allocator.free(r);
@@ -6826,6 +6932,26 @@ pub const AgentRuntime = struct {
         return self.agent_id_buf[0..self.agent_id_len];
     }
 
+    /// The hook payload's `agent_type`: the active agent's resolved
+    /// frontmatter `name`, or "" when none is active. "For custom subagents,
+    /// this is the name field from the agent's frontmatter, not the
+    /// filename" -- `AgentSpec.name` is exactly that, since
+    /// `core/agents.zig` parses it out of the frontmatter block.
+    pub fn activeAgentType(self: *const AgentRuntime) []const u8 {
+        const spec = self.active_agent orelse return "";
+        return spec.name;
+    }
+
+    /// The session-level system prompt for this runtime's requests: the
+    /// subagent-scoped assembly when one was built (see
+    /// `session_system_prompt_owned`), otherwise the active agent
+    /// definition's own prompt.
+    fn sessionSystemPrompt(self: *const AgentRuntime) []const u8 {
+        if (self.session_system_prompt_owned) |v| return v;
+        if (self.active_agent) |spec| return spec.system_prompt;
+        return "";
+    }
+
     fn buildToolExecContext(self: *AgentRuntime) agent_tools.ToolExecContext {
         return .{
             .allocator = self.allocator,
@@ -7315,6 +7441,10 @@ pub const AgentRuntime = struct {
         if (out.transcript_path.len == 0) out.transcript_path = self.transcript_path;
         if (out.prompt_id.len == 0) out.prompt_id = self.promptId();
         if (out.agent_id.len == 0) out.agent_id = self.agentId();
+        // "Present when the session uses `--agent` or the hook fires inside a
+        // subagent": both of those are "an agent is active on this runtime",
+        // so every event this runtime fires carries it.
+        if (out.agent_type.len == 0) out.agent_type = self.activeAgentType();
         return out;
     }
 
@@ -7912,6 +8042,54 @@ pub const AgentRuntime = struct {
         self.suppress_compact_warning = true;
     }
 
+    /// Apply the configuration that is scoped to ONE spawned subagent, to a
+    /// freshly initialised `child` whose agent spec and explicit model
+    /// override (if any) are already in place.
+    ///
+    /// `append_system_prompt` is `cfg.append_subagent_system_prompt`, i.e.
+    /// `--append-subagent-system-prompt`. Because it is read from `cfg`, which
+    /// every child shares with its parent, "nested subagents included" needs
+    /// no threading: the child's own spawn site reads the same field. Pass ""
+    /// for a forked subagent, which is the documented exception ("apart from
+    /// a forked subagent, which reuses the conversation's own prompt").
+    ///
+    /// `explicit_model` is the model the caller passed with the tool call.
+    /// `CLAUDE_CODE_SUBAGENT_MODEL` is the LAST resort: "Two sources take
+    /// precedence over it: a model Claude passes when it spawns the agent,
+    /// and a `model` field in the agent's definition, including `inherit`."
+    /// So it applies only when neither is present -- a definition that says
+    /// `model: inherit` is a non-empty field and therefore wins, leaving the
+    /// child on the conversation's model.
+    ///
+    /// Best-effort by construction: an OOM building the joined prompt or an
+    /// unusable model string leaves the child on its inherited settings
+    /// rather than failing a spawn the operator did not ask to fail.
+    fn applySubagentScope(
+        child: *AgentRuntime,
+        append_system_prompt: []const u8,
+        explicit_model: ?[]const u8,
+    ) void {
+        if (append_system_prompt.len > 0) {
+            const base: []const u8 = if (child.active_agent) |spec| spec.system_prompt else "";
+            if (subagent_scope.joinSystemPrompt(child.allocator, base, append_system_prompt)) |joined| {
+                if (child.session_system_prompt_owned) |old| child.allocator.free(old);
+                child.session_system_prompt_owned = joined;
+            } else |_| {}
+        }
+
+        if (explicit_model != null) return;
+        if (child.active_agent) |spec| {
+            if (std.mem.trim(u8, spec.model, " \t\r\n").len > 0) return;
+        }
+        const requested = subagent_scope.defaultModelFromEnv() orelse return;
+        // "Accepts an alias such as `haiku` or a full model name", so the
+        // value goes through the same alias resolver `--model` uses; a custom
+        // name passes through unchanged.
+        const resolved = model_alias_mod.resolve(child.allocator, requested) catch return;
+        defer resolved.deinit(child.allocator);
+        child.applyModelOverride(resolved.model) catch {};
+    }
+
     /// tools-23: `subagent_type: "fork"`. Reference: "\"fork\" forks
     /// yourself (the fork inherits your full conversation context and
     /// always runs on your model -- a `model` override is ignored)." zcode
@@ -7938,7 +8116,10 @@ pub const AgentRuntime = struct {
         forked.model = pinned_model;
         forked.run_in_background = true; // a fork always runs in the background
 
-        return self.spawnBackgroundAgent(forked);
+        // "apart from a forked subagent, which reuses the conversation's own
+        // prompt": --append-subagent-system-prompt is the one piece of
+        // subagent scope a fork does NOT take.
+        return self.spawnBackgroundAgent(forked, false);
     }
 
     /// Render `history` as a flat `role: content` transcript and seed it
@@ -7964,7 +8145,8 @@ pub const AgentRuntime = struct {
         return std.fmt.allocPrint(allocator, "{s}/{s}", .{ provider, model });
     }
 
-    fn spawnBackgroundAgent(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig) ![]u8 {
+    /// `apply_prompt_append` is false only for a fork; see `spawnForkAgent`.
+    fn spawnBackgroundAgent(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig, apply_prompt_append: bool) ![]u8 {
         // swarm-tasks-11: resolve the background agent's working directory from
         // its isolation/cwd before duping the prompt, so a worktree notice can
         // be folded into the owned prompt and the worktree path threaded into
@@ -8065,6 +8247,9 @@ pub const AgentRuntime = struct {
             strict: bool,
             yolo_mode: bool,
             depth: u8,
+            /// `cfg.append_subagent_system_prompt`, or "" for a fork. Borrowed
+            /// from `cfg`, which outlives every background thread.
+            subagent_system_prompt_append: []const u8,
             prompt: []u8,
             agent: ?[]u8,
             model: ?[]u8,
@@ -8136,6 +8321,9 @@ pub const AgentRuntime = struct {
                         return;
                     };
                 }
+                // Same per-child scope the foreground path applies, after the
+                // two sources that outrank CLAUDE_CODE_SUBAGENT_MODEL.
+                applySubagentScope(&child, ctx.subagent_system_prompt_append, ctx.model);
 
                 const result = child.handlePrompt(ctx.prompt) catch |err| {
                     const msg = std.fmt.allocPrint(ctx.allocator, "Background agent failed: {s}", .{@errorName(err)}) catch return;
@@ -8166,6 +8354,7 @@ pub const AgentRuntime = struct {
             .strict = self.strict,
             .yolo_mode = self.yolo_mode,
             .depth = self.depth,
+            .subagent_system_prompt_append = if (apply_prompt_append) self.cfg.append_subagent_system_prompt else "",
             .prompt = prompt_owned,
             .agent = agent_name,
             .model = model_ref,
@@ -8388,7 +8577,7 @@ pub const AgentRuntime = struct {
             &self.snapshot,
             null,
             self.output_style,
-            if (self.active_agent) |agent| agent.system_prompt else "",
+            self.sessionSystemPrompt(),
             self.preferred_language,
             &self.instruction_cache,
             instruction_epoch,
@@ -8553,6 +8742,169 @@ test "tools-23: AgentRun subagent_type=fork always spawns in background even whe
     const result = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
     defer alloc.free(result);
     try testing.expect(std.mem.indexOf(u8, result, "background_agent_id=") != null);
+}
+
+test "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH refuses the spawn that would cross the boundary" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.MAX_SPAWN_DEPTH_ENV, "1");
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "delegate one layer deeper",
+        .agent = "general-purpose",
+        .run_in_background = false,
+    };
+
+    // A subagent already one layer down: "set `1` to turn nesting off", so
+    // its own Agent call is refused...
+    h.runtime.depth = 1;
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    // ...as an ERROR result, not as prose: `tool_error.marker` is what makes
+    // the wire's `tool_result` carry `is_error: true` for that `tool_use`.
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.MAX_SPAWN_DEPTH_ENV) != null);
+
+    // ...and the boundary is the layer, not the tool: at depth 0 the first
+    // layer is still allowed, so the call gets past the cap. Routed through
+    // the background spawn (which returns without a model round trip) so the
+    // assertion is about the cap and not about a provider.
+    h.runtime.depth = 0;
+    var bg = config;
+    bg.run_in_background = true;
+    const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), bg);
+    defer alloc.free(allowed);
+    try testing.expect(!tool_error_mod.isError(allowed));
+}
+
+test "bench-r4 subagent-scope: the documented default permits three layers and refuses the fourth" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background threads this test spawns
+
+    // No operator opinion: "(default: 3). At the default, subagents can spawn
+    // their own subagents, and a subagent at the third layer can't spawn
+    // further."
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try testing.expectEqual(@as(u8, 3), subagent_scope.maxSpawnDepthFromEnv());
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "delegate one layer deeper",
+        .agent = "general-purpose",
+        // Background, so the spawn returns without a model round trip: these
+        // assertions are about the ceiling, not about a provider.
+        .run_in_background = true,
+    };
+
+    // Layers 1, 2 and 3 are all reachable. This is what the hard-coded cap of
+    // 2 in the AgentRun dispatch layer made impossible: it refused at depth 2,
+    // so the third layer could never be created and every ceiling >= 2
+    // behaved identically to 2.
+    for ([_]u8{ 0, 1, 2 }) |parent_depth| {
+        h.runtime.depth = parent_depth;
+        const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+        defer alloc.free(allowed);
+        try testing.expect(!tool_error_mod.isError(allowed));
+    }
+
+    // The subagent at the third layer cannot spawn a fourth.
+    h.runtime.depth = 3;
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.MAX_SPAWN_DEPTH_ENV) != null);
+}
+
+test "bench-r4 subagent-scope: the AgentRun dispatch layer adds no depth cap of its own" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background thread this test spawns
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // The whole tool-call path, not just the spawn helper: a model-invoked
+    // AgentRun from a subagent already two layers down. The ceiling is
+    // `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`, enforced once at the spawn site
+    // for every route into it (AgentRun, a background spawn, a fork,
+    // `/subtask`), so this layer must not refuse on a cap of its own -- and
+    // the one it did have refused in prose, with no `tool_error.marker`, so
+    // the refusal reached the model with `is_error` unset.
+    h.runtime.depth = 2;
+    var trace = try AgentRuntime.handleAgentRunTool(
+        &h.runtime,
+        "AgentRun",
+        "prompt=delegate one layer deeper,run_in_background=true",
+    );
+    defer trace.deinit(alloc);
+    try testing.expect(!tool_error_mod.isError(trace.output));
+    try testing.expect(std.mem.indexOf(u8, trace.output, "nesting depth") == null);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "background_agent_id=") != null);
+}
+
+test "applySubagentScope appends the subagent prompt and defers to every model source above the env" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    const child = &h.runtime;
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.MODEL_ENV, "mock/env-default-model");
+
+    // No agent spec and no explicit model: the appended text is the whole
+    // session system prompt, and the environment default applies.
+    AgentRuntime.applySubagentScope(child, "Cite file paths.", null);
+    try testing.expectEqualStrings("Cite file paths.", child.sessionSystemPrompt());
+    try testing.expectEqualStrings("env-default-model", child.active_model);
+
+    // A model the caller passed with the Agent call outranks the
+    // environment: "Two sources take precedence over it: a model Claude
+    // passes when it spawns the agent, and a `model` field in the agent's
+    // definition."
+    try child.applyModelOverride("mock/explicit-model");
+    AgentRuntime.applySubagentScope(child, "Cite file paths.", "mock/explicit-model");
+    try testing.expectEqualStrings("explicit-model", child.active_model);
+
+    // Nothing to append: the session prompt stays whatever the agent spec
+    // (here: none) supplies, so the main-loop shape is untouched.
+    var fresh = try SkillGuardHarness.init(alloc, root, root);
+    defer fresh.deinit();
+    AgentRuntime.applySubagentScope(&fresh.runtime, "", null);
+    try testing.expectEqualStrings("", fresh.runtime.sessionSystemPrompt());
 }
 
 test "headless-sdk-missed-184: thinkingForFinalText recovers the real reasoning_text behind the final answer" {
@@ -10006,7 +10358,7 @@ test "hooks-permissions-04: PostToolBatch fires exactly once for a resolved roun
     // on if the file held two concatenated JSON objects).
 }
 
-test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent_id and the parent's prompt_id" {
+test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent_id and the parent's prompt_id and session identity" {
     const test_helpers = @import("core/test_helpers.zig");
     const alloc = testing.allocator;
 
@@ -10089,6 +10441,117 @@ test "hooks-permissions-09: SubagentStart/SubagentStop carry a synthesized agent
     try testing.expectEqualStrings("prompt_parent-1", stop_parsed.value.object.get("prompt_id").?.string);
     // Same sub-agent spawn -> same agent_id on both hooks.
     try testing.expectEqualStrings(agent_id, stop_parsed.value.object.get("agent_id").?.string);
+
+    // ...and the same `session_id`/`transcript_path`, which is the pair the
+    // hooks contract documents as always present and as what a hook keys its
+    // log lines on. SubagentStart fires on the CHILD (so `additionalContext`
+    // lands in the child's history) while SubagentStop fires on the parent,
+    // and the child mints its own session id at init -- so the start event
+    // has to carry the parent's identity explicitly or the two halves of one
+    // subagent report different sessions and nothing correlates them.
+    try testing.expectEqualStrings(h.runtime.session_id, start_parsed.value.object.get("session_id").?.string);
+    try testing.expectEqualStrings(
+        start_parsed.value.object.get("session_id").?.string,
+        stop_parsed.value.object.get("session_id").?.string,
+    );
+    try testing.expectEqualStrings(h.runtime.transcript_path, start_parsed.value.object.get("transcript_path").?.string);
+    try testing.expectEqualStrings(
+        start_parsed.value.object.get("transcript_path").?.string,
+        stop_parsed.value.object.get("transcript_path").?.string,
+    );
+}
+
+test "bench-r4 subagent-scope: a project-scope SubagentStart hook still fires for a cwd-isolated child" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |h| {
+            if (alloc.dupeSentinel(u8, h, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(h);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    // The conversation's workspace is a directory of its own, NOT the pinned
+    // HOME: `<HOME>/.claude/settings.json` is a user-scope file, which is
+    // discovered from HOME and trusted unconditionally, so a hook written
+    // there would say nothing about cwd resolution.
+    try tmp.dir.createDirPath(core_rt.io, "proj");
+    const proj = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(proj);
+
+    // A hook configured in the CONVERSATION's workspace, at project scope --
+    // `<cwd>/.claude/settings.json`, which is found by resolving `ctx.cwd`,
+    // and gated by that same `ctx.cwd`'s workspace trust.
+    const start_sentinel = try std.fs.path.join(alloc, &.{ root, "subagent_start.json" });
+    defer alloc.free(start_sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"SubagentStart\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'\"}}]}}]}}}}",
+        .{start_sentinel},
+    );
+    defer alloc.free(settings);
+    try skillGuardWriteFile(tmp.dir, "proj/.claude/settings.json", settings);
+
+    // The child runs somewhere else entirely: an absolute `cwd` override is
+    // the same `resolveChildCwd` branch a `"worktree"` isolation takes, minus
+    // the git plumbing. Nothing about that directory should move hook
+    // discovery or the trust gate off the conversation's workspace.
+    try tmp.dir.createDirPath(core_rt.io, "elsewhere");
+    const elsewhere = try test_helpers.tmpDirPath(alloc, &tmp, "elsewhere");
+    defer alloc.free(elsewhere);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    // Project-scope settings hooks are trust-gated; grant the workspace so
+    // this test is about cwd resolution and not about trust.
+    try env_mod.setOverride(workspace_trust_mod.ENV_POLICY, "always");
+
+    var h = try SkillGuardHarness.init(alloc, root, proj);
+    defer h.deinit();
+    hooks_test_override = true;
+    defer hooks_test_override = false;
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "say hi",
+        .model = "mock/mock-agent",
+        .cwd_override = elsewhere,
+        .max_rounds = 1,
+    };
+    const result = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "cwd override does not exist") == null);
+
+    const start_bytes = std.Io.Dir.cwd().readFileAlloc(core_rt.io, start_sentinel, alloc, .limited(64 * 1024)) catch |err| {
+        std.debug.print(
+            "project-scope SubagentStart hook did not fire for a child at {s}: {s} ({any})\n",
+            .{ elsewhere, start_sentinel, err },
+        );
+        return error.SubagentStartHookDidNotRun;
+    };
+    defer alloc.free(start_bytes);
+    var start_parsed = try std.json.parseFromSlice(std.json.Value, alloc, start_bytes, .{});
+    defer start_parsed.deinit();
+    try testing.expectEqualStrings("SubagentStart", start_parsed.value.object.get("hook_event_name").?.string);
+    // And the payload reports the conversation's cwd, matching the
+    // SubagentStop event fired on the parent.
+    try testing.expectEqualStrings(h.runtime.cwd, start_parsed.value.object.get("cwd").?.string);
 }
 
 fn hooksPermissions03DummyAskUser(ctx: *anyopaque, allocator: std.mem.Allocator, question: []const u8, choices: []const []const u8) anyerror![]u8 {

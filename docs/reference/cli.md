@@ -161,6 +161,8 @@ Flags:
       --transcript-max-lines <n>
       --append-system-prompt <text>         Inline text appended to system prompt for this run
       --append-system-prompt-file <path>    Read append-system-prompt from a file
+      --append-subagent-system-prompt <text>       Text appended to every subagent's system prompt
+      --append-subagent-system-prompt-file <path>  Read append-subagent-system-prompt from a file
       --strict
       --approve-high
   -y, --yolo                      Auto-approve high-risk tool calls (use with care)

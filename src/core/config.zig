@@ -146,6 +146,18 @@ pub const Config = struct {
     preferred_notif_channel: []u8,
     output_style: []u8,
     append_system_prompt: []u8,
+    /// `--append-subagent-system-prompt` / `--append-subagent-system-prompt-file`:
+    /// "Append custom text to the end of every subagent's system prompt,
+    /// nested subagents included, apart from a forked subagent, which reuses
+    /// the conversation's own prompt."
+    ///
+    /// Deliberately its OWN field rather than folded into
+    /// `append_system_prompt`: that one is read by every loop, so reusing it
+    /// would put the operator's subagent rule into the main conversation's
+    /// system prompt too, which is the exact half of the documented
+    /// behaviour the flag excludes. Only the sub-agent spawn site
+    /// (`agent_runtime.applySubagentScope`) reads this.
+    append_subagent_system_prompt: []u8,
     /// Optional hard cap on how many conversation turns reach the model.
     /// 0 (the default) means "no turn-count cap": the history window is
     /// driven by the token budget in `prompt_helpers.historyWindowStart`
@@ -611,6 +623,7 @@ pub const Config = struct {
             .preferred_notif_channel = try allocator.dupe(u8, "auto"),
             .output_style = try allocator.dupe(u8, "default"),
             .append_system_prompt = try allocator.dupe(u8, ""),
+            .append_subagent_system_prompt = try allocator.dupe(u8, ""),
             .max_history_turns = 0,
             .max_tool_rounds = 30,
             .tool_output_artifact_threshold_bytes = @import("tool_artifacts.zig").DEFAULT_THRESHOLD_BYTES,
@@ -698,6 +711,7 @@ pub const Config = struct {
         allocator.free(self.preferred_notif_channel);
         allocator.free(self.feature_kill_switches);
         allocator.free(self.append_system_prompt);
+        allocator.free(self.append_subagent_system_prompt);
         allocator.free(self.control_plane_url);
         allocator.free(self.control_plane_token);
         allocator.free(self.egress_allowlist);

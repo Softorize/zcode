@@ -149,6 +149,7 @@ pub const keys = [_]KeySpec{
     .{ .name = "preferred_notif_channel", .kind = .string, .enum_values = &notif_channels },
     .{ .name = "output_style", .kind = .string },
     .{ .name = "append_system_prompt", .kind = .string },
+    .{ .name = "append_subagent_system_prompt", .kind = .string },
     .{ .name = "max_history_turns", .kind = .integer },
     .{ .name = "max_tool_rounds", .kind = .integer },
     .{ .name = "max_budget_usd", .kind = .number },

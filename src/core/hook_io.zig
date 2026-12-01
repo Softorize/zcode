@@ -65,18 +65,25 @@ pub const Result = struct {
 
 /// hooks-permissions-09: base fields the reference's shared `Se` zod schema
 /// puts on EVERY hook invocation, tool or lifecycle alike -- `session_id`,
-/// `transcript_path`, `permission_mode`, `agent_id`, `prompt_id` (the
-/// reference also carries `agent_type`/`effort`, not modeled here: zcode has
-/// no reference-shaped agent-type/effort-tag to surface at the hook layer
-/// yet). An empty string means "the caller had nothing to report" and the
-/// field is omitted entirely, not emitted as `""`, so a hook script's
-/// `.session_id // empty` idiom sees an absent key rather than a blank one.
+/// `transcript_path`, `permission_mode`, `agent_id`, `prompt_id`,
+/// `agent_type`. (`effort` is still not modeled: zcode has no
+/// reference-shaped effort tag to surface at the hook layer yet.) An empty
+/// string means "the caller had nothing to report" and the field is omitted
+/// entirely, not emitted as `""`, so a hook script's `.session_id // empty`
+/// idiom sees an absent key rather than a blank one.
 pub const HookBaseFields = struct {
     session_id: []const u8 = "",
     transcript_path: []const u8 = "",
     permission_mode: []const u8 = "",
     agent_id: []const u8 = "",
     prompt_id: []const u8 = "",
+    /// The documented common field: "Agent name (for example, `"Explore"` or
+    /// `"security-reviewer"`). Present when the session uses `--agent` or the
+    /// hook fires inside a subagent. For subagents, the subagent's type takes
+    /// precedence over the session's `--agent` value." It is the resolved
+    /// `name` from the agent's frontmatter, not the filename -- which is also
+    /// what a `SubagentStart` matcher selects on.
+    agent_type: []const u8 = "",
 };
 
 fn writeBaseFields(w: anytype, base: HookBaseFields) !void {
@@ -85,6 +92,7 @@ fn writeBaseFields(w: anytype, base: HookBaseFields) !void {
     if (base.prompt_id.len > 0) try w.print(",\"prompt_id\":{f}", .{std.json.fmt(base.prompt_id, .{})});
     if (base.permission_mode.len > 0) try w.print(",\"permission_mode\":{f}", .{std.json.fmt(base.permission_mode, .{})});
     if (base.agent_id.len > 0) try w.print(",\"agent_id\":{f}", .{std.json.fmt(base.agent_id, .{})});
+    if (base.agent_type.len > 0) try w.print(",\"agent_type\":{f}", .{std.json.fmt(base.agent_type, .{})});
 }
 
 /// hooks-permissions-09: per-event extensions layered on top of the tool-event
@@ -757,6 +765,36 @@ test "hooks-permissions-09: buildLifecycleEventPayload emits base fields alongsi
     try testing.expectEqualStrings("do the thing", parsed.value.object.get("prompt").?.string);
     try testing.expectEqualStrings("sess-9", parsed.value.object.get("session_id").?.string);
     try testing.expectEqualStrings("plan", parsed.value.object.get("permission_mode").?.string);
+}
+
+test "buildLifecycleEventPayload emits agent_type, and omits it when empty" {
+    const with = try buildLifecycleEventPayload(
+        testing.allocator,
+        "SubagentStart",
+        "/repo",
+        .{},
+        .{ .agent_id = "agent_1f", .agent_type = "security-reviewer" },
+    );
+    defer testing.allocator.free(with);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, with, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("SubagentStart", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("agent_1f", parsed.value.object.get("agent_id").?.string);
+    try testing.expectEqualStrings("security-reviewer", parsed.value.object.get("agent_type").?.string);
+
+    // No agent active: the key is absent, not blank, so a hook script's
+    // `.agent_type // empty` idiom still sees an absent key.
+    const without = try buildLifecycleEventPayload(
+        testing.allocator,
+        "SubagentStart",
+        "/repo",
+        .{},
+        .{ .agent_id = "agent_1f" },
+    );
+    defer testing.allocator.free(without);
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, testing.allocator, without, .{});
+    defer parsed2.deinit();
+    try testing.expect(parsed2.value.object.get("agent_type") == null);
 }
 
 test "hooks-permissions-10: buildLifecycleEventPayload emits notification_type" {

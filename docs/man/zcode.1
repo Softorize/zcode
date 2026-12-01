@@ -1,4 +1,4 @@
-.TH ZCODE 1 "2026-12-01" "zcode 0.12.76" "User Commands"
+.TH ZCODE 1 "2026-12-01" "zcode 0.12.77" "User Commands"
 .SH NAME
 zcode \- Enterprise coding agent CLI
 .SH SYNOPSIS
@@ -156,6 +156,8 @@ Flags:
       --transcript-max-lines <n>
       --append-system-prompt <text>         Inline text appended to system prompt for this run
       --append-system-prompt-file <path>    Read append-system-prompt from a file
+      --append-subagent-system-prompt <text>       Text appended to every subagent's system prompt
+      --append-subagent-system-prompt-file <path>  Read append-subagent-system-prompt from a file
       --strict
       --approve-high
   -y, --yolo                      Auto-approve high-risk tool calls (use with care)
