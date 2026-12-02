@@ -898,8 +898,10 @@ test "file_watcher: the tool-call fallback stands down only for a path this watc
     try testing.expect(isWatchedPath(root, "sub/../.env"));
 
     // Nothing watches these, so the fallback is the ONLY source of the event
-    // for them and has to stay alive -- the bug this replaces suppressed it
-    // process-wide the moment any watcher started.
+    // for them and has to stay alive. A watcher IS live -- that is exactly the
+    // condition the old process-global gate tripped on, suppressing the
+    // fallback for every path in the session, watched or not.
+    try testing.expect(isWatching());
     try testing.expect(!isWatchedPath(root, "src/a.zig"));
     try testing.expect(!isWatchedPath(root, ".envrc"));
     try testing.expect(!isWatchedPath(root, "sub/.env"));

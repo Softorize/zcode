@@ -258,6 +258,23 @@ test "matchesFieldPipeOnly: comma and space stay literal for paths" {
     try testing.expect(matchesFieldPipeOnly("src/*.zig", "src/main.zig"));
 }
 
+test "isGlobPattern: exactly the metacharacters this engine implements" {
+    try testing.expect(isGlobPattern("*"));
+    try testing.expect(isGlobPattern("*.zig"));
+    try testing.expect(isGlobPattern("src/**/*.ts"));
+    try testing.expect(isGlobPattern("?.env"));
+
+    try testing.expect(!isGlobPattern(".env"));
+    try testing.expect(!isGlobPattern("src/config.ts"));
+    try testing.expect(!isGlobPattern(""));
+    // `[` is not a metacharacter for `matchesFieldSegment`, so it must not be
+    // one here either -- a caller asking "name or pattern?" has to get the
+    // answer this engine would act on.
+    try testing.expect(!isGlobPattern("[abc].txt"));
+    try testing.expect(matchesFieldPipeOnly("[abc].txt", "[abc].txt"));
+    try testing.expect(!matchesFieldPipeOnly("[abc].txt", "a.txt"));
+}
+
 test "matchesIf: Tool(content) gates by tool name and input glob" {
     // matching tool + matching content
     try testing.expect(matchesIf("Bash(git *)", "Bash", "git status"));
