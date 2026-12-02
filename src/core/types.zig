@@ -296,6 +296,15 @@ pub const PromptEnvelope = struct {
     preprocessor_intent: []const u8 = "",
     focus_directive: []const u8 = "",
     mcp_server_instructions: []const McpServerInstruction = &.{},
+    /// The `mcp__<server>__<tool>` names this session keeps behind
+    /// `ToolSearch`: "Tool search keeps MCP context usage low by deferring
+    /// tool definitions until Claude needs them. Only tool names and server
+    /// instructions load at session start." Their full schemas are NOT in
+    /// `tool_schemas`; the MCP system-reminder block lists the names so the
+    /// model knows what it can load, and `ToolSearch` resolves them against
+    /// the live MCP client. Empty when tool search is off
+    /// (`ENABLE_TOOL_SEARCH=false`) or no server has deferred tools.
+    deferred_mcp_tool_names: []const []const u8 = &.{},
     /// Per-turn model-awareness skill listing (empty = none). Rendered as a
     /// <system-reminder name="zcode-skills"> section so the model discovers and
     /// invokes skills. See core/skills.renderModelListing.

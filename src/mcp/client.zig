@@ -22,6 +22,7 @@ const websocket = @import("websocket.zig");
 const parsers = @import("parsers.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 const mcp_name = @import("../core/mcp_name.zig");
+const tool_search_policy = @import("../core/tool_search_policy.zig");
 
 // Connection / handshake budget. Reference: client.ts:456-458
 // getConnectionTimeoutMs = MCP_TIMEOUT || 30000.
@@ -251,6 +252,14 @@ pub const ToolInfo = struct {
     /// `core/mcp_output_limits.textResultThreshold`). Null is "no
     /// annotation": the tool uses the default.
     max_result_size_chars: ?usize = null,
+    /// The tool's `_meta["anthropic/alwaysLoad"]`: "To control how one of
+    /// your server's tools loads, set `anthropic/alwaysLoad` in that tool's
+    /// `_meta` object." `true` loads the tool upfront even while tool search
+    /// defers the rest of the server; `false` keeps it deferred when the
+    /// configuration exempts the whole server. Null is "no marking", which is
+    /// a third answer, not a synonym for either -- see
+    /// `core/tool_search_policy.Plan.shouldDefer`.
+    always_load: ?bool = null,
 };
 
 pub const ResourceInfo = struct {
@@ -1793,6 +1802,39 @@ pub const Client = struct {
         return null;
     }
 
+    /// Fill `names`/`texts` with every server that sent an `instructions`
+    /// block at handshake and still has a live session, and return how many
+    /// were written. Both slices are borrowed from the Client's own cache and
+    /// stay valid until the next `cacheServerInstructions` for that server or
+    /// Client deinit; neither allocates and nothing connects.
+    ///
+    /// This is the set the docs mean by "Only tool names and server
+    /// instructions load at session start": it is keyed on the HANDSHAKE, not
+    /// on whether the server's tools ended up in this turn's tool set, so a
+    /// server whose tools are deferred behind `ToolSearch` still contributes
+    /// its instructions -- that is the whole point of the field under tool
+    /// search ("the server instructions field becomes more useful with tool
+    /// search enabled ... Server instructions help Claude understand when to
+    /// search for your tools").
+    pub fn collectServerInstructions(
+        self: *Client,
+        names: [][]const u8,
+        texts: [][]const u8,
+    ) usize {
+        const cap = @min(names.len, texts.len);
+        var count: usize = 0;
+        var it = self.server_instructions.iterator();
+        while (it.next()) |entry| {
+            if (count >= cap) break;
+            if (entry.value_ptr.*.len == 0) continue;
+            if (!self.isConnected(entry.key_ptr.*)) continue;
+            names[count] = entry.key_ptr.*;
+            texts[count] = entry.value_ptr.*;
+            count += 1;
+        }
+        return count;
+    }
+
     /// Remember what `initialize` said this server supports. Called from
     /// every transport's handshake with the raw response, so the advertised
     /// tool set can honour "Claude Code automatically provides tools to list
@@ -1851,6 +1893,23 @@ pub const Client = struct {
         const cfg = self.serverConfigFor(server_name) orelse return false;
         if (cfg.always_load) |always| return always;
         return self.connect_upfront_by_default and cfg.from_cli_flag;
+    }
+
+    /// What this server's own configuration says about deferral, for
+    /// `core/tool_search_policy.Plan.shouldDefer`. A server with no entry at
+    /// all (nothing configured under that name) answers "field absent, not
+    /// an inline server", which leaves the session mode in charge.
+    ///
+    /// `inline_config` is the documented set for which a tool's own
+    /// `anthropic/alwaysLoad: false` is honoured -- a server "passed with
+    /// `--mcp-config`, supplied by an Agent SDK application, or provided by a
+    /// plugin" -- which is `from_cli_flag` plus a plugin-sourced entry.
+    pub fn serverDeferralPolicy(self: *Client, server_name: []const u8) tool_search_policy.ServerPolicy {
+        const cfg = self.serverConfigFor(server_name) orelse return .{};
+        return .{
+            .always_load = cfg.always_load,
+            .inline_config = cfg.from_cli_flag or cfg.plugin_source != null,
+        };
     }
 
     /// Connect every configured server whose tools must be in the model's
@@ -2531,6 +2590,7 @@ pub const Client = struct {
                 // path and the permission gate ever read.
                 .requires_user_interaction = t.requires_user_interaction,
                 .max_result_size_chars = t.max_result_size_chars,
+                .always_load = t.always_load,
             }) catch {
                 self.allocator.free(name);
                 self.allocator.free(description);
@@ -2649,11 +2709,22 @@ pub const Client = struct {
         allocator.free(tool.name);
         safe.name = safe_name;
 
-        // Sanitize, then cap the description to the MCP advertise limit (PRD
-        // #534 P5) so an oversized server description can't bloat the prompt.
+        // Sanitize, then cap the description so an oversized server
+        // description can't bloat the cache. The ceiling is the LARGEST
+        // documented advertise limit -- 16,384 characters for a tool loaded
+        // through tool search, or whatever
+        // `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` replaced both limits with
+        // -- so this never cuts below what the advertise path would show.
+        //
+        // bench-r9: it used to be a flat 2,048 here, a second and unrelated
+        // cap that silently won over the documented limits and over the
+        // environment override. The real per-tool cut now happens once, in
+        // `tools/tool_schemas.sanitizeMcpDescription`, against the limit the
+        // tool's own deferral state resolves to.
         const safe_desc = try unicode.stripDangerousUnicode(allocator, tool.description);
         allocator.free(tool.description);
-        const capped_desc = mcp_output_limits.truncateDescription(allocator, safe_desc) catch |e| {
+        const cache_desc_ceiling = tool_search_policy.descriptionLimitFor(true);
+        const capped_desc = mcp_output_limits.truncateDescription(allocator, safe_desc, cache_desc_ceiling) catch |e| {
             allocator.free(safe_desc);
             return e;
         };
@@ -5192,6 +5263,34 @@ test "cacheServerInstructions stores and retrieves a single entry" {
     try client.cacheServerInstructions("kali", "Always pass a target to nmap_scan.");
     const cached = client.getServerInstructions("kali").?;
     try testing.expectEqualStrings("Always pass a target to nmap_scan.", cached);
+}
+
+test "bench-r9: collectServerInstructions reports only servers with a live session" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const registry_path = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer allocator.free(registry_path);
+    const full_path = try std.fs.path.join(allocator, &.{ registry_path, "registry.json" });
+    defer allocator.free(full_path);
+
+    var client = try Client.init(allocator, full_path);
+    defer client.deinit();
+
+    var names: [8][]const u8 = undefined;
+    var texts: [8][]const u8 = undefined;
+
+    // Nothing cached at all.
+    try testing.expectEqual(@as(usize, 0), client.collectServerInstructions(&names, &texts));
+
+    // A cached entry whose server has no session is NOT reported: this is the
+    // stale-entry guard the prompt renderer used to duplicate by
+    // cross-checking the advertised tool set, which broke the moment a
+    // connected server's tools were deferred behind tool search.
+    try client.cacheServerInstructions("ghost", "This should not appear.");
+    try testing.expect(!client.isConnected("ghost"));
+    try testing.expectEqual(@as(usize, 0), client.collectServerInstructions(&names, &texts));
 }
 
 test "cacheServerInstructions overwrites existing entry" {

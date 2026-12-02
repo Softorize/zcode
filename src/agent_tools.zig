@@ -481,6 +481,12 @@ pub fn isModeControlTool(name: []const u8) bool {
     return matchesToolName(name, &.{ "EnterPlanMode", "enter_plan_mode", "ExitPlanMode", "exit_plan_mode" });
 }
 
+/// The deferred half of the tool set is reachable only through this tool, so
+/// it is the one handler that has to be told which names the session may see.
+pub fn isToolSearchTool(name: []const u8) bool {
+    return matchesToolName(name, &.{ "ToolSearch", "tool_search" });
+}
+
 pub fn filterAgentSchemas(allocator: std.mem.Allocator, schemas: []const types.ToolSchema, agent: *const agents_mod.AgentSpec) ![]types.ToolSchema {
     var out = std.array_list.Managed(types.ToolSchema).init(allocator);
     errdefer {
@@ -862,6 +868,109 @@ pub const ToolRemoval = struct {
         return toolNameListContains(self.cfg.tools_allowlist, tool_name);
     }
 };
+
+/// The name-based half of the advertised-tool filter chain, as one predicate
+/// over a single tool NAME.
+///
+/// Four of the passes that build a round's advertised schema list judge a
+/// tool by its name alone: plan/review mode's read-only set
+/// (`filterReadOnlySchemas`), an active agent's own `tools:` list
+/// (`filterAgentSchemas`), `--tools`/`--allowedTools`/`--disallowedTools`
+/// (`filterByCliToolFlags`), and the switches that REMOVE a tool -- a bare
+/// `permissions.deny` entry, `--restricted`, `CLAUDE_CODE_DISABLE_WEB_FETCH`
+/// (`filterByToolRemoval`). Every one of them is a filter over SCHEMAS, which
+/// is no help to the two places that hold tool names and no schemas:
+///
+///   * the deferred half of the MCP tool set, which reaches the model as a
+///     list of names in the MCP system reminder ("Deferred MCP tools: ..."),
+///     and
+///   * `ToolSearch`, which is handed a name and answers with a schema.
+///
+/// Both of those used to take the raw name list, so a tool the operator had
+/// removed with `--disallowedTools`/`permissions.deny`/`--restricted`, or one
+/// outside a subagent's `tools:` list, was still named to the model and still
+/// had its full schema served on request -- disclosure plus wasted rounds,
+/// since dispatch refuses the call. Deriving both sets from this one
+/// predicate is what keeps them from disagreeing.
+///
+/// Each branch repeats the condition the chain guards its own pass with, so a
+/// tool the chain keeps is never dropped here. The two passes left out are the
+/// ones that are not name-only policy: the non-git-workspace filter and the
+/// read-only-stall `filterNonInspectionSchemas` guard, neither of which can
+/// match an `mcp__*` name.
+pub const ToolVisibility = struct {
+    cfg: *const @import("core/config.zig").Config,
+    read_only_tools: bool,
+    active_agent: ?agents_mod.AgentSpec,
+    has_cli_filters: bool,
+    removal: ToolRemoval,
+
+    pub fn resolve(
+        cfg: *const @import("core/config.zig").Config,
+        rules: ?*const permission_rules_mod.Store,
+        cwd: []const u8,
+        active_agent: ?agents_mod.AgentSpec,
+        read_only_tools: bool,
+    ) ToolVisibility {
+        return .{
+            .cfg = cfg,
+            .read_only_tools = read_only_tools,
+            .active_agent = active_agent,
+            .has_cli_filters = hasCliToolFilters(cfg),
+            .removal = ToolRemoval.resolve(cfg, rules, cwd),
+        };
+    }
+
+    /// Would a schema named `tool_name` survive the filter chain?
+    pub fn allows(self: ToolVisibility, tool_name: []const u8) bool {
+        if (self.read_only_tools and !isReadOnlyTool(tool_name)) return false;
+        if (self.active_agent) |agent| {
+            if (agent.tools.len > 0 and !agents_mod.allowsAllTools(&agent) and
+                !agents_mod.allowsTool(&agent, tool_name)) return false;
+        }
+        if (self.has_cli_filters and isToolBlockedByCliFlags(self.cfg, tool_name)) return false;
+        if (self.removal.any() and self.removal.removes(tool_name)) return false;
+        return true;
+    }
+
+    /// The same predicate as a value a tool handler can carry: `ToolSearch`
+    /// lives in `tools/tool_dispatch.zig`, which cannot see this module (it is
+    /// the layer below), so the decision travels as a callback on the tool
+    /// request rather than as config the handler re-interprets.
+    ///
+    /// Borrows `self`, which must outlive the dispatch call.
+    pub fn dispatchFilter(self: *const ToolVisibility) tool_registry.ToolVisibilityFilter {
+        return .{ .ctx = @ptrCast(self), .allows_fn = allowsErased };
+    }
+
+    fn allowsErased(ctx: *const anyopaque, tool_name: []const u8) bool {
+        const self: *const ToolVisibility = @ptrCast(@alignCast(ctx));
+        return self.allows(tool_name);
+    }
+};
+
+/// Drop every name `visibility` does not allow, in order. Caller frees the
+/// result with `tool_registry.freeToolNames`; `names` is left untouched.
+///
+/// This is `filterByCliToolFlags`/`filterByToolRemoval` for the half of a
+/// tool round that is names only -- the deferred MCP set. See `ToolVisibility`.
+pub fn filterToolNames(
+    allocator: std.mem.Allocator,
+    names: []const []const u8,
+    visibility: ToolVisibility,
+) ![][]const u8 {
+    var out = std.array_list.Managed([]const u8).init(allocator);
+    errdefer {
+        for (out.items) |n| allocator.free(n);
+        out.deinit();
+    }
+    for (names) |name| {
+        if (!visibility.allows(name)) continue;
+        try out.ensureUnusedCapacity(1);
+        out.appendAssumeCapacity(try allocator.dupe(u8, name));
+    }
+    return out.toOwnedSlice();
+}
 
 /// mcp-ide-02: the deny-shaped half of `isToolBlockedByCliFlags` --
 /// `--disallowedTools` only. A second name for the same call (the canonical
@@ -3721,12 +3830,30 @@ fn runApprovedToolTrace(
         ctx.sandbox_override_approved,
     );
 
+    // bench-r9 mcp-tool-advertisement: `ToolSearch` turns a tool NAME into a
+    // full SCHEMA, so it has to be held to the same tool set the request was
+    // built from -- otherwise a tool the operator removed, or one outside a
+    // subagent's `tools:` list, is still disclosed on request. Resolved only
+    // for that one tool (it reads the rule store and the environment) and
+    // borrowed by `req` for the dispatch below, so it must outlive it.
+    //
+    // Resolved with `read_only_tools = false` on purpose: the four switches
+    // this filter enforces are the operator saying the tool does not exist for
+    // this session, while plan/review mode is a per-round narrowing that
+    // `executeToolCall` and the loop already enforce when the call is actually
+    // made. Withholding a schema there would only cost the model a round.
+    var tool_visibility: ?ToolVisibility = if (isToolSearchTool(name))
+        ToolVisibility.resolve(ctx.cfg, ctx.permission_rules, ctx.cwd, ctx.active_agent, false)
+    else
+        null;
+
     const req = tool_registry.ToolExecutionRequest{
         .name = name,
         .args = effective_args,
         .cwd = ctx.cwd,
         .sandbox_profile = sandbox_resolution.profile,
         .approve_high = true,
+        .tool_visibility = if (tool_visibility) |*vis| vis.dispatchFilter() else null,
         // lost-work-05: the handler-level path-safety floor must honour the
         // answer `pathSafetyGate` already got. False for every direct caller
         // of `dispatch` (the parallel read-only batch, the API server), so
@@ -10728,6 +10855,114 @@ test "bench-r3 tool-set-visibility: filterByToolRemoval drops exactly the remove
     // The domain-scoped rule left WebFetch advertised, as its own parity
     // scenario (webfetch-domain-deny-keeps-tool) requires.
     try testing.expectEqualStrings("WebFetch", filtered[1].name);
+}
+
+test "bench-r9 mcp-tool-advertisement: a deferred MCP name obeys the switches that remove its schema" {
+    // The deferred half of the tool set reaches the model as NAMES, so the
+    // schema filters cannot see it. A tool removed by `--disallowedTools`, by
+    // a bare `permissions.deny` rule or by `--restricted` must be gone from
+    // that list too -- otherwise it is advertised by name and ToolSearch
+    // serves its schema, for a call dispatch then refuses.
+    const config_mod = @import("core/config.zig");
+    const names = [_][]const u8{ "mcp__bench__echo", "mcp__bench__fetch" };
+
+    {
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.disallowed_tools);
+        cfg.disallowed_tools = try testing.allocator.dupe(u8, "mcp__bench__echo");
+
+        const visibility = ToolVisibility.resolve(&cfg, null, "/repo", null, false);
+        try testing.expect(!visibility.allows("mcp__bench__echo"));
+        try testing.expect(visibility.allows("mcp__bench__fetch"));
+
+        const kept = try filterToolNames(testing.allocator, &names, visibility);
+        defer tool_registry.freeToolNames(testing.allocator, kept);
+        try testing.expectEqual(@as(usize, 1), kept.len);
+        try testing.expectEqualStrings("mcp__bench__fetch", kept[0]);
+    }
+
+    {
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        var rules = permission_rules_mod.Store.init(testing.allocator);
+        defer rules.deinit();
+        try rules.addRuleString(.deny, .global, "mcp__bench__*", "settings.json", "project");
+
+        const visibility = ToolVisibility.resolve(&cfg, &rules, "/repo", null, false);
+        const kept = try filterToolNames(testing.allocator, &names, visibility);
+        defer tool_registry.freeToolNames(testing.allocator, kept);
+        try testing.expectEqual(@as(usize, 0), kept.len);
+    }
+
+    {
+        // Plan/review mode advertises the read-only set only, and no `mcp__*`
+        // name is in it -- so a read-only round must not name a deferred MCP
+        // tool it would refuse at dispatch either.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        const visibility = ToolVisibility.resolve(&cfg, null, "/repo", null, true);
+        const kept = try filterToolNames(testing.allocator, &names, visibility);
+        defer tool_registry.freeToolNames(testing.allocator, kept);
+        try testing.expectEqual(@as(usize, 0), kept.len);
+        // ToolSearch itself stays reachable in a read-only round, which is what
+        // keeps the deferred half addressable from plan mode at all.
+        try testing.expect(visibility.allows("ToolSearch"));
+    }
+
+    {
+        // A subagent with its own `tools:` list: same rule, so the names it is
+        // told about match the schemas it was given.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+
+        var agent_tools_list = try testing.allocator.alloc([]u8, 2);
+        agent_tools_list[0] = try testing.allocator.dupe(u8, "Read");
+        agent_tools_list[1] = try testing.allocator.dupe(u8, "mcp__bench__fetch");
+        var agent = agents_mod.AgentSpec{
+            .name = try testing.allocator.dupe(u8, "scoped"),
+            .description = try testing.allocator.dupe(u8, ""),
+            .system_prompt = try testing.allocator.dupe(u8, "p"),
+            .model = try testing.allocator.dupe(u8, ""),
+            .mode = .execution,
+            .tools = agent_tools_list,
+            .scope = .workspace,
+            .source_path = try testing.allocator.dupe(u8, "x"),
+            .mcp_servers = &.{},
+            .disallowed_tools = &.{},
+            .skills = &.{},
+            .effort = try testing.allocator.dupe(u8, ""),
+            .permission_mode = try testing.allocator.dupe(u8, ""),
+            .max_turns = null,
+            .memory = try testing.allocator.dupe(u8, ""),
+            .hooks_json = try testing.allocator.dupe(u8, ""),
+            .color = try testing.allocator.dupe(u8, ""),
+        };
+        defer agent.deinit(testing.allocator);
+
+        const visibility = ToolVisibility.resolve(&cfg, null, "/repo", agent, false);
+        const kept = try filterToolNames(testing.allocator, &names, visibility);
+        defer tool_registry.freeToolNames(testing.allocator, kept);
+        try testing.expectEqual(@as(usize, 1), kept.len);
+        try testing.expectEqualStrings("mcp__bench__fetch", kept[0]);
+    }
+}
+
+test "bench-r9 mcp-tool-advertisement: denying ToolSearch is still what loads MCP tools upfront" {
+    // The deferral policy asks `visibility.allows("ToolSearch")` where it used
+    // to ask a bespoke `toolSearchReachable`: one predicate for both halves of
+    // the round, so they cannot disagree.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var rules = permission_rules_mod.Store.init(testing.allocator);
+    defer rules.deinit();
+
+    try testing.expect(ToolVisibility.resolve(&cfg, &rules, "/repo", null, false).allows("ToolSearch"));
+
+    try rules.addRuleString(.deny, .global, "ToolSearch", "settings.json", "project");
+    try testing.expect(!ToolVisibility.resolve(&cfg, &rules, "/repo", null, false).allows("ToolSearch"));
 }
 
 test "cli-flags-missed-113/117: --brief gates SendUserMessage, off by default" {

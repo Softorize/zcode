@@ -2918,17 +2918,54 @@ pub const AgentRuntime = struct {
                 var owned_tool_schemas: ?[]types.ToolSchema = null;
                 defer if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
 
+                // The MCP tools this round keeps behind ToolSearch. Collected
+                // from the same deferral policy the tool-set builder applies,
+                // so the names the model is told about are exactly the ones
+                // whose schemas are NOT in the request.
+                var owned_deferred_mcp_names: ?[][]const u8 = null;
+                defer if (owned_deferred_mcp_names) |names| tool_registry.freeToolNames(self.allocator, names);
+
                 const tools_disabled_this_round = force_no_tools_next_round;
                 force_no_tools_next_round = false;
                 const action_tools_only_this_round = action_tools_only_next_round and allow_tools and effective_mode == .execution and !tools_disabled_this_round;
                 action_tools_only_next_round = false;
 
                 var tool_schemas: []types.ToolSchema = if (allow_tools and !tools_disabled_this_round) blk: {
-                    const all_schemas = try tool_registry.collectSchemas(
+                    const mcp_for_tools = if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null;
+                    // `ENABLE_TOOL_SEARCH=auto` measures the would-be-deferred
+                    // definitions against a percentage of the context window,
+                    // so the window has to come from here -- `collectSchemas`
+                    // has no config.
+                    const visibility = self.toolVisibility(read_only_tools);
+                    const mcp_options = tool_registry.McpAdvertiseOptions{
+                        .context_window_tokens = self.cfg.model_context_window,
+                        .mode = if (visibility.allows("ToolSearch")) null else .upfront,
+                    };
+                    const tool_set = try tool_registry.collectToolSet(
                         self.allocator,
-                        if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null,
+                        mcp_for_tools,
                         self.browser,
+                        mcp_options,
                     );
+                    if (owned_deferred_mcp_names) |names| tool_registry.freeToolNames(self.allocator, names);
+                    owned_deferred_mcp_names = null;
+                    // The deferred half of the set is NAMES, so none of the
+                    // schema filters below can reach it -- and it is the half
+                    // the documented default sends most MCP tools into. Run it
+                    // through the same name-based predicate here, or a tool
+                    // the operator removed is advertised by name anyway and
+                    // `ToolSearch` serves its schema. See
+                    // `agent_tools.ToolVisibility`.
+                    {
+                        errdefer tool_registry.freeSchemas(self.allocator, tool_set.advertised);
+                        defer tool_registry.freeToolNames(self.allocator, tool_set.deferred_mcp_names);
+                        owned_deferred_mcp_names = try agent_tools.filterToolNames(
+                            self.allocator,
+                            tool_set.deferred_mcp_names,
+                            visibility,
+                        );
+                    }
+                    const all_schemas = tool_set.advertised;
                     var base = all_schemas;
                     if (read_only_tools) {
                         const filtered = try agent_tools.filterReadOnlySchemas(self.allocator, all_schemas);
@@ -3029,7 +3066,7 @@ pub const AgentRuntime = struct {
                     }
                 }
 
-                const mcp_instruction_delta = try self.collectMcpInstructionDeltas(tool_schemas, true);
+                const mcp_instruction_delta = try self.collectMcpInstructionDeltas(true);
 
                 const skip_preprocessor = self.history.len() > 2 and agent_history.isShortFollowUp(prompt);
                 if (rounds == 0 and self.preprocessor_enabled and !skip_preprocessor) {
@@ -3174,6 +3211,9 @@ pub const AgentRuntime = struct {
                 summary_text = next_summary_text;
 
                 built.envelope.envelope.mcp_server_instructions = mcp_instruction_delta.instructions[0..mcp_instruction_delta.count];
+                if (owned_deferred_mcp_names) |names| {
+                    built.envelope.envelope.deferred_mcp_tool_names = names;
+                }
 
                 // Append MCP-server prompts to the skill awareness listing (the
                 // local listing is built inside prompt_engine, which has no MCP
@@ -4414,7 +4454,22 @@ pub const AgentRuntime = struct {
 
                         if (approved.items.len > 0) {
                             emitProgressFmt(reporter, "running {d} read-only tools in parallel", .{approved.items.len});
-                            var batch = try concurrent.executeParallel(self.allocator, approved.items, self.shell_cwd, self.cfg.sandbox, self.mcp);
+                            // `ToolSearch` is read-only, so it is
+                            // parallel-eligible and this path dispatches it
+                            // too: it needs the same tool-set filter the
+                            // sequential path gives it, or emitting it beside
+                            // any second read-only call would disclose the
+                            // schema of a tool this session does not have.
+                            // Read-only on the workers; this frame owns it.
+                            const batch_visibility = self.toolVisibility(read_only_tools);
+                            var batch = try concurrent.executeParallel(
+                                self.allocator,
+                                approved.items,
+                                self.shell_cwd,
+                                self.cfg.sandbox,
+                                self.mcp,
+                                batch_visibility.dispatchFilter(),
+                            );
                             defer batch.deinit(self.allocator);
 
                             // Aggregate budget across the batch: the per-tool
@@ -6684,27 +6739,52 @@ pub const AgentRuntime = struct {
         return "";
     }
 
-    fn collectMcpInstructionDeltas(self: *AgentRuntime, tool_schemas: []const types.ToolSchema, persist: bool) !McpInstructionDelta {
+    /// This round's name-based tool filter, as one predicate (the read-only
+    /// set, the active agent's `tools:` list, `--tools`/`--disallowedTools`,
+    /// and the `permissions.deny` / `--restricted` / env removal set). Both
+    /// halves of the tool round are derived from it -- the advertised schemas
+    /// through the filter chain, the deferred MCP names through
+    /// `agent_tools.filterToolNames` -- so they cannot disagree about whether
+    /// a tool exists this round.
+    ///
+    /// `visibility.allows("ToolSearch")` is in particular what the deferral
+    /// policy asks before the tool set is built: documented, "if you deny
+    /// `ToolSearch` or leave it out of `--tools`, MCP tools load upfront
+    /// instead", because deferring a tool behind a `ToolSearch` the model was
+    /// never given would put that tool out of reach entirely -- strictly worse
+    /// than paying for its schema.
+    fn toolVisibility(self: *AgentRuntime, read_only_tools: bool) agent_tools.ToolVisibility {
+        return agent_tools.ToolVisibility.resolve(
+            self.cfg,
+            &self.permission_rules,
+            self.cwd,
+            self.active_agent,
+            read_only_tools,
+        );
+    }
+
+    /// The per-server `initialize` instructions this turn should carry, and
+    /// which of them are new since the last turn.
+    ///
+    /// The set comes from the MCP client's handshake cache
+    /// (`Client.collectServerInstructions`), NOT from this turn's advertised
+    /// tool names. It used to be derived by filtering tool schemas on a
+    /// `"mcp::"` name prefix, a spelling nothing in the tree has produced
+    /// since MCP schema names became `mcp__<server>__<tool>` (see
+    /// `core/mcp_name.buildMcpToolName`): the filter matched nothing, so
+    /// `envelope.mcp_server_instructions` was always empty and every server's
+    /// instructions were silently dropped. Keying on the handshake is also
+    /// what tool search needs -- under the documented default a server's
+    /// tools are deferred, so there is no advertised `mcp__*` schema to
+    /// derive the server from, yet "only tool names and server instructions
+    /// load at session start".
+    fn collectMcpInstructionDeltas(self: *AgentRuntime, persist: bool) !McpInstructionDelta {
         var delta = McpInstructionDelta{};
         if (!self.cfg.mcp_tool_bridge_enabled) return delta;
 
         var current_names: [16][]const u8 = undefined;
         var current_texts: [16][]const u8 = undefined;
-        var current_count: usize = 0;
-
-        for (tool_schemas) |schema| {
-            if (!std.mem.startsWith(u8, schema.name, "mcp::")) continue;
-            const after_prefix = schema.name["mcp::".len..];
-            const sep = std.mem.indexOf(u8, after_prefix, "::") orelse continue;
-            const server_name = after_prefix[0..sep];
-            if (nameInSlice(current_names[0..current_count], server_name)) continue;
-            if (current_count >= current_names.len) break;
-            const text = self.mcp.getServerInstructions(server_name) orelse continue;
-            if (text.len == 0) continue;
-            current_names[current_count] = server_name;
-            current_texts[current_count] = text;
-            current_count += 1;
-        }
+        const current_count = self.mcp.collectServerInstructions(&current_names, &current_texts);
 
         for (current_names[0..current_count], 0..) |server_name, idx| {
             if (self.mcp_announced_instruction_names.contains(server_name)) continue;
@@ -9362,14 +9442,39 @@ pub const AgentRuntime = struct {
         var owned_tool_schemas: ?[]types.ToolSchema = null;
         defer if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
 
+        const mcp_for_tools = if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null;
+        // `prompt inspect` is the oracle for what a real turn advertises, so
+        // it has to show the same deferred MCP set a real turn would.
+        var owned_deferred_mcp_names: ?[][]const u8 = null;
+        defer if (owned_deferred_mcp_names) |names| tool_registry.freeToolNames(self.allocator, names);
+
         const effective_mode = agent_tools.effectiveMode(self.active_agent, .execution);
         const read_only_tools = effective_mode == .planning or effective_mode == .review;
+        const visibility = self.toolVisibility(read_only_tools);
+        const mcp_options = tool_registry.McpAdvertiseOptions{
+            .context_window_tokens = self.cfg.model_context_window,
+            .mode = if (visibility.allows("ToolSearch")) null else .upfront,
+        };
         var tool_schemas: []types.ToolSchema = blk: {
-            const all_schemas = try tool_registry.collectSchemas(
+            const tool_set = try tool_registry.collectToolSet(
                 self.allocator,
-                if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null,
+                mcp_for_tools,
                 self.browser,
+                mcp_options,
             );
+            // Same name-based filter a real turn applies to the deferred half
+            // of its tool set (see `toolVisibility`), so the oracle does not
+            // report a tool the turn would not name.
+            {
+                errdefer tool_registry.freeSchemas(self.allocator, tool_set.advertised);
+                defer tool_registry.freeToolNames(self.allocator, tool_set.deferred_mcp_names);
+                owned_deferred_mcp_names = try agent_tools.filterToolNames(
+                    self.allocator,
+                    tool_set.deferred_mcp_names,
+                    visibility,
+                );
+            }
+            const all_schemas = tool_set.advertised;
             if (read_only_tools) {
                 const filtered = try agent_tools.filterReadOnlySchemas(self.allocator, all_schemas);
                 tool_registry.freeSchemas(self.allocator, all_schemas);
@@ -9455,8 +9560,11 @@ pub const AgentRuntime = struct {
         );
         defer built.envelope.deinit();
 
-        const mcp_instruction_delta = try self.collectMcpInstructionDeltas(tool_schemas, false);
+        const mcp_instruction_delta = try self.collectMcpInstructionDeltas(false);
         built.envelope.envelope.mcp_server_instructions = mcp_instruction_delta.instructions[0..mcp_instruction_delta.count];
+        if (owned_deferred_mcp_names) |names| {
+            built.envelope.envelope.deferred_mcp_tool_names = names;
+        }
 
         var rendered = try prompt_engine.renderPromptPacket(self.allocator, &built.envelope.envelope);
         defer rendered.deinit(self.allocator);

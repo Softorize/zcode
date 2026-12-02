@@ -3,6 +3,7 @@ const rt = @import("zcode_runtime");
 const types = @import("../core/types.zig");
 const arg_parse = @import("../tools/arg_parse.zig");
 const tool_name_map = @import("../core/tool_name_map.zig");
+const mcp_name = @import("../core/mcp_name.zig");
 
 pub const Policy = struct {
     allocator: std.mem.Allocator,
@@ -256,7 +257,10 @@ pub const Policy = struct {
             return .HIGH;
         }
 
-        if (std.mem.startsWith(u8, tool_name, "mcp::")) {
+        // bench-r9: both MCP name spellings. This read `mcp::` only, so a
+        // call to a real `mcp__<server>__<tool>` name fell through to the
+        // final `.HIGH` and was NOT blocked with `allow_network = false`.
+        if (mcp_name.isMcpToolName(tool_name)) {
             if (!self.allow_network) return .BLOCKED;
             return .HIGH;
         }
@@ -498,7 +502,7 @@ fn isKnownToolName(name: []const u8) bool {
         "JsonQuery",         "json_query",     "Config",
         "config",            "network",
     })) return true;
-    if (std.mem.startsWith(u8, name, "mcp::")) return true;
+    if (mcp_name.isMcpToolName(name)) return true;
     return false;
 }
 
@@ -728,6 +732,24 @@ test "WebFetch preapproved is still blocked when allow_network is off" {
     // The preapproved list is a LOW/HIGH downgrade, NOT a network
     // policy override. allow_network=false still wins.
     try testing.expect(p.classifyTool("WebFetch", "url=https://docs.python.org/3/") == .BLOCKED);
+}
+
+test "bench-r9: allow_network=false blocks a canonical mcp__<server>__<tool> call" {
+    const allocator = testing.allocator;
+    var p = try Policy.init(allocator);
+    defer p.deinit();
+    p.allow_network = false;
+
+    // Regression: the classifier's MCP arm read `mcp::` only, so a call to a
+    // real `mcp__<server>__<tool>` name fell through to the trailing `.HIGH`
+    // and ran with networking denied. Both spellings must be BLOCKED.
+    try testing.expect(p.classifyTool("mcp__bench__echo", "text=hi") == .BLOCKED);
+    try testing.expect(p.classifyTool("mcp::bench::echo", "text=hi") == .BLOCKED);
+
+    // ...and both are still HIGH (not blocked) when networking is allowed.
+    p.allow_network = true;
+    try testing.expect(p.classifyTool("mcp__bench__echo", "text=hi") == .HIGH);
+    try testing.expect(p.classifyTool("mcp::bench::echo", "text=hi") == .HIGH);
 }
 
 test "a length-prefixed value cannot hide a Config write from the classifier" {

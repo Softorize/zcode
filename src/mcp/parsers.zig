@@ -565,6 +565,7 @@ pub fn parseToolsResponse(allocator: std.mem.Allocator, response_json: []const u
             .input_schema = schema_text,
             .requires_user_interaction = annotations.requires_user_interaction,
             .max_result_size_chars = annotations.max_result_size_chars,
+            .always_load = annotations.always_load,
         });
     }
 
@@ -583,6 +584,13 @@ pub fn parseToolsResponse(allocator: std.mem.Allocator, response_json: []const u
 ///     documented default in place; the raise and the 500,000-character
 ///     ceiling are applied by `core/mcp_output_limits.textResultThreshold`,
 ///     not here, so the parser reports only what the server declared.
+///   * `anthropic/alwaysLoad` -- "To control how one of your server's tools
+///     loads, set `anthropic/alwaysLoad` in that tool's `_meta` object."
+///     `true` loads the tool upfront, `false` keeps it deferred when the
+///     configuration exempts the whole server. Only a literal boolean counts;
+///     null is "no marking", which is NOT the same answer as either value
+///     (see `core/tool_search_policy.Plan.shouldDefer`), so this one is
+///     tri-state rather than a defaulted bool.
 ///
 /// A missing or non-object `_meta` yields the all-defaults answer, which is
 /// what every server that does not use these annotations sends.
@@ -597,6 +605,9 @@ pub fn toolMetaAnnotations(entry: std.json.ObjectMap) ToolMetaAnnotations {
     if (getInteger(meta.object, "anthropic/maxResultSizeChars")) |declared| {
         if (declared > 0) out.max_result_size_chars = @intCast(declared);
     }
+    if (meta.object.get("anthropic/alwaysLoad")) |flag| {
+        if (flag == .bool) out.always_load = flag.bool;
+    }
     return out;
 }
 
@@ -605,6 +616,10 @@ pub fn toolMetaAnnotations(entry: std.json.ObjectMap) ToolMetaAnnotations {
 pub const ToolMetaAnnotations = struct {
     requires_user_interaction: bool = false,
     max_result_size_chars: ?usize = null,
+    /// `_meta["anthropic/alwaysLoad"]`. Null is "the author said nothing",
+    /// which the deferral policy treats differently from both `true` and
+    /// `false` -- hence the optional.
+    always_load: ?bool = null,
 
     pub const none: ToolMetaAnnotations = .{};
 };
@@ -1592,6 +1607,35 @@ test "parseToolsResponse: a tools/list entry's _meta annotations reach ToolInfo"
     try testing.expectEqualStrings("plain", tools[2].name);
     try testing.expect(!tools[2].requires_user_interaction);
     try testing.expectEqual(@as(?usize, null), tools[2].max_result_size_chars);
+}
+
+test "bench-r9: a tools/list entry's anthropic/alwaysLoad marking reaches ToolInfo" {
+    const allocator = testing.allocator;
+    const raw =
+        \\{"jsonrpc":"2.0","id":1,"result":{"tools":[
+        \\  {"name":"eager","description":"loads upfront",
+        \\   "inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/alwaysLoad":true}},
+        \\  {"name":"lazy","description":"stays deferred",
+        \\   "inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/alwaysLoad":false}},
+        \\  {"name":"plain","description":"no marking",
+        \\   "inputSchema":{"type":"object"}},
+        \\  {"name":"stringly","description":"not a boolean",
+        \\   "inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/alwaysLoad":"true"}}
+        \\]}}
+    ;
+    const tools = try parseToolsResponse(allocator, raw);
+    defer freeToolInfosForTest(allocator, tools);
+
+    try testing.expectEqual(@as(usize, 4), tools.len);
+    try testing.expectEqual(@as(?bool, true), tools[0].always_load);
+    try testing.expectEqual(@as(?bool, false), tools[1].always_load);
+    // Absent and "not a boolean" are both "the author said nothing", which is
+    // a third answer -- not a synonym for false.
+    try testing.expectEqual(@as(?bool, null), tools[2].always_load);
+    try testing.expectEqual(@as(?bool, null), tools[3].always_load);
 }
 
 test "toolMetaAnnotations: a value that is not the documented shape is treated as absent" {
