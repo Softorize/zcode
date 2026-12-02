@@ -1305,6 +1305,131 @@ fn aroundDeferredAdvisory(rendered: []const u8) [2][]const u8 {
     return .{ rendered[0..at], rest[line_end..] };
 }
 
+/// Every prompt surface zcode sends on turns it did not have to be asked to
+/// send: the static system prefix, both dynamic policies (split around the one
+/// line that is allowed to name deferred tools), and the `zcode-tool-protocol`
+/// reminder from `prompt_engine.renderSystemPromptBody`.
+///
+/// bench-r9 (c): that last one is the surface this list was missing. The r8
+/// guard scanned the prefix and the two policies, which is why a reminder line
+/// telling the model to call a nonexistent `TaskRun` -- in the one block that
+/// goes out on literally every turn -- was invisible to it for a whole round.
+/// Any future always-sent surface belongs here, not in one test's local array.
+fn alwaysSentPromptSurfaces(
+    static_prefix: []const u8,
+    plan_halves: [2][]const u8,
+    exec_halves: [2][]const u8,
+) [6][]const u8 {
+    return .{
+        static_prefix,
+        plan_halves[0],
+        plan_halves[1],
+        exec_halves[0],
+        exec_halves[1],
+        @import("prompt_engine.zig").TOOL_PROTOCOL_REMINDER,
+    };
+}
+
+/// Is `token` a name some builtin tool schema actually answers to?
+fn isKnownToolName(token: []const u8) bool {
+    const tool_schemas = @import("../tools/tool_schemas.zig");
+    for (tool_schemas.builtin_schemas) |schema| {
+        if (std.mem.eql(u8, schema.name, token)) return true;
+    }
+    return false;
+}
+
+/// `token` reads as a member of a real tool family that does not exist: a
+/// known tool name, extended by a further CamelCase word, and not itself a
+/// tool. `TaskRun` against the real `Task`/`TaskGet`/`TaskOutput` family is
+/// the case this catches.
+///
+/// Why this and not "scan for anything tool-shaped": the r8 loop iterates
+/// `builtin_schemas`, so it can only ever flag a name that IS a schema. A name
+/// that is no tool at all -- the strictly worse defect, because the model has
+/// no route to it even through ToolSearch -- was invisible from that direction.
+/// Anchoring on a real family prefix is what makes the check specific enough
+/// to run over prose without drowning in false positives.
+fn namesPhantomToolFamilyMember(token: []const u8) bool {
+    if (isKnownToolName(token)) return false;
+    const tool_schemas = @import("../tools/tool_schemas.zig");
+    for (tool_schemas.builtin_schemas) |schema| {
+        if (schema.name.len == 0 or token.len <= schema.name.len) continue;
+        if (!std.mem.startsWith(u8, token, schema.name)) continue;
+        if (!std.ascii.isUpper(token[schema.name.len])) continue;
+        return true;
+    }
+    return false;
+}
+
+/// Walk `text`'s identifier tokens ([A-Za-z0-9_]+ runs) and call `each`.
+fn forEachIdentifier(text: []const u8, ctx: anytype, comptime each: fn (@TypeOf(ctx), []const u8) void) void {
+    const isWordByte = struct {
+        fn f(c: u8) bool {
+            return std.ascii.isAlphanumeric(c) or c == '_';
+        }
+    }.f;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (!isWordByte(text[i])) {
+            i += 1;
+            continue;
+        }
+        var j = i;
+        while (j < text.len and isWordByte(text[j])) j += 1;
+        each(ctx, text[i..j]);
+        i = j;
+    }
+}
+
+test "bench-r9: a prompt zcode always sends may not name a tool that does not exist" {
+    // The companion to the deferred-tool guard below, from the direction that
+    // guard structurally cannot see. A deferred tool costs the model a
+    // ToolSearch hop; a tool that does not exist costs it the whole
+    // instruction -- it cannot comply, so it improvises, and in the case this
+    // test was written for it improvised a shell redirect that corrupted the
+    // very log the runtime was writing.
+    const allocator = testing.allocator;
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    const static_prefix = try system_prompt.renderStaticPrefix(allocator, true);
+    defer allocator.free(static_prefix);
+    const planning = try renderDynamicSystemPolicy(allocator, &cfg, &policy, "/tmp/zcode-test", "hello", "default", "", "", .planning, false, &.{});
+    defer allocator.free(planning);
+    const execution = try renderDynamicSystemPolicy(allocator, &cfg, &policy, "/tmp/zcode-test", "hello", "default", "", "", .execution, false, &.{});
+    defer allocator.free(execution);
+
+    const surfaces = alwaysSentPromptSurfaces(
+        static_prefix,
+        aroundDeferredAdvisory(planning),
+        aroundDeferredAdvisory(execution),
+    );
+
+    const Counter = struct {
+        offenders: usize = 0,
+        fn visit(self: *@This(), token: []const u8) void {
+            if (!namesPhantomToolFamilyMember(token)) return;
+            std.debug.print("always-sent prompt names `{s}`, which is not a tool\n", .{token});
+            self.offenders += 1;
+        }
+    };
+    var counter = Counter{};
+    for (surfaces) |text| forEachIdentifier(text, &counter, Counter.visit);
+    try testing.expectEqual(@as(usize, 0), counter.offenders);
+
+    // Live, not vacuous: the check really does fire on the shape it is for.
+    try testing.expect(namesPhantomToolFamilyMember("TaskRun"));
+    try testing.expect(!namesPhantomToolFamilyMember("TaskOutput"));
+    try testing.expect(!namesPhantomToolFamilyMember("Bash"));
+    try testing.expect(!namesPhantomToolFamilyMember("background"));
+}
+
 test "bench-r8: a prompt zcode always sends may not tell the model to call a deferred tool" {
     // The defect class this pins, from both directions. A tool whose schema
     // is NOT in the request is reachable only after a ToolSearch round-trip,
@@ -1366,13 +1491,7 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
 
     const plan_halves = aroundDeferredAdvisory(planning);
     const exec_halves = aroundDeferredAdvisory(execution);
-    const surfaces = [_][]const u8{
-        static_prefix,
-        plan_halves[0],
-        plan_halves[1],
-        exec_halves[0],
-        exec_halves[1],
-    };
+    const surfaces = alwaysSentPromptSurfaces(static_prefix, plan_halves, exec_halves);
     var offenders: usize = 0;
     for (surfaces) |text| {
         for (tool_schemas.builtin_schemas) |schema| {

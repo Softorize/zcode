@@ -40,7 +40,15 @@ pub const SHELL =
     // capitalised noun from a tool it is being pointed at.
     "- Output from the command is displayed to you, not reliably to the user.\n" ++
     "- `timeout` is in milliseconds: default 120000, max 600000.\n" ++
-    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. Its output is written to that file: `Read` the path to check on it -- no other tool is needed. You are re-invoked when the command exits, so do not sit in a poll loop waiting. Foreground `sleep` is blocked.\n" ++
+    // bench-r9 (b): "Its output is written to that file" left room for the
+    // model to arrange that itself, and it did -- adding `> build.out 2>&1`
+    // to the command while the runtime was already writing the same log, so
+    // two writers interleaved and the output was corrupted. Say outright that
+    // the redirect is done and the command goes in unchanged. The matching
+    // `zcode-tool-protocol` reminder in core/prompt_engine.zig now says the
+    // same thing; the two surfaces disagreeing is what produced the improvised
+    // redirect in the first place.
+    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. The command's own output is already captured for you there, so pass the command exactly as you would in the foreground: no `&`, and no `>`/`2>&1` redirection of your own. `Read` the path if you need to see it -- no other tool is needed. You are re-invoked when the command exits, so do not sit in a poll loop waiting. Foreground `sleep` is blocked.\n" ++
     "\n" ++
     "# Git\n" ++
     "- Interactive flags (`-i`, e.g. `git rebase -i`, `git add -i`) are not supported in this environment.\n" ++
@@ -57,7 +65,7 @@ pub const SHELL =
 // and the Bash JSON schema in tool_schemas.zig). Only `timeout` is a
 // duration.
 pub const SHELL_USAGE =
-    "Use for non-interactive shell commands not covered by a dedicated tool. Interactive terminals (vim, less, top, ssh, REPLs) belong in `/!`, not Bash. Always quote paths with spaces. Prefer Grep/Glob/Read for file discovery and content search. `timeout` is in milliseconds; `run_in_background` is a boolean, and its `[background_output=<path>]` log is what you Read to check on the command. A blocked foreground `sleep` means use Monitor with an until-loop instead.";
+    "Use for non-interactive shell commands not covered by a dedicated tool. Interactive terminals (vim, less, top, ssh, REPLs) belong in `/!`, not Bash. Always quote paths with spaces. Prefer Grep/Glob/Read for file discovery and content search. `timeout` is in milliseconds; `run_in_background` is a boolean, and its `[background_output=<path>]` log already captures the command's output, so add no redirection of your own. A blocked foreground `sleep` means use Monitor with an until-loop instead.";
 
 pub const FILE_READ =
     "Reads a file from the local filesystem. Assume this tool can read any file on the machine; if the user provides a path, trust it.\n" ++

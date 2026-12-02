@@ -8,6 +8,7 @@ const parse_helpers = @import("parse_helpers.zig");
 const workspace_dirs = @import("workspace_dirs.zig");
 const git_fs = @import("git_fs.zig");
 const permission_rules = @import("permission_rules.zig");
+const git_instructions = @import("git_instructions.zig");
 
 /// Cross-turn cache for the three subprocess-heavy git captures
 /// (`git status`, `git diff --stat`, and the directory walk that
@@ -23,6 +24,12 @@ pub const GitCaptureCache = struct {
     cwd: []u8 = &.{},
     fingerprint: u64 = 0,
     has_entry: bool = false,
+    /// Was the entry captured with the git-status snapshot enabled? Part of
+    /// the hit condition so a gated turn (`includeGitInstructions: false`)
+    /// cannot serve its empty status/diff to a later ungated turn, or the
+    /// other way round. The gate is session-constant in practice; this keeps
+    /// the cache honest if it ever stops being.
+    snapshot_included: bool = true,
     status: ?[]u8 = null,
     diff: ?[]u8 = null,
     repo_map: ?[]u8 = null,
@@ -56,6 +63,7 @@ pub const GitCaptureCache = struct {
         }
         self.fingerprint = 0;
         self.has_entry = false;
+        self.snapshot_included = true;
     }
 };
 
@@ -64,6 +72,14 @@ pub const GitCaptureCache = struct {
 /// cover this surface too, not just the Read tool. Null means "no store
 /// available" (unit tests, the benchmark harness) and injection proceeds as
 /// before; every production caller passes the real store.
+///
+/// `git_gate` is the session's resolved `includeGitInstructions` decision (see
+/// `core/git_instructions.zig`). When its `include_snapshot` is false the
+/// `git-status` and `git-diff` blocks are not merely dropped from the result --
+/// the two `git` subprocesses behind them are never spawned, because the
+/// documented behaviour is that the snapshot is not taken at all. The repo map
+/// is NOT part of the snapshot the setting names ("the current branch, the main
+/// branch, `git status` output, and recent commits"), so it is unaffected.
 pub fn gather(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -71,6 +87,7 @@ pub fn gather(
     snapshot: *const types.SessionSnapshot,
     capture_cache: ?*GitCaptureCache,
     read_rules: ?*const permission_rules.Store,
+    git_gate: git_instructions.Decision,
 ) ![]types.ContextBlock {
     var blocks = std.array_list.Managed(types.ContextBlock).init(allocator);
     // NOT `freeBlocks(allocator, blocks.items)`: `freeBlocks` ends in
@@ -94,7 +111,7 @@ pub fn gather(
     const include_repo_context = shouldIncludeRepoContext(user_prompt);
 
     if (include_repo_context) {
-        const captures = try obtainGitCaptures(allocator, cwd, capture_cache);
+        const captures = try obtainGitCaptures(allocator, cwd, capture_cache, git_gate.include_snapshot);
         defer captures.deinit(allocator);
 
         if (captures.status) |status| {
@@ -332,10 +349,11 @@ fn obtainGitCaptures(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     cache: ?*GitCaptureCache,
+    include_snapshot: bool,
 ) !Captures {
     if (cache) |c| {
         const fp = computeGitFingerprint(allocator, cwd);
-        if (c.has_entry and c.fingerprint == fp and std.mem.eql(u8, c.cwd, cwd)) {
+        if (c.has_entry and c.snapshot_included == include_snapshot and c.fingerprint == fp and std.mem.eql(u8, c.cwd, cwd)) {
             c.hits += 1;
             return .{
                 .status = try dupeOpt(allocator, c.status),
@@ -347,8 +365,11 @@ fn obtainGitCaptures(
     }
 
     var out = Captures{
-        .status = try captureGitStatus(allocator, cwd),
-        .diff = try captureGitDiffSummary(allocator, cwd),
+        // Not "capture then drop": with the snapshot gated off the two
+        // captures behind it are never run, so a session that asked for no
+        // git context pays nothing for it either.
+        .status = if (include_snapshot) try captureGitStatus(allocator, cwd) else null,
+        .diff = if (include_snapshot) try captureGitDiffSummary(allocator, cwd) else null,
         .repo_map = try captureRepoMap(allocator, cwd),
     };
     errdefer out.deinit(allocator);
@@ -367,6 +388,7 @@ fn obtainGitCaptures(
         c.diff = diff_copy;
         c.repo_map = map_copy;
         c.fingerprint = computeGitFingerprint(allocator, cwd);
+        c.snapshot_included = include_snapshot;
         c.has_entry = true;
     }
 
@@ -1147,15 +1169,89 @@ test "GitCaptureCache hits on a second gather with unchanged working tree" {
         .handoff_summary = "",
     };
 
-    const first = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null);
+    const first = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null, .all);
     freeBlocks(testing.allocator, first);
     try testing.expectEqual(@as(u64, 1), cache.misses);
     try testing.expectEqual(@as(u64, 0), cache.hits);
 
-    const second = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null);
+    const second = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null, .all);
     freeBlocks(testing.allocator, second);
     try testing.expectEqual(@as(u64, 1), cache.misses);
     try testing.expectEqual(@as(u64, 1), cache.hits);
+}
+
+test "bench-r9: a gated snapshot keeps git-status and git-diff out of the blocks" {
+    // The documented gate (`includeGitInstructions: false`,
+    // `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`, or a replaced system prompt in
+    // a non-interactive run) resolves to a `Decision` whose `include_snapshot`
+    // is false. From here on that is the only thing that decides whether the
+    // two git blocks exist -- the prompt-text heuristic above can only ADD
+    // them, never override the operator.
+    const cwd_alloc = try testing.allocator.dupe(u8, ".");
+    defer testing.allocator.free(cwd_alloc);
+
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    // The control: the same call with the gate open really does produce a
+    // git-status block, so the assertion below is not vacuous.
+    const ungated = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, null, null, .all);
+    defer freeBlocks(testing.allocator, ungated);
+    var saw_status = false;
+    for (ungated) |block| {
+        if (block.source_type == .git_status) saw_status = true;
+    }
+    try testing.expect(saw_status);
+
+    const gated = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, null, null, .{
+        .include_snapshot = false,
+    });
+    defer freeBlocks(testing.allocator, gated);
+    for (gated) |block| {
+        try testing.expect(block.source_type != .git_status);
+        try testing.expect(block.source_type != .git_diff);
+    }
+}
+
+test "bench-r9: a gated capture is not served to an ungated turn from the cache" {
+    const cwd_alloc = try testing.allocator.dupe(u8, ".");
+    defer testing.allocator.free(cwd_alloc);
+
+    var cache = GitCaptureCache.init(testing.allocator);
+    defer cache.deinit();
+
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    const gated = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null, .{
+        .include_snapshot = false,
+    });
+    freeBlocks(testing.allocator, gated);
+    try testing.expectEqual(@as(u64, 1), cache.misses);
+
+    // Same cwd, same working tree, different gate -> a miss, and the block
+    // really comes back.
+    const ungated = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null, .all);
+    defer freeBlocks(testing.allocator, ungated);
+    try testing.expectEqual(@as(u64, 2), cache.misses);
+    try testing.expectEqual(@as(u64, 0), cache.hits);
+    var saw_status = false;
+    for (ungated) |block| {
+        if (block.source_type == .git_status) saw_status = true;
+    }
+    try testing.expect(saw_status);
 }
 
 test "computeGitFingerprint is stable across repeated calls on unchanged state" {

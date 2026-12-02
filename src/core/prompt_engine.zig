@@ -13,6 +13,7 @@ const tokenizer = @import("tokenizer.zig");
 const policy_mod = @import("../policy/policy.zig");
 const prompt_helpers = @import("prompt_helpers.zig");
 const system_prompt = @import("system_prompt.zig");
+const git_instructions = @import("git_instructions.zig");
 const skills_mod = @import("skills.zig");
 const env_mod = @import("env.zig");
 const mcp_name = @import("mcp_name.zig");
@@ -155,6 +156,32 @@ pub const BuildOutput = struct {
     conversation_summary: []const u8,
     snapshot: types.SessionSnapshot,
 };
+
+/// The session's resolved `includeGitInstructions` decision (bench-r9).
+///
+/// One place, so the main turn and the context preprocessor's own gather
+/// cannot disagree about whether this run carries git state -- the
+/// preprocessor issues a second model request from the same candidate blocks,
+/// and a gate applied to only one of them still ships the snapshot.
+///
+/// `system_prompt_replaced` reads `cfg.system_prompt_override`, which is the
+/// only field that REPLACES the rendered system prompt
+/// (`--system-prompt`/`--system-prompt-file`; see `renderSystemPromptBody`).
+/// `--append-system-prompt` and an agent's own `session_system_prompt` layer
+/// on top of the default prompt rather than replacing it, so neither trips the
+/// documented "replaced the prompt" arm -- "to keep the snapshot ... add your
+/// instructions with `--append-system-prompt` instead of replacing the prompt".
+pub fn gitInstructionGate(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    cfg: *const config_mod.Config,
+    is_headless: bool,
+) git_instructions.Decision {
+    return git_instructions.resolve(allocator, cwd, .{
+        .non_interactive = is_headless,
+        .system_prompt_replaced = cfg.system_prompt_override.len > 0,
+    });
+}
 
 /// Assemble a fully-rendered prompt from five independent subsystems, in a
 /// straight data-flow sequence (no cross-module dependencies, no bouncing):
@@ -471,7 +498,15 @@ pub fn build(
     // prompt view only; the stored transcript keeps full results. Best-effort.
     const effective_history = compaction.microcompact(a, tb_history, compaction.MICROCOMPACT_KEEP_LAST) catch tb_history;
 
-    const context_candidates = try context.gather(a, cwd, user_turn, snapshot, git_capture_cache, read_rules);
+    // bench-r9: the documented `includeGitInstructions` gate. Resolved here,
+    // where both halves of the session shape are in hand (`cfg` carries the
+    // `--system-prompt`/`--system-prompt-file` replacement text, `is_headless`
+    // says whether this is a `-p` run), and handed to `context.gather` because
+    // the git-status snapshot rides in the budgeted CONTEXT blocks -- a
+    // different message from the SYSTEM text `system_prompt_override` replaces,
+    // which is why replacing the prompt used to leave the snapshot on the wire.
+    const git_gate = gitInstructionGate(a, cwd, cfg, is_headless);
+    const context_candidates = try context.gather(a, cwd, user_turn, snapshot, git_capture_cache, read_rules, git_gate);
     const context_blocks = try selectBudgetedContextBlocks(
         a,
         budget,
@@ -882,30 +917,7 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
         );
     }
 
-    try buf.writer().writeAll(
-        "<system-reminder name=\"zcode-tool-protocol\">\n" ++
-            "Use only tools listed in [TOOLS].\n" ++
-            "Every tool listed in [TOOLS] is real and callable in this turn.\n" ++
-            "Prefer read/search tools before mutation tools when inspecting unknown code.\n" ++
-            "For repository change questions (what changed/additions/removals), call GitDiff with relevant args (path, staged, context) and use tool output as source of truth.\n" ++
-            "When GitDiff returns changes, include one or more exact hunks in assistant output using ```diff.\n" ++
-            "When including multi-line source code or command snippets in assistant text, always wrap them in fenced code blocks with an explicit language tag (for example ```typescript or ```bash).\n" ++
-            "When launching background work, use TaskRun and then TaskGet/TaskOutput before claiming completion.\n" ++
-            "Use Bash only for non-interactive commands. Interactive terminal commands such as vim, less, top, ssh, or REPLs require the local `/!` interactive-shell workflow instead of Bash.\n" ++
-            "CRITICAL: Never claim a background service (dev server, daemon, API, database) is 'still running' based on memory of launching it earlier. Processes die -- they crash, get killed by OOM, get reaped by signals, or never started at all. Before telling the user a service is up, you MUST verify with a FRESH tool call in the current round: `curl -s -o /dev/null -w '%{http_code}' http://localhost:PORT` for HTTP servers, `kill -0 PID` for tracked PIDs, `lsof -i :PORT` for port listeners, or `ps -p PID` for process checks. If the check shows the service is dead, say so plainly and offer to restart it. Do NOT say 'the server is already running' without a verification call in the same turn.\n" ++
-            "For long or piped Bash commands, prefix the command with a single `# label` first line describing what the command does (e.g. `# regenerate generated parser`). zcode renders that label as the bash card title so the user can skim activity without parsing the raw command.\n" ++
-            "Call AskUserQuestion only when a required fact or user choice is missing. Never use it to ask whether you should proceed with work the user already requested.\n" ++
-            "Do not ask for permission to use tools or to begin execution; the runtime handles approvals.\n" ++
-            "When searching for files or code, be persistent: if the first Grep or Glob returns no matches, try broader patterns (e.g. **/*.css, **/*.tsx), different search terms, Bash find, or list directory contents. Do NOT stop after one failed search. Exhaust multiple approaches before concluding something does not exist.\n" ++
-            "If a download, install, setup, or model-start command times out while still making progress, do not hand the choice back to the user. Check status or retry autonomously with a sensible timeout first.\n" ++
-            "Do not emit shell commands or step-by-step instructions for the user to run when a listed tool can perform the work directly.\n" ++
-            "Do not say 'I will try' or 'Let me search' without actually making tool calls. If you describe an action, include the tool_calls to execute it in the same response.\n" ++
-            "If a command fails with 'command not found', the tool likely exists but is not in the shell PATH. Try using the full path (e.g. /usr/local/bin/gh) or running 'which <command>' first.\n" ++
-            "Provide minimally sufficient args that match each tool schema.\n" ++
-            "Keep tool outputs grounded to real repository state; do not fabricate file contents or command output.\n" ++
-            "Record important file paths, decisions, blockers, and verification results in assistant output or task state because verbose tool results may be compacted or omitted from future prompts.\n" ++
-            "</system-reminder>\n",
-    );
+    try buf.writer().writeAll(TOOL_PROTOCOL_REMINDER);
 
     const orchestration = try renderOrchestrationReminder(allocator, env);
     defer allocator.free(orchestration);
@@ -1065,6 +1077,61 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
 
     return buf.toOwnedSlice();
 }
+
+/// The `zcode-tool-protocol` reminder: part of EVERY system message that is
+/// not a `--system-prompt` replacement.
+///
+/// Its own named constant, rather than a literal inline in
+/// `renderSystemPromptBody`, for one reason: an always-sent surface has to be
+/// scannable by the invariant tests that police what a prompt may tell the
+/// model to call. The r8 guard in `prompt_helpers.zig` built its surface list
+/// from the static prefix and the two dynamic policies only, so this block --
+/// which rides the wire on every single turn -- was never looked at, and a
+/// line naming a tool that does not exist survived a whole round. See
+/// `prompt_helpers.zig`'s "a prompt zcode always sends may not name a tool
+/// that does not exist".
+pub const TOOL_PROTOCOL_REMINDER =
+    "<system-reminder name=\"zcode-tool-protocol\">\n" ++
+    "Use only tools listed in [TOOLS].\n" ++
+    "Every tool listed in [TOOLS] is real and callable in this turn.\n" ++
+    "Prefer read/search tools before mutation tools when inspecting unknown code.\n" ++
+    // bench-r9 (c): these two lines used to name `GitDiff` three times over.
+    // `GitDiff` is a DEFERRED tool -- its schema is not in the request -- so
+    // the one instruction every turn carries about repository changes pointed
+    // at something the model could reach only after a ToolSearch hop it had no
+    // way to know it needed. Same defect shape as the background-work line
+    // above, one step less severe. Name the mechanism that is in the request
+    // (Bash) and the documented route to the dedicated tool (ToolSearch), and
+    // let the deferred-tool advisory be the only place a deferred name appears.
+    "For repository change questions (what changed/additions/removals), answer from a diff you actually fetched this turn, never from reading the files: run the repository's own diff command with Bash, or load a dedicated diff tool with ToolSearch first.\n" ++
+    "Once you have that diff, include one or more exact hunks in assistant output using ```diff.\n" ++
+    "When including multi-line source code or command snippets in assistant text, always wrap them in fenced code blocks with an explicit language tag (for example ```typescript or ```bash).\n" ++
+    // bench-r9 (b): this line used to read "When launching background work,
+    // use TaskRun and then TaskGet/TaskOutput before claiming completion."
+    // `TaskRun` is not a tool at all -- the family is Task/TaskCreate/TaskGet/
+    // TaskUpdate/TaskClaim/TaskList/TaskStop/TaskOutput -- and `Task` and
+    // `TaskOutput` are deferred, so the one background instruction in an
+    // always-sent system message pointed at something the model could not
+    // call and never named `run_in_background`, the mechanism that actually
+    // exists. The model resolved the contradiction by inventing its own
+    // `> file 2>&1`, which put a second writer on the log the runtime was
+    // already writing and corrupted it. Name the real mechanism, and say
+    // explicitly that the redirect is already done.
+    "To launch background work, call Bash with `run_in_background: true`; pass the command unchanged (no `&`, no `>`/`2>&1` of your own) because the result's `[background_output=<path>]` already captures its output, and `Read` that path before claiming completion.\n" ++
+    "Use Bash only for non-interactive commands. Interactive terminal commands such as vim, less, top, ssh, or REPLs require the local `/!` interactive-shell workflow instead of Bash.\n" ++
+    "CRITICAL: Never claim a background service (dev server, daemon, API, database) is 'still running' based on memory of launching it earlier. Processes die -- they crash, get killed by OOM, get reaped by signals, or never started at all. Before telling the user a service is up, you MUST verify with a FRESH tool call in the current round: `curl -s -o /dev/null -w '%{http_code}' http://localhost:PORT` for HTTP servers, `kill -0 PID` for tracked PIDs, `lsof -i :PORT` for port listeners, or `ps -p PID` for process checks. If the check shows the service is dead, say so plainly and offer to restart it. Do NOT say 'the server is already running' without a verification call in the same turn.\n" ++
+    "For long or piped Bash commands, prefix the command with a single `# label` first line describing what the command does (e.g. `# regenerate generated parser`). zcode renders that label as the bash card title so the user can skim activity without parsing the raw command.\n" ++
+    "Call AskUserQuestion only when a required fact or user choice is missing. Never use it to ask whether you should proceed with work the user already requested.\n" ++
+    "Do not ask for permission to use tools or to begin execution; the runtime handles approvals.\n" ++
+    "When searching for files or code, be persistent: if the first Grep or Glob returns no matches, try broader patterns (e.g. **/*.css, **/*.tsx), different search terms, Bash find, or list directory contents. Do NOT stop after one failed search. Exhaust multiple approaches before concluding something does not exist.\n" ++
+    "If a download, install, setup, or model-start command times out while still making progress, do not hand the choice back to the user. Check status or retry autonomously with a sensible timeout first.\n" ++
+    "Do not emit shell commands or step-by-step instructions for the user to run when a listed tool can perform the work directly.\n" ++
+    "Do not say 'I will try' or 'Let me search' without actually making tool calls. If you describe an action, include the tool_calls to execute it in the same response.\n" ++
+    "If a command fails with 'command not found', the tool likely exists but is not in the shell PATH. Try using the full path (e.g. /usr/local/bin/gh) or running 'which <command>' first.\n" ++
+    "Provide minimally sufficient args that match each tool schema.\n" ++
+    "Keep tool outputs grounded to real repository state; do not fabricate file contents or command output.\n" ++
+    "Record important file paths, decisions, blockers, and verification results in assistant output or task state because verbose tool results may be compacted or omitted from future prompts.\n" ++
+    "</system-reminder>\n";
 
 /// Write `text` to the writer, neutralizing literal closing tags so untrusted
 /// content cannot close the surrounding reminder or prompt-context block. We do

@@ -299,6 +299,7 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "fallbackModel", .shapes = &shape_array_or_string },
     .{ .name = "hooks", .shapes = &shape_object },
     .{ .name = "includeCoAuthoredBy", .shapes = &shape_boolean },
+    .{ .name = "includeGitInstructions", .shapes = &shape_boolean },
     .{ .name = "model", .shapes = &shape_string },
     .{ .name = "modelOverrides", .shapes = &shape_object },
     .{ .name = "outputStyle", .shapes = &shape_string },
