@@ -756,6 +756,15 @@ fn helperTrustGranted(server_name: []const u8) bool {
     return true;
 }
 
+/// Re-label a batch of parsed servers with the merge scope they are joining.
+/// `mergeScopes` keeps each entry's own `scope` field, and every downstream
+/// filter (the project-approval gate above all) switches on it, so a server
+/// parsed outside the scoped files has to be stamped before it is merged or it
+/// silently bypasses the filter for the scope it was placed in.
+fn restampScope(servers: []mcp_config.ServerConfig, scope: mcp_config.ConfigScope) void {
+    for (servers) |*s| s.scope = scope;
+}
+
 fn helperTrustDenied(server_name: []const u8) bool {
     _ = server_name;
     return false;
@@ -947,6 +956,26 @@ pub const Client = struct {
     /// `~/.claude.json`, project `.mcp.json`, enterprise managed config, and
     /// plugin-contributed servers entirely.
     cli_mcp_strict: bool = false,
+
+    /// The inline `mcpServers` block of the agent file running as the MAIN
+    /// SESSION agent (`--agent <name>` / the `agent` setting). Documented
+    /// behaviour: "When the agent is the main session, inline server
+    /// definitions connect at startup alongside servers from .mcp.json and
+    /// settings files." Installed by `setAgentMcpConfig` before the first
+    /// scoped-config load, owned by the Client, and consumed (moved out,
+    /// replaced with `&.{}`) by that load -- or freed by `deinit` if the load
+    /// never happens.
+    ///
+    /// A SPAWNED sub-agent's inline servers are a different mechanism with a
+    /// different lifetime and do not come through here.
+    agent_mcp_servers: []mcp_config.ServerConfig = &.{},
+    /// True when the agent file those servers came from ships inside the
+    /// checkout (a workspace-scope `.claude/agents/*.md`). Its `command` and
+    /// `args` are then repo-supplied content that gets SPAWNED, so they join
+    /// the merge at `project` scope and wait on workspace trust exactly as a
+    /// `.mcp.json` entry does. A user-scope agent file is the developer's own
+    /// and joins the `local` scope.
+    agent_mcp_from_workspace: bool = false,
 
     /// Memoized answers to the two trust questions (`storeTrusted` and
     /// `projectConfigTrusted`). Separate fields on purpose: both resolutions
@@ -1252,6 +1281,25 @@ pub const Client = struct {
         self.cli_mcp_strict = strict;
     }
 
+    /// Install the main-session agent file's inline `mcpServers` for this
+    /// process. Takes ownership of `servers`. Call before
+    /// `enableScopedConfig`, so the first scoped-config load already sees them
+    /// and the servers are connected (and their tools advertised) by the time
+    /// the first request is built -- which is the whole content of "connect at
+    /// startup".
+    ///
+    /// `from_workspace` says the agent file came from inside the checkout; see
+    /// `agent_mcp_from_workspace`.
+    pub fn setAgentMcpConfig(
+        self: *Client,
+        servers: []mcp_config.ServerConfig,
+        from_workspace: bool,
+    ) void {
+        mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
+        self.agent_mcp_servers = servers;
+        self.agent_mcp_from_workspace = from_workspace;
+    }
+
     /// Build and cache the merged scoped-config server set the first time it is
     /// needed, when scoped config is enabled (real runs only). The merge layers,
     /// by precedence plugin < user < project < local (later wins):
@@ -1333,6 +1381,11 @@ pub const Client = struct {
             mcp_config.freeServerConfigs(self.allocator, self.scoped_servers);
             self.scoped_servers = self.cli_mcp_servers;
             self.cli_mcp_servers = &.{};
+            // "ONLY the --mcp-config-supplied servers" includes dropping the
+            // main-session agent file's inline block: it is a configuration
+            // source like any other.
+            mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
+            self.agent_mcp_servers = &.{};
             mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
             self.blocked_servers = &.{};
             return;
@@ -1425,6 +1478,25 @@ pub const Client = struct {
         else
             try mcp_config.loadProjectScope(self.allocator, cwd, true);
         errdefer project_result.deinit(self.allocator);
+
+        // sub-agents docs: "When the agent is the main session, inline server
+        // definitions connect at startup alongside servers from .mcp.json and
+        // settings files." A WORKSPACE-scope agent file is repo-supplied
+        // content naming a command to spawn, so its servers join the project
+        // scope and are subject to the same workspace-trust and per-server
+        // approval filter as `.mcp.json`'s. (`agent_mcp_servers` is parsed at
+        // `.dynamic` scope, which no filter claims, so the scope has to be
+        // restamped or the trust gate would never see them.)
+        if (self.agent_mcp_servers.len > 0 and self.agent_mcp_from_workspace) {
+            restampScope(self.agent_mcp_servers, .project);
+            project_result.servers = try mcp_config.concatServerConfigs(
+                self.allocator,
+                project_result.servers,
+                self.agent_mcp_servers,
+            );
+            self.agent_mcp_servers = &.{};
+        }
+
         // Counted here because `mergeScopes` takes ownership of the slice below;
         // used only to report how many repo-supplied servers the approval filter
         // withheld.
@@ -1447,6 +1519,25 @@ pub const Client = struct {
         if (self.cli_mcp_servers.len > 0) {
             claude_json_local.servers = try mcp_config.concatServerConfigs(self.allocator, claude_json_local.servers, self.cli_mcp_servers);
             self.cli_mcp_servers = &.{};
+        }
+
+        // A USER-scope agent file (`~/.claude/agents/*.md`) is the developer's
+        // own, not the checkout's, so its inline servers need no repo approval
+        // and join the `local` scope -- the same bargain `--mcp-config` strikes
+        // just above. The workspace-scope case was routed into the project
+        // scope earlier, where the trust gate can see it. Placed FIRST in the
+        // scope, i.e. ahead of the `--mcp-config` entries appended above, so
+        // the within-scope last-wins merge resolves a same-name collision in
+        // the flag's favour: the flag is this invocation's instruction, the
+        // agent file is a stored preference.
+        if (self.agent_mcp_servers.len > 0) {
+            restampScope(self.agent_mcp_servers, .local);
+            claude_json_local.servers = try mcp_config.concatServerConfigs(
+                self.allocator,
+                self.agent_mcp_servers,
+                claude_json_local.servers,
+            );
+            self.agent_mcp_servers = &.{};
         }
 
         // enterprise scope: exclusive control when the managed file exists.
@@ -1750,6 +1841,10 @@ pub const Client = struct {
         // elsewhere, so this only actually frees anything when scoped
         // config was never loaded at all (e.g. `mcp add`/`mcp remove`).
         mcp_config.freeServerConfigs(self.allocator, self.cli_mcp_servers);
+        // Same unconditional-free reasoning as `cli_mcp_servers` above: the
+        // load resets this to `&.{}` once it has moved the servers into a
+        // scope, so this only frees anything when no load ever ran.
+        mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
         mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
         if (self.scoped_cwd) |c| self.allocator.free(c);
         self.allocator.free(self.registry_path);
@@ -6719,6 +6814,128 @@ test "mcp-ide-03: an allow-list that omits a legacy server blocks it at connect 
         error.McpServerBlockedByPolicy,
         client.rpcRequestForServer("preexisting", "ping", "{}"),
     );
+}
+
+/// Build a detached server set the way an agent file's inline `mcpServers`
+/// block arrives: parsed by the canonical `.mcp.json` parser at `.dynamic`
+/// scope, with no file on disk behind it.
+fn agentInlineServersForTest(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+) ![]mcp_config.ServerConfig {
+    var result = try mcp_config.parseMcpJson(allocator, body, .dynamic, false);
+    defer result.deinitErrorsOnly(allocator);
+    const servers = result.servers;
+    result.servers = &.{};
+    return servers;
+}
+
+test "bench-r10: a user-scope agent file's inline mcpServers join the merge at local scope" {
+    // sub-agents docs: "When the agent is the main session, inline server
+    // definitions connect at startup alongside servers from .mcp.json and
+    // settings files." The block used to be parsed, cloned, freed and never
+    // read by anything, so the session connected no server at all.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"agentinline\":{\"command\":\"/nonexistent/agent-server\"}}}",
+    );
+    // A user-scope agent file (`~/.claude/agents/*.md`) is the developer's own,
+    // not the checkout's.
+    client.setAgentMcpConfig(servers, false);
+
+    // Interactive, i.e. the untrusted-workspace case: a user-scope agent's
+    // servers are not repo-supplied, so no approval is owed and they connect.
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    const found = client.serverConfigFor("agentinline") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/nonexistent/agent-server", found.command.?);
+    try testing.expectEqual(mcp_config.ConfigScope.local, found.scope);
+    try testing.expect(client.blockReasonFor("agentinline") == null);
+}
+
+test "bench-r10: a workspace-scope agent file's inline mcpServers wait on workspace trust" {
+    // The other half of the rule, and the one that must stay shut: a
+    // `.claude/agents/*.md` in the checkout naming a `command` is repo-supplied
+    // content that gets SPAWNED. It joins the project scope, so the same
+    // approval filter that holds back an unapproved `.mcp.json` server holds
+    // this one back too -- `git clone` must not be enough to run it.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"repoagent\":{\"command\":\"/nonexistent/repo-agent-server\"}}}",
+    );
+    client.setAgentMcpConfig(servers, true);
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("repoagent") == null);
+    try testing.expectEqual(
+        mcp_config.DropReason.pending_approval,
+        client.blockReasonFor("repoagent").?,
+    );
+    try testing.expectError(
+        error.McpServerPendingApproval,
+        client.rpcRequestForServer("repoagent", "ping", "{}"),
+    );
+}
+
+test "bench-r10: --strict-mcp-config drops the agent file's inline servers too" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const cli_servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"flagserver\":{\"command\":\"/nonexistent/flag-server\"}}}",
+    );
+    client.setCliMcpConfig(cli_servers, true);
+    const agent_servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"agentinline\":{\"command\":\"/nonexistent/agent-server\"}}}",
+    );
+    client.setAgentMcpConfig(agent_servers, false);
+
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // "ONLY the --mcp-config-supplied servers" means exactly that.
+    try testing.expect(client.serverConfigFor("flagserver") != null);
+    try testing.expect(client.serverConfigFor("agentinline") == null);
 }
 
 test "mcp-ide-04: an interactive run leaves an unapproved .mcp.json server pending, not connected" {

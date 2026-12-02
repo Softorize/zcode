@@ -446,25 +446,26 @@ pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []cons
     const expanded_prompt = try arg_sub.substituteArguments(allocator, shell_expanded, args, false, skill.arg_names);
     defer allocator.free(expanded_prompt);
 
-    // skills-03: substitute ${CLAUDE_SKILL_DIR} / ${CLAUDE_SESSION_ID} in the
-    // expanded body so a user skill referencing ./scripts via the skill dir or
-    // the session id resolves at invocation. MCP bodies are remote/untrusted, so
-    // they skip ${CLAUDE_SKILL_DIR} and the base-dir header (the disk dir is
-    // meaningless for them) but still get ${CLAUDE_SESSION_ID}. Mirrors
-    // loadSkillsDir.ts:345-374.
-    const skill_dir = if (skill.scope == .mcp)
-        ""
-    else
-        std.fs.path.dirname(skill.source_path) orelse "";
+    // skills-03: substitute ${CLAUDE_SKILL_DIR} / ${CLAUDE_PROJECT_DIR} /
+    // ${CLAUDE_SESSION_ID} in the expanded body so a user skill referencing
+    // ./scripts via the skill dir or the session id resolves at invocation. MCP
+    // bodies are remote/untrusted, so they skip the path variables and the
+    // base-dir header (the disk dir is meaningless for them) but still get
+    // ${CLAUDE_SESSION_ID}.
+    //
+    // The path variables go through `PathVars`, which is the SAME resolution
+    // `expandAllowedToolVars` applies to this skill's `allowed-tools` rules --
+    // the documented point of the feature is that the two agree.
+    var path_vars = try resolvePathVars(allocator, &skill, cwd, &.{skill.prompt});
+    defer path_vars.deinit(allocator);
 
     const session_sub = try replaceVar(allocator, expanded_prompt, "${CLAUDE_SESSION_ID}", session_id);
     defer allocator.free(session_sub);
 
-    const dir_sub = if (skill.scope == .mcp)
-        try allocator.dupe(u8, session_sub)
-    else
-        try replaceVar(allocator, session_sub, "${CLAUDE_SKILL_DIR}", skill_dir);
+    const dir_sub = try path_vars.expand(allocator, session_sub);
     defer allocator.free(dir_sub);
+
+    const skill_dir = path_vars.skill_dir;
 
     const context = if (trimmed_args.len > 0)
         trimmed_args
@@ -504,6 +505,138 @@ fn replaceVar(
     const new_len = haystack.len - needle.len * count + replacement.len * count;
     const out = try allocator.alloc(u8, new_len);
     _ = std.mem.replace(u8, haystack, needle, replacement, out);
+    return out;
+}
+
+pub const SKILL_DIR_VAR = "${CLAUDE_SKILL_DIR}";
+pub const PROJECT_DIR_VAR = "${CLAUDE_PROJECT_DIR}";
+
+/// skills-03: the two path variables a skill may name, resolved once per
+/// invocation.
+///
+/// The documented contract is that the SAME substitution happens in two
+/// places -- the skill's markdown content, and the Bash rules in its
+/// `allowed-tools` frontmatter -- because "using the same variable in both
+/// places lets a skill run a bundled script without a permission prompt". A
+/// rule that kept the literal `${CLAUDE_SKILL_DIR}` while the body resolved it
+/// could never match the command the body told the model to run, so the grant
+/// the feature exists for never fired. One resolver, used by `renderRun` for
+/// the body and by `expandAllowedToolVars` for the rules, is what keeps the
+/// two from drifting apart again.
+pub const PathVars = struct {
+    /// `${CLAUDE_SKILL_DIR}`. Empty when the skill has no real directory to
+    /// point at: a builtin (compiled in, no source directory) or an `.mcp`
+    /// skill (served by a remote server, where a local path is meaningless).
+    skill_dir: []const u8,
+    /// `${CLAUDE_PROJECT_DIR}`, owned. Empty when no input named it (resolving
+    /// it costs a `git rev-parse`, so it is not paid for unresolved).
+    project_dir: []u8,
+
+    pub fn deinit(self: *PathVars, allocator: std.mem.Allocator) void {
+        allocator.free(self.project_dir);
+        self.* = undefined;
+    }
+
+    /// Substitute both variables in `text`. The caller owns the result.
+    ///
+    /// An EMPTY replacement is never substituted: the variable is left
+    /// literal. That guard is what keeps the no-directory cases from widening
+    /// a rule -- blanking `${CLAUDE_SKILL_DIR}` inside
+    /// `Bash("${CLAUDE_SKILL_DIR}/scripts/x.sh" *)` would leave
+    /// `Bash("/scripts/x.sh" *)`, a grant on a filesystem-root path the skill
+    /// never asked for. An unresolved literal matches no command, which is the
+    /// fail-closed outcome, and it is already what the body does for a builtin.
+    pub fn expand(self: PathVars, allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+        const dir_sub = if (self.skill_dir.len == 0)
+            try allocator.dupe(u8, text)
+        else
+            try replaceVar(allocator, text, SKILL_DIR_VAR, self.skill_dir);
+        if (self.project_dir.len == 0) return dir_sub;
+        defer allocator.free(dir_sub);
+        return replaceVar(allocator, dir_sub, PROJECT_DIR_VAR, self.project_dir);
+    }
+};
+
+/// Resolve `skill`'s path variables. `texts` is scanned only to decide whether
+/// `${CLAUDE_PROJECT_DIR}` has to be resolved at all; passing an empty slice
+/// resolves the skill dir alone.
+pub fn resolvePathVars(
+    allocator: std.mem.Allocator,
+    skill: *const SkillSpec,
+    cwd: []const u8,
+    texts: []const []const u8,
+) !PathVars {
+    const skill_dir = switch (skill.scope) {
+        .mcp, .builtin => "",
+        else => std.fs.path.dirname(skill.source_path) orelse "",
+    };
+
+    var needs_project = false;
+    for (texts) |text| {
+        if (std.mem.indexOf(u8, text, PROJECT_DIR_VAR) != null) {
+            needs_project = true;
+            break;
+        }
+    }
+
+    return .{
+        .skill_dir = skill_dir,
+        .project_dir = if (needs_project)
+            try resolveProjectDir(allocator, cwd)
+        else
+            try allocator.dupe(u8, ""),
+    };
+}
+
+/// The stable repo root `${CLAUDE_PROJECT_DIR}` names, matching what the hook
+/// environment exports under the same name: `git rev-parse --show-toplevel`,
+/// falling back to `cwd` outside a repo or when git is unavailable.
+fn resolveProjectDir(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    const res = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", cwd, "rev-parse", "--show-toplevel" },
+        .stdout_limit = .limited(8 * 1024),
+        .stderr_limit = .limited(8 * 1024),
+    }) catch return allocator.dupe(u8, cwd);
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    if (res.term == .exited and res.term.exited == 0) {
+        const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+        if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
+    }
+    return allocator.dupe(u8, cwd);
+}
+
+/// skills-03: expand the path variables in a skill's `allowed-tools` rule
+/// strings, the way `renderRun` expands them in its body.
+///
+/// Without this a bundled-script skill cannot work as documented: the body
+/// tells the model to run `<skill dir>/scripts/x.sh` (resolved), the installed
+/// ephemeral rule reads `Bash("${CLAUDE_SKILL_DIR}/scripts/x.sh" *)`
+/// (unresolved), nothing matches, and the call the skill's own frontmatter
+/// pre-approved is refused. Both grant paths -- the user-typed `/<skill>`
+/// expansion and the model's `Skill` dispatch -- run their rules through here
+/// before installing them.
+///
+/// The caller owns the result; free it with `skill_types.freeStrList`.
+pub fn expandAllowedToolVars(
+    allocator: std.mem.Allocator,
+    skill: *const SkillSpec,
+    cwd: []const u8,
+) ![][]u8 {
+    var path_vars = try resolvePathVars(allocator, skill, cwd, skill.allowed_tools);
+    defer path_vars.deinit(allocator);
+
+    const out = try allocator.alloc([]u8, skill.allowed_tools.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |rule| allocator.free(rule);
+        allocator.free(out);
+    }
+    for (skill.allowed_tools, 0..) |rule, idx| {
+        out[idx] = try path_vars.expand(allocator, rule);
+        filled = idx + 1;
+    }
     return out;
 }
 
@@ -1266,6 +1399,121 @@ test "skills-03 renderRun substitutes CLAUDE_SKILL_DIR and CLAUDE_SESSION_ID and
     try testing.expect(std.mem.indexOf(u8, rendered, header) != null);
     // The header is the very first line.
     try testing.expect(std.mem.startsWith(u8, rendered, "Base directory for this skill: "));
+}
+
+test "bench-r10: CLAUDE_SKILL_DIR expands in allowed-tools, agreeing with the body" {
+    // The documented point of the feature: "Using the same variable in both
+    // places lets a skill run a bundled script without a permission prompt."
+    // The rule string used to be handed through raw, so the installed grant
+    // read `Bash("${CLAUDE_SKILL_DIR}/scripts/stamp.sh" *)` and could never
+    // match the resolved absolute path the rendered body told the model to run.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/bundled");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/bundled/SKILL.md",
+        .data =
+        \\---
+        \\name: bundled
+        \\description: Runs its own bundled script.
+        \\allowed-tools: Bash("${CLAUDE_SKILL_DIR}/scripts/stamp.sh" *), Read
+        \\---
+        \\Run "${CLAUDE_SKILL_DIR}/scripts/stamp.sh" out.txt.
+        ,
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    const skill_dir = try std.fs.path.join(testing.allocator, &.{ cwd, ".zcode", "skills", "bundled" });
+    defer testing.allocator.free(skill_dir);
+
+    var spec = (try findByName(testing.allocator, cwd, "bundled")).?;
+    defer spec.deinit(testing.allocator);
+    // The spec itself still carries the author's text, unresolved.
+    try testing.expect(std.mem.indexOf(u8, spec.allowed_tools[0], SKILL_DIR_VAR) != null);
+
+    const rules = try expandAllowedToolVars(testing.allocator, &spec, cwd);
+    defer skill_types.freeStrList(testing.allocator, rules);
+
+    try testing.expectEqual(@as(usize, 2), rules.len);
+    const expected_rule = try std.fmt.allocPrint(
+        testing.allocator,
+        "Bash(\"{s}/scripts/stamp.sh\" *)",
+        .{skill_dir},
+    );
+    defer testing.allocator.free(expected_rule);
+    try testing.expectEqualStrings(expected_rule, rules[0]);
+    // A rule naming no variable is untouched.
+    try testing.expectEqualStrings("Read", rules[1]);
+
+    // And the rule agrees with the command the body asks for, which is the
+    // identity that makes the grant fire.
+    const rendered = try renderRun(testing.allocator, cwd, "bundled", "", "");
+    defer testing.allocator.free(rendered);
+    const expected_cmd = try std.fmt.allocPrint(testing.allocator, "\"{s}/scripts/stamp.sh\" out.txt", .{skill_dir});
+    defer testing.allocator.free(expected_cmd);
+    try testing.expect(std.mem.indexOf(u8, rendered, expected_cmd) != null);
+}
+
+test "bench-r10: a no-directory skill keeps the literal variable rather than widening the rule" {
+    // Blanking `${CLAUDE_SKILL_DIR}` would turn
+    // `Bash("${CLAUDE_SKILL_DIR}/scripts/x.sh" *)` into `Bash("/scripts/x.sh" *)`
+    // -- a grant on a filesystem-root path nobody asked for. A builtin skill
+    // has no directory, so the variable has to stay literal (matching nothing)
+    // instead.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    var spec = try skill_types.makeBuiltin(testing.allocator, "rooted", "d", "body", &.{}, .{
+        .allowed_tools = &.{"Bash(\"${CLAUDE_SKILL_DIR}/scripts/x.sh\" *)"},
+    });
+    defer spec.deinit(testing.allocator);
+
+    const rules = try expandAllowedToolVars(testing.allocator, &spec, cwd);
+    defer skill_types.freeStrList(testing.allocator, rules);
+    try testing.expectEqualStrings("Bash(\"${CLAUDE_SKILL_DIR}/scripts/x.sh\" *)", rules[0]);
+    try testing.expect(std.mem.indexOf(u8, rules[0], "(\"/scripts") == null);
+}
+
+test "bench-r10: CLAUDE_PROJECT_DIR expands in an allowed-tools rule" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/proj");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/proj/SKILL.md",
+        .data =
+        \\---
+        \\name: proj
+        \\description: Uses the project dir.
+        \\allowed-tools: Bash("${CLAUDE_PROJECT_DIR}/tools/lint.sh" *)
+        \\---
+        \\Body.
+        ,
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    var spec = (try findByName(testing.allocator, cwd, "proj")).?;
+    defer spec.deinit(testing.allocator);
+
+    const rules = try expandAllowedToolVars(testing.allocator, &spec, cwd);
+    defer skill_types.freeStrList(testing.allocator, rules);
+
+    // Outside a git repo the project dir falls back to `cwd`, exactly as the
+    // hook environment's `CLAUDE_PROJECT_DIR` does. Either way the literal is
+    // gone and the rule names a real absolute path.
+    try testing.expect(std.mem.indexOf(u8, rules[0], PROJECT_DIR_VAR) == null);
+    try testing.expect(std.mem.indexOf(u8, rules[0], "/tools/lint.sh") != null);
 }
 
 test "skills-03 builtin skill renders unchanged with no base-dir header" {

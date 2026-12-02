@@ -7,6 +7,7 @@ const helpers = @import("../tools/helpers.zig");
 const parse_helpers_mod = @import("parse_helpers.zig");
 const mcp_config = @import("mcp_config.zig");
 const frontmatter = @import("frontmatter.zig");
+const frontmatter_nested = @import("frontmatter_nested.zig");
 const skill_types = @import("skill_types.zig");
 const bare_mode = @import("bare_mode.zig");
 const restricted_mode = @import("restricted_mode.zig");
@@ -50,6 +51,17 @@ pub const AgentSpec = struct {
     /// Skills to preload into the agent's opening context (swarm-tasks-12).
     /// Stored as skill names; application is wired at spawn.
     skills: [][]u8,
+    /// `initialPrompt`: "Auto-submitted as the first user turn when this agent
+    /// runs as the main session agent (via `--agent` or the `agent` setting)
+    /// ... Prepended to any user-provided prompt." Empty when absent, and
+    /// deliberately inert for a SPAWNED sub-agent -- the field is documented
+    /// for the main-session context only, and a sub-agent's first user turn is
+    /// the task its parent handed it.
+    ///
+    /// Defaulted so the struct's test fixtures and the builtin-agent templates
+    /// (which can never declare one) keep constructing without naming it; the
+    /// two real loaders below both set it explicitly.
+    initial_prompt: []u8 = &.{},
     /// Reasoning-effort override (auto/low/medium/high). Empty means inherit.
     /// The reference accepts either a string or an int; we normalize to a
     /// string and parse it via `types.ReasoningEffort.fromString` at apply
@@ -91,6 +103,7 @@ pub const AgentSpec = struct {
         allocator.free(self.disallowed_tools);
         for (self.skills) |s| allocator.free(s);
         allocator.free(self.skills);
+        allocator.free(self.initial_prompt);
         allocator.free(self.effort);
         allocator.free(self.permission_mode);
         allocator.free(self.memory);
@@ -133,6 +146,8 @@ pub fn clone(allocator: std.mem.Allocator, spec: *const AgentSpec) !AgentSpec {
     errdefer freeStringSlice(allocator, disallowed_tools);
     const skills = try dupeStringSlice(allocator, spec.skills);
     errdefer freeStringSlice(allocator, skills);
+    const initial_prompt = try allocator.dupe(u8, spec.initial_prompt);
+    errdefer allocator.free(initial_prompt);
     const effort = try allocator.dupe(u8, spec.effort);
     errdefer allocator.free(effort);
     const permission_mode = try allocator.dupe(u8, spec.permission_mode);
@@ -156,6 +171,7 @@ pub fn clone(allocator: std.mem.Allocator, spec: *const AgentSpec) !AgentSpec {
         .mcp_servers = mcp_servers,
         .disallowed_tools = disallowed_tools,
         .skills = skills,
+        .initial_prompt = initial_prompt,
         .effort = effort,
         .permission_mode = permission_mode,
         .max_turns = spec.max_turns,
@@ -543,6 +559,7 @@ fn appendCliAgents(allocator: std.mem.Allocator, out: *std.array_list.Managed(Ag
             .mcp_servers = &.{},
             .disallowed_tools = parseTools(allocator, def.get("disallowedTools")) catch continue,
             .skills = parseTools(allocator, def.get("skills")) catch continue,
+            .initial_prompt = allocator.dupe(u8, getString(def, "initialPrompt") orelse "") catch continue,
             .effort = allocator.dupe(u8, "") catch continue,
             .permission_mode = allocator.dupe(u8, "") catch continue,
             .max_turns = null,
@@ -788,6 +805,7 @@ fn loadFile(allocator: std.mem.Allocator, path: []const u8, scope: AgentScope) !
         .mcp_servers = try parseAgentMcpServers(allocator, obj.get("mcpServers")),
         .disallowed_tools = try parseTools(allocator, obj.get("disallowedTools")),
         .skills = try parseTools(allocator, obj.get("skills")),
+        .initial_prompt = try allocator.dupe(u8, getString(obj, "initialPrompt") orelse ""),
         .effort = try parseEffort(allocator, obj.get("effort")),
         .permission_mode = try allocator.dupe(u8, getString(obj, "permissionMode") orelse ""),
         .max_turns = parseMaxTurns(obj.get("maxTurns")),
@@ -839,9 +857,10 @@ fn loadMarkdownFile(
         .tools = try skill_types.parseCommaList(allocator, frontmatter.getValue(fm, "tools") orelse ""),
         .scope = scope,
         .source_path = try allocator.dupe(u8, path),
-        .mcp_servers = &.{},
+        .mcp_servers = try parseAgentMcpServersFrontmatter(allocator, fm),
         .disallowed_tools = try skill_types.parseCommaList(allocator, getEitherFm(fm, "disallowedTools", "disallowed-tools") orelse ""),
         .skills = try skill_types.parseCommaList(allocator, frontmatter.getValue(fm, "skills") orelse ""),
+        .initial_prompt = try allocator.dupe(u8, getEitherFm(fm, "initialPrompt", "initial-prompt") orelse ""),
         .effort = try allocator.dupe(u8, frontmatter.getValue(fm, "effort") orelse ""),
         .permission_mode = try allocator.dupe(u8, getEitherFm(fm, "permissionMode", "permission-mode") orelse ""),
         .max_turns = parseMaxTurnsStr(getEitherFm(fm, "maxTurns", "max-turns")),
@@ -932,6 +951,58 @@ fn parseAgentMcpServers(
     const out = result.servers;
     result.servers = &.{};
     return out;
+}
+
+/// The same `mcpServers` block, read out of a Markdown agent file's YAML
+/// frontmatter instead of a JSON agent definition.
+///
+/// The JSON loader hands `parseAgentMcpServers` a ready `std.json.Value`;
+/// frontmatter is text, and `frontmatter.getValue` sees only the empty string
+/// after `mcpServers:` because the entries live on the indented lines below.
+/// `frontmatter_nested.blockToJson` converts that block to JSON so the one
+/// canonical `.mcp.json` parser (and its validation) still decides what a
+/// server entry means.
+///
+/// Both spellings of a named-server collection are accepted, because both say
+/// the same thing and both appear in hand-written frontmatter:
+///
+///     mcpServers:            mcpServers:
+///       github:                - github:
+///         command: npx             command: npx
+///
+/// A sequence of single-key mappings is folded into one mapping; a sequence
+/// item that is anything else is skipped. A block that does not convert to
+/// parseable JSON yields no servers at all rather than a partial read -- these
+/// entries name a command that gets spawned.
+fn parseAgentMcpServersFrontmatter(
+    allocator: std.mem.Allocator,
+    fm: []const u8,
+) ![]mcp_config.ServerConfig {
+    const json = (try frontmatter_nested.blockToJson(allocator, fm, "mcpServers")) orelse return &.{};
+    defer allocator.free(json);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch return &.{};
+    defer parsed.deinit();
+
+    switch (parsed.value) {
+        .object => return parseAgentMcpServers(allocator, parsed.value),
+        .array => |items| {
+            // Fold `- name: {...}` items into the mapping the parser expects.
+            // The map borrows `parsed`'s keys and values, which outlive it.
+            var folded: std.json.ObjectMap = .{};
+            defer folded.deinit(allocator);
+            for (items.items) |item| {
+                if (item != .object) continue;
+                if (item.object.count() != 1) continue;
+                var it = item.object.iterator();
+                const entry = it.next() orelse continue;
+                try folded.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
+            }
+            if (folded.count() == 0) return &.{};
+            return parseAgentMcpServers(allocator, .{ .object = folded });
+        },
+        else => return &.{},
+    }
 }
 
 fn parseTools(allocator: std.mem.Allocator, value: ?std.json.Value) ![][]u8 {
@@ -1350,6 +1421,103 @@ test "loadMarkdownFile parses a Claude Code style Markdown+frontmatter agent" {
     try testing.expectEqualStrings("Read", agent.tools[0]);
     try testing.expectEqualStrings("Grep", agent.tools[1]);
     try testing.expect(std.mem.indexOf(u8, agent.system_prompt, "You review code.") != null);
+}
+
+test "bench-r10: loadMarkdownFile reads initialPrompt and the inline mcpServers block" {
+    // Two frontmatter keys a Markdown agent file may carry that the loader
+    // dropped on the floor: `initialPrompt` was not a key zcode knew at all,
+    // and `mcpServers` was hardcoded to the empty slice here even though the
+    // JSON loader next door parsed it -- so an agent authored the documented
+    // way (Markdown + frontmatter) declared a server that was never read,
+    // never merged and never connected.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "greeter.md",
+        .data =
+        \\---
+        \\name: greeter
+        \\description: The greeter.
+        \\initialPrompt: Start by noting the bench context.
+        \\mcpServers:
+        \\  - inline:
+        \\      type: stdio
+        \\      command: python3
+        \\      args: ["-u", "server.py"]
+        \\      env:
+        \\        CAPS: tools
+        \\      alwaysLoad: true
+        \\---
+        \\You are the greeter.
+        ,
+    });
+
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "greeter.md");
+    defer testing.allocator.free(path);
+
+    var agent = try loadMarkdownFile(testing.allocator, path, "greeter.md", .user);
+    defer agent.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("Start by noting the bench context.", agent.initial_prompt);
+
+    try testing.expectEqual(@as(usize, 1), agent.mcp_servers.len);
+    const srv = agent.mcp_servers[0];
+    try testing.expectEqualStrings("inline", srv.name);
+    try testing.expectEqual(mcp_config.TransportType.stdio, srv.type);
+    try testing.expectEqualStrings("python3", srv.command.?);
+    try testing.expectEqual(@as(usize, 2), srv.args.len);
+    try testing.expectEqualStrings("-u", srv.args[0]);
+    try testing.expectEqualStrings("server.py", srv.args[1]);
+    try testing.expectEqual(@as(usize, 1), srv.env.len);
+    try testing.expectEqualStrings("CAPS", srv.env[0].key);
+    try testing.expectEqualStrings("tools", srv.env[0].value);
+    try testing.expectEqual(@as(?bool, true), srv.always_load);
+
+    // The two fields survive a clone, which is how `findByName` hands a spec
+    // to its caller -- a field cloned but not copied reads as empty at every
+    // real call site while the loader's own test passes.
+    var copy = try clone(testing.allocator, &agent);
+    defer copy.deinit(testing.allocator);
+    try testing.expectEqualStrings(agent.initial_prompt, copy.initial_prompt);
+    try testing.expectEqual(@as(usize, 1), copy.mcp_servers.len);
+    try testing.expectEqualStrings("inline", copy.mcp_servers[0].name);
+}
+
+test "bench-r10: a Markdown agent with no initialPrompt / mcpServers reads as empty" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plain.md",
+        .data = "---\nname: plain\ndescription: Nothing extra.\n---\nBody.\n",
+    });
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "plain.md");
+    defer testing.allocator.free(path);
+
+    var agent = try loadMarkdownFile(testing.allocator, path, "plain.md", .user);
+    defer agent.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("", agent.initial_prompt);
+    try testing.expectEqual(@as(usize, 0), agent.mcp_servers.len);
+}
+
+test "bench-r10: the JSON agent loader reads initialPrompt too" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "greeter.json",
+        .data =
+        \\{"name":"greeter","prompt":"You greet.","initialPrompt":"Note the context."}
+        ,
+    });
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "greeter.json");
+    defer testing.allocator.free(path);
+
+    var agent = try loadFile(testing.allocator, path, .user);
+    defer agent.deinit(testing.allocator);
+    try testing.expectEqualStrings("Note the context.", agent.initial_prompt);
 }
 
 test "loadMarkdownFile falls back to the file stem when frontmatter has no name" {

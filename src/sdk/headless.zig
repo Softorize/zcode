@@ -1129,7 +1129,7 @@ fn runTurn(
     }
 
     if (rc.initial_agent) |agent_name| {
-        const activation = try runtime.activateAgentByNameStrict(agent_name);
+        const activation = try runtime.activateMainSessionAgent(agent_name);
         defer allocator.free(activation);
     }
 

@@ -2219,6 +2219,37 @@ pub fn main(init: std.process.Init) !void {
         mcp.setCliMcpConfig(cli_servers, opts.strict_mcp_config);
     }
 
+    // An agent file's inline `mcpServers` block, when that agent IS the main
+    // session (`--agent <name>`): "inline server definitions connect at
+    // startup alongside servers from .mcp.json and settings files."
+    //
+    // Resolved HERE, ahead of `enableScopedConfig`, and not at activation
+    // time. The merged scoped set is built once, on first use, and the agent is
+    // not activated until a session object exists -- which is after the
+    // registry is built, after the servers have connected, and after the first
+    // request's tool schema was assembled. A spec read at activation time
+    // therefore arrives too late to connect anything or to advertise a tool.
+    //
+    // Best-effort: an unresolvable name is left for `activateMainSessionAgent`
+    // to report (it exits 2 with the "run `zcode agents list`" remedy), so a
+    // typo is not reported twice from two different places.
+    if (opts.agent) |agent_name| {
+        if (@import("core/agents.zig").findByName(allocator, cwd, agent_name)) |found| {
+            if (found) |resolved| {
+                var spec = resolved;
+                defer spec.deinit(allocator);
+                if (spec.mcp_servers.len > 0) {
+                    const servers = spec.mcp_servers;
+                    spec.mcp_servers = &.{};
+                    // A workspace-scope agent file ships inside the checkout,
+                    // so its servers wait on workspace trust; see
+                    // `Client.agent_mcp_from_workspace`.
+                    mcp.setAgentMcpConfig(servers, spec.scope == .workspace);
+                }
+            }
+        } else |_| {}
+    }
+
     // Enable structured scoped-config loading so servers declared in a project
     // `.mcp.json` (with command/args/env or url/headers/headersHelper) actually
     // drive live connections, merged with the legacy `mcp add` registry. Unit
@@ -3716,6 +3747,7 @@ comptime {
     _ = @import("core/command_semantics.zig");
     _ = @import("core/example_commands.zig");
     _ = @import("core/frontmatter.zig");
+    _ = @import("core/frontmatter_nested.zig");
     _ = @import("core/unicode_sanitize.zig");
     _ = @import("core/which.zig");
     _ = @import("cli/completion.zig");

@@ -349,7 +349,7 @@ pub fn runInteractive(
     });
 
     if (initial_agent) |agent_name| {
-        const activation = try runtime.activateAgentByNameStrict(agent_name);
+        const activation = try runtime.activateMainSessionAgent(agent_name);
         defer allocator.free(activation);
     }
 
@@ -517,7 +517,7 @@ pub fn runOneShot(
     });
 
     if (initial_agent) |agent_name| {
-        const activation = try runtime.activateAgentByNameStrict(agent_name);
+        const activation = try runtime.activateMainSessionAgent(agent_name);
         defer allocator.free(activation);
     }
 
@@ -641,7 +641,7 @@ pub fn runHeadlessResult(
     });
 
     if (initial_agent) |agent_name| {
-        const activation = try runtime.activateAgentByNameStrict(agent_name);
+        const activation = try runtime.activateMainSessionAgent(agent_name);
         defer allocator.free(activation);
     }
 
@@ -830,7 +830,7 @@ pub fn cmdPromptInspect(
     prompt_sections.setGlobal(&runtime.prompt_sections_registry);
 
     if (initial_agent) |agent_name| {
-        const activation = try runtime.activateAgentByNameStrict(agent_name);
+        const activation = try runtime.activateMainSessionAgent(agent_name);
         defer allocator.free(activation);
     }
 
@@ -892,7 +892,7 @@ pub fn resumeSessionInteractive(
     });
 
     if (initial_agent) |agent_name| {
-        const activation = try runtime.activateAgentByNameStrict(agent_name);
+        const activation = try runtime.activateMainSessionAgent(agent_name);
         defer allocator.free(activation);
     }
 
@@ -1021,7 +1021,7 @@ fn prepBackgroundRuntime(
     runPluginEventSilent(allocator, .{ .event = .session_start, .cwd = cwd }) catch {};
 
     if (initial_agent) |agent_name| {
-        const activation = try runtime.activateAgentByNameStrict(agent_name);
+        const activation = try runtime.activateMainSessionAgent(agent_name);
         defer allocator.free(activation);
     }
 
