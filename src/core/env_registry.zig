@@ -133,6 +133,8 @@ pub const entries = [_]EnvEntry{
     .{ .name = "FORCE_PROMPT_CACHING_5M", .category = .zcode_config, .description = "Set to 1 to force the 5-minute prompt cache TTL even where the hour would otherwise apply: overrides CLAUDE_CODE_PROMPT_CACHE_TTL, ENABLE_PROMPT_CACHING_1H and the promptCacheTtl setting", .sensitive = false },
     .{ .name = "CLAUDE_CODE_SUBAGENT_MODEL", .category = .zcode_config, .description = "Default model for subagents that are not assigned one another way (alias such as haiku, or a full model name); a model passed with the Agent call and the agent definition's own model field both outrank it, and 'inherit' is the same as unset", .sensitive = false },
     .{ .name = "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", .category = .zcode_config, .description = "Number of subagent layers allowed below the main conversation (default 3); 1 turns nesting off, and a non-positive or non-digit value is ignored so the limit can be adjusted but not removed", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", .category = .zcode_config, .description = "How many subagents may run at once in one session before the Agent tool refuses to spawn another (default 32, above the documented floor of at least 20); accepts a positive whole number in plain digits, anything else is ignored so the cap can be adjusted but not removed. A /subtask fork takes a slot but is never refused", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", .category = .zcode_config, .description = "Set 5m or 1h, the only values accepted, to choose the prompt cache TTL for requests outside the main conversation (subagents and background work); outranks CLAUDE_CODE_PROMPT_CACHE_TTL and ENABLE_PROMPT_CACHING_1H for those requests, FORCE_PROMPT_CACHING_5M outranks it, and the main conversation keeps its own lifetime", .sensitive = false },
 
     // ── XDG base dirs ─────────────────────────────────────────────
     .{ .name = "XDG_CONFIG_HOME", .category = .xdg, .description = "Config directory root (default: ~/.config)", .sensitive = false },
@@ -318,6 +320,8 @@ test "registry documents every ZCODE_* / NO_* / proxy env var the code reads" {
         "CLAUDE_CODE_PROMPT_CACHE_TTL",
         "ENABLE_PROMPT_CACHING_1H",
         "FORCE_PROMPT_CACHING_5M",
+        "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
+        "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
         "CLAUDE_CODE_EXTRA_BODY",
         "CLAUDE_CODE_MAX_RETRIES",
         "CLAUDE_CODE_MAX_TURNS",

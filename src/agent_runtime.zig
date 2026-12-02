@@ -80,6 +80,7 @@ const session_memory_mod = @import("core/session_memory.zig");
 const memory_mod = @import("core/memory.zig");
 const memory_prompt_mod = @import("core/memory_prompt.zig");
 const subagent_scope = @import("core/subagent_scope.zig");
+const prompt_cache_ttl_mod = @import("core/prompt_cache_ttl.zig");
 const workspace_trust_mod = @import("core/workspace_trust.zig");
 const model_alias_mod = @import("core/model_alias.zig");
 const tool_error_mod = @import("tools/tool_error.zig");
@@ -949,6 +950,26 @@ pub fn shouldResetCwd(
     return .{ .reset = true, .note = true };
 }
 
+/// One tracked background-agent thread.
+///
+/// A `std.Thread` stays joinable after its function returns -- the host keeps
+/// the exited thread's stack and bookkeeping until someone joins it -- so the
+/// handle has to be reaped at some point other than process shutdown, or a
+/// session that spawns background agents one after another accumulates one
+/// dead-but-held thread per finished agent. The concurrency ceiling in
+/// `subagent_scope` bounds how many agents *run at once*, which is a
+/// different quantity and does not bound this one.
+///
+/// `finished` is the handshake that makes reaping cheap: `BackgroundCtx.run`
+/// sets it on its way out, so a parent that sees it true can join without
+/// blocking on agent work. It is a separate allocation rather than a field of
+/// the context because `run` destroys its own context before returning; this
+/// flag has to outlive that. The parent owns it and frees it after the join.
+const BackgroundThread = struct {
+    handle: std.Thread,
+    finished: *std.atomic.Value(bool),
+};
+
 pub const AgentRuntime = struct {
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -1188,7 +1209,11 @@ pub const AgentRuntime = struct {
     /// objects in main() would be a use-after-free. Track the handles
     /// and join them all in `deinit` so process shutdown blocks on
     /// outstanding background work.
-    background_threads: std.array_list.Managed(std.Thread),
+    ///
+    /// Entries for agents that have already finished are dropped on the way
+    /// into the next spawn (`reapFinishedBackgroundThreadsLocked`), so the
+    /// list measures agents *running*, not agents ever started.
+    background_threads: std.array_list.Managed(BackgroundThread),
     background_threads_lock: std.Io.Mutex = .init,
 
     /// swarm-tasks-10: registry of named background agents. Maps an
@@ -1619,7 +1644,7 @@ pub const AgentRuntime = struct {
             // value falls back to auto.
             .reasoning_effort = effort_level_mod.resolveStartup(cfg.reasoning_effort),
             .pending_response_schema = null,
-            .background_threads = std.array_list.Managed(std.Thread).init(allocator),
+            .background_threads = std.array_list.Managed(BackgroundThread).init(allocator),
             .prompt_sections_registry = prompt_sections.Registry.init(allocator),
             .instruction_cache = instructions_mod.DiscoveryCache.init(allocator),
             .git_capture_cache = context.GitCaptureCache.init(allocator),
@@ -1698,7 +1723,10 @@ pub const AgentRuntime = struct {
         // they share with this runtime or the process-scope objects
         // main() is about to tear down. Without this, /quit with a
         // spawned agent still running produces a use-after-free.
-        for (self.background_threads.items) |t| t.join();
+        for (self.background_threads.items) |t| {
+            t.handle.join();
+            self.allocator.destroy(t.finished);
+        }
         self.background_threads.deinit();
         // lsp-10: clean shutdown of persistent language servers on exit. Kills
         // every running server child (joining its reader thread) so quitting
@@ -5872,8 +5900,13 @@ pub const AgentRuntime = struct {
     /// is refused up front by the caller when `self.depth > 0` (this runtime is
     /// itself a spawned sub-agent), matching the reference's `isEnabled:()=>!Ci()`
     /// nesting guard one level earlier than the tool-dispatch depth counter.
+    ///
+    /// The concurrency ceiling is applied in `.count_only` mode: "An in-session
+    /// fork started with `/subtask` takes a slot but is never blocked by the
+    /// limit." The slot is still taken, so the fork cannot be used to run more
+    /// agents at once than the ceiling names.
     pub fn spawnSubtaskAgent(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig) ![]u8 {
-        return spawnChildAgent(@ptrCast(self), config);
+        return spawnChildAgentWithAdmission(self, config, .count_only);
     }
 
     /// swarm-tasks-11: the resolved working directory (and bookkeeping) for a
@@ -5943,9 +5976,28 @@ pub const AgentRuntime = struct {
         }
     }
 
+    /// How `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` applies to one spawn.
+    ///
+    /// "The limit applies only to subagents Claude spawns with the Agent
+    /// tool. An in-session fork started with `/subtask` takes a slot but is
+    /// never blocked by the limit." Both arms count, so the live total is the
+    /// number of agents actually running either way; only `.enforce` can
+    /// refuse.
+    const ConcurrencyAdmission = enum { enforce, count_only };
+
+    /// The `AgentRunConfig` spawn entry point the Agent/Task tool dispatch
+    /// holds as a function pointer. Everything the model can reach arrives
+    /// here, so this is the arm the concurrency ceiling is enforced on.
     fn spawnChildAgent(opaque_self: *anyopaque, config: @import("tools/agent.zig").AgentRunConfig) anyerror![]u8 {
         const self: *AgentRuntime = @ptrCast(@alignCast(opaque_self));
+        return spawnChildAgentWithAdmission(self, config, .enforce);
+    }
 
+    fn spawnChildAgentWithAdmission(
+        self: *AgentRuntime,
+        config: @import("tools/agent.zig").AgentRunConfig,
+        admission: ConcurrencyAdmission,
+    ) anyerror![]u8 {
         // `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`: "Number of subagent layers
         // allowed below the main conversation (default: 3). ... a subagent at
         // the third layer can't spawn further; set `1` to turn nesting off."
@@ -5970,6 +6022,47 @@ pub const AgentRuntime = struct {
             }
         }
 
+        // `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`: "By default, at least 20
+        // subagents can run at once in a session. At the limit, spawning
+        // another with the Agent tool fails with `Concurrent subagent limit
+        // reached`, and the error tells Claude not to retry."
+        //
+        // The sibling of the depth gate above -- the other operator ceiling
+        // on spawning -- and it sits here for the same reason: ahead of the
+        // fork, background and foreground branches, each of which puts one
+        // more agent in flight. It also replaces the hardcoded bound the
+        // background path used to carry, which counted entries in an
+        // append-only thread list and so never shrank as agents finished.
+        //
+        // `tryAcquireConcurrencySlot` both tests and takes the slot, in one
+        // atomic step, because background agents admit themselves from their
+        // own threads. `.count_only` (a `/subtask` fork, which the user asked
+        // for directly) takes its slot without the test -- see
+        // `ConcurrencyAdmission`.
+        switch (admission) {
+            .count_only => subagent_scope.takeConcurrencySlot(),
+            .enforce => if (!subagent_scope.tryAcquireConcurrencySlot()) {
+                return std.fmt.allocPrint(
+                    self.allocator,
+                    "{s}\nConcurrent subagent limit reached: {d} subagents are already running and {s}={d} allows no more.\nDo not retry this spawn. Wait for a running subagent to finish, or do the work in this agent instead.",
+                    .{
+                        tool_error_mod.marker,
+                        subagent_scope.liveConcurrencyCount(),
+                        subagent_scope.MAX_CONCURRENT_ENV,
+                        subagent_scope.maxConcurrentFromEnv(),
+                    },
+                );
+            },
+        }
+        // The slot is held from here until the child is no longer running.
+        // A foreground child runs inline inside this function, so returning
+        // from it IS that child finishing. A background or forked child
+        // outlives the call, so its thread takes the slot over and sets
+        // `slot_handed_off`, which disarms this release; every path that
+        // fails to detach a thread leaves it false and gives the slot back.
+        var slot_handed_off = false;
+        defer if (!slot_handed_off) subagent_scope.releaseConcurrencySlot();
+
         // Permission gate (defense in depth, permissions-15): a deny rule
         // `Agent(<type>)` blocks the sub-agent from being spawned. The activation
         // path also gates, but this stops the denied type before we construct a
@@ -5989,7 +6082,7 @@ pub const AgentRuntime = struct {
             // unconditionally a background spawn regardless of
             // `run_in_background`.
             if (parse_helpers.eqlIgnoreCase(requested, "fork")) {
-                return spawnForkAgent(self, config);
+                return spawnForkAgent(self, config, &slot_handed_off);
             }
         }
 
@@ -5997,7 +6090,7 @@ pub const AgentRuntime = struct {
         // and writes the result to the task notification file. The
         // parent returns immediately with a status message.
         if (config.run_in_background) {
-            return spawnBackgroundAgent(self, config, true);
+            return spawnBackgroundAgent(self, config, true, &slot_handed_off);
         }
 
         // swarm-tasks-11: resolve the child's working directory from the
@@ -7346,7 +7439,33 @@ pub const AgentRuntime = struct {
         self.additional_directories = next;
     }
 
-    fn callModel(self: *AgentRuntime, request: types.ModelRequest) !types.ModelResponse {
+    /// Apply `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` -- "the prompt cache TTL
+    /// for requests outside the main conversation, such as subagents,
+    /// workflows, and background work" -- to a request about to go out.
+    ///
+    /// `self.depth` is the signal: 0 is the main conversation, anything above
+    /// it is a spawned child, and this method is the per-runtime funnel every
+    /// request passes through, so it is the last point that still knows which
+    /// of the two this is. `agent_history.callModel` below applies the
+    /// conversation-wide chain and does not, which is why the decision is
+    /// marked on the request rather than re-derived there.
+    ///
+    /// The main conversation is returned untouched, so with the variable set
+    /// the nested request carries the hour-long lifetime and the main loop
+    /// keeps paying the five-minute cache-write rate on every turn -- the
+    /// whole reason the variable is separate from
+    /// `CLAUDE_CODE_PROMPT_CACHE_TTL`.
+    fn withSubagentCacheTtl(self: *AgentRuntime, request: types.ModelRequest) types.ModelRequest {
+        if (self.depth == 0) return request;
+        const ttl = subagent_scope.promptCacheTtlFromEnv() orelse return request;
+        var scoped = request;
+        scoped.prompt_cache_ttl = ttl.wireValue() orelse "";
+        scoped.prompt_cache_ttl_decided = true;
+        return scoped;
+    }
+
+    fn callModel(self: *AgentRuntime, raw_request: types.ModelRequest) !types.ModelResponse {
+        const request = self.withSubagentCacheTtl(raw_request);
         // Gated, announced fallback swap on repeated overload (PRD #534, Phase
         // 7.4). agent_history.callModel writes the configured fallback model
         // name here and returns error.FallbackTriggered after
@@ -8484,7 +8603,16 @@ pub const AgentRuntime = struct {
     /// seeding the child's prompt with it -- the child genuinely sees every
     /// prior turn, just as plain text context rather than replayed
     /// structured history entries.
-    fn spawnForkAgent(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig) anyerror![]u8 {
+    ///
+    /// `slot_handed_off` is the concurrency slot `spawnChildAgentWithAdmission`
+    /// took; see
+    /// the gate there. A fork is always a background spawn, so the slot goes
+    /// the same way as for any other background child.
+    fn spawnForkAgent(
+        self: *AgentRuntime,
+        config: @import("tools/agent.zig").AgentRunConfig,
+        slot_handed_off: *bool,
+    ) anyerror![]u8 {
         const seeded_prompt = try buildForkSeededPrompt(self.allocator, self.history.view(), config.prompt);
         defer self.allocator.free(seeded_prompt);
 
@@ -8503,7 +8631,7 @@ pub const AgentRuntime = struct {
         // "apart from a forked subagent, which reuses the conversation's own
         // prompt": --append-subagent-system-prompt is the one piece of
         // subagent scope a fork does NOT take.
-        return self.spawnBackgroundAgent(forked, false);
+        return self.spawnBackgroundAgent(forked, false, slot_handed_off);
     }
 
     /// Render `history` as a flat `role: content` transcript and seed it
@@ -8529,8 +8657,67 @@ pub const AgentRuntime = struct {
         return std.fmt.allocPrint(allocator, "{s}/{s}", .{ provider, model });
     }
 
+    /// Join and drop every tracked background thread that has already run to
+    /// completion, so this runtime holds host threads only for agents that
+    /// are still working. Call with `background_threads_lock` held.
+    ///
+    /// This is the cumulative half of the anti-exhaustion story; the
+    /// concurrency ceiling is the simultaneous half. See the long comment at
+    /// the call site in `spawnBackgroundAgent` for why neither one covers the
+    /// other, and `BackgroundThread` for why a finished thread still costs
+    /// something until it is joined.
+    ///
+    /// Each join here is on a thread whose `run` has already reached its last
+    /// defers, so it does not wait on agent work -- the point of the
+    /// `finished` flag is precisely that this sweep never blocks the spawn it
+    /// runs ahead of.
+    fn reapFinishedBackgroundThreadsLocked(self: *AgentRuntime) void {
+        var i: usize = 0;
+        while (i < self.background_threads.items.len) {
+            const entry = self.background_threads.items[i];
+            if (!entry.finished.load(.acquire)) {
+                i += 1;
+                continue;
+            }
+            entry.handle.join();
+            self.allocator.destroy(entry.finished);
+            // `swapRemove` moves the last entry into slot `i`, so `i` is not
+            // advanced: the entry now sitting there has not been tested yet.
+            _ = self.background_threads.swapRemove(i);
+        }
+    }
+
+    /// Join every tracked background thread, finished or not, and empty the
+    /// list. Tests only: a case that spawns background agents needs them all
+    /// done (and their handles released) before it inspects the result or
+    /// hands the next case a clean slate. `deinit` does the same thing
+    /// inline, because it must also free the list itself.
+    fn joinBackgroundThreadsForTest(self: *AgentRuntime) void {
+        self.background_threads_lock.lock(core_rt.io) catch {};
+        defer self.background_threads_lock.unlock(core_rt.io);
+        for (self.background_threads.items) |t| {
+            t.handle.join();
+            self.allocator.destroy(t.finished);
+        }
+        self.background_threads.clearRetainingCapacity();
+    }
+
     /// `apply_prompt_append` is false only for a fork; see `spawnForkAgent`.
-    fn spawnBackgroundAgent(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig, apply_prompt_append: bool) ![]u8 {
+    ///
+    /// `slot_handed_off` is the `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` slot
+    /// `spawnChildAgentWithAdmission` took for this spawn. It is set true only once a
+    /// thread is actually running, because from that moment `BackgroundCtx.run`
+    /// is what gives the slot back; every earlier return leaves it false so
+    /// the caller's `defer` releases instead. Getting this wrong in either
+    /// direction is a slow session-wide failure rather than a crash: a leaked
+    /// slot shrinks the ceiling for the rest of the session, a double release
+    /// lets the ceiling be exceeded.
+    fn spawnBackgroundAgent(
+        self: *AgentRuntime,
+        config: @import("tools/agent.zig").AgentRunConfig,
+        apply_prompt_append: bool,
+        slot_handed_off: *bool,
+    ) ![]u8 {
         // swarm-tasks-11: resolve the background agent's working directory from
         // its isolation/cwd before duping the prompt, so a worktree notice can
         // be folded into the owned prompt and the worktree path threaded into
@@ -8639,8 +8826,34 @@ pub const AgentRuntime = struct {
             model: ?[]u8,
             max_rounds: ?usize,
             task_id: []u8,
+            /// This agent's entry in the parent's `background_threads` list
+            /// (see `BackgroundThread`). Owned by the parent, which frees it
+            /// after joining; `run` only ever stores `true` into it.
+            finished: *std.atomic.Value(bool),
 
             fn run(ctx: *@This()) void {
+                // Held in a local because the cleanup defer below destroys
+                // `ctx` before either of the two defers above it runs.
+                const finished = ctx.finished;
+                // The `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` slot this agent
+                // occupies, handed over by `spawnBackgroundAgent` once this
+                // thread started. Released on EVERY exit from `run`,
+                // including the init/activate/model failure returns below:
+                // a background agent that died on its first instruction is
+                // not running, and holding its slot would shrink the
+                // session's ceiling for good.
+                //
+                // Registered first, so it runs LAST: the slot going back is
+                // the final act of a background agent, after the handle has
+                // been marked reapable. A parent that watches the count
+                // drain therefore knows every handle it holds can be joined
+                // without waiting on agent work.
+                defer subagent_scope.releaseConcurrencySlot();
+                // Tells the parent this handle is joinable now rather than at
+                // process shutdown; see `BackgroundThread`. The thread is
+                // still a hair short of exiting when this is set, so the
+                // parent's `join` is what actually reclaims it.
+                defer finished.store(true, .release);
                 defer {
                     // swarm-tasks-11: tear down the worktree before freeing its
                     // path so finished background agents do not leak worktrees.
@@ -8722,7 +8935,19 @@ pub const AgentRuntime = struct {
             }
         };
 
-        const ctx = try self.allocator.create(BackgroundCtx);
+        // Allocated before the context because the context is initialised
+        // with it, and owned by this runtime rather than by the thread: `run`
+        // destroys its own context on the way out, and this flag has to
+        // survive that so the parent can still read it. No `errdefer`: the
+        // two paths that can fail before the thread exists destroy it by
+        // hand, and once the thread is running nothing may free it.
+        const finished = try self.allocator.create(std.atomic.Value(bool));
+        finished.* = .init(false);
+
+        const ctx = self.allocator.create(BackgroundCtx) catch |err| {
+            self.allocator.destroy(finished);
+            return err;
+        };
         ctx.* = .{
             .allocator = self.allocator,
             .cwd = iso.cwd,
@@ -8744,6 +8969,7 @@ pub const AgentRuntime = struct {
             .model = model_ref,
             .max_rounds = config.max_rounds,
             .task_id = task_id_owned,
+            .finished = finished,
         };
         // Ownership of iso.cwd / iso.worktree_path / repo_cwd_owned / prompt_owned
         // / agent_name / model_ref / task_id_owned now lives in ctx, freed by
@@ -8751,32 +8977,44 @@ pub const AgentRuntime = struct {
         // below, ctx is destroyed and the function-level errdefers free these
         // backing allocations (matching the pre-existing pattern).
 
-        // Bound the pool of background agents so a prompt-injected
-        // loop ("spawn 10000 agents that each spawn 10000 agents")
-        // can't exhaust host threads. 32 concurrent background
-        // agents is plenty for legitimate workflows; beyond that we
-        // refuse the spawn with a clear error and let the caller
-        // decide what to do.
-        const max_background_agents: usize = 32;
+        // Two bounds, for two different quantities, and the host runs out of
+        // threads if either is missing.
+        //
+        // Agents running *at once* are bounded by the concurrency gate in
+        // `spawnChildAgentWithAdmission`, which every route into this function
+        // passes through first -- that is what stops "spawn 10000 agents that
+        // each spawn 10000 agents" in its parallel form.
+        //
+        // Threads *held* by this runtime are bounded by the reap below, which
+        // is what stops the same loop in its sequential form: an agent that
+        // has finished no longer occupies a concurrency slot, but its
+        // `std.Thread` stays joinable -- and so keeps its stack and host
+        // bookkeeping -- until someone joins it. The previous bound here (32
+        // entries in a list that was only ever appended to and only joined in
+        // `deinit`) accidentally covered this one by refusing the 33rd spawn
+        // of the session, at the cost of wedging any long session for good.
+        // Reaping covers it without that cost: the list length stays within
+        // one of the number of agents actually running.
         self.background_threads_lock.lock(core_rt.io) catch {};
-        const live_count = self.background_threads.items.len;
-        self.background_threads_lock.unlock(core_rt.io);
-        if (live_count >= max_background_agents) {
-            self.allocator.destroy(ctx);
-            return error.TooManyBackgroundAgents;
-        }
+        defer self.background_threads_lock.unlock(core_rt.io);
+        self.reapFinishedBackgroundThreadsLocked();
 
         const handle = std.Thread.spawn(.{}, BackgroundCtx.run, .{ctx}) catch {
             self.allocator.destroy(ctx);
+            self.allocator.destroy(finished);
             return error.ThreadSpawnFailed;
         };
-        self.background_threads_lock.lock(core_rt.io) catch {};
-        defer self.background_threads_lock.unlock(core_rt.io);
-        self.background_threads.append(handle) catch {
+        // The thread is running; from here `BackgroundCtx.run`'s defer is what
+        // returns the concurrency slot, so the caller's must not.
+        slot_handed_off.* = true;
+        self.background_threads.append(.{ .handle = handle, .finished = finished }) catch {
             // The thread is already running and will eventually self-destruct
             // its context. We lose the ability to join it at deinit, which
             // reopens the shutdown-race window for this one spawn, but the
-            // alternative is to abort the already-running work.
+            // alternative is to abort the already-running work. `finished` is
+            // deliberately leaked rather than freed: the running thread still
+            // writes to it, and with no handle to join there is no later
+            // moment that is known to be after that write.
         };
 
         return std.fmt.allocPrint(
@@ -9251,6 +9489,282 @@ test "bench-r4 subagent-scope: the AgentRun dispatch layer adds no depth cap of 
     try testing.expect(!tool_error_mod.isError(trace.output));
     try testing.expect(std.mem.indexOf(u8, trace.output, "nesting depth") == null);
     try testing.expect(std.mem.indexOf(u8, trace.output, "background_agent_id=") != null);
+}
+
+test "bench-r7 subagent-scope: CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS refuses the spawn past the ceiling" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    // The in-flight count is process-global (one session, many runtimes), so
+    // hand this case a drained session and leave one behind.
+    subagent_scope.resetConcurrencyForTest();
+    defer subagent_scope.resetConcurrencyForTest();
+    try env_mod.setOverride(subagent_scope.MAX_CONCURRENT_ENV, "1");
+
+    // Background, so each admitted spawn returns without a model round trip
+    // and stays in flight on its own thread -- which is exactly the state the
+    // ceiling is about.
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "do half the work",
+        .agent = "general-purpose",
+        .run_in_background = true,
+    };
+
+    const first = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(first);
+    try testing.expect(!tool_error_mod.isError(first));
+
+    // "At the limit, spawning another with the Agent tool fails with
+    // `Concurrent subagent limit reached`, and the error tells Claude not to
+    // retry": an error result for this exact tool_use (the marker is what puts
+    // `is_error: true` on the wire), naming the variable so an operator can
+    // find the knob, and saying not to retry so the model does not spin.
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, "Concurrent subagent limit reached") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.MAX_CONCURRENT_ENV) != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "Do not retry") != null);
+
+    // A refusal must not itself consume a slot, or every refusal would make
+    // the next one more certain.
+    try testing.expectEqual(@as(u32, 1), subagent_scope.liveConcurrencyCount());
+
+    // The count is of agents RUNNING, not of agents ever started: once the
+    // first one finishes, the session admits another. This is the regression
+    // the old bound could not express -- it counted entries in an append-only
+    // thread list, so a ceiling of 1 wedged the session for good.
+    h.runtime.joinBackgroundThreadsForTest();
+    try testing.expectEqual(@as(u32, 0), subagent_scope.liveConcurrencyCount());
+
+    const third = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(third);
+    try testing.expect(!tool_error_mod.isError(third));
+}
+
+test "bench-r7 subagent-scope: a /subtask fork takes a concurrency slot but is never refused" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    subagent_scope.resetConcurrencyForTest();
+    defer subagent_scope.resetConcurrencyForTest();
+    try env_mod.setOverride(subagent_scope.MAX_CONCURRENT_ENV, "1");
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "take this half",
+        .agent = "general-purpose",
+        .run_in_background = true,
+    };
+
+    // Fill the ceiling with a model-spawned agent.
+    const first = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(first);
+    try testing.expect(!tool_error_mod.isError(first));
+
+    // "An in-session fork started with `/subtask` takes a slot but is never
+    // blocked by the limit." The user asked for this one directly, so the
+    // ceiling -- which exists to bound what the model spawns on its own --
+    // does not refuse it...
+    const subtask = try h.runtime.spawnSubtaskAgent(config);
+    defer alloc.free(subtask);
+    try testing.expect(!tool_error_mod.isError(subtask));
+
+    // ...but it is still counted, so it cannot be used to run more agents at
+    // once than the ceiling names without the count showing it.
+    try testing.expectEqual(@as(u32, 2), subagent_scope.liveConcurrencyCount());
+
+    // And the model's next Agent call is still refused, now over a count the
+    // fork contributed to.
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, "Concurrent subagent limit reached") != null);
+}
+
+test "bench-r7 subagent-scope: a finished background agent's thread handle is reaped, not kept forever" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    subagent_scope.resetConcurrencyForTest();
+    defer subagent_scope.resetConcurrencyForTest();
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "a short errand",
+        .agent = "general-purpose",
+        .run_in_background = true,
+    };
+
+    // The shape of a long session: one background agent at a time, each
+    // spawned after the previous one has run to completion. The concurrency
+    // ceiling never fires here -- at most one agent is ever in flight -- so
+    // this is the quantity it does NOT bound: thread handles accumulated over
+    // the life of the session. Each `std.Thread` stays joinable (and keeps its
+    // stack and host bookkeeping) until somebody joins it, and the only join
+    // used to be in `deinit`, so an append-only list ran the host out of
+    // threads on behalf of agents that had all already finished.
+    const spawns: usize = 8;
+    var peak_tracked: usize = 0;
+    var spawned: usize = 0;
+    while (spawned < spawns) : (spawned += 1) {
+        const ok = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+        alloc.free(ok);
+        // The slot goes back last of all, after the handle is marked
+        // reapable, so a drained count means every handle spawned so far is
+        // joinable without waiting on agent work.
+        var spins: usize = 0;
+        while (subagent_scope.liveConcurrencyCount() != 0) {
+            std.Thread.yield() catch {};
+            spins += 1;
+            if (spins > 50_000_000) return error.BackgroundAgentNeverFinished;
+        }
+        peak_tracked = @max(peak_tracked, h.runtime.background_threads.items.len);
+    }
+
+    // Only the newest agent is still tracked: every earlier one was joined
+    // and dropped on the way into the next spawn. The list now measures
+    // agents running rather than agents ever started, so the host threads
+    // this runtime holds stay within one of the ceiling the concurrency gate
+    // enforces -- the two bounds together, neither standing in for the other.
+    try testing.expectEqual(@as(usize, 1), h.runtime.background_threads.items.len);
+    try testing.expectEqual(@as(usize, 1), peak_tracked);
+}
+
+test "bench-r7 subagent-scope: the default concurrency ceiling admits well past one layer of parallel work" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    subagent_scope.resetConcurrencyForTest();
+    defer subagent_scope.resetConcurrencyForTest();
+
+    // "By default, at least 20 subagents can run at once in a session." No
+    // threads are spawned here: the point is that the gate itself admits the
+    // documented floor with nothing configured, which is the arm an operator
+    // who never sets the variable lives on.
+    var admitted: u32 = 0;
+    while (admitted < 20) : (admitted += 1) {
+        try testing.expect(subagent_scope.tryAcquireConcurrencySlot());
+    }
+    try testing.expectEqual(@as(u32, 20), subagent_scope.liveConcurrencyCount());
+
+    // And the gate is a ceiling, not an absence of one: one spawn is still
+    // refused once the default is reached.
+    while (subagent_scope.liveConcurrencyCount() < subagent_scope.DEFAULT_MAX_CONCURRENT) {
+        try testing.expect(subagent_scope.tryAcquireConcurrencySlot());
+    }
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "one agent too many",
+        .agent = "general-purpose",
+        .run_in_background = true,
+    };
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, "Concurrent subagent limit reached") != null);
+}
+
+test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nested requests only" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "1h");
+
+    const base = types.ModelRequest{
+        .model = "mock-agent",
+        .prompt = "nested work",
+        .max_output_tokens = 1024,
+    };
+
+    // "the prompt cache TTL for requests outside the main conversation": the
+    // main conversation is not one of those, so its request is untouched and
+    // the conversation-wide chain in `agent_history.callModel` still answers
+    // for it.
+    h.runtime.depth = 0;
+    const main_loop = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("", main_loop.prompt_cache_ttl);
+    try testing.expect(!main_loop.prompt_cache_ttl_decided);
+
+    // A spawned child is, so its request carries the hour and is marked
+    // decided -- without the mark, the shared funnel would overwrite it with
+    // the conversation's lifetime.
+    h.runtime.depth = 1;
+    const nested = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("1h", nested.prompt_cache_ttl);
+    try testing.expect(nested.prompt_cache_ttl_decided);
+
+    // An explicit `5m` for subagents has to hold even when the conversation
+    // asks for the hour, so it is "decided" with an EMPTY wire value (which
+    // is how five minutes is spelled) rather than left unset.
+    try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "5m");
+    try env_mod.setOverride(prompt_cache_ttl_mod.TTL_ENV, "1h");
+    const nested_5m = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("", nested_5m.prompt_cache_ttl);
+    try testing.expect(nested_5m.prompt_cache_ttl_decided);
+
+    // With no subagent opinion the child inherits the conversation's chain:
+    // nothing is decided here, so the funnel's `1h` applies to it too.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(prompt_cache_ttl_mod.TTL_ENV, "1h");
+    const inherited = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("", inherited.prompt_cache_ttl);
+    try testing.expect(!inherited.prompt_cache_ttl_decided);
+
+    // A value outside the two-item enum is not an instruction to change what
+    // the operator is billed.
+    try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "30m");
+    const typo = h.runtime.withSubagentCacheTtl(base);
+    try testing.expect(!typo.prompt_cache_ttl_decided);
+
+    h.runtime.depth = 0;
 }
 
 test "applySubagentScope appends the subagent prompt and defers to every model source above the env" {
