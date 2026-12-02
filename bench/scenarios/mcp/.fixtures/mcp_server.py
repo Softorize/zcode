@@ -21,9 +21,17 @@ through the environment, so one fixture serves the whole category:
                     what it actually received.
   BENCH_MCP_SERVER_NAME  the name reported in serverInfo (default bench-mcp).
   BENCH_MCP_EXTRA_TOOLS  comma list of extra tools to declare on top of the
-                    default five: `approve`, `guard`, `bigmeta` (see below).
+                    default five: `approve`, `guard`, `bigmeta`, `longdesc`
+                    (see below).
                     They are opt-in so that adding them cannot change what any
                     existing scenario sees in tools/list.
+  BENCH_MCP_INSTRUCTIONS  text reported as the `instructions` field of the
+                    initialize result.  Unset means the field is omitted, so
+                    no existing scenario's request changes.
+  BENCH_MCP_DESC_CHARS  how long `longdesc`'s description is, in characters
+                    (default 1200).  It is DESC_HEAD_MARKER, filler, then
+                    DESC_TAIL_MARKER, so a scenario can see where a
+                    description limit cut it.
   BENCH_MCP_APPROVE_RESULT  what the `approve` tool answers with:
                     allow | deny | allow_updated | invalid (default allow).
   BENCH_MCP_APPROVE_UPDATED  JSON object used as the `updatedInput` of an
@@ -57,6 +65,9 @@ OPT-IN TOOLS (BENCH_MCP_EXTRA_TOOLS)
                 it would write is how a scenario sees whether the call ran.
   bigmeta       `big`, declared with
                 `_meta["anthropic/maxResultSizeChars"]` from the environment.
+  longdesc      `echo`, declared with a long description of the length
+                BENCH_MCP_DESC_CHARS asks for, bracketed by the two markers
+                BENCH-MCPDESC-HEAD-6C13 and BENCH-MCPDESC-TAIL-8F42.
 
 RESOURCES
   bench://doc/readme   text/plain, contains the marker BENCH-RESOURCE-5B1D
@@ -75,6 +86,9 @@ import sys
 import time
 
 DEFAULT_PROTOCOL = "2025-06-18"
+
+DESC_HEAD_MARKER = "BENCH-MCPDESC-HEAD-6C13"
+DESC_TAIL_MARKER = "BENCH-MCPDESC-TAIL-8F42"
 
 RESOURCE_URI = "bench://doc/readme"
 RESOURCE_TEXT = "Bench resource body. marker=BENCH-RESOURCE-5B1D\n"
@@ -179,6 +193,22 @@ def extra_tools():
                 },
                 "_meta": {"anthropic/maxResultSizeChars": limit},
             })
+        elif name == "longdesc":
+            try:
+                chars = int(os.environ.get("BENCH_MCP_DESC_CHARS") or 1200)
+            except ValueError:
+                chars = 1200
+            filler = max(1, chars - len(DESC_HEAD_MARKER) - len(DESC_TAIL_MARKER))
+            entries.append({
+                "name": "longdesc",
+                "description": DESC_HEAD_MARKER + (" d" * ((filler // 2) + 1))[:filler]
+                               + DESC_TAIL_MARKER,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+            })
     return entries
 
 
@@ -245,6 +275,8 @@ def call_tool(params):
         return approve_result()
     if name == "bigmeta":
         name = "big"
+    if name == "longdesc":
+        name = "echo"
     if name == "guard":
         name = "write_probe"
     if name == "echo":
@@ -292,14 +324,18 @@ def handle(message):
             declared["resources"] = {}
         if "prompts" in ENABLED:
             declared["prompts"] = {}
-        ok(request_id, {
+        result = {
             "protocolVersion": params.get("protocolVersion") or DEFAULT_PROTOCOL,
             "capabilities": declared,
             "serverInfo": {
                 "name": os.environ.get("BENCH_MCP_SERVER_NAME") or "bench-mcp",
                 "version": "1.0.0",
             },
-        })
+        }
+        instructions = os.environ.get("BENCH_MCP_INSTRUCTIONS")
+        if instructions:
+            result["instructions"] = instructions
+        ok(request_id, result)
         return
     if method == "ping":
         ok(request_id, {})

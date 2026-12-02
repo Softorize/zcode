@@ -1,0 +1,55 @@
+{
+  "id": "system-prompt-flag-replaces-the-system-prompt",
+  "category": "memory-instructions",
+  "title": "--system-prompt replaces the system prompt and drops the git status snapshot",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#system-prompt-flags",
+  "notes": "Docs, CLI reference: '--system-prompt | Replace the entire system prompt with custom text'; and settings-reference includeGitInstructions: 'If you replace the system prompt in non-interactive mode or the Agent SDK, the session starts without the snapshot even when this key is true.' The snapshot 'holds the current branch, the main branch, git status output, and recent commits', so the untracked file this scenario plants is the observable half of it. Both markers are the scenario's own strings: the replacement text has to arrive and the git-status filename must not. Its sibling git-status-snapshot-reaches-the-first-request asserts that filename IS there in an ordinary run, so this is a replacement and not an empty prompt.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "BENCH-GITSTATUS-6B2C.txt": "untracked\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--system-prompt",
+      "You answer in one word. Harness marker BENCH-SYSPROMPT-4E1D."
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-SYSPROMPT-4E1D",
+      "where": "system",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-GITSTATUS-6B2C",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

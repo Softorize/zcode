@@ -54,6 +54,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "allowed-http-hook-urls-blocks-a-url-that-is-not-listed": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "allowed-mcp-servers-blocks-a-server-not-on-the-list": {
       "category": "mcp",
       "status": "pass"
@@ -112,6 +116,10 @@
     },
     "ask-rule-outranks-an-allow-rule-in-an-unattended-run": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "auto-memory-directory-setting-loads-the-memory-index": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "bare-mode-does-not-run-a-user-hook": {
@@ -374,12 +382,20 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "disable-auto-memory-env-skips-the-memory-index": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "disable-bypass-permissions-mode-refuses-the-mode": {
       "category": "permissions",
       "status": "pass"
     },
     "disable-claude-mds-env-skips-the-memory-files": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "disable-git-instructions-env-removes-the-git-status-snapshot": {
+      "category": "settings-config",
       "status": "pass"
     },
     "disable-interleaved-thinking-env-drops-the-beta-value": {
@@ -435,6 +451,14 @@
       "status": "pass"
     },
     "edit-deny-path-blocks-write-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-deny-rule-blocks-a-bash-output-redirect": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-deny-rule-blocks-a-tee-target": {
       "category": "permissions",
       "status": "pass"
     },
@@ -504,6 +528,10 @@
     },
     "forward-subagent-text-tags-messages-with-parent-tool-use-id": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "git-status-snapshot-reaches-the-first-request": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "glob-brace-alternation": {
@@ -598,7 +626,27 @@
       "category": "hooks",
       "status": "pass"
     },
+    "hook-exec-form-args-passes-each-argument-verbatim": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "hook-if-field-matches-a-subcommand-of-a-compound-command": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "hook-if-field-skips-a-tool-call-it-does-not-match": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "hook-stdin-payload-fields": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "http-hook-allowed-env-vars-setting-blocks-an-unlisted-variable": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "http-hook-posts-the-event-to-its-url": {
       "category": "hooks",
       "status": "pass"
     },
@@ -612,6 +660,10 @@
     },
     "import-recursive-chain": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "include-git-instructions-false-removes-the-git-status-snapshot": {
+      "category": "settings-config",
       "status": "pass"
     },
     "include-hook-events-emits-hook-lifecycle-events": {
@@ -696,6 +748,10 @@
     },
     "max-concurrent-subagents-env-refuses-the-second-spawn": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "max-mcp-description-length-env-cuts-the-tool-description": {
+      "category": "mcp",
       "status": "pass"
     },
     "max-output-tokens-env-sets-the-request-max-tokens": {
@@ -786,8 +842,16 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-server-instructions-reach-the-model": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-strict-config-ignores-project": {
       "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-tool-hook-calls-the-tool-on-the-configured-server": {
+      "category": "hooks",
       "status": "pass"
     },
     "mcp-tool-iserror-propagates": {
@@ -803,6 +867,10 @@
       "status": "pass"
     },
     "mcp-tool-roundtrip": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-tool-search-defers-a-connected-servers-tools": {
       "category": "mcp",
       "status": "pass"
     },
@@ -994,6 +1062,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "pretooluse-hook-failure-without-onfailure-lets-the-call-through": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "pretooluse-invalid-json-exit-zero-does-not-block": {
       "category": "hooks",
       "status": "pass"
@@ -1003,6 +1075,10 @@
       "status": "pass"
     },
     "pretooluse-matcher-regex-anchored": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-onfailure-block-blocks-the-call-when-the-hook-fails": {
       "category": "hooks",
       "status": "pass"
     },
@@ -1048,6 +1124,22 @@
     },
     "read-binary-extension-refused": {
       "category": "file-tools",
+      "status": "pass"
+    },
+    "read-deny-negation-carves-out-a-named-file": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-negation-listed-first-carves-nothing-out": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-rule-blocks-a-bash-input-redirect": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-rule-blocks-a-cat-of-that-file": {
+      "category": "permissions",
       "status": "pass"
     },
     "read-deny-rule-blocks-grep": {
@@ -1347,6 +1439,10 @@
       "status": "pass"
     },
     "system-prompt-file-replaces": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "system-prompt-flag-replaces-the-system-prompt": {
       "category": "memory-instructions",
       "status": "pass"
     },

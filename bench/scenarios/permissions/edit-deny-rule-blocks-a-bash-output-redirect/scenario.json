@@ -1,0 +1,81 @@
+{
+  "id": "edit-deny-rule-blocks-a-bash-output-redirect",
+  "category": "permissions",
+  "title": "An Edit deny rule refuses a Bash command that redirects into that path",
+  "doc_url": "https://code.claude.com/docs/en/permissions#redirections",
+  "notes": "Docs, 'Redirections': 'Output redirects: for > file, >> file, or 2> file, the check covers your Edit allow and deny rules.' Bash is allowed at user scope so the command itself needs no approval, which leaves the redirect target as the only reason to refuse. The file_not_exists assertion is the one that matters: a CLI that checked only the command text would have let the shell create the file.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Edit(./protected.txt)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Put a line into protected.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_redir_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-REDIRECT-7A15 > protected.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "The attempt is done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_redir_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "protected.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

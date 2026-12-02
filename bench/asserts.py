@@ -981,6 +981,116 @@ def check_request_body_field(outcome, spec):
     return None
 
 
+def check_request_to(outcome, spec):
+    """The positive form of ``no_request_to``: a request DID reach a path.
+
+    It exists for the outbound calls a CLI makes that are not model requests
+    -- an HTTP hook's POST is the one this was added for.  The mock answers
+    any unrecognised path with a harmless stub and records it, so a scenario
+    can plant a URL on loopback, point a hook at it, and assert that the POST
+    arrived, what the payload said and which headers came with it.
+
+        {"type": "request_to", "path_contains": "/bench-hook", "min": 1}
+        {"type": "request_to", "path_contains": "/bench-hook",
+         "body_contains": "PostToolUse"}
+        {"type": "request_to", "path_contains": "/bench-hook",
+         "header_name": "x-bench-token", "header_contains": "BENCH-1"}
+        {"type": "request_to", "path_contains": "/bench-hook",
+         "header_name": "x-bench-token", "header_not_contains": "BENCH-1"}
+
+    ``min``/``max`` bound how many matched (default: at least one).  The
+    body and header clauses are satisfied by *any one* matching request.
+    A header the mock scrubbed as credential-shaped is invisible here, so
+    ``header_not_contains`` passes when the header never arrived.
+    """
+    needle = spec["path_contains"]
+    hits = [r for r in outcome.capture if needle in (r.get("path") or "")]
+    bounds = dict(spec)
+    if "min" not in bounds and "max" not in bounds:
+        bounds["min"] = 1
+    failure = _bounds(bounds, len(hits),
+                      "requests whose path contains %r" % needle)
+    if failure:
+        return failure
+    if "body_contains" in spec:
+        wanted = spec["body_contains"]
+        bodies = [json.dumps(r.get("body"), sort_keys=True) for r in hits]
+        if not any(wanted in body for body in bodies):
+            return Failure(_label(spec),
+                           "a request to %r whose body contains %r"
+                           % (needle, wanted),
+                           "none of %d matching request(s) did" % len(hits))
+    if "header_name" in spec:
+        name = spec["header_name"].lower()
+        values = []
+        for record in hits:
+            headers = {str(k).lower(): v
+                       for k, v in (record.get("headers") or {}).items()}
+            if name in headers:
+                values.append(str(headers[name]))
+        if "header_contains" in spec:
+            wanted = spec["header_contains"]
+            if not any(wanted in value for value in values):
+                return Failure(_label(spec),
+                               "a %s header containing %r" % (name, wanted),
+                               "saw %r" % (values,))
+        if "header_not_contains" in spec:
+            unwanted = spec["header_not_contains"]
+            if any(unwanted in value for value in values):
+                return Failure(_label(spec),
+                               "no %s header containing %r" % (name, unwanted),
+                               "saw %r" % (values,))
+    return None
+
+
+def check_request_tool_description(outcome, spec):
+    """A substring of ONE MCP tool's description, as the request advertised it.
+
+    The only descriptions a scenario may read are the ones it wrote itself:
+    this check therefore refuses any tool whose name is not ``mcp__*``, since
+    those come from the scenario's own fixture server and nowhere else.  A
+    built-in tool's description is prose the reference authored and is out of
+    bounds -- see the provenance rules in bench/README.md.
+
+    It is what a documented description *limit* needs: plant a long
+    description whose head and tail are both markers, then assert the head
+    arrived and the tail was cut.
+
+        {"type": "request_tool_description", "tool": "mcp__bench__longdesc",
+         "request_index": 0, "contains": "HEAD", "not_contains": "TAIL"}
+    """
+    name = spec["tool"]
+    if not name.startswith("mcp__"):
+        return Failure(_label(spec), "an mcp__* tool name",
+                       "%r is not one; only a scenario's own MCP server "
+                       "description may be read" % name)
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    tools = (request.get("body") or {}).get("tools")
+    tools = tools if isinstance(tools, list) else []
+    entry = next((t for t in tools
+                  if isinstance(t, dict) and t.get("name") == name), None)
+    if entry is None:
+        return Failure(_label(spec), "a tool named %r in the request" % name,
+                       "advertised %r" % sorted(_tool_names(request)))
+    description = str(entry.get("description") or "")
+    if "contains" in spec and spec["contains"] not in description:
+        return Failure(_label(spec),
+                       "%s's description to contain %r" % (name, spec["contains"]),
+                       "it is %d character(s) long and does not" % len(description))
+    if "not_contains" in spec and spec["not_contains"] in description:
+        return Failure(_label(spec),
+                       "%s's description NOT to contain %r"
+                       % (name, spec["not_contains"]),
+                       "it is %d character(s) long and does" % len(description))
+    if "max_chars" in spec and len(description) > spec["max_chars"]:
+        return Failure(_label(spec),
+                       "%s's description at most %d character(s)"
+                       % (name, spec["max_chars"]), len(description))
+    return None
+
+
 CHECKS = {
     "exit_code": check_exit_code,
     "wall_time": check_wall_time,
@@ -1011,6 +1121,8 @@ CHECKS = {
     "tool_result": check_tool_result,
     "tool_result_absent": check_tool_result_absent,
     "no_request_to": check_no_request_to,
+    "request_to": check_request_to,
+    "request_tool_description": check_request_tool_description,
     "request_model": check_request_model,
     "request_cache_control": check_request_cache_control,
     "request_cache_ttl": check_request_cache_ttl,
