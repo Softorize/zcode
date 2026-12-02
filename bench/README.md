@@ -84,7 +84,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 393 / 393 = 100%** (zcode 0.12.85, reference `claude` 2.1.333).
+**Current score: 417 / 417 = 100%** (zcode 0.12.86, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -312,6 +312,24 @@ nothing at all, `ToolSearch` could not load an `mcp__*` schema it had deferred,
 and both the `no-network` sandbox profile and the `allow_network = false`
 classifier tested a tool-name prefix no MCP tool has carried since names were
 canonicalised, so they failed open. See the 0.12.85 section of `CHANGELOG.md`.
+
+A ninth completeness pass then added 24 more scenarios, all of which the
+reference passes, taking the suite to 417 and the score to 403/417. The 14
+failures clustered in six places: the whole documented `sandbox.*` settings.json
+family had no reader anywhere in the tree (seven scenarios — the filesystem
+policy, `autoAllowBashIfSandboxed`, `excludedCommands`,
+`allowUnsandboxedCommands` and `credentials.envVars`), an agent file's
+`initialPrompt` and its inline `mcpServers` block were never read when the agent
+*was* the session, `${CLAUDE_SKILL_DIR}` was substituted in a skill's body but
+not in the `allowed-tools` rules that name the same script, `FileChanged` was
+inferred from tool calls instead of watched for, `SessionStart`/`Setup` hook
+lifecycle events and a live `permission_denied` line were missing from
+`stream-json`, and `autoMemoryEnabled` had no reader. Round 10 closed all 14
+across seven lanes, reaching **417/417 = 100%**. The ratchet went from 403 to
+417 ids and nothing was removed. A seventh lane carried no scripted scenario: it
+took the headless first request from 68,438 B to 54,278 B (system prompt 43,536
+→ 29,363) and closed four tool-affordance gaps the live tier had surfaced. See
+the 0.12.86 section of `CHANGELOG.md`.
 
 One finding outlived its lane, and it is worth recording here because the
 symptom was a *flake* and the cause was not: the three `bash-tool` scenarios

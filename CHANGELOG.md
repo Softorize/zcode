@@ -4,6 +4,430 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 10 (0.12.86)
+
+Round 10 of the parity loop, seven lanes. A ninth completeness pass had taken
+the scripted suite to 417 scenarios and the score to 403/417; this round closes
+all 14 remaining gaps -- the documented `sandbox.*` settings.json family, an
+agent file acting as the main session, `${CLAUDE_SKILL_DIR}` in a skill's
+`allowed-tools` rules, a real `FileChanged` filesystem watcher, two missing
+`stream-json` lines and the `autoMemoryEnabled` setting -- reaching
+**417/417 = 100%**. The ratchet in `bench/baseline.json` went from 403 to 417
+ids and nothing was removed. Every item below is a zcode behaviour change unless
+its bullet names a benchmark, CI or documentation file.
+
+Two lanes carried no scripted scenario of their own. One ends the
+nondeterminism of the three `bash-tool` background scenarios on a two-core
+ubuntu-latest runner, which turned out not to be flakiness at all: no
+`--output-format json` run waited for a backgrounded command. The other cuts
+the headless first request by 21% and closes four tool-affordance gaps the live
+tier surfaced in round 9.
+
+#### The `sandbox.*` settings.json family is read and enforced
+
+- The documented `sandbox.*` settings.json family is now read and enforced --
+  `enabled`, `autoAllowBashIfSandboxed`, `allowUnsandboxedCommands`,
+  `excludedCommands`, `filesystem.{denyRead,allowRead,denyWrite,allowWrite}` and
+  `credentials.{envVars,files}`. A new `core/sandbox_settings.zig` reads it from
+  every settings scope, so arrays merge across scopes and `--setting-sources`
+  drops an excluded scope's `sandbox.filesystem` entries.
+- The generated Seatbelt profile and bwrap argv carry the filesystem policy,
+  broadest-first and last, so a narrower `allowRead` re-opens exactly its
+  subpath inside a `denyRead` region, a narrower `denyRead` holds inside a wider
+  allow, and a `denyWrite` blocks a write inside the otherwise-writable working
+  directory. A wildcard entry is enforced on macOS as an anchored Seatbelt
+  regex; bwrap has no path-pattern primitive, so there it is skipped with a
+  warning.
+- `sandbox.filesystem.allowWrite` is ignored under the `read-only` profile -- it
+  is the one key in the family that widens the sandbox, and a settings file must
+  not undo `--sandbox read-only`. Every deny still applies there.
+- `sandbox.autoAllowBashIfSandboxed` runs a Bash call that will really execute
+  behind the sandbox without a permission prompt, and skips a bare `Bash` ask
+  rule. Deny rules, content-scoped ask rules such as `Bash(mkdir:*)`, the
+  permission mode's veto, the path and worktree floors and a `PreToolUse` hook
+  all still decide the call, and a host with no sandbox backend gets no
+  auto-allow at all.
+- `sandbox.excludedCommands` runs a matching command outside the sandbox and is
+  the only route out of it; every command in a compound call has to match, and a
+  command carrying a substitution, separator or redirection matches nothing. A
+  kept run's tool result reports `"sandbox_status":"excluded"` rather than
+  claiming the session profile was enforced.
+- `sandbox.allowUnsandboxedCommands: false` makes `dangerouslyDisableSandbox`
+  ignored for the whole session -- it is no longer prompted for, and an
+  interactive approval cannot re-open it. The model is told so, and told that
+  only an `excludedCommands` entry runs a command outside the sandbox.
+- A sandboxed Bash command now inherits the parent environment minus an
+  always-on floor (the provider credentials zcode authenticates with, everything
+  under `ZCODE_`, and the `LD_*`/`DYLD_*`/`PYTHONPATH` loader overrides), minus
+  what `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` removes when set, minus every name
+  `sandbox.credentials.envVars` denies. The previous 18-name allowlist let no
+  operator- or session-supplied variable reach a Bash child at all, which left
+  both documented credential controls with nothing to control and broke proxies,
+  version managers and activated toolchains.
+- `src/tools/shell.zig`: `buildSandboxedEnvMap` takes an `allowlist_only` flag;
+  `read-only` and `no-network` go back to the 18-name allowlist
+  (`sandbox_env_allowlist`, `sandboxEnvAllowed`, `copyAllowlistedParentEnv`
+  restored) and receive no credential at all.
+- `src/tools/shell.zig`: new always-on `sandbox_named_credential_floor` +
+  `sandboxNamedCredentialBlocks`/`removeNamedCredentialEnvVars` withhold ~40
+  named third-party credentials (forge/registry tokens, AWS and cloud keys,
+  `DATABASE_URL`/`REDIS_URL`/`SENTRY_DSN`, `SSH_AUTH_SOCK`) from a
+  workspace-write child by default; exact names only, so `AWS_REGION` /
+  `GITHUB_REPOSITORY` / `NPM_CONFIG_REGISTRY` still pass. The documented
+  `GITHUB_TOKEN` exception is a hole in this one layer, still scoped by
+  `sandboxHonoursScrubException`.
+- `src/tools/shell.zig`: new `sandboxEnvIsAllowlisted` picks the posture per
+  profile; the stale "the env map is what strips the provider keys" comment in
+  both plan builders corrected; `buildScrubbedParentEnvMap` and
+  `subprocess_env_scrub_keep` doc comments brought back in line.
+- `src/tools/shell.zig` tests: re-pinned "no `NPM_TOKEN`/`GITHUB_TOKEN` in a
+  sandboxed child with the scrub unset" and "no credential at all under a
+  hardened profile"; added "the named credential floor withholds third-party
+  credentials by default" and "only the hardened profiles take the allowlist
+  posture".
+- `src/core/sandbox_settings.zig`: new `isRepoSupplied`/`scopeMayGrant`
+  trust-gate `excludedCommands`, `filesystem.allowRead`,
+  `filesystem.allowWrite` and `autoAllowBashIfSandboxed` for the `.project` and
+  `.local` scopes via `workspace_trust.verdict`; denying keys still union from
+  every scope.
+- `src/core/sandbox_settings.zig`: `Policy.managed_locked` +
+  `installManagedLock()`; `excludesCommand` refuses every exclusion under an
+  admin lock on the `sandbox` key, and `install()` preserves the flag across a
+  settings reload.
+- `src/core/sandbox_settings.zig` tests: untrusted project file cannot grant
+  (and still denies), trusted tree may grant, `--settings` is never gated,
+  managed lock refuses exclusions, lock survives a reinstall.
+- `src/agent_tools.zig`: the three sandbox auto-allow seams now fire
+  `firePermissionRequestHook` and honour `permissionRequestVerdict` (`.deny`
+  refuses, `.allow` overrides) before auto-approving; only the interactive
+  prompt is skipped.
+- `src/agent_tools.zig` tests: a `PermissionRequest` deny refuses a sandbox
+  auto-allowed Bash call and one where a bare `Bash` ask rule is skipped; with
+  no approver wired up the auto-allow still runs the call.
+- `src/main.zig`: `sandbox_settings.install(cwd)` moved below
+  `workspace_trust.installRunKind`; `installManagedLock(cfg.isManagedLocked("sandbox"))`
+  called after config load.
+- `docs/guides/permissions-and-sandbox.md` documents the `sandbox` settings.json
+  family, its path conventions and merge rules, the two deliberate narrowings,
+  and exactly what a Bash child inherits. "What a Bash child inherits" is
+  written per profile with the four removal layers; two further narrowings are
+  documented (the trust gate on the granting keys, the managed lock on
+  `excludedCommands`); the `autoAllowBashIfSandboxed` row now says
+  `PermissionRequest` still decides the call.
+
+#### An agent file can be the main session, and skill rules see `${CLAUDE_SKILL_DIR}`
+
+- An agent file's `initialPrompt` frontmatter key is now read (Markdown
+  `initialPrompt`/`initial-prompt`, JSON `initialPrompt`, and `--agents`) and
+  auto-submitted as the session's first user turn, prepended to the prompt the
+  user passed, when the agent runs as the main session agent (`--agent`). It is
+  consumed once, before the `UserPromptSubmit` hook and the history append, so
+  the hook, the history and the request all carry the same combined prompt. A
+  spawned sub-agent is unaffected, which is the context the docs scope the field
+  to. Previously the key was unknown to zcode entirely and only the user's
+  prompt reached the model.
+- A Markdown agent file's inline `mcpServers:` block is now parsed.
+  `loadMarkdownFile` hardcoded an empty server list -- only the JSON agent
+  loader read the block -- so an agent authored the documented way declared
+  servers that were never read. The indented YAML converts to JSON via the new
+  `core/frontmatter_nested.zig` and goes through the canonical `.mcp.json`
+  parser, so an agent server gets identical validation; both the mapping
+  (`mcpServers:` / `  name:`) and block-sequence (`- name:`) spellings are
+  accepted.
+- When an agent file is the main session (`--agent`), its inline `mcpServers`
+  now connect at startup alongside `.mcp.json` and settings-file servers, and
+  their tools are advertised in the first request. `AgentSpec.mcp_servers` was
+  dead storage: parsed, deep-cloned, freed and read by nothing, while
+  `activateAgentByName`'s comment claimed it was "wired separately". The
+  `--agent` spec is now resolved in `main.zig` ahead of the MCP registry and
+  handed to `Client.setAgentMcpConfig`, because activation happens after the
+  registry is built and after the servers have connected -- too late to connect
+  anything.
+- A project-scope agent file's inline servers wait on workspace trust. A
+  `.claude/agents/*.md` inside the checkout names a `command` that gets spawned,
+  so its servers join the merge at `project` scope and face the same
+  workspace-trust and per-server approval filter as a `.mcp.json` entry; a
+  user-scope agent file's servers join `local`, behind `--mcp-config` on a name
+  collision. `--strict-mcp-config` drops them along with every other non-flag
+  source.
+- `${CLAUDE_SKILL_DIR}` and `${CLAUDE_PROJECT_DIR}` are now substituted in a
+  skill's `allowed-tools` rules, not just in its body. The rule strings were
+  handed through raw, so a skill shipping its own script installed the literal
+  `Bash("${CLAUDE_SKILL_DIR}/scripts/stamp.sh" *)` as its ephemeral grant, which
+  could never match the resolved absolute path the rendered body told the model
+  to run -- the bundled script the frontmatter pre-approved was refused instead.
+  One resolver now serves the body and the rules so the two always agree, which
+  is the documented point of naming the variable in both places; both grant
+  paths (the user-typed `/<skill>` expansion and the model's `Skill` dispatch)
+  go through it. An empty expansion is never substituted: a builtin or `.mcp`
+  skill keeps the literal, because blanking the variable would widen the rule to
+  a grant on a filesystem-root path.
+- `zcode` now warns when an agent declares an inline `mcpServers` entry that did
+  not connect -- a sub-agent spawn or a mid-session `/agent` switch, both of
+  which arrive after the registry is built. It asks the registry rather than
+  guessing from the call site, and stays quiet about a server the MCP merge
+  already explained (pending approval, policy-blocked, disabled).
+- `src/mcp/client.zig`: new `AgentMcpOrigin` enum + `agentMcpOrigin(AgentScope)`,
+  an exhaustive switch replacing the `scope == .workspace` boolean;
+  `setAgentMcpConfig` now takes an origin and frees the block on `.none`; new
+  `setAgentMcpConfigForScope` is the single entry point that decides the bucket
+  and applies the plugin namespacing.
+- `src/mcp/client.zig`: `agent_mcp_from_workspace: bool` replaced by
+  `agent_mcp_origin: AgentMcpOrigin`; the project and local merge branches are
+  now keyed on it, and a new branch splices a plugin agent's servers into the
+  `plugin` bucket after `plugin_mcp.collect` (dropped entirely under
+  `--restricted`).
+- `src/core/plugins.zig`: extracted `applyPluginServerTreatment` (traversal
+  guard, `.mcpb` refusal, namespace, `plugin_source` stamp) out of
+  `parsePluginMcpServers`, and added `stampPluginContributedServers` so a
+  plugin's agent file gets the identical treatment; `namespacedServerName`
+  spells the `plugin:<plugin>:<server>` id once.
+- `src/core/agents.zig`: new `AgentSpec.plugin_name`, stamped by
+  `appendPluginAgents` via `stampPluginName`, cloned and freed with the rest of
+  the spec.
+- `src/main.zig`: `--agent`'s inline `mcpServers` now go through
+  `mcp.setAgentMcpConfigForScope(servers, spec.scope, spec.plugin_name)`.
+- `src/agent_runtime.zig`: `warnUnwiredAgentFrontmatter` resolves a plugin
+  agent's declared server under its namespaced id before deciding it did not
+  connect.
+- tests: 5 new `mcp/client.zig` regression tests (scope->bucket table over the
+  whole enum, namespacing + no shadowing, dedup against a manual server,
+  unattributable plugin agent drops, traversal guard), 2 new `plugins.zig` tests
+  for the shared treatment, and the plugin-agent `agents.zig` test now asserts
+  the attribution.
+
+#### `FileChanged` watches the filesystem, and two more `stream-json` lines
+
+- `FileChanged` is now detected with a real filesystem watcher instead of by
+  inspecting tool calls, so it fires no matter what changed the file -- an
+  `Edit`/`Write`, a script run with `Bash`, or a process outside zcode. The
+  watch list is built from each `FileChanged` matcher, split on `|` into literal
+  filenames in the working directory; the watcher starts only when something
+  names a file to watch.
+- A `FileChanged` matcher is now tested against the changed file's basename, as
+  documented, so a literal-filename matcher like `data.csv` selects a change to
+  that file's absolute path.
+- `hook_started`/`hook_progress`/`hook_response` lines for `SessionStart` and
+  `Setup` hooks now reach `--output-format stream-json` without
+  `--include-hook-events`, which the docs say those two events never needed.
+  Every other hook event still requires the flag.
+- Each refused tool call now appears as its own `system`/`permission_denied`
+  line in `stream-json` output, so a pipeline learns of a denial while the run
+  is still going instead of only from the final result's `permission_denials`.
+- fix(hooks): a glob `FileChanged` matcher (`*.zig`, `**/*.ts`) no longer names a
+  never-existing file to watch, and no longer silences the event for the whole
+  session by doing so.
+- fix(hooks): the tool-call fallback for `FileChanged` now stands down per
+  changed path instead of process-wide, so one literal matcher cannot suppress
+  the event for every other file.
+- fix(hooks): a `FileChanged` matcher with a directory component
+  (`src/config.ts`) now selects the change it asked to watch, instead of
+  watching the right file and matching only its basename.
+- fix(hooks): a `FileChanged` hook that rewrites the file it watches is no longer
+  an unbounded subprocess loop -- the watcher re-snapshots the entry once the
+  hook returns.
+- fix(hooks): no double free when adding a `FileChanged` watch path fails to
+  allocate (`addAbsolute` is now the sole owner of the path buffer).
+
+#### `autoMemoryEnabled` in settings.json
+
+- Fixed: the `autoMemoryEnabled` key in `settings.json` is now read. Only the
+  TOML spelling `auto_memory_enabled` was parsed, so `"autoMemoryEnabled": false`
+  was silently dropped and the auto-memory `MEMORY.md` index was still loaded
+  into the session; `CLAUDE_CODE_DISABLE_AUTO_MEMORY` was the only working way to
+  turn auto memory off.
+- The key is read from any settings scope (user, project, local, `--settings`,
+  managed) with the usual precedence, a defined `false` stays distinguishable
+  from unset, a zcode-native TOML `auto_memory_enabled` still outranks it, and
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY` / `ZCODE_DISABLE_AUTO_MEMORY` still outrank
+  both.
+- fix(config): a non-boolean `autoMemoryEnabled` in settings.json is now named on
+  stderr and skipped, instead of being dropped silently and leaving auto memory
+  on.
+- test(config): `settings_keys` is now enforced against the settings.json bridge
+  -- a bridged key missing from the validation table, or listed with a shape the
+  bridge does not read it as, fails `zig build test`.
+
+#### A one-shot run really does stay open until a backgrounded command exits
+
+- `--output-format json` and `--output-format stream-json` runs no longer exit
+  while a command they backgrounded is still working. The end-of-run wait was a
+  private helper of `session_mgmt.zig`, which serves `--output-format text`
+  alone; every other output format is SDK-shaped and runs through
+  `sdk/headless.zig`, which had no wait at all. The documented "a run in
+  non-interactive mode with the `-p` flag stays open after its result until that
+  command exits" therefore held for one output format and was a race against
+  process exit for the rest -- won on an idle machine, lost on a loaded two-core
+  runner, which is why the three `bash-tool` scenarios about a command outliving
+  its tool call failed nondeterministically on ubuntu-latest and passed every
+  time on macOS.
+- `Bash(run_in_background: true)` commands are now waited for too. They are
+  double-forked away through `nohup` (`task.spawnDetachedScript`), so they are
+  not this process's children -- no handle to wait on, no SIGCHLD to hear -- and
+  there was no registry for them at all, so not even the text path could have
+  waited. The new `core/detached_commands.zig` is the single owner: it tracks
+  both kinds (a reaped child for a moved command, `kill(pid, 0)` liveness for a
+  double-forked one), exposes one combined pending count, and holds the one
+  end-of-run wait under the same `ZCODE_BACKGROUND_WAIT_TIMEOUT_MS` bound. At the
+  bound a moved command is stopped as before, while a `run_in_background` command
+  is left running and named on stderr rather than killed by a bound it never
+  asked for.
+- The reaper for a moved command no longer reports a live command as finished.
+  `std.Io.File.readStreaming` signals end-of-stream with `error.EndOfStream` and
+  is documented to return fewer bytes than asked for "including 0", so the old
+  `catch 0` ended the drain on a transient read error and on a legal short read;
+  and `child.wait`'s error was swallowed, releasing the registry slot under a
+  child the kernel had not reaped -- which is how `detachedCount()` reached 0
+  while the command was still working. A read error now closes only that stream,
+  a failed `wait` falls back to probing the pid until the kernel forgets it, and
+  the slot and live count are released last.
+- A command moved to the background keeps its sandbox scratch directory.
+  `ExecutionPlan.deinit` deleted it -- the child's writable `TMPDIR` inside the
+  sandbox -- the instant the tool call returned, which for a moved command is
+  mid-run. Ownership now passes to the reaper, which removes it once the command
+  is actually gone.
+- `streaming_child.run` can no longer park in `wait` past its timeout on a pipe
+  it cannot read. A read failure closed both pipes without the child having ended
+  them, and the deadline is only checked by the loop that had just been left; a
+  drain failure is now handled exactly as a deadline, so under `.detach` the
+  command is moved along and still finishes and under `.terminate` it is stopped.
+- New permanent stderr diagnostics for every background-lifetime failure path,
+  because a lost background command is otherwise indistinguishable from a command
+  that failed: why a detached child was considered finished when the kernel never
+  confirmed it, when a command reached its timeout but could not be moved to the
+  background and was stopped instead, when output could no longer be drained,
+  which `run_in_background` pids a run gave up waiting for, and how many
+  background commands were untrackable. The bench records `stderr_tail` for a
+  failing scenario, so a future Ubuntu failure reports a cause rather than a coin
+  flip.
+- `src/core/streaming_child.zig`: replaced `pidStillKnown`/`awaitPidGone`
+  (`kill(pid,0)` polling) with `probeOwnChild` (`waitpid` `WNOHANG`, returning
+  `ChildState.gone`/`.running`) and `awaitChildGone`, so a child the failed `wait`
+  left unreaped is reaped by the probe and reported finished immediately instead
+  of spinning the 10-minute ceiling.
+- `src/core/streaming_child.zig`: added `detached_shutdown`, raised by
+  `terminateDetached` before it signals and dropped after its wait, so a fallback
+  reaper polling a child that ignores SIGTERM releases its thread and
+  `max_detached` slot at once.
+- `src/core/streaming_child.zig`: `FinishReason` docs and both stderr diagnostics
+  reworded to say the child was reaped / was still running (or the session shut
+  down first), rather than talking about the pid being gone or alive.
+- `src/core/streaming_child.zig`: documented why `kill(pid,0)` stays correct in
+  `core/detached_commands.zig` (double-forked, not our child) and why
+  `Child.wait` cannot be retried (`childWaitPosix` nulls `child.id` from a
+  `defer` even when it fails).
+- `src/core/streaming_child.zig`: three tests replacing the old `awaitPidGone`
+  test -- the zombie regression (red against `kill(pid,0)` by construction), a
+  live child not written off and its bound reported, and the shutdown escape;
+  comptime assert that the tree links libc instead of an unanalysed raw-Linux-
+  syscall branch.
+- tests: deterministic unit tests on macOS for every piece of logic changed
+  (read-step classification, `awaitPidGone`, a slot held past pipe EOF, the
+  scratch-dir handover, `ExecutionPlan.disownTempDir`, the adopted registry and
+  its cap, and an `every one-shot entry point waits` guard), plus
+  `src/tools/background_lifetime_test.zig` -- three end-to-end tests that drive
+  the real sandbox argv, the real spawn, the real registry and the real wait with
+  a handshake instead of a sleep, the `run_in_background` one looping 20 times so
+  a race shows. They run wherever a shell sandbox backend exists, which is both
+  CI legs.
+- bench: `bench/README.md` replaces the round-8 "nondeterministic on a two-core
+  runner" note with the cause and the fix.
+
+#### `--print` streams, and a long generation is not a timeout
+
+- In `--print` / headless mode zcode now streams from the provider exactly as an
+  interactive session does. A long generation is governed by time-to-first-byte
+  instead of total transfer time, so a turn that simply takes a while is no
+  longer killed and re-sent, and a dropped connection leaves a salvageable
+  partial answer instead of nothing.
+- `provider_timeout_ms` is now an idle / first-byte budget on both HTTP paths,
+  with a separate generous ceiling over it (10x the setting, at least 30 minutes,
+  at most 6 hours). Previously the non-streaming path spent it as a cap on the
+  whole transfer.
+- A 429 carrying `Retry-After` is now honoured on the streaming transport, which
+  had no retry layer under it and failed the turn on the first rate-limited
+  response.
+- OpenAI-shaped streaming requests now ask for the usage chunk, so a streamed
+  turn reports the provider's own token counts instead of a tokenizer estimate.
+- `--no-stream` is documented: it collects each provider reply in one request,
+  for a provider or proxy that cannot do server-sent events.
+- `src/providers/common.zig`: added `TransferProfile` (`.bounded` default /
+  `.generation`) and `transferBudgetFor`; the 30-minute ceiling floor now applies
+  only to `.generation`, so a 2s/5s/15s caller is bounded by its own timeout
+  again. `TransferBudgetStrings.init` takes the profile.
+- `src/providers/common.zig`: new `TransportOptions` struct and
+  `callHttpWithHeadersAndOptions` as the one non-streaming chokepoint;
+  `callHttpJsonForGeneration` / `callHttpJsonForGenerationWithPolicy` /
+  `callHttpWithHeadersForGeneration` are the only `.generation` doors. The live
+  streaming transport and `callHttpJsonStreamWithPolicy` hardcode `.generation`
+  (provider-only callers).
+- `src/providers/common.zig`: replaced the non-streaming `std.process.run` with
+  `runCurlCancelable` (spawn + one `MultiReader` over both pipes + wait) so the
+  child is registered with `trackChildPid` and `killActiveChild`/ESC can reach
+  it; tracking is enabled only for `.generation` so a short utility request
+  cannot overwrite the turn's pid.
+- `src/providers/common.zig`: new `allowStreamRequest` / `recordStreamOutcome`
+  circuit-breaker helpers for the streaming path, plus a unit test.
+- `src/providers/{openai,anthropic,gemini,groq,openrouter,deepseek,azure}.zig`:
+  each `send` now uses the generation-profile HTTP entry point, and each
+  `streamLive` opens with the breaker gate and records its outcome.
+- `src/providers/local.zig`: extracted `useNativeTools` and `writeChatBody`;
+  `send`, `stream` and `streamLive` now build one body that differs only in the
+  transport flag, so the streamed request carries native tools, `tool_choice` and
+  `response_format` instead of inlined schema prose.
+- `src/providers/extractors.zig`: `parseSseToolCalls` falls back to
+  `parseJsonlToolCalls` (per-line `extractNativeToolCalls`) when SSE reassembly
+  finds nothing, recovering native tool calls from Ollama's JSONL stream.
+- `src/agent_history.zig`: the streaming branch of `callWithAdapterOnce`
+  classifies the frames with `classifyErrorBody` and raises
+  `error.ServerOverloaded` on the retryable class, so an HTTP-200 error envelope
+  is retried by `callWithAdapter` instead of becoming the assistant's reply;
+  terminal envelopes still surface as text.
+- `src/cli/args.zig`: corrected the `--no-stream` help text, which claimed
+  `provider_timeout_ms` caps the whole transfer.
+- `docs/man/zcode.1` regenerated via `scripts/ci/gen_man.sh`;
+  `docs/reference/cli.md` re-rendered via `scripts/generate_docs_reference.sh`.
+- `src/providers/transport_timeout_tests.zig`: the two non-streaming curl tests
+  now drive the generation entry point (what an adapter's `send` uses) and a new
+  test pins that the default entry point still caps the whole transfer.
+
+#### A lighter headless request, and four tool affordances
+
+- Headless (`-p`/SDK) runs send a 21% smaller first request: the slash-command
+  catalogue and the session-tips reminder are interactive-only (a headless run
+  has no prompt for the user to type a command at), and the auto-memory block is
+  a compact save protocol instead of the full four-type tutorial. The
+  always-loaded `MEMORY.md` index, the frontmatter template, the type names and
+  the save exclusions are unchanged, so writing and recalling memories still
+  work. Measured: 68,438 B -> 54,278 B total, system prompt 43,536 B ->
+  29,363 B.
+- `Bash`'s description now carries the complete route for waiting on a condition
+  -- background the whole `until` loop -- instead of the dead-end and inaccurate
+  "Foreground `sleep` is blocked", and no advertised tool points the model at the
+  deferred `Monitor` any more. A live round spent a turn on
+  `ToolSearch select:Monitor` in five runs out of five and then never called it.
+- `Grep`'s builtin engine, used when the host has no ripgrep, now supports
+  `\b`/`\B`, `{n}`/`{n,}`/`{n,m}` counted repetition and `(?:...)`
+  non-capturing groups. An ordinary `def foo\b` search no longer fails merely
+  because `rg` is absent, and `(?:a|b)_id` no longer matches the literal text
+  `?:a_id`. A `{...}` that is not a valid repetition is still reported as an
+  error, because ripgrep rejects it too.
+- `system:init`'s `tools` array is built from the same predicate as the request's
+  tool list, so it no longer omits the four `CLAUDE_CODE_ENABLE_TASKS` task tools
+  (or `TodoWrite` in their place) and now reflects `--tools`,
+  `--disallowedTools`, `--restricted`, `CLAUDE_CODE_DISABLE_WEB_FETCH` and
+  permission denials.
+- The workspace-trust warning about project `.mcp.json` servers is printed only
+  when such a server actually survives the merge, instead of on every headless
+  run in an untrusted directory whether or not a `.mcp.json` exists. The trust
+  decision itself and every documented opt-out are unchanged.
+
+#### Release
+
+- `build.zig.zon`: 0.12.85 -> 0.12.86.
+- `bench/baseline.json` ratcheted from 403 to 417 ids; `bench/README.md` score
+  line updated to 417/417 = 100%.
+
 ### Parity benchmark, round 9 (0.12.85)
 
 Round 9 of the parity loop, five lanes. An eighth completeness pass had taken
