@@ -586,6 +586,40 @@ fn applySettingsJsonBridge(
             }
         }
 
+        // bench `auto-memory-enabled-false-skips-the-memory-index`:
+        // "autoMemoryEnabled" (bool) as the settings spelling of the TOML
+        // `auto_memory_enabled` key -- "Turn auto memory on or off. When
+        // false, Claude doesn't read from or write to the auto memory
+        // directory." It is the fleet-wide arm of
+        // CLAUDE_CODE_DISABLE_AUTO_MEMORY, and until this existed the key had
+        // no reader at all: only the TOML spelling was parsed, so
+        // `cfg.auto_memory_enabled` stayed null, the chain in
+        // `memory_gate.isAutoMemoryEnabled` fell through to its default-ON
+        // step and a settings.json that said `false` still shipped the
+        // MEMORY.md index.
+        //
+        // Assigned straight through, including `false`, because the field is
+        // `?bool`: the key's whole documented meaning lives in its `false`
+        // arm, so "absent" has to stay distinguishable from "written as
+        // false" -- the same reason `alwaysThinkingEnabled` below assigns
+        // without a truthiness filter. Leaving it null for a defined `false`
+        // would be exactly the bug above. The env flags stay above it either
+        // way: they are read at steps 1-2 of that chain and the setting only
+        // at step 4, so `CLAUDE_CODE_DISABLE_AUTO_MEMORY` keeps outranking
+        // this key in both directions.
+        //
+        // Not trust-gated, unlike `autoMemoryDirectory` just above. That key
+        // names the WRITE CARVE-OUT root (`memory_gate.isAutoMemPath`) and is
+        // on the TOML deny-list; this one only decides whether the index is
+        // loaded and whether dreaming runs (`dream.isAutoDreamEnabled`), it
+        // cannot move or widen the carve-out, and its TOML spelling is
+        // likewise absent from `isRestrictedWorkspaceKey` -- so gating the
+        // JSON half alone would make the two spellings of one preference
+        // disagree about the same repository.
+        if (settings_sources.getBool(parsed.value, "autoMemoryEnabled")) |v| {
+            cfg.auto_memory_enabled = v;
+        }
+
         // bench `bash-output-max-chars-setting-ignores-the-env-var`:
         // "bashOutputMaxChars" -> bash_output_max_chars. Documented as the
         // setting to reach for "to change how much of a valid result Claude
@@ -4106,6 +4140,173 @@ test "a TOML auto_memory_directory outranks settings.json's autoMemoryDirectory"
     defer loaded.deinit(allocator);
 
     try testing.expectEqualStrings("/tmp/from-toml", loaded.config.auto_memory_directory);
+}
+
+/// Neutralise every env name `memory_gate.isAutoMemoryEnabled` consults ABOVE
+/// the setting, so a test of the setting measures the setting.
+///
+/// An override whose value is the empty string is neither truthy nor
+/// defined-falsy (`env.isTruthy` / `env.isDefinedFalsy` both reject it), so
+/// this shadows whatever the developer or CI runner happens to export without
+/// touching the real process environment. Callers already
+/// `defer env_mod.clearOverrides()` for HOME.
+fn neutralizeAutoMemoryGateEnv() !void {
+    const env_mod = @import("env.zig");
+    for ([_][]const u8{
+        "ZCODE_AUTOMEMORY_PAUSED",
+        "ZCODE_DISABLE_INSTRUCTION_FILES",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+        "ZCODE_DISABLE_AUTO_MEMORY",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "ZCODE_SIMPLE",
+        "CLAUDE_CODE_SIMPLE",
+    }) |name| try env_mod.setOverride(name, "");
+}
+
+// bench `auto-memory-enabled-false-skips-the-memory-index`. Settings
+// reference, autoMemoryEnabled: "Turn auto memory on or off. When false,
+// Claude doesn't read from or write to the auto memory directory."
+//
+// The regression this pins: the gate and the tri-state field both existed and
+// were both correct, but nothing read the JSON spelling -- only the TOML
+// `auto_memory_enabled` key was parsed -- so a settings.json that said `false`
+// left the field null, the gate fell through to its default-ON step and the
+// MEMORY.md index still reached the first request. Asserting the field alone
+// would have passed on the broken build's sibling key too, so this walks all
+// the way to the gate.
+test "autoMemoryEnabled false in user settings.json bridges into auto_memory_enabled" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try neutralizeAutoMemoryGateEnv();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryDirectory\":\"/tmp/bench-automem\",\"autoMemoryEnabled\":false}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqual(@as(?bool, false), loaded.config.auto_memory_enabled);
+    try testing.expect(!@import("memory_gate.zig").isAutoMemoryEnabled(&loaded.config));
+}
+
+// The other arm of the same switch, and the reason the field is `?bool`: with
+// the key absent the index must keep loading (bench
+// `auto-memory-directory-setting-loads-the-memory-index` asserts exactly
+// that), so "unset" has to stay distinguishable from "written as false"
+// instead of being flattened to a defaulted bool.
+test "autoMemoryEnabled absent leaves auto_memory_enabled unset so the default stays on" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try neutralizeAutoMemoryGateEnv();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryDirectory\":\"/tmp/bench-automem\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqual(@as(?bool, null), loaded.config.auto_memory_enabled);
+    try testing.expect(@import("memory_gate.zig").isAutoMemoryEnabled(&loaded.config));
+}
+
+// Docs, memory "Enable or disable auto memory": the env variable is the
+// per-session switch and the setting is the fleet-wide one, so bridging the
+// setting must not let it climb over CLAUDE_CODE_DISABLE_AUTO_MEMORY --
+// `isAutoMemoryEnabled` reads the env at step 2 and the setting only at step 4,
+// and bench `disable-auto-memory-env-skips-the-memory-index` depends on that
+// order holding for a session whose settings say auto memory is on.
+test "CLAUDE_CODE_DISABLE_AUTO_MEMORY still outranks an autoMemoryEnabled true setting" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try neutralizeAutoMemoryGateEnv();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryEnabled\":true}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    const memory_gate = @import("memory_gate.zig");
+    try testing.expectEqual(@as(?bool, true), loaded.config.auto_memory_enabled);
+    try testing.expect(memory_gate.isAutoMemoryEnabled(&loaded.config));
+
+    try env_mod.setOverride("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    try testing.expect(!memory_gate.isAutoMemoryEnabled(&loaded.config));
+}
+
+// The repo convention, this key's half: the bridge runs before the TOML
+// layers, so a zcode-native `auto_memory_enabled` outranks the settings.json
+// spelling even when the two disagree in the "a defined false is not unset"
+// direction.
+test "a TOML auto_memory_enabled outranks settings.json's autoMemoryEnabled" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try neutralizeAutoMemoryGateEnv();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryEnabled\":true}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "auto_memory_enabled = false\n",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqual(@as(?bool, false), loaded.config.auto_memory_enabled);
 }
 
 // untrusted-01, JSON half: the resolved directory is the WRITE CARVE-OUT the
