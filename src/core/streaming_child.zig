@@ -30,6 +30,7 @@
 //! discarded -- it is usually the most useful part.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const rt = @import("zcode_runtime");
 const clock = @import("clock.zig");
 const std_io = @import("std_io.zig");
@@ -206,6 +207,15 @@ pub const max_detached = 8;
 var detached_live: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 var detached_pgids: [max_detached]std.atomic.Value(i32) = @splat(std.atomic.Value(i32).init(0));
 
+/// Set while `terminateDetached` is taking the background commands down.
+///
+/// The ordinary reaper is parked in `wait` and is released by the SIGTERM
+/// itself. The fallback reaper is in a poll loop instead (`awaitChildGone`),
+/// and a child that ignores SIGTERM would keep it there until the ceiling ran
+/// out -- holding the thread and the slot past the only moment anything wants
+/// them back. This is how that hold is recoverable.
+var detached_shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
 /// Number of detached children still running. 0 means nothing is pending.
 pub fn detachedCount() u32 {
     return detached_live.load(.acquire);
@@ -246,6 +256,11 @@ pub fn killDetachedGroups() void {
 /// leave processes behind that the user has no handle on.
 pub fn terminateDetached() void {
     if (detachedCount() == 0) return;
+    // Raised before the signal and dropped after the wait, so a fallback
+    // reaper polling a child that will not die stops polling and gives its
+    // thread and slot back instead of sitting out the ceiling.
+    detached_shutdown.store(true, .release);
+    defer detached_shutdown.store(false, .release);
     killDetachedGroups();
     _ = awaitDetached(2 * std.time.ns_per_s);
 }
@@ -296,18 +311,28 @@ fn readStep(file: std.Io.File, buf: []u8) ReadStep {
 const FinishReason = union(enum) {
     /// `wait` reaped the child: it is genuinely gone.
     reaped,
-    /// `wait` failed, but the pid was gone when we checked, so the child did
-    /// finish -- something else just got to it first.
+    /// `wait` failed, and the non-blocking reap below finished the job it did
+    /// not: the child had exited (or was no longer ours to wait for).
     wait_failed_process_gone: []const u8,
-    /// `wait` failed and the pid outlived the liveness ceiling below. The
+    /// `wait` failed and the child outlived the liveness ceiling below. The
     /// command may still be running; we stop claiming otherwise.
     wait_failed_still_alive: []const u8,
 };
 
-/// How long a reaper keeps probing a pid that `wait` would not reap before it
-/// gives the slot up anyway. Long enough that no realistic command is written
-/// off early, bounded so a reused pid cannot pin an OS thread for the life of
-/// an interactive session.
+/// How long a reaper keeps probing a child that `wait` would not reap before
+/// it gives the slot up anyway.
+///
+/// It bounds ONE case: `wait` failed and the child is genuinely still running.
+/// A child that has exited is reaped by the first probe (see `probeOwnChild`),
+/// so no part of this ceiling is ever spent on a finished command.
+///
+/// Long, and deliberately not shortened: the slot this holds is also the only
+/// handle `killDetachedGroups` has on the child, so releasing it early does
+/// not "recover" anything -- it orphans a running command AND stops the
+/// end-of-run wait accounting for it. The ordinary path has no bound at all
+/// here (it is parked in `wait` for as long as the child lives), and
+/// `detached_shutdown` cuts this short the moment the session tears the
+/// background commands down, which is what makes the hold recoverable.
 const orphan_probe_ceiling_ns: u64 = 10 * std.time.ns_per_min;
 
 const ReapCtx = struct {
@@ -390,37 +415,92 @@ fn reapDetached(ctx: *ReapCtx) void {
     // code swallowed the error and fell straight into releasing the slot, so
     // a wait that could not reap turned a live command into a finished one,
     // the end-of-run wait saw nothing pending, and the process exited while
-    // the command was still working. Probe the pid instead, and keep the slot
-    // for as long as the kernel still knows about it.
+    // the command was still working. Reap it without blocking instead, and
+    // keep the slot only for as long as it has not exited -- `probeOwnChild`
+    // is the whole of why that is not `kill(pid, 0)`.
     if (ctx.child.wait(rt.io)) |_| {
         finish = .reaped;
     } else |err| {
         const name = @errorName(err);
-        finish = if (awaitPidGone(ctx.pgid, orphan_probe_ceiling_ns))
+        finish = if (awaitChildGone(ctx.pgid, orphan_probe_ceiling_ns))
             .{ .wait_failed_process_gone = name }
         else
             .{ .wait_failed_still_alive = name };
     }
 }
 
-/// Poll `kill(pid, 0)` until the kernel forgets the pid, or the bound runs
-/// out. Used only when `wait` could not reap -- the ordinary path never gets
-/// here.
-fn awaitPidGone(pid: std.posix.pid_t, timeout_ns: u64) bool {
+/// What the kernel says about one of OUR OWN direct children.
+const ChildState = enum {
+    /// It has exited. Either this probe reaped it, or the kernel has no
+    /// unwaited child of ours by that pid any more.
+    gone,
+    /// It has not exited yet.
+    running,
+};
+
+/// Non-blocking reap of a direct child: `waitpid(pid, &status, WNOHANG)`.
+///
+/// This must NOT be `kill(pid, 0)`. The pid handed to the fallback is this
+/// process's own child, and the reason the fallback runs at all is that `wait`
+/// failed -- which leaves the child UNREAPED. So the moment it exits it is a
+/// zombie of ours, and a zombie is a live process entry: it answers
+/// `kill(pid, 0)` with success for as long as nobody reaps it, and nothing
+/// else ever will. Probing with `kill` therefore reported an exited command as
+/// running, and kept reporting that until the ceiling above ran out -- ten
+/// minutes of an OS thread, one of `max_detached` slots and a non-zero
+/// `detachedCount()`, which is the single thing that keeps a headless run from
+/// exiting, all spent on a command that had already finished. `terminateDetached`
+/// could not recover it either: SIGTERM does nothing to a zombie.
+///
+/// `waitpid` answers the question `kill` cannot, and finishes the job the
+/// failed `wait` left undone -- the zombie is reaped right here.
+///
+/// `kill(pid, 0)` stays the correct probe in `core/detached_commands.zig`,
+/// where the pid belongs to a double-forked command that is NOT our child:
+/// `waitpid` could only ever answer `ECHILD` for it, and its zombie is init's
+/// to reap.
+///
+/// Why the raw syscall: `std.posix` has no `waitpid` wrapper in 0.17 (reaping
+/// moved behind `Io`), and `Child.wait` cannot simply be retried --
+/// `Io.Threaded.childWaitPosix` nulls `child.id` from a `defer` even on the
+/// path that failed, and `Child.wait` asserts it is non-null.
+fn probeOwnChild(pid: std.posix.pid_t) ChildState {
+    if (pid <= 0) return .gone;
+    // Every build of this tree links libc (`build.zig` sets `link_libc` on
+    // each artifact, and `core/clock.zig` calls `std.c.nanosleep` outright),
+    // so `std.posix.system` is `std.c` and the status out-parameter is
+    // `?*c_int`. Stated as an assertion rather than branched on: a `*i32`
+    // branch for raw Linux syscalls would be code no build ever analyses.
+    comptime std.debug.assert(builtin.link_libc);
+    while (true) {
+        var status: c_int = undefined;
+        const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
+        switch (std.posix.errno(rc)) {
+            // 0 means "exists and has not exited". Anything else is the pid,
+            // which we have just reaped.
+            .SUCCESS => return if (rc == 0) .running else .gone,
+            .INTR => continue,
+            // ECHILD: no unwaited child of ours by that pid -- already reaped,
+            // or never ours. Nothing is left for this process to account for.
+            .CHILD => return .gone,
+            // Only EINVAL remains, and the flags are a compile-time constant.
+            // Give the slot up rather than hold a thread on a question this
+            // process cannot answer.
+            else => return .gone,
+        }
+    }
+}
+
+/// Poll `probeOwnChild` until the child has exited, the session starts tearing
+/// the background commands down, or the bound runs out. Used only when `wait`
+/// could not reap -- the ordinary path never gets here.
+fn awaitChildGone(pid: std.posix.pid_t, timeout_ns: u64) bool {
     const start = clock.nowNanos();
-    while (pidStillKnown(pid)) {
+    while (probeOwnChild(pid) == .running) {
+        if (detached_shutdown.load(.acquire)) return false;
         if (clock.nowNanos() - start >= @as(i128, @intCast(timeout_ns))) return false;
         clock.sleepNanos(20 * std.time.ns_per_ms);
     }
-    return true;
-}
-
-fn pidStillKnown(pid: std.posix.pid_t) bool {
-    if (pid <= 0) return false;
-    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-        error.PermissionDenied => return true,
-        else => return false,
-    };
     return true;
 }
 
@@ -443,11 +523,11 @@ fn reportDetachedFinish(pid: std.posix.pid_t, finish: FinishReason, read_failure
     switch (finish) {
         .reaped => {},
         .wait_failed_process_gone => |name| std_io.stderrWriter().print(
-            "[zcode] background command pid={d} considered finished: wait failed ({s}), but the process is gone\n",
+            "[zcode] background command pid={d} considered finished: wait failed ({s}), but the child had exited and was reaped\n",
             .{ pid, name },
         ) catch {},
         .wait_failed_still_alive => |name| std_io.stderrWriter().print(
-            "[zcode] background command pid={d} considered finished WITHOUT having exited: wait failed ({s}) and the process was still alive after {d}s; nothing waits for it any more\n",
+            "[zcode] background command pid={d} considered finished WITHOUT having exited: wait failed ({s}) and the child was still running after {d}s (or the session shut down first); nothing waits for it any more\n",
             .{ pid, name, orphan_probe_ceiling_ns / std.time.ns_per_s },
         ) catch {},
     }
@@ -860,40 +940,95 @@ test "readStep tells end-of-stream, a short read and a failed read apart" {
     }
 }
 
-test "awaitPidGone waits for a process it cannot reap, and reports the bound" {
-    // The reaper's only recourse when `wait` refuses to reap is to ask the
-    // kernel whether the pid is still there. Previously `wait`'s error was
-    // swallowed and the slot released immediately, so a live command was
-    // reported finished -- which is precisely how a headless run came to exit
-    // while the command it had promised to keep going was still working.
-    const spawned = try std.process.run(testing.allocator, rt.io, .{
-        // Double-forked on purpose: the inner sleep is NOT our child, so
-        // `wait` could never serve it and `kill(pid, 0)` is the only answer.
-        //
-        // The `>/dev/null 2>&1` is load-bearing: a backgrounded job inherits
-        // the captured pipes, and `std.process.run` reads them to EOF -- so
-        // without it this call would not return until the sleep was already
-        // over, and there would be no live pid left to probe.
-        .argv = &.{ "/bin/sh", "-c", "sleep 1 >/dev/null 2>&1 & echo $!" },
-        .stdout_limit = .limited(64),
-        .stderr_limit = .limited(64),
+test "a child that exited while wait could not reap it is finished at once" {
+    // RED against `kill(pid, 0)`: the pid the reaper's fallback is handed is
+    // this process's OWN child, and the dominant reason `wait` fails leaves
+    // that child UNREAPED -- so the instant it exits it is a zombie of ours,
+    // and a zombie is a live process entry that answers `kill(pid, 0)` with
+    // success for as long as nobody reaps it. Nothing else ever does.
+    const child = try std.process.spawn(rt.io, .{
+        .argv = &.{ "sh", "-c", "exit 0" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
     });
-    defer testing.allocator.free(spawned.stdout);
-    defer testing.allocator.free(spawned.stderr);
-    const pid: std.posix.pid_t = @intCast(try std.fmt.parseInt(
-        i32,
-        std.mem.trim(u8, spawned.stdout, " \t\r\n"),
-        10,
-    ));
+    const pid = child.id.?;
+    // Deliberately never waited for: this IS the state a failed `wait` leaves
+    // the child in, and the reaper has no second `wait` to spend on it
+    // (`childWaitPosix` nulls `child.id` from a `defer` even when it fails,
+    // and `Child.wait` asserts on it).
 
-    // A bound that expires while the process lives is reported, not waited
+    // `kill(pid, 0)` cannot answer this question. Whether the child is still
+    // running or is already a zombie, it reports "alive" -- which is why the
+    // old fallback sat out its whole ceiling on a command that had finished.
+    try testing.expect(@import("detached_commands.zig").pidAlive(pid));
+
+    // Gone within milliseconds, not ten minutes -- and the zombie is reaped
+    // here rather than left behind for the life of the process.
+    const start = clock.nowNanos();
+    try testing.expect(awaitChildGone(pid, 10 * std.time.ns_per_s));
+    try testing.expect(clock.nowNanos() - start < 5 * std.time.ns_per_s);
+
+    // The same answer for a pid that is no longer an unwaited child of ours:
+    // the probe above reaped it, so this one gets ECHILD.
+    try testing.expectEqual(ChildState.gone, probeOwnChild(pid));
+
+    try testing.expectEqual(ChildState.gone, probeOwnChild(0));
+    try testing.expectEqual(ChildState.gone, probeOwnChild(-1));
+}
+
+test "a child that is still running keeps the reaper waiting, up to the bound" {
+    // The other half: `wait` failing must not turn a LIVE command into a
+    // finished one. That was the original defect -- the error was swallowed
+    // and the slot released anyway, so the end-of-run wait saw nothing
+    // pending and the process exited mid-command.
+    var child = try std.process.spawn(rt.io, .{
+        .argv = &.{ "sh", "-c", "sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const pid = child.id.?;
+
+    // A bound that expires while the child runs is reported, not waited
     // through.
-    try testing.expect(pidStillKnown(pid));
-    try testing.expect(!awaitPidGone(pid, 100 * std.time.ns_per_ms));
+    try testing.expectEqual(ChildState.running, probeOwnChild(pid));
+    try testing.expect(!awaitChildGone(pid, 100 * std.time.ns_per_ms));
 
-    // And the honest answer arrives once the process is actually gone.
-    try testing.expect(awaitPidGone(pid, 30 * std.time.ns_per_s));
-    try testing.expect(!pidStillKnown(pid));
+    // And the honest answer arrives once it has actually exited.
+    std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    try testing.expect(awaitChildGone(pid, 30 * std.time.ns_per_s));
+    child.id = null; // reaped by the probe above, not by `wait`
+}
+
+test "a reaper polling a child it could not reap stops when the session shuts down" {
+    // The bound is ten minutes, which is right for a command that is still
+    // working but wrong for the one moment something wants the thread and the
+    // slot back. `terminateDetached` raises this flag before it signals, so
+    // the poll loop lets go immediately -- it does not depend on the child
+    // having died, which is the case a SIGTERM the child ignores leaves open.
+    var child = try std.process.spawn(rt.io, .{
+        .argv = &.{ "sh", "-c", "sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const pid = child.id.?;
+    defer {
+        std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+        _ = awaitChildGone(pid, 30 * std.time.ns_per_s);
+        child.id = null;
+    }
+
+    detached_shutdown.store(true, .release);
+    defer detached_shutdown.store(false, .release);
+
+    const start = clock.nowNanos();
+    try testing.expect(!awaitChildGone(pid, orphan_probe_ceiling_ns));
+    try testing.expect(clock.nowNanos() - start < 5 * std.time.ns_per_s);
 }
 
 test "a detached child's scratch directory outlives the call and is removed after it" {
