@@ -1,6 +1,10 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const std_io = @import("../core/std_io.zig");
+/// For `nameIsSafe` only: the `--worktree` name contract belongs next to the
+/// code that joins it under `.zcode-worktrees/`, so the parser and the
+/// creation floor cannot drift apart.
+const worktree_launch = @import("worktree_launch.zig");
 
 // libc setenv (Zig 0.16 has no std wrapper). Used to mirror --bare/--no-memory
 // into the env-equivalents that core/memory_gate.zig reads as its single
@@ -529,9 +533,14 @@ pub const CliOptions = struct {
     /// session only.
     plugin_urls: []const []const u8 = &.{},
     _owned_plugin_urls: bool = false,
-    /// `-w, --worktree[=name]`: create (or reuse) a git worktree for this
-    /// session before it starts. `worktree_name` is null for a bare
-    /// `--worktree`/`-w` (auto-generated name).
+    /// `-w, --worktree [name]` / `--worktree=name`: create (or reuse) an
+    /// isolated worktree for this session before it starts. `worktree_name`
+    /// is null for a bare `--worktree`/`-w` (auto-generated name); the
+    /// space-separated form is the documented spelling and is read by
+    /// `worktreeNameArg`, which takes the next token only when it could
+    /// actually BE a worktree name -- the name is optional and the prompt is
+    /// positional, so `zcode --worktree "fix the login bug"` has to keep its
+    /// prompt. Always `worktree_launch.nameIsSafe` when non-null.
     worktree_requested: bool = false,
     worktree_name: ?[]const u8 = null,
     /// `--tmux[=classic]`: gated on `--worktree`. null = flag absent;
@@ -1583,6 +1592,26 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 if (std.mem.indexOfScalar(u8, arg, '=')) |eq_idx| {
                     const raw = arg[eq_idx + 1 ..];
                     if (raw.len == 0) return error.MissingFlagValue;
+                    try rejectControlChars("--worktree", raw);
+                    // `--worktree=<name>` says "this IS the name", so a name
+                    // that cannot be one is a usage error rather than a
+                    // silently auto-generated worktree. The name is joined
+                    // under `<repo>/.zcode-worktrees/`, so a traversing or
+                    // absolute one would place the "isolated" checkout
+                    // outside it.
+                    if (!worktree_launch.nameIsSafe(raw)) return reportWorktreeNameError(raw);
+                    options.worktree_name = raw;
+                } else if (worktreeNameArg(argv, i + 1)) |raw| {
+                    // cli-flags-08: the documented spelling is
+                    // `claude --worktree <name>` with a SPACE, and the name
+                    // is optional ("If you omit the name, Claude generates
+                    // one"). Only `--worktree=name` was accepted here, so
+                    // `--worktree feature-x` silently created an
+                    // auto-generated worktree and left `feature-x` to be
+                    // parsed as a prompt word -- and a `WorktreeCreate` hook
+                    // reading `name` from its payload got the generated slug
+                    // rather than the one the user asked for.
+                    i += 1;
                     try rejectControlChars("--worktree", raw);
                     options.worktree_name = raw;
                 }
@@ -3056,6 +3085,78 @@ fn isValidUuid(s: []const u8) bool {
     return true;
 }
 
+/// The subcommand words `parse` resolves from the first positional.
+///
+/// Needed only by `worktreeNameArg`: `--worktree` takes an OPTIONAL value, so
+/// deciding whether `argv[i+1]` is the worktree name or the start of the
+/// command means knowing which words are commands. Keep this list in step
+/// with the `head` comparisons at the end of `parse` -- a command missing
+/// from here is merely eaten by a `--worktree` that precedes it, never
+/// mis-run.
+const subcommand_heads = [_][]const u8{
+    "run",      "version",     "exec",     "completion", "models",
+    "provider", "providers",   "login",    "session",    "agents",
+    "daemon",   "kairos",      "ps",       "kill",       "stop",
+    "rm",       "attach",      "logs",     "import",     "hooks",
+    "config",   "marketplace", "plugins",  "plugin",     "commands",
+    "skills",   "skill",       "trust",    "doctor",     "prompt",
+    "auth",     "mcp",         "policy",   "benchmark",  "api",
+    "review",   "update",      "upgrade",  "install",    "respawn",
+    "project",  "audit",       "keychain", "help",
+};
+
+/// The value of a space-separated `--worktree <name>`, or null when the flag
+/// was given bare (so the name is auto-generated).
+///
+/// The documented name is OPTIONAL ("If you omit the name, Claude generates
+/// one"), and `zcode "<prompt>"` takes its prompt positionally, so this flag
+/// and the prompt compete for the same token. A following token is taken as
+/// the name only when it is plainly one:
+///
+///   * present and not empty;
+///   * not an option and not the `--` end-of-options marker (both start `-`,
+///     which `nameIsSafe` already refuses);
+///   * not a subcommand word, or `--worktree run "x"` would lose the
+///     subcommand to the optional value;
+///   * and actually usable as a worktree name --
+///     `worktree_launch.nameIsSafe`, the same predicate the creation path
+///     enforces as its floor.
+///
+/// That last clause is what keeps `zcode --worktree "fix the login bug"`
+/// working: the token has spaces, so it can be neither a git ref nor a
+/// directory below the worktree root, and it stays a positional and becomes
+/// the prompt. Leaving the flag bare is the documented default, so a token
+/// that is not a name is never an error here -- only the explicit
+/// `--worktree=<name>` spelling, which claims to BE the name, errors.
+fn worktreeNameArg(argv: []const []const u8, next: usize) ?[]const u8 {
+    if (next >= argv.len) return null;
+    const raw = argv[next];
+    if (!worktree_launch.nameIsSafe(raw)) return null;
+    for (subcommand_heads) |head| {
+        if (std.mem.eql(u8, raw, head)) return null;
+    }
+    return raw;
+}
+
+/// `--worktree=<name>` was given a value that cannot name a worktree. Says
+/// which rule it broke in the same targeted-line style the rest of the
+/// parser uses, then signals "already reported" so main.zig exits 2 without
+/// its generic fallback.
+fn reportWorktreeNameError(raw: []const u8) error{UsageErrorReported} {
+    // Control bytes are already out (`rejectControlChars` ran first); the
+    // only thing left to bound is length, so an over-long value does not
+    // paste itself across the terminal.
+    const shown = raw[0..@min(raw.len, 60)];
+    std_io.stderrWriter().print(
+        "error: --worktree: '{s}' cannot be used as a worktree name.\n" ++
+            "  - The worktree is created at <repo>/.zcode-worktrees/<name>, so the name must be a relative path below it.\n" ++
+            "  - No leading '-', no absolute path, no '.'/'..' component, no whitespace, at most {d} bytes. '/' is allowed between components (feature/login).\n" ++
+            "  - Omit the name to have one generated, or put a prompt after `--`.\n",
+        .{ shown, worktree_launch.worktree_name_max },
+    ) catch {};
+    return error.UsageErrorReported;
+}
+
 fn parseFlagValue(argv: []const []const u8, index: *usize, arg: []const u8, flag_name: []const u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, arg, '=')) |eq_idx| {
         const val = arg[eq_idx + 1 ..];
@@ -3217,7 +3318,8 @@ pub fn printUsage(writer: anytype) !void {
         \\      --allow-dangerously-skip-permissions  Permit (but do not itself enable) bypassing permission checks
         \\      --sandbox <profile>         read-only | workspace-write | no-network | danger-full-access
         \\      --cwd <path>
-        \\  -w, --worktree[=name]           Create (or reuse) a git worktree for this session
+        \\  -w, --worktree [name]           Create (or reuse) an isolated worktree for this session
+        \\                                  (a WorktreeCreate hook replaces the default git logic)
         \\      --tmux[=classic]            Spawn a detached tmux session rooted at the worktree (needs --worktree)
         \\      --add-dir <dir>             Additional directory to allow tool access to (repeatable)
         \\      --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
@@ -4925,6 +5027,116 @@ test "cli-flags-08: -w sets worktree_requested with no name; --worktree=name set
         defer opts.deinit(allocator);
         try testing.expect(opts.worktree_requested);
         try testing.expectEqualStrings("feature-x", opts.worktree_name.?);
+    }
+}
+
+test "cli-flags-08: --worktree <name> takes the name from the next argument" {
+    const allocator = testing.allocator;
+    {
+        // The documented spelling: `claude --worktree feature-auth`. The name
+        // has to survive, because a `WorktreeCreate` hook reads it from the
+        // payload and places the worktree by it.
+        const argv = [_][]const u8{ "--print", "--worktree", "feature-auth", "--", "do the thing" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expectEqualStrings("feature-auth", opts.worktree_name.?);
+        try testing.expectEqualStrings("do the thing", opts.prompt.?);
+    }
+    {
+        // A following flag is not a name: the flag stays bare.
+        const argv = [_][]const u8{ "--worktree", "--tmux", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqualStrings("", opts.tmux_mode.?);
+    }
+    {
+        // Nor is a subcommand word, or `--worktree run "x"` would lose the
+        // subcommand to the optional value.
+        const argv = [_][]const u8{ "--worktree", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqual(CommandKind.run, opts.command);
+    }
+    {
+        // Nothing after the flag at all.
+        const argv = [_][]const u8{"--worktree"};
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+    }
+    {
+        // A nested branch name is still a name: `/` is a legal ref
+        // separator and `.zcode-worktrees/feature/login` is still inside
+        // the worktree root.
+        const argv = [_][]const u8{ "--print", "--worktree", "feature/login", "--", "go" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expectEqualStrings("feature/login", opts.worktree_name.?);
+        try testing.expectEqualStrings("go", opts.prompt.?);
+    }
+}
+
+test "cli-flags-08: a bare --worktree does not swallow a prompt-shaped positional" {
+    const allocator = testing.allocator;
+    {
+        // `zcode --worktree "fix the login bug"` has to run with an
+        // auto-named worktree and THAT prompt. Reading the token as the
+        // name loses the prompt entirely AND hands `git worktree add -b
+        // 'fix the login bug'` a name git's ref-format rules reject, so
+        // the run dies with GitCommandFailed instead of starting.
+        const argv = [_][]const u8{ "--print", "--worktree", "fix the login bug" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqualStrings("fix the login bug", opts.prompt.?);
+    }
+    {
+        // A traversal-shaped token is not a name either: the name is
+        // joined under `<repo>/.zcode-worktrees/`, so `..` would place
+        // the session's "isolated" checkout outside it.
+        const argv = [_][]const u8{ "--print", "--worktree", "../../somewhere" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqualStrings("../../somewhere", opts.prompt.?);
+    }
+    {
+        // Nor is an absolute path, nor a dot-leading one.
+        const argv = [_][]const u8{ "--print", "--worktree", "/etc", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqualStrings("/etc x", opts.prompt.?);
+    }
+}
+
+test "cli-flags-08: --worktree=<name> rejects a name that is not a safe path component" {
+    const allocator = testing.allocator;
+    // The explicit spelling says "this IS the name", so a name that
+    // cannot be one path-or-more below `<repo>/.zcode-worktrees/` is a
+    // usage error rather than a silently auto-generated worktree.
+    const bad = [_][]const u8{
+        "--worktree=../escape",
+        "--worktree=a/../../b",
+        "--worktree=/absolute",
+        "--worktree=.hidden",
+        "--worktree=sub/.hidden",
+        "--worktree=my feature",
+        "--worktree=trailing/",
+    };
+    for (bad) |flag| {
+        const argv = [_][]const u8{ flag, "--print", "x" };
+        try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
     }
 }
 

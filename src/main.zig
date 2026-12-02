@@ -1508,15 +1508,60 @@ pub fn main(init: std.process.Init) !void {
                 break :blk ".";
             }
         };
-        const wt_path = worktree_launch.resolveWorktreePath(allocator, base_cwd, opts.worktree_name) catch |err| {
-            try std_io.stderrWriter().print(
-                "error: --worktree: could not create/reuse a git worktree in {s} ({s}).\n  - --worktree requires the current directory to be inside a git repository.\n",
-                .{ base_cwd, @errorName(err) },
-            );
-            std.process.exit(2);
+        // `createWorktree` fires the documented `WorktreeCreate` hook first
+        // and only falls back to `git worktree add` when no hook is
+        // configured -- "Configuring a WorktreeCreate hook replaces that
+        // default git behavior". Every way the hook can fail to hand back a
+        // usable, separate checkout exits here instead of carrying on: "If
+        // the hook fails or produces no path, worktree creation fails with an
+        // error", and carrying on would mean running the session in the MAIN
+        // checkout while believing it isolated.
+        const wt = worktree_launch.createWorktree(allocator, base_cwd, opts.worktree_name) catch |err| {
+            const stderr = std_io.stderrWriter();
+            switch (err) {
+                error.HookFailed => try stderr.print(
+                    "error: --worktree: the WorktreeCreate hook failed, so no worktree was created.\n  - A WorktreeCreate hook replaces the default git worktree logic; any non-zero exit fails creation.\n",
+                    .{},
+                ),
+                error.HookPrintedNoPath => try stderr.print(
+                    "error: --worktree: the WorktreeCreate hook printed no worktree path.\n  - The hook must echo the created directory as the last non-empty line of stdout; send everything else to stderr.\n",
+                    .{},
+                ),
+                error.HookPathNotADirectory => try stderr.print(
+                    "error: --worktree: the path the WorktreeCreate hook returned is not a directory this session can enter.\n",
+                    .{},
+                ),
+                error.HookPathRefused => try stderr.print(
+                    "error: --worktree: refusing to use the path the WorktreeCreate hook returned as an isolation worktree.\n  - git resolves its working tree to the main checkout, so commands there would act on {s}.\n  - Have the hook create its directories outside any git repository.\n",
+                    .{base_cwd},
+                ),
+                // The parser rejects this spelling already; this is the floor
+                // for any other caller of `createWorktree`.
+                error.InvalidWorktreeName => try stderr.print(
+                    "error: --worktree: that name cannot be used as a worktree name.\n  - The worktree is created at <repo>/.zcode-worktrees/<name>, so the name must be a relative path below it: no leading '-', no absolute path, no '.'/'..' component, no whitespace.\n",
+                    .{},
+                ),
+                else => try stderr.print(
+                    "error: --worktree: could not create/reuse a git worktree in {s} ({s}).\n  - --worktree requires the current directory to be inside a git repository, or a WorktreeCreate hook.\n",
+                    .{ base_cwd, @errorName(err) },
+                ),
+            }
+            std.process.exit(if (err == error.NotAGitRepo or err == error.GitCommandFailed or err == error.InvalidWorktreeName) 2 else 1);
         };
+        // `main_checkout` is consumed by `worktree_isolation.install` (which
+        // copies into its own fixed storage) and never needed again.
+        defer allocator.free(wt.main_checkout);
+        const wt_path = wt.path;
         opts.cwd = wt_path;
         worktree_owned_cwd = wt_path;
+
+        // "A session becomes isolated when you start it with `--worktree` but
+        // not `--tmux`" -- with --tmux the worktree is just where the new
+        // tmux session is rooted, so the isolation checks do not arm.
+        if (opts.tmux_mode == null) {
+            @import("core/worktree_isolation.zig").install(wt.main_checkout);
+        }
+
         if (opts.tmux_mode) |mode| {
             const session_name = std.fs.path.basename(wt_path);
             worktree_launch.spawnTmux(allocator, wt_path, session_name);

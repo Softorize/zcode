@@ -172,6 +172,44 @@ pub fn toolListNamesTool(csv: []const u8, tool_name: []const u8) bool {
     return false;
 }
 
+/// Which surface wrote a rule, for the one decision that depends on it.
+///
+/// `Tool`, `Tool(content)` and `mcp__server__tool` are one grammar written in
+/// several places, and they must MATCH identically wherever they are written
+/// -- that is why they all go through `permission_rule_string.parse`. But the
+/// documented power the BARE spelling has ("To pre-approve paths outside
+/// [the working directories] too, write the bare name of each tool you want")
+/// is documented for a settings `permissions.allow` entry, and granting it to
+/// every surface that shares the grammar would widen configurations nobody
+/// rewrote:
+///
+///   * `.settings_file` -- a `permissions.*` array in a settings source
+///     (user, project, local, policy, `--settings`). The operator's own
+///     standing decision, and the only origin that widens.
+///   * `.cli_flag` -- `--allowedTools` / `--disallowedTools`. The docs
+///     describe these as pre-approving tools for the run; nothing says they
+///     move the filesystem boundary, and for a headless `zcode -p
+///     --allowedTools Write,Edit` workspace containment is the only guard
+///     left. Fails closed: pre-approval only.
+///   * `.per_turn_frontmatter` -- a slash command's or skill's
+///     `allowed-tools:` header. A per-turn grant from a file the model's own
+///     context can name, so it is both ephemeral and non-widening.
+///
+/// Adding an origin is the place to think about this again; defaulting a new
+/// surface to `.cli_flag` is the safe choice.
+pub const RuleOrigin = enum {
+    settings_file,
+    cli_flag,
+    per_turn_frontmatter,
+};
+
+/// The two bits of a rule that are not part of matching, named rather than
+/// passed as a pair of trailing bools.
+const RuleFlags = struct {
+    ephemeral: bool = false,
+    widens_outside_workspace: bool = false,
+};
+
 pub const Rule = struct {
     action: Action,
     scope: Scope,
@@ -195,6 +233,24 @@ pub const Rule = struct {
     /// process. `stripDangerous`'s comment makes the same point about why its
     /// own in-memory edits are not saved.
     ephemeral: bool = false,
+    /// True when this rule carries the one documented power the BARE tool
+    /// spelling has and the parenthesised one does not: pre-approving a file
+    /// tool OUTSIDE the working directories. Two things must hold --
+    ///
+    ///   * it was written as the bare tool name (`Write`, not `Write(*)` and
+    ///     not `Write(docs/**)`), which only `permission_rule_string.parse`
+    ///     can see, because the grammar collapses an empty and a `*` content
+    ///     to the same tool-wide rule for MATCHING; and
+    ///   * it came from a settings file's `permissions.*` array, not from
+    ///     `--allowedTools` or an `allowed-tools:` header. See `RuleOrigin`.
+    ///
+    /// Matching ignores it entirely. False for a rule that did not come
+    /// through the rule-string grammar at all (a `rules.tsv` row,
+    /// `/permissions add <tool> <content>`), since those carry a tool/content
+    /// pair with no spelling to read -- which fails closed: no widening.
+    ///
+    /// Read only by `Store.widensToolOutsideWorkspace`.
+    widens_outside_workspace: bool = false,
 
     pub fn deinit(self: *Rule, allocator: std.mem.Allocator) void {
         self.scope.deinit(allocator);
@@ -393,7 +449,7 @@ pub const Store = struct {
                     // Tolerate malformed (non-string) entries: skip, do not fail.
                     else => continue,
                 };
-                self.addSettingsRule(entry.action, scope, rule_str, path, label, false) catch continue;
+                self.addSettingsRule(entry.action, scope, rule_str, path, label, .settings_file) catch continue;
             }
         }
     }
@@ -409,7 +465,7 @@ pub const Store = struct {
         rule_str: []const u8,
         source_path: []const u8,
         source_label: []const u8,
-        ephemeral: bool,
+        origin: RuleOrigin,
     ) !void {
         const trimmed = std.mem.trim(u8, rule_str, " \t\r\n");
         if (trimmed.len == 0) return error.InvalidPermissionRule;
@@ -418,7 +474,9 @@ pub const Store = struct {
         // tool id has no `Tool(content)` shape, so it bypasses the grammar.
         if (std.mem.startsWith(u8, trimmed, "mcp__")) {
             noteDeadRule(action, trimmed, "", trimmed, source_label);
-            try self.addRuleFlagged(action, scope, trimmed, "", source_path, 0, source_label, ephemeral);
+            try self.addRuleFlagged(action, scope, trimmed, "", source_path, 0, source_label, .{
+                .ephemeral = origin == .per_turn_frontmatter,
+            });
             return;
         }
 
@@ -440,7 +498,14 @@ pub const Store = struct {
             source_path,
             0,
             source_label,
-            ephemeral,
+            .{
+                .ephemeral = origin == .per_turn_frontmatter,
+                // The documented outside-the-working-directories grant is a
+                // property of a settings `permissions.allow` ENTRY, not of
+                // the rule-string grammar that several surfaces share. See
+                // `RuleOrigin`.
+                .widens_outside_workspace = value.bare_name and origin == .settings_file,
+            },
         );
     }
 
@@ -453,6 +518,10 @@ pub const Store = struct {
     /// exactly the same spelling (`Bash(touch:*)`), and a grant from there has
     /// to be parsed by the same grammar or it means something different from
     /// the identical line in a settings file.
+    ///
+    /// This is the `.cli_flag` origin: it pre-approves the call and nothing
+    /// more. A grant that is also meant to reach outside the working
+    /// directories goes through `addSettingsFileRuleString`.
     pub fn addRuleString(
         self: *Store,
         action: Action,
@@ -461,7 +530,25 @@ pub const Store = struct {
         source_path: []const u8,
         source_label: []const u8,
     ) !void {
-        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, false);
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .cli_flag);
+    }
+
+    /// `addRuleString` for an entry that really came out of a settings file's
+    /// `permissions.allow`/`deny`/`ask` array -- the one surface where the
+    /// bare tool spelling carries the documented
+    /// outside-the-working-directories grant (`widensToolOutsideWorkspace`).
+    ///
+    /// `loadSourceRules` is the production caller; it is public so a test can
+    /// build the same rule without a settings file on disk.
+    pub fn addSettingsFileRuleString(
+        self: *Store,
+        action: Action,
+        scope: ScopeSpec,
+        rule_str: []const u8,
+        source_path: []const u8,
+        source_label: []const u8,
+    ) !void {
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .settings_file);
     }
 
     /// `addRuleString` for a grant that must not outlive this process: the rule
@@ -477,7 +564,7 @@ pub const Store = struct {
         source_path: []const u8,
         source_label: []const u8,
     ) !void {
-        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, true);
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .per_turn_frontmatter);
     }
 
     /// How many ephemeral rules the store currently holds. Taken as a mark
@@ -554,7 +641,9 @@ pub const Store = struct {
                 // tolerance `loadSourceRules` gives a malformed settings.json
                 // entry. The flag parser in cli/args.zig has already reported
                 // anything it can detect syntactically.
-                self.addSettingsRule(list.action, .global, entry, "", list.label, false) catch continue;
+                // `.cli_flag`: these flags pre-approve the call, they do not
+                // move the filesystem boundary. See `RuleOrigin`.
+                self.addSettingsRule(list.action, .global, entry, "", list.label, .cli_flag) catch continue;
             }
         }
     }
@@ -630,7 +719,7 @@ pub const Store = struct {
         source_line: usize,
         source_label: []const u8,
     ) !void {
-        return self.addRuleFlagged(action, scope, tool, args_contains, source_path, source_line, source_label, false);
+        return self.addRuleFlagged(action, scope, tool, args_contains, source_path, source_line, source_label, .{});
     }
 
     fn addRuleFlagged(
@@ -642,7 +731,7 @@ pub const Store = struct {
         source_path: []const u8,
         source_line: usize,
         source_label: []const u8,
-        ephemeral: bool,
+        flags: RuleFlags,
     ) !void {
         try validateField("tool", tool, false);
         try validateField("args_contains", args_contains, true);
@@ -685,7 +774,8 @@ pub const Store = struct {
             .source_path = try self.allocator.dupe(u8, source_path),
             .source_line = source_line,
             .source_label = try self.allocator.dupe(u8, source_label),
-            .ephemeral = ephemeral,
+            .ephemeral = flags.ephemeral,
+            .widens_outside_workspace = flags.widens_outside_workspace,
         };
         errdefer rule.deinit(self.allocator);
         try self.rules.append(rule);
@@ -877,6 +967,46 @@ pub const Store = struct {
             }
         }
         return null;
+    }
+
+    /// True when a settings `permissions.allow` entry in scope for `cwd`
+    /// names `tool` BARE -- the tool name with no parenthesised content at
+    /// all -- and so pre-approves it outside the working directories.
+    ///
+    /// Docs (permissions, "Allow a file tool outside the working
+    /// directories"): "With an `Edit(*)`, `Write(*)`, or `NotebookEdit(*)`
+    /// allow rule, you pre-approve the tool only in the working directories.
+    /// To pre-approve paths outside them too, write the bare name of each
+    /// tool you want, such as `Edit` or `Read`." So the two spellings are NOT
+    /// interchangeable, and this is the predicate that tells them apart --
+    /// via `Rule.widens_outside_workspace`, because `args_contains` cannot:
+    /// the rule-string grammar collapses an empty and a `*` content to the
+    /// same tool-wide rule (`permission_rule_string.parse`), which is right
+    /// for matching and loses exactly the distinction this grant turns on.
+    ///
+    /// Deliberately NOT `decide`: `decide` answers "is this call permitted",
+    /// which both spellings answer yes to. This answers the narrower "did the
+    /// operator write the form that carries the outside-the-workspace grant",
+    /// which is a question about the rule's TEXT and about where it was
+    /// written -- `--allowedTools Write` and `allowed-tools: Write` share the
+    /// grammar but not the grant. See `RuleOrigin`.
+    ///
+    /// "the bare name of each tool you want" is per tool, so the match is on
+    /// the canonical tool name only -- no family substitution (a bare `Edit`
+    /// does not widen `Write`; `ruleToolCovers` already restricts that
+    /// substitution to rules that carry content) and no glob, so a blanket
+    /// `allow: ["*"]` cannot grant it either.
+    pub fn widensToolOutsideWorkspace(self: *const Store, cwd: []const u8, tool: []const u8) bool {
+        const call_tool = tool_name_map.canonicalCallName(tool);
+        for (self.rules.items) |*rule| {
+            if (rule.action != .allow) continue;
+            if (!rule.widens_outside_workspace) continue;
+            if (rule.args_contains.len != 0) continue;
+            if (!std.mem.eql(u8, rule.tool, call_tool)) continue;
+            if (!scopeMatches(rule.scope, cwd)) continue;
+            return true;
+        }
+        return false;
     }
 
     /// Skill-tool permission decision (skills-02). Mirrors `decide`'s
@@ -1187,6 +1317,41 @@ fn disableBypassValue(doc: std.json.Value) bool {
         .bool => |b| b,
         else => false,
     };
+}
+
+/// `permissions.blockWritesOutsideWorkingDirectories` from ANY settings
+/// scope: managed policy, `--settings`, user, project or local.
+///
+/// Documented (permissions, "Block file-tool reads and writes outside the
+/// working directories"): with the key `true`, "the `Write`, `Edit`, and
+/// `NotebookEdit` tools refuse writes there" -- "in every permission mode,
+/// including `bypassPermissions`". It is the key that takes the bare-name
+/// allow grant back, which is exactly what the docs' own warning beside that
+/// grant says to use: "Don't rely on a file-tool `(*)` allow rule to keep the
+/// tool in the working directories ... Instead, block file-tool reads and
+/// writes outside the working directories."
+///
+/// Union across scopes, not last-wins: the key only ever RESTRICTS, so a
+/// scope that sets it cannot be undone by a scope that leaves it out. A
+/// malformed or unreadable source contributes nothing rather than failing the
+/// read.
+pub fn blockWritesOutsideWorkingDirectories(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    flag_path: ?[]const u8,
+) bool {
+    for (settings_sources.sourceOrder()) |source| {
+        var parsed = (settings_sources.readSource(allocator, cwd, source, flag_path) catch null) orelse continue;
+        defer parsed.deinit();
+        const perms = settings_sources.getObject(parsed.value, "permissions") orelse continue;
+        const value = perms.object.get("blockWritesOutsideWorkingDirectories") orelse continue;
+        switch (value) {
+            .bool => |b| if (b) return true,
+            .string => |s| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, s, " \t"), "true")) return true,
+            else => {},
+        }
+    }
+    return false;
 }
 
 /// config-layout-13: read `permissions.additionalDirectories` across every
@@ -4662,4 +4827,120 @@ test "bench-r2: disableBypassPermissionsMode is honoured from the ordinary setti
         .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}",
     });
     try testing.expect(bypassPermissionsDisabledInSettings(alloc, cwd, null));
+}
+
+test "widensToolOutsideWorkspace tells a settings bare tool name apart from Tool(*)" {
+    const allocator = testing.allocator;
+
+    {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        try store.addSettingsFileRuleString(.allow, .global, "Write", "", "user");
+        // Both spellings mean "every call" to the matcher...
+        try testing.expectEqual(Action.allow, store.decide("/repo", "Write", "file_path=/x").?.action);
+        // ...but only the bare one carries the outside-the-workspace grant.
+        try testing.expect(store.widensToolOutsideWorkspace("/repo", "Write"));
+    }
+
+    {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        try store.addSettingsFileRuleString(.allow, .global, "Write(*)", "", "user");
+        try testing.expectEqual(Action.allow, store.decide("/repo", "Write", "file_path=/x").?.action);
+        try testing.expect(!store.widensToolOutsideWorkspace("/repo", "Write"));
+    }
+
+    {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        try store.addSettingsFileRuleString(.allow, .global, "Write(docs/**)", "", "user");
+        try testing.expect(!store.widensToolOutsideWorkspace("/repo", "Write"));
+    }
+}
+
+test "widensToolOutsideWorkspace is per tool, and a blanket or non-allow rule does not grant it" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    // "write the bare name of each tool you want" -- no family substitution.
+    try store.addSettingsFileRuleString(.allow, .global, "Edit", "", "user");
+    try testing.expect(store.widensToolOutsideWorkspace("/repo", "Edit"));
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo", "Write"));
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo", "NotebookEdit"));
+
+    // A blanket tool glob is not the bare name of a tool. (It may be
+    // rejected outright as a dead allow rule, which is also fine here.)
+    store.addSettingsFileRuleString(.allow, .global, "*", "", "user") catch {};
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo", "Write"));
+
+    // Only `allow` grants it.
+    try store.addSettingsFileRuleString(.deny, .global, "NotebookEdit", "", "user");
+    try store.addSettingsFileRuleString(.ask, .global, "MultiEdit", "", "user");
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo", "NotebookEdit"));
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo", "MultiEdit"));
+}
+
+test "widensToolOutsideWorkspace honours the rule's workspace scope" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    try store.addSettingsFileRuleString(.allow, .{ .workspace = "/repo-a" }, "Write", "", "project");
+    try testing.expect(store.widensToolOutsideWorkspace("/repo-a", "Write"));
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo-b", "Write"));
+}
+
+test "a rule added as a tool/content pair is not read as the bare spelling" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    // `rules.tsv` rows and `/permissions add <tool> <content>` carry no
+    // spelling to read, so they fail closed: no widening. (A `Write(*)` rule
+    // flushed to rules.tsv and reloaded must not come back as the wider
+    // bare form.)
+    try store.addRule(.allow, .global, "Write", "", "", 0, "user");
+    try testing.expectEqual(Action.allow, store.decide("/repo", "Write", "file_path=/x").?.action);
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo", "Write"));
+}
+
+test "--allowedTools Write pre-approves the tool without widening it outside the workspace" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    // The documented grant is a property of a settings `permissions.allow`
+    // entry ("write the bare name of each tool you want"). `--allowedTools`
+    // shares the rule-string grammar but is a different surface, and a
+    // headless `zcode -p --allowedTools Write,Edit` must not quietly lose
+    // workspace containment -- the one guard that invocation has left. So
+    // the flag pre-approves the call and nothing more.
+    try store.loadFromCliToolFlags("Write,Edit", "");
+    try testing.expectEqual(Action.allow, store.decide("/repo", "Write", "file_path=/x").?.action);
+    try testing.expectEqual(Action.allow, store.decide("/repo", "Edit", "file_path=/x").?.action);
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo", "Write"));
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo", "Edit"));
+}
+
+test "a slash command's allowed-tools frontmatter does not widen a file tool outside the workspace" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    // Same reasoning: `allowed-tools: Write` in a command or skill header is
+    // a per-turn grant from a file the model's own context can name, not an
+    // operator's settings decision, so it stops at pre-approval.
+    try store.addEphemeralRuleString(.allow, .global, "Write", "", "command");
+    try testing.expectEqual(Action.allow, store.decide("/repo", "Write", "file_path=/x").?.action);
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo", "Write"));
+}
+
+test "a settings permissions.allow bare entry is the one spelling that widens" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    try store.addSettingsFileRuleString(.allow, .global, "Write", "settings.json", "user");
+    try testing.expect(store.widensToolOutsideWorkspace("/repo", "Write"));
 }

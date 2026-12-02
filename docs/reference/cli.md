@@ -93,7 +93,8 @@ Flags:
       --allow-dangerously-skip-permissions  Permit (but do not itself enable) bypassing permission checks
       --sandbox <profile>         read-only | workspace-write | no-network | danger-full-access
       --cwd <path>
-  -w, --worktree[=name]           Create (or reuse) a git worktree for this session
+  -w, --worktree [name]           Create (or reuse) an isolated worktree for this session
+                                  (a WorktreeCreate hook replaces the default git logic)
       --tmux[=classic]            Spawn a detached tmux session rooted at the worktree (needs --worktree)
       --add-dir <dir>             Additional directory to allow tool access to (repeatable)
       --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
