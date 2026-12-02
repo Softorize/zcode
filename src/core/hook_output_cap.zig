@@ -172,7 +172,31 @@ fn spill(allocator: std.mem.Allocator, site: Site, text: []const u8) ?[]u8 {
     const path = std.fs.path.join(allocator, &.{ site.dir, name }) catch return null;
     var ok = false;
     defer if (!ok) allocator.free(path);
-    std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = path, .data = text }) catch return null;
+    // 0o600 at creation, not the default 0o666 & ~umask (0o644 on a
+    // umask-022 host): this file is verbatim hook stdout/stderr, so it is
+    // exactly where a leaked token, an env dump or conversation text ends up.
+    // It also lands in the session directory, whose own mode is
+    // createDirPath's default, so the file mode is the only guard. Same
+    // discipline as the hook's stdin payload in core/hooks.zig and the session
+    // sidecars written into this very directory. Set at creation rather than
+    // chmod-after so the content is never briefly world-readable.
+    //
+    // `exclusive` because `permissions` is only applied when the call actually
+    // creates the file: reusing a path that already exists would silently keep
+    // that file's wider mode (and follow it, were it a symlink). The filename
+    // carries a nanosecond stamp and an atomic sequence number, so an existing
+    // path is not a collision we need to tolerate -- it is a planted one we
+    // should refuse. Refusing costs nothing: the caller already treats a null
+    // here as "could not save", and still caps the text.
+    {
+        const file = std.Io.Dir.cwd().createFile(rt.io, path, .{
+            .truncate = true,
+            .exclusive = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        }) catch return null;
+        defer file.close(rt.io);
+        file.writeStreamingAll(rt.io, text) catch return null;
+    }
     ok = true;
     return path;
 }
@@ -240,6 +264,43 @@ test "an over-cap string is spilled to the session directory and replaced by pat
     defer allocator.free(saved);
     try testing.expectEqual(body.len, saved.len);
     try testing.expect(std.mem.endsWith(u8, saved, "TAIL"));
+}
+
+test "the spill file is owner-only, like every other file zcode writes into the session directory" {
+    // The spill file holds raw hook stdout/stderr/additionalContext, which is
+    // the content most likely to carry tokens, env dumps or conversation text.
+    // It lands in the session directory next to the 0o600 session sidecars, and
+    // the directory itself is created with createDirPath's default mode, so the
+    // file's own mode is the only thing protecting it. Left to the default
+    // (0o666 & ~umask, i.e. 0o644 on any umask-022 host) it would be
+    // world-readable.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(dir);
+
+    var store: Store = .{};
+    defer store.deinit(allocator);
+
+    const body = try allocator.alloc(u8, 12_000);
+    defer allocator.free(body);
+    @memset(body, 's');
+
+    const out = apply(allocator, &store, .{ .dir = dir, .event_name = "SessionStart", .label = "additionalContext" }, body);
+
+    const marker = "saved at ";
+    const start = std.mem.indexOf(u8, out, marker).? + marker.len;
+    const end = std.mem.indexOfPos(u8, out, start, ".txt").? + ".txt".len;
+    const path = out[start..end];
+
+    const st = try std.Io.Dir.cwd().statFile(rt.io, path, .{});
+    const mode = st.permissions.toMode() & 0o777;
+    // The security property: no group or other access whatsoever. umask can
+    // only clear bits, never set them, so this holds on every host.
+    try testing.expectEqual(@as(std.posix.mode_t, 0), mode & 0o077);
+    // And the repo convention for this class of file, exactly.
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), mode);
 }
 
 test "PreCompact-style truncation keeps the head and appends a marker" {
