@@ -150,6 +150,16 @@ pub const read_only_tool_names = [_][]const u8{
     "mcp_complete",       "EnterPlanMode",     "ExitPlanMode",
     "enter_plan_mode",    "exit_plan_mode",    "Skill",
     "skill",              "Command",           "command",
+    // bench-r8 advertised-tool-schema-weight: ToolSearch loads a deferred
+    // tool's SCHEMA and nothing else -- it changes no state at all, so it is
+    // read-only by the standard the note above sets. It had to be added
+    // because `filterReadOnlySchemas` is what plan/review mode advertises
+    // from: without it, a planning turn shipped no ToolSearch, and so the
+    // whole deferred half of the tool set was unreachable from plan mode no
+    // matter what the deferred-tool advisory named. That was already wrong
+    // for LSP/NotebookEdit/TaskOutput; demoting EnterPlanMode into the
+    // deferred set is what made it load-bearing.
+    "ToolSearch",         "tool_search",
 };
 
 pub fn isReadOnlyTool(name: []const u8) bool {
@@ -6516,6 +6526,48 @@ test "isGitTool recognizes git tools (for non-git workspace filtering)" {
     try testing.expect(!isGitTool("Read"));
     try testing.expect(!isGitTool("Bash"));
     try testing.expect(!isGitTool("WebFetch"));
+}
+
+test "bench-r8: plan mode still advertises ToolSearch, so deferred tools stay reachable" {
+    // `filterReadOnlySchemas` is what a planning or review turn advertises
+    // from. ToolSearch was not in `read_only_tool_names`, so a planning turn
+    // shipped no ToolSearch at all and the entire deferred half of the tool
+    // set was unreachable from plan mode however loudly the deferred-tool
+    // advisory named it. Demoting EnterPlanMode into the deferred set makes
+    // that gap load-bearing.
+    //
+    // It is also why `AskUserQuestion` could not be demoted with it: the
+    // plan-mode prompt tells the model to ask one concrete question via that
+    // tool, and a planning turn's advertised set comes from
+    // `collectSchemas` -> `filterReadOnlySchemas`, where the first step has
+    // already dropped every deferred name before the second one runs. Being
+    // read-only here does not put a deferred tool back in a planning turn's
+    // request.
+    try testing.expect(isReadOnlyTool("ToolSearch"));
+    var schemas = [_]types.ToolSchema{
+        .{ .name = "ToolSearch", .description = "d", .json_schema = "{}" },
+        .{ .name = "Read", .description = "d", .json_schema = "{}" },
+        .{ .name = "Write", .description = "d", .json_schema = "{}" },
+    };
+    const filtered = try filterReadOnlySchemas(testing.allocator, &schemas);
+    defer {
+        for (filtered) |s| {
+            testing.allocator.free(s.name);
+            testing.allocator.free(s.description);
+            testing.allocator.free(s.json_schema);
+            if (s.usage_hint.len > 0) testing.allocator.free(s.usage_hint);
+        }
+        testing.allocator.free(filtered);
+    }
+    var saw_tool_search = false;
+    var saw_write = false;
+    for (filtered) |s| {
+        if (std.mem.eql(u8, s.name, "ToolSearch")) saw_tool_search = true;
+        if (std.mem.eql(u8, s.name, "Write")) saw_write = true;
+    }
+    try testing.expect(saw_tool_search);
+    // And it is still a real filter: Write does not survive plan mode.
+    try testing.expect(!saw_write);
 }
 
 test "isWebResearchTool recognizes only web tools" {
