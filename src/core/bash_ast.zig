@@ -608,9 +608,19 @@ pub const PieceIterator = struct {
             s.i = start + op;
             return .{ .kind = .separator, .text = s.input[start..s.i] };
         }
-        if (redirectOperatorLen(s.input, start)) |len| {
-            s.i = start + len;
-            return .{ .kind = .redirect, .text = s.input[start..s.i] };
+        // `<(`, `>(` and `=(` open a PROCESS SUBSTITUTION, which is a word --
+        // the shell hands the command inside it to the caller as a
+        // `/dev/fd/N` pipe -- not a redirection. This has to be decided
+        // BEFORE `redirectOperatorLen`, which would otherwise split
+        // `diff <(cat secret.txt) x` into a bare `<` redirect plus a word
+        // `(cat secret.txt)`: a target that looks like a file literally named
+        // `(cat secret.txt)`, matching no rule, with the real command --
+        // and the real file it reads -- hidden inside it.
+        if (!opensProcessSubstitution(s.input, start)) {
+            if (redirectOperatorLen(s.input, start)) |len| {
+                s.i = start + len;
+                return .{ .kind = .redirect, .text = s.input[start..s.i] };
+            }
         }
 
         // A word runs to the next whitespace, separator or redirection at top
@@ -650,6 +660,176 @@ pub fn pieces(command: []const u8) PieceIterator {
         return .{ .scanner = .{ .input = "", .overflow = true } };
     }
     return .{ .scanner = Scanner.init(command) };
+}
+
+/// Does a `<(`, `>(` or `=(` process substitution open at `idx`?
+fn opensProcessSubstitution(input: []const u8, idx: usize) bool {
+    if (idx + 1 >= input.len) return false;
+    const c = input[idx];
+    return (c == '<' or c == '>' or c == '=') and input[idx + 1] == '(';
+}
+
+/// Index of the `)` that closes a bracketed construct whose BODY starts at
+/// `body_start` (just past the `$(` / `<(` / `(` token), or null when the
+/// construct is never closed. Quote- and nesting-aware, on the same
+/// `Scanner` as every other structural answer here.
+fn closingParen(input: []const u8, body_start: usize) ?usize {
+    var s = Scanner.init(input);
+    s.i = body_start;
+    // The construct itself is already open. Recording it as a command
+    // substitution (rather than a command group) keeps a stray `}` in the
+    // body ordinary text, which is what `tryCloseBracket` wants.
+    s.depth = 1;
+    s.stack[0] = .command_subst;
+    while (s.i < s.input.len) {
+        if (s.stepQuoteState()) continue;
+        if (s.tryOpenBracket()) |_| continue;
+        const at = s.i;
+        if (s.tryCloseBracket()) {
+            if (s.depth == 0 and s.input[at] == ')') return at;
+            continue;
+        }
+        s.i += 1;
+    }
+    return null;
+}
+
+/// A nested command hidden inside one word.
+///
+/// `PieceIterator` consumes a bracketed construct WHOLE, which is right for
+/// tokenizing (`echo $(date)` is two words) and leaves the command inside it
+/// unexamined. For a check that has to know every file a command touches,
+/// that is a hole a one-token rewrite walks through: `cat secret.txt` becomes
+/// `echo $(cat secret.txt)` and the file name is no longer any word of the
+/// outer command. So a caller that needs the whole truth iterates a word's
+/// substitutions and analyses each body as a command of its own.
+pub const Substitution = struct {
+    pub const Kind = enum {
+        /// `$( ... )` command substitution.
+        command_subst,
+        /// `` ` ... ` `` command substitution.
+        backtick,
+        /// `<( ... )`, `>( ... )`, zsh `=( ... )` process substitution.
+        process_subst,
+        /// A plain `( ... )` subshell that sits inside a word, as in
+        /// `(cat f)` or `$( (cat f) )`.
+        subshell,
+    };
+    kind: Kind,
+    /// The command text between the opening and closing tokens: a slice of
+    /// the word handed to `substitutions`.
+    body: []const u8,
+};
+
+/// Forward iterator over the substitutions in ONE word. Allocation-free.
+///
+/// Nested spans are not reported twice: a span is returned whole and the
+/// scan resumes after it, so `$(cat $(f))` yields one body (`cat $(f)`) and
+/// the inner `$(f)` is found by iterating THAT body's words.
+pub const SubstitutionIterator = struct {
+    input: []const u8,
+    i: usize = 0,
+    escaped: bool = false,
+    in_single: bool = false,
+    in_double: bool = false,
+    unterminated: bool = false,
+
+    pub fn next(self: *SubstitutionIterator) ?Substitution {
+        const input = self.input;
+        while (self.i < input.len) {
+            const c = input[self.i];
+            if (self.escaped) {
+                self.escaped = false;
+                self.i += 1;
+                continue;
+            }
+            if (c == '\\' and !self.in_single) {
+                self.escaped = true;
+                self.i += 1;
+                continue;
+            }
+            if (self.in_single) {
+                if (c == '\'') self.in_single = false;
+                self.i += 1;
+                continue;
+            }
+            // `$'...'`: ANSI-C quoting expands nothing.
+            if (c == '$' and !self.in_double and
+                self.i + 1 < input.len and input[self.i + 1] == '\'')
+            {
+                self.in_single = true;
+                self.i += 2;
+                continue;
+            }
+            if (c == '\'' and !self.in_double) {
+                self.in_single = true;
+                self.i += 1;
+                continue;
+            }
+            if (c == '"') {
+                self.in_double = !self.in_double;
+                self.i += 1;
+                continue;
+            }
+            // A backtick substitution runs inside double quotes too, which
+            // is exactly how `echo "`cat secret.txt`"` hides a file.
+            if (c == '`') {
+                const body_start = self.i + 1;
+                var j = body_start;
+                while (j < input.len) : (j += 1) {
+                    if (input[j] == '\\') {
+                        j += 1;
+                        continue;
+                    }
+                    if (input[j] == '`') break;
+                }
+                if (j >= input.len) {
+                    self.unterminated = true;
+                    self.i = input.len;
+                    return null;
+                }
+                self.i = j + 1;
+                return .{ .kind = .backtick, .body = input[body_start..j] };
+            }
+            const kind: ?Substitution.Kind = blk: {
+                if (self.i + 1 >= input.len) break :blk null;
+                const n = input[self.i + 1];
+                // `$(` substitutes inside double quotes; `${` is a parameter
+                // expansion and runs no command, so it is stepped over (a
+                // `$(...)` nested in one, as in `${x:-$(cat f)}`, is still
+                // reached by the ordinary scan).
+                if (c == '$' and n == '(') break :blk .command_subst;
+                if (self.in_double) break :blk null;
+                if (opensProcessSubstitution(input, self.i)) break :blk .process_subst;
+                if (c == '(') break :blk .subshell;
+                break :blk null;
+            };
+            if (kind) |k| {
+                const body_start = self.i + (if (k == .subshell) @as(usize, 1) else 2);
+                const close = closingParen(input, body_start) orelse {
+                    self.unterminated = true;
+                    self.i = input.len;
+                    return null;
+                };
+                self.i = close + 1;
+                return .{ .kind = k, .body = input[body_start..close] };
+            }
+            self.i += 1;
+        }
+        return null;
+    }
+
+    /// Fail-closed sentinel: a substitution opened and never closed, so the
+    /// spans reported are not the whole truth about this word.
+    pub fn aborted(self: *const SubstitutionIterator) bool {
+        return self.unterminated;
+    }
+};
+
+/// Iterate the substitutions inside one `word` (as `PieceIterator` hands it
+/// over, quotes and all).
+pub fn substitutions(word: []const u8) SubstitutionIterator {
+    return .{ .input = word };
 }
 
 /// Full analysis. Allocates `Analysis`; caller must `deinit`.
@@ -1218,4 +1398,78 @@ test "pieces: a comment runs to end of line and a newline is a separator" {
 
 test "pieces: an unbalanced quote reports aborted" {
     try expectPieces("w:echo w:'oops > out ABORTED", "echo 'oops > out");
+}
+
+test "bench-r9-r2: a process substitution is one word, not a redirect" {
+    // `<(cmd)` hands the caller a `/dev/fd/N` pipe; nothing is redirected.
+    // Read as a bare `<` plus a word, the target looks like a file literally
+    // named `(cat secret.txt)` -- a path no rule matches, with the real
+    // command and the real file hidden inside it.
+    try expectPieces("w:diff w:<(cat secret.txt) w:<(cat x) ", "diff <(cat secret.txt) <(cat x)");
+    try expectPieces("w:tee w:>(wc -l) ", "tee >(wc -l)");
+    // A real redirect right next to one is still a redirect.
+    try expectPieces("w:echo w:x r:> w:>(tee f) ", "echo x > >(tee f)");
+    try expectPieces("w:wc w:-c r:< w:in ", "wc -c < in");
+}
+
+fn describeSubstitutions(allocator: Allocator, word: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var it = substitutions(word);
+    while (it.next()) |sub| {
+        try out.appendSlice(allocator, switch (sub.kind) {
+            .command_subst => "$(",
+            .backtick => "`",
+            .process_subst => "<(",
+            .subshell => "(",
+        });
+        try out.appendSlice(allocator, sub.body);
+        try out.appendSlice(allocator, if (sub.kind == .backtick) "` " else ") ");
+    }
+    if (it.aborted()) try out.appendSlice(allocator, "ABORTED");
+    return out.toOwnedSlice(allocator);
+}
+
+fn expectSubstitutions(expected: []const u8, word: []const u8) !void {
+    const got = try describeSubstitutions(testing.allocator, word);
+    defer testing.allocator.free(got);
+    testing.expectEqualStrings(expected, got) catch |err| {
+        std.debug.print("word: {s}\n", .{word});
+        return err;
+    };
+}
+
+test "bench-r9-r2: substitutions finds the commands hidden inside one word" {
+    try expectSubstitutions("$(cat f) ", "$(cat f)");
+    try expectSubstitutions("`cat f` ", "`cat f`");
+    try expectSubstitutions("<(cat f) ", "<(cat f)");
+    try expectSubstitutions("(cat f) ", "(cat f)");
+    // Double quotes do not suppress `$(` or a backtick, which is exactly how
+    // `echo "$(cat secret.txt)"` hides a file.
+    try expectSubstitutions("$(cat f) ", "\"$(cat f)\"");
+    try expectSubstitutions("`cat f` ", "\"`cat f`\"");
+    // Several in one word, and a nested one reported once (as part of the
+    // outer body, to be found by walking that body's own words).
+    try expectSubstitutions("$(cat a) $(cat b) ", "$(cat a)$(cat b)");
+    try expectSubstitutions("$(cat $(f)) ", "$(cat $(f))");
+    // `${...}` runs no command, but a substitution inside one still does.
+    try expectSubstitutions("", "${HOME}");
+    try expectSubstitutions("$(cat f) ", "${x:-$(cat f)}");
+    // Single quotes and an escape suppress everything.
+    try expectSubstitutions("", "'$(cat f)'");
+    try expectSubstitutions("", "'`cat f`'");
+    try expectSubstitutions("", "$'$(cat f)'");
+    // `\$` is a literal `$`, so no COMMAND substitution -- but the bare `(`
+    // that follows is still read as a subshell, which is the fail-closed
+    // direction (bash itself rejects this word outright).
+    try expectSubstitutions("(cat f) ", "\\$(cat f)");
+    // Nothing to find.
+    try expectSubstitutions("", "secret.txt");
+    try expectSubstitutions("", "$HOME/f");
+}
+
+test "bench-r9-r2: an unclosed substitution reports aborted" {
+    try expectSubstitutions("ABORTED", "$(cat f");
+    try expectSubstitutions("ABORTED", "`cat f");
+    try expectSubstitutions("ABORTED", "<(cat f");
 }

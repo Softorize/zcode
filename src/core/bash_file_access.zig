@@ -22,6 +22,14 @@
 //!     `tail`, `sed`, ... -- `FileCommand` lists them and says why each
 //!     spelling's operands mean what they mean).
 //!
+//! and it does that for the command INSIDE every substitution too, however
+//! deeply nested: `$( ... )`, `` ` ... ` ``, `<( ... )` / `>( ... )` and a
+//! `( ... )` subshell that sits inside a word. A substitution is one word to
+//! the tokenizer, so without the recursion in `Walk.nested` the whole scan
+//! would be a one-token rewrite away from finding nothing at all --
+//! `cat secret.txt` spelled `echo $(cat secret.txt)` names no file in any
+//! word of the outer command.
+//!
 //! FAIL-CLOSED is the whole contract. An operand whose path the shell will
 //! only know at run time -- an expansion (`$f`, `` `f` ``), a glob, a leading
 //! `~`, a relative path after a `cd` in the same command -- is reported with
@@ -110,6 +118,11 @@ pub const Result = struct {
     }
 };
 
+/// How deep a nest of substitutions (`$( $( ... ) )`) is still walked.
+/// Beyond it the scan stops descending and reports `aborted`, so a command
+/// built to exhaust the recursion escalates instead of hiding its files.
+const MAX_SUBSTITUTION_DEPTH: usize = 8;
+
 /// Collect every file `command` names. Caller `deinit`s the result.
 pub fn collect(allocator: Allocator, command: []const u8) !Result {
     var operands: std.ArrayList(Operand) = .empty;
@@ -120,14 +133,45 @@ pub fn collect(allocator: Allocator, command: []const u8) !Result {
         operands.deinit(allocator);
     }
 
-    var walk = Walk{ .allocator = allocator, .operands = &operands };
-    var it = bash_ast.pieces(command);
-    while (it.next()) |piece| try walk.step(piece);
+    var aborted = false;
+    try walkCommand(allocator, &operands, command, false, 0, &aborted);
 
     return .{
         .operands = try operands.toOwnedSlice(allocator),
-        .aborted = it.aborted(),
+        .aborted = aborted,
     };
+}
+
+/// Walk one command's pieces, appending its file operands to `operands`.
+///
+/// Called once for the command itself and again for the body of every
+/// substitution inside any of its words, which is what keeps
+/// `echo $(cat secret.txt)` from naming no files at all. `saw_cd` is
+/// inherited DOWNWARD only: a `cd` before the substitution moves the
+/// subshell's working directory too, while a `cd` inside the subshell dies
+/// with it.
+///
+/// The error set is spelled out rather than inferred because `Walk.nested`
+/// calls back into this function and an inferred set would be a dependency
+/// loop.
+fn walkCommand(
+    allocator: Allocator,
+    operands: *std.ArrayList(Operand),
+    command: []const u8,
+    saw_cd: bool,
+    depth: usize,
+    aborted: *bool,
+) Allocator.Error!void {
+    var walk = Walk{
+        .allocator = allocator,
+        .operands = operands,
+        .saw_cd = saw_cd,
+        .depth = depth,
+        .aborted = aborted,
+    };
+    var it = bash_ast.pieces(command);
+    while (it.next()) |piece| try walk.step(piece);
+    if (it.aborted()) aborted.* = true;
 }
 
 /// How a recognised command's non-flag operands relate to files.
@@ -236,6 +280,13 @@ const Walk = struct {
     /// a `-i` that follows them can still upgrade them to writes.
     command_first_operand: usize = 0,
 
+    /// How many substitutions deep this walk already is, against
+    /// `MAX_SUBSTITUTION_DEPTH`.
+    depth: usize = 0,
+    /// Shared with every nested walk: set when a word's substitutions could
+    /// not be read to the end, or the nesting limit cut the descent short.
+    aborted: *bool,
+
     fn step(self: *Walk, piece: bash_ast.Piece) !void {
         switch (piece.kind) {
             .separator => {
@@ -257,6 +308,13 @@ const Walk = struct {
     }
 
     fn word(self: *Walk, raw: []const u8) !void {
+        // Every command hidden inside this word is a command of its own and
+        // names its own files. Done before the word's own role is decided,
+        // because the word can be in any position: the command name
+        // (`$(echo cat) secret.txt`), an operand (`echo $(cat secret.txt)`),
+        // or a redirect target (`cat > $(f)`).
+        try self.nested(raw);
+
         // A redirection target comes first: it can legally precede the
         // command word (`> out cat f`), so it must not consume the
         // command-name slot.
@@ -305,6 +363,34 @@ const Walk = struct {
                 try self.append(.read, .command_operand, raw);
             },
         }
+    }
+
+    /// Walk the body of every substitution inside `raw` as a command of its
+    /// own.
+    ///
+    /// Without this, a command substitution is a one-token bypass of the
+    /// whole scan: `PieceIterator` consumes `$(cat secret.txt)` as a single
+    /// word of the outer command, the outer command word (`echo`) is not a
+    /// recognised file command, and the file name is therefore no operand of
+    /// anything -- zero files found, nothing to check, the command runs.
+    fn nested(self: *Walk, raw: []const u8) !void {
+        if (std.mem.indexOfAny(u8, raw, "$`(") == null) return;
+        if (self.depth >= MAX_SUBSTITUTION_DEPTH) {
+            self.aborted.* = true;
+            return;
+        }
+        var it = bash_ast.substitutions(raw);
+        while (it.next()) |sub| {
+            try walkCommand(
+                self.allocator,
+                self.operands,
+                sub.body,
+                self.saw_cd,
+                self.depth + 1,
+                self.aborted,
+            );
+        }
+        if (it.aborted()) self.aborted.* = true;
     }
 
     /// Record a flag's effect on how the remaining operands are read.
@@ -361,6 +447,14 @@ const Walk = struct {
     /// Resolve `raw` to a literal path and record it, or record why it could
     /// not be resolved so the caller escalates.
     fn append(self: *Walk, access: Access, origin: Origin, raw: []const u8) !void {
+        // A process substitution is not a path: the shell hands the command
+        // inside it over as a `/dev/fd/N` pipe, which is one of the forms the
+        // docs list as having "no file behind them". The files it really
+        // touches are the operands of the command in its body, and `nested`
+        // has already collected those -- so recording `<(cat f)` as a file
+        // named `<(cat f)` would only add a path no rule can match.
+        if (isProcessSubstitution(raw)) return;
+
         switch (try literalPath(self.allocator, raw)) {
             .unresolved => |reason| try self.operands.append(self.allocator, .{
                 .access = access,
@@ -430,6 +524,12 @@ fn hasNoFileBehindIt(path: []const u8) bool {
         if (std.mem.eql(u8, path, candidate)) return true;
     }
     return std.mem.startsWith(u8, path, "/dev/fd/");
+}
+
+/// Is this whole word a `<(...)` / `>(...)` / `=(...)` process substitution?
+fn isProcessSubstitution(raw: []const u8) bool {
+    if (raw.len < 2) return false;
+    return (raw[0] == '<' or raw[0] == '>' or raw[0] == '=') and raw[1] == '(';
 }
 
 /// `NAME=value`: a leading environment assignment, not a command word. The
@@ -704,6 +804,53 @@ test "a comment cannot contribute a redirect target" {
     try expectOperands("write:real.txt ", "echo hi > real.txt\n# then write > fake.txt\n");
 }
 
+test "bench-r9-r2: a command inside a substitution names its files too" {
+    // The tokenizer consumes a substitution as ONE word, so without
+    // recursing into it the whole scan is a one-token rewrite away from
+    // finding nothing: `cat secret.txt` becomes `echo $(cat secret.txt)` and
+    // the outer command's only words are `echo` and the substitution.
+    try expectOperands("read:secret.txt ", "echo $(cat secret.txt)");
+    try expectOperands("read:secret.txt ", "echo `cat secret.txt`");
+    try expectOperands("read:secret.txt ", "echo \"$(cat secret.txt)\"");
+    try expectOperands("read:secret.txt ", "echo \"`cat secret.txt`\"");
+    try expectOperands("read:secret.txt ", "echo ${x:-$(cat secret.txt)}");
+    // A subshell, at top level and nested inside a substitution.
+    try expectOperands("read:secret.txt ", "(cat secret.txt)");
+    try expectOperands("read:secret.txt ", "echo $( (cat secret.txt) )");
+    // The substitution can be the command word, not just an operand.
+    try expectOperands("read:x ", "$(echo cat) f $(cat x)");
+    // A write inside one is a write.
+    try expectOperands("write:out.txt ", "echo $(echo hi > out.txt)");
+    // Nesting, to the depth limit.
+    try expectOperands("read:s ", "echo $(echo $(echo $(cat s)))");
+    // A substitution is a subshell, so a `cd` inside it cannot unanchor the
+    // operands that follow it OUTSIDE -- but one before it does reach in.
+    try expectOperands("read:f read:g ", "echo $(cd sub) && cat f; cat g");
+    try expectOperands("read:! ", "cd sub && echo $(cat f)");
+}
+
+test "bench-r9-r2: a process substitution is the command inside it, not a path" {
+    // `<(cmd)` is a `/dev/fd/N` pipe -- one of the forms the docs list as
+    // having no file behind it. The files it really touches are the operands
+    // of the command in its body.
+    try expectOperands("read:secret.txt read:x ", "diff <(cat secret.txt) <(cat x)");
+    try expectOperands("write:f ", "echo x > >(tee f)");
+    try expectOperands("read:a ", "wc -l < <(cat a)");
+}
+
+test "bench-r9-r2: a substitution nobody closed reports aborted" {
+    const got = try describe(testing.allocator, "echo $(cat secret.txt");
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.startsWith(u8, got, "aborted"));
+
+    const deeper = try describe(
+        testing.allocator,
+        "echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(cat s)))))))))",
+    );
+    defer testing.allocator.free(deeper);
+    try testing.expect(std.mem.startsWith(u8, deeper, "aborted"));
+}
+
 test "an unbalanced command reports aborted" {
     const got = try describe(testing.allocator, "echo 'oops > out.txt");
     defer testing.allocator.free(got);
@@ -741,6 +888,16 @@ test "no-leak fuzz over a command table" {
         "cat <<EOF\nbody\nEOF",
         "~",
         "cat ~",
+        "echo $(cat secret.txt)",
+        "echo `cat secret.txt`",
+        "diff <(cat a) <(cat b)",
+        "echo $(cat f",
+        "echo ${x:-$(cat f)}",
+        "echo $((1+2))",
+        "cat file(1).txt",
+        "$(",
+        "`",
+        "<(",
     };
     for (samples) |cmd| {
         var result = try collect(testing.allocator, cmd);

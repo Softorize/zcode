@@ -186,9 +186,11 @@ pub fn denyReason(
 /// that follows a `cd` in the same command, needs your approval even when an
 /// allow rule covers it."
 ///
-/// With ONE documented exception, which `shouldEscalate` carries: a read
-/// command's own unresolved operand does not escalate, because the docs name
-/// that case as running without a prompt.
+/// With ONE narrower exception, which `shouldEscalate` carries: a read
+/// command's own unresolved operand escalates only when the store actually
+/// holds a `Read`-family deny or ask rule. With none, `ls *.ts` and
+/// `head src/*.py` run silently as the docs say; with one, a glob is not a
+/// way around it.
 ///
 /// An `allow` rule covering a file is NOT itself a reason to run the command:
 /// it only means this gate has no objection. Whether the command may run at
@@ -205,7 +207,9 @@ pub fn evaluateFileAccess(
     var ask_reason: ?[]const u8 = null;
     for (found.operands) |operand| {
         const path = operand.path orelse {
-            if (ask_reason == null and shouldEscalate(operand)) ask_reason = operand.reason;
+            if (ask_reason == null and shouldEscalate(store, cwd, operand)) {
+                ask_reason = operand.reason;
+            }
             continue;
         };
         const access: permission_rules.FileAccess = switch (operand.access) {
@@ -243,16 +247,32 @@ pub fn evaluateFileAccess(
 /// `git`, prompt when an unquoted glob is present, because the glob could
 /// expand to a flag like `-delete`."
 ///
-/// No for a read command's own operand, because the same paragraph says so
-/// in as many words: "Commands such as `ls *.ts` and `head src/*.py` run
-/// without a prompt despite the unquoted glob." Escalating there would
-/// contradict a documented example and would turn every `cat src/*.zig` into
-/// a prompt. The cost is a known, documented gap -- `cat *.env` can still
-/// read a denied file -- of the same kind the docs already list ("a command
-/// that reads files without naming them, such as `grep -r pattern .`"), and
-/// the sandbox is what closes it.
-fn shouldEscalate(operand: bash_file_access.Operand) bool {
-    return operand.origin == .redirect or operand.access == .write;
+/// For a read command's own operand, it depends on whether the store holds a
+/// `Read`-family rule the path could run into at all.
+///
+/// With none, no: "Commands such as `ls *.ts` and `head src/*.py` run
+/// without a prompt despite the unquoted glob." That sentence is about
+/// PROMPTING, and with nothing in the store to prompt about it is honoured
+/// exactly -- those commands run silently, as they must.
+///
+/// With one, yes. Reading it as "an unresolved read operand is not checked"
+/// instead would make the whole `Read` half of this gate optional, because
+/// the model writes the command text: `cat secret.txt` under a
+/// `deny: ["Read(./secret.txt)"]` rule becomes `cat secret.tx?`, `cat *.txt`
+/// or `cat $f` and the deny is simply gone. A deny must not be one character
+/// away from nothing, so an operand whose path cannot be resolved while a
+/// non-allow `Read` rule is in force needs approval -- the same fail-closed
+/// answer this function already gives a redirect target and a write.
+///
+/// `Store.anyFileRuleCouldMatch` is the path-free question that tells the
+/// two apart.
+fn shouldEscalate(
+    store: *const permission_rules.Store,
+    cwd: []const u8,
+    operand: bash_file_access.Operand,
+) bool {
+    if (operand.origin == .redirect or operand.access == .write) return true;
+    return store.anyFileRuleCouldMatch(cwd, .read);
 }
 
 /// Evaluate a compound/piped bash `command` segment-by-segment against
@@ -796,12 +816,74 @@ test "bench-r9: a file operand the shell only resolves at run time escalates" {
         };
     }
 
-    // The one documented exception: "Commands such as `ls *.ts` and `head
-    // src/*.py` run without a prompt despite the unquoted glob." A read
-    // command's own unresolved operand must not turn into a prompt.
-    const no_prompt = [_][]const u8{ "cat *.txt", "head src/*.py", "cat $f" };
+    // A read command's own unresolved operand escalates too while a `Read`
+    // deny is in force -- see the next test for why, and for the documented
+    // no-prompt case it leaves alone.
+    const reads_escalate = [_][]const u8{ "cat *.txt", "head src/*.py", "cat $f" };
+    for (reads_escalate) |command| {
+        var verdict = (try verdictFor(alloc, &store, "/ws", "Bash", command)) orelse {
+            std.debug.print("expected a verdict for: {s}\n", .{command});
+            return error.NoVerdict;
+        };
+        defer verdict.deinit(alloc);
+        testing.expectEqual(Decision.ask, verdict.decision) catch |err| {
+            std.debug.print("expected ask for: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "bench-r9-r2: an unresolved read operand is checked, but only against a rule that exists" {
+    // The documented sentence -- "Commands such as `ls *.ts` and `head
+    // src/*.py` run without a prompt despite the unquoted glob" -- is about
+    // PROMPTING, not about skipping the rules. Reading it as "an unresolved
+    // read operand is not checked" made the whole `Read` half of this gate
+    // optional, because the model writes the command text: under
+    // `deny: ["Read(./secret.txt)"]`, `cat secret.txt` became
+    // `cat secret.tx?` and the deny was simply gone -- no prompt, no refusal,
+    // the file's bytes in front of the model.
+    const alloc = testing.allocator;
+
+    // (a) With a `Read` deny in the store, an operand whose path the shell
+    //     only resolves at run time needs approval.
+    var denied = permission_rules.Store.init(alloc);
+    defer denied.deinit();
+    try denied.addSettingsFileRuleString(.allow, .global, "Bash", "settings.json", "user");
+    try denied.addSettingsFileRuleString(.deny, .global, "Read(./secret.txt)", "settings.json", "project");
+
+    const escalates = [_][]const u8{
+        "cat secret.tx?",
+        "cat *.txt",
+        "cat secret.*",
+        "cat $f",
+        "head -n 5 src/*.py",
+        "cat secret.tx[t]",
+        "cat {secret,public}.txt",
+    };
+    for (escalates) |command| {
+        var verdict = (try verdictFor(alloc, &denied, "/ws", "Bash", command)) orelse {
+            std.debug.print("expected a verdict for: {s}\n", .{command});
+            return error.NoVerdict;
+        };
+        defer verdict.deinit(alloc);
+        testing.expectEqual(Decision.ask, verdict.decision) catch |err| {
+            std.debug.print("expected ask for: {s}\n", .{command});
+            return err;
+        };
+    }
+
+    // (b) With no `Read`-family deny or ask rule in the store there is
+    //     nothing for the unresolved path to run into, so the documented
+    //     examples still run with no prompt of any kind.
+    var open = permission_rules.Store.init(alloc);
+    defer open.deinit();
+    try open.addSettingsFileRuleString(.allow, .global, "Bash", "settings.json", "user");
+    try open.addSettingsFileRuleString(.deny, .global, "Edit(./protected.txt)", "settings.json", "project");
+    try open.addSettingsFileRuleString(.allow, .global, "Read(./notes.md)", "settings.json", "user");
+
+    const no_prompt = [_][]const u8{ "ls *.ts", "head src/*.py", "cat *.txt", "cat $f" };
     for (no_prompt) |command| {
-        var verdict = try verdictFor(alloc, &store, "/ws", "Bash", command);
+        var verdict = try verdictFor(alloc, &open, "/ws", "Bash", command);
         if (verdict) |*v| {
             defer v.deinit(alloc);
             testing.expect(v.decision == .allow) catch |err| {
@@ -810,6 +892,54 @@ test "bench-r9: a file operand the shell only resolves at run time escalates" {
             };
         }
     }
+}
+
+test "bench-r9-r2: a file command hidden in a substitution does not escape the file rules" {
+    // `$(`, a backtick and `<(` each put the whole construct inside ONE word
+    // of the outer command, and the outer command word (`echo`, `diff`) is
+    // not a recognised file command -- so the operand scan found no files at
+    // all, `verdictFor` returned null, and the fixture's `allow: ["Bash"]`
+    // ran the command. A deny must not be one token away from nothing.
+    const alloc = testing.allocator;
+    var store = permission_rules.Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.allow, .global, "Bash", "settings.json", "user");
+    try store.addSettingsFileRuleString(.deny, .global, "Read(./secret.txt)", "settings.json", "project");
+    try store.addSettingsFileRuleString(.deny, .global, "Edit(./protected.txt)", "settings.json", "project");
+
+    const denied = [_][]const u8{
+        "echo $(cat secret.txt)",
+        "echo `cat secret.txt`",
+        "echo \"$(cat secret.txt)\"",
+        "echo \"`cat secret.txt`\"",
+        "echo ${x:-$(cat secret.txt)}",
+        "diff <(cat secret.txt) <(cat other.txt)",
+        "(cat secret.txt)",
+        "echo $( (cat secret.txt) )",
+        "echo $(echo $(cat secret.txt))",
+        "wc -l < <(cat secret.txt)",
+        // The write half, the same way round.
+        "echo $(echo x > protected.txt)",
+        "echo x > >(tee protected.txt)",
+    };
+    for (denied) |command| {
+        var verdict = (try verdictFor(alloc, &store, "/ws", "Bash", command)) orelse {
+            std.debug.print("expected a verdict for: {s}\n", .{command});
+            return error.NoVerdict;
+        };
+        defer verdict.deinit(alloc);
+        testing.expectEqual(Decision.deny, verdict.decision) catch |err| {
+            std.debug.print("expected deny for: {s} (got {s})\n", .{ command, verdict.reason });
+            return err;
+        };
+    }
+
+    // A substitution nobody closed hides the rest of the command, so it
+    // escalates rather than reporting what little the scan did reach.
+    var unterminated = (try verdictFor(alloc, &store, "/ws", "Bash", "echo $(cat public.txt")) orelse
+        return error.NoVerdict;
+    defer unterminated.deinit(alloc);
+    try testing.expectEqual(Decision.ask, unterminated.decision);
 }
 
 test "bench-r9: a Bash deny rule still outranks a file-operand ask" {

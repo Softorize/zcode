@@ -765,6 +765,40 @@ pub const Store = struct {
         return null;
     }
 
+    /// Could ANY rule in the store refuse or question an `access` of some
+    /// path? A path-free question, so a caller that has an operand whose path
+    /// the shell only resolves at run time can still tell the two situations
+    /// apart.
+    ///
+    /// `core/bash_file_access.zig` reports such an operand with no path at
+    /// all -- `cat *.env`, `cat secret.tx?`, `cat $f`. The docs say a READ
+    /// command's own glob does not prompt: "Commands such as `ls *.ts` and
+    /// `head src/*.py` run without a prompt despite the unquoted glob." But
+    /// that is a statement about prompting, not about skipping the rules: if
+    /// a `Read` deny rule is in force, a one-character rewrite
+    /// (`cat secret.txt` -> `cat secret.tx?`) must not be a way around it.
+    /// This is the predicate that separates them -- with no non-allow
+    /// `Read`-family rule in the store there is nothing the unresolved path
+    /// could run into, so the documented examples still run silently.
+    ///
+    /// `deny` and `ask` only: an `allow` rule is not a reason to escalate,
+    /// and a rule out of scope for `cwd` cannot apply. Tool-wide rules (a
+    /// bare `Read`, a `Read(*)`) count, since they cover every path.
+    pub fn anyFileRuleCouldMatch(self: *const Store, cwd: []const u8, access: FileAccess) bool {
+        const tool: []const u8 = switch (access) {
+            .read => "Read",
+            .write => "Edit",
+        };
+        for (self.rules.items) |*rule| {
+            if (rule.action == .allow) continue;
+            if (rule.negated) continue;
+            if (!scopeMatches(rule.scope, cwd)) continue;
+            if (!ruleToolCovers(rule, tool)) continue;
+            return true;
+        }
+        return false;
+    }
+
     /// Does any entry in the store carry a `!` negation? A cheap guard so the
     /// carve-out scan -- and the path resolution `decideForm` needs to run
     /// it -- costs nothing in the overwhelmingly common case of a rule set
@@ -5466,4 +5500,56 @@ test "bench-r9: decideFileAccess splits the Read half from the Edit half" {
     // An allow rule for the Bash TOOL is not a file rule, and an unrelated
     // path is covered by nothing.
     try testing.expect(store.decideFileAccess("/ws", .write, "/ws/other.txt") == null);
+}
+
+test "bench-r9-r2: anyFileRuleCouldMatch answers the path-free question" {
+    // A Bash operand whose path the shell only resolves at run time has no
+    // path to look up, so the gate has to ask the store a path-free question
+    // instead: is there anything here a `Read` could run into at all?
+    const alloc = testing.allocator;
+
+    var none = Store.init(alloc);
+    defer none.deinit();
+    try none.addSettingsFileRuleString(.allow, .global, "Bash", "settings.json", "user");
+    try testing.expect(!none.anyFileRuleCouldMatch("/ws", .read));
+    try testing.expect(!none.anyFileRuleCouldMatch("/ws", .write));
+
+    // An `allow` rule is not a reason to escalate anything.
+    var allows = Store.init(alloc);
+    defer allows.deinit();
+    try allows.addSettingsFileRuleString(.allow, .global, "Read(./notes.md)", "settings.json", "user");
+    try testing.expect(!allows.anyFileRuleCouldMatch("/ws", .read));
+
+    var deny = Store.init(alloc);
+    defer deny.deinit();
+    try deny.addSettingsFileRuleString(.deny, .global, "Read(./secret.txt)", "settings.json", "project");
+    try testing.expect(deny.anyFileRuleCouldMatch("/ws", .read));
+    // "A `Read` deny rule also blocks the Edit and Write tools on the same
+    // path", so the same families `decideFileAccess` uses apply here.
+    try testing.expect(deny.anyFileRuleCouldMatch("/ws", .write));
+
+    // An `Edit` rule says nothing about reading.
+    var edit = Store.init(alloc);
+    defer edit.deinit();
+    try edit.addSettingsFileRuleString(.deny, .global, "Edit(./protected.txt)", "settings.json", "project");
+    try testing.expect(!edit.anyFileRuleCouldMatch("/ws", .read));
+    try testing.expect(edit.anyFileRuleCouldMatch("/ws", .write));
+
+    // An `ask` rule counts, and a tool-wide rule covers every path.
+    var ask = Store.init(alloc);
+    defer ask.deinit();
+    try ask.addSettingsFileRuleString(.ask, .global, "Read(./notes/**)", "settings.json", "project");
+    try testing.expect(ask.anyFileRuleCouldMatch("/ws", .read));
+
+    var bare = Store.init(alloc);
+    defer bare.deinit();
+    try bare.addSettingsFileRuleString(.deny, .global, "Read", "settings.json", "project");
+    try testing.expect(bare.anyFileRuleCouldMatch("/ws", .read));
+
+    // A rule scoped to another workspace cannot apply here.
+    var scoped = Store.init(alloc);
+    defer scoped.deinit();
+    try scoped.addRule(.deny, .{ .workspace = "/other" }, "Read", "./secret.txt", "settings.json", 1, "project");
+    try testing.expect(!scoped.anyFileRuleCouldMatch("/ws", .read));
+    try testing.expect(scoped.anyFileRuleCouldMatch("/other", .read));
 }
