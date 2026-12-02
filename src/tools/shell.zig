@@ -410,49 +410,68 @@ const ShellBackend = enum {
     linux_bwrap,
 };
 
-/// Which side of the foreground/background split a plan is being built for.
+/// How long the command a plan describes may live relative to this process,
+/// which is the one thing the sandbox argv has to vary on.
 ///
-/// It is one enum rather than two flags because both differences come from the
-/// same fact: a `.background` plan is never EXECUTED. It is rendered into a
-/// command STRING, the plan is dropped -- `ExecutionPlan.deinit` takes
-/// everything it owns with it -- and the string is spawned afterwards by
-/// `task.taskRun`, to outlive the tool call that started it.
+/// Three cases, because two separate switches depend on the answer.
 ///
-///   * The writable scratch directory. A `.foreground` plan owns a fresh 0700
-///     directory, the sandbox grants write access to exactly that path,
-///     `buildSandboxedEnvMap` points the child's `TMPDIR` at it, and `deinit`
-///     removes it once the command has finished. A `.background` plan asks for
-///     none: `deinit` has already deleted it by the time the command is
-///     spawned, so the grant named a path that no longer existed, and
-///     `bwrap --bind <missing>` refuses to start. Nothing is lost by leaving
-///     it out, because the env map is what tells a child about `TMPDIR` and
-///     the env map does not travel into a command string either (see
-///     `buildBackgroundCommandStringWithSnapshot`): the directory was writable
-///     and unreachable.
-///   * `--die-with-parent`. It is right for a foreground command -- when zcode
-///     dies there is nobody left to read the output, so leaving a sandbox
-///     running would leak it. It is wrong for a background one: the documented
-///     contract is that the task "keeps running" and that a `-p` run "stays
-///     open after its result until that command exits", so bwrap SIGKILLing it
-///     the moment zcode exited meant a backgrounded command wrote its first
-///     line and never its last, on Linux only -- macOS's Seatbelt has no such
-///     switch, so the same tool call finished there.
+///   * The writable scratch directory. A plan this process EXECUTES owns a
+///     fresh 0700 directory: the sandbox grants write access to exactly that
+///     path, `buildSandboxedEnvMap` points the child's `TMPDIR` at it, and
+///     `ExecutionPlan.deinit` removes it once the command has finished. A
+///     `.background` plan asks for none, because it is rendered into a command
+///     STRING and then DROPPED -- `deinit` has already deleted the directory
+///     by the time `task.taskRun` spawns the string, so the grant named a path
+///     that no longer existed and `bwrap --bind <missing>` refuses to start.
+///     Nothing is lost by leaving it out: the env map is what tells a child
+///     about `TMPDIR` and the env map does not travel into a command string
+///     either (see `buildBackgroundCommandStringWithSnapshot`), so the
+///     directory was writable and unreachable.
 ///
-/// Neither case changes what the command may DO: the read-only root, the
-/// unshared network and the workspace-only writes are identical on both sides.
-/// What differs is one grant nothing could reach and one process lifetime.
+///   * bwrap's `--die-with-parent`. It is right for a command that is STOPPED
+///     if it overruns: when zcode goes away nobody is left to read the output,
+///     so a surviving sandbox would be a leak. It is wrong for every command
+///     that is documented to outlive the call that started it -- a background
+///     task "keeps running" while Claude works on, and a foreground command
+///     that reaches its timeout is "moved to the background instead of
+///     stopping it", with a `-p` run staying open until it exits. The switch
+///     kills the whole sandbox the moment bwrap's parent is gone, which made
+///     such a command write its first line and never its last, on Linux only:
+///     macOS's Seatbelt has no equivalent, so the same tool call finished
+///     there. Those children are not orphaned instead -- `streaming_child`
+///     records each one's process group and `killActiveGroup` /
+///     `terminateDetached` take them down on the way out of the process.
+///
+/// Neither difference changes what a command may DO: the read-only root, the
+/// unshared network, `--new-session` and the workspace-only writes are
+/// identical in all three cases.
 const PlanKind = enum {
-    foreground,
+    /// Executed here and stopped if it overruns: a `sleep`-prefixed command,
+    /// or any command once auto-backgrounding is switched off.
+    foreground_stopped,
+    /// Executed here, but a timeout MOVES it to the background rather than
+    /// stopping it, so it may outlive the tool call.
+    foreground_detachable,
+    /// Never executed: rendered into a command string and spawned later.
     background,
 
     fn wantsScratchDir(self: PlanKind) bool {
-        return self == .foreground;
+        return self != .background;
     }
 
     fn diesWithParent(self: PlanKind) bool {
-        return self == .foreground;
+        return self == .foreground_stopped;
     }
 };
+
+/// The plan kind a foreground command's timeout handling implies: a command
+/// that will be moved to the background at its timeout may outlive the call.
+fn planKindForTimeoutAction(action: streaming_child.TimeoutAction) PlanKind {
+    return switch (action) {
+        .detach => .foreground_detachable,
+        .terminate => .foreground_stopped,
+    };
+}
 
 const ExecutionPlan = struct {
     argv: []const []const u8,
@@ -572,7 +591,19 @@ pub fn runWithSnapshotAndEnv(
     // below is a separate threshold and is unaffected.
     const max_output_bytes = maxOutputLength(limits.max_chars);
 
-    var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, child_env, .foreground);
+    // One decision, two consumers: whether a timeout stops this command or
+    // moves it to the background decides both what `streaming_child` does at
+    // the deadline and whether the sandbox may outlive this process.
+    const timeout_action = timeoutActionFor(command);
+    var plan = try buildExecutionPlan(
+        allocator,
+        cwd,
+        command,
+        sandbox_profile,
+        snapshot_path,
+        child_env,
+        planKindForTimeoutAction(timeout_action),
+    );
     defer plan.deinit(allocator);
 
     // reliability-06: the interrupt path, restored. This used to be a single
@@ -607,7 +638,7 @@ pub fn runWithSnapshotAndEnv(
         .max_bytes = capture_ceiling,
         .timeout_ns = timeout_ns,
         .cancel = shellCancelRequested,
-        .timeout_action = timeoutActionFor(command),
+        .timeout_action = timeout_action,
     };
     if (plan.env_map) |*env_map| run_opts.environ_map = env_map;
 
@@ -3156,7 +3187,7 @@ test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the worksp
             profile,
             if (read_only) null else "/tmp/zcode-scratch",
             "echo hi",
-            .foreground,
+            .foreground_stopped,
         );
         const items = argv.items;
 
@@ -3191,9 +3222,9 @@ test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the worksp
         // are the properties that make the sandbox a sandbox, and a future
         // reorder that loses one has to fail here.
         try testing.expect(argvIndexOf(items, "--unshare-net") != null);
-        // Foreground: when zcode dies there is nobody left to read the
-        // output, so a surviving sandbox would be a leak. The background
-        // counterpart of this assertion is the next test.
+        // A command that is STOPPED at its timeout dies with zcode: nobody
+        // is left to read its output. The other two kinds must not, and the
+        // next test is where all three are pinned.
         try testing.expect(argvIndexOf(items, "--die-with-parent") != null);
         try testing.expect(argvIndexOf(items, "--new-session") != null);
         // The root is bound READ-ONLY, never writably.
@@ -3215,51 +3246,80 @@ test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the worksp
     }
 }
 
-test "a backgrounded bwrap argv keeps every confinement but does not die with zcode" {
+test "only a command that is STOPPED at its timeout dies with zcode" {
     // Runs on every OS, like the ordering test above and for the same reason:
     // the bug it pins only shows up where bwrap is real, and that is nowhere
-    // the suite runs.
+    // this suite runs.
     //
-    // A background task is documented to "keep running" while Claude works on,
-    // and a `-p` run "stays open after its result until that command exits".
-    // `--die-with-parent` made bwrap SIGKILL it the instant zcode exited, so a
-    // backgrounded command wrote its first line and never its last -- on Linux
-    // only, because macOS's Seatbelt has no equivalent switch. What may NOT
-    // change with it is anything the command is allowed to do.
-    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
-    defer {
-        for (argv.items) |arg| testing.allocator.free(arg);
-        argv.deinit();
+    // `--die-with-parent` kills the whole sandbox as soon as bwrap's parent is
+    // gone. That is right for a command zcode stops anyway, and fatal for the
+    // two kinds that are documented to outlive their call: a background task
+    // "keeps running", and a foreground command that reaches its timeout is
+    // "moved to the background instead of stopping it", with a `-p` run
+    // staying open until it exits. With the switch on, such a command wrote
+    // its first line and never its last -- on Linux only, since macOS's
+    // Seatbelt has no equivalent.
+    //
+    // What may NOT change with it is anything the command is allowed to do, so
+    // every kind is checked for the full confinement.
+    const cases = [_]struct { kind: PlanKind, dies: bool }{
+        .{ .kind = .foreground_stopped, .dies = true },
+        .{ .kind = .foreground_detachable, .dies = false },
+        .{ .kind = .background, .dies = false },
+    };
+    for (cases) |case| {
+        var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer {
+            for (argv.items) |arg| testing.allocator.free(arg);
+            argv.deinit();
+        }
+
+        try appendLinuxBwrapArgv(
+            &argv,
+            testing.allocator,
+            "/usr/bin/bwrap",
+            "/workspace",
+            "workspace-write",
+            null,
+            "echo hi",
+            case.kind,
+        );
+        const items = argv.items;
+
+        try testing.expectEqual(case.dies, argvIndexOf(items, "--die-with-parent") != null);
+
+        // ...and nothing else moved. These are the properties that make it a
+        // sandbox: a future "background commands don't need the sandbox"
+        // shortcut has to fail here.
+        try testing.expect(argvIndexOf(items, "--new-session") != null);
+        try testing.expect(argvIndexOf(items, "--unshare-net") != null);
+        const ro_root = argvIndexOfBind(items, "--ro-bind", "/") orelse
+            return error.MissingReadOnlyRootBind;
+        try testing.expect(argvIndexOfBind(items, "--bind", "/") == null);
+        const dev = argvIndexOf(items, "--dev") orelse return error.MissingDev;
+        const workspace = argvIndexOfBind(items, "--bind", "/workspace") orelse
+            return error.MissingWorkspaceBind;
+        try testing.expect(ro_root < dev);
+        try testing.expect(dev < workspace);
+        try testing.expectEqualStrings("echo hi", items[items.len - 1]);
     }
+}
 
-    try appendLinuxBwrapArgv(
-        &argv,
-        testing.allocator,
-        "/usr/bin/bwrap",
-        "/workspace",
-        "workspace-write",
-        null,
-        "echo hi",
-        .background,
-    );
-    const items = argv.items;
-
-    try testing.expect(argvIndexOf(items, "--die-with-parent") == null);
-
-    // ...and nothing else moved. These are the properties that make it a
-    // sandbox: a future "background commands don't need the sandbox" shortcut
-    // has to fail here.
-    try testing.expect(argvIndexOf(items, "--new-session") != null);
-    try testing.expect(argvIndexOf(items, "--unshare-net") != null);
-    const ro_root = argvIndexOfBind(items, "--ro-bind", "/") orelse
-        return error.MissingReadOnlyRootBind;
-    try testing.expect(argvIndexOfBind(items, "--bind", "/") == null);
-    const dev = argvIndexOf(items, "--dev") orelse return error.MissingDev;
-    const workspace = argvIndexOfBind(items, "--bind", "/workspace") orelse
-        return error.MissingWorkspaceBind;
-    try testing.expect(ro_root < dev);
-    try testing.expect(dev < workspace);
-    try testing.expectEqualStrings("echo hi", items[items.len - 1]);
+test "the plan kind follows the timeout action, which is what the carve-outs set" {
+    // The two ways a foreground command stops being detachable are the
+    // documented `sleep` carve-out and CLAUDE_CODE_DISABLE_BACKGROUND_TASKS,
+    // and both already decide `timeoutActionFor`. Deriving the plan kind from
+    // that one answer is what keeps the sandbox's lifetime and the timeout
+    // handling from drifting apart.
+    try testing.expectEqual(PlanKind.foreground_detachable, planKindForTimeoutAction(.detach));
+    try testing.expectEqual(PlanKind.foreground_stopped, planKindForTimeoutAction(.terminate));
+    try testing.expect(PlanKind.foreground_stopped.diesWithParent());
+    try testing.expect(!PlanKind.foreground_detachable.diesWithParent());
+    try testing.expect(!PlanKind.background.diesWithParent());
+    // Only the rendered-and-dropped plan goes without a scratch dir.
+    try testing.expect(PlanKind.foreground_stopped.wantsScratchDir());
+    try testing.expect(PlanKind.foreground_detachable.wantsScratchDir());
+    try testing.expect(!PlanKind.background.wantsScratchDir());
 }
 
 test "a backgrounded sandboxed command grants no scratch dir the plan has already deleted" {
@@ -3315,7 +3375,7 @@ test "the scratch policy decides whether a plan owns a directory, and deinit rem
         try testing.expect(plan.temp_dir == null);
     }
 
-    var plan = try buildExecutionPlan(testing.allocator, cwd, "echo hi", "workspace-write", null, .{}, .foreground);
+    var plan = try buildExecutionPlan(testing.allocator, cwd, "echo hi", "workspace-write", null, .{}, .foreground_stopped);
     const owned = try testing.allocator.dupe(u8, plan.temp_dir orelse return error.MissingScratchDir);
     defer testing.allocator.free(owned);
     try std.Io.Dir.cwd().access(rt.io, owned, .{});
@@ -3859,7 +3919,7 @@ test "an enforced-sandbox plan always carries an env map, read-only included" {
     defer testing.allocator.free(cwd);
 
     for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
-        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .foreground);
+        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         // A null env_map means "inherit the parent environment wholesale",
         // which for an enforced profile hands the child every secret we hold.
@@ -4016,7 +4076,7 @@ test "CLAUDE_ENV_FILE is sourced before EACH command, not once per session" {
     // so each plan has to carry the source itself or the second command sees
     // nothing.
     for ([_][]const u8{ "first", "second" }) |_| {
-        var plan = try buildExecutionPlan(testing.allocator, dir, "echo hi", "none", null, .{}, .foreground);
+        var plan = try buildExecutionPlan(testing.allocator, dir, "echo hi", "none", null, .{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         try testing.expect(std.mem.indexOf(u8, plan.argv[plan.argv.len - 1], env_file) != null);
     }
@@ -4064,7 +4124,7 @@ test "CLAUDE_CODE_SHELL_PREFIX wraps the sourced command line, not just the raw 
     _ = setenv("CLAUDE_CODE_SHELL_PREFIX", "/opt/audit/logger.sh", 1);
     defer _ = unsetenv("CLAUDE_CODE_SHELL_PREFIX");
 
-    var plan = try buildExecutionPlan(testing.allocator, ".", "echo hi", "none", "/tmp/snap.sh", .{}, .foreground);
+    var plan = try buildExecutionPlan(testing.allocator, ".", "echo hi", "none", "/tmp/snap.sh", .{}, .foreground_stopped);
     defer plan.deinit(testing.allocator);
 
     // The wrapper's job is `exec bash -c "$1"`, so anything outside `$1` never
@@ -4152,7 +4212,7 @@ test "the session id survives the sandbox allowlist without widening it" {
 
     var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", "workspace-write", .{
         .session_id = "sess-sandboxed",
-    }, .foreground);
+    }, .foreground_stopped);
     defer plan.deinit(testing.allocator);
 
     // The allowlist does NOT contain CLAUDE_CODE_SESSION_ID: it gets there by
@@ -4192,7 +4252,7 @@ test "CLAUDECODE=1 reaches a Bash child on every plan shape" {
     if (builtin.os.tag == .macos and sandbox_mod.hasShellSandboxBackend("workspace-write")) {
         try testing.expect(!sandboxEnvAllowed("CLAUDECODE"));
         for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
-            var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .foreground);
+            var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .foreground_stopped);
             defer plan.deinit(testing.allocator);
             try testing.expectEqualStrings("1", plan.env_map.?.get("CLAUDECODE").?);
         }
@@ -4456,7 +4516,7 @@ test "a hardened sandbox profile's plan carries no credential even with the scru
     // assertion the old code could not make.
     for ([_][]const u8{ "read-only", "no-network" }) |profile| {
         if (!sandbox_mod.hasShellSandboxBackend(profile)) continue;
-        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .foreground);
+        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         try testing.expect(plan.env_map.?.get("GITHUB_TOKEN") == null);
         try testing.expect(plan.env_map.?.get("PATH") != null);
@@ -4464,7 +4524,7 @@ test "a hardened sandbox profile's plan carries no credential even with the scru
 
     // The default profile does get it, which is the documented behaviour the
     // scenario exercises.
-    var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", "workspace-write", .{}, .foreground);
+    var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", "workspace-write", .{}, .foreground_stopped);
     defer plan.deinit(testing.allocator);
     try testing.expectEqualStrings("gh-bench", plan.env_map.?.get("GITHUB_TOKEN").?);
 }
