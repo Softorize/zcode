@@ -18,13 +18,25 @@
 // (never claim to be Claude Code / Anthropic's product) while keeping the
 // underlying-model co-author line, which is a factual attribution, not a
 // brand claim.
+//
+// bench-r8 advertised-tool-schema-weight (b): the background bullet used to
+// end at "use Monitor with an until-loop", and Monitor is a DEFERRED tool --
+// so a model that had just backgrounded a build had to burn a whole
+// round-trip on ToolSearch before it could look at the build's output. The
+// documented route costs nothing: "Output is written to a file and Claude can
+// retrieve it using the Read tool" (interactive-mode, "How backgrounding
+// works"), and zcode's own background result already hands back
+// `[background_output=<path>]`. Saying so here is what closes the hop.
+//
+// The trailing "Parameters: ..." line is gone: it restated the JSON schema
+// shipped alongside this description in the same request object.
 pub const SHELL =
     "Executes a bash command and returns its output.\n" ++
     "\n" ++
     "- Working directory persists between calls, but prefer absolute paths -- `cd` in a compound command can trigger a permission prompt. Shell state (env vars, functions) does not persist; the shell is initialized from the user's profile.\n" ++
     "- Command output is displayed to you, not reliably to the user.\n" ++
     "- `timeout` is in milliseconds: default 120000, max 600000.\n" ++
-    "- `run_in_background` runs the command detached: it keeps running across turns and re-invokes you when it exits. No `&` needed. Foreground `sleep` is blocked; use Monitor with an until-loop to wait on a condition.\n" ++
+    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. Its output is written to that file: `Read` the path to check on it -- no other tool is needed. You are re-invoked when the command exits, so do not sit in a poll loop waiting. Foreground `sleep` is blocked.\n" ++
     "\n" ++
     "# Git\n" ++
     "- Interactive flags (`-i`, e.g. `git rebase -i`, `git add -i`) are not supported in this environment.\n" ++
@@ -33,12 +45,15 @@ pub const SHELL =
     "- End git commit messages with:\n" ++
     "Co-Authored-By: <model name> <noreply@anthropic.com>\n" ++
     "- End PR bodies with:\n" ++
-    "Generated with zcode\n" ++
-    "\n" ++
-    "Parameters: command (required), description, timeout, run_in_background, dangerouslyDisableSandbox.";
+    "Generated with zcode";
 
+// bench-r8 advertised-tool-schema-weight (c): this used to read
+// "`timeout`/`run_in_background` are in milliseconds", which is wrong and
+// actively misleading -- `run_in_background` is a boolean (see SHELL above
+// and the Bash JSON schema in tool_schemas.zig). Only `timeout` is a
+// duration.
 pub const SHELL_USAGE =
-    "Use for non-interactive shell commands not covered by a dedicated tool. Interactive terminals (vim, less, top, ssh, REPLs) belong in `/!`, not Bash. Always quote paths with spaces. Prefer Grep/Glob/Read for file discovery and content search. `timeout`/`run_in_background` are in milliseconds; a blocked foreground `sleep` means use Monitor with an until-loop instead.";
+    "Use for non-interactive shell commands not covered by a dedicated tool. Interactive terminals (vim, less, top, ssh, REPLs) belong in `/!`, not Bash. Always quote paths with spaces. Prefer Grep/Glob/Read for file discovery and content search. `timeout` is in milliseconds; `run_in_background` is a boolean, and its `[background_output=<path>]` log is what you Read to check on the command. A blocked foreground `sleep` means use Monitor with an until-loop instead.";
 
 pub const FILE_READ =
     "Reads a file from the local filesystem. Assume this tool can read any file on the machine; if the user provides a path, trust it.\n" ++

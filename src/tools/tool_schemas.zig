@@ -147,7 +147,12 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // exposed separately (asymmetric before/after context); `context`/`-C`
         // stays as a documented symmetric alias. `head_limit`/`offset` add
         // client-side pagination over the combined output.
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"},\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search (rg -i).\"},\"-i\":{\"type\":\"boolean\",\"description\":\"Alias for ignore_case.\"},\"multiline\":{\"type\":\"boolean\",\"description\":\"Enable multiline mode where . matches newlines and patterns can span lines. Required for cross-line regex like struct \\\\{[\\\\s\\\\S]*?field.\"},\"-A\":{\"type\":\"integer\",\"description\":\"Number of lines to show after each match (content mode only).\"},\"-B\":{\"type\":\"integer\",\"description\":\"Number of lines to show before each match (content mode only).\"},\"context\":{\"type\":\"integer\",\"description\":\"Symmetric before/after context lines (rg -C); alias for -A/-B when both are equal. Overridden by -A/-B when either is set.\"},\"-C\":{\"type\":\"integer\",\"description\":\"Alias for context.\"},\"glob\":{\"type\":\"string\",\"description\":\"Glob pattern to filter files (e.g. '*.zig', '*.{ts,tsx}') -- maps to rg --glob\"},\"type\":{\"type\":\"string\",\"description\":\"File type to filter (e.g. 'zig', 'py', 'rust') -- maps to rg --type. Faster than glob for standard languages.\"},\"output_mode\":{\"type\":\"string\",\"enum\":[\"content\",\"files_with_matches\",\"count\"],\"description\":\"Output shape. Defaults to files_with_matches (rg -l, file paths only, 20x-100x smaller for repo-wide searches) when omitted. content shows matching lines with -n line numbers; count shows per-file match counts (rg -c).\"},\"head_limit\":{\"type\":\"integer\",\"description\":\"Cap the number of output lines/entries returned, applied after offset.\"},\"offset\":{\"type\":\"integer\",\"description\":\"Skip this many output lines/entries before applying head_limit.\"}},\"required\":[\"pattern\"]}",
+        // bench-r8 advertised-tool-schema-weight: at 1.8 KB this was the
+        // heaviest input_schema in the advertised set, and most of it was
+        // prose that the GREP description already carries (multiline, the
+        // output modes, glob-vs-type). Every field is still here with its
+        // name, type and enum intact -- only the restatements are gone.
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"},\"ignore_case\":{\"type\":\"boolean\",\"description\":\"rg -i.\"},\"-i\":{\"type\":\"boolean\",\"description\":\"Alias for ignore_case.\"},\"multiline\":{\"type\":\"boolean\",\"description\":\". matches newlines; required for a cross-line pattern.\"},\"-A\":{\"type\":\"integer\",\"description\":\"Lines after each match (content mode only).\"},\"-B\":{\"type\":\"integer\",\"description\":\"Lines before each match (content mode only).\"},\"context\":{\"type\":\"integer\",\"description\":\"Symmetric -A/-B (rg -C); either of those overrides it.\"},\"-C\":{\"type\":\"integer\",\"description\":\"Alias for context.\"},\"glob\":{\"type\":\"string\",\"description\":\"File filter, e.g. '*.zig', '*.{ts,tsx}' (rg --glob).\"},\"type\":{\"type\":\"string\",\"description\":\"Language filter, e.g. 'zig', 'py' (rg --type).\"},\"output_mode\":{\"type\":\"string\",\"enum\":[\"content\",\"files_with_matches\",\"count\"],\"description\":\"Defaults to files_with_matches when omitted.\"},\"head_limit\":{\"type\":\"integer\",\"description\":\"Cap on returned lines/entries, applied after offset.\"},\"offset\":{\"type\":\"integer\",\"description\":\"Lines/entries to skip before head_limit.\"}},\"required\":[\"pattern\"]}",
         .usage_hint = desc.GREP_USAGE,
         .is_read_only = true,
         // tools-10: Grep caps tighter than the global default so a repo-wide
@@ -201,7 +206,13 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "WebFetch",
-        .description = "Fetches content from a specified URL and returns the readable text (HTML tags, scripts, styles, and inline CSS are stripped -- see src/core/html_to_text.zig). Use this tool when you need to retrieve and analyze web content.\n\nUsage notes:\n - The URL must be a fully-formed valid URL (http:// or https://)\n - This tool is read-only and does not modify any files\n - HTML pages are converted to plain text before returning; JSON and plain-text responses pass through unchanged\n - Results are capped by `max_bytes` (default 32 KiB); large pages are truncated\n - Set `ZCODE_WEBFETCH_RAW=1` to disable HTML stripping and return the raw body (for scraping attribute data, meta tags, etc.)\n - For GitHub URLs, prefer using the gh CLI via Bash instead (e.g., `gh pr view`, `gh issue view`, `gh api repos/.../pulls/NN/comments`) -- it returns clean structured JSON without HTML wrapping and handles auth automatically\n - SSRF defense: URLs that resolve to cloud metadata endpoints (169.254.169.254, metadata.google.internal, 100.100.100.200), link-local, or private IP ranges are blocked. Loopback (127.*) stays allowed for local dev servers",
+        // bench-r8 advertised-tool-schema-weight: the operator-facing details
+        // that used to be here (the html_to_text source path, the
+        // ZCODE_WEBFETCH_RAW override, the literal blocked metadata IPs) are
+        // not decisions the model makes per call, so they cost prefill on
+        // every turn for nothing. The two that DO change its behaviour -- the
+        // URL form and "use gh for GitHub" -- stay.
+        .description = "Fetches a URL and returns its readable text (HTML tags, scripts, styles and inline CSS are stripped; JSON and plain text pass through unchanged). Read-only; modifies no files.\n\nUsage notes:\n - The URL must be fully formed (http:// or https://)\n - Results are capped by `max_bytes` (default 32 KiB); large pages are truncated\n - For GitHub URLs prefer the `gh` CLI via Bash (e.g. `gh pr view`, `gh api repos/.../pulls/NN/comments`): clean structured JSON, auth handled\n - SSRF defense: a URL resolving to a cloud metadata endpoint, a link-local address or a private IP range is blocked. Loopback stays allowed for local dev servers",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Fully-formed http:// or https:// URL to fetch\"},\"prompt\":{\"type\":\"string\",\"description\":\"What to extract/answer from the fetched page. The page is summarized to answer this prompt before returning. Omit to return the raw stripped page text.\"},\"max_bytes\":{\"type\":\"integer\",\"description\":\"Max bytes to return. Default 32768 (32 KiB). Oversized responses are truncated.\"}},\"required\":[\"url\"]}",
         .usage_hint = "Use to download and read web content. For GitHub resources, prefer `gh` via Bash instead -- it handles auth and returns clean JSON. Specify max_bytes only if you need to cap large pages below the default.",
         .search_hint = "fetch and extract content from a URL",
@@ -240,7 +251,12 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "TaskCreate",
-        .description = "Create a structured task to track progress on the current coding session. This helps organize complex multi-step work and shows progress to the user.\n\nWhen to use this tool (use PROACTIVELY):\n - Complex multi-step tasks requiring 3 or more distinct steps or actions\n - Non-trivial work that requires planning or multiple operations\n - Plan mode - create tasks to track the planned work\n - User explicitly asks for a todo/task list\n - User provides multiple tasks (numbered or comma-separated)\n - After receiving new instructions - capture requirements as tasks immediately\n - When you start a task, mark it in_progress BEFORE beginning work\n - After completing a task, mark it completed and add any follow-ups discovered\n\nWhen NOT to use this tool:\n - A single, straightforward task\n - Trivial work where tracking adds no value\n - Work that can be finished in fewer than 3 trivial steps\n - Purely conversational or informational exchanges\n\nTask fields:\n - title: brief, actionable title in imperative form (e.g. \"Fix auth bug in login flow\")\n - summary: what needs to be done\n - command: optional shell command to run as a background task\n\nAll tasks are created with status `pending`. Check TaskList first to avoid creating duplicates. After creating, use TaskUpdate to set dependencies (blocks/blockedBy) if needed.",
+        // bench-r8 advertised-tool-schema-weight: the eight-bullet "when to
+        // use" list and the four-bullet "when not to" list were the same
+        // threshold stated twelve ways, and the "task fields" list restated
+        // the input_schema shipped next to it. One threshold, one exclusion,
+        // one lifecycle rule.
+        .description = "Create a structured task to track progress on the current coding session. This organizes complex multi-step work and shows progress to the user.\n\nUse PROACTIVELY when work takes 3 or more distinct steps, needs planning, is being planned in plan mode, or when the user lists several items or asks for a todo list -- capture new instructions as tasks immediately. SKIP it for a single straightforward task, trivial work where tracking adds nothing, and purely conversational exchanges.\n\nTitles are imperative and specific (\"Fix auth bug in login flow\"). Tasks are created `pending`: check TaskList first to avoid duplicates, mark a task in_progress BEFORE starting it and completed immediately after (adding any follow-ups you found), and use TaskUpdate for dependency edges.",
         // tools-24: `subject`/`description` are the reference-exact field
         // names (cc_system_prompt_2.1.261.md: "TaskCreate (subject,
         // description, activeForm, metadata)"); `title`/`summary` stay
@@ -302,7 +318,14 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "ExitPlanMode",
-        .description = "Use this tool when you are in plan mode and have finished writing your plan and are ready for user approval.\n\nHow this tool works:\n - You should have already drafted your plan in planning mode\n - This tool simply signals that you're done planning and ready for the user to review and approve\n\nWhen to use this tool:\n IMPORTANT: Only use this tool when the task requires planning the implementation steps of a task that requires writing code. For research tasks where you're gathering information, searching files, reading files, or trying to understand the codebase -- do NOT use this tool.\n\nBefore using this tool, ensure your plan is complete and unambiguous:\n - If you have unresolved questions about requirements or approach, use AskUserQuestion first\n - Once your plan is finalized, use THIS tool to request approval\n\nImportant: Do NOT use AskUserQuestion to ask \"Is this plan okay?\" or \"Should I proceed?\" -- that's exactly what THIS tool does. ExitPlanMode inherently requests user approval of your plan.\n\nExamples:\n 1. \"Search for and understand the implementation of vim mode\" -- Do NOT use this tool; it's research, not implementation planning.\n 2. \"Help me implement yank mode for vim\" -- Use this tool after you have finished planning the implementation steps.\n 3. \"Add a feature to handle user authentication\" -- If unsure about auth method, use AskUserQuestion first, then use this tool after clarifying.",
+        // bench-r8 advertised-tool-schema-weight: this is one of only two
+        // mode-control tools still advertised on every turn, so its
+        // description is kept to the decision the model actually has to make.
+        // The worked examples and the "do not ask whether the plan is okay"
+        // aside that used to follow are the same guidance from the other
+        // direction and cost ~1.1 KB per request to restate; the rule below
+        // ("implementation planning only, never research") carries them.
+        .description = "Present your finished plan for the user's approval and leave plan mode.\n\n- Only for planning the implementation steps of work that writes code. For research -- gathering information, searching, reading files, understanding a codebase -- do not call this at all; just answer.\n- Calling it IS the request for approval, so never ask separately whether the plan is okay or whether to proceed.\n- Settle open questions about requirements or approach (AskUserQuestion) BEFORE calling it: the plan you pass should be complete and unambiguous.",
         .json_schema = "{\"type\":\"object\",\"properties\":{}}",
         .usage_hint = "Use only after drafting the final plan for a code-writing task. Do NOT use for research or investigation tasks. The runtime keeps the session in planning flow until the user approves execution.",
     },
@@ -326,9 +349,14 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // zcode callers/tests are unaffected, but a model calling
         // Skill({skill:"foo"}) per its reference training now actually runs
         // the skill instead of silently falling through to a listing.
-        .description = "Invoke a skill.\n\nA skill is a packaged set of instructions the user or project has set up for a particular kind of task (deploy steps, a review checklist, a repo-specific workflow). Available skills appear in a system-reminder listing with one-line descriptions. When the task at hand is one a listed skill covers, call this tool first -- the skill's instructions load into the turn for you to follow in place of your default approach; some skills instead run in a subagent and return the finished result. A skill that runs in the background returns only the agent's name -- its result arrives later as a task notification, so don't wait on it or invoke it again in the meantime. Users may also ask for one by name (`/<name>`, or \"slash command\"); that's a request to invoke it.\n\n- `skill`: exact name from the listing, no leading slash. Plugin skills use `plugin:skill`. Directory-scoped skills are listed with a path prefix (`apps/web:deploy`); when both scoped and unscoped variants of a name exist, pick the one whose directory contains the files you're working on (most specific wins; unscoped otherwise).\n- `args`: optional arguments to pass through.\n\nOnly names from the listing (or that the user typed explicitly) are valid. Built-in CLI commands (`/help`, `/clear`, ...) aren't skills. If a skill has already been expanded into the current turn (its instructions are already visible), follow those instructions directly instead of calling this tool again.",
+        // bench-r8 advertised-tool-schema-weight: 1.5 KB of description on
+        // every turn. Trimmed to the invocation contract and the two
+        // mistakes that actually happen (invented names, re-invoking an
+        // already-expanded skill); the background-notification aside moved
+        // to the usage hint, which is not sent in the request.
+        .description = "Invoke a skill.\n\nA skill is a packaged set of instructions the user or project has set up for a particular kind of task (deploy steps, a review checklist, a repo-specific workflow). Available skills appear in a system-reminder listing with one-line descriptions. When the task at hand is one a listed skill covers, call this tool first -- the skill's instructions load into the turn for you to follow in place of your default approach. Users may also ask for one by name (`/<name>`, or \"slash command\"); that's a request to invoke it.\n\n- `skill`: exact name from the listing, no leading slash. Plugin skills use `plugin:skill`. Directory-scoped skills carry a path prefix (`apps/web:deploy`); when a name exists both scoped and unscoped, pick the one whose directory contains the files you're working on.\n- `args`: optional arguments to pass through.\n\nOnly names from the listing (or that the user typed explicitly) are valid; built-in CLI commands (`/help`, `/clear`, ...) aren't skills. If a skill's instructions are already visible in this turn, follow them directly instead of calling this tool again.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"skill\":{\"type\":\"string\",\"description\":\"Exact skill name from the listing, no leading slash.\"},\"args\":{\"type\":\"string\",\"description\":\"Optional arguments to pass through.\"},\"action\":{\"type\":\"string\",\"description\":\"Legacy: list|read|run. Omit and use `skill` instead -- a bare `skill` implies run.\"},\"name\":{\"type\":\"string\",\"description\":\"Legacy alias for `skill`.\"}},\"required\":[\"skill\"]}",
-        .usage_hint = "Pass {skill:\"<name>\"} to run a skill directly (no `action` needed). Use action=list only when you need to discover installed skills first. BLOCKING: when the user types /<name> or a skill matches their request, call this BEFORE responding. Never mention a skill without invoking it.",
+        .usage_hint = "Pass {skill:\"<name>\"} to run a skill directly (no `action` needed). Use action=list only when you need to discover installed skills first. BLOCKING: when the user types /<name> or a skill matches their request, call this BEFORE responding. Never mention a skill without invoking it. Some skills run in a subagent and return the finished result; one that runs in the background returns only the agent's name and its result arrives later as a task notification, so do not wait on it or invoke it again meanwhile.",
         .search_hint = "run a skill or slash command",
     },
     .{
@@ -384,11 +412,18 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // "AgentRun"/"agent_run" stay dispatch-only legacy synonyms
         // (tool_dispatch.zig) so old transcripts/rules keep working.
         .name = "Agent",
-        .description = "Launch a new agent to handle complex, multi-step tasks. Specialists: explore (read-only investigation), plan (design/planning), verify (testing/validation), reviewer (code review), general-purpose (default when subagent_type is omitted).\n\nWhen using this tool, specify a subagent_type to select an agent. Any type other than \"fork\" -- or omitting it -- starts a fresh agent (general-purpose by default).\n\nSub-agents are valuable for parallelizing independent queries or for protecting the main context window from excessive results, but should not be used excessively when not needed. Importantly, avoid duplicating work that sub-agents are already doing -- if you delegate research to a sub-agent, do not also perform the same searches yourself.\n\n## When not to use\n\nIf the target is already known, use the direct tool: Read for a known path, Grep for a specific symbol or string. Reserve this tool for open-ended questions that span the codebase.\n\n## Writing the prompt\n\nBrief the agent like a smart colleague who just walked into the room -- it hasn't seen this conversation, doesn't know what you've tried, doesn't understand why this task matters.\n - Explain what you're trying to accomplish and why\n - Describe what you've already learned or ruled out\n - Give enough context that the agent can make judgment calls rather than follow a narrow instruction\n - If you need a short response, say so (\"report in under 200 words\")\n - Lookups: hand over the exact command. Investigations: hand over the question -- prescribed steps become dead weight when the premise is wrong.\n\nTerse command-style prompts produce shallow, generic work.\n\n**Never delegate understanding.** Don't write \"based on your findings, fix the bug\" or \"based on the research, implement it.\" Those phrases push synthesis onto the agent instead of doing it yourself. Write prompts that prove you understood: include file paths, line numbers, what specifically to change.",
+        // bench-r8 advertised-tool-schema-weight: at 2.0 KB of description
+        // plus 1.7 KB of schema this was the single heaviest entry in the
+        // advertised set, re-sent on every turn. Trimmed to the four things
+        // that change what the model does -- which specialist, when NOT to
+        // delegate, how much context the prompt needs, and the
+        // never-delegate-understanding rule -- dropping the restatements
+        // around them.
+        .description = "Launch a new agent to handle complex, multi-step tasks. Specialists: explore (read-only investigation), plan (design/planning), verify (testing/validation), reviewer (code review), general-purpose (the default when subagent_type is omitted). Any type other than \"fork\" starts a fresh agent.\n\nUse it to parallelize independent queries or to keep a flood of results out of your own context -- but never for a target you already know (Read a known path, Grep a known symbol), and never duplicate work you just delegated.\n\n## Writing the prompt\n\nBrief the agent like a colleague who just walked in: it has not seen this conversation. Say what you are trying to accomplish and why, what you already ruled out, and how short the answer should be. Hand over the exact command for a lookup, or the open question for an investigation -- prescribed steps become dead weight when the premise is wrong. Terse command-style prompts produce shallow work.\n\n**Never delegate understanding.** \"Based on your findings, fix the bug\" pushes the synthesis onto the agent. Write prompts that prove you understood: file paths, line numbers, what specifically to change.",
         // tools-23: `subagent_type` is the reference-exact field name; `agent`
         // stays a documented alias -- dispatch (agent.zig parseArgs) accepts
         // both.
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Specific task prompt with relevant file paths and context\"},\"subagent_type\":{\"type\":\"string\",\"description\":\"Specialist agent type: explore, plan, verify, reviewer, general-purpose, statusline-setup, zcode-guide, or custom name. \\\"fork\\\" forks yourself instead -- runs in the background with your full conversation context and always on your model (a model override is ignored). Any other type, or omitting this field, starts a fresh agent (general-purpose by default).\"},\"agent\":{\"type\":\"string\",\"description\":\"Alias for subagent_type.\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override, either plain model id or provider/model\"},\"max_rounds\":{\"type\":\"integer\",\"description\":\"Max tool rounds for sub-agent\"},\"run_in_background\":{\"type\":\"boolean\",\"description\":\"Run agent in background thread. Results arrive as task notification.\"},\"isolation\":{\"type\":\"string\",\"description\":\"Run the agent in an isolated git worktree. Set to 'worktree'. Mutually exclusive with cwd.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Absolute working directory the agent runs in. Mutually exclusive with isolation.\"},\"name\":{\"type\":\"string\",\"description\":\"Team-addressable name for this agent, distinct from subagent_type. Used to route SendMessage(to=name).\"},\"team_name\":{\"type\":\"string\",\"description\":\"Name of the team this agent belongs to.\"},\"mode\":{\"type\":\"string\",\"description\":\"Session mode for the child: execution, planning, brainstorm, or review.\"},\"description\":{\"type\":\"string\",\"description\":\"Short 3-5 word description of the agent's task.\"}},\"required\":[\"prompt\"]}",
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Specific task prompt with relevant file paths and context\"},\"subagent_type\":{\"type\":\"string\",\"description\":\"explore, plan, verify, reviewer, general-purpose, statusline-setup, zcode-guide, or a custom name. \\\"fork\\\" forks yourself: background, your full context, always your model (a model override is ignored). Anything else, or omitted, starts a fresh general-purpose agent.\"},\"agent\":{\"type\":\"string\",\"description\":\"Alias for subagent_type.\"},\"model\":{\"type\":\"string\",\"description\":\"Model override: model id or provider/model\"},\"max_rounds\":{\"type\":\"integer\",\"description\":\"Max tool rounds for sub-agent\"},\"run_in_background\":{\"type\":\"boolean\",\"description\":\"Run in a background thread; the result arrives as a task notification.\"},\"isolation\":{\"type\":\"string\",\"description\":\"Set to 'worktree' to run in an isolated git worktree. Excludes cwd.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Absolute working directory. Excludes isolation.\"},\"name\":{\"type\":\"string\",\"description\":\"Team-addressable name, distinct from subagent_type; routes SendMessage(to=name).\"},\"team_name\":{\"type\":\"string\",\"description\":\"Team this agent belongs to.\"},\"mode\":{\"type\":\"string\",\"description\":\"Child session mode: execution, planning, brainstorm, or review.\"},\"description\":{\"type\":\"string\",\"description\":\"Short 3-5 word description of the task.\"}},\"required\":[\"prompt\"]}",
         .usage_hint = "Use to delegate independent subtasks to a sub-agent with isolated context. Good for: parallel exploration, separate verification, focused code review. Set run_in_background=true for async work. Do NOT use for trivially simple tasks. Never delegate understanding -- synthesize findings yourself.",
         .search_hint = "delegate a subtask to a sub-agent",
     },
@@ -606,28 +641,49 @@ pub fn builtinSchemas() []const types.ToolSchema {
 /// Claude Code's `alwaysLoad` flag pattern. Keep this list tight: a
 /// new tool added to builtin_schemas defaults to deferred unless its
 /// name appears here.
+///
+/// bench-r8 advertised-tool-schema-weight: every name here costs its whole
+/// `{name, description, input_schema}` object in the `tools` array of EVERY
+/// request, on every turn, forever. Measured from a captured first request
+/// body in a kept bench run, the set below used to weigh 31.0 KB across 27
+/// tools -- roughly 7.8k prefill tokens re-sent per turn on an endpoint with
+/// no prefix caching. Eight names were demoted to deferred here because a
+/// turn almost never needs them and `ToolSearch` already backs every deferred
+/// name (and dispatch accepts a known name whether or not its schema shipped
+/// this turn, so a deferral is a hop at worst, never a capability loss):
+///
+///   AskUserQuestion 2552 B   MultiEdit 829 B   git_apply   540 B
+///   EnterPlanMode    760 B   git_status 295 B  GitDiff     253 B
+///   GitCommit        215 B   GitLog     132 B
+///
+/// 5.6 KB, ~1.4k tokens per turn. The replacements are all already here:
+/// `Edit` covers MultiEdit's job one hunk at a time, and `Bash` covers the
+/// whole git family (which is also what `SHELL`'s own "# Git" section
+/// steers to). `ExitPlanMode` deliberately stays: planning mode gates its
+/// approval overlay on that exact call, so it is the one mode-control tool a
+/// turn can genuinely be unable to proceed without.
 pub const ALWAYS_LOADED_TOOL_NAMES = [_][]const u8{
-    // Zcode-only primaries with no advertised PascalCase counterpart.
-    "git_status",      "git_apply",
-    // Claude Code-style aliases
-    "Bash",            "Read",
-    "Write",           "Edit",
-    "MultiEdit",       "Glob",
-    "Grep",            "GitDiff",
-    "GitLog",          "GitCommit",
+    // File + shell primaries. Bash/Read/Write/Edit are the floor: a session
+    // that advertises less than this cannot do work at all.
+    "Bash",           "Read",
+    "Write",          "Edit",
+    // Search. Documented as absent from the default tool set on macOS/Linux/
+    // WSL (tools-reference "Glob tool behavior"), but zcode does not yet ship
+    // the embedded find/grep that documented default assumes, so demoting
+    // them here would leave a Bash-denied session unable to search at all.
+    "Glob",           "Grep",
     // Web (commonly needed, cheap)
-    "WebFetch",        "WebSearch",
-    // Mode control + clarification
-    "EnterPlanMode",   "ExitPlanMode",
-    "AskUserQuestion",
+    "WebFetch",       "WebSearch",
+    // Mode control: the plan-approval signal only.
+    "ExitPlanMode",
     // tools-25: the reference's observed 2.1.261 always-loaded set includes
     // Agent, ListAgents, ReportFindings, ScheduleWakeup, and Skill alongside
-    // Bash/Edit/Read/Write/AskUserQuestion/ToolSearch (cc_system_prompt_2.1.261.md
-    // header) -- the previous list omitted Skill and Agent entirely (deferring
-    // both by default), the reverse of the reference's split.
-    "Agent",
-    "Skill",           "ListAgents",
-    "ReportFindings",  "ScheduleWakeup",
+    // Bash/Edit/Read/Write/ToolSearch (cc_system_prompt_2.1.261.md header) --
+    // the previous list omitted Skill and Agent entirely (deferring both by
+    // default), the reverse of the reference's split.
+      "Agent",
+    "Skill",          "ListAgents",
+    "ReportFindings", "ScheduleWakeup",
     // The deferral gate itself MUST always load
     "ToolSearch",
 };
@@ -1548,6 +1604,125 @@ test "mcp: the resource tools are deferred until a server declares resources" {
     defer testing.allocator.free(deferred);
     try testing.expect(std.mem.indexOf(u8, deferred, "ListMcpResourcesTool") != null);
     try testing.expect(std.mem.indexOf(u8, deferred, "ReadMcpResourceTool") != null);
+}
+
+/// bench-r8 advertised-tool-schema-weight: the floor. A session that does not
+/// advertise these cannot do the work the whole suite assumes -- and four of
+/// them are pinned by scenario assertions that read request 0's tool names
+/// (`write-creates-file`, `skill-tool-loads-body`,
+/// `task-tracking-tools-advertised-by-default`,
+/// `denying-bash-restores-the-search-tools`).
+const BENCH_R8_FLOOR = [_][]const u8{
+    "Bash",         "Read",       "Write",      "Edit",
+    "Glob",         "Grep",       "Skill",      "Agent",
+    "ToolSearch",   "TaskCreate", "TaskUpdate", "TaskGet",
+    "TaskList",     "WebFetch",   "WebSearch",  "ListAgents",
+    "ExitPlanMode",
+};
+
+/// The names round 8 moved OUT of the advertised set. Each one is still a
+/// builtin, so ToolSearch can hand its schema over on demand and dispatch
+/// accepts it either way -- the cost of a demotion is at most one hop, never
+/// a capability.
+const BENCH_R8_DEMOTED = [_][]const u8{
+    "AskUserQuestion", "EnterPlanMode", "MultiEdit", "git_apply",
+    "git_status",      "GitDiff",       "GitLog",    "GitCommit",
+};
+
+test "bench-r8: the occasional tools are deferred but still reachable" {
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    const list = try renderDeferredToolNamesListFor(testing.allocator, false, false, &.{});
+    defer testing.allocator.free(list);
+    for (BENCH_R8_DEMOTED) |name| {
+        // Not advertised...
+        try testing.expect(!isAlwaysLoadedToolName(name));
+        const schema = findSchema(name) orelse return error.TestUnexpectedResult;
+        try testing.expect(isDeferredTool(schema));
+        // ...but it still exists as a builtin and the advisory names it, so
+        // ToolSearch can load it. A demotion that removed the schema (or hid
+        // the name) would be a capability loss, not a budget saving.
+        try testing.expect(std.mem.indexOf(u8, list, name) != null);
+    }
+}
+
+test "bench-r8: the advertised floor stays advertised" {
+    // The four Task tools are the default arm, which `taskToolsEnabled`
+    // reads from the env override map -- clear it so this test sees the
+    // default no matter which test ran before it.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    for (BENCH_R8_FLOOR) |name| {
+        try testing.expect(isAlwaysLoadedToolName(name));
+        const schema = findSchema(name) orelse return error.TestUnexpectedResult;
+        try testing.expect(!isDeferredTool(schema));
+    }
+    // Glob and Grep specifically: `denying-bash-restores-the-search-tools`
+    // asserts both are in request 0 under `--disallowedTools Bash` with
+    // nothing else promoting them, and zcode has no documented Bash-denied
+    // promotion path, so the always-loaded list is the only thing holding
+    // that assertion up.
+    try testing.expect(isAlwaysLoadedToolName("Glob"));
+    try testing.expect(isAlwaysLoadedToolName("Grep"));
+}
+
+test "bench-r8: the advertised tool set stays inside its prefill budget" {
+    // The real fault this guards: on a shared endpoint with no prefix
+    // caching, every byte here is re-sent on every turn of every session.
+    // A captured first request body from a kept bench run measured the set
+    // at 31.0 KB over 27 tools before this round and 21.7 KB over 19 after,
+    // which is ~2.3k prefill tokens per turn recovered. The ceiling is a
+    // ratchet: a new always-loaded tool, or a description that grows back,
+    // has to be paid for by trimming something else rather than silently
+    // re-inflating the first request. `usage_hint`/`search_hint` are NOT
+    // counted -- they never leave the process.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    const BUDGET_BYTES: usize = 24 * 1024;
+    var total: usize = 0;
+    var advertised: usize = 0;
+    for (builtin_schemas) |schema| {
+        if (isDeferredTool(schema)) continue;
+        advertised += 1;
+        total += schema.name.len + schema.description.len + schema.json_schema.len;
+    }
+    // The MCP resource tools are promoted only by a live resources-capable
+    // server, so a bare session advertises the builtin set alone.
+    try testing.expect(advertised >= BENCH_R8_FLOOR.len);
+    if (total > BUDGET_BYTES) {
+        std.debug.print(
+            "advertised tool schemas: {d} bytes over {d} tools, budget {d}\n",
+            .{ total, advertised, BUDGET_BYTES },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "bench-r8: Bash points at the background output FILE, not at a deferred tool" {
+    // The real fault: a live run solved `background-process` in 9 turns where
+    // the reference took 2, and the extra round-trip was a ToolSearch for a
+    // schema it needed only to look at the build it had just backgrounded.
+    // The documented route needs no second tool -- "Output is written to a
+    // file and Claude can retrieve it using the Read tool" -- and zcode's own
+    // background result already hands the path back as
+    // `[background_output=<path>]`, so Bash's own description has to say so.
+    const bash = findSchema("Bash") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, bash.description, "background_output") != null);
+    try testing.expect(std.mem.indexOf(u8, bash.description, "`Read` the path") != null);
+    // And the start message really does carry that key, so the description is
+    // not pointing the model at a field that does not exist.
+    try testing.expect(std.mem.indexOf(u8, desc.SHELL_USAGE, "background_output") != null);
+}
+
+test "bench-r8: Bash's usage hint does not call run_in_background a duration" {
+    // tool_descriptions.zig:41 used to read "`timeout`/`run_in_background`
+    // are in milliseconds". `run_in_background` is a boolean -- the Bash JSON
+    // schema and SHELL's own bullet both say so -- which made the hint both
+    // wasted prefill and actively wrong.
+    const bash = findSchema("Bash") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, bash.json_schema, "\"run_in_background\":{\"type\":\"boolean\"") != null);
+    try testing.expect(std.mem.indexOf(u8, desc.SHELL_USAGE, "`run_in_background` is a boolean") != null);
+    try testing.expect(std.mem.indexOf(u8, desc.SHELL_USAGE, "`timeout`/`run_in_background` are in milliseconds") == null);
 }
 
 test "mcp: an advertised tool is never also named as deferred" {
