@@ -4,6 +4,262 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 9 (0.12.85)
+
+Round 9 of the parity loop, five lanes. An eighth completeness pass had taken
+the scripted suite to 393 scenarios and the score to 379/393; this round closes
+all 14 remaining gaps -- file permission rules against a Bash command's
+operands, MCP tool advertisement and the context budget, the git-status
+snapshot, two hook handler types and the `autoMemoryDirectory` setting --
+reaching **393/393 = 100%**. The ratchet in `bench/baseline.json` went from 379
+to 393 ids and nothing was removed. Every item below is a zcode behaviour change
+unless its bullet names a benchmark, CI or documentation file.
+
+Three defects the lanes found that no scenario covered are fixed with them: a
+`//path` rule matched nothing at all, `ToolSearch` could not load an `mcp__*`
+schema it had deferred, and two network gates tested a tool-name prefix no MCP
+tool has carried since names were canonicalised, so they failed open.
+
+#### `Read` and `Edit` rules reach a Bash command's file operands
+
+- A `Read` or `Edit` deny rule now reaches the files a Bash command names, not
+  just the command text: a redirect operand (`> f`, `>> f`, `2> f`, `&> f`,
+  `>| f`, `< f`), a `tee` destination -- including on the right of a pipe, as in
+  `make | tee build.log` -- and the operand of a recognised file command
+  (`cat`, `head`, `tail`, `sed`, `wc`, `cmp`, `diff` and friends, with `sed`'s
+  script position and `grep`'s pattern position handled). Documented
+  (permissions, "What `Read` and `Edit` rules cover"): "In a Bash command Claude
+  Code can analyze, they also apply to redirection targets and file commands it
+  recognizes, such as `cat`, `head`, `tail`, `sed`, and `tee`." Previously the
+  Bash gate had two routes and both matched only `Bash`-tool rules, so
+  `cat secret.txt` ran under a `deny: ["Read(./secret.txt)"]` rule and put the
+  file's bytes in front of the model, and `echo ... > protected.txt` ran *and*
+  created the file under an `Edit(./protected.txt)` deny. An output redirect and
+  a `tee` target are checked against the `Edit` rules, an input redirect against
+  the `Read` rules, as the "Redirections" section splits them.
+- A Bash file operand whose path the shell only resolves when it runs now needs
+  approval instead of passing unchecked: a redirect target or a write operand
+  (`tee`, `sed -i`) that holds an expansion (`$f`, backticks), a glob, a leading
+  `~`, or a relative path after a `cd` in the same command. Documented: "A
+  target that starts with `~` or contains a glob character needs your approval",
+  and "A target that contains a glob pattern, or a relative path that follows a
+  `cd` in the same command, needs your approval even when an allow rule covers
+  it." Targets with no file behind them are still not checked (`/dev/null`,
+  `2>&1`, `<&3`, here-docs and here-strings), and a read command's own unquoted
+  glob still runs without a prompt, as "Commands such as `ls *.ts` and
+  `head src/*.py` run without a prompt despite the unquoted glob" says it must.
+- The documented `!` negation now works in a `Read`/`Edit` path rule.
+  `deny: ["Read(*.env)", "Read(!sample.env)"]` blocks every `.env` file except
+  `sample.env`; before, the `!` was not in the grammar at all, so the second
+  entry became a deny rule on the literal string `!sample.env` -- matching no
+  path -- while the first matched `sample.env` by basename, and BOTH files were
+  refused with no diagnostic. The four documented limits hold: a `!` entry
+  listed first carves nothing out, the carve-out reaches only rules from the
+  same settings source, it cannot reach a rule anchored with `/`, `~/` or `//`,
+  and it cannot reopen a file inside a directory a rule blocks as a whole
+  (`Read(secrets/**)` plus `Read(!secrets/public/**)` still blocks
+  `secrets/public`). A `!` entry with no earlier relative-path rule in the same
+  source to carve out of now says so in the debug log instead of silently doing
+  nothing. A leading `!` on a non-path rule such as `Bash(!foo)` still means the
+  literal character.
+- A `//path` permission rule -- the documented absolute-path-from-filesystem-root
+  anchor, and the spelling "Exclude sensitive files" is pasted from -- now
+  matches. The marker slash was never folded away, so every branch of the path
+  matcher compared a two-slash pattern against a one-slash path and the rule
+  matched nothing at all: `deny: ["Read(//Users/me/.ssh/**)"]` was inert. Found
+  while testing the `!` negation's anchor limit; no scenario covered it.
+- A `Read`/`Edit` deny rule on a path reached through a symlinked directory now
+  applies to both spellings of that path when the check comes from a Bash file
+  operand. On macOS, where `/tmp` resolves to `/private/tmp`, an
+  `Edit(//tmp/scratch.txt)` deny covers a write the canonicalizer rewrote to
+  `/private/tmp/scratch.txt` -- "Deny rules: apply when either the requested
+  path or the file it resolves to matches." An allow rule still judges only the
+  fully resolved path.
+- `src/core/bash_ast.zig`: `PieceIterator.next` recognises `<(`/`>(`/`=(` as the
+  start of a WORD (process substitution) before trying `redirectOperatorLen`, so
+  `diff <(cat secret.txt) x` no longer tokenizes as a bare `<` redirect to a
+  file literally named `(cat secret.txt)`.
+- `src/core/bash_ast.zig`: new `Substitution` / `SubstitutionIterator` /
+  `substitutions(word)` public API -- a forward, allocation-free iterator over
+  the commands hidden inside one word: `$( )`, backticks, `<( )`/`>( )`/`=( )`
+  and a `( )` subshell. Quote-correct in both directions (a backtick or `$(`
+  substitutes inside double quotes; nothing substitutes inside single or ANSI-C
+  quotes), steps over `${ }` while still finding a `$( )` nested in one, reports
+  a nested span once, and sets `aborted()` on an unclosed construct. New private
+  helpers `opensProcessSubstitution` and `closingParen`.
+- `src/core/bash_file_access.zig`: `collect` now delegates to a new recursive
+  `walkCommand`, and `Walk.nested` walks the body of every substitution in every
+  word as a command of its own -- so `echo $(cat secret.txt)` reports
+  `read:secret.txt` instead of nothing. `saw_cd` is inherited downward only (a
+  `cd` before a substitution reaches into it; a `cd` inside one dies with the
+  subshell). `MAX_SUBSTITUTION_DEPTH = 8`, past which the scan reports `aborted`
+  rather than descending. `Walk` gained `depth` and a shared `aborted: *bool`;
+  `walkCommand` spells its error set out because the recursion would otherwise
+  be an inferred-error dependency loop.
+- `src/core/bash_file_access.zig`: `Walk.append` drops a process-substitution
+  word (`isProcessSubstitution`) instead of recording it as a path: it is a
+  `/dev/fd/N` pipe, one of the forms the docs list as having no file behind it,
+  and `nested` has already collected the files its body really touches.
+- `src/core/permission_rules.zig`: new
+  `Store.anyFileRuleCouldMatch(cwd, access)` -- the path-free question "could
+  any deny or ask rule in scope refuse this kind of access to some path", using
+  the same `ruleToolCovers` families and `scopeMatches` as `decideFileAccess`.
+  Allow rules and negations do not count.
+- `src/core/bash_segment_permission.zig`: `shouldEscalate` takes the store and
+  cwd and escalates an unresolved READ operand when
+  `anyFileRuleCouldMatch(cwd, .read)` holds, closing the `cat secret.tx?` /
+  `cat *.txt` / `cat $f` bypass of a `Read` deny while leaving the documented
+  `ls *.ts` and `head src/*.py` no-prompt behaviour intact when no Read-family
+  rule exists. Doc comments on `evaluateFileAccess` and `shouldEscalate`
+  rewritten to say that the cited docs sentence is about prompting, not about
+  skipping the rules.
+- `src/core/bash_segment_permission.zig`: the lane's own assertion that
+  `cat *.txt`/`head src/*.py`/`cat $f` are `.allow` under
+  `deny: ["Read(./secret.txt)"]` encoded the defect; it now asserts `.ask` under
+  that store, and a new test adds a second store with no Read-family rule where
+  those commands still raise nothing.
+
+#### MCP tool advertisement and the context budget
+
+- MCP tool advertisement now follows the documented tool-search default: a
+  connected server's tools are deferred behind `ToolSearch`, and only their
+  names plus the server's `initialize` instructions load at session start.
+  `ENABLE_TOOL_SEARCH` has its first reader -- `false` loads every MCP tool
+  upfront, `auto`/`auto:N` loads them upfront only while their definitions stay
+  under N% (default 10) of the context window -- and
+  `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` keeps tool search off whatever it
+  says. New module `core/tool_search_policy.zig` owns the decision.
+- A server's `alwaysLoad` entry and a tool's own
+  `_meta["anthropic/alwaysLoad"]` now decide deferral per server and per tool:
+  `alwaysLoad: true` exempts a server regardless of `ENABLE_TOOL_SEARCH`,
+  `alwaysLoad: false` keeps every one of its tools deferred including
+  author-marked ones, and `anthropic/alwaysLoad: true` loads one tool upfront
+  when the configuration is silent. The per-tool marking is parsed off
+  `tools/list` and survives the client's tool-list cache.
+- `ToolSearch` can now load an `mcp__<server>__<tool>` schema. It searched only
+  the builtin table, so its own `mcp__` prefix fast path could never match and a
+  deferred MCP tool would have had no way back. Its `<function>` entries are
+  JSON-escaped, so a server-authored description containing a quote no longer
+  produces a block the model cannot parse. A session that denies or filters out
+  `ToolSearch` loads MCP tools upfront instead, as documented.
+- `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` is honoured and replaces both
+  documented limits -- 4,096 characters for server instructions and for a tool
+  that loads upfront, 16,384 for one loaded through tool search. The MCP tool
+  description was cut at a hardcoded 512 characters at every call site (530 on
+  the wire once the `MCP tool (<server>): ` prefix was added), and the MCP client
+  applied a second, unrelated 2,048-character cap of its own; there is now one
+  cap, resolved per tool from its deferral state, and the cut is UTF-8-safe.
+- An MCP server's `initialize` instructions reach the model again.
+  `AgentRuntime.collectMcpInstructionDeltas` and the prompt's MCP
+  system-reminder both filtered on a `mcp::` name prefix that no MCP schema name
+  has carried since names were canonicalised to `mcp__<server>__<tool>`, so
+  `envelope.mcp_server_instructions` was always empty and the whole reminder
+  block never rendered. The delta now comes from the client's handshake cache,
+  which is also what tool search needs: a server whose tools are deferred has no
+  advertised schema to derive its name from.
+- Fail-closed fix from the same stale prefix: `no-network` sandbox authorization
+  and the `allow_network = false` policy classifier both tested only for
+  `mcp::`, so a call to a real `mcp__<server>__<tool>` name ran with networking
+  denied. Both now use the new `mcp_name.isMcpToolName`, which covers both
+  spellings; the local-provider prompt's tool filter was corrected the same way.
+- `agent_tools.ToolVisibility`: the four name-only passes of the advertised-tool
+  filter chain as one predicate, plus `filterToolNames` for the half of a tool
+  round that is names only.
+- `agent_runtime`: both tool-set call sites run the deferred MCP name list
+  through that predicate before it reaches the envelope; `toolSearchReachable`
+  replaced by `toolVisibility(...).allows("ToolSearch")`.
+- `ToolSearch` no longer discloses a schema for a tool the session does not
+  have: `tool_dispatch.ToolVisibilityFilter` on the tool request, one filtered
+  searchable pool shared by the `select:`/bare-name/`mcp__`-prefix/scored paths.
+- The parallel read-only batch carries the same filter (`ToolSearch` is
+  parallel-eligible), and `tools/concurrent_executor.zig` is now named in
+  `src/main.zig` so its tests actually run.
+- Regression tests: deferred-name filtering per switch (`--disallowedTools`,
+  `permissions.deny` glob, read-only round, subagent `tools:` list),
+  `ToolSearch` disclosure on both query paths, and the batched `ToolSearch`
+  route.
+
+#### The git-status snapshot and the always-sent system prompt
+
+- Honour the documented `includeGitInstructions` gate.
+  `includeGitInstructions: false` in any settings file, or
+  `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` for one session, now keeps both git
+  surfaces out of the request: the git-status snapshot (branch, main branch,
+  `git status`, recent commits) and the commit/PR workflow section of the Bash
+  tool's description. The variable outranks the key whenever it is set, so a
+  defined-falsy `=0` forces both back on. When the snapshot is off, the `git`
+  subprocesses behind it are no longer spawned at all.
+- Replacing the system prompt in a non-interactive run (`--system-prompt`,
+  `--system-prompt-file`) now also drops the git-status snapshot, as the docs
+  specify; `--append-system-prompt` still keeps it.
+- Fixed the background-work instruction in the always-sent system prompt: it
+  told the model to call a `TaskRun` tool that does not exist and never
+  mentioned `run_in_background`. It now names the real mechanism and says the
+  `[background_output=<path>]` log already captures the command's output, so no
+  `&` or `>`/`2>&1` of the model's own is needed -- the improvised redirect was
+  putting a second writer on a log the runtime was already writing. The Bash
+  tool description says the same thing.
+- The always-sent tool-protocol reminder no longer points repository-change
+  questions at the deferred `GitDiff` tool, which costs a ToolSearch round-trip
+  the model cannot see coming; it names Bash and ToolSearch instead.
+- The invariant guard on always-sent prompts now also scans the
+  `zcode-tool-protocol` reminder, and catches a name that is no tool at all
+  rather than only a deferred one.
+
+#### Hook input templates and the http hook env allowlist
+
+- An `mcp_tool` hook's `input` template now resolves the documented dotted paths
+  (`${tool_input.file_path}`), instead of substituting an empty string into
+  every one of them.
+- A value substituted into an `mcp_tool` hook's `input` is JSON-escaped when it
+  lands inside a string, so a path containing a quote, a backslash or a newline
+  no longer hands the server a malformed document.
+- The `httpHookAllowedEnvVars` setting is now read and enforced -- an http hook
+  can interpolate a variable into a header only when both its own
+  `allowedEnvVars` and that setting name it. The setting narrows what a header
+  may carry; the request itself still goes out.
+- `src/core/hook_exec_http.zig`: `readEnvAllowlist` now treats the
+  enterprise-managed `policy` settings tier as a ceiling on the
+  `httpHookAllowedEnvVars` merge -- its list replaces what the lower (including
+  untrusted workspace) sources accumulated, and a `capped_by_policy` latch stops
+  any later source widening it again, so an untrusted `.claude/settings.json`
+  can no longer add a name the managed policy withholds.
+- `src/core/hook_exec_http.zig`: doc comments on `readEnvAllowlist` and
+  `EnvAllowlist` now state the ceiling rule, why the union direction is the one
+  that must fail closed, and that it is equivalent to intersecting the union
+  with the managed list.
+- `src/core/hook_exec_http.zig`: two regression tests added -- a managed policy
+  list that a project plus a local list try to extend, and an empty managed list
+  against a workspace list naming a secret; both assert through
+  `envVarPermitted`, i.e. the full gate, not just the reader.
+
+#### `autoMemoryDirectory` from `settings.json`
+
+- `settings.json` `autoMemoryDirectory` now reaches the auto-memory subsystem.
+  The whole feature was in place -- `memory_gate.getAutoMemPath` resolves
+  `cfg.auto_memory_directory` (with `~/` expansion and the documented
+  absolute-path validation), and `prompt_helpers.renderDynamicSystemPolicy`
+  loads that directory's `MEMORY.md` into the system prompt at session start --
+  but the only writer of the field was the zcode-native TOML key
+  `auto_memory_directory`. A `settings.json` value, documented as read from "any
+  settings scope", was dropped and the index was read from the default
+  `~/.zcode/memory` leaf instead. `applySettingsJsonBridge` now reads the key
+  across every settings source.
+- Security: a repository-supplied `.claude/settings.json` /
+  `.claude/settings.local.json` may not set `autoMemoryDirectory` until
+  `zcode trust allow`. The resolved directory is the write carve-out the tool
+  filters consult (`memory_gate.isAutoMemPath`), so a clone setting it to `/`
+  would have turned that carve-out into a filesystem-wide write permission --
+  the same reason the TOML spelling was already in the untrusted-workspace
+  deny-list. The JSON spelling now fails closed with it; the user, `--settings`
+  and managed scopes are unaffected.
+
+#### Benchmark and release
+
+- `build.zig.zon`: version 0.12.84 -> 0.12.85.
+- `bench/baseline.json`: the ratchet went from 379 to 393 ids; nothing was
+  removed. `bench/README.md` records the eighth completeness pass and round 9.
+
 ### Parity benchmark, round 8 (0.12.84)
 
 Round 8 of the parity loop, six lanes. A seventh completeness pass had taken the

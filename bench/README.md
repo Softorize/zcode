@@ -84,7 +84,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 369 / 369 = 100%** (zcode 0.12.84, reference `claude` 2.1.333).
+**Current score: 393 / 393 = 100%** (zcode 0.12.85, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -294,6 +294,24 @@ removed. A sixth lane carried no scripted scenario: it took the advertised tool
 set from 31.0 KB over 27 tools to 21.6 KB over 19, which is ~2.3k prefill tokens
 off every request and is measured against kept request bodies rather than by a
 scenario.
+
+An eighth completeness pass then added 24 more scenarios, all of which the
+reference passes, taking the suite to 393 and the score to 379/393. The 14
+failures clustered in five places: a `Read`/`Edit` rule never reached the files
+a Bash command names (and the gitignore `!` carve-out was absent from the rule
+grammar), the `mcp_tool` and http hook handler types dropped `${tool_input.*}`
+and ignored `httpHookAllowedEnvVars`, the MCP context budget ignored tool
+search, `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` and a server's `initialize`
+instructions, `autoMemoryDirectory` had no reader in any settings scope, and
+neither `includeGitInstructions: false` nor `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS`
+removed the git-status snapshot. Round 9 closed all 14 across five lanes,
+reaching **393/393 = 100%**. The ratchet went from 379 to 393 ids and nothing
+was removed. Three defects the lanes found that no scenario covered are fixed
+with them: a `//path` rule — the documented filesystem-root anchor — matched
+nothing at all, `ToolSearch` could not load an `mcp__*` schema it had deferred,
+and both the `no-network` sandbox profile and the `allow_network = false`
+classifier tested a tool-name prefix no MCP tool has carried since names were
+canonicalised, so they failed open. See the 0.12.85 section of `CHANGELOG.md`.
 
 One finding outlived its lane, and it is a property of the *harness* worth
 recording here: the three `bash-tool` scenarios that turn on a command
