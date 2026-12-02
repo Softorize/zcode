@@ -4,6 +4,291 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 6 (0.12.81)
+
+Round 6 of the parity loop, six lanes. The scripted suite reaches
+**320/320 = 100%**; the ratchet in `bench/baseline.json` went from 296 to
+320 ids and nothing was removed. Every item below is a zcode behaviour
+change unless its bullet names a benchmark or documentation file.
+
+#### The settings.json bridge and the Anthropic wire knobs
+
+- Added: the `promptCacheTtl`, `modelOverrides` and `fallbackModel`
+  settings.json keys now reach `Config`. All three were parsed and dropped, so
+  a team that standardised a fleet from settings silently got the defaults.
+  `fallbackModel` takes the documented array of aliases or IDs (a bare string
+  is accepted as the one-entry form) and its first usable entry drives the
+  existing single-hop overload swap; `--fallback-model` still outranks it for
+  one session.
+- Added: `CLAUDE_CODE_PROMPT_CACHE_TTL`, with the rest of the documented
+  precedence chain around it -- `FORCE_PROMPT_CACHING_5M` outranks it, and it
+  outranks the `promptCacheTtl` setting, which outranks
+  `ENABLE_PROMPT_CACHING_1H`. `5m` and `1h` are the only values accepted;
+  anything else is dropped rather than guessed at, since the API bills
+  one-hour cache writes at a higher rate. `core/prompt_cache_ttl.zig` is the
+  single owner of the chain.
+- Added: an Anthropic request that asks for the one-hour prompt cache now
+  carries `"ttl":"1h"` on every `cache_control` breakpoint it writes --
+  system, user prefix and tools together, never a subset -- and advertises the
+  `extended-cache-ttl-2025-04-11` beta on `anthropic-beta`, which the field
+  requires. The five-minute default is still an omitted field, so the default
+  request body is unchanged.
+- Added: `modelOverrides` substitutes the provider-specific model id (a
+  Bedrock inference-profile ARN, a Foundry deployment, a Vertex version) on
+  the wire, so an administrator can route each model version to one profile
+  for governance or cost allocation. The substitution is wire-only --
+  `/model`, the picker and session records keep the Anthropic spelling -- and
+  the match is exact, so `claude-sonnet-4-5` never captures
+  `claude-sonnet-4-5-20250929`.
+- Added: `prompt_cache_ttl` as the TOML spelling of `promptCacheTtl`, and both
+  the resolved lifetime and the model map now appear in
+  `zcode config --resolved` and `/config`, so an operator can see which
+  routing and which billing rate a run is actually using.
+- src/core/model_overrides.zig: added a process-wide `runtime_map` with
+  `configureRuntimeMap` / `resetRuntimeMapForTesting`; `apply` now consults
+  the request's map and then the installed one via a new `lookup` helper.
+  Module header documents why the map must be a floor and why the
+  adapter/parameter route cannot reach the hook path.
+- src/main.zig: install the merged map once from
+  `loaded_cfg.config.model_overrides.items`, next to
+  `egress.configureRuntimePolicy`, after every settings layer merges and
+  before anything can send.
+- src/core/compaction.zig: StubAdapter records `seen_model` /
+  `seen_overrides`; new test that an auto-compaction request resolves to the
+  mapped inference profile.
+- src/core/hook_exec_prompt.zig: RecordingAdapter records `last_model` /
+  `last_overrides`; new test that a prompt hook's model query honours the
+  fleet map (the path with no Config in scope).
+- src/providers/anthropic.zig: new test that `writeRequestBody` maps a request
+  whose `model_overrides` is left at its default.
+
+#### Documented environment variables that did nothing
+
+- fix: `CLAUDE_CODE_RESTRICTED=1` now starts the session in restricted mode,
+  the same as `--restricted`. It is read only from the launching environment,
+  never from a settings `env` block.
+- fix: `CLAUDE_CODE_DEBUG_LOGS_DIR` now places the debug log at the path it
+  names. It only moves the sink -- `--debug`, `/debug` or `DEBUG` still has to
+  turn logging on -- and an explicit `--debug-file` outranks it.
+- fix: `CLAUDE_CODE_PROJECT_DIR_NAME` now names the `projects/<name>`
+  directory a session's transcript and auto memory are stored under, in place
+  of one derived from the working-directory path. Read only from the launching
+  environment.
+- fix: a new session's transcript now lands in its per-project
+  `projects/<name>/` directory, as documented, instead of the pre-sharding
+  flat `sessions/` directory. `store.active_cwd` was only set on the
+  `--resume` / `--continue` paths.
+- fix: `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` are now honoured for the API
+  host, `WebFetch`'s HTTP transport and HTTP MCP servers. Two things stopped
+  them: a plaintext-loopback base URL wrote curl's `noproxy = "*"`, which
+  overrides the environment and `~/.curlrc`; and curl reads `http_proxy` in
+  lower case only, so the uppercase spelling the docs give was dropped for
+  every `http://` URL. Plaintext to a private LAN address still never crosses
+  a proxy.
+- src/core/proxy_env.zig: run the resolved `no_proxy` list through the same
+  `valueIsUsable` control-byte guard as `proxy`, so a NO_PROXY carrying a
+  newline is refused instead of being written into the curl `-K` config file;
+  `valueIsUsable` now takes the variable family for its warning and subsumes
+  the emptiness check for both fields.
+- src/core/proxy_env.zig: corrected the module header and the
+  `Resolution.no_proxy` doc, which said the list was "passed on verbatim" --
+  it is unparsed (curl keeps the matching rules) but now checked.
+- src/providers/common.zig: `escapeCurlConfigQuoted` is line-safe by
+  construction for every value written into the curl config --
+  `\n`/`\r`/`\t`/`\v` are emitted as curl's own config escapes (lossless:
+  curl's quoted-argument unescaper reverses them), and the remaining C0 bytes
+  and DEL, which that syntax cannot represent, return
+  `error.CurlConfigValueUnescapable` so the request fails closed.
+- src/providers/common.zig: the `writeCurlRequestFiles` noproxy comment no
+  longer claims the list is forwarded verbatim-unchecked, and points at the
+  guard it depends on.
+- src/core/proxy_env.zig (test): the existing control-character test now also
+  covers `NO_PROXY` with an embedded newline and `no_proxy` with a DEL byte,
+  for both an http:// and an https:// URL.
+- src/providers/common.zig (test): the curl-config proxy test gained a case
+  asserting a newline-bearing `NO_PROXY` writes no `noproxy` line and leaks
+  neither the `output = ` nor the second `url = ` payload into the file.
+- src/providers/common.zig (test): new test "no curl config value can open a
+  line of its own, whatever it carries" pins the escape function's exact
+  output bytes, its refusal of unescapable control bytes (NUL, ESC, DEL), and
+  the whole-file property that a newline inside a header value adds no config
+  line while still delivering the value inside its own `header` directive.
+
+#### MCP `tools/list` `_meta` annotations and call admission
+
+- mcp: `tools/list` `_meta` annotations are read.
+  `anthropic/maxResultSizeChars` now raises that tool's persist-to-disk
+  threshold above the 50,000-character default (clamped to the documented
+  500,000 ceiling) instead of every tool using the default -- the
+  raise-and-clamp rule and the context field that carries it already existed,
+  but `invoke` passed a hard-coded null, so a tool declaring 200,000 still
+  spilled its 60,000-character result to a blob file.
+- mcp: a tool whose `tools/list` entry sets
+  `_meta["anthropic/requiresUserInteraction"]` is admitted only through a
+  prompt. The gate runs ahead of the rule store, because an allow rule that
+  matches the tool does not skip the prompt; it does not record a session
+  grant, since the approval is per call; and a bypass posture does not price
+  it away. In a `-p` run with nobody to answer, the call is denied with
+  `is_error: true` and the tool does not run (previously an allow rule let it
+  through and it ran).
+- permissions: `--permission-prompt-tool` can now rewrite a call it approves
+  -- "To change the input, add `updatedInput` to the allow object".
+  `RelayDecision.allow` carries the rewritten input, the approver holds it for
+  the tool gate, and it joins the same substitution seam a
+  `PermissionRequest` hook's `updatedInput` already uses, including the same
+  re-evaluation against the sandbox, the enterprise policy file, the
+  path-safety floor and the deny rules. Only an `allow` may rewrite, and an
+  `updatedInput` that is not an object is ignored rather than turned into a
+  refusal.
+- mcp: `CLAUDECODE=1` now reaches a spawned stdio MCP server, which the
+  documented subprocess list names alongside the Bash tool and hook commands.
+  A per-server `env` entry still overrides it.
+- src/agent_tools.zig: extracted `permissionRuleDenyTrace` from
+  `permissionRuleGate`'s deny arm, and called it from
+  `requiresUserInteractionGate` so the deny half of the rule store is
+  consulted before the annotation's gate settles the call; doc comment
+  corrected to say the gate outranks only the allow/ask classes.
+- src/core/approval.zig: `Decision.prompted` (default false), set true in all
+  four branches that actually invoke `prompt_cb`, because the approval state
+  cannot distinguish a prompt from a yolo/`--auto-approve-high`
+  auto-approval.
+- src/agent_tools.zig: `runApprovedHonouringRewrite` now takes the whole
+  `Decision` and skips `approverRewrite` unless `prompted`; the `ask`-rule arm
+  of `permissionRuleGate` does the same.
+- src/sdk/structured_io.zig: `RelayApprover.updatedInputCb` is single-use --
+  it moves the rewrite to a new `consumed_updated_input` slot so a second
+  reader gets null while the first reader's borrow stays valid;
+  `clearUpdatedInput` frees both.
+- src/agent_runtime.zig: the parallel read-only decide loop stamps the relay's
+  `setPending` per call, as `executeToolCallDispatch` does -- closes the
+  stale-rewrite carry-over and the pre-existing stale
+  `pending_tool_name`/`pending_input_json` in `can_use_tool` requests raised
+  from that loop.
+- tests: deny-rule-beats-annotation regression (interactive, approver asserted
+  never asked, refusal text `denied by permission rule`); auto-approved call
+  with a relay handler that always offers a rewrite asserted to run the
+  model's args; single-use slot regression in the SDK layer.
+
+#### `--output-format stream-json`: tool input integrity
+
+- fix(sdk): a tool argument whose string value looks like a JSON scalar with
+  trailing whitespace (`"49\n"`) no longer loses its string type or splits the
+  `--output-format stream-json` NDJSON line in two, which silently cost a host
+  the whole `tool_use` event while its `tool_result` went out unpaired.
+- fix(sdk): `tool_use.input` is validated before it is spliced into a
+  stream-json line -- newline-bearing input is re-serialized, and input that
+  will not parse goes out as a JSON string -- so a bad conversion can never
+  end the line early.
+- fix(cli): a `--output-format stream-json` run whose lines the stdout guard
+  had to divert to stderr now says so and exits 1. Keeping stdout parseable is
+  not the same as keeping it complete, and the run used to exit 0 with the
+  stream silently short.
+
+#### The `CLAUDECODE` subprocess marker
+
+- Fixed: `CLAUDECODE=1` is now exported into every subprocess zcode spawns --
+  Bash tool commands (foreground and `run_in_background`), hook commands
+  (sync, async and legacy `.sh` file hooks) and the `statusLine` command.
+  Previously only the shell-snapshot capture child got it, so
+  `printenv CLAUDECODE` in a Bash call printed nothing and a hook script saw
+  an empty value.
+- Fixed: the `statusLine` command is now spawned with an environment at all.
+  It previously ran with no `environ_map`; it now gets the parent environment
+  plus the marker, so a status-line script can still find `git` on PATH.
+- src/tools/shell.zig: buildBackgroundCommandStringWithSnapshot now emits one
+  unconditional `/usr/bin/env [-u NAME]... CLAUDECODE=1 ` prefix instead of an
+  optional scrub prefix followed by a bare `CLAUDECODE=1 ` shell assignment,
+  so the string stays valid when composed after a utility name.
+- src/tools/shell.zig: scrubEnvUnsetPrefix -> backgroundEnvPrefix (no longer
+  optional; the scrub-enabled gate moved inside it) and renderEnvUnsetPrefix
+  -> renderBackgroundEnvPrefix (now also renders the marker operand); doc
+  comments record why the prefix may not be shell syntax.
+- src/tools/shell.zig: extracted
+  composeBackgroundLaunch(allocator, sandboxed_command) from runBackground so
+  a test can execute the exact `nohup ... & echo $!` line production executes.
+- src/tools/shell.zig: new test "the backgrounded command string still runs
+  after nohup execs it" - runs the composed string in a tmp cwd for both scrub
+  states, polls for the detached child's output, asserts it is `1`, and
+  asserts the string's first word contains no `=`.
+- src/tools/shell.zig: removed the skip-on-"FAILED"/"background failed" arm
+  from "runBackground reports success for a long-lived command"; the profile
+  is danger-full-access, so there is no sandbox refusal for it to absorb.
+- src/tools/shell.zig: "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB reaches a
+  backgrounded Bash command" scrub-off arm asserts the absence of any ` -u `
+  rather than the absence of `/usr/bin/env`, since env is no longer the
+  scrub's exclusive wrapper.
+- src/tools/shell.zig: "the background scrub prefix unsets exactly what the
+  foreground scrub removes" now sets `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`,
+  matching the scrub-on foreground map it is compared against.
+
+#### The headless structured-output contract
+
+- fix(headless): a `--json-schema` run the model never satisfies now FAILS
+  instead of exiting 0 with `subtype: success`, an empty `result` and no
+  `structured_output` field. `StructuredOutput` is zcode's own
+  answer-delivery channel, but it was being asked for permission: `decide`
+  answered `.ask`, an unattended `--print` run has nobody to ask, and the one
+  tool the run requires came back "permission mode requires interactive
+  approval" with zcode's own answer tool listed in the envelope's
+  `permission_denials`.
+- fix(headless): the `StructuredOutput` tool validated the model's payload
+  against nothing, because the active `--json-schema` was never threaded into
+  the tool request. It accepted every payload and echoed it back as a success,
+  so the documented corrective message -- the only thing that tells the model
+  WHAT the validator rejected -- could not be produced on any code path.
+- fix(agent-loop): a repeated `StructuredOutput` call is no longer absorbed by
+  the no-progress stall guard. A model that cannot satisfy the schema re-sends
+  a byte-identical call, and the guard read that as "nothing more to do" and
+  ended the turn as `completed`; it is the one repeat with a documented
+  ceiling of its own, which fails the run rather than completing it.
+- fix(agent-loop): the structured-output retry ceiling can now fire for a
+  tool-shaped answer. The retry/attempt block was guarded on a final TEXT
+  answer (`tool_calls.len == 0`), so with the schema delivered as a tool the
+  typed `error_max_structured_output_retries` subtype was defined and never
+  reached. A non-conforming final text and a non-conforming `StructuredOutput`
+  payload now share one budget.
+- feat(env): `MAX_STRUCTURED_OUTPUT_RETRIES` is read. It previously had no
+  reader at all -- only the TOML key looked at the setting -- so an operator
+  who pinned the variable got the default 5 regardless. A pinned 0 or
+  non-numeric value is ignored rather than silently disabling
+  `--json-schema`.
+- fix(headless): the structured-output budget counts ATTEMPTS, not retries on
+  top of a first try ("Defaults to 5, a first attempt plus four retries").
+  The budget was tested before the attempt was charged, so a budget of N cost
+  N + 1 model requests: every `--json-schema` run paid for one more round of
+  tokens than was asked for.
+- src/agent_tools.zig: moved the `isAnswerChannelTool` exemption from above
+  `modeVetoesCall` to just after the `permissionRuleGate` switch, so a
+  `permissions.deny` rule's `.refused` arm and the mode veto both decide the
+  call again.
+- src/agent_tools.zig: the exemption now fires `firePermissionRequestHook` +
+  `permissionRequestVerdict` itself (allow/deny/updatedInput all honoured)
+  before auto-approving, so `--permission-prompt-tool` keeps its say on the
+  answer channel.
+- src/agent_tools.zig: rewrote the exemption's doc comment to enumerate
+  exactly which controls still apply and state that only the generic tail
+  (`approval.evaluate` + the prompt) is skipped.
+- src/agent_tools.zig: added the answer-channel exemption to
+  `modeVetoesCall`'s list of authorizing paths below it, plus a note that the
+  list must stay exhaustive.
+- src/agent_tools.zig: reflowed a pre-existing line-order garble in the
+  `--restricted` gate comment (from 5cfa151) and noted there that the
+  exemption sits below the rule engine for exactly that delegation.
+- src/core/approval.zig: corrected `isAnswerChannelTool`'s audit list, which
+  omitted deny rules and the permission-prompt tool; it now names them and
+  warns against hoisting the exemption above the rule gate.
+- src/agent_tools.zig: new regression test `bench-r6
+  headless-structured-output: the answer-channel exemption does not outrank a
+  deny rule or the permission-prompt tool` with helper
+  `runAnswerChannelGateCase` + `AnswerChannelGateCase`.
+- src/agent_tools.zig: gave the existing lane test the HOME redirect it was
+  missing (`PreToolHookTestEnv.install`), so settings-file hooks on either
+  side of the exemption are hermetic.
+
+#### Release
+
+- build.zig.zon: version 0.12.80 -> 0.12.81.
+
 ### Parity benchmark, round 5 (0.12.80)
 
 Round 5 of the parity loop, six lanes. The scripted suite reaches **296/296 =

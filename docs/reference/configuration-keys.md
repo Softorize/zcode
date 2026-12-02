@@ -17,6 +17,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `fallback_provider` | string | any |
 | `fallback_model` | string | any |
 | `small_fast_model` | string | any |
+| `prompt_cache_ttl` | string | `5m`, `1h` |
 | `provider_api_key` | string | any |
 | `provider_base_url` | string | any |
 | `local_base_url` | string | any |
@@ -131,4 +132,4 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `spinner_tips_exclude_default` | boolean | any |
 | `reasoning_effort` | string | `auto`, `low`, `medium`, `high`, `max` |
 
-119 keys accepted.
+120 keys accepted.
