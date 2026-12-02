@@ -208,6 +208,7 @@ comptime {
     _ = @import("core/hooks_runtime_wire_test.zig");
     _ = @import("core/audit_session_events_test.zig");
     _ = @import("core/settings_sources.zig");
+    _ = @import("core/sandbox_settings.zig");
     _ = @import("core/status_line.zig");
     _ = @import("core/config_migrations.zig");
     _ = @import("core/mcp_name.zig");
@@ -1648,6 +1649,14 @@ pub fn main(init: std.process.Init) !void {
             } else null,
         ));
     }
+
+    // The documented `sandbox.*` settings.json family, read once for the
+    // process. Deliberately AFTER `installFlagSource` and
+    // `installEnabledSources` above: both decide which scopes it may read, and
+    // `--setting-sources` excluding a scope is documented to drop that scope's
+    // `sandbox.filesystem` entries from the sandbox configuration, which only
+    // happens if the selection is already installed when the family is loaded.
+    @import("core/sandbox_settings.zig").install(cwd);
 
     // Workspace trust needs to know which kind of run this is before anything
     // reads a repo-supplied settings file, because the documented trust table

@@ -117,6 +117,76 @@ unknown-profile branch and every tool call is refused. Use
 `--cwd <path>` sets the workspace root and `--add-dir <dir>` (repeatable) adds
 further directories tools may reach.
 
+### The `sandbox` settings.json family
+
+The profile above is zcode's own name for one of five fixed shapes. The nested
+`sandbox` object in a `settings.json` configures whichever shape is in force,
+and is read from every settings scope the session loads:
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "autoAllowBashIfSandboxed": true,
+    "allowUnsandboxedCommands": false,
+    "excludedCommands": ["docker *"],
+    "filesystem": {
+      "denyRead": ["~/.aws"],
+      "allowRead": ["~/.aws/config"],
+      "denyWrite": ["./generated"],
+      "allowWrite": ["/tmp/build"]
+    },
+    "credentials": {
+      "envVars": [{ "name": "DATABASE_URL", "mode": "deny" }]
+    }
+  }
+}
+```
+
+| Key | Effect |
+| --- | --- |
+| `enabled` | Turns the family on. zcode sandboxes Bash either way (the profile decides that), so this gates the two keys that only mean something while the sandbox is running: `autoAllowBashIfSandboxed` and `excludedCommands` |
+| `autoAllowBashIfSandboxed` | A Bash call that will really run behind the sandbox needs no permission prompt. Deny rules, content-scoped ask rules such as `Bash(git push *)`, the permission mode's veto and a `PreToolUse` hook all still decide the call; only a **bare** `Bash` ask rule is skipped |
+| `allowUnsandboxedCommands` | `false` makes zcode ignore a call's `dangerouslyDisableSandbox` parameter outright -- it is not prompted for and an approval cannot re-open it |
+| `excludedCommands` | Commands that run **outside** the sandbox, with no filesystem restrictions. Each entry is a `Bash(...)` rule body, every command in a compound call has to match, and a command carrying a substitution, separator or redirection matches nothing. This is the only route out of the sandbox once `allowUnsandboxedCommands` is `false` |
+| `filesystem.denyRead` / `allowRead` / `denyWrite` / `allowWrite` | Paths the sandboxed command may not read or write, and narrower paths that re-open part of a denied region. Where two rules overlap the narrower path wins, in both directions |
+| `credentials.envVars` | `"mode": "deny"` removes the variable from the environment of every Bash child. `"mode": "mask"` is treated as a deny, because zcode has no TLS-terminating proxy to mask at and passing the real credential through is the one reading that leaks it |
+| `credentials.files` | A `"mode": "deny"` entry is enforced as a `filesystem.denyRead` on that path |
+
+Paths use ordinary conventions: `/tmp/build` is absolute, `~/.kube` is relative
+to the home directory, anything else is relative to the workspace. (This is
+**not** the `//absolute` / `/project-relative` dialect `Read` and `Edit`
+permission rules use.) Arrays from different scopes are merged rather than
+replaced, and a scope `--setting-sources` excludes contributes nothing.
+
+Two deliberate narrowings:
+
+* `allowWrite` is ignored under the `read-only` profile. It is the one key in
+  the family that widens the sandbox, and `--sandbox read-only` is an explicit
+  command-line choice that a settings file must not undo. Every deny still
+  applies there, because a deny only ever narrows.
+* A wildcard path entry (`~/**/.env`) is enforced on macOS, where the Seatbelt
+  profile can express it as an anchored regex. Linux's bwrap backend has no
+  path-pattern primitive, so such an entry is skipped with a warning -- name
+  the paths without a wildcard to have them enforced on both platforms.
+
+### What a Bash child inherits
+
+A sandboxed Bash command gets the parent environment, minus three things:
+
+1. an always-on floor, with no setting that can turn it off: the credentials
+   zcode itself authenticates with (`ANTHROPIC_API_KEY` and the other provider
+   keys), everything under `ZCODE_` (which includes the session key and the
+   sandbox escape hatch), and the dynamic-loader overrides `LD_*`, `DYLD_*`
+   and `PYTHONPATH`;
+2. the credential-looking names `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` removes,
+   when the operator sets that variable. It keeps `GITHUB_TOKEN` under the
+   default `workspace-write` profile so `gh` keeps working, and not under
+   `read-only` or `no-network`;
+3. every name `sandbox.credentials.envVars` denies -- which, since there is no
+   built-in credential deny list, is the control to reach for to keep a
+   `DATABASE_URL` or `REDIS_URL` out of a command.
+
 ### Letting a file tool out of the working directories
 
 An `Edit(*)`, `Write(*)` or `NotebookEdit(*)` allow rule pre-approves that

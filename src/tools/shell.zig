@@ -6,6 +6,7 @@ const rng = @import("../core/rng.zig");
 const clock = @import("../core/clock.zig");
 const builtin = @import("builtin");
 const sandbox_mod = @import("../core/sandbox.zig");
+const sandbox_settings = @import("../core/sandbox_settings.zig");
 const http_common = @import("../providers/common.zig");
 const hint_protocol = @import("../core/hint_protocol.zig");
 const tool_helpers = @import("helpers.zig");
@@ -478,6 +479,10 @@ const ExecutionPlan = struct {
     child_cwd: []u8,
     env_map: ?std.process.Environ.Map = null,
     temp_dir: ?[]u8 = null,
+    /// True when a `sandbox.excludedCommands` entry took this command out of
+    /// the sandbox, so the `[shell_result]` contract reports what actually
+    /// happened instead of the session profile's name for it.
+    excluded_from_sandbox: bool = false,
 
     fn deinit(self: *ExecutionPlan, allocator: std.mem.Allocator) void {
         for (self.argv) |arg| allocator.free(arg);
@@ -605,6 +610,13 @@ pub fn runWithSnapshotAndEnv(
         planKindForTimeoutAction(timeout_action),
     );
     defer plan.deinit(allocator);
+
+    // What the `[shell_result]` contract reports. A command a
+    // `sandbox.excludedCommands` entry took out of the sandbox really did run
+    // unconfined, so reporting the session profile's "enforced" for it would
+    // be a false statement to the model about the command it just ran.
+    const effective_sandbox_status: []const u8 =
+        if (plan.excluded_from_sandbox) "excluded" else sandboxStatus(sandbox_profile);
 
     // reliability-06: the interrupt path, restored. This used to be a single
     // blocking `std.process.run` with only a kernel timeout, so a model that
@@ -760,7 +772,7 @@ pub fn runWithSnapshotAndEnv(
         }
         try appendShellResultContract(&out, .{
             .sandbox_profile = sandbox_profile,
-            .sandbox_status = sandboxStatus(sandbox_profile),
+            .sandbox_status = effective_sandbox_status,
             .exit_code = null,
             .termination = if (moved_to_background) "moved_to_background" else "timeout",
             .return_code_interpretation = if (moved_to_background) "moved_to_background" else "timeout",
@@ -780,7 +792,7 @@ pub fn runWithSnapshotAndEnv(
         try out.writer().writeAll("\n[cancelled by user]\n");
         try appendShellResultContract(&out, .{
             .sandbox_profile = sandbox_profile,
-            .sandbox_status = sandboxStatus(sandbox_profile),
+            .sandbox_status = effective_sandbox_status,
             .exit_code = null,
             .termination = "cancelled",
             .return_code_interpretation = "cancelled",
@@ -810,7 +822,7 @@ pub fn runWithSnapshotAndEnv(
             const semantic = command_semantics.interpret(command, @intCast(code));
             try appendShellResultContract(&out, .{
                 .sandbox_profile = sandbox_profile,
-                .sandbox_status = sandboxStatus(sandbox_profile),
+                .sandbox_status = effective_sandbox_status,
                 .exit_code = @intCast(code),
                 .termination = "exited",
                 .return_code_interpretation = returnCodeInterpretation(code, semantic),
@@ -828,7 +840,7 @@ pub fn runWithSnapshotAndEnv(
             try out.writer().writeAll("\n[exit=nonstandard]\n");
             try appendShellResultContract(&out, .{
                 .sandbox_profile = sandbox_profile,
-                .sandbox_status = sandboxStatus(sandbox_profile),
+                .sandbox_status = effective_sandbox_status,
                 .exit_code = null,
                 .termination = "nonstandard",
                 .return_code_interpretation = "nonstandard_termination",
@@ -1337,9 +1349,12 @@ pub fn buildBackgroundCommandStringWithSnapshot(
 /// last, inside the script, it still removes any such name we know of, but a
 /// name only the profile introduces is outside what this can see.
 fn backgroundEnvPrefix(allocator: std.mem.Allocator) ![]u8 {
-    // Nothing to unset unless the operator asked for the scrub, and then the
-    // marker alone is the whole prefix -- no need to read the environment.
-    if (!subprocessEnvScrubEnabled()) return renderBackgroundEnvPrefix(allocator, &.{});
+    // Nothing to unset unless the operator asked for the scrub or named a
+    // credential, and then the marker alone is the whole prefix -- no need to
+    // read the environment.
+    const scrub = subprocessEnvScrubEnabled();
+    const denied = sandbox_settings.current().denied_env_vars;
+    if (!scrub and denied.len == 0) return renderBackgroundEnvPrefix(allocator, &.{});
 
     var names = std.array_list.Managed([]const u8).init(allocator);
     defer names.deinit();
@@ -1350,7 +1365,15 @@ fn backgroundEnvPrefix(allocator: std.mem.Allocator) ![]u8 {
     var it = parent.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (subprocessEnvScrubRemoves(key)) try names.append(key);
+        // `sandbox.credentials.envVars` applies here too, and unconditionally:
+        // a backgrounded command is still a command the operator said may not
+        // see that variable, and this string is the ONLY way to reach a child
+        // that takes no env map.
+        if (sandbox_settings.current().deniesEnvVar(key)) {
+            try names.append(key);
+            continue;
+        }
+        if (scrub and subprocessEnvScrubRemoves(key)) try names.append(key);
     }
     // Sorted for a stable, reviewable command string.
     std.mem.sort([]const u8, names.items, {}, struct {
@@ -1470,6 +1493,24 @@ fn buildExecutionPlan(
 
     if (!sandbox_mod.requiresEnforcedShellSandbox(sandbox_profile)) {
         return buildDirectPlan(allocator, cwd, exec_command, child_env);
+    }
+
+    // `sandbox.excludedCommands`: "name commands that Claude Code runs outside
+    // the sandbox", which means "no filesystem restrictions and no network
+    // proxy" -- i.e. the direct plan. The RAW command is what the entry is
+    // matched against, not `exec_command`: the snapshot source, the
+    // `CLAUDE_ENV_FILE` source and `CLAUDE_CODE_SHELL_PREFIX` are zcode's own
+    // wrapping, and matching an operator's pattern against them would make the
+    // answer depend on settings that have nothing to do with the exclusion.
+    //
+    // This is the ONLY route out of the sandbox for a tool call. A per-call
+    // `dangerouslyDisableSandbox` goes through `agent_tools
+    // .resolveBashSandboxProfile`, which is where `allowUnsandboxedCommands`
+    // decides whether the parameter is honoured at all.
+    if (sandbox_settings.current().excludesCommand(allocator, command)) {
+        var plan = try buildDirectPlan(allocator, cwd, exec_command, child_env);
+        plan.excluded_from_sandbox = true;
+        return plan;
     }
 
     if (!sandbox_mod.hasShellSandboxBackend(sandbox_profile)) {
@@ -1681,8 +1722,25 @@ fn buildDirectPlan(
     // on an otherwise-unconfined command breaks `git push`, proxies and every
     // activated toolchain while buying no isolation.
     if (subprocessEnvScrubEnabled()) plan.env_map = try buildScrubbedParentEnvMap(allocator);
+    // A `sandbox.credentials.envVars` deny applies here too. The documented
+    // sentence is about "sandboxed commands", and an excluded command is by
+    // definition not one -- but the entry names a credential the operator said
+    // a Bash child may not see, and reading that as "unless the command is the
+    // one you took out of the sandbox" would hand the credential to exactly
+    // the least confined command in the session.
+    try applyCredentialDeniesToPlan(allocator, &plan);
     try applySessionEnvToPlan(allocator, &plan, child_env);
     return plan;
+}
+
+/// Remove the denied credential names from a plan that may not have an env map
+/// yet. Builds one from the parent environment when it has to, because an
+/// absent map means "inherit everything", which is the one shape a deny
+/// cannot be expressed in.
+fn applyCredentialDeniesToPlan(allocator: std.mem.Allocator, plan: *ExecutionPlan) !void {
+    if (sandbox_settings.current().denied_env_vars.len == 0) return;
+    if (plan.env_map == null) plan.env_map = try env_mod.parentEnvMap(allocator);
+    removeDeniedCredentialEnvVars(&plan.env_map.?);
 }
 
 fn buildMacosSeatbeltPlan(
@@ -1714,7 +1772,8 @@ fn buildMacosSeatbeltPlan(
     }
     env_map = try buildSandboxedEnvMap(allocator, temp_dir, sandboxHonoursScrubException(sandbox_profile));
 
-    const profile_text = try buildMacosProfile(allocator, cwd, resolved_cwd, sandbox_profile, temp_dir);
+    const policy = sandbox_settings.current();
+    const profile_text = try buildMacosProfile(allocator, cwd, resolved_cwd, sandbox_profile, temp_dir, policy);
     defer allocator.free(profile_text);
 
     var plan: ExecutionPlan = .{
@@ -1772,6 +1831,7 @@ fn buildLinuxBwrapPlan(
         temp_dir,
         command,
         kind,
+        sandbox_settings.current(),
     );
 
     const owned_argv = try argv.toOwnedSlice();
@@ -1866,6 +1926,7 @@ fn appendLinuxBwrapArgv(
     temp_dir: ?[]const u8,
     command: []const u8,
     kind: PlanKind,
+    policy: sandbox_settings.Policy,
 ) !void {
     try appendOwnedArg(argv, allocator, bwrap_path);
     // Only a FOREGROUND command dies with zcode. A backgrounded one is meant
@@ -1906,6 +1967,11 @@ fn appendLinuxBwrapArgv(
         }
     }
 
+    // (4) the operator's `sandbox.filesystem` policy, last of all, so it
+    // covers every bind above it -- including the workspace, which is what a
+    // `denyWrite` "inside a directory that is otherwise writable" needs.
+    try appendLinuxFilesystemPolicy(argv, allocator, sandbox_profile, policy);
+
     try appendOwnedArg(argv, allocator, "--chdir");
     try appendOwnedArg(argv, allocator, resolved_cwd);
     try appendOwnedArg(argv, allocator, "--");
@@ -1914,12 +1980,87 @@ fn appendLinuxBwrapArgv(
     try appendOwnedArg(argv, allocator, command);
 }
 
+/// Express the `sandbox.filesystem` policy as bwrap mount operations.
+///
+/// bwrap has no deny primitive, so each entry becomes the mount that produces
+/// the documented effect, in the same broadest-first order the Seatbelt
+/// profile uses (mount operations "are applied in the order they are given as
+/// arguments", and a later one covers an earlier one whose target it
+/// contains):
+///
+///   * `denyRead`  -> `--tmpfs`: an empty filesystem covers the path, so a
+///     command sees nothing there. The one behavioural difference from macOS:
+///     a write inside a denied-read region lands in that throwaway tmpfs
+///     instead of being refused. Nothing escapes the sandbox either way.
+///   * `allowRead` -> `--ro-bind-try`: re-binds the real contents on top of a
+///     covering tmpfs, which is how a narrower allow re-opens part of a denied
+///     region. Inside the workspace it also makes that subpath read-only,
+///     because bwrap cannot grant read without choosing a write mode.
+///   * `denyWrite` -> `--ro-bind-try`: the path stays readable and stops being
+///     writable.
+///   * `allowWrite` -> `--bind-try`: a writable bind.
+///
+/// The `-try` variants are deliberate: `--bind <missing>` makes bwrap refuse
+/// to start, which would turn an entry for a path that does not exist yet into
+/// a dead Bash tool rather than the documented no-op ("on Linux and WSL2, an
+/// entry for a path that doesn't exist yet has no effect").
+///
+/// A WILDCARD entry has no bwrap equivalent and is skipped with a warning.
+/// Skipping is not a hole in the other direction: the entries that CAN be
+/// expressed are all still applied, and a pattern entry grants nothing.
+fn appendLinuxFilesystemPolicy(
+    argv: *std.array_list.Managed([]const u8),
+    allocator: std.mem.Allocator,
+    sandbox_profile: []const u8,
+    policy: sandbox_settings.Policy,
+) !void {
+    const read_only = std.mem.eql(u8, sandbox_profile, "read-only");
+    for (policy.filesystem) |entry| {
+        if (entry.is_pattern) {
+            warnUnsupportedPatternEntry(entry.path);
+            continue;
+        }
+        // Same narrowing as the Seatbelt side: `allowWrite` is the one key
+        // that widens the sandbox, and it may not undo `--sandbox read-only`.
+        if (entry.kind == .allow_write and read_only) continue;
+        switch (entry.kind) {
+            .deny_read => {
+                try appendOwnedArg(argv, allocator, "--tmpfs");
+                try appendOwnedArg(argv, allocator, entry.path);
+            },
+            .allow_read, .deny_write => {
+                try appendOwnedArg(argv, allocator, "--ro-bind-try");
+                try appendOwnedArg(argv, allocator, entry.path);
+                try appendOwnedArg(argv, allocator, entry.path);
+            },
+            .allow_write => {
+                try appendOwnedArg(argv, allocator, "--bind-try");
+                try appendOwnedArg(argv, allocator, entry.path);
+                try appendOwnedArg(argv, allocator, entry.path);
+            },
+        }
+    }
+}
+
+var warned_unsupported_pattern: bool = false;
+
+fn warnUnsupportedPatternEntry(path: []const u8) void {
+    if (warned_unsupported_pattern) return;
+    warned_unsupported_pattern = true;
+    std.log.warn(
+        "sandbox.filesystem entry '{s}' uses a wildcard, which this sandbox backend cannot express; " ++
+            "it is not enforced. Name the paths without a wildcard to have them enforced here.",
+        .{path},
+    );
+}
+
 fn buildMacosProfile(
     allocator: std.mem.Allocator,
     original_cwd: []const u8,
     resolved_cwd: []const u8,
     sandbox_profile: []const u8,
     temp_dir: ?[]const u8,
+    policy: sandbox_settings.Policy,
 ) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
@@ -2071,6 +2212,108 @@ fn buildMacosProfile(
         }
     }
 
+    // LAST, so every operator deny outranks the grants above it and a narrower
+    // operator allow outranks a broader operator deny.
+    try appendFilesystemPolicy(&out, allocator, sandbox_profile, policy);
+
+    return out.toOwnedSlice();
+}
+
+/// Append the `sandbox.filesystem` policy to a Seatbelt profile.
+///
+/// The entries arrive BROADEST FIRST (`sandbox_settings.load` sorts them), and
+/// the whole correctness argument is that SBPL is last-rule-wins for
+/// overlapping filters: emitting a wide `denyRead` and then a narrow
+/// `allowRead` inside it re-opens exactly that subpath, and emitting a wide
+/// `allowRead` and then a narrow `denyRead` keeps the secret shut -- which are
+/// the two directions the published overlap table specifies.
+///
+/// Appended AFTER the workspace's own read/write allows, so a `denyWrite`
+/// inside the working directory ("including paths inside a directory that is
+/// otherwise writable") actually bites.
+fn appendFilesystemPolicy(
+    out: *std_io.StringBuilder,
+    allocator: std.mem.Allocator,
+    sandbox_profile: []const u8,
+    policy: sandbox_settings.Policy,
+) !void {
+    for (policy.filesystem) |entry| {
+        // `allowWrite` is the one key in the family that WIDENS the sandbox,
+        // and `read-only` is a user's explicit "nothing may be written"
+        // choice made on the command line. A settings file must not undo it,
+        // so the grant is dropped rather than emitted; every deny still
+        // applies, because a deny only ever narrows.
+        if (entry.kind == .allow_write and std.mem.eql(u8, sandbox_profile, "read-only")) continue;
+        const verb = if (entry.isDeny()) "deny" else "allow";
+        const op = if (entry.isRead()) "file-read*" else "file-write*";
+        if (entry.is_pattern) {
+            // A wildcard entry becomes an anchored SBPL regex. Only the DENY
+            // direction is emitted: a pattern we translate imperfectly must
+            // never be the thing that GRANTS access, and an `allowRead`
+            // pattern that re-opens nothing leaves the deny standing, which
+            // is the safe failure.
+            if (!entry.isDeny()) continue;
+            // `#"..."` is a regex LITERAL, so a `"` or a newline inside the
+            // pattern would end it early and leave the profile unparseable --
+            // which sandbox-exec refuses, taking every Bash call in the
+            // session with it. A path like that is pathological; dropping the
+            // one entry with a warning beats breaking the tool.
+            if (std.mem.indexOfAny(u8, entry.path, "\"\n\r") != null) {
+                warnUnsupportedPatternEntry(entry.path);
+                continue;
+            }
+            const regex = try sbplPathRegex(allocator, entry.path);
+            defer allocator.free(regex);
+            try out.writer().print("({s} {s} (regex #\"{s}\"))\n", .{ verb, op, regex });
+            continue;
+        }
+        const escaped = try sbplQuote(allocator, entry.path);
+        defer allocator.free(escaped);
+        try out.writer().print("({s} {s} (subpath \"{s}\") (literal \"{s}\"))\n", .{ verb, op, escaped, escaped });
+    }
+}
+
+/// Translate one wildcard filesystem entry into an anchored SBPL regex.
+///
+/// `**` spans separators, `*` and `?` do not, every other byte is matched
+/// literally, and the result also covers everything BELOW a match so a
+/// pattern keeps the subpath semantics a plain path entry has.
+fn sbplPathRegex(allocator: std.mem.Allocator, pattern: []const u8) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+
+    try out.writer().writeAll("^");
+    var i: usize = 0;
+    while (i < pattern.len) {
+        const ch = pattern[i];
+        if (ch == '*') {
+            if (i + 1 < pattern.len and pattern[i + 1] == '*') {
+                try out.writer().writeAll(".*");
+                i += 2;
+                // `/**/` must also match a single separator, so a trailing
+                // separator after `**` is folded into the wildcard.
+                if (i < pattern.len and pattern[i] == '/') i += 1;
+                continue;
+            }
+            try out.writer().writeAll("[^/]*");
+            i += 1;
+            continue;
+        }
+        if (ch == '?') {
+            try out.writer().writeAll("[^/]");
+            i += 1;
+            continue;
+        }
+        switch (ch) {
+            '.', '^', '$', '+', '(', ')', '[', ']', '{', '}', '|', '\\' => {
+                try out.append('\\');
+                try out.append(ch);
+            },
+            else => try out.append(ch),
+        }
+        i += 1;
+    }
+    try out.writer().writeAll("(/.*)?$");
     return out.toOwnedSlice();
 }
 
@@ -2115,56 +2358,71 @@ fn sbplQuote(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 /// Build the environment handed to a sandbox-wrapped child shell.
 ///
 /// `temp_dir` is null for the `read-only` profile, which has no writable
-/// scratch directory: that profile gets the same allowlisted environment,
-/// just without the TMPDIR/HOME redirection. It used to get NO map at all,
-/// which meant `std.process.spawn` inherited the FULL parent environment and
-/// `env | grep TOKEN` inside the most restrictive profile printed every
-/// provider key on the box.
+/// scratch directory: that profile gets the same environment, just without the
+/// TMPDIR/HOME redirection.
 ///
 /// `scrub_exception` is decided by the CALLER, never read from the environment
 /// here -- see `sandboxHonoursScrubException` for which profile gets it and
 /// why. It adds the documented `GITHUB_TOKEN` exception and nothing else.
+///
+/// -------------------------------------------------------------------------
+/// SCRUB-AND-DENY, not an allowlist, and the reasoning is the whole of this
+/// comment because it is the one place a credential can reach a sandboxed
+/// child.
+///
+/// This used to copy 18 named variables and nothing else. That looked like
+/// the strictest possible posture, and in one narrow sense it was, but it also
+/// meant NO operator- or session-supplied variable reached a Bash child at
+/// all -- so the two documented controls that exist precisely to decide which
+/// credentials a sandboxed command may see had nothing to decide:
+/// `sandbox.credentials.envVars` ("Claude Code removes the variable from the
+/// environment of sandboxed commands", with "no built-in credential deny
+/// list, so only the files and variables you list are restricted") and
+/// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` (which "leaves `GITHUB_TOKEN` in place
+/// so that `gh` and scripts that call the GitHub API keep working" -- a
+/// sentence that can only be true if the child has an environment to leave it
+/// in). It also broke every proxy, version manager and activated toolchain,
+/// for the same reason `buildScrubbedParentEnvMap`'s comment gives about the
+/// unsandboxed path.
+///
+/// So the child inherits the parent environment, and three things are taken
+/// out of it, narrowest justification first:
+///
+///   1. `sandbox_env_floor_prefixes` / `sandbox_env_floor_names`: zcode's own
+///      control surface and model-provider credentials, plus the dynamic
+///      loader overrides. ALWAYS, with no setting to turn it off. These are
+///      not "the user's secrets that a command might want" -- they are the
+///      keys that authenticate zcode itself and the variables that would let a
+///      parent shell inject a library into the child, and the previous
+///      allowlist already withheld every one of them. Keeping them out is
+///      therefore not a new restriction; it is the part of the old posture
+///      that had a reason of its own.
+///   2. the credential heuristic, when the operator asked for it with
+///      `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` -- the same predicate, the same
+///      documented `GITHUB_TOKEN` exception, and the same gating the
+///      unsandboxed path already used, so the variable means one thing
+///      everywhere.
+///   3. every name `sandbox.credentials.envVars` withholds, which is the
+///      documented way to protect a variable the heuristic would never guess
+///      (`DATABASE_URL`, `REDIS_URL`, `SENTRY_DSN`).
 fn buildSandboxedEnvMap(
     allocator: std.mem.Allocator,
     temp_dir: ?[]const u8,
     scrub_exception: bool,
 ) !std.process.Environ.Map {
-    // ALLOWLIST, not parent-env-minus-denylist.
-    //
-    // `environ_map` REPLACES the child's environment, so a map built from
-    // empty gave the sandboxed shell no PATH/HOME/LANG at all and `git`, `rg`
-    // and `npm` became "command not found". Copying the whole parent env and
-    // deleting the names that look secret fixes that, but it fails open: the
-    // parent env of a developer shell is full of secret-bearing names that no
-    // prefix/substring heuristic knows (DATABASE_URL, REDIS_URL, MONGODB_URI,
-    // SENTRY_DSN, a bare OPENROUTER_KEY), and every one of them would reach a
-    // shell whose entire purpose is to be untrusted.
-    //
-    // So: name the handful of variables a build/test command genuinely needs,
-    // copy only those, and run the secret scrub over the result anyway as a
-    // second pass (cheap, and it keeps a future allowlist entry from
-    // reintroducing a leak). Anything else a command needs can be exported
-    // inside the command itself, which is explicit and visible in the
-    // transcript.
-    //
-    // `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` does not reach the ALLOWLIST itself.
-    // `sandboxEnvAllowed` takes no exception parameter, so there is no
-    // argument any caller could pass to widen the allowlist, and the scrub
-    // pass runs with the exception off. The documented exception is instead a
-    // separate, explicit, profile-scoped step below -- which is what keeps a
-    // control about REMOVING credentials from quietly becoming the thing that
-    // puts one into `read-only` or `no-network`.
-    var env_map = std.process.Environ.Map.init(allocator);
+    var env_map = try env_mod.parentEnvMap(allocator);
     errdefer env_map.deinit();
-    try copyAllowlistedParentEnv(&env_map);
 
-    // Second pass. No allowlisted name matches the heuristic today, so this
-    // is belt-and-braces: it only matters when the allowlist grows.
-    scrubSecretEnvVars(&env_map, false);
+    // (1) the floor: zcode's own credentials and the loader overrides.
+    removeEnvFloorNames(&env_map);
 
-    // Applied AFTER the scrub pass, so the exception is visible as its own
-    // step rather than as a hole in either predicate.
-    if (scrub_exception) try copyScrubExceptionNames(&env_map);
+    // (2) the documented heuristic scrub, only when the operator asked for it.
+    // `scrubSecretEnvVars` applies the `GITHUB_TOKEN` exception itself, so the
+    // name survives exactly when `sandboxHonoursScrubException` said it may.
+    if (subprocessEnvScrubEnabled()) scrubSecretEnvVars(&env_map, scrub_exception);
+
+    // (3) the operator's own deny list.
+    removeDeniedCredentialEnvVars(&env_map);
 
     const dir = temp_dir orelse return env_map;
 
@@ -2182,20 +2440,83 @@ fn buildSandboxedEnvMap(
     return env_map;
 }
 
-/// Parent-environment names a sandbox-wrapped child shell may inherit.
+/// The names a sandboxed child NEVER inherits, whatever any setting says.
 ///
-/// Everything a `cc`/`git`/`npm`/`pytest` invocation needs to find its tools
-/// and render output correctly, and nothing that carries credentials. `HOME`
-/// is here for the `read-only` profile, which has no scratch directory to
-/// redirect it into; the other profiles overwrite it below.
-const sandbox_env_allowlist = [_][]const u8{
-    "PATH",     "HOME",    "SHELL",     "USER",
-    "LOGNAME",  "TERM",    "TERMINFO",  "LANG",
-    "LANGUAGE", "TZ",      "COLORTERM", "NO_COLOR",
-    "CLICOLOR", "PWD",     "SHLVL",     "HOSTNAME",
-    "LINES",    "COLUMNS",
-    // Locale split-outs (LC_ALL, LC_CTYPE, ...) are matched by prefix below.
+/// Not "the names that look like credentials" -- that is
+/// `envKeyLooksSensitive`, which is the operator's opt-in heuristic. This is
+/// the much narrower set whose exclusion needs no setting to justify it:
+///
+///   * `ZCODE_` is zcode's own control surface, including
+///     `ZCODE_SESSION_KEY` (the session-encryption key) and
+///     `ZCODE_ALLOW_UNISOLATED_SHELL` (a sandbox escape hatch). Handing those
+///     to a command the model chose is not "the user's shell has secrets in
+///     it"; it is giving the command zcode's own keys and switches.
+///   * `LD_`, `DYLD_` and `PYTHONPATH` are dynamic-loader overrides. A parent
+///     shell that exported one could force the sandboxed child to load an
+///     attacker-supplied library, which is an integrity problem rather than a
+///     confidentiality one, so no "the user wants their toolchain" argument
+///     reaches it.
+///
+/// Every one of these was already withheld by the 18-name allowlist this
+/// replaced, so the floor is the part of that posture with its own reason --
+/// not a new restriction.
+const sandbox_env_floor_prefixes = [_][]const u8{ "ZCODE_", "LD_", "DYLD_", "PYTHONPATH" };
+
+/// The model-provider credentials zcode itself authenticates with
+/// (`provider_cmds.providerEnv`), plus the Anthropic bearer-token spelling.
+/// Named exactly rather than caught by prefix so an unrelated `OPENAI_BASE_URL`
+/// or `GEMINI_MODEL` still reaches a command that needs it.
+const sandbox_env_floor_names = [_][]const u8{
+    "ANTHROPIC_API_KEY",    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",       "OPENAI_COMPAT_API_KEY",
+    "DEEPSEEK_API_KEY",     "GEMINI_API_KEY",
+    "GROQ_API_KEY",         "OPENROUTER_API_KEY",
+    "AZURE_OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
 };
+
+/// True when `name` is on the always-on floor. A pure function of the name
+/// with no exception parameter, so no setting and no environment variable can
+/// widen it.
+fn sandboxEnvFloorBlocks(name: []const u8) bool {
+    for (sandbox_env_floor_prefixes) |prefix| {
+        if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return true;
+    }
+    for (sandbox_env_floor_names) |blocked| {
+        if (std.mem.eql(u8, name, blocked)) return true;
+    }
+    return false;
+}
+
+/// Remove every floor name from an already-built child environment.
+fn removeEnvFloorNames(env_map: *std.process.Environ.Map) void {
+    removeMatching(env_map, sandboxEnvFloorBlocks);
+}
+
+/// Remove every name `sandbox.credentials.envVars` withholds.
+///
+/// "With `\"mode\": \"deny\"`, Claude Code removes the variable from the
+/// environment of sandboxed commands." Applied last, after both scrubs, so a
+/// name the operator listed is gone whatever else decided about it.
+fn removeDeniedCredentialEnvVars(env_map: *std.process.Environ.Map) void {
+    const policy = sandbox_settings.current();
+    if (policy.denied_env_vars.len == 0) return;
+    for (policy.denied_env_vars) |name| {
+        _ = env_map.swapRemove(name);
+    }
+}
+
+/// Delete every entry whose key `predicate` accepts. Collects first, because
+/// `swapRemove` during iteration invalidates the iterator.
+fn removeMatching(env_map: *std.process.Environ.Map, comptime predicate: fn ([]const u8) bool) void {
+    var victims = std.array_list.Managed([]const u8).init(env_map.allocator);
+    defer victims.deinit();
+    var it = env_map.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (predicate(key)) victims.append(key) catch continue;
+    }
+    for (victims.items) |key| _ = env_map.swapRemove(key);
+}
 
 /// The one documented exception to the credential scrub.
 ///
@@ -2217,12 +2538,12 @@ const sandbox_env_allowlist = [_][]const u8{
 /// `envKeyLooksSensitive` catching fewer names would let every unrelated
 /// `*_TOKEN` through as collateral.
 ///
-/// Two consumers, and `sandboxEnvAllowed` is not one of them: the scrub
-/// predicate (`envScrubRemoves`, for the unsandboxed path) and
-/// `copyScrubExceptionNames`, the explicit step that adds these names to a
-/// sandbox env map for the one profile `sandboxHonoursScrubException` allows.
-/// Keeping the allowlist predicate out of it is what stops the exception from
-/// quietly widening `read-only` and `no-network` as well.
+/// One consumer: `envScrubRemoves`, the scrub predicate, on both the
+/// sandboxed and the unsandboxed path. `sandboxHonoursScrubException` decides
+/// which sandbox profile may pass `scrub_exception = true` at all, which is
+/// what stops the exception from quietly widening `read-only` and
+/// `no-network`, and `sandbox_env_floor_names` is checked separately so no
+/// exception can reach the floor.
 const subprocess_env_scrub_keep = [_][]const u8{"GITHUB_TOKEN"};
 
 /// True when `name` is the documented scrub exception. Callers pass
@@ -2234,19 +2555,6 @@ fn keptBySubprocessEnvScrub(name: []const u8, scrub_exception: bool) bool {
     if (!scrub_exception) return false;
     for (subprocess_env_scrub_keep) |keep| {
         if (std.mem.eql(u8, name, keep)) return true;
-    }
-    return false;
-}
-
-/// True when `name` is allowlisted for the sandboxed child: an exact match in
-/// `sandbox_env_allowlist` or an `LC_` locale variable.
-///
-/// A pure function of the name, with no exception parameter, so no environment
-/// variable can widen what an enforced sandbox profile hands its child.
-fn sandboxEnvAllowed(name: []const u8) bool {
-    if (name.len > 3 and std.mem.startsWith(u8, name, "LC_")) return true;
-    for (sandbox_env_allowlist) |allowed| {
-        if (std.mem.eql(u8, name, allowed)) return true;
     }
     return false;
 }
@@ -2269,38 +2577,15 @@ fn sandboxEnvAllowed(name: []const u8) bool {
 ///     buys that profile nothing and only adds a credential to a child whose
 ///     one remaining capability is writing files.
 ///   * `read-only` is the profile whose whole purpose is handing an untrusted
-///     command the narrowest environment zcode can build. It got NO credential
-///     before this seam existed and it gets none now.
+///     command the narrowest environment zcode can build. Under that profile
+///     the scrub keeps nothing back, so the GitHub token goes with every other
+///     credential-looking name.
 ///
 /// So the flag can relax the default working profile to exactly what the
 /// documentation describes, and cannot touch the two hardened ones.
 fn sandboxHonoursScrubException(sandbox_profile: []const u8) bool {
     if (!subprocessEnvScrubEnabled()) return false;
     return std.mem.eql(u8, sandbox_profile, "workspace-write");
-}
-
-/// Copy the documented scrub exception (`subprocess_env_scrub_keep`) from the
-/// parent environment into an already-built sandbox env map. A name the parent
-/// does not have is simply absent -- never an empty value, which would make
-/// `${GITHUB_TOKEN:-}` answer differently from "unset".
-fn copyScrubExceptionNames(env_map: *std.process.Environ.Map) !void {
-    for (subprocess_env_scrub_keep) |name| {
-        const value = env_mod.getenv(name) orelse continue;
-        if (value.len == 0) continue;
-        try env_map.put(name, value);
-    }
-}
-
-/// Copy the allowlisted subset of the parent environment into `env_map`.
-fn copyAllowlistedParentEnv(env_map: *std.process.Environ.Map) !void {
-    var parent = try env_mod.parentEnvMap(env_map.allocator);
-    defer parent.deinit();
-    var it = parent.iterator();
-    while (it.next()) |entry| {
-        const key = entry.key_ptr.*;
-        if (!sandboxEnvAllowed(key)) continue;
-        try env_map.put(key, entry.value_ptr.*);
-    }
 }
 
 /// True when the subprocess env scrub removes `name` from a child's
@@ -3188,6 +3473,7 @@ test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the worksp
             if (read_only) null else "/tmp/zcode-scratch",
             "echo hi",
             .foreground_stopped,
+            .{},
         );
         const items = argv.items;
 
@@ -3283,6 +3569,7 @@ test "only a command that is STOPPED at its timeout dies with zcode" {
             null,
             "echo hi",
             case.kind,
+            .{},
         );
         const items = argv.items;
 
@@ -3477,6 +3764,290 @@ test "a sandboxed Bash command can write to /dev/null on this platform" {
     try testing.expect(std.mem.indexOf(u8, result, "\"sandbox_status\":\"enforced\"") != null);
 }
 
+test "the Seatbelt profile emits the filesystem policy last, narrowest rule last" {
+    // Runs on every OS: the profile is text, and SBPL is last-rule-wins for
+    // overlapping filters, so the ORDER is the whole behaviour. The end-to-end
+    // proof under real sandbox-exec is the bench scenarios; this is what keeps
+    // the ordering from silently inverting.
+    const entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .deny_read, .path = "/vault", .is_pattern = false },
+        .{ .kind = .allow_read, .path = "/vault/open", .is_pattern = false },
+        .{ .kind = .deny_write, .path = "/workspace/guarded", .is_pattern = false },
+    };
+    sandbox_settings.installForTesting(.{ .enabled = true, .filesystem = &entries });
+    defer sandbox_settings.resetForTesting();
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "workspace-write",
+        null,
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+
+    const deny_read = std.mem.indexOf(u8, profile, "(deny file-read* (subpath \"/vault\")") orelse
+        return error.MissingDenyRead;
+    const allow_read = std.mem.indexOf(u8, profile, "(allow file-read* (subpath \"/vault/open\")") orelse
+        return error.MissingAllowRead;
+    const deny_write = std.mem.indexOf(u8, profile, "(deny file-write* (subpath \"/workspace/guarded\")") orelse
+        return error.MissingDenyWrite;
+
+    // The narrower allow comes after the deny it re-opens.
+    try testing.expect(deny_read < allow_read);
+    // ...and the whole policy block comes after the workspace's own grants,
+    // which is what lets a denyWrite inside the working directory bite.
+    const workspace_write = std.mem.indexOf(u8, profile, "(allow file-write* (subpath \"/workspace\"))") orelse
+        return error.MissingWorkspaceWrite;
+    try testing.expect(workspace_write < deny_write);
+    const workspace_read = std.mem.indexOf(u8, profile, "(allow file-read* (subpath \"/workspace\"))") orelse
+        return error.MissingWorkspaceRead;
+    try testing.expect(workspace_read < deny_read);
+}
+
+test "allowWrite cannot re-open writes under the read-only profile" {
+    const entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .allow_write, .path = "/tmp/build", .is_pattern = false },
+        .{ .kind = .deny_read, .path = "/vault", .is_pattern = false },
+    };
+    sandbox_settings.installForTesting(.{ .enabled = true, .filesystem = &entries });
+    defer sandbox_settings.resetForTesting();
+
+    // `--sandbox read-only` is the user's own command-line choice that nothing
+    // may be written. A settings file must not undo it -- but every deny still
+    // applies there, because a deny only narrows.
+    const read_only = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "read-only",
+        null,
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(read_only);
+    try testing.expect(std.mem.indexOf(u8, read_only, "/tmp/build") == null);
+    try testing.expect(std.mem.indexOf(u8, read_only, "(deny file-read* (subpath \"/vault\")") != null);
+
+    // Under the default profile the grant is honoured.
+    const writable = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "workspace-write",
+        null,
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(writable);
+    try testing.expect(std.mem.indexOf(u8, writable, "(allow file-write* (subpath \"/tmp/build\")") != null);
+
+    // Same narrowing on the bwrap argv, so the two backends agree.
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        "/workspace",
+        "read-only",
+        null,
+        "echo hi",
+        .foreground_stopped,
+        sandbox_settings.current(),
+    );
+    try testing.expect(argvIndexOfBind(argv.items, "--bind-try", "/tmp/build") == null);
+    try testing.expect(argvIndexOf(argv.items, "--tmpfs") != null);
+}
+
+test "a wildcard filesystem entry becomes an anchored Seatbelt regex, deny only" {
+    const entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .deny_read, .path = "/home/u/**/.env", .is_pattern = true },
+        // A pattern ALLOW is dropped: a translation we cannot prove must never
+        // be the thing that grants access.
+        .{ .kind = .allow_read, .path = "/home/u/**/public", .is_pattern = true },
+    };
+    sandbox_settings.installForTesting(.{ .enabled = true, .filesystem = &entries });
+    defer sandbox_settings.resetForTesting();
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "workspace-write",
+        null,
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+
+    try testing.expect(std.mem.indexOf(u8, profile, "(deny file-read* (regex #\"^/home/u/.*\\.env(/.*)?$\"))") != null);
+    try testing.expect(std.mem.indexOf(u8, profile, "public") == null);
+}
+
+test "sbplPathRegex anchors the pattern and escapes regex metacharacters" {
+    const cases = [_]struct { pattern: []const u8, want: []const u8 }{
+        // `**` spans separators and absorbs the separator after it, so
+        // `/x/**/.env` covers both `/x/.env` and `/x/a/b/.env`.
+        .{ .pattern = "/x/**/.env", .want = "^/x/.*\\.env(/.*)?$" },
+        // A single `*` stops at a separator.
+        .{ .pattern = "/x/*.pem", .want = "^/x/[^/]*\\.pem(/.*)?$" },
+        .{ .pattern = "/x/?", .want = "^/x/[^/](/.*)?$" },
+        // Regex metacharacters in a literal path component stay literal.
+        .{ .pattern = "/x/a+b(c)/*", .want = "^/x/a\\+b\\(c\\)/[^/]*(/.*)?$" },
+    };
+    for (cases) |case| {
+        const got = try sbplPathRegex(testing.allocator, case.pattern);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(case.want, got);
+    }
+}
+
+test "the bwrap argv expresses the filesystem policy after the workspace bind" {
+    // Linux-only behaviour, asserted on every OS from the argv builder --
+    // bwrap is never installed on the macOS leg where most of this suite runs,
+    // so a plan-level test would skip itself exactly where the bug would hide.
+    const entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .deny_read, .path = "/vault", .is_pattern = false },
+        .{ .kind = .allow_read, .path = "/vault/open", .is_pattern = false },
+        .{ .kind = .deny_write, .path = "/workspace/guarded", .is_pattern = false },
+        .{ .kind = .allow_write, .path = "/workspace/guarded/ok", .is_pattern = false },
+        // No bwrap primitive expresses a path pattern; it is skipped, never
+        // turned into a bind of a path literally named `**`.
+        .{ .kind = .deny_read, .path = "/home/u/**/.env", .is_pattern = true },
+    };
+    sandbox_settings.installForTesting(.{ .enabled = true, .filesystem = &entries });
+    defer sandbox_settings.resetForTesting();
+
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        "/workspace",
+        "workspace-write",
+        null,
+        "echo hi",
+        .foreground_stopped,
+        sandbox_settings.current(),
+    );
+    const items = argv.items;
+
+    const workspace = argvIndexOfBind(items, "--bind", "/workspace") orelse
+        return error.MissingWorkspaceBind;
+    const deny_read = argvIndexOf(items, "--tmpfs") orelse return error.MissingTmpfs;
+    try testing.expectEqualStrings("/vault", items[deny_read + 1]);
+    const allow_read = argvIndexOfBind(items, "--ro-bind-try", "/vault/open") orelse
+        return error.MissingAllowReadBind;
+    const deny_write = argvIndexOfBind(items, "--ro-bind-try", "/workspace/guarded") orelse
+        return error.MissingDenyWriteBind;
+    const allow_write = argvIndexOfBind(items, "--bind-try", "/workspace/guarded/ok") orelse
+        return error.MissingAllowWriteBind;
+
+    // Later covers earlier, so the workspace bind must precede the policy and
+    // the narrower entries must follow the broader ones they sit inside.
+    try testing.expect(workspace < deny_read);
+    try testing.expect(workspace < deny_write);
+    try testing.expect(deny_read < allow_read);
+    try testing.expect(deny_write < allow_write);
+    // ...and the policy is still inside the sandbox: ahead of --chdir and the
+    // command, never after `--`.
+    const chdir = argvIndexOf(items, "--chdir") orelse return error.MissingChdir;
+    try testing.expect(allow_write < chdir);
+
+    // The pattern entry contributed no mount at all.
+    for (items) |arg| try testing.expect(std.mem.indexOf(u8, arg, "**") == null);
+    // Every policy bind uses a `-try` variant, so an entry for a path that
+    // does not exist yet is the documented no-op rather than a bwrap that
+    // refuses to start and kills the Bash tool outright.
+    try testing.expect(argvIndexOfBind(items, "--ro-bind", "/vault/open") == null);
+    try testing.expect(argvIndexOfBind(items, "--bind", "/workspace/guarded/ok") == null);
+}
+
+test "an excludedCommands entry selects the direct plan and reports it" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const excluded = [_][]const u8{"touch *"};
+    sandbox_settings.installForTesting(.{ .enabled = true, .excluded_commands = &excluded });
+    defer sandbox_settings.resetForTesting();
+
+    // The excluded command: no sandbox wrapper at all.
+    {
+        var plan = try buildExecutionPlan(
+            testing.allocator,
+            cwd,
+            "touch guarded/new.txt",
+            "workspace-write",
+            null,
+            .{},
+            .foreground_stopped,
+        );
+        defer plan.deinit(testing.allocator);
+        try testing.expect(plan.excluded_from_sandbox);
+        try testing.expect(std.mem.indexOf(u8, plan.argv[0], "sandbox-exec") == null);
+    }
+
+    // Anything else keeps the enforced sandbox. This is the half that makes
+    // the exclusion a NAMED escape hatch rather than a switch.
+    {
+        var plan = try buildExecutionPlan(
+            testing.allocator,
+            cwd,
+            "rm -rf guarded",
+            "workspace-write",
+            null,
+            .{},
+            .foreground_stopped,
+        );
+        defer plan.deinit(testing.allocator);
+        try testing.expect(!plan.excluded_from_sandbox);
+        try testing.expectEqualStrings("/usr/bin/sandbox-exec", plan.argv[0]);
+    }
+}
+
+test "a credential deny reaches the unsandboxed plan an exclusion selected" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    _ = setenv("ZBENCH_EXCLUDED_DENIED", "leak-me", 1);
+    defer _ = unsetenv("ZBENCH_EXCLUDED_DENIED");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const denied = [_][]const u8{"ZBENCH_EXCLUDED_DENIED"};
+    sandbox_settings.installForTesting(.{ .enabled = true, .denied_env_vars = &denied });
+    defer sandbox_settings.resetForTesting();
+
+    // The direct plan normally has NO env map (the child inherits), which is
+    // the one shape a deny cannot be expressed in -- so the plan builder has
+    // to materialise one. Reading the deny as "sandboxed commands only" would
+    // hand the credential to the least confined command in the session.
+    var plan = try buildDirectPlan(testing.allocator, cwd, "true", .{});
+    defer plan.deinit(testing.allocator);
+    try testing.expect(plan.env_map != null);
+    try testing.expect(plan.env_map.?.get("ZBENCH_EXCLUDED_DENIED") == null);
+    try testing.expect(plan.env_map.?.get("PATH") != null);
+}
+
 test "macos sandbox profile allows /bin, /usr, and the select symlink root" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
 
@@ -3486,6 +4057,7 @@ test "macos sandbox profile allows /bin, /usr, and the select symlink root" {
         "/some/workspace",
         "workspace-write",
         null,
+        .{},
     );
     defer testing.allocator.free(profile);
 
@@ -3552,6 +4124,7 @@ test "the Seatbelt /dev allowances match what bwrap's --dev gives the child" {
         "/workspace",
         "workspace-write",
         null,
+        .{},
     );
     defer testing.allocator.free(profile);
 
@@ -3808,8 +4381,10 @@ test "applySessionEnvToPlan seeds the child env from the parent process env" {
     try testing.expect(plan.env_map.?.get("PATH") != null);
 }
 
-test "buildSandboxedEnvMap inherits the parent env and strips secrets" {
+test "buildSandboxedEnvMap inherits the parent env and holds the floor" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // `ZCODE_` is a floor prefix, so this is withheld with no setting asked
+    // for and no way to turn the withholding off.
     _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
     defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
 
@@ -3823,30 +4398,28 @@ test "buildSandboxedEnvMap inherits the parent env and strips secrets" {
 
     // Inherited: the sandboxed shell needs a real PATH to find any binary.
     try testing.expect(env_map.get("PATH") != null);
-    // Scrubbed: the scrubber ran against an empty map before this change, so
-    // its whole comment about stripping API keys described a no-op.
     try testing.expect(env_map.get("ZCODE_SHELL_ENV_FAKE_TOKEN") == null);
     // Redirected into the sandbox scratch dir.
     try testing.expect(std.mem.startsWith(u8, env_map.get("HOME").?, dir));
     try testing.expectEqualStrings(dir, env_map.get("TMPDIR").?);
 }
 
-test "buildSandboxedEnvMap forwards only allowlisted names, not parent-env-minus-denylist" {
+test "the sandboxed child inherits an operator variable the deny list does not name" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    // The regression this pins: seeding the child env from the FULL parent
-    // environment and then deleting names that match a prefix/substring
-    // heuristic fails open. None of these four names matches the denylist
-    // (no AWS_/ZCODE_/GH_ prefix, no TOKEN/SECRET/API_KEY/AUTH substring),
-    // yet every one of them carries a credential in a real developer shell --
-    // and the sandboxed shell can run `env`.
-    _ = setenv("DATABASE_URL", "postgres://user:pa55w0rd@db/app", 1);
-    defer _ = unsetenv("DATABASE_URL");
-    _ = setenv("REDIS_URL", "redis://:pa55w0rd@cache:6379", 1);
-    defer _ = unsetenv("REDIS_URL");
-    _ = setenv("MONGODB_URI", "mongodb://user:pa55w0rd@mongo/db", 1);
-    defer _ = unsetenv("MONGODB_URI");
-    _ = setenv("OPENROUTER_KEY", "sk-or-v1-deadbeef", 1);
-    defer _ = unsetenv("OPENROUTER_KEY");
+    // The documented posture: "there is no built-in credential deny list, so
+    // only the files and variables you list are restricted". This is what
+    // makes `sandbox.credentials.envVars` and
+    // `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` controls with something to control --
+    // the 18-name allowlist this replaced removed both names below, so
+    // neither setting could be observed at all.
+    _ = setenv("ZBENCH_PASSTHROUGH_TOKEN", "kept-2f84", 1);
+    defer _ = unsetenv("ZBENCH_PASSTHROUGH_TOKEN");
+    _ = setenv("ZBENCH_DENIED_TOKEN", "denied-5c19", 1);
+    defer _ = unsetenv("ZBENCH_DENIED_TOKEN");
+
+    const denied = [_][]const u8{"ZBENCH_DENIED_TOKEN"};
+    sandbox_settings.installForTesting(.{ .enabled = true, .denied_env_vars = &denied });
+    defer sandbox_settings.resetForTesting();
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3854,45 +4427,45 @@ test "buildSandboxedEnvMap forwards only allowlisted names, not parent-env-minus
     defer testing.allocator.free(dir);
 
     // Both shapes: with a scratch dir (workspace-write / no-network) and
-    // without one (read-only). Neither may widen the child environment.
+    // without one (read-only).
     for ([_]?[]const u8{ dir, null }) |maybe_dir| {
         var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir, false);
         defer env_map.deinit();
 
-        try testing.expect(env_map.get("DATABASE_URL") == null);
-        try testing.expect(env_map.get("REDIS_URL") == null);
-        try testing.expect(env_map.get("MONGODB_URI") == null);
-        try testing.expect(env_map.get("OPENROUTER_KEY") == null);
-
-        // What the allowlist exists for: a usable toolchain environment.
-        try testing.expect(env_map.get("PATH") != null);
+        try testing.expectEqualStrings("kept-2f84", env_map.get("ZBENCH_PASSTHROUGH_TOKEN").?);
+        try testing.expect(env_map.get("ZBENCH_DENIED_TOKEN") == null);
     }
 }
 
-test "sandboxEnvAllowed admits the toolchain names and refuses the rest" {
-    try testing.expect(sandboxEnvAllowed("PATH"));
-    try testing.expect(sandboxEnvAllowed("HOME"));
-    try testing.expect(sandboxEnvAllowed("TERM"));
-    try testing.expect(sandboxEnvAllowed("LANG"));
-    try testing.expect(sandboxEnvAllowed("LC_ALL"));
-    try testing.expect(sandboxEnvAllowed("LC_CTYPE"));
+test "the always-on env floor withholds zcode's own keys and the loader overrides" {
+    // Provider credentials zcode authenticates with, zcode's own control
+    // surface, and the dynamic-loader overrides. No setting reaches these.
+    try testing.expect(sandboxEnvFloorBlocks("ANTHROPIC_API_KEY"));
+    try testing.expect(sandboxEnvFloorBlocks("ANTHROPIC_AUTH_TOKEN"));
+    try testing.expect(sandboxEnvFloorBlocks("OPENROUTER_API_KEY"));
+    try testing.expect(sandboxEnvFloorBlocks("ZCODE_SESSION_KEY"));
+    try testing.expect(sandboxEnvFloorBlocks("ZCODE_ALLOW_UNISOLATED_SHELL"));
+    try testing.expect(sandboxEnvFloorBlocks("LD_PRELOAD"));
+    try testing.expect(sandboxEnvFloorBlocks("DYLD_INSERT_LIBRARIES"));
+    try testing.expect(sandboxEnvFloorBlocks("PYTHONPATH"));
 
-    try testing.expect(!sandboxEnvAllowed("LC_"));
-    try testing.expect(!sandboxEnvAllowed("DATABASE_URL"));
-    try testing.expect(!sandboxEnvAllowed("SENTRY_DSN"));
-    try testing.expect(!sandboxEnvAllowed("ANTHROPIC_API_KEY"));
-    try testing.expect(!sandboxEnvAllowed("SSH_AUTH_SOCK"));
-    // Prefix-adjacent names must not sneak in on a startsWith match.
-    try testing.expect(!sandboxEnvAllowed("PATHEXT"));
-    try testing.expect(!sandboxEnvAllowed("HOMEBREW_PREFIX"));
+    // Deliberately NOT on the floor: the toolchain names a command needs, and
+    // the names the two documented settings are there to decide about.
+    try testing.expect(!sandboxEnvFloorBlocks("PATH"));
+    try testing.expect(!sandboxEnvFloorBlocks("HOME"));
+    try testing.expect(!sandboxEnvFloorBlocks("HTTPS_PROXY"));
+    try testing.expect(!sandboxEnvFloorBlocks("GITHUB_TOKEN"));
+    try testing.expect(!sandboxEnvFloorBlocks("DATABASE_URL"));
+    // Prefix-adjacent names must not be caught by a startsWith match on a
+    // name that merely begins the same way.
+    try testing.expect(!sandboxEnvFloorBlocks("OPENAI_BASE_URL"));
+    try testing.expect(!sandboxEnvFloorBlocks("GEMINI_MODEL"));
 }
 
-test "the read-only profile also gets a scrubbed env map, not the raw parent env" {
+test "a floor name is withheld even from the read-only profile's env map" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    // read-only was the ONE enforced profile that built no env map at all, so
-    // std.process.spawn inherited the full parent environment and
-    // `env | grep TOKEN` inside the strictest sandbox printed every provider
-    // key on the box. It has no writable scratch dir, hence the null.
+    // read-only has no writable scratch dir, hence the null, and it is the
+    // profile whose child must get the least.
     _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
     defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
 
@@ -4215,10 +4788,9 @@ test "the session id survives the sandbox allowlist without widening it" {
     }, .foreground_stopped);
     defer plan.deinit(testing.allocator);
 
-    // The allowlist does NOT contain CLAUDE_CODE_SESSION_ID: it gets there by
-    // being layered on after `buildSandboxedEnvMap` has already filtered and
-    // scrubbed, which is why the seam needs no allowlist entry.
-    try testing.expect(!sandboxEnvAllowed("CLAUDE_CODE_SESSION_ID"));
+    // The session id is zcode's own statement about this run, layered on after
+    // `buildSandboxedEnvMap` has filtered the parent environment -- so it is
+    // this session's id even if the parent happened to export a different one.
     try testing.expectEqualStrings("sess-sandboxed", plan.env_map.?.get("CLAUDE_CODE_SESSION_ID").?);
 }
 
@@ -4244,13 +4816,10 @@ test "CLAUDECODE=1 reaches a Bash child on every plan shape" {
         try testing.expectEqualStrings("1", plan.env_map.?.get("CLAUDECODE").?);
     }
 
-    // Every enforced sandbox profile. Like the session id, the marker needs no
-    // allowlist entry: it lands after `buildSandboxedEnvMap` has filtered and
-    // scrubbed. Pinning `!sandboxEnvAllowed` here is the point -- a future
-    // pass that "fixes" this by widening the allowlist would also let a
-    // forged inherited CLAUDECODE through on paths that should not have one.
+    // Every enforced sandbox profile. Like the session id, the marker is
+    // layered on after `buildSandboxedEnvMap`, so it is zcode's own statement
+    // rather than whatever the parent environment happened to carry.
     if (builtin.os.tag == .macos and sandbox_mod.hasShellSandboxBackend("workspace-write")) {
-        try testing.expect(!sandboxEnvAllowed("CLAUDECODE"));
         for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
             var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .foreground_stopped);
             defer plan.deinit(testing.allocator);
@@ -4440,25 +5009,18 @@ test "the subprocess env scrub keeps a GitHub token and nothing else" {
 
 test "the scrub exception reaches the default profile only, never a hardened one" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    // The regression: the scrub exception used to be consulted inside
-    // `sandboxEnvAllowed`, which every enforced profile's env map is built
-    // through. So a variable whose documented job is REMOVING credentials from
-    // a subprocess environment was also the one thing gating a GitHub token
-    // INTO `read-only` and `no-network` -- the two profiles that exist to hand
-    // an untrusted command the narrowest environment zcode can build, and that
-    // got no credential at all before the seam existed.
+    // `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` keeps `GITHUB_TOKEN` "so that `gh`
+    // and scripts that call the GitHub API keep working". That exception is
+    // scoped by `sandboxHonoursScrubException` to the default working profile:
+    // `read-only` and `no-network` exist to hand an untrusted command the
+    // narrowest environment zcode can build, so under them the scrub takes
+    // the GitHub token with every other credential-looking name.
     _ = setenv("GITHUB_TOKEN", "gh-bench", 1);
     defer _ = unsetenv("GITHUB_TOKEN");
     _ = setenv("GH_TOKEN", "gh-bench-alt", 1);
     defer _ = unsetenv("GH_TOKEN");
     _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
     defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
-
-    // The allowlist predicate takes no exception parameter at all, so there is
-    // no argument any caller could pass to widen it. The exception is a
-    // separate, explicit step that only the profiles below get.
-    try testing.expect(!sandboxEnvAllowed("GITHUB_TOKEN"));
-    try testing.expect(!sandboxEnvAllowed("GH_TOKEN"));
 
     try testing.expect(!sandboxHonoursScrubException("read-only"));
     try testing.expect(!sandboxHonoursScrubException("no-network"));
@@ -4597,11 +5159,29 @@ test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB keeps the GitHub token but removes the re
     _ = setenv("GITHUB_TOKEN", "gh-bench", 1);
     defer _ = unsetenv("GITHUB_TOKEN");
 
-    // With the exception off -- every enforced profile but the default one,
-    // whatever the variable says -- a sandboxed child gets all three removed.
-    // That is zcode's stricter posture and the scrub does not relax it.
-    for ([_]bool{ false, true }) |scrub_on| {
-        if (scrub_on) _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    // With the variable OFF, the documented default applies: "there is no
+    // built-in credential deny list, so only the files and variables you list
+    // are restricted". So a credential-looking name the operator did not list
+    // reaches the sandboxed child -- which is what makes both this variable
+    // and `sandbox.credentials.envVars` controls with something to control.
+    // The ALWAYS-ON floor is the exception, and `ANTHROPIC_API_KEY` is on it:
+    // handing a command the model chose the key that authenticates zcode
+    // itself needs no setting to be wrong.
+    {
+        var env_map = try buildSandboxedEnvMap(testing.allocator, null, false);
+        defer env_map.deinit();
+        try testing.expect(env_map.get("ANTHROPIC_API_KEY") == null);
+        try testing.expectEqualStrings("npm-bench", env_map.get("NPM_TOKEN").?);
+        try testing.expectEqualStrings("gh-bench", env_map.get("GITHUB_TOKEN").?);
+        try testing.expect(env_map.get("PATH") != null);
+    }
+
+    // With the variable ON and the exception NOT granted -- which is every
+    // enforced profile but the default one, see `sandboxHonoursScrubException`
+    // -- all three go.
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+    {
         var env_map = try buildSandboxedEnvMap(testing.allocator, null, false);
         defer env_map.deinit();
         try testing.expect(env_map.get("ANTHROPIC_API_KEY") == null);
@@ -4609,7 +5189,6 @@ test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB keeps the GitHub token but removes the re
         try testing.expect(env_map.get("GITHUB_TOKEN") == null);
         try testing.expect(env_map.get("PATH") != null);
     }
-    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
 
     // The documented table lives on the scrub path, which is what the variable
     // actually governs: the key and the generic token go; the GitHub token
