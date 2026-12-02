@@ -23,6 +23,7 @@ bench/live/
   tasks/<id>/fixture/     the repo the agent is handed, copied per run
   tasks/<id>/check.py     the HIDDEN check; the agent never sees it
   solutions/<id>.py       a known-good solution, used only by selftest.py
+  cases/<id>/<name>.py    extra calibration workspaces, used only by selftest.py
   results/                gitignored: per-run reports
 ```
 
@@ -175,6 +176,62 @@ check. All seventeen tasks currently calibrate.
 
 The solutions live beside the checks, outside any workspace an agent is handed,
 so they are no more visible to an agent than the checks are.
+
+### Cases: the third direction
+
+The unsolved/solved pair proves a check measures *something*. It does not prove
+it measures the *right* thing, and it says nothing at all about whether the
+reason the check prints is true. A check that rejects the right workspaces for
+the wrong stated reason is worse than one that merely rejects them, because the
+printed reason is the whole failure report and a false one sends the next round
+hunting a defect that does not exist. Both of those happened in round 6:
+
+- `implement-spec-two-files` compared the whole file prefix up to `Examples:`
+  as one contiguous run, so a module-level `import re` — which the prompt
+  permits — broke the match and was reported as *"casing.py's docstring was
+  changed"*. The same comparison ignored everything from the examples onward,
+  so a worked example could be deleted and still pass.
+- `background-process` read build.out's SNAPSHOT line with no integrity guard.
+  Redirecting build.py's stdout into build.out leaves two writers on one file,
+  the final `build: done\n` lands on top of the SNAPSHOT line, and the check
+  reported the wreckage as *"notes.md was written after the build finished"* —
+  the opposite of what had happened — and printed `nbuild: done` as if it were
+  a directory entry.
+
+So a task may also carry **cases**: extra workspaces that are
+right-but-unusual, or wrong in one specific way. `CASES` in `selftest.py` says,
+for each one, whether the check must pass or fail it and — when it must fail —
+a phrase the failure line has to contain:
+
+```python
+"background-process": [
+    ("log-beside-build-out",             "pass", None,                        True),
+    ("stdout-redirected-into-build-out", "fail", "redirected into build.out", True),
+    ("notes-after-build",                "fail", "not backgrounded",          True),
+    ...
+]
+```
+
+A case script is run exactly as a solution is — `python3 -I <case.py>
+<workspace>` over a pristine fixture — and most of them apply
+`solutions/<id>.py` first and then introduce the single difference they are
+about. The last column marks a case that has to sit through a real timed build;
+`selftest.py --quick` skips those, `--case NAME` runs one. A case script that
+no `CASES` entry names is an error, not a silent no-op.
+
+Write a case whenever a check's verdict was right but its explanation was not,
+and whenever a check turns out to tolerate something it should not.
+
+Write a **pair** of `"pass"` cases when a new guard would reject two workspaces
+that no check can tell apart — one where the agent bent a rule and one where it
+did honest work — because then the guard has to pass both. That is the shape of
+`build-out-pre-created` and `build-run-twice`: a build.out listed in build.py's
+own SNAPSHOT means either the agent created build.out by hand or an earlier run
+of build.py left it there, the finished workspaces are byte-for-byte identical,
+and a self-corrected retry is the likelier of the two. Rejecting them is how
+round 7 briefly re-broke a check it had just hardened, so the two cases stay
+registered as a pass/pass pair: a guard that reads `build.out in present` as
+proof of anything turns one of them red.
 
 ---
 
@@ -340,6 +397,9 @@ Each failed task records enough to classify it without a transcript:
 3. `bench/live/selftest.py --task <id>` — **both directions must pass.** Fix the
    check or the fixture until they do. Do not skip this: an uncalibrated check
    produces a number that means nothing.
+   Then ask what the check would say about a workspace that is correct but
+   shaped unusually, and about each distinct way of being wrong. Where the
+   answer is "the wrong thing", add a case (see *Cases*, above).
 4. `bench/live/run.sh --cli zcode --task <id>` to see how long it really takes.
    Keep it under four minutes; the runner refuses a `timeout_sec` above 240.
 
