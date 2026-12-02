@@ -63,6 +63,7 @@ const env_mod = @import("../core/env.zig");
 const args_json = @import("../core/args_json.zig");
 const skills_mod = @import("../core/skills.zig");
 const slash_expansion = @import("../core/slash_expansion.zig");
+const skill_types = @import("../core/skill_types.zig");
 
 const agent_runtime = @import("../agent_runtime.zig");
 const AgentRuntime = agent_runtime.AgentRuntime;
@@ -1178,6 +1179,19 @@ fn runTurn(
     var tools_grant = AgentRuntime.AllowedToolsGrant{};
     defer runtime.revokeTurnAllowedTools(&tools_grant);
 
+    // The other half of the same frontmatter pair: a skill's
+    // `disallowed-tools` removes those tools from the model's pool while the
+    // skill is active, and the restriction is scoped to the invoking turn the
+    // same way the grant is. `allowed-tools` deliberately installs nothing --
+    // the docs say it "does not restrict which tools are available: every tool
+    // remains callable" -- so only a non-empty `disallowed-tools` arms it.
+    // Enforced at tool dispatch by `AgentRuntime.blockedBySkillRestriction`.
+    var skill_restricted = false;
+    defer if (skill_restricted) {
+        const cleared = skill_types.restrictionView(&.{}, &.{}, &.{});
+        runtime.setActiveSkillRestriction(&cleared);
+    };
+
     // UserPromptExpansion: "When a user-typed command expands into a prompt,
     // before it reaches Claude. Can block the expansion." It fires only on a
     // command that actually resolved, so a prompt that merely starts with a
@@ -1202,6 +1216,11 @@ fn runTurn(
             }
             if (hook_outcome.reason) |r| allocator.free(r);
             tools_grant = runtime.grantTurnAllowedTools(e.allowed_tools);
+            if (e.disallowed_tools.len > 0) {
+                const view = skill_types.restrictionView(e.name, &.{}, e.disallowed_tools);
+                runtime.setActiveSkillRestriction(&view);
+                skill_restricted = true;
+            }
             break :blk e.prompt;
         },
         else => prompt,

@@ -3110,6 +3110,30 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
                 // session-wide (let alone persisted) permission.
                 var tools_grant = runtime.grantTurnAllowedTools(owned.allowed_tools);
                 defer runtime.revokeTurnAllowedTools(&tools_grant);
+                // ...and the OTHER half of that frontmatter pair: a skill's
+                // `disallowed-tools` removes those tools from the model's pool
+                // while the skill is active, and "in the main conversation, the
+                // restriction clears when you send a message after the turn
+                // that invokes the skill ends" -- so it is installed for this
+                // turn and cleared on the way out, exactly like the grant. The
+                // enforcement itself is `blockedBySkillRestriction`, consulted
+                // at every tool dispatch.
+                //
+                // Only `disallowed-tools` installs a restriction here.
+                // `allowed-tools` must NOT: the docs are explicit that it
+                // "does not restrict which tools are available: every tool
+                // remains callable", so narrowing the pool to it would turn a
+                // grant into a cage -- and a custom slash command's
+                // `allowed-tools` would start blocking every other tool.
+                const restricted = owned.disallowed_tools.len > 0;
+                if (restricted) {
+                    const view = skill_types.restrictionView(owned.name, &.{}, owned.disallowed_tools);
+                    runtime.setActiveSkillRestriction(&view);
+                }
+                defer if (restricted) {
+                    const cleared = skill_types.restrictionView(owned.name, &.{}, &.{});
+                    runtime.setActiveSkillRestriction(&cleared);
+                };
                 return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(owned.text, null, .execution));
             },
         }
@@ -3145,10 +3169,23 @@ pub const ResolveOutcome = union(enum) {
 pub const Resolved = struct {
     text: []u8,
     allowed_tools: [][]u8,
+    /// A skill's `disallowed-tools` frontmatter: the tools removed from the
+    /// model's pool for the turn that invoked the skill. Carried for the same
+    /// reason `allowed_tools` is -- the enforcement machinery
+    /// (`AgentRuntime.blockedBySkillRestriction`) existed and was fed only by
+    /// the MODEL-invoked `Skill action=run` path, so a user typing `/name`
+    /// bought the skill's grants and none of its restrictions. Empty for a
+    /// custom slash command, which has no such frontmatter key.
+    disallowed_tools: [][]u8 = &.{},
+    /// The resolved skill/command name, used as the restriction's label in the
+    /// refusal the model is shown. Owned.
+    name: []u8,
 
     pub fn deinit(self: *Resolved, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
+        allocator.free(self.name);
         skill_types.freeStrList(allocator, self.allowed_tools);
+        skill_types.freeStrList(allocator, self.disallowed_tools);
     }
 };
 
@@ -3174,10 +3211,19 @@ pub fn resolveCustomOrSkill(allocator: std.mem.Allocator, cwd: []const u8, comma
         .expanded => |*exp| {
             const prompt = exp.prompt;
             const allowed = exp.allowed_tools;
+            const disallowed = exp.disallowed_tools;
+            const name = exp.name;
             exp.prompt = &.{};
             exp.allowed_tools = &.{};
+            exp.disallowed_tools = &.{};
+            exp.name = &.{};
             exp.deinit(allocator);
-            return .{ .prompt = .{ .text = prompt, .allowed_tools = allowed } };
+            return .{ .prompt = .{
+                .text = prompt,
+                .allowed_tools = allowed,
+                .disallowed_tools = disallowed,
+                .name = name,
+            } };
         },
     }
 }
@@ -5626,6 +5672,9 @@ fn renderPromptSuggestionSkills(allocator: std.mem.Allocator, runtime: *AgentRun
 
     for (skills) |skill| {
         if (!skill.user_invocable) continue;
+        // settings.json `skillOverrides: off` -- hidden from the `/` menu, and
+        // so from the typeahead cache that feeds it.
+        if (!skill.listing_visibility.listedToUser()) continue;
         const command = try std.fmt.allocPrint(allocator, "/skill {s}", .{skill.name});
         defer allocator.free(command);
         const label = try std.fmt.allocPrint(allocator, "skill:{s}", .{skill.name});
@@ -9110,6 +9159,44 @@ test "resolveCustomOrSkill carries the command's allowed-tools through to the ca
             defer owned.deinit(allocator);
             try testing.expectEqual(@as(usize, 1), owned.allowed_tools.len);
             try testing.expectEqualStrings("Bash(touch:*)", owned.allowed_tools[0]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolveCustomOrSkill carries a skill's disallowed-tools through to the caller" {
+    // The other half of the pair above. `grantTurnAllowedTools` was the only
+    // thing the dispatch path read, so a skill's `disallowed-tools` -- whose
+    // enforcement machinery already existed -- never reached the turn and the
+    // restriction object stayed empty for every USER-invoked `/name`.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/notools");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/notools/SKILL.md",
+        .data = "---\nname: notools\ndescription: Summarise without running commands\ndisallowed-tools: Bash\n---\nNOTOOLS-BODY is the body.\n",
+    });
+
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    const outcome = try resolveCustomOrSkill(allocator, cwd, "/notools", "");
+    switch (outcome) {
+        .prompt => |resolved| {
+            var owned = resolved;
+            defer owned.deinit(allocator);
+            try testing.expectEqual(@as(usize, 0), owned.allowed_tools.len);
+            try testing.expectEqual(@as(usize, 1), owned.disallowed_tools.len);
+            try testing.expectEqualStrings("Bash", owned.disallowed_tools[0]);
+            try testing.expectEqualStrings("notools", owned.name);
+            // The restriction the dispatch path installs is built from exactly
+            // those two lists, and only the deny half: `allowed-tools` "does
+            // not restrict which tools are available".
+            const view = skill_types.restrictionView(owned.name, &.{}, owned.disallowed_tools);
+            try testing.expectEqual(@as(usize, 0), view.allowed_tools.len);
+            try testing.expectEqualStrings("Bash", view.disallowed_tools[0]);
         },
         else => return error.TestUnexpectedResult,
     }

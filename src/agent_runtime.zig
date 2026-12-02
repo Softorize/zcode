@@ -5259,7 +5259,7 @@ pub const AgentRuntime = struct {
     /// doc comment for the lifetime rule. Best-effort: an allocation failure
     /// leaves the previous restriction in place rather than propagating an
     /// error out of the skill-run path.
-    fn setActiveSkillRestriction(self: *AgentRuntime, spec: *const skills_types.SkillSpec) void {
+    pub fn setActiveSkillRestriction(self: *AgentRuntime, spec: *const skills_types.SkillSpec) void {
         const built = buildActiveSkillRestriction(self.allocator, spec) catch return;
         self.active_skill_restriction.deinit(self.allocator);
         self.active_skill_restriction = built;

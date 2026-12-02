@@ -30,6 +30,15 @@ pub const Expansion = struct {
     /// without asking (docs: "the tools Claude may use without asking during
     /// the turn that invoked the command"). Owned; empty when absent.
     allowed_tools: [][]u8,
+    /// A skill's `disallowed-tools` frontmatter: "To remove tools from Claude's
+    /// available pool while a skill is active, list them in the skill's
+    /// `disallowed-tools` field." Owned; empty when absent, and always empty
+    /// for a custom slash command (the field is a skill frontmatter key).
+    ///
+    /// Carried for the same reason `allowed_tools` is: the two halves of one
+    /// frontmatter pair have to arrive at the same place, or a `/name` grants
+    /// the tools the file asked for and silently ignores the tools it withheld.
+    disallowed_tools: [][]u8 = &.{},
     /// The resolved name, for usage ranking and diagnostics. Owned.
     name: []u8,
 
@@ -37,6 +46,7 @@ pub const Expansion = struct {
         allocator.free(self.prompt);
         allocator.free(self.name);
         skill_types.freeStrList(allocator, self.allowed_tools);
+        skill_types.freeStrList(allocator, self.disallowed_tools);
     }
 };
 
@@ -111,13 +121,31 @@ pub fn resolve(
                 .{inv.name},
             ) };
         }
+        // settings.json `skillOverrides: off` -- "Invoking a hidden skill by
+        // its full name returns the `skillOverrides` error instead of running
+        // it." Reported rather than falling through to "unknown command", so
+        // the user learns the skill exists and which setting is hiding it.
+        if (!skill.listing_visibility.listedToUser()) {
+            return .{ .message = try std.fmt.allocPrint(
+                allocator,
+                "skill '{s}' is turned off by the skillOverrides setting",
+                .{skill.name},
+            ) };
+        }
         const prompt = try skills_mod.renderRun(allocator, cwd, inv.name, inv.args, session_id);
         errdefer allocator.free(prompt);
         const allowed = try dupeStrList(allocator, skill.allowed_tools);
         errdefer skill_types.freeStrList(allocator, allowed);
+        const disallowed = try dupeStrList(allocator, skill.disallowed_tools);
+        errdefer skill_types.freeStrList(allocator, disallowed);
         const name = try allocator.dupe(u8, skill.name);
         skill_usage_mod.recordSkill(allocator, inv.name);
-        return .{ .expanded = .{ .prompt = prompt, .allowed_tools = allowed, .name = name } };
+        return .{ .expanded = .{
+            .prompt = prompt,
+            .allowed_tools = allowed,
+            .disallowed_tools = disallowed,
+            .name = name,
+        } };
     }
 
     return .none;
@@ -233,4 +261,71 @@ test "resolve returns none for a name that matches nothing" {
 
     const outcome = try resolve(allocator, cwd, "/zzzznope", "");
     try testing.expect(outcome == .none);
+}
+
+test "resolve carries a skill's disallowed-tools alongside its allowed-tools" {
+    // The enforcement machinery (AgentRuntime.blockedBySkillRestriction) was
+    // only ever fed by the MODEL-invoked Skill tool, so a USER typing /name
+    // bought the skill's grants and none of its restrictions. The resolver is
+    // where the two halves of that frontmatter pair have to stay together.
+    const allocator = testing.allocator;
+    const rt = @import("zcode_runtime");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/notools");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/notools/SKILL.md",
+        .data = "---\nname: notools\ndescription: Summarise without running commands\ndisallowed-tools: Bash, WebFetch\n---\nNOTOOLS-BODY is the body.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    var outcome = try resolve(allocator, cwd, "/notools", "");
+    defer switch (outcome) {
+        .none => {},
+        .message => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .expanded => |e| {
+            try testing.expect(std.mem.indexOf(u8, e.prompt, "NOTOOLS-BODY") != null);
+            try testing.expectEqual(@as(usize, 0), e.allowed_tools.len);
+            try testing.expectEqual(@as(usize, 2), e.disallowed_tools.len);
+            try testing.expectEqualStrings("Bash", e.disallowed_tools[0]);
+            try testing.expectEqualStrings("WebFetch", e.disallowed_tools[1]);
+            try testing.expectEqualStrings("notools", e.name);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolve leaves disallowed_tools empty for a custom slash command" {
+    // `disallowed-tools` is a SKILL frontmatter key; a command must not come
+    // back with a restriction nobody declared.
+    const allocator = testing.allocator;
+    const rt = @import("zcode_runtime");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/commands/plain.md",
+        .data = "---\ndescription: Plain\nallowed-tools: Bash(touch:*)\n---\nBODY\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    var outcome = try resolve(allocator, cwd, "/plain", "");
+    defer switch (outcome) {
+        .none => {},
+        .message => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .expanded => |e| try testing.expectEqual(@as(usize, 0), e.disallowed_tools.len),
+        else => return error.TestUnexpectedResult,
+    }
 }

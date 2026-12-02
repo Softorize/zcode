@@ -1,0 +1,169 @@
+//! settings.json keys that govern the skill surface: `skillOverrides` and
+//! `disableSkillShellExecution`.
+//!
+//! Both are documented keys with no home in `Config`. `skillOverrides` is a
+//! per-skill map, not a scalar, and the code that needs it (`skills.list`, the
+//! `/name` resolver) is reached from call sites that hold no `Config` at all;
+//! `disableSkillShellExecution` is read inside `command_shell_refs.expand`,
+//! which is likewise handed a body and a cwd and nothing else. So both are read
+//! straight from the five settings sources here, the same way
+//! `hook_exec_http.zig` reads `allowedHttpHookUrls` and `credential_helper.zig`
+//! reads `apiKeyHelper`. `skillListingMaxDescChars` is the odd one out and does
+//! live on `Config`: it is a plain integer and its only consumer
+//! (`prompt_engine.build`) already has the config in hand.
+//!
+//! Precedence is `settings_sources.sourceOrder()` -- user, project, local,
+//! flag, policy, with the LAST source that defines a key winning -- so a
+//! managed/enterprise `disableSkillShellExecution: true` cannot be undone by a
+//! project or user file. That is the point of the key: the docs call it "most
+//! useful in managed settings, where users cannot override it".
+
+const std = @import("std");
+const settings_sources = @import("settings_sources.zig");
+const skill_types = @import("skill_types.zig");
+
+/// `skillOverrides`, resolved into an owned name -> state table.
+pub const Overrides = struct {
+    pub const Entry = struct {
+        /// Skill name as written in settings.json. Owned.
+        name: []u8,
+        state: skill_types.ListingVisibility,
+    };
+
+    entries: []Entry = &.{},
+
+    pub fn deinit(self: *Overrides, allocator: std.mem.Allocator) void {
+        for (self.entries) |e| allocator.free(e.name);
+        if (self.entries.len > 0) allocator.free(self.entries);
+        self.* = .{};
+    }
+
+    /// The state for `skill_name`, or `.on` when no entry names it.
+    ///
+    /// Matched case-insensitively, which is how `skills.findByName` matches a
+    /// `/name` invocation: an entry that cannot be reached by the same spelling
+    /// the user types would be a trap, not a stricter rule.
+    pub fn stateFor(self: Overrides, skill_name: []const u8) skill_types.ListingVisibility {
+        for (self.entries) |e| {
+            if (std.ascii.eqlIgnoreCase(e.name, skill_name)) return e.state;
+        }
+        return .on;
+    }
+};
+
+/// Load `skillOverrides` from every enabled settings source. A malformed or
+/// unreadable source is skipped; an entry whose value is not one of the four
+/// documented states is skipped too, so the skill keeps its default `.on`
+/// rather than being hidden by a typo. Never fails: an allocation failure
+/// yields the empty table, i.e. no overrides.
+///
+/// Returns the empty table in a test build: `skills.list` is called from dozens
+/// of unit tests, and a developer's real `~/.claude/settings.json` must not be
+/// able to hide a skill out from under one of them. Tests that exercise the
+/// override logic build a table and call `skills.applyOverrides` directly.
+pub fn loadOverrides(allocator: std.mem.Allocator, cwd: []const u8) Overrides {
+    if (@import("builtin").is_test) return .{};
+    var list = std.array_list.Managed(Overrides.Entry).init(allocator);
+    defer list.deinit();
+    var ok = false;
+    defer if (!ok) {
+        for (list.items) |e| allocator.free(e.name);
+    };
+
+    for (settings_sources.sourceOrder()) |source| {
+        var parsed = (settings_sources.readSource(allocator, cwd, source, null) catch null) orelse continue;
+        defer parsed.deinit();
+        // `getObject` already returns null for a missing key or a non-object
+        // value, so a `"skillOverrides": "off"` typo is skipped, not iterated.
+        const obj = settings_sources.getObject(parsed.value, "skillOverrides") orelse continue;
+        var it = obj.object.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* != .string) continue;
+            const state = skill_types.parseListingVisibility(kv.value_ptr.string) orelse continue;
+            // A later source replaces an earlier source's entry for the same
+            // name rather than appending beside it, so `stateFor`'s first-match
+            // scan cannot return a shadowed value.
+            var replaced = false;
+            for (list.items) |*existing| {
+                if (std.ascii.eqlIgnoreCase(existing.name, kv.key_ptr.*)) {
+                    existing.state = state;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (replaced) continue;
+            const name = allocator.dupe(u8, kv.key_ptr.*) catch continue;
+            list.append(.{ .name = name, .state = state }) catch {
+                allocator.free(name);
+                continue;
+            };
+        }
+    }
+
+    const owned = list.toOwnedSlice() catch return .{};
+    ok = true;
+    return .{ .entries = owned };
+}
+
+/// True when `disableSkillShellExecution` is set in any settings source (last
+/// source in `sourceOrder()` wins). Absent means false: inline `` !`cmd` ``
+/// expansion stays on, which is the documented default.
+///
+/// False in a test build, for the same reason `loadOverrides` returns an empty
+/// table there: a unit test must not read the developer's own settings. The
+/// expansion path takes the value through
+/// `command_shell_refs.Options.shell_execution_disabled`, which tests set
+/// explicitly.
+pub fn shellExecutionDisabled(allocator: std.mem.Allocator, cwd: []const u8) bool {
+    if (@import("builtin").is_test) return false;
+    return settings_sources.mergedScalarBool(allocator, cwd, null, "disableSkillShellExecution") orelse false;
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+const testing = std.testing;
+
+test "parseListingVisibility accepts the four documented states and rejects others" {
+    try testing.expectEqual(skill_types.ListingVisibility.on, skill_types.parseListingVisibility("on").?);
+    try testing.expectEqual(skill_types.ListingVisibility.name_only, skill_types.parseListingVisibility("name-only").?);
+    try testing.expectEqual(
+        skill_types.ListingVisibility.user_invocable_only,
+        skill_types.parseListingVisibility("user-invocable-only").?,
+    );
+    try testing.expectEqual(skill_types.ListingVisibility.off, skill_types.parseListingVisibility("off").?);
+    // Case and surrounding whitespace do not matter.
+    try testing.expectEqual(skill_types.ListingVisibility.name_only, skill_types.parseListingVisibility(" Name-Only ").?);
+    // Anything else is skipped, so the skill keeps its default `.on`.
+    try testing.expectEqual(@as(?skill_types.ListingVisibility, null), skill_types.parseListingVisibility("hidden"));
+    try testing.expectEqual(@as(?skill_types.ListingVisibility, null), skill_types.parseListingVisibility("nameOnly"));
+    try testing.expectEqual(@as(?skill_types.ListingVisibility, null), skill_types.parseListingVisibility("name_only"));
+    try testing.expectEqual(@as(?skill_types.ListingVisibility, null), skill_types.parseListingVisibility(""));
+}
+
+test "ListingVisibility maps each state onto the documented audience table" {
+    // "on": name and description to Claude, present in the `/` menu.
+    try testing.expect(skill_types.ListingVisibility.on.listedToModel());
+    try testing.expect(skill_types.ListingVisibility.on.showsDescription());
+    try testing.expect(skill_types.ListingVisibility.on.listedToUser());
+    // "name-only": listed to Claude, but without the description text.
+    try testing.expect(skill_types.ListingVisibility.name_only.listedToModel());
+    try testing.expect(!skill_types.ListingVisibility.name_only.showsDescription());
+    try testing.expect(skill_types.ListingVisibility.name_only.listedToUser());
+    // "user-invocable-only": hidden from Claude, still in the `/` menu.
+    try testing.expect(!skill_types.ListingVisibility.user_invocable_only.listedToModel());
+    try testing.expect(skill_types.ListingVisibility.user_invocable_only.listedToUser());
+    // "off": hidden from both.
+    try testing.expect(!skill_types.ListingVisibility.off.listedToModel());
+    try testing.expect(!skill_types.ListingVisibility.off.listedToUser());
+}
+
+test "Overrides.stateFor is case-insensitive and defaults to on" {
+    var name = "Legacy-Context".*;
+    var entries = [_]Overrides.Entry{.{ .name = &name, .state = .name_only }};
+    const ov = Overrides{ .entries = &entries };
+    try testing.expectEqual(skill_types.ListingVisibility.name_only, ov.stateFor("legacy-context"));
+    try testing.expectEqual(skill_types.ListingVisibility.name_only, ov.stateFor("LEGACY-CONTEXT"));
+    try testing.expectEqual(skill_types.ListingVisibility.on, ov.stateFor("something-else"));
+}

@@ -290,6 +290,7 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "cleanupPeriodDays", .shapes = &shape_integer },
     .{ .name = "deniedModels", .shapes = &shape_array },
     .{ .name = "disableAllHooks", .shapes = &shape_boolean },
+    .{ .name = "disableSkillShellExecution", .shapes = &shape_boolean },
     .{ .name = "enableAllProjectMcpServers", .shapes = &shape_boolean },
     .{ .name = "enabledMcpjsonServers", .shapes = &shape_array },
     .{ .name = "disabledMcpjsonServers", .shapes = &shape_array },
@@ -303,6 +304,8 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "outputStyle", .shapes = &shape_string },
     .{ .name = "permissions", .shapes = &shape_object },
     .{ .name = "promptCacheTtl", .shapes = &shape_string },
+    .{ .name = "skillListingMaxDescChars", .shapes = &shape_integer },
+    .{ .name = "skillOverrides", .shapes = &shape_object },
     .{ .name = "statusLine", .shapes = &shape_object },
     .{ .name = "theme", .shapes = &shape_string },
 };

@@ -200,6 +200,20 @@ pub const Config = struct {
     /// turn (a separate, larger wiring through prompt_engine.zig/
     /// agent_history.zig).
     always_thinking_enabled: bool = false,
+    /// settings.json `skillListingMaxDescChars` -- "Cap each skill's
+    /// description length in the skill listing". The per-turn awareness listing
+    /// shows each skill's `description`/`when_to_use` text; this caps how many
+    /// characters of that text one entry may contribute. Longer text is CUT at
+    /// the cap -- the skill is never dropped and its name is always listed,
+    /// because the whole point of the key is to free listing budget without
+    /// losing the fact that a skill exists.
+    ///
+    /// 0 means unset: `skill_listing.MAX_ENTRY_CHARS` applies. Honoured by
+    /// `prompt_engine.build`, which hands it to
+    /// `skills.renderModelListing`. Orthogonal to the whole-listing
+    /// character budget (`SLASH_COMMAND_TOOL_CHAR_BUDGET`), which still gets
+    /// the last word on how much of the capped listing fits.
+    skill_listing_max_desc_chars: u32 = 0,
     /// config-layout-17: settings.json `autoCompactWindow` -- an explicit
     /// token-count auto-compaction target ("auto", or a raw/shorthand count
     /// like "500k" / 200000), overriding the percentage-based default

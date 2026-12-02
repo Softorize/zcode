@@ -9,6 +9,7 @@ const display_safe = @import("display_safe.zig");
 const skill_types = @import("skill_types.zig");
 const skill_listing = @import("skill_listing.zig");
 const skill_visibility = @import("skill_visibility.zig");
+const skill_settings = @import("skill_settings.zig");
 const command_namespace = @import("command_namespace.zig");
 const gitignore = @import("gitignore.zig");
 const path_utils = @import("path_utils.zig");
@@ -22,6 +23,7 @@ const restricted_mode = @import("restricted_mode.zig");
 pub const SkillScope = skill_types.SkillScope;
 pub const SkillContext = skill_types.SkillContext;
 pub const SkillSpec = skill_types.SkillSpec;
+pub const ListingVisibility = skill_types.ListingVisibility;
 pub const scopeName = skill_types.scopeName;
 pub const freeList = skill_types.freeList;
 pub const clone = skill_types.clone;
@@ -133,8 +135,38 @@ pub fn listWithTouched(
     // first, so `skills list`/`skills show` at session start see it too.
     discoverScatteredWorkspaceSkills(allocator, &out, cwd) catch {};
 
+    // settings.json `skillOverrides`: resolve each discovered skill's declared
+    // visibility state once, here, so every consumer of a `SkillSpec` (the
+    // model-awareness listing, the user-facing list, the `/name` resolver) sees
+    // the same answer instead of each re-reading settings.
+    var overrides = skill_settings.loadOverrides(allocator, cwd);
+    defer overrides.deinit(allocator);
+    applyOverrides(out.items, overrides);
+
     std.mem.sort(SkillSpec, out.items, {}, lessThan);
     return out.toOwnedSlice();
+}
+
+/// Stamp each spec's `listing_visibility` from the `skillOverrides` table.
+///
+/// PURE (the table is supplied, nothing is read from disk) so the precedence
+/// rules below are unit-testable without a settings fixture.
+///
+/// Two documented carve-outs:
+///   * Plugin skills are exempt -- "Plugin skills are not affected by
+///     `skillOverrides`. Manage those through `/plugin` instead."
+///   * An entry is matched against the skill's NAME, not its aliases. The docs
+///     restrict alias matching to managed settings and `--settings`, and say
+///     an alias may only ever restrict a skill further; zcode's table is
+///     merged across all five sources and cannot tell which source an entry
+///     came from, so matching aliases here would let a user-scope entry hide a
+///     bundled skill the docs say it must not reach.
+pub fn applyOverrides(skills: []SkillSpec, overrides: skill_settings.Overrides) void {
+    if (overrides.entries.len == 0) return;
+    for (skills) |*s| {
+        if (s.scope == .plugin) continue;
+        s.listing_visibility = overrides.stateFor(s.name);
+    }
 }
 
 pub fn findByName(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []const u8) !?SkillSpec {
@@ -177,6 +209,11 @@ pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
         // user-invocable: false is model-only). Paths gating is not applied to
         // the explicit list -- the user asked to see them.
         if (!skill.user_invocable) continue;
+        // settings.json `skillOverrides: off` -- "Listed to Claude: Hidden / In
+        // `/` menu: Hidden". This list IS that menu's content, so an `off`
+        // skill is withheld here too; the other three states are listed
+        // normally (the collapse only applies to what the MODEL is shown).
+        if (!skill.listing_visibility.listedToUser()) continue;
         // Skill description comes from a markdown frontmatter line
         // a user authored. Sanitize so an embedded ESC / newline /
         // DEL doesn't corrupt the list row.
@@ -198,12 +235,17 @@ pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
 /// disable-model-invocation and `paths` gating against `touched_files`),
 /// formatted by the listing renderer within `char_budget`. Returns "" when no
 /// skills are visible. Injected as a per-turn system-reminder by prompt_engine.
+/// `max_desc_chars` is settings.json `skillListingMaxDescChars`: a per-entry
+/// cap on the description/when-to-use text (0 = unset, i.e. the built-in
+/// `skill_listing.MAX_ENTRY_CHARS` default). The cap cuts the text; it never
+/// drops the skill, whose name is always listed.
 pub fn renderModelListing(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     touched_files: []const []const u8,
     activated: []const []const u8,
     char_budget: usize,
+    max_desc_chars: usize,
 ) ![]u8 {
     // skills-04: discover nested .zcode/skills dirs above the touched files so a
     // skill defined deep in the tree surfaces once its directory is in play.
@@ -219,7 +261,9 @@ pub fn renderModelListing(
             try visible.append(s.*);
         }
     }
-    return skill_listing.render(allocator, visible.items, char_budget);
+    return skill_listing.renderWithOptions(allocator, visible.items, char_budget, .{
+        .max_desc_chars = max_desc_chars,
+    });
 }
 
 /// Merge the names of conditional (`paths`-gated) skills whose globs currently
@@ -1730,4 +1774,68 @@ test "renderRun: an untrusted workspace SKILL.md body executes no shell ref" {
     defer allocator.free(trusted);
     try testing.expect(std.mem.indexOf(u8, trusted, "untrusted workspace file") == null);
     try std.Io.Dir.cwd().access(rt.io, marker, .{});
+}
+
+// -- settings.json `skillOverrides` ---------------------------------------
+
+test "applyOverrides stamps each state onto the matching skill and leaves the rest at on" {
+    const allocator = testing.allocator;
+
+    var specs = [_]SkillSpec{
+        try skill_types.makeBuiltin(allocator, "collapsed", "d", "p", &.{}, .{}),
+        try skill_types.makeBuiltin(allocator, "hidden", "d", "p", &.{}, .{}),
+        try skill_types.makeBuiltin(allocator, "untouched", "d", "p", &.{}, .{}),
+    };
+    defer for (&specs) |*s| s.deinit(allocator);
+
+    var n0 = "COLLAPSED".*; // case-insensitive match, like `findByName`
+    var n1 = "hidden".*;
+    var n2 = "no-such-skill".*;
+    var entries = [_]skill_settings.Overrides.Entry{
+        .{ .name = &n0, .state = .name_only },
+        .{ .name = &n1, .state = .off },
+        .{ .name = &n2, .state = .off },
+    };
+    applyOverrides(&specs, .{ .entries = &entries });
+
+    try testing.expectEqual(ListingVisibility.name_only, specs[0].listing_visibility);
+    try testing.expectEqual(ListingVisibility.off, specs[1].listing_visibility);
+    try testing.expectEqual(ListingVisibility.on, specs[2].listing_visibility);
+}
+
+test "applyOverrides leaves plugin skills alone" {
+    // "Plugin skills are not affected by skillOverrides. Manage those through
+    // /plugin instead."
+    const allocator = testing.allocator;
+
+    var specs = [_]SkillSpec{try skill_types.makeBuiltin(allocator, "pluggy", "d", "p", &.{}, .{})};
+    defer for (&specs) |*s| s.deinit(allocator);
+    specs[0].scope = .plugin;
+
+    var n = "pluggy".*;
+    var entries = [_]skill_settings.Overrides.Entry{.{ .name = &n, .state = .off }};
+    applyOverrides(&specs, .{ .entries = &entries });
+
+    try testing.expectEqual(ListingVisibility.on, specs[0].listing_visibility);
+}
+
+test "applyOverrides with an empty table is a no-op" {
+    const allocator = testing.allocator;
+    var specs = [_]SkillSpec{try skill_types.makeBuiltin(allocator, "plain", "d", "p", &.{}, .{})};
+    defer for (&specs) |*s| s.deinit(allocator);
+    applyOverrides(&specs, .{});
+    try testing.expectEqual(ListingVisibility.on, specs[0].listing_visibility);
+}
+
+test "clone carries listing_visibility" {
+    // `findByName` hands back a clone, so a clone that reset this field would
+    // undo every override for the `/name` resolver and the restriction path.
+    const allocator = testing.allocator;
+    var spec = try skill_types.makeBuiltin(allocator, "plain", "d", "p", &.{}, .{});
+    defer spec.deinit(allocator);
+    spec.listing_visibility = .name_only;
+
+    var copy = try clone(allocator, &spec);
+    defer copy.deinit(allocator);
+    try testing.expectEqual(ListingVisibility.name_only, copy.listing_visibility);
 }
