@@ -76,6 +76,7 @@ const permission_prompt_tool = @import("permission_prompt_tool.zig");
 const hooks_mod = @import("../core/hooks.zig");
 const hook_event_mod = @import("../core/hook_event.zig");
 const hook_events_mod = @import("../core/hook_events.zig");
+const permission_events = @import("../core/permission_events.zig");
 const repl_mod = @import("../cli/repl.zig");
 const stdout_guard = @import("stdout_guard.zig");
 
@@ -669,6 +670,16 @@ const TurnEventLog = struct {
             stderr: []u8,
             exit_code: ?u8,
         },
+        /// One tool call a permission gate refused, recorded by the
+        /// process-wide denial sink at the moment of the refusal. All three
+        /// slices are owned (the gate's are stack/arena-scoped to the
+        /// callback).
+        denial: struct {
+            tool_name: []u8,
+            tool_args: []u8,
+            reason: []u8,
+            permission_mode: []u8,
+        },
         /// One provider retry that really happened, recorded by the
         /// process-wide retry-event sink. Nothing owned: `error_category` is
         /// a static label from `http_common.retryErrorCategory`.
@@ -691,6 +702,12 @@ const TurnEventLog = struct {
                 self.allocator.free(l.hook_name);
                 self.allocator.free(l.stdout);
                 self.allocator.free(l.stderr);
+            },
+            .denial => |d| {
+                self.allocator.free(d.tool_name);
+                self.allocator.free(d.tool_args);
+                self.allocator.free(d.reason);
+                self.allocator.free(d.permission_mode);
             },
             .retry => {},
         };
@@ -796,14 +813,68 @@ const TurnEventLog = struct {
         };
     }
 
-    /// Point the process-wide hook-execution emitter at this log and switch on
-    /// the non-always events (`setAllEnabled` is the emitter's own gate for
-    /// everything outside `SessionStart`/`Setup`, which the docs say stream
-    /// "always ... and don't need this option").
-    fn installLifecycleListener(self: *TurnEventLog) void {
+    /// Record one refused tool call, exactly as the gate that refused it
+    /// reported it. Same drop-on-OOM and same-lock discipline as every other
+    /// appender here -- a call refused on a background sub-agent thread lands
+    /// here while the main thread is appending.
+    fn appendDenial(self: *TurnEventLog, denial: permission_events.Denial) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+
+        const tool_name = self.allocator.dupe(u8, denial.tool_name) catch return;
+        const tool_args = self.allocator.dupe(u8, denial.tool_args) catch {
+            self.allocator.free(tool_name);
+            return;
+        };
+        const reason = self.allocator.dupe(u8, denial.reason) catch {
+            self.allocator.free(tool_name);
+            self.allocator.free(tool_args);
+            return;
+        };
+        const mode = self.allocator.dupe(u8, denial.permission_mode) catch {
+            self.allocator.free(tool_name);
+            self.allocator.free(tool_args);
+            self.allocator.free(reason);
+            return;
+        };
+        self.entries.append(self.allocator, .{
+            .denial = .{
+                .tool_name = tool_name,
+                .tool_args = tool_args,
+                .reason = reason,
+                .permission_mode = mode,
+            },
+        }) catch {
+            self.allocator.free(tool_name);
+            self.allocator.free(tool_args);
+            self.allocator.free(reason);
+            self.allocator.free(mode);
+        };
+    }
+
+    /// Point the process-wide denial sink at this log, so each refusal
+    /// becomes a `system`/`permission_denied` line in the order it happened.
+    ///
+    /// Not behind a flag: "With `--output-format stream-json`, denials appear
+    /// as `permission_denied` system messages" names the output format and
+    /// nothing else -- the same way `api_retry` is not behind one.
+    fn installDenialListener(self: *TurnEventLog) void {
+        g_denial_sink = self;
+        permission_events.instance.setListener(onPermissionDenied);
+    }
+
+    /// Point the process-wide hook-execution emitter at this log.
+    ///
+    /// `all_events` is `--include-hook-events`. It is passed straight to
+    /// `setAllEnabled`, the emitter's own gate for everything outside
+    /// `SessionStart`/`Setup` -- the two the docs say stream "always ... and
+    /// don't need this option". So a stream-json run installs the listener
+    /// unconditionally and gets exactly those two for free, and the flag adds
+    /// the rest.
+    fn installLifecycleListener(self: *TurnEventLog, all_events: bool) void {
         g_hook_lifecycle_sink = self;
         hook_events_mod.instance.setListener(onHookLifecycleEvent);
-        hook_events_mod.instance.setAllEnabled(true);
+        hook_events_mod.instance.setAllEnabled(all_events);
     }
 
     /// `ProgressReporter.emit_stream_chunk`. Same drop-on-OOM discipline.
@@ -905,6 +976,26 @@ const TurnEventLog = struct {
                 defer self.allocator.free(line);
                 try writer.writeAll(line);
             },
+            .denial => |d| {
+                const uuid = try uuid_mod.allocV4(self.allocator);
+                defer self.allocator.free(uuid);
+                // zcode's internal `key=value` arg dialect is never JSON --
+                // the same `args_json` conversion the `tool_use` blocks get,
+                // so the refused call's input reads identically wherever a
+                // consumer finds it.
+                const input_json = try args_json.toJsonObject(self.allocator, d.tool_args);
+                defer self.allocator.free(input_json);
+                const line = try output.serializePermissionDenied(self.allocator, .{
+                    .tool_name = d.tool_name,
+                    .tool_input_json = input_json,
+                    .reason = d.reason,
+                    .permission_mode = d.permission_mode,
+                    .session_id = session_id,
+                    .uuid = uuid,
+                });
+                defer self.allocator.free(line);
+                try writer.writeAll(line);
+            },
             .retry => |r| {
                 const uuid = try uuid_mod.allocV4(self.allocator);
                 defer self.allocator.free(uuid);
@@ -947,6 +1038,25 @@ fn uninstallHookLifecycleListener() void {
     hook_events_mod.instance.setListener(null);
     hook_events_mod.instance.setAllEnabled(false);
     g_hook_lifecycle_sink = null;
+}
+
+/// `permission_events.Listener` is a bare function pointer with no context
+/// parameter, so the log the process-wide denial sink writes into is published
+/// here -- same single-transitional-global discipline, and the same
+/// install/uninstall ordering rules, as `g_hook_lifecycle_sink` above.
+var g_denial_sink: ?*TurnEventLog = null;
+
+/// `permission_events.Listener`. A no-op when no run has published a sink.
+fn onPermissionDenied(denial: permission_events.Denial) void {
+    const sink = g_denial_sink orelse return;
+    sink.appendDenial(denial);
+}
+
+/// Drop the published sink and stop the broadcast. The global goes first, the
+/// storage it pointed at is freed after.
+fn uninstallDenialListener() void {
+    permission_events.instance.setListener(null);
+    g_denial_sink = null;
 }
 
 /// cli-headless-03: the live wiring for `--permission-prompt-tool`. Holds the
@@ -1748,15 +1858,28 @@ pub fn runOutput(
     defer event_log.deinit();
     const log_hook_events = format == .stream_json and rc.caps.include_hook_events;
     const log_deltas = format == .stream_json and rc.caps.include_partial_messages;
-    if (log_hook_events) {
-        hooks_mod.setEventObserver(event_log.observer());
-        // ...and the three documented lifecycle types around each individual
-        // hook invocation. The aggregate per-event line the observer produces
-        // says *that* a hook fired; `hook_started`/`hook_response` are what a
-        // pipeline reads to tell a hook failure from a model refusal.
-        event_log.installLifecycleListener();
-    }
-    defer if (log_hook_events) {
+    if (log_hook_events) hooks_mod.setEventObserver(event_log.observer());
+    // ...and the three documented lifecycle types around each individual hook
+    // invocation. The aggregate per-event line the observer produces says
+    // *that* a hook fired; `hook_started`/`hook_response` are what a pipeline
+    // reads to tell a hook failure from a model refusal.
+    //
+    // The LISTENER is installed for every stream-json run, flag or no flag,
+    // because two of these events are not behind the flag at all:
+    // "`SessionStart` and `Setup` hook events are always included and don't
+    // need this option" (cli-reference), and the headless page names
+    // "`hook_started`, `hook_progress`, and `hook_response` events, while a
+    // configured `SessionStart` or `Setup` hook runs" among the startup events
+    // that may precede `system/init`. Gating the listener itself on the flag
+    // meant a run without it emitted nothing for either event.
+    //
+    // The flag's meaning for every OTHER event is unchanged, and is enforced
+    // one layer down by the emitter's own always-emit gate
+    // (`hook_events.ALWAYS_EMITTED` / `setAllEnabled`) rather than by a second
+    // copy of the rule here -- so a PreToolUse hook still streams only with
+    // `--include-hook-events`.
+    if (format == .stream_json) event_log.installLifecycleListener(rc.caps.include_hook_events);
+    defer if (format == .stream_json) {
         uninstallHookLifecycleListener();
         hooks_mod.setEventObserver(null);
     };
@@ -1776,6 +1899,11 @@ pub fn runOutput(
         http_common.setGlobalRetryEventCallback(event_log.retryEventCallback());
     }
     defer if (log_retries) http_common.setGlobalRetryEventCallback(null);
+
+    // `system`/`permission_denied` is the same shape: documented for the
+    // stream-json format itself, not for a flag. See `installDenialListener`.
+    if (format == .stream_json) event_log.installDenialListener();
+    defer if (format == .stream_json) uninstallDenialListener();
 
     var outcome = try runTurn(rc, prompt, relay, if (log_deltas) event_log.reporter() else null);
     defer outcome.deinit(allocator);
@@ -2342,9 +2470,15 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // Installed once for the session, never re-pointed per turn, and
             // uninstalled in `deinit` once the runtime's background threads
             // are joined.
-            if (log_hook_events and !self.event_observer_installed) {
-                hooks_mod.setEventObserver(self.event_log.observer());
-                self.event_log.installLifecycleListener();
+            // The lifecycle listener is installed for every stream-json
+            // session, not just a `--include-hook-events` one -- see the
+            // identical note on the one-shot `runOutput` path for why
+            // SessionStart/Setup are not behind the flag, and why the flag's
+            // meaning for every other event is enforced by the emitter's own
+            // always-emit gate instead.
+            if (self.out_format == .stream_json and !self.event_observer_installed) {
+                if (log_hook_events) hooks_mod.setEventObserver(self.event_log.observer());
+                self.event_log.installLifecycleListener(log_hook_events);
                 self.event_observer_installed = true;
             }
 
@@ -2358,6 +2492,11 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 http_common.setGlobalRetryEventCallback(self.event_log.retryEventCallback());
             }
             defer if (log_retries) http_common.setGlobalRetryEventCallback(null);
+
+            // The ungated `permission_denied` sink, installed around the turn
+            // for the same reason the retry sink is.
+            if (self.out_format == .stream_json) self.event_log.installDenialListener();
+            defer if (self.out_format == .stream_json) uninstallDenialListener();
 
             const result = try self.runTurnOnRuntime(runtime, prompt, if (log_deltas) self.event_log.reporter() else null);
             const denials = try buildPermissionDenials(allocator, self.last_tool_events);
@@ -3769,7 +3908,7 @@ test "cli-headless-07: the hook-execution emitter becomes hook_started/hook_resp
     hook_events_mod.instance.emitStarted(.pre_tool_use, "h0", "/tmp/guard.sh");
     try testing.expectEqual(@as(usize, 0), log.entries.items.len);
 
-    log.installLifecycleListener();
+    log.installLifecycleListener(true);
     defer uninstallHookLifecycleListener();
 
     hook_events_mod.instance.emitStarted(.pre_tool_use, "h1", "/tmp/guard.sh");
@@ -3800,6 +3939,99 @@ test "cli-headless-07: the hook-execution emitter becomes hook_started/hook_resp
     try testing.expect(std.mem.indexOf(u8, response, "\"exit_code\":0") != null);
     try testing.expect(std.mem.indexOf(u8, response, "\"outcome\":\"success\"") != null);
     try testing.expect(lines.next() == null);
+}
+
+test "a SessionStart hook's lifecycle events stream with no --include-hook-events" {
+    const alloc = testing.allocator;
+    var log = TurnEventLog{ .allocator = alloc };
+    defer log.deinit();
+
+    hook_events_mod.resetForTest();
+    defer hook_events_mod.resetForTest();
+
+    // What a plain `--output-format stream-json` run installs: the listener,
+    // with the flag OFF. "SessionStart and Setup hook events are always
+    // included and don't need this option."
+    log.installLifecycleListener(false);
+    defer uninstallHookLifecycleListener();
+
+    hook_events_mod.instance.emitStarted(.session_start, "ss1", "/tmp/hook.sh");
+    hook_events_mod.instance.emitResponse(.session_start, "ss1", "/tmp/hook.sh", "", "", 0, .success);
+    hook_events_mod.instance.emitStarted(.setup, "su1", "/tmp/setup.sh");
+    try testing.expectEqual(@as(usize, 3), log.entries.items.len);
+
+    // ...and the flag still means what it means for every other event: a
+    // PreToolUse hook does NOT start streaming unflagged.
+    hook_events_mod.instance.emitStarted(.pre_tool_use, "pt1", "/tmp/guard.sh");
+    hook_events_mod.instance.emitResponse(.pre_tool_use, "pt1", "/tmp/guard.sh", "", "", 0, .success);
+    try testing.expectEqual(@as(usize, 3), log.entries.items.len);
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+    try log.emit(Sink{ .sb = &buf }, "sess-ss");
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"subtype\":\"hook_started\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"hook_event\":\"SessionStart\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"hook_event\":\"Setup\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "PreToolUse") == null);
+}
+
+// The denial channel: a permission gate's refusal now reaches a headless
+// subscriber and becomes a `system`/`permission_denied` line. Driven through
+// the REAL process-wide seam (`core/permission_events.zig`, which
+// `agent_tools.firePermissionDeniedHook` broadcasts on), because the gap was
+// precisely that nothing was subscribed to it: a denial reached the wire only
+// in the final result envelope's `permission_denials`, i.e. after the run.
+test "a refused tool call becomes a system/permission_denied line while the run is going" {
+    const alloc = testing.allocator;
+    var log = TurnEventLog{ .allocator = alloc };
+    defer log.deinit();
+
+    permission_events.resetForTest();
+    defer permission_events.resetForTest();
+
+    // Nothing subscribed: the broadcast is dropped and costs the run nothing.
+    permission_events.instance.emit(.{ .tool_name = "Bash", .reason = "denied" });
+    try testing.expectEqual(@as(usize, 0), log.entries.items.len);
+
+    log.installDenialListener();
+    defer uninstallDenialListener();
+
+    permission_events.instance.emit(.{
+        .tool_name = "Bash",
+        .tool_args = "command=mkdir denied-live",
+        .reason = "nobody can approve this request",
+        .permission_mode = "dontAsk",
+    });
+    try testing.expectEqual(@as(usize, 1), log.entries.items.len);
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+    try log.emit(Sink{ .sb = &buf }, "sess-denied");
+
+    const line = std.mem.trimEnd(u8, buf.items(), "\n");
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("system", obj.get("type").?.string);
+    try testing.expectEqualStrings("permission_denied", obj.get("subtype").?.string);
+    try testing.expectEqualStrings("Bash", obj.get("tool_name").?.string);
+    // zcode's `key=value` arg dialect reaches the wire as the same JSON
+    // object a `tool_use` block carries, never as the raw internal spelling.
+    try testing.expectEqualStrings("mkdir denied-live", obj.get("tool_input").?.object.get("command").?.string);
+    try testing.expectEqualStrings("dontAsk", obj.get("permission_mode").?.string);
+    try testing.expectEqualStrings("sess-denied", obj.get("session_id").?.string);
 }
 
 // The retry channel: a provider adapter's existing `notifyRetryStatus` call

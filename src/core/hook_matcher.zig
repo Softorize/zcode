@@ -115,6 +115,24 @@ fn matchesFieldWith(matcher: []const u8, value: []const u8, seps: ListSeparators
     return false;
 }
 
+/// True when `seg` is a glob PATTERN rather than a literal value, i.e. when
+/// `matchesFieldSegment` would wildcard it instead of comparing it byte for
+/// byte.
+///
+/// The metacharacter set is exactly the one `pr.globMatch` implements -- `*`
+/// and `?`, and nothing else. A `[` is deliberately NOT a metacharacter here
+/// because it is not one there either: `[abc].txt` is matched as those nine
+/// literal bytes, so a caller that needs to know "is this segment a name or a
+/// pattern" must get the same answer this engine would give.
+///
+/// The caller that needs that distinction is the `FileChanged` watch list:
+/// the event's `matcher` "serves two roles", and only the filtering role can
+/// make sense of a pattern -- "each segment is registered as a literal
+/// filename in the working directory", and `*.zig` is not a filename.
+pub fn isGlobPattern(seg: []const u8) bool {
+    return std.mem.indexOfAny(u8, seg, "*?") != null;
+}
+
 /// One alternative of a field matcher: trimmed, `*` matches all, otherwise
 /// globbed. An empty alternative (a trailing separator) never matches, so
 /// `startup|` cannot silently become a match-all.
@@ -238,6 +256,23 @@ test "matchesFieldPipeOnly: comma and space stay literal for paths" {
     try testing.expect(!matchesFieldPipeOnly("notes,draft", "notes"));
     // Globs still work for paths.
     try testing.expect(matchesFieldPipeOnly("src/*.zig", "src/main.zig"));
+}
+
+test "isGlobPattern: exactly the metacharacters this engine implements" {
+    try testing.expect(isGlobPattern("*"));
+    try testing.expect(isGlobPattern("*.zig"));
+    try testing.expect(isGlobPattern("src/**/*.ts"));
+    try testing.expect(isGlobPattern("?.env"));
+
+    try testing.expect(!isGlobPattern(".env"));
+    try testing.expect(!isGlobPattern("src/config.ts"));
+    try testing.expect(!isGlobPattern(""));
+    // `[` is not a metacharacter for `matchesFieldSegment`, so it must not be
+    // one here either -- a caller asking "name or pattern?" has to get the
+    // answer this engine would act on.
+    try testing.expect(!isGlobPattern("[abc].txt"));
+    try testing.expect(matchesFieldPipeOnly("[abc].txt", "[abc].txt"));
+    try testing.expect(!matchesFieldPipeOnly("[abc].txt", "a.txt"));
 }
 
 test "matchesIf: Tool(content) gates by tool name and input glob" {

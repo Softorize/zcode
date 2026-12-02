@@ -19,6 +19,8 @@ const bash_ast = @import("core/bash_ast.zig");
 const worktree_isolation = @import("core/worktree_isolation.zig");
 const plugins_mod = @import("core/plugins.zig");
 const hooks_mod = @import("core/hooks.zig");
+const file_watcher_mod = @import("core/file_watcher.zig");
+const permission_events = @import("core/permission_events.zig");
 const security_mod = @import("core/security.zig");
 const agents_mod = @import("core/agents.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
@@ -3751,6 +3753,23 @@ fn permissionRequestDenyTrace(
 /// object of its own, which is exactly the difference: the event that fires
 /// *before* the decision can make one, the event that fires *after* it cannot.
 fn firePermissionDeniedHook(ctx: ToolExecContext, tool_name: []const u8, tool_args: []const u8, reason: []const u8) void {
+    // Every refusal funnels through here, so this is also where the SDK
+    // output layer is told about it: "With `--output-format stream-json`,
+    // denials appear as `permission_denied` system messages, and the final
+    // result message lists them in `permission_denials`." The result
+    // envelope's half is built from the finished turn's traces; this is what
+    // puts the refusal on the wire while the run is still going.
+    //
+    // Deliberately before the hook, and independent of it: the denial already
+    // happened, and a consumer must hear about it whether or not anybody
+    // configured a `PermissionDenied` hook. Nothing is subscribed in a run
+    // with no stream-json consumer, so it costs a null check.
+    permission_events.instance.emit(.{
+        .tool_name = tool_name,
+        .tool_args = tool_args,
+        .reason = reason,
+        .permission_mode = effectiveApprovalMode(ctx),
+    });
     var result = hooks_mod.run(ctx.allocator, .{
         .event = .permission_denied,
         .cwd = ctx.cwd,
@@ -3876,6 +3895,24 @@ fn fireFileChangedHook(ctx: ToolExecContext, name: []const u8, args: []const u8)
     const file_path = arg_parse.getArg(args, "file_path") orelse
         arg_parse.getArg(args, "notebook_path") orelse
         arg_parse.getArg(args, "path") orelse return;
+    // The documented detector is a filesystem watcher, explicitly "not ...
+    // inspecting tool calls", so for a path `core/file_watcher.zig` actually
+    // watches it owns this event outright and this path stays out of the way
+    // -- firing both would run the hook twice for one `Write`, and would
+    // report the tool's relative `file_path` where the watcher reports the
+    // documented absolute one.
+    //
+    // The question is per-PATH, not "is any watcher live". Gating on the
+    // latter meant one literal matcher silenced this fallback for every other
+    // path in the session, and a config whose only matcher was a glob
+    // (`*.zig`) silenced it while watching nothing at all -- so the event was
+    // lost rather than duplicated.
+    //
+    // What is left here covers the paths no watcher watches, and the call
+    // sites that never start one (`executeToolCall` driven directly, outside
+    // a session). It cannot see a `Bash` rewrite or an outside process, which
+    // is exactly why the watcher exists.
+    if (file_watcher_mod.isWatchedPath(ctx.cwd, file_path)) return;
     const change_event = if (std.mem.eql(u8, name, "Write")) "add" else "change";
     var result = hooks_mod.runEvent(ctx.allocator, .{
         .event = .file_changed,
