@@ -30,6 +30,7 @@ const test_runner = @import("test_runner.zig");
 const args = @import("arg_parse.zig");
 const http_common = @import("../providers/common.zig");
 const hooks_mod = @import("../core/hooks.zig");
+const detached_commands = @import("../core/detached_commands.zig");
 
 const getArg = args.getArg;
 const parseUsize = args.parseUsize;
@@ -565,9 +566,29 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
     return shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, child_env, limits);
 }
 
+/// Render the `[background_task_started=true]` result AND start accounting for
+/// the command, which are one step rather than two.
+///
+/// A `run_in_background` command is double-forked away through `nohup`
+/// (`task.spawnDetachedScript`), so it is not this process's child: there is
+/// no handle to wait on and no SIGCHLD to hear. Until this registration
+/// existed, the documented "a run in non-interactive mode with the `-p` flag
+/// stays open after its result until that command exits" was implemented for
+/// the OTHER way a command gets backgrounded (a foreground command moved along
+/// at its timeout) and was a pure race here: whether the command's effects
+/// landed before the process exited depended on machine load, which made the
+/// same commit pass on an idle box and fail on a loaded two-core CI runner.
+///
+/// Registering the pid is what turns that race into a wait -- see
+/// `core/detached_commands.zig`.
 fn renderManagedBackgroundShellStart(allocator: std.mem.Allocator, command: []const u8, raw: []const u8) ![]u8 {
     const task_id = fieldValue(raw, "id") orelse "";
     const output_path = fieldValue(raw, "output") orelse "";
+    if (fieldValue(raw, "pid")) |pid_text| {
+        if (std.fmt.parseInt(i64, pid_text, 10)) |pid| {
+            _ = detached_commands.adopt(pid);
+        } else |_| {}
+    }
     return std.fmt.allocPrint(
         allocator,
         "$ {s}\n[background_task_started=true]\n[background_task_id={s}]\n[background_output={s}]\n[noOutputExpected=true]\n{s}\n",

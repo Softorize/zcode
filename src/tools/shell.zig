@@ -478,13 +478,26 @@ const ExecutionPlan = struct {
     child_cwd: []u8,
     env_map: ?std.process.Environ.Map = null,
     temp_dir: ?[]u8 = null,
+    /// Set when the command was MOVED to the background: the scratch
+    /// directory is bound into a sandbox that is still running, so deleting
+    /// it here would pull the child's writable `TMPDIR` out from under a
+    /// command that has not finished. `streaming_child`'s reaper has taken
+    /// the deletion over (see `Options.detached_cleanup_dir`); the path
+    /// string is still ours to free.
+    temp_dir_disowned: bool = false,
+
+    /// Hand the scratch directory's lifetime to whoever is keeping the
+    /// detached child alive. Idempotent.
+    fn disownTempDir(self: *ExecutionPlan) void {
+        self.temp_dir_disowned = true;
+    }
 
     fn deinit(self: *ExecutionPlan, allocator: std.mem.Allocator) void {
         for (self.argv) |arg| allocator.free(arg);
         allocator.free(self.argv);
         allocator.free(self.child_cwd);
         if (self.temp_dir) |dir| {
-            std.Io.Dir.cwd().deleteTree(rt.io, dir) catch {};
+            if (!self.temp_dir_disowned) std.Io.Dir.cwd().deleteTree(rt.io, dir) catch {};
             allocator.free(dir);
         }
         if (self.env_map) |*env_map| env_map.deinit();
@@ -639,6 +652,12 @@ pub fn runWithSnapshotAndEnv(
         .timeout_ns = timeout_ns,
         .cancel = shellCancelRequested,
         .timeout_action = timeout_action,
+        // The scratch dir is this command's `TMPDIR` inside the sandbox, and
+        // `plan.deinit` below deletes it the moment this call returns -- which
+        // is correct for every command except one that outlives its call. If
+        // the timeout moves this one along, the reaper takes the deletion
+        // over instead.
+        .detached_cleanup_dir = plan.temp_dir,
     };
     if (plan.env_map) |*env_map| run_opts.environ_map = env_map;
 
@@ -658,6 +677,7 @@ pub fn runWithSnapshotAndEnv(
         try stderr.appendSlice(allocator, result.stderr);
         term = result.term;
         moved_to_background = result.detached;
+        if (result.cleanup_dir_adopted) plan.disownTempDir();
         switch (result.outcome) {
             .exited => {},
             .timed_out => timed_out = true,
@@ -3320,6 +3340,46 @@ test "the plan kind follows the timeout action, which is what the carve-outs set
     try testing.expect(PlanKind.foreground_stopped.wantsScratchDir());
     try testing.expect(PlanKind.foreground_detachable.wantsScratchDir());
     try testing.expect(!PlanKind.background.wantsScratchDir());
+}
+
+test "a disowned scratch dir survives the plan that owned it" {
+    // The complement of the `.background` carve-out above. A
+    // `foreground_detachable` plan DOES get a scratch dir, and `deinit` runs
+    // the moment the tool call returns -- which, for a command moved to the
+    // background, is while the command is still running inside the sandbox
+    // that dir is bound into. Deleting it there pulled the child's writable
+    // TMPDIR out from under it; the reaper deletes it instead, once the
+    // command is actually gone.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    // Kept: the command is still using it.
+    {
+        try tmp.dir.createDir(rt.io, "kept", .default_dir);
+        var plan: ExecutionPlan = .{
+            .argv = try duplicateArgv(testing.allocator, &.{"true"}),
+            .child_cwd = try testing.allocator.dupe(u8, dir),
+            .temp_dir = try std.fs.path.join(testing.allocator, &.{ dir, "kept" }),
+        };
+        plan.disownTempDir();
+        plan.deinit(testing.allocator);
+        try testing.expect(if (tmp.dir.access(rt.io, "kept", .{})) |_| true else |_| false);
+    }
+
+    // Not disowned: the ordinary case, where the command has finished and the
+    // scratch dir must not be left behind.
+    {
+        try tmp.dir.createDir(rt.io, "swept", .default_dir);
+        var plan: ExecutionPlan = .{
+            .argv = try duplicateArgv(testing.allocator, &.{"true"}),
+            .child_cwd = try testing.allocator.dupe(u8, dir),
+            .temp_dir = try std.fs.path.join(testing.allocator, &.{ dir, "swept" }),
+        };
+        plan.deinit(testing.allocator);
+        try testing.expect(if (tmp.dir.access(rt.io, "swept", .{})) |_| false else |_| true);
+    }
 }
 
 test "a backgrounded sandboxed command grants no scratch dir the plan has already deleted" {

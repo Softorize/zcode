@@ -27,60 +27,20 @@ const cost_mod = @import("core/cost.zig");
 const session_registry = @import("core/session_registry.zig");
 const tmux_socket = @import("core/tmux_socket.zig");
 const streaming_child = @import("core/streaming_child.zig");
+const detached_commands = @import("core/detached_commands.zig");
 
 const AgentRuntime = agent_runtime.AgentRuntime;
 
-/// How long a headless run stays open waiting for commands the Bash tool
-/// moved to the background at their timeout. Documented behaviour: the run
-/// stays open after its result until that command exits -- otherwise the
-/// process would exit while the work it promised to keep going is still in
-/// flight, and the whole point of moving it rather than stopping it is lost.
+/// Block until every command this run put in the background has exited, or
+/// the documented bound runs out, then let the process go.
 ///
-/// Ten seconds, not minutes. The wait happens AFTER the result is computed,
-/// with nothing left to print, so every second of it looks to the caller like
-/// a hang; and the command that most often reaches a timeout without
-/// finishing is a server, which would hold the run open until the bound ran
-/// out whatever it was. Ten seconds covers the ordinary case -- a build or
-/// test run that was nearly done -- and a caller who needs longer raises
-/// `ZCODE_BACKGROUND_WAIT_TIMEOUT_MS` (0 waits as long as it takes).
-///
-/// Whatever is still running when the bound expires is stopped rather than
-/// orphaned: this process is about to exit and nothing else holds a handle
-/// on it.
-const BACKGROUND_WAIT_DEFAULT_NS: u64 = 10 * std.time.ns_per_s;
-
-fn backgroundWaitTimeoutNs() u64 {
-    const raw = @import("core/env.zig").getenv("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS") orelse
-        return BACKGROUND_WAIT_DEFAULT_NS;
-    const ms = std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch
-        return BACKGROUND_WAIT_DEFAULT_NS;
-    return ms * std.time.ns_per_ms;
-}
-
-/// Block until every command the Bash tool moved to the background has
-/// exited, or the bound above runs out. A no-op when nothing was moved,
-/// which is the overwhelmingly common case.
-///
-/// Says on stderr that it is waiting, and why: silence here is
-/// indistinguishable from a hang, and the caller cannot otherwise know that
-/// the result it is waiting on has in fact already been produced.
+/// The whole implementation lives in `core/detached_commands.zig`, and
+/// deliberately not here: this module serves the legacy plain-text headless
+/// paths, while `--output-format json` / `stream-json` go through
+/// `sdk/headless.zig` instead. While the wait was a private helper of this
+/// module, that other half of headless mode never waited at all.
 fn awaitMovedBackgroundCommands() void {
-    const pending = streaming_child.detachedCount();
-    if (pending == 0) return;
-
-    const bound_ns = backgroundWaitTimeoutNs();
-    std_io.stderrWriter().print(
-        "[zcode] waiting up to {d}s for {d} command(s) moved to the background at their timeout; raise ZCODE_BACKGROUND_WAIT_TIMEOUT_MS to wait longer\n",
-        .{ bound_ns / std.time.ns_per_s, pending },
-    ) catch {};
-
-    if (streaming_child.awaitDetached(bound_ns)) return;
-
-    std_io.stderrWriter().print(
-        "[zcode] background command(s) still running after {d}s; stopping them before exit\n",
-        .{bound_ns / std.time.ns_per_s},
-    ) catch {};
-    streaming_child.terminateDetached();
+    detached_commands.awaitBeforeExit();
 }
 
 // Re-export sub-modules so callers can continue using session_mgmt.cmdXxx.
@@ -521,9 +481,10 @@ pub fn runOneShot(
         defer allocator.free(activation);
     }
 
-    // A command the Bash tool moved to the background at its timeout is
-    // still running: stay open until it exits (bounded) before this run's
-    // caller is allowed to see the process go away.
+    // A command the Bash tool put in the background -- moved along at its
+    // timeout, or started with `run_in_background` -- may still be running:
+    // stay open until it exits (bounded) before this run's caller is allowed
+    // to see the process go away.
     defer awaitMovedBackgroundCommands();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
@@ -645,9 +606,10 @@ pub fn runHeadlessResult(
         defer allocator.free(activation);
     }
 
-    // A command the Bash tool moved to the background at its timeout is
-    // still running: stay open until it exits (bounded) before this run's
-    // caller is allowed to see the process go away.
+    // A command the Bash tool put in the background -- moved along at its
+    // timeout, or started with `run_in_background` -- may still be running:
+    // stay open until it exits (bounded) before this run's caller is allowed
+    // to see the process go away.
     defer awaitMovedBackgroundCommands();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
@@ -759,9 +721,10 @@ pub fn runHeadlessResumeResult(
         .cwd = cwd,
     });
 
-    // A command the Bash tool moved to the background at its timeout is
-    // still running: stay open until it exits (bounded) before this run's
-    // caller is allowed to see the process go away.
+    // A command the Bash tool put in the background -- moved along at its
+    // timeout, or started with `run_in_background` -- may still be running:
+    // stay open until it exits (bounded) before this run's caller is allowed
+    // to see the process go away.
     defer awaitMovedBackgroundCommands();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
