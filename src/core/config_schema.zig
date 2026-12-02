@@ -279,12 +279,21 @@ const shape_array_or_string = [_]JsonShape{ .array, .string };
 /// absent from this list is not validated (unknown keys are the reference's
 /// "skipped entry" case and are reported elsewhere), so adding a bridged key
 /// means adding it here too.
+///
+/// That is no longer an invariant on trust: the test "settings.json validation
+/// covers every key the bridge reads" scans `config_parse.zig` for the keys
+/// `applySettingsJsonBridge` actually reads and fails on one that is missing
+/// here or listed with a shape the bridge does not read it as. An omission is
+/// a silent fail-open -- a wrong-typed value is dropped by the lenient
+/// accessor with nothing on stderr naming the key -- so it must not be able to
+/// reach a release.
 pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "alwaysThinkingEnabled", .shapes = &shape_boolean },
     .{ .name = "apiKeyHelper", .shapes = &shape_string },
     .{ .name = "autoCompactEnabled", .shapes = &shape_boolean },
     .{ .name = "autoCompactWindow", .shapes = &shape_string_or_integer },
     .{ .name = "autoMemoryDirectory", .shapes = &shape_string },
+    .{ .name = "autoMemoryEnabled", .shapes = &shape_boolean },
     .{ .name = "availableModels", .shapes = &shape_array },
     .{ .name = "bashOutputMaxChars", .shapes = &shape_integer },
     .{ .name = "claudeMdExcludes", .shapes = &shape_array },
@@ -552,6 +561,114 @@ test "settings.json value validation reports a wrong-typed block, not just a sca
     );
     try testing.expect(std.mem.indexOf(u8, buf.items(), "permissions") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "hooks") != null);
+}
+
+test "settings.json value validation reports a non-boolean autoMemoryEnabled" {
+    // The fail-open this guards: `getBool` returns null for a wrong-typed
+    // value exactly as it does for an absent key, so `auto_memory_enabled`
+    // stays null and `memory_gate.isAutoMemoryEnabled` falls through to its
+    // default-ON step. Auto memory then stays on although the user wrote it
+    // off, and without this entry nothing on stderr names the key.
+    const allocator = testing.allocator;
+    for ([_][]const u8{
+        "{\"autoMemoryEnabled\":\"false\"}",
+        "{\"autoMemoryEnabled\":0}",
+    }) |src| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, src, .{});
+        defer parsed.deinit();
+
+        var buf = std_io.StringBuilder.init(allocator);
+        defer buf.deinit();
+        try testing.expectEqual(
+            @as(usize, 1),
+            try reportInvalidSettingsValues(buf.writer(), "/home/u/.claude/settings.json", parsed.value),
+        );
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "autoMemoryEnabled") != null);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "expected boolean") != null);
+    }
+
+    // The boolean spelling of the same key stays silent in both directions.
+    for ([_][]const u8{
+        "{\"autoMemoryEnabled\":false}",
+        "{\"autoMemoryEnabled\":true}",
+    }) |src| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, src, .{});
+        defer parsed.deinit();
+
+        var buf = std_io.StringBuilder.init(allocator);
+        defer buf.deinit();
+        try testing.expectEqual(
+            @as(usize, 0),
+            try reportInvalidSettingsValues(buf.writer(), "x", parsed.value),
+        );
+    }
+}
+
+/// The accessor families `applySettingsJsonBridge` reads keys with, paired
+/// with the JSON shape each one accepts. The bridge calls them in one uniform
+/// shape -- `settings_sources.get<Family>(parsed.value, "<key>")` -- which is
+/// what makes the guard below able to read the bridge back out of its own
+/// source.
+const bridge_accessors = [_]struct { call: []const u8, shape: JsonShape }{
+    .{ .call = "settings_sources.getString(parsed.value, \"", .shape = .string },
+    .{ .call = "settings_sources.getBool(parsed.value, \"", .shape = .boolean },
+    .{ .call = "settings_sources.getInt(parsed.value, \"", .shape = .integer },
+    .{ .call = "settings_sources.getObject(parsed.value, \"", .shape = .object },
+    .{ .call = "settings_sources.getArray(parsed.value, \"", .shape = .array },
+};
+
+test "settings.json validation covers every key the bridge reads" {
+    // `settings_keys` carries an invariant its doc comment states and nothing
+    // enforced: adding a bridged key means adding it here too. The sibling
+    // tests above only run schema -> parser for the TOML keys, so a bridged
+    // settings.json key left out of this table was invisible to the suite --
+    // and the omission is a silent fail-open, because a wrong-typed value is
+    // then dropped with no diagnostic at all.
+    //
+    // Read the bridge back out of its own source rather than restating the
+    // key list: a restated list would need the same edit the omission forgot.
+    const bridge_source = @embedFile("config_parse.zig");
+
+    var found: usize = 0;
+    for (bridge_accessors) |accessor| {
+        var cursor: usize = 0;
+        while (std.mem.indexOfPos(u8, bridge_source, cursor, accessor.call)) |hit| {
+            const key_start = hit + accessor.call.len;
+            const key_len = std.mem.indexOfScalar(u8, bridge_source[key_start..], '"') orelse
+                return error.UnterminatedKeyLiteral;
+            const key = bridge_source[key_start .. key_start + key_len];
+            cursor = key_start + key_len;
+            found += 1;
+
+            const spec = for (settings_keys) |s| {
+                if (std.mem.eql(u8, s.name, key)) break s;
+            } else {
+                std.debug.print(
+                    "settings.json key '{s}' is bridged in config_parse.zig but absent from" ++
+                        " config_schema.settings_keys, so a wrong-typed value is dropped silently\n",
+                    .{key},
+                );
+                return error.UnvalidatedBridgedKey;
+            };
+
+            // The table must also accept the shape the bridge actually reads,
+            // or the diagnostic would name the wrong expected type.
+            const shape_ok = for (spec.shapes) |s| {
+                if (s == accessor.shape) break true;
+            } else false;
+            if (!shape_ok) {
+                std.debug.print(
+                    "settings.json key '{s}' is read as {s} but settings_keys does not accept that shape\n",
+                    .{ key, accessor.shape.name() },
+                );
+                return error.BridgedShapeNotAccepted;
+            }
+        }
+    }
+
+    // Guard the guard: if the bridge is ever refactored away from the uniform
+    // call shape the scan would silently find nothing and pass vacuously.
+    try testing.expect(found >= 15);
 }
 
 test "config schema: enum keys carry their value set" {
