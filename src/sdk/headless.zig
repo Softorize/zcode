@@ -68,6 +68,9 @@ const detached_commands = @import("../core/detached_commands.zig");
 
 const agent_runtime = @import("../agent_runtime.zig");
 const AgentRuntime = agent_runtime.AgentRuntime;
+const agent_tools = @import("../agent_tools.zig");
+const permission_rules_mod = @import("../core/permission_rules.zig");
+const paths_mod = @import("../core/paths.zig");
 
 const output = @import("output.zig");
 const messages = @import("messages.zig");
@@ -1582,6 +1585,35 @@ fn mcpServerStatus(mcp: *mcp_client.Client, allocator: std.mem.Allocator, name: 
     }
 }
 
+/// Load the same permission-rule sources `AgentRuntime.init` loads, so the
+/// `system:init` tool list is filtered by the same rules the request's
+/// advertised set is. Best-effort throughout: a missing or malformed rules
+/// file must not stop a session from reporting its tools, and it already does
+/// not stop the runtime from starting.
+///
+/// `agent_runtime.zig` is the authority on this order (TSV rules file, then
+/// each settings.json scope, then the CLI flags "in addition to settings.json
+/// files"); the disk reads sit behind the same `is_test` guard it uses so the
+/// hermetic suite stays hermetic.
+fn loadInitPermissionRules(
+    allocator: std.mem.Allocator,
+    store: *permission_rules_mod.Store,
+    cfg: *const config_mod.Config,
+    cwd: []const u8,
+) void {
+    if (!@import("builtin").is_test) {
+        if (paths_mod.resolve(allocator)) |resolved| {
+            var path_set = resolved;
+            defer path_set.deinit(allocator);
+            if (path_set.permission_rules_path.len > 0) {
+                _ = store.loadFromFile(path_set.permission_rules_path) catch {};
+            }
+        } else |_| {}
+        store.loadFromSettingsJson(allocator, cwd, null) catch {};
+    }
+    store.loadFromCliToolFlags(cfg.allowed_tools, cfg.disallowed_tools) catch {};
+}
+
 pub fn buildInitInfo(
     rc: RunContext,
     buf: *InitBuf,
@@ -1591,7 +1623,25 @@ pub fn buildInitInfo(
     sdk_agents: []const []const u8,
 ) !output.InitInfo {
     const allocator = rc.allocator;
-    for (tool_schemas.ALWAYS_LOADED_TOOL_NAMES) |name| {
+
+    // bench-r10 (d): the advertised BUILTIN set, from the same predicate the
+    // request's tool list is built with -- not the `ALWAYS_LOADED_TOOL_NAMES`
+    // constant, which cannot express the `CLAUDE_CODE_ENABLE_TASKS` arm or the
+    // MCP resource-tool promotion and so made the init line disagree with the
+    // request on four names in every default run.
+    const advertised = try tool_schemas.advertisedBuiltinToolNames(allocator, rc.mcp);
+    defer allocator.free(advertised);
+
+    // ...minus whatever this invocation removed by name. `ToolVisibility` is
+    // the one predicate the request's own advertised-set filter asks, so a
+    // `--tools`/`--disallowedTools`/`--restricted`/`CLAUDE_CODE_DISABLE_WEB_`
+    // `FETCH` run reports the set the model really got.
+    var init_rules = permission_rules_mod.Store.init(allocator);
+    defer init_rules.deinit();
+    loadInitPermissionRules(allocator, &init_rules, rc.cfg, rc.cwd);
+    const visibility = agent_tools.ToolVisibility.resolve(rc.cfg, &init_rules, rc.cwd, null, false);
+    for (advertised) |name| {
+        if (!visibility.allows(name)) continue;
         try buf.tools.append(allocator, name);
     }
 

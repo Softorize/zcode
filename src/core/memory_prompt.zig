@@ -424,6 +424,68 @@ pub fn buildMemoryLines(allocator: std.mem.Allocator, memory_dir: []const u8) ![
     return out.toOwnedSlice();
 }
 
+/// The compact memory block a HEADLESS (`-p` / SDK) turn carries instead of
+/// `buildMemoryLines`.
+///
+/// bench-r10 (a): the full block above is ~14 KB of every single request --
+/// a third of zcode's 43.5 KB system prompt, measured against a loopback
+/// stand-in that records sizes only. Almost all of it teaches the model to
+/// NOTICE things across a conversation: four `<type>` entries with ten worked
+/// `user:`/`assistant:` exchanges, when to access a memory, how memory
+/// relates to plans and tasks, how to search past context. A `-p` run has no
+/// conversation to notice across and no past context to search -- it is one
+/// prompt, a few turns, and an exit.
+///
+/// What a headless run CAN still do is honour an explicit "remember this", so
+/// everything needed to write a correct memory file stays: the directory, the
+/// four type names, the exclusions (which hold "even when the user explicitly
+/// asks"), the frontmatter template, the two-step save, and the staleness
+/// caveat. Nothing is dropped that changes whether a memory the model does
+/// write is well-formed; what is dropped is the coaching that only pays off
+/// over a long interactive session.
+///
+/// The always-loaded `MEMORY.md` index is NOT part of this block -- it is
+/// rendered separately by `prompt_helpers.renderMemoryIndex` and reaches a
+/// headless turn unchanged, so recall is untouched.
+///
+/// Caller owns the returned slice.
+pub fn buildMemoryLinesCompact(allocator: std.mem.Allocator, memory_dir: []const u8) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+
+    const w = out.writer();
+    try w.print(
+        "# auto memory\n" ++
+            "\n" ++
+            "You have a persistent, file-based memory system at `{s}`. " ++ DIR_EXISTS_GUIDANCE ++ "\n" ++
+            "\n" ++
+            "If the user explicitly asks you to remember something, save it immediately as whichever type fits best. If they ask you to forget something, find and remove the relevant entry. Otherwise save only what a future conversation could not work out for itself.\n" ++
+            "\n",
+        .{memory_dir},
+    );
+
+    try w.writeAll(
+        \\Types: `user` (their role, goals and expertise, so future work can be pitched for them), `feedback` (guidance they gave about how to work -- a correction OR a confirmed non-obvious choice), `project` (goals, decisions, incidents and deadlines behind the work, with relative dates converted to absolute), `reference` (where something lives in an external system).
+        \\
+        \\Do NOT save what the current project state already answers: code patterns, conventions, architecture, file paths or structure; git history or who-changed-what; debugging recipes; anything already in a CLAUDE.md; or ephemeral task state. These exclusions hold even when the user asks you to save such a thing.
+        \\
+        \\
+    );
+
+    try w.print(
+        "Saving is two steps. **Step 1** -- write the memory to its own file (e.g. `user_role.md`) with this frontmatter:\n" ++
+            "\n" ++
+            MEMORY_FRONTMATTER_EXAMPLE ++ "\n" ++
+            "\n" ++
+            "**Step 2** -- add a pointer to it in `" ++ ENTRYPOINT_NAME ++ "`, which is an index and not a memory: one line per entry, under ~150 characters, `- [Title](file.md) - one-line hook`, no frontmatter. Never write memory content directly into `" ++ ENTRYPOINT_NAME ++ "`. Update or remove an existing memory rather than writing a duplicate.\n" ++
+            "\n" ++
+            "A memory that names a file, function or flag is a claim about when it was written, not about now: check it still exists before recommending it, and trust what you observe this turn over what you recall.\n",
+        .{},
+    );
+
+    return out.toOwnedSlice();
+}
+
 /// Build the `## Searching past context` section. zcode's search tool is
 /// `Grep`; emit the `Grep with pattern=... path=<dir> glob="*.md"` form.
 ///

@@ -322,7 +322,16 @@ pub fn renderDynamicSystemPolicy(
     // (repl_help.zig owns the registry and the collection logic; see
     // buildAvailableCommandsSection). Best-effort: a build failure must not
     // abort the whole prompt.
-    {
+    //
+    // bench-r10 (a): interactive sessions only, and ~3.2 KB of every request
+    // when it is sent. The catalogue exists so the model can recognise a
+    // slash command the USER TYPES AT THE PROMPT and route it ("When the user
+    // types `/<skill-name>`, invoke it via Skill"). A `-p` run has no prompt
+    // to type at: its one command line is expanded by `core/slash_expansion`
+    // before the first request is built, so by the time the model sees the
+    // turn the command has already become prose. Listing 53 commands nobody
+    // can invoke is pure prefill.
+    if (!is_headless) {
         const repl_help = @import("../cli/repl_help.zig");
         const commands_section = repl_help.buildAvailableCommandsSection(allocator) catch |err| blk: {
             std.log.debug("prompt: available-commands section build failed: {s}", .{@errorName(err)});
@@ -472,7 +481,19 @@ pub fn renderDynamicSystemPolicy(
         // Best-effort: a failure here must not abort the whole prompt build.
         if (memory_gate.getAutoMemPath(allocator, cfg)) |auto_mem_dir| {
             defer allocator.free(auto_mem_dir);
-            if (memory_prompt.buildMemoryLines(allocator, auto_mem_dir)) |taxonomy| {
+            //
+            // bench-r10 (a): a headless turn gets the COMPACT block (see
+            // `memory_prompt.buildMemoryLinesCompact` for what it keeps and
+            // why). The full version is ~14 KB of every request and is mostly
+            // worked examples of noticing things across a conversation, which
+            // a one-shot `-p` run does not have. Writing a memory still
+            // works, and the always-loaded MEMORY.md index below is rendered
+            // either way, so recall is untouched.
+            const taxonomy_build = if (is_headless)
+                memory_prompt.buildMemoryLinesCompact(allocator, auto_mem_dir)
+            else
+                memory_prompt.buildMemoryLines(allocator, auto_mem_dir);
+            if (taxonomy_build) |taxonomy| {
                 defer allocator.free(taxonomy);
                 try out.writer().print("\n{s}\n", .{taxonomy});
             } else |err| {
@@ -2222,6 +2243,91 @@ test "renderDynamicSystemPolicy includes the autonomy paragraph only when is_hea
     defer allocator.free(interactive_rendered);
 
     try testing.expect(std.mem.indexOf(u8, interactive_rendered, "operating autonomously") == null);
+}
+
+test "bench-r10: a headless turn drops the prefill a headless turn cannot act on" {
+    // Measured against a loopback stand-in that records SIZES ONLY: zcode's
+    // first request was 69,346 B (system 44,912 B, 20 tool schemas 25,052 B)
+    // against the reference's 49,405 B on the same task, in an empty
+    // workspace with no CLAUDE.md -- so the system prompt was the baseline,
+    // not project context. Two of the three biggest blocks in it are things a
+    // `-p` run cannot use: the slash-command catalogue (~3.2 KB; the user has
+    // no prompt to type a command at) and the full auto-memory tutorial
+    // (~14 KB of worked examples about noticing things across a conversation
+    // a one-shot run does not have).
+    //
+    // What must NOT change: the capability. A headless turn still carries the
+    // memory directory, the save protocol and the frontmatter template, and
+    // the always-loaded MEMORY.md index is rendered either way -- which is
+    // what the memory-instructions bench scenarios assert on.
+    const allocator = testing.allocator;
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    const headless = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        "/tmp/zcode-test",
+        "hello",
+        "default",
+        "",
+        "",
+        .execution,
+        true,
+        &.{},
+    );
+    defer allocator.free(headless);
+
+    const interactive = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        "/tmp/zcode-test",
+        "hello",
+        "default",
+        "",
+        "",
+        .execution,
+        false,
+        &.{},
+    );
+    defer allocator.free(interactive);
+
+    // The slash-command catalogue: interactive only. The interactive arm is
+    // what keeps the headless assertion from being vacuous.
+    try testing.expect(std.mem.indexOf(u8, interactive, "**Available commands (") != null);
+    try testing.expect(std.mem.indexOf(u8, headless, "**Available commands (") == null);
+
+    // The memory tutorial's bulk: interactive only.
+    try testing.expect(std.mem.indexOf(u8, interactive, "## Types of memory") != null);
+    try testing.expect(std.mem.indexOf(u8, headless, "## Types of memory") == null);
+    try testing.expect(std.mem.indexOf(u8, headless, "<name>feedback</name>") == null);
+    try testing.expect(std.mem.indexOf(u8, headless, "## Searching past context") == null);
+
+    // ...but the memory block itself, and everything needed to write a
+    // well-formed memory, is still there.
+    try testing.expect(std.mem.indexOf(u8, headless, "# auto memory") != null);
+    try testing.expect(std.mem.indexOf(u8, headless, "Saving is two steps") != null);
+    try testing.expect(std.mem.indexOf(u8, headless, "name: ") != null);
+    try testing.expect(std.mem.indexOf(u8, headless, "MEMORY.md") != null);
+    try testing.expect(std.mem.indexOf(u8, headless, "type: ") != null);
+    // Each of the four type names survives, as does the exclusion rule that
+    // holds even against an explicit request to save.
+    for ([_][]const u8{ "`user`", "`feedback`", "`project`", "`reference`" }) |name| {
+        try testing.expect(std.mem.indexOf(u8, headless, name) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, headless, "Do NOT save") != null);
+
+    // And the trim is worth having: the headless block is a small fraction of
+    // the interactive one.
+    try testing.expect(headless.len * 2 < interactive.len);
+
+    // The autonomy paragraph is the headless-only ADDITION, so the two arms
+    // differ in both directions and neither is a subset by accident.
+    try testing.expect(std.mem.indexOf(u8, headless, "operating autonomously") != null);
 }
 
 test "DISABLE_PROMPT_CACHING empties the cache hints, which is how every provider loses its breakpoints" {

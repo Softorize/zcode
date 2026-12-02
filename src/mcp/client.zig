@@ -1241,9 +1241,30 @@ pub const Client = struct {
         };
         defer self.allocator.free(cwd);
         const v = workspace_trust.verdict(self.allocator, cwd);
-        workspace_trust.warnGrant(self.allocator, cwd, v, .mcp_servers, null);
+        // The grant is ANNOUNCED where it is USED (`warnProjectServerGrant`,
+        // after the merge), not here. Resolving the policy is not using it: a
+        // workspace with no `.mcp.json` -- or one whose servers the approval
+        // filter dropped -- resolves this same question on every run, and
+        // announcing it here printed "this headless run is using its project
+        // .mcp.json servers (.mcp.json)" on every headless run in an untrusted
+        // directory, naming a file that need not exist and servers that were
+        // never started. The security behaviour is unchanged (the verdict still
+        // gates the merge); only the claim moved to where it is true.
         self.project_config_trusted_memo = v.trusted;
         return v.trusted;
+    }
+
+    /// Say once, on stderr, that repository-supplied MCP servers are live in
+    /// this run on the strength of a trust grant -- and only then.
+    ///
+    /// `survived` is the number of project-scope servers that came out of the
+    /// merge, i.e. the ones that really will be connected. Zero means the
+    /// `.mcp.json` is absent, empty, or fully filtered, and there is no grant
+    /// to report.
+    fn warnProjectServerGrant(self: *Client, cwd: []const u8, survived: usize) void {
+        if (survived == 0) return;
+        const v = workspace_trust.verdict(self.allocator, cwd);
+        workspace_trust.warnGrant(self.allocator, cwd, v, .mcp_servers, null);
     }
 
     /// mcp-ide-04: install the run's real interactivity before scoped config is
@@ -1840,16 +1861,28 @@ pub const Client = struct {
         // report them; `merged.errors` is freed by the defer above.
         self.noteConfigSkips(merged.errors);
 
+        // How many of the repo's own servers really came through the merge --
+        // the ones that will be connected. Both diagnostics below key on it:
+        // the grant notice fires only when there is a live repo-supplied
+        // server to report, and the withheld notice only when one was dropped.
+        var project_survived: usize = 0;
+        for (merged.servers) |s| {
+            if (s.scope == .project) project_survived += 1;
+        }
+
+        // The workspace-trust grant notice. Announced here rather than where
+        // the verdict is resolved, so a run in an untrusted directory with no
+        // `.mcp.json` -- or one whose servers were all filtered out -- says
+        // nothing instead of claiming to be using servers that do not exist.
+        self.warnProjectServerGrant(cwd, project_survived);
+
         // Withholding a server the repo declared is not an error, but it IS
         // surprising ("why can't the agent see my MCP server?"), so name the
         // count and the way out. Only the servers the approval filter actually
         // dropped are reported: one explicitly enabled in settings still
         // connects from an untrusted workspace and must not be counted.
         if (!trusted and project_declared > 0) {
-            var survived: usize = 0;
-            for (merged.servers) |s| {
-                if (s.scope == .project) survived += 1;
-            }
+            const survived = project_survived;
             if (project_declared > survived) {
                 std_io.stderrWriter().print(
                     "warning: mcp: {d} project-scope server(s) from .mcp.json were not started: this workspace is not trusted{s}. Run `zcode trust allow` to approve this repo's servers, or `zcode mcp approve <name>` for one of them.\n",
@@ -6774,6 +6807,71 @@ test "workspace-trust policy decides whether a project .mcp.json server loads" {
         defer client.deinit();
         try client.loadScopedConfigForTest(project_dir);
         try testing.expect(client.serverConfigFor("projsrv") == null);
+    }
+}
+
+test "bench-r10: the workspace-trust grant line is silent when no project .mcp.json contributes a server" {
+    // Live round 9: EVERY headless run in an untrusted directory printed
+    //   "warning: workspace trust: <ws> is not in the trust store; this
+    //    headless run is using its project .mcp.json servers (.mcp.json)"
+    // including in fixture workspaces that contain no `.mcp.json` at all. The
+    // sentence asserts a concrete thing that was not happening, and stderr is
+    // what a CI tier reads to classify a failure.
+    //
+    // The security behaviour is NOT relaxed: the sibling test above still
+    // pins that a `-p` run connects the repo's server and that every opt-out
+    // withholds it. All that changes is that the line is emitted where the
+    // grant is used rather than where the policy is resolved.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer env.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.createDirPath(rt.io, "repo");
+    const home = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(home);
+    try env.setOverride("HOME", home);
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ home, "registry.json" });
+    defer allocator.free(registry_path);
+
+    // A headless run in a never-trusted workspace with no `.mcp.json`. The
+    // verdict is still the implicit print grant -- that is what makes this
+    // discriminating rather than vacuous -- but nothing is riding on it.
+    workspace_trust.installRunKind(.print);
+    {
+        var client = try Client.init(allocator, registry_path);
+        defer client.deinit();
+        try client.loadScopedConfigForTest(project_dir);
+        try testing.expect(client.projectConfigTrusted());
+        try testing.expect(!workspace_trust.grantWarned());
+    }
+
+    // An empty `mcpServers` object contributes nothing either: the file
+    // existing is not the same as the file handing the run a server.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/.mcp.json", .data = "{ \"mcpServers\": {} }" });
+    {
+        var client = try Client.init(allocator, registry_path);
+        defer client.deinit();
+        try client.loadScopedConfigForTest(project_dir);
+        try testing.expect(!workspace_trust.grantWarned());
+    }
+
+    // One real server, and the line is owed.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.mcp.json",
+        .data = "{ \"mcpServers\": { \"projsrv\": { \"command\": \"true\" } } }",
+    });
+    {
+        var client = try Client.init(allocator, registry_path);
+        defer client.deinit();
+        try client.loadScopedConfigForTest(project_dir);
+        try testing.expect(client.serverConfigFor("projsrv") != null);
+        try testing.expect(workspace_trust.grantWarned());
     }
 }
 

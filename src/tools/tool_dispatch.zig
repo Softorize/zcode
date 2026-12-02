@@ -2671,6 +2671,63 @@ test "ToolSearch no match returns plain message" {
     try testing.expect(std.mem.indexOf(u8, out, "No tools matched") != null);
 }
 
+test "bench-r10: every tool the deferred-tool advisory names is discoverable AND callable" {
+    // The advisory ships in every system prompt and tells the model these
+    // names exist and can be loaded with ToolSearch. Two promises, so two
+    // failure modes: a name ToolSearch cannot resolve (the model spends a
+    // round trip and gets "No tools matched"), and a name with no dispatch
+    // entry (the model spends a second round trip and gets "unknown tool").
+    // A tool advertised as discoverable has to be callable after discovery,
+    // or it must not be advertised at all. `Monitor` is the live example --
+    // round 9 saw a model burn a turn on `ToolSearch select:Monitor` -- and
+    // this is the invariant that keeps the promise honest for all of them.
+    const advisory = try tool_schemas.renderDeferredToolNamesList(testing.allocator);
+    defer testing.allocator.free(advisory);
+    try testing.expect(advisory.len > 0);
+
+    var offenders: usize = 0;
+    var checked: usize = 0;
+    var it = std.mem.splitSequence(u8, advisory, ", ");
+    while (it.next()) |raw| {
+        const name = std.mem.trim(u8, raw, " \t");
+        if (name.len == 0) continue;
+        checked += 1;
+
+        // Half one: ToolSearch resolves the name to a schema.
+        const query = try std.fmt.allocPrint(testing.allocator, "\"query\":\"select:{s}\"", .{name});
+        defer testing.allocator.free(query);
+        const found = try dispatch(testing.allocator, null, .{
+            .name = "ToolSearch",
+            .args = query,
+            .cwd = "",
+            .browser = null,
+        });
+        defer testing.allocator.free(found);
+        const quoted = try std.fmt.allocPrint(testing.allocator, "\"name\":\"{s}\"", .{name});
+        defer testing.allocator.free(quoted);
+        if (std.mem.indexOf(u8, found, quoted) == null) {
+            std.debug.print("deferred tool `{s}` is advertised but ToolSearch cannot load it\n", .{name});
+            offenders += 1;
+            continue;
+        }
+
+        // Half two: there is something to call once it has been loaded.
+        var dispatchable = false;
+        for (dispatch_table) |entry| {
+            if (matchesName(name, entry.names)) {
+                dispatchable = true;
+                break;
+            }
+        }
+        if (!dispatchable) {
+            std.debug.print("deferred tool `{s}` has a schema but no dispatch entry\n", .{name});
+            offenders += 1;
+        }
+    }
+    try testing.expect(checked > 10);
+    try testing.expectEqual(@as(usize, 0), offenders);
+}
+
 test "msToSecsOrFallback returns fallback for invalid or zero values" {
     try testing.expectEqual(@as(usize, 300), msToSecsOrFallback("abc", 300));
     try testing.expectEqual(@as(usize, 300), msToSecsOrFallback("", 300));

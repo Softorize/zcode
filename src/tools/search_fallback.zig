@@ -423,8 +423,12 @@ pub const PatternError = error{UnsupportedSyntax};
 /// `mini_regex` treats `\x` as "literal x", so a pattern containing `\d`
 /// would match the letter `d` -- a wrong answer presented as a right one.
 /// Translating the common shorthands covers most real search patterns;
-/// everything left over (`{n,m}` repetition, `\b`, lookaround, backreferences)
-/// is reported to the caller, which then says ripgrep is needed.
+/// everything left over (lookaround, inline flags, backreferences, absolute
+/// anchors, unicode classes) is reported to the caller, which then says
+/// ripgrep is needed. `\b`/`\B`, `{n,m}` and `(?:...)` used to be on that
+/// list and are engine features now (bench-r10 (c)) -- a malformed `{...}` is
+/// still an error, because that is a pattern ripgrep itself rejects and Grep
+/// is documented to report as one.
 ///
 /// Caller owns the returned slice. `unsupported` is set to the construct that
 /// forced the refusal.
@@ -485,6 +489,16 @@ pub fn translatePattern(
                         unsupported.* = "negated shorthand inside a character class (\\D/\\W/\\S in [...])";
                         return error.UnsupportedSyntax;
                     },
+                    // Inside a class, PCRE's `\b` is a BACKSPACE, not the
+                    // word boundary it is outside one. `mini_regex`'s class
+                    // parser would read it as a literal `b`, so it is
+                    // refused here rather than answered wrongly -- the
+                    // boundary assertion itself is supported, just not in
+                    // this position, which the message says.
+                    'b' => {
+                        unsupported.* = "backspace escape inside a character class (\\b in [...]; outside a class \\b is supported)";
+                        return error.UnsupportedSyntax;
+                    },
                     else => {},
                 }
             }
@@ -508,9 +522,14 @@ pub fn translatePattern(
                 }
             }
             switch (n) {
-                'b', 'B', 'A', 'z', 'Z', 'k', 'p', 'P', 'u', 'x' => {
+                // `\b` / `\B` are NOT here any more: `core/mini_regex` has
+                // them as zero-width assertions, so they travel through
+                // untranslated. Live round 9 lost a whole agent turn to
+                // `Grep {pattern: "def rule_417\\b", -A: 3}` coming back as
+                // "the builtin fallback engine does not support word boundary
+                // (\b)" -- on a host with no ripgrep, an ordinary pattern.
+                'A', 'z', 'Z', 'k', 'p', 'P', 'u', 'x' => {
                     unsupported.* = switch (n) {
-                        'b', 'B' => "word boundary (\\b)",
                         'A', 'z', 'Z' => "absolute anchor (\\A/\\z)",
                         'k' => "backreference (\\k)",
                         'p', 'P' => "unicode class (\\p)",
@@ -552,14 +571,71 @@ pub fn translatePattern(
                 class_first = true;
                 try out.append(c);
             },
+            // `{` used to be refused outright ("counted repetition
+            // ({n,m})"). `core/mini_regex` parses `{n}` / `{n,}` / `{n,m}`
+            // now, so a real quantifier passes straight through.
+            //
+            // A brace that opens NO well-formed bound is still an error here,
+            // and deliberately: "A pattern, glob, or file type that ripgrep
+            // rejects returns an error that includes ripgrep's diagnostic, so
+            // Claude can correct the input and search again" (tools-reference)
+            // -- and an unescaped `interface{}` is that page's own example of
+            // a rejected pattern. `mini_regex` itself is lenient (its other
+            // caller is the hook matcher, where JavaScript `RegExp`
+            // semantics make `{}` a literal), so the strictness belongs on
+            // this side of the seam, where Grep's documented contract lives.
             '{' => {
-                unsupported.* = "counted repetition ({n,m})";
-                return error.UnsupportedSyntax;
+                if (countedRepeatEnd(pattern, i) == null) {
+                    unsupported.* = "an invalid repetition quantifier -- ripgrep rejects a `{...}` that is not `{n}`, `{n,}` or `{n,m}`. Escape the braces (`\\{\\}`) to search for them literally";
+                    return error.UnsupportedSyntax;
+                }
+                try out.append(c);
+            },
+            '(' => {
+                // `(?:` is a non-capturing group the engine accepts. Every
+                // other `(?` form is a construct it cannot express, and
+                // naming it is better than the engine's own
+                // `error.InvalidPattern`, which surfaces as "no matches".
+                if (i + 1 < pattern.len and pattern[i + 1] == '?' and
+                    (i + 2 >= pattern.len or pattern[i + 2] != ':'))
+                {
+                    unsupported.* = if (i + 2 >= pattern.len)
+                        "an unterminated group ((?)"
+                    else switch (pattern[i + 2]) {
+                        '=', '!', '<' => "lookaround or a named group ((?=...)/(?!...)/(?<...))",
+                        else => "inline group flags ((?i) and friends)",
+                    };
+                    return error.UnsupportedSyntax;
+                }
+                try out.append(c);
             },
             else => try out.append(c),
         }
     }
     return out.toOwnedSlice();
+}
+
+/// Index of the `}` closing a well-formed counted repetition that starts at
+/// `pattern[open]` (`{n}`, `{n,}` or `{n,m}`), or null when the brace opens no
+/// quantifier at all -- which is what ripgrep rejects.
+///
+/// Must agree with `core/mini_regex`'s `parseCountedRepeat`: that one reads
+/// the same three shapes and treats anything else as a literal brace, and
+/// this one is what decides whether Grep ever lets such a pattern reach it.
+fn countedRepeatEnd(pattern: []const u8, open: usize) ?usize {
+    var i = open + 1;
+    const digits_start = i;
+    while (i < pattern.len and pattern[i] >= '0' and pattern[i] <= '9') i += 1;
+    if (i == digits_start) return null; // `{}`, `{x}`, `{,2}`
+    if (i < pattern.len and pattern[i] == ',') {
+        i += 1;
+        const max_start = i;
+        while (i < pattern.len and pattern[i] >= '0' and pattern[i] <= '9') i += 1;
+        // `{n,}` is legal; `{n,x}` is not.
+        if (i == max_start and (i >= pattern.len or pattern[i] != '}')) return null;
+    }
+    if (i >= pattern.len or pattern[i] != '}') return null;
+    return i;
 }
 
 /// Lowercase a copy of `text` for the case-insensitive comparison. Caller
@@ -1112,15 +1188,97 @@ test "translatePattern expands the shorthand classes mini_regex lacks" {
     try testing.expectEqualStrings("a\\.b", dot);
 }
 
-test "translatePattern refuses syntax it would otherwise mis-read" {
-    // `\b` would be read by mini_regex as a literal `b`, and `{2,3}` as
-    // literal braces -- both are wrong answers dressed as right ones.
+test "bench-r10: the documented everyday pattern syntax is answered, not refused" {
+    // Live round 9, `edit-3000-line-file`: `Grep {pattern: "def rule_417\\b",
+    // output_mode: "content", -A: 3}` came back as
+    //   [tool_error=true] grep unavailable: ripgrep (rg) is not installed,
+    //   and the builtin fallback engine does not support word boundary (\b)
+    // -- a whole agent turn lost to an ordinary identifier search on a host
+    // with no ripgrep. `\b`, `{n,m}` and `(?:...)` are now engine features
+    // (see core/mini_regex), so they pass through and MATCH rather than being
+    // refused or, worse, mis-read.
     var what: []const u8 = "";
-    try testing.expectError(error.UnsupportedSyntax, translatePattern(testing.allocator, "\\bword\\b", &what));
-    try testing.expect(std.mem.indexOf(u8, what, "word boundary") != null);
 
-    try testing.expectError(error.UnsupportedSyntax, translatePattern(testing.allocator, "a{2,3}", &what));
-    try testing.expect(std.mem.indexOf(u8, what, "counted repetition") != null);
+    const b = try translatePattern(testing.allocator, "def rule_417\\b", &what);
+    defer testing.allocator.free(b);
+    try testing.expectEqualStrings("def rule_417\\b", b);
+    try testing.expect(try mini_regex.matchesChecked(b, "def rule_417(x):"));
+    // The whole point of the assertion: it must NOT match the longer name.
+    try testing.expect(!try mini_regex.matchesChecked(b, "def rule_4171(x):"));
+
+    const rep = try translatePattern(testing.allocator, "a{2,3}b", &what);
+    defer testing.allocator.free(rep);
+    try testing.expect(try mini_regex.matchesChecked(rep, "aab"));
+    try testing.expect(!try mini_regex.matchesChecked(rep, "ab"));
+
+    const group = try translatePattern(testing.allocator, "^(?:foo|bar)_id$", &what);
+    defer testing.allocator.free(group);
+    try testing.expect(try mini_regex.matchesChecked(group, "bar_id"));
+    // Previously `(?:` parsed as the literal `?:`, so the first alternative
+    // was the five characters `?:foo` -- this pattern matched the text
+    // `?:foo_id` and NOT `foo_id`. Both halves flipped.
+    try testing.expect(try mini_regex.matchesChecked(group, "foo_id"));
+    try testing.expect(!try mini_regex.matchesChecked(group, "?:foo_id"));
+
+    // ...and the escaped form of Go's `interface{}` searches for the braces.
+    const iface = try translatePattern(testing.allocator, "interface\\{\\}", &what);
+    defer testing.allocator.free(iface);
+    try testing.expect(try mini_regex.matchesChecked(iface, "var x interface{}"));
+}
+
+test "bench-r10: a brace that opens no quantifier is still the documented error" {
+    // "A pattern, glob, or file type that ripgrep rejects returns an error
+    // that includes ripgrep's diagnostic, so Claude can correct the input and
+    // search again" -- and the tools-reference page's own example of a
+    // rejected pattern is an unescaped `interface{}`. Supporting `{n,m}` must
+    // not quietly turn that documented error into a silent literal match;
+    // bench scenario `grep-rejected-pattern-is-an-error` pins it.
+    var what: []const u8 = "";
+    for ([_][]const u8{ "interface{}", "a{x}", "a{,2}", "a{2", "a{2,x}" }) |bad| {
+        try testing.expectError(
+            error.UnsupportedSyntax,
+            translatePattern(testing.allocator, bad, &what),
+        );
+        try testing.expect(std.mem.indexOf(u8, what, "repetition quantifier") != null);
+    }
+
+    // The well-formed shapes are not caught by the same check.
+    for ([_][]const u8{ "a{2}", "a{2,}", "a{2,3}", "a{0,10}b" }) |good| {
+        const out = try translatePattern(testing.allocator, good, &what);
+        testing.allocator.free(out);
+    }
+}
+
+test "countedRepeatEnd accepts only the three ripgrep shapes" {
+    try testing.expectEqual(@as(?usize, 3), countedRepeatEnd("a{2}", 1));
+    try testing.expectEqual(@as(?usize, 4), countedRepeatEnd("a{2,}", 1));
+    try testing.expectEqual(@as(?usize, 5), countedRepeatEnd("a{2,3}", 1));
+    try testing.expectEqual(@as(?usize, 6), countedRepeatEnd("a{12,3}x", 1));
+    try testing.expectEqual(@as(?usize, null), countedRepeatEnd("a{}", 1));
+    try testing.expectEqual(@as(?usize, null), countedRepeatEnd("a{x}", 1));
+    try testing.expectEqual(@as(?usize, null), countedRepeatEnd("a{,2}", 1));
+    try testing.expectEqual(@as(?usize, null), countedRepeatEnd("a{2", 1));
+    try testing.expectEqual(@as(?usize, null), countedRepeatEnd("a{2,x}", 1));
+    try testing.expectEqual(@as(?usize, null), countedRepeatEnd("a{", 1));
+}
+
+test "translatePattern refuses syntax it would otherwise mis-read" {
+    // What is left is genuinely inexpressible, and saying so routes the
+    // caller to ripgrep instead of answering a different question.
+    var what: []const u8 = "";
+    try testing.expectError(error.UnsupportedSyntax, translatePattern(testing.allocator, "(?=foo)bar", &what));
+    try testing.expect(std.mem.indexOf(u8, what, "lookaround") != null);
+
+    try testing.expectError(error.UnsupportedSyntax, translatePattern(testing.allocator, "(?i)foo", &what));
+    try testing.expect(std.mem.indexOf(u8, what, "inline group flags") != null);
+
+    try testing.expectError(error.UnsupportedSyntax, translatePattern(testing.allocator, "\\Afoo", &what));
+    try testing.expect(std.mem.indexOf(u8, what, "absolute anchor") != null);
+
+    // Inside a class PCRE's `\b` is a backspace, not the boundary assertion,
+    // and the message says so rather than claiming `\b` is unsupported.
+    try testing.expectError(error.UnsupportedSyntax, translatePattern(testing.allocator, "[\\b]", &what));
+    try testing.expect(std.mem.indexOf(u8, what, "backspace") != null);
 }
 
 test "a shorthand inside a character class expands to a bare range" {
@@ -1299,6 +1457,55 @@ test "grepContent honours case_insensitive, glob and context lines" {
     try testing.expect(std.mem.indexOf(u8, ctx.rows, "./x.zig-3-three") != null);
 }
 
+test "bench-r10: a word-boundary search with context lines is answered by the builtin engine" {
+    // The round-9 failure end to end: the pattern, the output mode and the
+    // `-A 3` the agent actually sent, against the builtin engine. Every
+    // documented Grep parameter in that call has to work with no ripgrep on
+    // the host -- the pattern most of all, since a refusal costs a turn.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "rules.py",
+        .data =
+        \\def rule_4171(ctx):
+        \\    return 1
+        \\def rule_417(ctx):
+        \\    a = 1
+        \\    b = 2
+        \\    return a + b
+        ,
+    });
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+
+    const res = try grepContent(testing.allocator, .{
+        .root_abs = root,
+        .display_root = ".",
+        .pattern = "def rule_417\\b",
+        .max_results = 10,
+        .output_mode = .content,
+        .after_lines = 3,
+        .respect_gitignore = false,
+    });
+    const rows = switch (res) {
+        .rows => |r| r,
+        .unsupported => |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("builtin engine refused an ordinary pattern: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer testing.allocator.free(rows);
+
+    // The boundary did its job: line 3, not the `rule_4171` on line 1.
+    try testing.expect(std.mem.indexOf(u8, rows, ":3:def rule_417(ctx):") != null);
+    try testing.expect(std.mem.indexOf(u8, rows, "def rule_4171") == null);
+    // ...and the three `-A` context rows came with it, in ripgrep's shape.
+    try testing.expect(std.mem.indexOf(u8, rows, "-4-    a = 1") != null);
+    try testing.expect(std.mem.indexOf(u8, rows, "-5-    b = 2") != null);
+    try testing.expect(std.mem.indexOf(u8, rows, "-6-    return a + b") != null);
+}
+
 test "grepContent refuses an unsupported pattern rather than answering wrongly" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1309,11 +1516,11 @@ test "grepContent refuses an unsupported pattern rather than answering wrongly" 
     const res = try grepContent(testing.allocator, .{
         .root_abs = root,
         .display_root = ".",
-        .pattern = "\\bword\\b",
+        .pattern = "(?<=a)word",
         .max_results = 10,
     });
     defer testing.allocator.free(res.unsupported);
-    try testing.expect(std.mem.indexOf(u8, res.unsupported, "word boundary") != null);
+    try testing.expect(std.mem.indexOf(u8, res.unsupported, "lookaround") != null);
     try testing.expect(std.mem.indexOf(u8, res.unsupported, "Install ripgrep") != null);
 }
 

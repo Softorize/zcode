@@ -587,10 +587,15 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // see handleScheduleWakeup's doc comment in tool_dispatch.zig.
         .name = "ScheduleWakeup",
         // bench-r8 (r2): the "use Monitor" steer used to end here, and
-        // `Monitor` is deferred -- a hidden ToolSearch hop. The background
-        // routes that need no second tool come first now, and the one that
-        // does says so.
-        .description = "Schedule when to resume work in /loop dynamic mode -- the user invoked /loop without an interval, asking you to self-pace iterations of a specific task. Do NOT schedule a short-interval wakeup to poll for background work: a background task notifies you when it exits, and `Read` on the `[background_output=<path>]` file shows its output meanwhile (for a wait-until condition, fetch Monitor's schema with ToolSearch first).",
+        // `Monitor` is deferred -- a hidden ToolSearch hop.
+        //
+        // bench-r10 (b): naming `ToolSearch` alongside it made the hop
+        // STATED, which is all the r8 invariant below asks, but it was still
+        // a hop the model did not need: `Bash(run_in_background: true)` waits
+        // on a condition with the same background-task runner Monitor is
+        // built on, and its schema is in every request. Every route named
+        // here now needs no second tool.
+        .description = "Schedule when to resume work in /loop dynamic mode -- the user invoked /loop without an interval, asking you to self-pace iterations of a specific task. Do NOT schedule a short-interval wakeup to poll for background work: a background task notifies you when it exits, and `Read` on the `[background_output=<path>]` file shows its output meanwhile (to wait on a condition, run the `until` loop itself as a `run_in_background` Bash command).",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"delaySeconds\":{\"type\":\"integer\",\"description\":\"Seconds until the next wakeup, clamped to [60, 3600].\"},\"prompt\":{\"type\":\"string\",\"description\":\"The prompt to resume with at the next wakeup.\"},\"reason\":{\"type\":\"string\",\"description\":\"Why this delay/prompt was chosen.\"},\"noop\":{\"type\":\"boolean\",\"description\":\"When true, acknowledge without changing the schedule.\"},\"stop\":{\"type\":\"boolean\",\"description\":\"When true, end the loop instead of scheduling another wakeup.\"}},\"required\":[]}",
         .usage_hint = "Use only during an active /loop dynamic-mode session to set the next wakeup delay/prompt, or to stop the loop. Never schedule a short interval just to poll for background work.",
         .search_hint = "self-pace the next /loop dynamic-mode wakeup",
@@ -885,6 +890,36 @@ pub fn renderDeferredToolNamesListFor(
         if (!first) try out.appendSlice(", ");
         try out.appendSlice(schema.name);
         first = false;
+    }
+    return out.toOwnedSlice();
+}
+
+/// The BUILTIN tool names whose full schemas this session advertises, in
+/// `builtin_schemas` order -- the same set `collectAdvertisedSchemas` emits,
+/// decided by the same `isDeferredTool` predicate and the same MCP
+/// resource-tool promotion.
+///
+/// bench-r10 (d): `system:init`'s `tools` array was built from the
+/// `ALWAYS_LOADED_TOOL_NAMES` constant while the request was built from the
+/// predicate, so the line advertised 16 names where the request carried 20 --
+/// it was missing the whole `CLAUDE_CODE_ENABLE_TASKS` arm (TaskCreate /
+/// TaskUpdate / TaskGet / TaskList, or TodoWrite in its place), and it could
+/// not see the resource tools a resources-capable MCP server promotes. A
+/// consumer reading the init line could not tell which tools the model was
+/// actually offered. One predicate, one answer.
+///
+/// Names are borrowed from `builtin_schemas` (static), so the returned slice
+/// is the only allocation and the caller frees it with `allocator.free`.
+pub fn advertisedBuiltinToolNames(
+    allocator: std.mem.Allocator,
+    mcp: ?*mcp_client.Client,
+) ![][]const u8 {
+    const resource_tools_live = if (mcp) |client| client.anyConnectedServerSupportsResources() else false;
+    var out = std.array_list.Managed([]const u8).init(allocator);
+    errdefer out.deinit();
+    for (builtin_schemas) |schema| {
+        if (isDeferredTool(schema) and !(resource_tools_live and isMcpResourceToolName(schema.name))) continue;
+        try out.append(schema.name);
     }
     return out.toOwnedSlice();
 }
@@ -1543,6 +1578,53 @@ test "bench-r3 tool-set-visibility: collectSchemas advertises the arm the env va
     }
 }
 
+test "bench-r10: the system:init tool projection is the advertised set, name for name" {
+    // Live round 9: the `system/init` stream-json line advertised 16 tool
+    // names while the request carried 20 -- it added TaskCreate, TaskGet,
+    // TaskUpdate and TaskList. The init line was built from the
+    // ALWAYS_LOADED_TOOL_NAMES constant and the request from
+    // `isDeferredTool`, and a constant cannot express a runtime arm. A
+    // consumer reading the init line could not know which tools the model was
+    // offered.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // Both arms, because the arm is exactly what the constant could not say.
+    for ([_]?[]const u8{ null, "0" }) |enable_tasks| {
+        env_mod.clearOverrides();
+        if (enable_tasks) |v| try env_mod.setOverride(ENABLE_TASKS_ENV, v);
+
+        const schemas = try collectSchemas(testing.allocator, null, null);
+        defer freeSchemas(testing.allocator, schemas);
+        const names = try advertisedBuiltinToolNames(testing.allocator, null);
+        defer testing.allocator.free(names);
+
+        // `collectSchemas` with no MCP client and no browser bridge advertises
+        // exactly the builtins, so the two sets must be identical -- same
+        // length, same order, same names.
+        try testing.expectEqual(schemas.len, names.len);
+        for (schemas, names) |schema, name| {
+            try testing.expectEqualStrings(schema.name, name);
+        }
+
+        // Not vacuous: the arm really is in there, and it is the arm the env
+        // var selected.
+        var task_tools: usize = 0;
+        var saw_todo_write = false;
+        for (names) |name| {
+            if (isTaskTrackingToolName(name)) task_tools += 1;
+            if (std.mem.eql(u8, name, LEGACY_TASK_TRACKING_TOOL_NAME)) saw_todo_write = true;
+        }
+        if (enable_tasks == null) {
+            try testing.expectEqual(TASK_TRACKING_TOOL_NAMES.len, task_tools);
+            try testing.expect(!saw_todo_write);
+        } else {
+            try testing.expectEqual(@as(usize, 0), task_tools);
+            try testing.expect(saw_todo_write);
+        }
+    }
+}
+
 test "bench-r3 tool-set-visibility: the arm that is not loaded stays reachable via ToolSearch" {
     // Whichever arm is deferred must still be NAMED in the deferred-tool
     // advisory, or a model trained on the other spelling has no way to find
@@ -2003,6 +2085,49 @@ test "bench-r8: Bash points at the background output FILE, not at a deferred too
     // And the start message really does carry that key, so the description is
     // not pointing the model at a field that does not exist.
     try testing.expect(std.mem.indexOf(u8, desc.SHELL_USAGE, "background_output") != null);
+}
+
+test "bench-r10: nothing the model always sees sends it after `Monitor`" {
+    // Live round 9, `background-process`: in 5 of 5 runs the model spent a
+    // whole turn on `ToolSearch {query: "select:Monitor"}` and then never
+    // called Monitor -- the entire turn-count gap on that task (6-8 turns vs
+    // the reference's 2). The r8 invariant below permits a steer at a
+    // deferred tool as long as the hop is STATED, and `ScheduleWakeup` stated
+    // it; what the invariant cannot see is that the hop bought nothing.
+    // `Monitor` runs on the same background-task runner as
+    // `Bash(run_in_background: true)`, whose schema is in every request, so
+    // every always-visible surface must route the wait-on-a-condition case
+    // through Bash and name no second tool for it.
+    //
+    // `Monitor` itself stays dispatchable and stays in the deferred-tool
+    // advisory -- a model that asks for it by name still gets it (see the
+    // discoverable-implies-callable test in tools/tool_dispatch.zig). What is
+    // forbidden is zcode SENDING it there unprompted.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const schemas = try collectSchemas(testing.allocator, null, null);
+    defer freeSchemas(testing.allocator, schemas);
+    for (schemas) |schema| {
+        if (std.mem.eql(u8, schema.name, "Monitor")) continue; // its own schema
+        if (namesToolIdentifier(schema.description, "Monitor") or
+            namesToolIdentifier(schema.usage_hint, "Monitor"))
+        {
+            std.debug.print("advertised `{s}` points the model at `Monitor`\n", .{schema.name});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(!namesToolIdentifier(desc.SHELL, "Monitor"));
+    try testing.expect(!namesToolIdentifier(desc.SHELL_USAGE, "Monitor"));
+
+    // And the route that replaced it is actually there, so this is a
+    // redirection rather than a deletion: Bash's own bullet says how to wait.
+    try testing.expect(std.mem.indexOf(u8, desc.SHELL, "To wait for a condition") != null);
+    try testing.expect(std.mem.indexOf(u8, desc.SHELL, "until <check>") != null);
+    // The old sentence claimed a foreground `sleep` was "blocked", which is
+    // not what `shell.startsWithSleep` does -- it only excludes the command
+    // from the move-to-background carve-out at its timeout.
+    try testing.expect(std.mem.indexOf(u8, desc.SHELL, "Foreground `sleep` is blocked") == null);
 }
 
 test "bench-r8: an advertised description may not steer the model at a deferred tool" {
