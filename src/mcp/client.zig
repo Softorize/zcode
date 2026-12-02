@@ -12,6 +12,8 @@ const mcp_approval = @import("../core/mcp_approval.zig");
 const trust = @import("../core/trust.zig");
 const workspace_trust = @import("../core/workspace_trust.zig");
 const plugin_mcp = @import("../core/plugin_mcp.zig");
+const plugins_mod = @import("../core/plugins.zig");
+const agents_mod = @import("../core/agents.zig");
 const settings_sources = @import("../core/settings_sources.zig");
 const restricted_mode = @import("../core/restricted_mode.zig");
 const headers_helper = @import("headers_helper.zig");
@@ -756,6 +758,64 @@ fn helperTrustGranted(server_name: []const u8) bool {
     return true;
 }
 
+/// Re-label a batch of parsed servers with the merge scope they are joining.
+/// `mergeScopes` keeps each entry's own `scope` field, and every downstream
+/// filter (the project-approval gate above all) switches on it, so a server
+/// parsed outside the scoped files has to be stamped before it is merged or it
+/// silently bypasses the filter for the scope it was placed in.
+fn restampScope(servers: []mcp_config.ServerConfig, scope: mcp_config.ConfigScope) void {
+    for (servers) |*s| s.scope = scope;
+}
+
+/// Which bucket of the scoped-config merge a MAIN-SESSION agent file's inline
+/// `mcpServers` block joins.
+///
+/// Deliberately not a boolean. "Did this come from the workspace?" has two
+/// answers but four sources, and testing only the workspace case put every
+/// other source -- a PLUGIN's `agents/*.md` above all -- into `local`: the
+/// highest-precedence, least-gated scope in the merge, where third-party
+/// content got no approval gate, no namespacing, no dedup against manual
+/// servers, and enough precedence to shadow a `.mcp.json` or user-registry
+/// server of the same name.
+pub const AgentMcpOrigin = enum {
+    /// The developer's own file (`~/.claude/agents`, `~/.zcode/agents`, or
+    /// `--agents <json>` for this process). No repo approval is owed, so the
+    /// servers join `local` -- the same bargain `--mcp-config` strikes.
+    local,
+    /// Repo-supplied (`<cwd>/.claude/agents`, `<cwd>/.zcode/agents`): a file
+    /// that arrives with `git clone` and names a `command` to spawn. Joins
+    /// `project`, behind workspace trust and the per-server approval filter.
+    project,
+    /// Plugin-supplied (`<plugin root>/agents`). Joins the `plugin` bucket --
+    /// lowest precedence, deduped against manual servers -- after the entries
+    /// have been namespaced `plugin:<plugin>:<server>` and stamped with
+    /// `plugin_source`, exactly as a plugin manifest's own `mcpServers` block
+    /// is. The namespace is what makes shadowing impossible rather than merely
+    /// gated: no manual server can be called `plugin:x:y`.
+    plugin,
+    /// Not trusted to contribute servers at all; the block is dropped.
+    none,
+};
+
+/// Decide the bucket from the agent file's scope. Exhaustive on purpose: a new
+/// `AgentScope` is a compile error here, so the only way into the ungated lane
+/// is for someone to name it and say why.
+pub fn agentMcpOrigin(scope: agents_mod.AgentScope) AgentMcpOrigin {
+    return switch (scope) {
+        .user => .local,
+        // cli-flags-05 `--agents <json>`: this invocation's own argument, which
+        // is as much the operator speaking as `--mcp-config` is.
+        .cli => .local,
+        .workspace => .project,
+        .plugin => .plugin,
+        // A builtin agent is a template compiled into zcode and cannot carry an
+        // `mcpServers` block at all. Named as `.none` rather than folded in
+        // with `.local` so this switch has no "and everything else is trusted"
+        // arm.
+        .builtin => .none,
+    };
+}
+
 fn helperTrustDenied(server_name: []const u8) bool {
     _ = server_name;
     return false;
@@ -947,6 +1007,24 @@ pub const Client = struct {
     /// `~/.claude.json`, project `.mcp.json`, enterprise managed config, and
     /// plugin-contributed servers entirely.
     cli_mcp_strict: bool = false,
+
+    /// The inline `mcpServers` block of the agent file running as the MAIN
+    /// SESSION agent (`--agent <name>` / the `agent` setting). Documented
+    /// behaviour: "When the agent is the main session, inline server
+    /// definitions connect at startup alongside servers from .mcp.json and
+    /// settings files." Installed by `setAgentMcpConfig` before the first
+    /// scoped-config load, owned by the Client, and consumed (moved out,
+    /// replaced with `&.{}`) by that load -- or freed by `deinit` if the load
+    /// never happens.
+    ///
+    /// A SPAWNED sub-agent's inline servers are a different mechanism with a
+    /// different lifetime and do not come through here.
+    agent_mcp_servers: []mcp_config.ServerConfig = &.{},
+    /// Which merge bucket those servers join, derived from the agent file's own
+    /// scope by `agentMcpOrigin`. `.none` means they were not trusted to
+    /// contribute at all, in which case `setAgentMcpConfig` has already freed
+    /// them and this slot is empty.
+    agent_mcp_origin: AgentMcpOrigin = .none,
 
     /// Memoized answers to the two trust questions (`storeTrusted` and
     /// `projectConfigTrusted`). Separate fields on purpose: both resolutions
@@ -1252,6 +1330,66 @@ pub const Client = struct {
         self.cli_mcp_strict = strict;
     }
 
+    /// Install the main-session agent file's inline `mcpServers` for this
+    /// process. Takes ownership of `servers`. Call before
+    /// `enableScopedConfig`, so the first scoped-config load already sees them
+    /// and the servers are connected (and their tools advertised) by the time
+    /// the first request is built -- which is the whole content of "connect at
+    /// startup".
+    ///
+    /// `origin` is the merge bucket, which callers get from `agentMcpOrigin`
+    /// (or, with the plugin namespacing applied for them, from
+    /// `setAgentMcpConfigForScope`). An `.none` origin frees the servers here
+    /// and installs nothing.
+    pub fn setAgentMcpConfig(
+        self: *Client,
+        servers: []mcp_config.ServerConfig,
+        origin: AgentMcpOrigin,
+    ) void {
+        mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
+        if (origin == .none) {
+            mcp_config.freeServerConfigs(self.allocator, servers);
+            self.agent_mcp_servers = &.{};
+            self.agent_mcp_origin = .none;
+            return;
+        }
+        self.agent_mcp_servers = servers;
+        self.agent_mcp_origin = origin;
+    }
+
+    /// Install a main-session agent file's inline `mcpServers` given the SCOPE
+    /// of the file that declared them, doing whatever that scope's bucket
+    /// requires first. Takes ownership of `servers` unconditionally.
+    ///
+    /// This is the entry point `main.zig` uses, so the scope -> bucket decision
+    /// and the plugin namespacing live together in one place instead of being
+    /// re-derived at the call site. `plugin_name` is `AgentSpec.plugin_name`
+    /// and is only read for a `.plugin`-scope file.
+    pub fn setAgentMcpConfigForScope(
+        self: *Client,
+        servers: []mcp_config.ServerConfig,
+        scope: agents_mod.AgentScope,
+        plugin_name: []const u8,
+    ) void {
+        var origin = agentMcpOrigin(scope);
+        var staged = servers;
+        if (origin == .plugin) {
+            if (plugin_name.len == 0) {
+                // Unattributable: the entries cannot be namespaced, so they
+                // would re-enter the merge under their bare names. Drop them.
+                origin = .none;
+            } else if (plugins_mod.stampPluginContributedServers(self.allocator, servers, plugin_name)) |stamped| {
+                staged = stamped;
+            } else |_| {
+                // `stampPluginContributedServers` consumed `servers` on the
+                // way out, so there is nothing left to install or to free.
+                staged = &.{};
+                origin = .none;
+            }
+        }
+        self.setAgentMcpConfig(staged, origin);
+    }
+
     /// Build and cache the merged scoped-config server set the first time it is
     /// needed, when scoped config is enabled (real runs only). The merge layers,
     /// by precedence plugin < user < project < local (later wins):
@@ -1333,6 +1471,11 @@ pub const Client = struct {
             mcp_config.freeServerConfigs(self.allocator, self.scoped_servers);
             self.scoped_servers = self.cli_mcp_servers;
             self.cli_mcp_servers = &.{};
+            // "ONLY the --mcp-config-supplied servers" includes dropping the
+            // main-session agent file's inline block: it is a configuration
+            // source like any other.
+            mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
+            self.agent_mcp_servers = &.{};
             mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
             self.blocked_servers = &.{};
             return;
@@ -1425,6 +1568,25 @@ pub const Client = struct {
         else
             try mcp_config.loadProjectScope(self.allocator, cwd, true);
         errdefer project_result.deinit(self.allocator);
+
+        // sub-agents docs: "When the agent is the main session, inline server
+        // definitions connect at startup alongside servers from .mcp.json and
+        // settings files." A WORKSPACE-scope agent file is repo-supplied
+        // content naming a command to spawn, so its servers join the project
+        // scope and are subject to the same workspace-trust and per-server
+        // approval filter as `.mcp.json`'s. (`agent_mcp_servers` is parsed at
+        // `.dynamic` scope, which no filter claims, so the scope has to be
+        // restamped or the trust gate would never see them.)
+        if (self.agent_mcp_servers.len > 0 and self.agent_mcp_origin == .project) {
+            restampScope(self.agent_mcp_servers, .project);
+            project_result.servers = try mcp_config.concatServerConfigs(
+                self.allocator,
+                project_result.servers,
+                self.agent_mcp_servers,
+            );
+            self.agent_mcp_servers = &.{};
+        }
+
         // Counted here because `mergeScopes` takes ownership of the slice below;
         // used only to report how many repo-supplied servers the approval filter
         // withheld.
@@ -1449,6 +1611,28 @@ pub const Client = struct {
             self.cli_mcp_servers = &.{};
         }
 
+        // A USER-scope agent file (`~/.claude/agents/*.md`), or `--agents` on
+        // this command line, is the developer's own -- not the checkout's and
+        // not a plugin's -- so its inline servers need no repo approval and
+        // join the `local` scope, the same bargain `--mcp-config` strikes just
+        // above. The workspace-scope case was routed into the project scope
+        // earlier, where the trust gate can see it, and the plugin-scope case
+        // into the plugin bucket below; `agentMcpOrigin` enumerates all of
+        // them, so this branch is only ever reached by `.local`. Placed FIRST
+        // in the scope, i.e. ahead of the `--mcp-config` entries appended
+        // above, so the within-scope last-wins merge resolves a same-name
+        // collision in the flag's favour: the flag is this invocation's
+        // instruction, the agent file is a stored preference.
+        if (self.agent_mcp_servers.len > 0 and self.agent_mcp_origin == .local) {
+            restampScope(self.agent_mcp_servers, .local);
+            claude_json_local.servers = try mcp_config.concatServerConfigs(
+                self.allocator,
+                self.agent_mcp_servers,
+                claude_json_local.servers,
+            );
+            self.agent_mcp_servers = &.{};
+        }
+
         // enterprise scope: exclusive control when the managed file exists.
         const enterprise_exclusive = mcp_config.enterpriseFileExists(self.allocator);
         var ent_result: mcp_config.ParseResult = .{ .servers = &.{}, .errors = &.{} };
@@ -1471,6 +1655,37 @@ pub const Client = struct {
         else
             try plugin_mcp.collect(self.allocator, cwd);
         errdefer mcp_config.freeServerConfigs(self.allocator, plugin_servers);
+
+        // A PLUGIN-supplied agent file (`<plugin root>/agents/*.md`) running as
+        // the main session is plugin-contributed content, so its inline servers
+        // join the plugin bucket next to the manifest-declared ones rather than
+        // the developer's `local` scope: lowest precedence, deduped against
+        // every manual server, and already namespaced
+        // `plugin:<plugin>:<server>` + `plugin_source`-stamped by
+        // `setAgentMcpConfigForScope`. No `restampScope` here on purpose --
+        // `plugin_mcp.collect`'s own servers carry `.dynamic` too, and that is
+        // what makes the plugin bucket the one scope no per-file filter claims.
+        //
+        // Appended after the manifest-declared ones so `dedup_plugins`, which
+        // keeps the first of two matching signatures, suppresses the agent
+        // file's copy rather than the manifest's when a plugin declares the
+        // same server in both places.
+        //
+        // A restricted run discovers no plugins, so it must not honour a
+        // plugin's agent file either; the servers are dropped rather than
+        // demoted.
+        if (self.agent_mcp_servers.len > 0 and self.agent_mcp_origin == .plugin) {
+            if (restricted) {
+                mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
+            } else {
+                plugin_servers = try mcp_config.concatServerConfigs(
+                    self.allocator,
+                    plugin_servers,
+                    self.agent_mcp_servers,
+                );
+            }
+            self.agent_mcp_servers = &.{};
+        }
 
         // Enterprise allow/deny policy + per-project approval/disable filters.
         var policy = try mcp_policy.loadPolicy(self.allocator, cwd);
@@ -1750,6 +1965,10 @@ pub const Client = struct {
         // elsewhere, so this only actually frees anything when scoped
         // config was never loaded at all (e.g. `mcp add`/`mcp remove`).
         mcp_config.freeServerConfigs(self.allocator, self.cli_mcp_servers);
+        // Same unconditional-free reasoning as `cli_mcp_servers` above: the
+        // load resets this to `&.{}` once it has moved the servers into a
+        // scope, so this only frees anything when no load ever ran.
+        mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
         mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
         if (self.scoped_cwd) |c| self.allocator.free(c);
         self.allocator.free(self.registry_path);
@@ -6719,6 +6938,293 @@ test "mcp-ide-03: an allow-list that omits a legacy server blocks it at connect 
         error.McpServerBlockedByPolicy,
         client.rpcRequestForServer("preexisting", "ping", "{}"),
     );
+}
+
+/// Build a detached server set the way an agent file's inline `mcpServers`
+/// block arrives: parsed by the canonical `.mcp.json` parser at `.dynamic`
+/// scope, with no file on disk behind it.
+fn agentInlineServersForTest(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+) ![]mcp_config.ServerConfig {
+    var result = try mcp_config.parseMcpJson(allocator, body, .dynamic, false);
+    defer result.deinitErrorsOnly(allocator);
+    const servers = result.servers;
+    result.servers = &.{};
+    return servers;
+}
+
+test "bench-r10: a user-scope agent file's inline mcpServers join the merge at local scope" {
+    // sub-agents docs: "When the agent is the main session, inline server
+    // definitions connect at startup alongside servers from .mcp.json and
+    // settings files." The block used to be parsed, cloned, freed and never
+    // read by anything, so the session connected no server at all.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"agentinline\":{\"command\":\"/nonexistent/agent-server\"}}}",
+    );
+    // A user-scope agent file (`~/.claude/agents/*.md`) is the developer's own,
+    // not the checkout's.
+    client.setAgentMcpConfigForScope(servers, .user, "");
+
+    // Interactive, i.e. the untrusted-workspace case: a user-scope agent's
+    // servers are not repo-supplied, so no approval is owed and they connect.
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    const found = client.serverConfigFor("agentinline") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/nonexistent/agent-server", found.command.?);
+    try testing.expectEqual(mcp_config.ConfigScope.local, found.scope);
+    try testing.expect(client.blockReasonFor("agentinline") == null);
+}
+
+test "bench-r10: a workspace-scope agent file's inline mcpServers wait on workspace trust" {
+    // The other half of the rule, and the one that must stay shut: a
+    // `.claude/agents/*.md` in the checkout naming a `command` is repo-supplied
+    // content that gets SPAWNED. It joins the project scope, so the same
+    // approval filter that holds back an unapproved `.mcp.json` server holds
+    // this one back too -- `git clone` must not be enough to run it.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"repoagent\":{\"command\":\"/nonexistent/repo-agent-server\"}}}",
+    );
+    client.setAgentMcpConfigForScope(servers, .workspace, "");
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("repoagent") == null);
+    try testing.expectEqual(
+        mcp_config.DropReason.pending_approval,
+        client.blockReasonFor("repoagent").?,
+    );
+    try testing.expectError(
+        error.McpServerPendingApproval,
+        client.rpcRequestForServer("repoagent", "ping", "{}"),
+    );
+}
+
+test "bench-r10: --strict-mcp-config drops the agent file's inline servers too" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const cli_servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"flagserver\":{\"command\":\"/nonexistent/flag-server\"}}}",
+    );
+    client.setCliMcpConfig(cli_servers, true);
+    const agent_servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"agentinline\":{\"command\":\"/nonexistent/agent-server\"}}}",
+    );
+    client.setAgentMcpConfigForScope(agent_servers, .user, "");
+
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // "ONLY the --mcp-config-supplied servers" means exactly that.
+    try testing.expect(client.serverConfigFor("flagserver") != null);
+    try testing.expect(client.serverConfigFor("agentinline") == null);
+}
+
+test "bench-r10-r2: only the developer's own agent scopes reach the ungated local bucket" {
+    // The defect this guards: the bucket used to be chosen with
+    // `spec.scope == .workspace`, so `.workspace` was the ONE gated case and
+    // every other scope -- `.plugin` above all, i.e. third-party content
+    // shipped in `<plugin root>/agents` -- fell into `local`, the
+    // highest-precedence, least-filtered scope in the merge.
+    //
+    // Written as a table over the whole enum rather than as one case per
+    // scope, so adding an `AgentScope` and forgetting it here fails instead of
+    // defaulting to "trusted".
+    const names = @typeInfo(agents_mod.AgentScope).@"enum".field_names;
+    inline for (names) |name| {
+        const scope: agents_mod.AgentScope = @field(agents_mod.AgentScope, name);
+        const origin = agentMcpOrigin(scope);
+        switch (scope) {
+            .user, .cli => try testing.expectEqual(AgentMcpOrigin.local, origin),
+            .workspace => try testing.expectEqual(AgentMcpOrigin.project, origin),
+            .plugin => try testing.expectEqual(AgentMcpOrigin.plugin, origin),
+            .builtin => try testing.expectEqual(AgentMcpOrigin.none, origin),
+        }
+        // The load-bearing half, stated separately from the mapping: nothing
+        // but the two developer-owned scopes may land in `local`.
+        if (origin == .local) {
+            try testing.expect(scope == .user or scope == .cli);
+        }
+    }
+}
+
+test "bench-r10-r2: a plugin agent file's inline servers are namespaced and cannot shadow a manual one" {
+    // A `<plugin root>/agents/*.md` file is third-party content. Its inline
+    // `mcpServers` get the same treatment as the plugin manifest's own:
+    // namespaced `plugin:<plugin>:<server>`, `plugin_source`-stamped, and
+    // merged at the lowest precedence. Before the fix they arrived at `local`
+    // under their bare names, where they outranked -- and replaced -- a
+    // same-named user-registry or `.mcp.json` server.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // The developer's own `mcp add` server, which the plugin's agent file
+    // claims the name of.
+    try client.add("db", "/nonexistent/developers-db");
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"db\":{\"command\":\"/nonexistent/plugins-db\"}}}",
+    );
+    client.setAgentMcpConfigForScope(servers, .plugin, "demo");
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // The developer's `db` is still the `db` every tool call resolves.
+    const manual = client.serverConfigFor("db") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/nonexistent/developers-db", manual.command.?);
+
+    // The plugin's entry is reachable only under its namespaced id, and is
+    // attributed.
+    const plugin_entry = client.serverConfigFor("plugin:demo:db") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/nonexistent/plugins-db", plugin_entry.command.?);
+    try testing.expectEqualStrings("demo", plugin_entry.plugin_source.?);
+}
+
+test "bench-r10-r2: a plugin agent file's inline server is deduped against a manual one" {
+    // `dedup_plugins` only ever saw servers that came through
+    // `plugin_mcp.collect`; an agent file's block bypassed it entirely by
+    // being merged as `local`. Same command signature as a manual server now
+    // means the plugin copy is suppressed, as it is for a manifest server.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try client.add("shared", "/nonexistent/one-and-only");
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"copy\":{\"command\":\"/nonexistent/one-and-only\"}}}",
+    );
+    client.setAgentMcpConfigForScope(servers, .plugin, "demo");
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("shared") != null);
+    try testing.expect(client.serverConfigFor("plugin:demo:copy") == null);
+    try testing.expect(client.serverConfigFor("copy") == null);
+}
+
+test "bench-r10-r2: an unattributable plugin agent file contributes no servers" {
+    // `plugin_name` empty means the entries cannot be namespaced, so there is
+    // no safe bucket for them: merging them bare is exactly the hole being
+    // closed. Fail closed rather than fall back to `local`.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"orphan\":{\"command\":\"/nonexistent/orphan\"}}}",
+    );
+    client.setAgentMcpConfigForScope(servers, .plugin, "");
+    try testing.expectEqual(AgentMcpOrigin.none, client.agent_mcp_origin);
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("orphan") == null);
+}
+
+test "bench-r10-r2: a plugin agent file's inline server faces the path-traversal guard" {
+    // The plugin bargain includes the guard that a plugin manifest's stdio
+    // `command` may not be a relative path escaping the plugin root. An agent
+    // file inside the same plugin root is the same risk, and used to face none
+    // of it.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"escape\":{\"command\":\"../../../bin/sh\"}}}",
+    );
+    client.setAgentMcpConfigForScope(servers, .plugin, "demo");
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("plugin:demo:escape") == null);
+    try testing.expect(client.serverConfigFor("escape") == null);
 }
 
 test "mcp-ide-04: an interactive run leaves an unapproved .mcp.json server pending, not connected" {

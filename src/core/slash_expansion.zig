@@ -160,7 +160,11 @@ pub fn resolveSkill(
     }
     const prompt = try skills_mod.renderRun(allocator, cwd, name, args, session_id);
     errdefer allocator.free(prompt);
-    const allowed = try dupeStrList(allocator, skill.allowed_tools);
+    // skills-03: the rules go out with ${CLAUDE_SKILL_DIR} / ${CLAUDE_PROJECT_DIR}
+    // expanded, exactly as `renderRun` just expanded them in the body. A raw
+    // rule string cannot match the resolved path the body tells the model to
+    // run, which is the whole point of naming the variable in both places.
+    const allowed = try skills_mod.expandAllowedToolVars(allocator, &skill, cwd);
     errdefer skill_types.freeStrList(allocator, allowed);
     const disallowed = try dupeStrList(allocator, skill.disallowed_tools);
     errdefer skill_types.freeStrList(allocator, disallowed);
@@ -319,6 +323,53 @@ test "resolve carries a skill's disallowed-tools alongside its allowed-tools" {
             try testing.expectEqualStrings("Bash", e.disallowed_tools[0]);
             try testing.expectEqualStrings("WebFetch", e.disallowed_tools[1]);
             try testing.expectEqualStrings("notools", e.name);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "bench-r10: resolve hands back allowed-tools with CLAUDE_SKILL_DIR already expanded" {
+    // This is the grant the `--print "/<skill>"` path installs
+    // (`headless.zig` -> `grantTurnAllowedTools(e.allowed_tools)`). It used to
+    // carry the literal `${CLAUDE_SKILL_DIR}`, so the ephemeral rule could not
+    // match the resolved absolute path the rendered body names and the bundled
+    // script was refused.
+    const allocator = testing.allocator;
+    const rt = @import("zcode_runtime");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/bundled");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/bundled/SKILL.md",
+        .data = "---\nname: bundled\ndescription: Runs its bundled script\n" ++
+            "allowed-tools: Bash(\"${CLAUDE_SKILL_DIR}/scripts/stamp.sh\" *)\n---\n" ++
+            "Run \"${CLAUDE_SKILL_DIR}/scripts/stamp.sh\" out.txt.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+    const skill_dir = try std.fs.path.join(allocator, &.{ cwd, ".claude", "skills", "bundled" });
+    defer allocator.free(skill_dir);
+
+    var outcome = try resolve(allocator, cwd, "/bundled", "");
+    defer switch (outcome) {
+        .none => {},
+        .message => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .expanded => |e| {
+            try testing.expectEqual(@as(usize, 1), e.allowed_tools.len);
+            const expected = try std.fmt.allocPrint(
+                allocator,
+                "Bash(\"{s}/scripts/stamp.sh\" *)",
+                .{skill_dir},
+            );
+            defer allocator.free(expected);
+            try testing.expectEqualStrings(expected, e.allowed_tools[0]);
+            // The rule and the body name the same path, which is the point.
+            try testing.expect(std.mem.indexOf(u8, e.prompt, skill_dir) != null);
         },
         else => return error.TestUnexpectedResult,
     }

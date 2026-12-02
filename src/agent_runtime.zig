@@ -1227,6 +1227,17 @@ pub const AgentRuntime = struct {
     /// think about schema constraints: set once, keep enforcing until
     /// explicitly cleared.
     pending_response_schema: ?[]u8 = null,
+    /// An agent file's `initialPrompt`, waiting to be auto-submitted as the
+    /// first user turn. Armed by `activateMainSessionAgent` -- the `--agent`
+    /// flag and the `agent` setting, which are the two contexts the field is
+    /// documented for -- and consumed (once) by the next
+    /// `handlePromptDetailedWithModeAndReporter`, which prepends it to the
+    /// prompt the user passed.
+    ///
+    /// A spawned sub-agent activates through `activateAgentByName` on a fresh
+    /// child runtime, so this stays null there and the field is inert, which is
+    /// the documented split.
+    pending_initial_prompt: ?[]u8 = null,
     /// sdk-headless-06 (live control): cooperative abort flag the tool-round
     /// loop checks at its safe point (between rounds). Set by an SDK
     /// `interrupt` control_request via `requestInterrupt()`; the running turn
@@ -1890,6 +1901,7 @@ pub const AgentRuntime = struct {
         self.allocator.free(self.permission_rules_path);
         workspace_dirs_mod.freeList(self.allocator, self.additional_directories);
         if (self.pending_response_schema) |schema| self.allocator.free(schema);
+        if (self.pending_initial_prompt) |p| self.allocator.free(p);
     }
 
     /// P3 (PRD #534): orchestrate a live permission-mode transition's effect on
@@ -1932,15 +1944,22 @@ pub const AgentRuntime = struct {
         const msg = try agent_history.activateAgentByNameImpl(self.allocator, self.cwd, raw_name, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model, &self.permission_rules);
         // Apply the agent's frontmatter effort / maxTurns overrides
         // (swarm-tasks-12). Best-effort: an empty/unparseable value leaves the
-        // session default untouched. mcpServers / permissionMode application
-        // are wired separately.
+        // session default untouched.
+        //
+        // `mcpServers` is NOT applied from here, and cannot be: the merged MCP
+        // registry is built once at startup and its servers are connected
+        // before the first request's tool schema exists, so an activation that
+        // happens after that has nothing left to connect. The main-session
+        // case is wired where it belongs -- `main.zig` resolves `--agent`'s
+        // spec ahead of the registry and hands the block to
+        // `Client.setAgentMcpConfig`. `permissionMode` is still unwired.
         if (self.active_agent) |spec| {
             if (spec.effort.len > 0) {
                 if (types.ReasoningEffort.fromString(spec.effort)) |eff| self.reasoning_effort = eff;
             }
             if (spec.max_turns) |mt| self.max_tool_rounds_override = mt;
             self.registerAgentHooks(&spec);
-            warnUnwiredAgentFrontmatter(&spec);
+            self.warnUnwiredAgentFrontmatter(&spec);
         }
         return msg;
     }
@@ -1997,9 +2016,48 @@ pub const AgentRuntime = struct {
 
     /// Say so when an agent declares frontmatter zcode parses but does not act
     /// on yet. A field that is read, cloned, freed and ignored is worse than an
-    /// unsupported one: the author has no way to tell. Both of these are
-    /// reported as gaps rather than silently dropped.
-    fn warnUnwiredAgentFrontmatter(spec: *const agents_mod.AgentSpec) void {
+    /// unsupported one: the author has no way to tell. Each of these is
+    /// reported as a gap rather than silently dropped.
+    fn warnUnwiredAgentFrontmatter(self: *AgentRuntime, spec: *const agents_mod.AgentSpec) void {
+        // `mcpServers` IS wired, but only for the context the docs name: the
+        // main session, resolved at startup before the registry is built. Every
+        // other activation -- a spawned sub-agent, a mid-session `/agent`
+        // switch -- arrives after the servers have connected, so the block has
+        // no effect there. Rather than guess from the call site, ask the
+        // registry whether the servers the agent declared actually made it in.
+        //
+        // A server the merge deliberately withheld (pending approval,
+        // policy-blocked, disabled) is skipped: `blockReasonFor` means the
+        // merge already said why, with its own remedy, and a second line
+        // blaming the activation context would point at the wrong cause.
+        for (spec.mcp_servers) |declared| {
+            // A PLUGIN-supplied agent's servers are plugin-contributed, so the
+            // merge holds them under their namespaced id
+            // (`plugin:<plugin>:<server>`) -- which is the whole point: a bare
+            // name could shadow a `.mcp.json` or user-registry server. Look up
+            // the id the merge would have used, or every connected plugin-agent
+            // server gets reported as "not connected".
+            const namespaced: ?[]u8 = if (spec.scope == .plugin and spec.plugin_name.len > 0)
+                plugins_mod.namespacedServerName(self.allocator, spec.plugin_name, declared.name) catch null
+            else
+                null;
+            defer if (namespaced) |n| self.allocator.free(n);
+            const lookup = namespaced orelse declared.name;
+
+            var present = false;
+            for (self.mcp.scopedServers()) |live| {
+                if (std.mem.eql(u8, live.name, lookup)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (present) continue;
+            if (self.mcp.blockReasonFor(lookup) != null) continue;
+            std_io.stderrWriter().print(
+                "zcode: warning: agent '{s}' declares an mcpServers entry '{s}' that is not connected -- inline agent servers connect only when the agent is the main session (`--agent`), not when it is spawned as a sub-agent or switched to mid-session.\n",
+                .{ spec.name, declared.name },
+            ) catch {};
+        }
         if (spec.skills.len > 0) {
             std_io.stderrWriter().print(
                 "zcode: warning: agent '{s}' declares skills: -- zcode does not preload agent skills yet, so the field has no effect.\n",
@@ -2030,6 +2088,53 @@ pub const AgentRuntime = struct {
             return error.AgentNotFound;
         }
         return msg;
+    }
+
+    /// Activate an agent AS THE MAIN SESSION AGENT: `--agent <name>` or the
+    /// `agent` setting, the two contexts the docs name. Strict, like the CLI
+    /// variant it wraps, plus the one piece of frontmatter that applies here
+    /// and nowhere else -- `initialPrompt`, which is armed for the next turn to
+    /// prepend to the user's own prompt.
+    ///
+    /// A sub-agent spawn keeps calling `activateAgentByName`/`...Strict` on its
+    /// own child runtime, so an `initialPrompt` never fires for a delegated
+    /// task.
+    pub fn activateMainSessionAgent(self: *AgentRuntime, raw_name: []const u8) ![]u8 {
+        const msg = try self.activateAgentByNameStrict(raw_name);
+        if (self.active_agent) |spec| {
+            const initial = std.mem.trim(u8, spec.initial_prompt, " \t\r\n");
+            if (initial.len > 0) {
+                if (self.pending_initial_prompt) |old| self.allocator.free(old);
+                self.pending_initial_prompt = self.allocator.dupe(u8, initial) catch null;
+            }
+        }
+        return msg;
+    }
+
+    /// Hand back the armed `initialPrompt` (once) so the caller can prepend it.
+    /// The caller owns the result.
+    fn takePendingInitialPrompt(self: *AgentRuntime) ?[]u8 {
+        const pending = self.pending_initial_prompt orelse return null;
+        self.pending_initial_prompt = null;
+        return pending;
+    }
+
+    /// The first user turn of a session whose main-session agent declares an
+    /// `initialPrompt`: the agent's text, then a blank line, then whatever the
+    /// user passed. A run with no user prompt of its own (`--agent` with no
+    /// `-p` text) submits the agent's text alone rather than a prompt with a
+    /// trailing blank. Returns null when there is nothing to combine, so the
+    /// caller can use the raw prompt untouched. Caller owns the result.
+    fn composeInitialPrompt(
+        allocator: std.mem.Allocator,
+        initial: []const u8,
+        user_prompt: []const u8,
+    ) !?[]u8 {
+        if (std.mem.trim(u8, initial, " \t\r\n").len == 0) return null;
+        if (std.mem.trim(u8, user_prompt, " \t\r\n").len == 0) {
+            return try allocator.dupe(u8, initial);
+        }
+        return try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ initial, user_prompt });
     }
 
     pub fn clearActiveAgent(self: *AgentRuntime) ![]u8 {
@@ -2355,11 +2460,27 @@ pub const AgentRuntime = struct {
 
     pub fn handlePromptDetailedWithModeAndReporter(
         self: *AgentRuntime,
-        prompt: []const u8,
+        raw_prompt: []const u8,
         reporter: ?repl.ProgressReporter,
         mode: repl.SessionMode,
     ) !TurnResult {
         const turn_start_ns: i128 = clock.nowNanos();
+
+        // The main-session agent's `initialPrompt`: "Auto-submitted as the
+        // first user turn ... Prepended to any user-provided prompt." Consumed
+        // here, before the UserPromptSubmit hook and before anything is
+        // appended to history, so the whole first turn -- hook input, history,
+        // and the request the model sees -- carries one prompt, the agent's
+        // text ahead of the user's. Taken once: the second turn of the session
+        // is the user's alone.
+        const initial_prefix = self.takePendingInitialPrompt();
+        defer if (initial_prefix) |p| self.allocator.free(p);
+        const combined_prompt: ?[]u8 = if (initial_prefix) |p|
+            try composeInitialPrompt(self.allocator, p, raw_prompt)
+        else
+            null;
+        defer if (combined_prompt) |p| self.allocator.free(p);
+        const prompt: []const u8 = combined_prompt orelse raw_prompt;
         // Claim this turn's `continue: false` stop latch before ANY hook can
         // fire, so every hook fired from this thread for the rest of the turn
         // reports into the run that fired it. First-one-wins: a FOREGROUND
@@ -5577,7 +5698,14 @@ pub const AgentRuntime = struct {
         // `revokeTurnAllowedTools` takes this one back along with its own. What
         // must not happen either way -- and used to -- is the grant reaching the
         // on-disk rule store; `grantTurnAllowedTools` adds ephemeral rules.
-        var skill_grant = self.grantTurnAllowedTools(spec.allowed_tools);
+        //
+        // skills-03: the rules are expanded first, so a rule naming
+        // `${CLAUDE_SKILL_DIR}` becomes the resolved path the rendered body
+        // tells the model to run. Installing the raw string grants nothing the
+        // skill can actually use.
+        const expanded_rules = try skills_mod.expandAllowedToolVars(self.allocator, &spec, self.cwd);
+        defer skills_types.freeStrList(self.allocator, expanded_rules);
+        var skill_grant = self.grantTurnAllowedTools(expanded_rules);
         self.keepTurnAllowedTools(&skill_grant);
 
         var timer = clock.Timer.start() catch null;
@@ -11331,6 +11459,75 @@ test "agent frontmatter hooks register on activation, remap Stop, and roll back"
     const cleared = try h.runtime.clearActiveAgent();
     alloc.free(cleared);
     try testing.expectEqual(@as(usize, 0), session_hooks.instance.all().len);
+}
+
+test "bench-r10: initialPrompt arms only for the main-session agent, and only once" {
+    // `initialPrompt` is documented for one context: "when this agent runs as
+    // the main session agent (via --agent or the agent setting)". A spawned
+    // sub-agent activates through `activateAgentByName` on its own child
+    // runtime, and must not auto-submit anything -- its first user turn is the
+    // task its parent handed it.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+    defer @import("core/env.zig").clearOverrides();
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/agents/greeter.json",
+        \\{
+        \\  "name": "greeter",
+        \\  "prompt": "You greet.",
+        \\  "initialPrompt": "AGENT-FIRST-TURN note the context."
+        \\}
+    );
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Sub-agent spelling: nothing is armed.
+    const sub = try h.runtime.activateAgentByName("greeter");
+    alloc.free(sub);
+    try testing.expect(h.runtime.active_agent != null);
+    try testing.expect(h.runtime.pending_initial_prompt == null);
+
+    // Main-session spelling: armed.
+    const main_msg = try h.runtime.activateMainSessionAgent("greeter");
+    alloc.free(main_msg);
+    try testing.expectEqualStrings("AGENT-FIRST-TURN note the context.", h.runtime.pending_initial_prompt.?);
+
+    // Consumed exactly once -- the second turn of the session is the user's
+    // alone.
+    const taken = h.runtime.takePendingInitialPrompt().?;
+    defer alloc.free(taken);
+    try testing.expectEqualStrings("AGENT-FIRST-TURN note the context.", taken);
+    try testing.expect(h.runtime.pending_initial_prompt == null);
+    try testing.expect(h.runtime.takePendingInitialPrompt() == null);
+}
+
+test "bench-r10: composeInitialPrompt prepends the agent's turn to the user's prompt" {
+    const alloc = testing.allocator;
+
+    const both = (try AgentRuntime.composeInitialPrompt(alloc, "AGENT-TEXT", "USER-TEXT")).?;
+    defer alloc.free(both);
+    try testing.expectEqualStrings("AGENT-TEXT\n\nUSER-TEXT", both);
+    // Prepended, not appended: the order is what the docs specify.
+    try testing.expect(std.mem.startsWith(u8, both, "AGENT-TEXT"));
+
+    // `--agent` with no prompt of its own submits the agent's turn alone,
+    // with no trailing blank line stapled on.
+    const alone = (try AgentRuntime.composeInitialPrompt(alloc, "AGENT-TEXT", "  \n")).?;
+    defer alloc.free(alone);
+    try testing.expectEqualStrings("AGENT-TEXT", alone);
+
+    // Nothing to prepend leaves the caller on the raw prompt.
+    try testing.expect((try AgentRuntime.composeInitialPrompt(alloc, "   ", "USER-TEXT")) == null);
 }
 
 // bundled-skills-03/17: allowed-tools/disallowed-tools are enforced by the run
