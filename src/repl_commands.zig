@@ -3048,6 +3048,24 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
             .prompt => |resolved| {
                 var owned = resolved;
                 defer owned.deinit(allocator);
+                // UserPromptExpansion, the `slash_command` arm -- the same
+                // gate `sdk/headless.runTurn` applies, so a hook that refuses
+                // `/deploy` refuses it in both front ends. It fires only now
+                // that the command actually resolved, and a block returns the
+                // hook's reason to the user WITHOUT dispatching the body or
+                // taking the `allowed-tools` grant below.
+                const inv = slash_expansion.parse(command);
+                const expansion_hook = runtime.fireUserPromptExpansionHook(
+                    "slash_command",
+                    if (inv) |i| i.name else "",
+                    if (inv) |i| i.args else "",
+                    command,
+                );
+                if (expansion_hook.blocked) {
+                    return @as(?[]u8, expansion_hook.reason orelse
+                        try allocator.dupe(u8, "Command expansion blocked by a UserPromptExpansion hook."));
+                }
+                if (expansion_hook.reason) |r| allocator.free(r);
                 // Same policy as `sdk/headless.runTurn`: the command's or
                 // skill's `allowed-tools` is granted for the turn that invoked
                 // it and handed straight back, so a `/name` never buys a

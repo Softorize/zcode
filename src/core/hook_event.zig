@@ -136,6 +136,13 @@ pub fn isBlockingCapable(e: Event) bool {
         .post_tool_use,
         .pre_skill_shell_command,
         .user_prompt_submit,
+        // The exit-code table's UserPromptExpansion row reads "Yes | Blocks
+        // the expansion", and the event's own section adds that "A hook that
+        // blocks by exiting 2 routes the same way as `reason`". Without this
+        // arm `interpretExit` downgraded exit 2 to a user error, so the
+        // cheapest possible gate -- `exit 2` from a two-line shell script --
+        // let the command body through anyway.
+        .user_prompt_expansion,
         .stop,
         .pre_compact,
         .subagent_stop,

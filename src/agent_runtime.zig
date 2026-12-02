@@ -2372,6 +2372,43 @@ pub const AgentRuntime = struct {
         if (self.depth == 0) {
             mcp_prompt_expansion = self.expandMcpPromptCommand(prompt) catch null;
         }
+        // UserPromptExpansion, the `mcp_prompt` arm: an MCP server prompt is
+        // the second `expansion_type` the docs name, and it expands here. The
+        // event fires only once the command actually resolved to a prompt --
+        // "when a user-typed command EXPANDS into a prompt" -- so a `/not-a-
+        // command` that matched nothing never reports an expansion that did
+        // not happen. A block keeps the server's prompt text out of the
+        // request entirely; the slash-command arm lives at the two
+        // `slash_expansion.resolve` call sites, which own the expansion for
+        // commands and skills.
+        if (mcp_prompt_expansion != null) {
+            if (mcp_prompt_command.parse(prompt)) |inv| {
+                const qualified = std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ inv.server, inv.prompt }) catch "";
+                defer if (qualified.len > 0) self.allocator.free(qualified);
+                const expansion_hook = self.fireUserPromptExpansionHook(
+                    "mcp_prompt",
+                    if (qualified.len > 0) qualified else inv.prompt,
+                    inv.args,
+                    prompt,
+                );
+                if (expansion_hook.blocked) {
+                    const reason = expansion_hook.reason orelse
+                        try self.allocator.dupe(u8, "Command expansion blocked by a UserPromptExpansion hook.");
+                    defer self.allocator.free(reason);
+                    try self.appendHistoryTurn(.assistant, reason);
+                    emitProgress(reporter, "command expansion blocked by hook");
+                    return .{
+                        .final_text = try self.allocator.dupe(u8, reason),
+                        .tool_traces = try self.allocator.alloc(ToolTrace, 0),
+                        .rounds = 0,
+                        .compaction_applied = false,
+                        .strict_violation = false,
+                        .preprocessor_summary = try self.allocator.dupe(u8, ""),
+                    };
+                }
+                if (expansion_hook.reason) |r| self.allocator.free(r);
+            }
+        }
         const effective_prompt = mcp_prompt_expansion orelse prompt;
 
         // Preprocess `@path/to/file` references. When the user types
@@ -6597,7 +6634,18 @@ pub const AgentRuntime = struct {
         if (std.mem.eql(u8, old_cwd, new_cwd)) return;
         var result = hooks_mod.runEvent(self.allocator, .{
             .event = .cwd_changed,
-            .cwd = new_cwd,
+            // `.cwd` is the hook-SETTINGS-DISCOVERY root, not the directory
+            // being reported -- see `hooks.HookContext.new_cwd`. It used to be
+            // `new_cwd`, which meant that the instant a `cd sub/dir` fired this
+            // event the dispatcher looked for project-scope hooks at
+            // `<new_cwd>/.claude/settings.json` (project scope is a single
+            // non-walking path). The project's own settings.json was no longer
+            // on that path, so the CwdChanged hook configured in it was never
+            // found and the event fired into an empty hook set -- observably
+            // identical to the event not existing, which is exactly the
+            // direnv-style setup the docs name as the reason for it.
+            .cwd = self.cwd,
+            .new_cwd = new_cwd,
             .old_cwd = old_cwd,
             .session_id = self.session_id,
             .transcript_path = self.transcript_path,
@@ -7566,6 +7614,43 @@ pub const AgentRuntime = struct {
             break :blk null;
         };
         return .{ .blocked = result.blocked, .reason = reason };
+    }
+
+    /// Fire `UserPromptExpansion` for a user-typed command that is about to
+    /// expand into a prompt: "When a user-typed command expands into a prompt,
+    /// before it reaches Claude. Can block the expansion."
+    ///
+    /// This is the event PreToolUse structurally cannot cover. A `/deploy` the
+    /// user types themselves never becomes a tool call, so a session whose only
+    /// gate is PreToolUse has nothing to log it with and nothing to refuse it
+    /// with -- which is why the docs' own example for this event is "blocking
+    /// `/deploy` unless an approval file is present".
+    ///
+    /// `expansion_type` is the documented discriminator: `"slash_command"` for a
+    /// custom command or skill, `"mcp_prompt"` for an MCP server prompt. Both of
+    /// zcode's expansion seams go through here so one event means one behaviour
+    /// across them, and `command_name` is the name the user typed, because that
+    /// is the documented matcher target.
+    ///
+    /// The caller owns the outcome's `reason` and must honour `blocked` by NOT
+    /// dispatching the expanded body -- returning early is the whole point of
+    /// the event, and an unblocked expansion that merely logs the refusal is
+    /// the failure mode this is meant to prevent.
+    pub fn fireUserPromptExpansionHook(
+        self: *AgentRuntime,
+        expansion_type: []const u8,
+        command_name: []const u8,
+        command_args: []const u8,
+        typed_prompt: []const u8,
+    ) LifecycleOutcome {
+        return self.fireLifecycleHook(.{
+            .event = .user_prompt_expansion,
+            .cwd = self.cwd,
+            .expansion_type = expansion_type,
+            .command_name = command_name,
+            .command_args = command_args,
+            .prompt = typed_prompt,
+        });
     }
 
     /// A live `allowed-tools` grant, as handed out by `grantTurnAllowedTools`
