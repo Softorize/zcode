@@ -837,56 +837,143 @@ fn parsePluginMcpServers(
         defer result.deinitErrorsOnly(allocator);
         for (result.servers) |srv| {
             var stamped = srv;
-
-            // Path-traversal guard (plugins-03). A stdio `command` that is a
-            // relative path escaping the plugin root (contains "..") is rejected
-            // so a manifest can't point the spawn at a file outside its install
-            // dir. Absolute commands and bare names resolved on $PATH (node,
-            // python, ...) are allowed; only a relative `..` path is unsafe.
-            if (stamped.type == .stdio or stamped.type == .sdk) {
-                if (stamped.command) |cmd| {
-                    if (!std.fs.path.isAbsolute(cmd) and std.mem.indexOf(u8, cmd, "..") != null) {
-                        stamped.deinit(allocator);
-                        consumed += 1;
-                        continue;
-                    }
-                }
-            }
-
-            // .mcpb / DXT bundle download+extraction is out of scope for this
-            // phase (it needs a hosted bundle format + the interactive /plugin
-            // config menu). A server entry that points at an .mcpb bundle is
-            // skipped with a one-time stderr notice rather than silently
-            // ignored, so the operator knows to declare a plain stdio/http entry.
-            if (referencesMcpbBundle(&stamped)) {
-                noteMcpbUnsupportedOnce(plugin_name);
-                stamped.deinit(allocator);
-                consumed += 1;
-                continue;
-            }
-
-            const namespaced = std.fmt.allocPrint(allocator, "plugin:{s}:{s}", .{ plugin_name, server_name }) catch |err| {
-                stamped.deinit(allocator);
-                consumed += 1;
-                return err;
-            };
-            allocator.free(stamped.name);
-            stamped.name = namespaced;
-            stamped.plugin_source = allocator.dupe(u8, plugin_name) catch |err| {
-                stamped.deinit(allocator);
-                consumed += 1;
-                return err;
-            };
-            out.append(stamped) catch |err| {
-                stamped.deinit(allocator);
-                consumed += 1;
-                return err;
-            };
+            // Counted BEFORE the treatment runs: from here on this entry's
+            // ownership is ours alone, so the errdefer above must not also
+            // free it.
             consumed += 1;
+            if (applyPluginServerTreatment(allocator, &stamped, plugin_name)) |keep| {
+                if (!keep) {
+                    stamped.deinit(allocator);
+                    continue;
+                }
+                out.append(stamped) catch |err| {
+                    stamped.deinit(allocator);
+                    return err;
+                };
+            } else |err| {
+                stamped.deinit(allocator);
+                return err;
+            }
         }
     }
 
     return out.toOwnedSlice();
+}
+
+/// The id a plugin-contributed MCP server is merged and addressed under. Spelt
+/// once so a reader looking a plugin server up by name (the "declared but not
+/// connected" warning in `agent_runtime.zig`, say) cannot drift from the id the
+/// stamp actually produced. Caller owns the result.
+pub fn namespacedServerName(
+    allocator: std.mem.Allocator,
+    plugin_name: []const u8,
+    server_name: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(allocator, "plugin:{s}:{s}", .{ plugin_name, server_name });
+}
+
+/// The whole of the plugin bargain for one parsed MCP server: refuse the two
+/// unsafe shapes, then namespace the entry `plugin:<plugin>:<server>` and stamp
+/// it with `plugin_source` so the merge/dedup layer can attribute it.
+///
+/// Returns false when the server must be dropped; `srv` is then still fully
+/// owned by the caller (which deinits it). On error `srv` is likewise
+/// untouched and still owned by the caller -- the two allocations are made
+/// before either field is replaced, so there is no half-stamped state.
+///
+/// Factored out because there is now a SECOND way a plugin contributes a
+/// server (the inline `mcpServers` block of a `<plugin root>/agents/*.md`
+/// agent file running as the main session, via
+/// `stampPluginContributedServers`). Four rules applied in one place beats
+/// four rules applied in two, where one of them goes missing.
+fn applyPluginServerTreatment(
+    allocator: std.mem.Allocator,
+    srv: *mcp_config.ServerConfig,
+    plugin_name: []const u8,
+) !bool {
+    // Path-traversal guard (plugins-03). A stdio `command` that is a relative
+    // path escaping the plugin root (contains "..") is rejected so a manifest
+    // can't point the spawn at a file outside its install dir. Absolute
+    // commands and bare names resolved on $PATH (node, python, ...) are
+    // allowed; only a relative `..` path is unsafe.
+    if (srv.type == .stdio or srv.type == .sdk) {
+        if (srv.command) |cmd| {
+            if (!std.fs.path.isAbsolute(cmd) and std.mem.indexOf(u8, cmd, "..") != null) return false;
+        }
+    }
+
+    // .mcpb / DXT bundle download+extraction is out of scope for this phase
+    // (it needs a hosted bundle format + the interactive /plugin config menu).
+    // A server entry that points at an .mcpb bundle is skipped with a one-time
+    // stderr notice rather than silently ignored, so the operator knows to
+    // declare a plain stdio/http entry.
+    if (referencesMcpbBundle(srv)) {
+        noteMcpbUnsupportedOnce(plugin_name);
+        return false;
+    }
+
+    const namespaced = try namespacedServerName(allocator, plugin_name, srv.name);
+    const source = allocator.dupe(u8, plugin_name) catch |err| {
+        allocator.free(namespaced);
+        return err;
+    };
+    allocator.free(srv.name);
+    srv.name = namespaced;
+    if (srv.plugin_source) |p| allocator.free(p);
+    srv.plugin_source = source;
+    return true;
+}
+
+/// Give servers that were parsed somewhere other than a plugin manifest, but
+/// are nonetheless contributed BY a plugin, exactly the treatment a manifest's
+/// own `mcpServers` block gets. Today's one caller is the inline `mcpServers`
+/// block of a `<plugin root>/agents/*.md` agent file that is running as the
+/// main session (`--agent <name>`): third-party content naming a `command` to
+/// spawn, which must not reach the merge as if the developer had written it.
+///
+/// Takes ownership of `servers` (always consumed, including on error) and
+/// returns a freshly-owned slice of the survivors. The caller merges the result
+/// at `plugin` precedence -- the lowest -- where `dedup_plugins` can see it.
+pub fn stampPluginContributedServers(
+    allocator: std.mem.Allocator,
+    servers: []mcp_config.ServerConfig,
+    plugin_name: []const u8,
+) ![]mcp_config.ServerConfig {
+    var out = std.array_list.Managed(mcp_config.ServerConfig).init(allocator);
+    // `next` is the index of the first entry whose ownership is still the
+    // input slice's; everything below it has been moved into `out`, dropped,
+    // or freed on the error path.
+    var next: usize = 0;
+    errdefer {
+        for (out.items) |*s| s.deinit(allocator);
+        out.deinit();
+        for (servers[next..]) |*s| s.deinit(allocator);
+        if (servers.len > 0) allocator.free(servers);
+    }
+
+    while (next < servers.len) {
+        var srv = servers[next];
+        next += 1;
+        if (applyPluginServerTreatment(allocator, &srv, plugin_name)) |keep| {
+            if (!keep) {
+                srv.deinit(allocator);
+                continue;
+            }
+            out.append(srv) catch |err| {
+                srv.deinit(allocator);
+                return err;
+            };
+        } else |err| {
+            srv.deinit(allocator);
+            return err;
+        }
+    }
+
+    // Ordered so the errdefer above never double-frees `servers`: while it is
+    // still the thing that would free the input slice, nothing else has.
+    const owned = try out.toOwnedSlice();
+    if (servers.len > 0) allocator.free(servers);
+    return owned;
 }
 
 /// Whether a parsed server points at an `.mcpb`/DXT bundle (plugins-03,
@@ -1565,4 +1652,44 @@ test "an installed plugin whose manifest is at .claude-plugin/plugin.json is dis
         if (std.mem.eql(u8, p.name, "nestedplug")) found = true;
     }
     try testing.expect(found);
+}
+
+test "bench-r10-r2: stampPluginContributedServers applies the full plugin bargain" {
+    // A plugin's agent file (`<plugin root>/agents/*.md`) can declare inline
+    // `mcpServers` too, and those entries used to reach the merge raw, under
+    // their bare names and at the highest-precedence scope. They now go
+    // through the same four rules as a manifest's own block -- which is why
+    // those rules live in one function.
+    const allocator = testing.allocator;
+
+    var result = try mcp_config.parseMcpJson(
+        allocator,
+        \\{"mcpServers":{
+        \\  "ok": {"command": "/usr/bin/true"},
+        \\  "escapes": {"command": "../../../bin/sh"},
+        \\  "bundle": {"command": "/opt/thing.mcpb"}
+        \\}}
+    ,
+        .dynamic,
+        false,
+    );
+    const servers = result.servers;
+    result.servers = &.{};
+    result.deinitErrorsOnly(allocator);
+
+    const stamped = try stampPluginContributedServers(allocator, servers, "demo");
+    defer mcp_config.freeServerConfigs(allocator, stamped);
+
+    // The `..` command and the `.mcpb` bundle are refused; only `ok` survives.
+    try testing.expectEqual(@as(usize, 1), stamped.len);
+    try testing.expectEqualStrings("plugin:demo:ok", stamped[0].name);
+    try testing.expectEqualStrings("demo", stamped[0].plugin_source.?);
+    try testing.expectEqualStrings("/usr/bin/true", stamped[0].command.?);
+}
+
+test "bench-r10-r2: stampPluginContributedServers consumes an empty input" {
+    const allocator = testing.allocator;
+    const stamped = try stampPluginContributedServers(allocator, &.{}, "demo");
+    defer mcp_config.freeServerConfigs(allocator, stamped);
+    try testing.expectEqual(@as(usize, 0), stamped.len);
 }

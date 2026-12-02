@@ -2031,15 +2031,28 @@ pub const AgentRuntime = struct {
         // merge already said why, with its own remedy, and a second line
         // blaming the activation context would point at the wrong cause.
         for (spec.mcp_servers) |declared| {
+            // A PLUGIN-supplied agent's servers are plugin-contributed, so the
+            // merge holds them under their namespaced id
+            // (`plugin:<plugin>:<server>`) -- which is the whole point: a bare
+            // name could shadow a `.mcp.json` or user-registry server. Look up
+            // the id the merge would have used, or every connected plugin-agent
+            // server gets reported as "not connected".
+            const namespaced: ?[]u8 = if (spec.scope == .plugin and spec.plugin_name.len > 0)
+                plugins_mod.namespacedServerName(self.allocator, spec.plugin_name, declared.name) catch null
+            else
+                null;
+            defer if (namespaced) |n| self.allocator.free(n);
+            const lookup = namespaced orelse declared.name;
+
             var present = false;
             for (self.mcp.scopedServers()) |live| {
-                if (std.mem.eql(u8, live.name, declared.name)) {
+                if (std.mem.eql(u8, live.name, lookup)) {
                     present = true;
                     break;
                 }
             }
             if (present) continue;
-            if (self.mcp.blockReasonFor(declared.name) != null) continue;
+            if (self.mcp.blockReasonFor(lookup) != null) continue;
             std_io.stderrWriter().print(
                 "zcode: warning: agent '{s}' declares an mcpServers entry '{s}' that is not connected -- inline agent servers connect only when the agent is the main session (`--agent`), not when it is spawned as a sub-agent or switched to mid-session.\n",
                 .{ spec.name, declared.name },

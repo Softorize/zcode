@@ -2241,10 +2241,14 @@ pub fn main(init: std.process.Init) !void {
                 if (spec.mcp_servers.len > 0) {
                     const servers = spec.mcp_servers;
                     spec.mcp_servers = &.{};
-                    // A workspace-scope agent file ships inside the checkout,
-                    // so its servers wait on workspace trust; see
-                    // `Client.agent_mcp_from_workspace`.
-                    mcp.setAgentMcpConfig(servers, spec.scope == .workspace);
+                    // The merge bucket is decided from the agent file's SCOPE,
+                    // by `mcp_client.agentMcpOrigin` -- a workspace file's
+                    // servers wait on workspace trust, a plugin file's are
+                    // namespaced and demoted to the plugin bucket, and only
+                    // the developer's own reach `local`. Not re-derived here:
+                    // the one place that enumerates the scopes is the one
+                    // place a new scope has to be thought about.
+                    mcp.setAgentMcpConfigForScope(servers, spec.scope, spec.plugin_name);
                 }
             }
         } else |_| {}

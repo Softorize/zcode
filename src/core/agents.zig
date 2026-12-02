@@ -39,6 +39,16 @@ pub const AgentSpec = struct {
     tools: [][]u8,
     scope: AgentScope,
     source_path: []u8,
+    /// The plugin that supplied this agent file, set only for `.plugin` scope
+    /// (empty otherwise). Needed because a plugin-supplied agent's inline
+    /// `mcpServers` block is plugin-contributed content and has to be
+    /// namespaced `plugin:<plugin>:<server>` like any other plugin server --
+    /// which cannot be done from the scope tag alone. Stamped by
+    /// `appendPluginAgents`, the only loader that knows the attribution.
+    ///
+    /// Defaulted so the builtin templates and the test fixtures keep
+    /// constructing without naming it.
+    plugin_name: []u8 = &.{},
     /// MCP servers declared in the agent definition's `mcpServers` block
     /// (mcp-11). Surfaced into the merged MCP config when this agent is
     /// selected. May be empty. Mirrors `extractAgentMcpServers`
@@ -98,6 +108,7 @@ pub const AgentSpec = struct {
         for (self.tools) |tool| allocator.free(tool);
         allocator.free(self.tools);
         allocator.free(self.source_path);
+        allocator.free(self.plugin_name);
         mcp_config.freeServerConfigs(allocator, self.mcp_servers);
         for (self.disallowed_tools) |t| allocator.free(t);
         allocator.free(self.disallowed_tools);
@@ -139,6 +150,8 @@ pub fn clone(allocator: std.mem.Allocator, spec: *const AgentSpec) !AgentSpec {
     errdefer allocator.free(model);
     const source_path = try allocator.dupe(u8, spec.source_path);
     errdefer allocator.free(source_path);
+    const plugin_name = try allocator.dupe(u8, spec.plugin_name);
+    errdefer allocator.free(plugin_name);
     const mcp_servers = try mcp_config.cloneServerConfigs(allocator, spec.mcp_servers);
     errdefer mcp_config.freeServerConfigs(allocator, mcp_servers);
 
@@ -168,6 +181,7 @@ pub fn clone(allocator: std.mem.Allocator, spec: *const AgentSpec) !AgentSpec {
         .tools = tools,
         .scope = spec.scope,
         .source_path = source_path,
+        .plugin_name = plugin_name,
         .mcp_servers = mcp_servers,
         .disallowed_tools = disallowed_tools,
         .skills = skills,
@@ -511,6 +525,26 @@ fn appendPluginAgents(
         const agents_dir = std.fs.path.join(allocator, &.{ plugin.root_path, "agents" }) catch continue;
         defer allocator.free(agents_dir);
         appendFromDir(allocator, out, agents_dir, .plugin) catch continue;
+        // Attribute whatever this plugin just contributed. Keyed on "plugin
+        // scope and not yet attributed" rather than on an index range, because
+        // `appendFromDir` UPSERTS: a plugin agent that replaces a same-named
+        // earlier one lands at that entry's old index, not at the tail. Every
+        // `.plugin` entry an earlier iteration left behind already carries its
+        // own name, so an unnamed one can only have come from this plugin.
+        stampPluginName(allocator, out.items, plugin.name);
+    }
+}
+
+/// Fill in `plugin_name` on every `.plugin`-scope agent that does not have one
+/// yet. A failed dupe leaves the agent unattributed, which the MCP merge reads
+/// as "cannot be namespaced" and refuses to trust -- fail-closed, not
+/// fail-open.
+fn stampPluginName(allocator: std.mem.Allocator, items: []AgentSpec, plugin_name: []const u8) void {
+    for (items) |*agent| {
+        if (agent.scope != .plugin or agent.plugin_name.len > 0) continue;
+        const dup = allocator.dupe(u8, plugin_name) catch continue;
+        allocator.free(agent.plugin_name);
+        agent.plugin_name = dup;
     }
 }
 
@@ -1960,6 +1994,17 @@ test "Task 17.4: enabled plugin agents/ dir surfaces with plugin scope" {
     const found = agentInList(agents, "reviewer_plug") orelse return error.MissingPluginAgent;
     try testing.expectEqual(AgentScope.plugin, found.scope);
     try testing.expectEqual(AgentMode.review, found.mode);
+    // bench-r10-r2: the SCOPE tag alone cannot say which plugin, and the MCP
+    // merge needs the name to namespace a plugin agent's inline `mcpServers`
+    // `plugin:<plugin>:<server>`. An unattributed plugin agent has its servers
+    // dropped, so this stamp is load-bearing, not decorative.
+    try testing.expectEqualStrings("pluga", found.plugin_name);
+
+    // And a non-plugin agent carries no attribution to be confused with one.
+    if (agentInList(agents, "general-purpose")) |builtin| {
+        try testing.expectEqual(AgentScope.builtin, builtin.scope);
+        try testing.expectEqualStrings("", builtin.plugin_name);
+    }
 }
 
 test "Task 17.4: disabled plugin agents are absent from list" {
