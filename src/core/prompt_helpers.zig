@@ -416,7 +416,10 @@ pub fn renderDynamicSystemPolicy(
         "\n# Execution continuity\n" ++
             "Every user prompt includes current working context, recent tool outcomes, and conversation history below. Use that context before asking follow-up questions.\n" ++
             "If the user approved a recommendation, said continue, or said implement, do not stop after announcing intent. Call the required Read/Edit/Write/Bash/Todo tools in the same response. Intent without a matching tool call is incomplete execution.\n" ++
-            "If you need to mutate files, move from inspection to Edit/Write/MultiEdit as soon as the target and exact change are known. Avoid repeated read-only loops unless the next read answers a specific missing fact.\n" ++
+            // bench-r8 (r2): "Edit/Write/MultiEdit" named MultiEdit, which
+            // that round demoted to deferred -- so this always-sent line
+            // steered a third of the way at a schema the turn does not carry.
+            "If you need to mutate files, move from inspection to Edit/Write as soon as the target and exact change are known. Avoid repeated read-only loops unless the next read answers a specific missing fact.\n" ++
             "Important facts from tool results may be compacted or budgeted away later. Preserve decisions, blockers, file paths, and verification outcomes in your assistant message or task state.\n",
     );
 
@@ -1289,6 +1292,107 @@ test "commands-38: renderDynamicSystemPolicy includes the Available commands sec
     try testing.expect(std.mem.indexOf(u8, rendered, "**Available commands (") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, " in this build):**") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "- /init: Drop a starter ZCODE.md skeleton in the current cwd") != null);
+}
+
+/// Split a rendered prompt around the "# Deferred tools" advisory. That one
+/// line exists precisely to name deferred tools, so it is the only place a
+/// deferred name is allowed to appear; both halves around it are scanned.
+fn aroundDeferredAdvisory(rendered: []const u8) [2][]const u8 {
+    const header = "\n# Deferred tools\n";
+    const at = std.mem.indexOf(u8, rendered, header) orelse return .{ rendered, "" };
+    const rest = rendered[at + header.len ..];
+    const line_end = std.mem.indexOfScalar(u8, rest, '\n') orelse return .{ rendered[0..at], "" };
+    return .{ rendered[0..at], rest[line_end..] };
+}
+
+test "bench-r8: a prompt zcode always sends may not tell the model to call a deferred tool" {
+    // The defect class this pins, from both directions. A tool whose schema
+    // is NOT in the request is reachable only after a ToolSearch round-trip,
+    // so a prompt that says "call X" while X is deferred buys a wasted hop --
+    // or, worse, the model skips the step. (This is the same fault as Bash's
+    // description pointing at the deferred `Monitor` for background output;
+    // `tool_schemas.zig` pins that one from the schema side.)
+    //
+    // Either side can be the fix: trim the tool back into the advertised set,
+    // or stop the prompt naming it. What may not happen is one side moving
+    // without the other.
+    const allocator = testing.allocator;
+    const tool_schemas = @import("../tools/tool_schemas.zig");
+    // `isDeferredTool` reads `CLAUDE_CODE_ENABLE_TASKS` to pick the
+    // task-tracking arm, so start from the default set no matter which test
+    // ran before this one.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    // The static prefix goes out on every single turn, and the planning
+    // prefix on every turn of plan mode -- where the gap is widest, because
+    // `collectSchemas` drops deferred tools BEFORE `filterReadOnlySchemas`
+    // picks the read-only set a planning turn advertises.
+    const static_prefix = try system_prompt.renderStaticPrefix(allocator, true);
+    defer allocator.free(static_prefix);
+    const planning = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        "/tmp/zcode-test",
+        "hello",
+        "default",
+        "",
+        "",
+        .planning,
+        false,
+        &.{},
+    );
+    defer allocator.free(planning);
+    const execution = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        "/tmp/zcode-test",
+        "hello",
+        "default",
+        "",
+        "",
+        .execution,
+        false,
+        &.{},
+    );
+    defer allocator.free(execution);
+
+    const plan_halves = aroundDeferredAdvisory(planning);
+    const exec_halves = aroundDeferredAdvisory(execution);
+    const surfaces = [_][]const u8{
+        static_prefix,
+        plan_halves[0],
+        plan_halves[1],
+        exec_halves[0],
+        exec_halves[1],
+    };
+    var offenders: usize = 0;
+    for (surfaces) |text| {
+        for (tool_schemas.builtin_schemas) |schema| {
+            if (!tool_schemas.isDeferredTool(schema)) continue;
+            if (!tool_schemas.namesToolIdentifier(text, schema.name)) continue;
+            std.debug.print(
+                "always-sent prompt names the deferred tool `{s}`\n",
+                .{schema.name},
+            );
+            offenders += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), offenders);
+
+    // And the guard is live, not vacuous: the surfaces really do name tools,
+    // and `AskUserQuestion` -- which the static prefix and the plan-mode
+    // prefix both tell the model to call -- is one of them.
+    try testing.expect(tool_schemas.namesToolIdentifier(static_prefix, "AskUserQuestion"));
+    try testing.expect(tool_schemas.namesToolIdentifier(planning, "AskUserQuestion"));
+    try testing.expect(tool_schemas.namesToolIdentifier(static_prefix, "Bash"));
 }
 
 test "renderDynamicSystemPolicy loads MEMORY.md index under its header" {

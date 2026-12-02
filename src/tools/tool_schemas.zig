@@ -331,12 +331,33 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "AskUserQuestion",
-        .description = "Asks the user multiple choice questions to gather information, clarify ambiguity, understand preferences, make decisions, or offer choices.\n\nUse this tool when you need to ask the user questions during execution to:\n 1. Gather user preferences or requirements\n 2. Clarify ambiguous instructions\n 3. Get decisions on implementation choices as you work\n 4. Offer choices about what direction to take\n\nUsage notes:\n - Users will always be able to provide custom text input via \"Other\"\n - If you recommend a specific option, make that the first option and add \"(Recommended)\" at the end of the label\n\nPlan mode note: In plan mode, use this tool to clarify requirements or choose between approaches BEFORE finalizing your plan. Do NOT use this tool to ask \"Is my plan ready?\" or \"Should I proceed?\" -- use ExitPlanMode for plan approval. IMPORTANT: Do not reference \"the plan\" in your questions (e.g. \"Do you have feedback about the plan?\", \"Does the plan look good?\") because the user cannot see the plan until you call ExitPlanMode.\n\nCRITICAL: NEVER use this tool for confirmation or permission (\"Would you like to proceed?\", \"Shall I continue?\"). Just execute the work.",
+        // bench-r8 advertised-tool-schema-weight (r2): this was briefly
+        // demoted to deferred for its ~2.5 KB, and that was wrong. The
+        // clarification path is named BY NAME in prompt text zcode sends on
+        // every turn (`core/system_prompt.zig`'s `doing_tasks_section`, the
+        // empty-workspace protocol and the plan-mode contract in
+        // `core/prompt_helpers.zig`, the empty-turn and tool-call nudges in
+        // `core/prompt_engine.zig` / `tools/registry.zig`, and the
+        // `ExitPlanMode` description right above), so deferring it bought a
+        // wasted ToolSearch hop on the one path the model takes when it is
+        // already stuck -- or no clarification at all. In plan mode it was
+        // worse: `collectSchemas` drops deferred tools BEFORE
+        // `filterReadOnlySchemas` picks the read-only set a planning turn
+        // advertises, so the turn whose own prompt says "ask ONE concrete
+        // question via AskUserQuestion" advertised no way to ask one.
+        //
+        // It is paid for the other way instead, as the budget ratchet
+        // intends: ~2.5 KB -> ~1.7 KB. What went is restatement -- a
+        // four-item "use this tool when" list that the first sentence
+        // already covers, two worked examples of plan-referencing questions
+        // the rule next to them forbids, and per-field schema descriptions
+        // that `usage_hint` (which never leaves the process) still carries.
+        .description = "Ask the user multiple-choice questions to gather preferences, clarify an ambiguous instruction, or settle an implementation choice while you work.\n\n- The user can always answer freely via \"Other\", so options are a shortcut, not a straitjacket.\n- If you recommend an option, make it the first one and end its label with \"(Recommended)\".\n- In plan mode, use this to settle requirements or pick between approaches BEFORE finalizing the plan, and never reference \"the plan\" in a question -- the user cannot see it until you call ExitPlanMode, which is how you ask for plan approval.\n- CRITICAL: never for confirmation or permission (\"Would you like to proceed?\", \"Shall I continue?\"). Just execute the work.",
         // tools-22: `kind` (choice|text|number) lets a question be open-ended
         // instead of forcing fabricated multiple-choice options. `options` is
         // only required for the default `choice` kind (enforced in
         // ask_question.zig's parser, not in this advisory json_schema).
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":4,\"items\":{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"header\":{\"type\":\"string\",\"description\":\"<= 12-char chip label summarizing the question\"},\"kind\":{\"type\":\"string\",\"enum\":[\"choice\",\"text\",\"number\"],\"description\":\"Omit for an ordinary choice question. 'text' is an open-ended question (a text box, no options). 'number' takes min/max (optionally step, defaultValue, unit) for a quantity.\"},\"multiSelect\":{\"type\":\"boolean\",\"description\":\"Allow selecting more than one option (choice kind only)\"},\"min\":{\"type\":\"number\",\"description\":\"number kind: minimum value\"},\"max\":{\"type\":\"number\",\"description\":\"number kind: maximum value\"},\"step\":{\"type\":\"number\",\"description\":\"number kind: increment step\"},\"defaultValue\":{\"type\":\"number\",\"description\":\"number kind: pre-filled value\"},\"unit\":{\"type\":\"string\",\"description\":\"number kind: unit label (e.g. 'seconds')\"},\"options\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":4,\"description\":\"Required for the default choice kind; omitted for text/number.\",\"items\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"preview\":{\"type\":\"string\"}},\"required\":[\"label\"]}}},\"required\":[\"question\"]}}},\"required\":[\"questions\"]}",
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":4,\"items\":{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"header\":{\"type\":\"string\",\"description\":\"<=12-char chip label\"},\"kind\":{\"type\":\"string\",\"enum\":[\"choice\",\"text\",\"number\"],\"description\":\"Omit for multiple choice. 'text' is open-ended (no options); 'number' is a quantity (min/max, optional step/defaultValue/unit).\"},\"multiSelect\":{\"type\":\"boolean\",\"description\":\"Allow more than one pick (choice only)\"},\"min\":{\"type\":\"number\"},\"max\":{\"type\":\"number\"},\"step\":{\"type\":\"number\"},\"defaultValue\":{\"type\":\"number\"},\"unit\":{\"type\":\"string\",\"description\":\"e.g. 'seconds'\"},\"options\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":4,\"description\":\"Required for choice; omit for text/number.\",\"items\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"preview\":{\"type\":\"string\"}},\"required\":[\"label\"]}}},\"required\":[\"question\"]}}},\"required\":[\"questions\"]}",
         .usage_hint = "Provide 1-4 questions, each with a <=12-char header and 2-4 rich options (label + optional description/preview); set multiSelect to allow multiple picks. Use kind=text for an open-ended answer or kind=number (min/max) for a quantity instead of fabricating options. Use ONLY when a required fact or user choice is truly missing. NEVER use to ask 'Would you like to proceed?', 'Shall I continue?', or any confirmation question. Just execute the work.",
         .search_hint = "prompt the user with a multiple-choice question",
     },
@@ -563,7 +584,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // /loop scheduler (outside this package's ownership) is not done --
         // see handleScheduleWakeup's doc comment in tool_dispatch.zig.
         .name = "ScheduleWakeup",
-        .description = "Schedule when to resume work in /loop dynamic mode -- the user invoked /loop without an interval, asking you to self-pace iterations of a specific task. Do NOT schedule a short-interval wakeup to poll for background work; use Monitor or a background task's own notification for that instead.",
+        // bench-r8 (r2): the "use Monitor" steer used to end here, and
+        // `Monitor` is deferred -- a hidden ToolSearch hop. The background
+        // routes that need no second tool come first now, and the one that
+        // does says so.
+        .description = "Schedule when to resume work in /loop dynamic mode -- the user invoked /loop without an interval, asking you to self-pace iterations of a specific task. Do NOT schedule a short-interval wakeup to poll for background work: a background task notifies you when it exits, and `Read` on the `[background_output=<path>]` file shows its output meanwhile (for a wait-until condition, fetch Monitor's schema with ToolSearch first).",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"delaySeconds\":{\"type\":\"integer\",\"description\":\"Seconds until the next wakeup, clamped to [60, 3600].\"},\"prompt\":{\"type\":\"string\",\"description\":\"The prompt to resume with at the next wakeup.\"},\"reason\":{\"type\":\"string\",\"description\":\"Why this delay/prompt was chosen.\"},\"noop\":{\"type\":\"boolean\",\"description\":\"When true, acknowledge without changing the schedule.\"},\"stop\":{\"type\":\"boolean\",\"description\":\"When true, end the loop instead of scheduling another wakeup.\"}},\"required\":[]}",
         .usage_hint = "Use only during an active /loop dynamic-mode session to set the next wakeup delay/prompt, or to stop the loop. Never schedule a short interval just to poll for background work.",
         .search_hint = "self-pace the next /loop dynamic-mode wakeup",
@@ -571,7 +596,10 @@ pub const builtin_schemas = [_]types.ToolSchema{
     .{
         // tools-10: discovers SendMessage-addressable targets.
         .name = "ListAgents",
-        .description = "Lists agents you can SendMessage to -- in-process subagents you spawned, and the teammates on your team. Names are the address: send with SendMessage(to=\"<name>\").",
+        // bench-r8 (r2): `SendMessage` is deferred, so the one tool this
+        // listing exists to feed costs a ToolSearch hop. Saying so here is
+        // what keeps that hop from being a surprise mid-conversation.
+        .description = "Lists agents you can message -- in-process subagents you spawned, and the teammates on your team. Names are the address: send with SendMessage(to=\"<name>\"), whose schema you fetch with ToolSearch(query=\"select:SendMessage\") first.",
         .json_schema = "{\"type\":\"object\",\"properties\":{}}",
         .usage_hint = "Call before SendMessage when you don't already know the exact recipient name.",
         .search_hint = "discover agents and teammates you can message",
@@ -647,21 +675,29 @@ pub fn builtinSchemas() []const types.ToolSchema {
 /// request, on every turn, forever. Measured from a captured first request
 /// body in a kept bench run, the set below used to weigh 31.0 KB across 27
 /// tools -- roughly 7.8k prefill tokens re-sent per turn on an endpoint with
-/// no prefix caching. Eight names were demoted to deferred here because a
+/// no prefix caching. Seven names were demoted to deferred here because a
 /// turn almost never needs them and `ToolSearch` already backs every deferred
 /// name (and dispatch accepts a known name whether or not its schema shipped
 /// this turn, so a deferral is a hop at worst, never a capability loss):
 ///
-///   AskUserQuestion 2552 B   MultiEdit 829 B   git_apply   540 B
-///   EnterPlanMode    760 B   git_status 295 B  GitDiff     253 B
-///   GitCommit        215 B   GitLog     132 B
+///   MultiEdit 829 B   EnterPlanMode 760 B   git_apply 540 B
+///   git_status 295 B  GitDiff       253 B   GitCommit 215 B
+///   GitLog     132 B
 ///
-/// 5.6 KB, ~1.4k tokens per turn. The replacements are all already here:
-/// `Edit` covers MultiEdit's job one hunk at a time, and `Bash` covers the
-/// whole git family (which is also what `SHELL`'s own "# Git" section
-/// steers to). `ExitPlanMode` deliberately stays: planning mode gates its
-/// approval overlay on that exact call, so it is the one mode-control tool a
-/// turn can genuinely be unable to proceed without.
+/// 3.0 KB per turn. The replacements are all already here: `Edit` covers
+/// MultiEdit's job one hunk at a time, and `Bash` covers the whole git family
+/// (which is also what `SHELL`'s own "# Git" section steers to).
+///
+/// Two mode-control tools deliberately STAY, and both for the same reason:
+/// prompt text zcode sends on every turn tells the model to call them by
+/// name, so deferring them turns the advisory into a contradiction and buys a
+/// ToolSearch hop on the path the model is already stuck on.
+/// `ExitPlanMode` is also what planning mode gates its approval overlay on,
+/// and `AskUserQuestion` is the only clarification channel there is -- see
+/// its schema entry above for the plan-mode hole that demoting it opened, and
+/// `prompt_helpers.zig`'s "a prompt zcode always sends may not tell the model
+/// to call a deferred tool" test for the invariant that now holds the two
+/// halves together. The budget is paid by trimming instead.
 pub const ALWAYS_LOADED_TOOL_NAMES = [_][]const u8{
     // File + shell primaries. Bash/Read/Write/Edit are the floor: a session
     // that advertises less than this cannot do work at all.
@@ -674,16 +710,17 @@ pub const ALWAYS_LOADED_TOOL_NAMES = [_][]const u8{
     "Glob",           "Grep",
     // Web (commonly needed, cheap)
     "WebFetch",       "WebSearch",
-    // Mode control: the plan-approval signal only.
-    "ExitPlanMode",
+    // Mode control: the plan-approval signal and the clarification channel.
+    // Both are named by name in prompt text that goes out every turn.
+    "ExitPlanMode",   "AskUserQuestion",
     // tools-25: the reference's observed 2.1.261 always-loaded set includes
     // Agent, ListAgents, ReportFindings, ScheduleWakeup, and Skill alongside
     // Bash/Edit/Read/Write/ToolSearch (cc_system_prompt_2.1.261.md header) --
     // the previous list omitted Skill and Agent entirely (deferring both by
     // default), the reverse of the reference's split.
-      "Agent",
-    "Skill",          "ListAgents",
-    "ReportFindings", "ScheduleWakeup",
+    "Agent",          "Skill",
+    "ListAgents",     "ReportFindings",
+    "ScheduleWakeup",
     // The deferral gate itself MUST always load
     "ToolSearch",
 };
@@ -752,6 +789,33 @@ pub fn isMcpResourceToolName(name: []const u8) bool {
 pub fn isDeferredTool(schema: types.ToolSchema) bool {
     if (schema.should_defer) return true;
     return !isAlwaysLoadedToolName(schema.name);
+}
+
+/// Does `text` point the model at the tool `name` -- i.e. name it as a whole
+/// identifier rather than as the prefix of a longer one? The boundary check is
+/// the whole point: without it, looking for `Task` hits every `TaskCreate` and
+/// looking for `Read` hits `ReadMcpResourceTool`.
+///
+/// bench-r8 (r2): this exists so prompt text and tool descriptions can be
+/// checked against the deferral gate above. A prompt or description that
+/// names a tool whose schema is NOT in the same request costs the model a
+/// ToolSearch round-trip it cannot see coming, so the two have to move
+/// together -- see the tests in this file and in `core/prompt_helpers.zig`.
+pub fn namesToolIdentifier(text: []const u8, name: []const u8) bool {
+    const isWordByte = struct {
+        fn f(c: u8) bool {
+            return std.ascii.isAlphanumeric(c) or c == '_';
+        }
+    }.f;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, name)) |at| {
+        from = at + 1;
+        if (at > 0 and isWordByte(text[at - 1])) continue;
+        const after = at + name.len;
+        if (after < text.len and isWordByte(text[after])) continue;
+        return true;
+    }
+    return false;
 }
 
 /// Phase 9 Task 11 (tools-09): whether a deferred tool should be advertised in
@@ -1612,12 +1676,18 @@ test "mcp: the resource tools are deferred until a server declares resources" {
 /// (`write-creates-file`, `skill-tool-loads-body`,
 /// `task-tracking-tools-advertised-by-default`,
 /// `denying-bash-restores-the-search-tools`).
+///
+/// `AskUserQuestion` is on the floor for a different reason: prompt text
+/// zcode sends on every turn names it as the way to clarify, and plan mode
+/// cannot promote a deferred tool back (`collectSchemas` drops them before
+/// `filterReadOnlySchemas` runs), so deferring it left the turn that asks for
+/// a question with nothing to ask it with.
 const BENCH_R8_FLOOR = [_][]const u8{
-    "Bash",         "Read",       "Write",      "Edit",
-    "Glob",         "Grep",       "Skill",      "Agent",
-    "ToolSearch",   "TaskCreate", "TaskUpdate", "TaskGet",
-    "TaskList",     "WebFetch",   "WebSearch",  "ListAgents",
-    "ExitPlanMode",
+    "Bash",         "Read",            "Write",      "Edit",
+    "Glob",         "Grep",            "Skill",      "Agent",
+    "ToolSearch",   "TaskCreate",      "TaskUpdate", "TaskGet",
+    "TaskList",     "WebFetch",        "WebSearch",  "ListAgents",
+    "ExitPlanMode", "AskUserQuestion",
 };
 
 /// The names round 8 moved OUT of the advertised set. Each one is still a
@@ -1625,8 +1695,8 @@ const BENCH_R8_FLOOR = [_][]const u8{
 /// accepts it either way -- the cost of a demotion is at most one hop, never
 /// a capability.
 const BENCH_R8_DEMOTED = [_][]const u8{
-    "AskUserQuestion", "EnterPlanMode", "MultiEdit", "git_apply",
-    "git_status",      "GitDiff",       "GitLog",    "GitCommit",
+    "EnterPlanMode", "MultiEdit", "git_apply", "git_status",
+    "GitDiff",       "GitLog",    "GitCommit",
 };
 
 test "bench-r8: the occasional tools are deferred but still reachable" {
@@ -1712,6 +1782,43 @@ test "bench-r8: Bash points at the background output FILE, not at a deferred too
     // And the start message really does carry that key, so the description is
     // not pointing the model at a field that does not exist.
     try testing.expect(std.mem.indexOf(u8, desc.SHELL_USAGE, "background_output") != null);
+}
+
+test "bench-r8: an advertised description may not steer the model at a deferred tool" {
+    // Same defect class as the Bash/`Monitor` hop above, generalised: an
+    // advertised tool's description is in every request, so naming a tool
+    // whose schema is NOT in that request costs a ToolSearch round-trip the
+    // model cannot see coming. `ExitPlanMode` is the live example -- it tells
+    // the model to settle open questions with `AskUserQuestion` before
+    // calling it, which only reads as one step because `AskUserQuestion` is
+    // advertised alongside it.
+    //
+    // Three fixes satisfy this, and all three are legitimate: advertise the
+    // tool, stop naming it, or name `ToolSearch` in the same description so
+    // the hop is stated rather than sprung. Only silence is a defect.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    var offenders: usize = 0;
+    for (builtin_schemas) |advertised| {
+        if (isDeferredTool(advertised)) continue;
+        if (namesToolIdentifier(advertised.description, "ToolSearch")) continue;
+        for (builtin_schemas) |other| {
+            if (!isDeferredTool(other)) continue;
+            if (!namesToolIdentifier(advertised.description, other.name)) continue;
+            std.debug.print(
+                "advertised `{s}` description names the deferred tool `{s}`\n",
+                .{ advertised.name, other.name },
+            );
+            offenders += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), offenders);
+
+    // Not vacuous: ExitPlanMode really does name AskUserQuestion, so the loop
+    // above is only silent because AskUserQuestion ships in the same request.
+    const exit_plan = findSchema("ExitPlanMode") orelse return error.TestUnexpectedResult;
+    try testing.expect(namesToolIdentifier(exit_plan.description, "AskUserQuestion"));
+    try testing.expect(isAlwaysLoadedToolName("AskUserQuestion"));
 }
 
 test "bench-r8: Bash's usage hint does not call run_in_background a duration" {

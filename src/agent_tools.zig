@@ -156,8 +156,8 @@ pub const read_only_tool_names = [_][]const u8{
     // from: without it, a planning turn shipped no ToolSearch, and so the
     // whole deferred half of the tool set was unreachable from plan mode no
     // matter what the deferred-tool advisory named. That was already wrong
-    // for LSP/NotebookEdit/TaskOutput; demoting AskUserQuestion and
-    // EnterPlanMode into the deferred set is what made it load-bearing.
+    // for LSP/NotebookEdit/TaskOutput; demoting EnterPlanMode into the
+    // deferred set is what made it load-bearing.
     "ToolSearch",         "tool_search",
 };
 
@@ -6451,8 +6451,16 @@ test "bench-r8: plan mode still advertises ToolSearch, so deferred tools stay re
     // from. ToolSearch was not in `read_only_tool_names`, so a planning turn
     // shipped no ToolSearch at all and the entire deferred half of the tool
     // set was unreachable from plan mode however loudly the deferred-tool
-    // advisory named it. Demoting AskUserQuestion and EnterPlanMode into the
-    // deferred set makes that gap load-bearing.
+    // advisory named it. Demoting EnterPlanMode into the deferred set makes
+    // that gap load-bearing.
+    //
+    // It is also why `AskUserQuestion` could not be demoted with it: the
+    // plan-mode prompt tells the model to ask one concrete question via that
+    // tool, and a planning turn's advertised set comes from
+    // `collectSchemas` -> `filterReadOnlySchemas`, where the first step has
+    // already dropped every deferred name before the second one runs. Being
+    // read-only here does not put a deferred tool back in a planning turn's
+    // request.
     try testing.expect(isReadOnlyTool("ToolSearch"));
     var schemas = [_]types.ToolSchema{
         .{ .name = "ToolSearch", .description = "d", .json_schema = "{}" },

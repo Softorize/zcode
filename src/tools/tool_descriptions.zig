@@ -34,7 +34,11 @@ pub const SHELL =
     "Executes a bash command and returns its output.\n" ++
     "\n" ++
     "- Working directory persists between calls, but prefer absolute paths -- `cd` in a compound command can trigger a permission prompt. Shell state (env vars, functions) does not persist; the shell is initialized from the user's profile.\n" ++
-    "- Command output is displayed to you, not reliably to the user.\n" ++
+    // bench-r8 (r2): this bullet used to open with "Command output", and
+    // `Command` is also the name of a (deferred) tool -- the one ambiguity a
+    // tool description cannot afford, since the model has no way to tell a
+    // capitalised noun from a tool it is being pointed at.
+    "- Output from the command is displayed to you, not reliably to the user.\n" ++
     "- `timeout` is in milliseconds: default 120000, max 600000.\n" ++
     "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. Its output is written to that file: `Read` the path to check on it -- no other tool is needed. You are re-invoked when the command exits, so do not sit in a poll loop waiting. Foreground `sleep` is blocked.\n" ++
     "\n" ++
@@ -75,7 +79,10 @@ pub const FILE_WRITE =
     "\n" ++
     "Usage:\n" ++
     " - Overwrites the existing file if one exists at the path. If the file exists, you MUST Read it first in the same conversation; the write will be rejected otherwise.\n" ++
-    " - Prefer Edit/MultiEdit for modifying existing files -- it sends only the diff. Use Write only for new files or true full rewrites.\n" ++
+    // bench-r8 (r2): "Edit/MultiEdit" named a tool this round demoted to
+    // deferred, so half the steer pointed at a schema the turn does not
+    // carry. `Edit` does the same job one hunk at a time.
+    " - Prefer Edit for modifying existing files -- it sends only the diff. Use Write only for new files or true full rewrites.\n" ++
     " - NEVER create documentation files (*.md, README*) unless the user explicitly asks.\n" ++
     " - Only use emojis if the user explicitly requests them.";
 
