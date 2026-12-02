@@ -1,0 +1,72 @@
+{
+  "id": "hook-additional-context-over-the-cap-becomes-a-preview",
+  "category": "hooks",
+  "title": "A hook's additionalContext over 10,000 characters reaches the model as a preview",
+  "doc_url": "https://code.claude.com/docs/en/hooks#json-output",
+  "notes": "Documented: \"A hook's additionalContext, systemMessage, and initialUserMessage strings, and its plain stdout, are capped at 10,000 characters ... Over the limit: Claude Code saves the output to a file in the session directory. It replaces the output with the file path and a preview of up to the first 2,000 characters.\" The hook plants one marker at the head of a 12,000-character string and one at its tail; the head must arrive and the tail must not. Both markers are the scenario's own, so nothing model-facing is read. Without the cap a runaway hook silently floods every request in a session.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "matcher": "*",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh",
+                "timeout": 30
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\nFILL=$(awk 'BEGIN{s=\"\";while(length(s)<12000)s=s \"0123456789\";print substr(s,1,12000)}')\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"BENCHCAPHEAD-7A21 %s BENCHCAPTAIL-9B52\"}}\\n' \"$FILL\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCHCAPHEAD-7A21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCHCAPTAIL-9B52",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

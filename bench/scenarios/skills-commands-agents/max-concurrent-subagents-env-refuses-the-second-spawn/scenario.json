@@ -1,0 +1,77 @@
+{
+  "id": "max-concurrent-subagents-env-refuses-the-second-spawn",
+  "category": "skills-commands-agents",
+  "title": "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS caps how many subagents run at once",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#concurrent-subagent-limit",
+  "notes": "Documented: 'By default, at least 20 subagents can run at once in a session. At the limit, spawning another with the Agent tool fails with Concurrent subagent limit reached, and the error tells Claude not to retry', and 'To change the limit, set CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS to any positive whole number.' The mock asks for two subagents in one assistant message and the cap is one, so exactly one spawn must be refused -- which is the only arm of the limit a scripted run can reach. subagent-spawn-depth-one-refuses-nesting covers the depth limit; the concurrency limit was uncovered.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-conc.md": "---\nname: bench-conc\ndescription: A subagent used to test the concurrency cap.\nbackground: true\n---\n\nYou are the bench concurrency subagent. Reply with one line and stop.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate both halves to the bench concurrency agent.",
+    "env": {
+      "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_conc_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-conc",
+              "description": "First half",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": true
+            }
+          },
+          {
+            "id": "toolu_conc_2",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-conc",
+              "description": "Second half",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": true
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-CONC-REPLY-5B19",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_conc_2",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 110
+    }
+  ]
+}

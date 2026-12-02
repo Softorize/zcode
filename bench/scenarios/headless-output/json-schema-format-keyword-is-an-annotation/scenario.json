@@ -1,0 +1,63 @@
+{
+  "id": "json-schema-format-keyword-is-an-annotation",
+  "category": "headless-output",
+  "title": "--json-schema accepts a format keyword without enforcing it",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented twice: 'Claude Code accepts schemas that use the format keyword, such as \"format\": \"email\", but treats format as an annotation and doesn't enforce it', and on the flag itself 'accepts the format keyword as an annotation without client-side validation'. The mock answers with a value that is not an email, so a CLI that validated the annotation would retry or fail and the field would be missing. The schema, the value and the assertion are all the scenario's own.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Report the contact address.",
+    "args": [
+      "--json-schema",
+      "{\"type\":\"object\",\"properties\":{\"email\":{\"type\":\"string\",\"format\":\"email\"}},\"required\":[\"email\"]}"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fmt_1",
+            "name": "StructuredOutput",
+            "input": {
+              "email": "bench-not-an-email-9C4D"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.structured_output.email",
+      "equals": "bench-not-an-email-9C4D"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

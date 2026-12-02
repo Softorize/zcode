@@ -1,0 +1,55 @@
+{
+  "id": "skill-injected-command-output-reaches-the-request",
+  "category": "skills-commands-agents",
+  "title": "A skill's injected !`command` runs and its output reaches the model",
+  "doc_url": "https://code.claude.com/docs/en/skills#inject-dynamic-context",
+  "notes": "Documented: 'The !`<command>` syntax runs shell commands before the skill content is sent to Claude. The command output replaces the placeholder, so Claude receives actual data, not the command itself.' The command reads a fixture file whose contents are a different string from the command line itself, so the marker can only arrive if the command actually ran -- a CLI that passed the placeholder through verbatim sends the file path, not the value, and fails.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-inject/SKILL.md": "---\nname: bench-inject\ndescription: Show the injected bench value. Use when the user asks for the injected bench value.\nallowed-tools: Bash(cat *)\n---\n\nThe injected value is !`cat {WORKDIR}/injected.txt`. Reply with one short line.\n",
+      "injected.txt": "INJECTED-VALUE-3B81\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-inject"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Value read.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "INJECTED-VALUE-3B81",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

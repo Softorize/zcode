@@ -1,0 +1,81 @@
+{
+  "id": "userpromptexpansion-hook-fires-for-a-slash-command",
+  "category": "hooks",
+  "title": "UserPromptExpansion fires when a typed command expands, with its name in the payload",
+  "doc_url": "https://code.claude.com/docs/en/hooks#userpromptexpansion",
+  "notes": "Documented: 'UserPromptExpansion | Runs when a user-typed command expands into a prompt before reaching Claude ... Leave the matcher empty to fire on every prompt-type command', and the input carries expansion_type ('slash_command' for skill and custom commands), command_name and command_args. The docs state this is the path PreToolUse does not cover, so a CLI with only PreToolUse hooks has no way to log or gate a directly typed command. The payload assertions read the documented field names and the scenario's own command name.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "UserPromptExpansion": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh",
+                "timeout": 30
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "{WORKDIR}/.claude/commands/bench-expand.md": "---\ndescription: Print the bench expansion brief\n---\n\nEXPANSION-BODY-4C7E is the brief. Reply with one short line.\n",
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/expansion.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-expand"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Brief acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "expansion.log",
+      "contains": "UserPromptExpansion"
+    },
+    {
+      "type": "file_contains",
+      "path": "expansion.log",
+      "value": "bench-expand"
+    },
+    {
+      "type": "file_contains",
+      "path": "expansion.log",
+      "value": "slash_command"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "EXPANSION-BODY-4C7E",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

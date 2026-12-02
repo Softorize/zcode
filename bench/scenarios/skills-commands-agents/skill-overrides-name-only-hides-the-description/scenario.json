@@ -1,0 +1,57 @@
+{
+  "id": "skill-overrides-name-only-hides-the-description",
+  "category": "skills-commands-agents",
+  "title": "A name-only skillOverrides entry lists the skill's name without its description",
+  "doc_url": "https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings",
+  "notes": "Documented: 'The skillOverrides setting controls skill visibility from your settings instead of the skill's own frontmatter ... \"name-only\" | Listed to Claude: Name only'. The docs give the reason: a skill checked into a shared repo whose SKILL.md you do not want to edit. Both strings are the scenario's own -- the skill's name must still arrive and the description must not -- so the assertion separates the two halves of the listing without reading anything model-facing.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "skillOverrides": {
+        "bench-ov-skill": "name-only"
+      }
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-ov-skill/SKILL.md": "---\nname: bench-ov-skill\ndescription: OVERRIDE-DESC-5C41 -- summarise the override notes. Use when the user asks about override notes.\n---\n\nOVERRIDE-BODY-9F13 is the body. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "bench-ov-skill",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "OVERRIDE-DESC-5C41",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -387,6 +387,24 @@ def check_json_path_exists(outcome, spec):
     return None
 
 
+def check_json_path_absent(outcome, spec):
+    """The negation of json_path_exists: the path must NOT be in stdout's JSON.
+
+    It exists for the documented "the field is simply not there" shapes of the
+    result envelope -- a run that ends with no structured output, for instance --
+    where a script is told to check for the key before reading it.  stdout must
+    still parse as JSON, so a crashed run cannot pass this vacuously.
+    """
+    try:
+        value = _stdout_value(outcome, spec)
+    except ValueError as err:
+        return Failure(_label(spec), "stdout to be JSON", str(err))
+    except KeyError:
+        return None
+    return Failure(_label(spec), "path %s to be absent" % spec["path"],
+                   "it is present (%r)" % (value,))
+
+
 JSON_TYPES = {
     "object": dict,
     "array": list,
@@ -974,6 +992,7 @@ CHECKS = {
     "stderr_not_contains": check_stderr_not_contains,
     "json_path": check_json_path,
     "json_path_exists": check_json_path_exists,
+    "json_path_absent": check_json_path_absent,
     "json_path_type": check_json_path_type,
     "file_exists": check_file_exists,
     "file_not_exists": check_file_not_exists,

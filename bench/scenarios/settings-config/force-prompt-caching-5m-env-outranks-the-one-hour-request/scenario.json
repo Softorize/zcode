@@ -1,0 +1,55 @@
+{
+  "id": "force-prompt-caching-5m-env-outranks-the-one-hour-request",
+  "category": "settings-config",
+  "title": "FORCE_PROMPT_CACHING_5M overrides a one-hour cache the settings asked for",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'FORCE_PROMPT_CACHING_5M | Set to 1 to force the 5-minute prompt cache TTL even when 1-hour TTL would otherwise apply. Overrides CLAUDE_CODE_PROMPT_CACHE_TTL, CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL, ENABLE_PROMPT_CACHING_1H, and the promptCacheTtl and subagentPromptCacheTtl settings.' The scenario sets the losing side as well, so it pins the precedence rather than the default: a CLI that reads only one of the two knobs sends 1h and fails. The one-hour write is billed at a higher rate, which is why an operator reaches for this switch. CALIBRATION: the five-minute lifetime is the API default, so it is expressed by sending no ttl field at all rather than ttl \"5m\" -- which is what the absent assertion reads. The sibling scenarios show the same breakpoints DO carry ttl \"1h\" when the losing knob wins, so this is not a vacuous check.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "promptCacheTtl": "1h"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "FORCE_PROMPT_CACHING_5M": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_cache_control",
+      "where": "system",
+      "min": 1,
+      "request_index": 0
+    },
+    {
+      "type": "request_cache_ttl",
+      "where": "system",
+      "absent": true,
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

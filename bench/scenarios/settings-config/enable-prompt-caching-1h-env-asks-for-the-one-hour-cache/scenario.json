@@ -1,0 +1,52 @@
+{
+  "id": "enable-prompt-caching-1h-env-asks-for-the-one-hour-cache",
+  "category": "settings-config",
+  "title": "ENABLE_PROMPT_CACHING_1H puts the one-hour lifetime on the request's breakpoints",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'ENABLE_PROMPT_CACHING_1H | Set to 1 to request a 1-hour prompt cache TTL instead of the default 5 minutes. Intended for API key, Amazon Bedrock ... users.' This is the variable an API-key fleet sets, and it sits below CLAUDE_CODE_PROMPT_CACHE_TTL in the documented precedence list, so it is a separate reader from the setting and the per-conversation variable the suite already covers.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "ENABLE_PROMPT_CACHING_1H": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_cache_control",
+      "where": "system",
+      "min": 1,
+      "request_index": 0
+    },
+    {
+      "type": "request_cache_ttl",
+      "where": "system",
+      "equals": "1h",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}
