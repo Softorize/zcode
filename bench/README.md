@@ -84,7 +84,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 342 / 344 = 99%** (zcode 0.12.83, reference `claude` 2.1.333).
+**Current score: 369 / 369 = 100%** (zcode 0.12.84, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -283,6 +283,28 @@ tool filter: a project `.mcp.json` server was spawned under
 `--restricted --print`, and `bypassPermissions` was refused only at startup
 while four in-session routes still switched into it. See the 0.12.82 section of
 `CHANGELOG.md`.
+
+A seventh completeness pass then added 24 more scenarios, all of which the
+reference passes, taking the suite to 368 and the score to 351/368. Round 8
+closed all 17 remaining failures across five lanes and added a 369th scenario
+(`skill-overrides-hidden-skill-refuses-a-model-invoked-run`, pinning the gate on
+the door a real `Skill` call actually goes through), reaching
+**369/369 = 100%**. The ratchet went from 351 to 369 ids and nothing was
+removed. A sixth lane carried no scripted scenario: it took the advertised tool
+set from 31.0 KB over 27 tools to 21.6 KB over 19, which is ~2.3k prefill tokens
+off every request and is measured against kept request bodies rather than by a
+scenario.
+
+One finding outlived its lane, and it is a property of the *harness* worth
+recording here: the three `bash-tool` scenarios that turn on a command
+outliving the tool call that started it are nondeterministic on a two-core
+ubuntu-latest runner. Two runs of the same commit scored 340/344 and 339/344
+with different members of the trio failing. Only a command *moved* to the
+background at its timeout is awaited before a headless run exits; a
+`run_in_background: true` task is spawned detached and nothing waits for it, so
+"a `-p` run stays open after its result until that command exits" is a race on
+that half. The scenarios are right and the gap is zcode's. See the 0.12.84
+section of `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,

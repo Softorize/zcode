@@ -4,6 +4,366 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 8 (0.12.84)
+
+Round 8 of the parity loop, six lanes. A seventh completeness pass had taken the
+scripted suite to 368 scenarios and the score to 351/368; this round closes all
+17 remaining gaps -- across worktrees and the filesystem boundary, skills,
+hooks, startup and a plugin's components on disk -- and adds a 369th scenario,
+reaching **369/369 = 100%**. A sixth lane carried no scripted scenario of its
+own: it cut the weight of the tool set every request advertises. The ratchet in
+`bench/baseline.json` went from 351 to 369 ids and nothing was removed. Every
+item below is a zcode behaviour change unless its bullet names a benchmark, CI
+or documentation file.
+
+One finding outlived its lane and is not fixed here, because this machine is
+macOS and the only Linux evidence is CI. The three `bash-tool` scenarios that
+turn on a command outliving the tool call that started it
+(`bash-background-does-not-block`,
+`bash-background-output-readable-while-running`,
+`bash-timeout-moves-command-to-background`) are nondeterministic on a
+two-core ubuntu-latest runner: two runs of the *same* commit scored 340/344 and
+339/344 with different members of that trio failing. Bash itself is healthy
+there -- `bash-echo-roundtrip` passes and the round-7 `bwrap` mount-order and
+`--die-with-parent` fixes hold. The root cause is that only a command *moved*
+to the background at its timeout is awaited before a headless run exits
+(`session_mgmt.awaitMovedBackgroundCommands`, which reads
+`streaming_child.detachedCount()`); a `run_in_background: true` task is spawned
+through `task.spawnDetachedScript`'s `nohup ... &` and nothing waits for it, so
+the documented "a `-p` run stays open after its result until that command
+exits" holds for one of the two ways a command gets backgrounded and is a race
+for the other. It wants its own lane, with the wait and a scenario that fails
+without it.
+
+#### `--worktree`, the WorktreeCreate hook and the filesystem boundary
+
+- `--worktree` now goes through the documented `WorktreeCreate` hook: the event
+  fires first with the worktree `name` in its payload, the last non-empty line
+  of the hook's stdout (ANSI escapes stripped) becomes the session's working
+  directory, and `git worktree add` runs only when no hook is configured.
+  Previously the hook was never fired at the launch path at all, so a
+  `WorktreeCreate` hook could not replace the default git logic and
+  `--worktree` failed outright in a repository with no commit.
+- A `WorktreeCreate` hook that fails, prints no path, or names a path that is
+  not a usable separate checkout now fails the run (exit 1) instead of silently
+  starting the session in the main checkout. Refused: a non-zero exit or
+  timeout, an empty stdout, a path that is not a directory, an absolute path
+  containing `.` or `..` segments, a path git still resolves to a working tree
+  other than itself, a path that contains the launch checkout, and a path
+  reached through a symlink below the repository root.
+- `--worktree <name>` (the documented space-separated spelling) is now parsed.
+  Only `--worktree=<name>` was, so the name was dropped, a slug was
+  auto-generated, and the name was left behind to be read as a prompt word.
+- A session started with `--worktree` (and not `--tmux`) now refuses an `Edit`,
+  `Write`, `MultiEdit` or `NotebookEdit` that targets a path in the main
+  checkout, as an `is_error` tool result rather than a permission prompt. The
+  refusal names the worktree and the checkout, applies to every subagent the
+  session spawns, and is not switched off by `bypassPermissions`/yolo or by
+  `danger-full-access`.
+- A BARE `Write`, `Edit`, `MultiEdit` or `NotebookEdit` allow rule now
+  pre-approves paths outside the working directories, as `permissions`
+  documents ("write the bare name of each tool you want"). The `Tool(*)`
+  spelling still pre-approves the tool only inside them, the path-safety floor
+  and deny/ask rules are unaffected, and
+  `permissions.blockWritesOutsideWorkingDirectories` takes the grant back in
+  every permission mode. Previously the workspace-containment gate refused
+  outside paths before any permission rule was consulted, so neither spelling
+  could reach outside.
+- src/cli/worktree_launch.zig: new `pub fn nameIsSafe` + `worktree_name_max`
+  (128) and a new `WorktreeError.InvalidWorktreeName`. A worktree name must be
+  a relative path strictly below `<repo>/.zcode-worktrees/`: non-empty, <=128
+  bytes, no leading `-`, no absolute path, no trailing or doubled `/`, no
+  `.`-leading component (covers `.`, `..`, `a/../../b`), no whitespace/control
+  bytes/backslash. `/` stays legal between components so `feature/login` still
+  works. Enforced as the floor in `resolveWorktreePath` (before the
+  `std.fs.path.join`) and in `createWorktree` (before the WorktreeCreate hook,
+  since the name is in the hook payload).
+- src/cli/args.zig: `worktreeNameArg` now gates on
+  `worktree_launch.nameIsSafe` instead of just a leading `-`, so a
+  prompt-shaped or traversal-shaped token after a bare `--worktree` stays a
+  positional and becomes the prompt (the documented name is optional, so that
+  is not an error). `--worktree=<name>` validates the value and reports a
+  targeted usage error via the new `reportWorktreeNameError` (exit 2) rather
+  than silently auto-generating.
+- src/main.zig: handles `error.InvalidWorktreeName` from `createWorktree` with
+  its own message and exit 2.
+- src/core/permission_rules.zig: new
+  `pub const RuleOrigin = enum { settings_file, cli_flag, per_turn_frontmatter }`
+  threaded through `addSettingsRule`; `Rule.bare_name` replaced by
+  `Rule.widens_outside_workspace` (bare spelling AND settings-file origin); the
+  two trailing bools of `addRuleFlagged` replaced by a named `RuleFlags`;
+  `hasBareAllow` renamed `widensToolOutsideWorkspace`; new
+  `pub fn addSettingsFileRuleString`. `loadSourceRules` passes
+  `.settings_file`, `loadFromCliToolFlags` passes `.cli_flag`,
+  `addEphemeralRuleString` passes `.per_turn_frontmatter`, `addRuleString`
+  defaults to `.cli_flag`.
+- src/agent_tools.zig: `bareAllowRuleWidensTool` calls the renamed
+  `widensToolOutsideWorkspace`; its doc comment records that only a settings
+  `permissions.allow` entry carries the grant. `core/sandbox.zig` is unchanged
+  -- only the caller's predicate narrowed.
+- src/core/path_safety.zig: `dangerous_files` completed for the shell
+  startup/shutdown family (`.bash_login`, `.bash_logout`, `.zlogin`,
+  `.zlogout`). New `dangerous_abs_prefixes` and `dangerous_abs_files`, matched
+  only when the path is absolute: `/bin/`, `/sbin/`, `/usr/bin/`,
+  `/usr/sbin/`, `/usr/local/bin/`, `/usr/local/sbin/`,
+  `/opt/homebrew/{bin,sbin}/`, `/etc/profile.d/`, `/etc/paths.d/`,
+  `/etc/pam.d/`, `/etc/sudoers.d/`, plus `/etc/profile`, `/etc/paths`,
+  `/etc/bashrc`, `/etc/bash.bashrc`, `/etc/zshrc`, `/etc/zshenv`,
+  `/etc/zprofile`, `/etc/environment`, `/etc/sudoers`. `check` tries these
+  before the segment walk. Anchored at `/` on purpose so
+  `debian/tmp/usr/local/bin/app` and `pkg/etc/profile.d/app.sh` stay editable.
+- docs/guides/permissions-and-sandbox.md: two new sections -- "Letting a file
+  tool out of the working directories" (the settings-only bare-name grant, the
+  three surfaces that deliberately do not carry it, and
+  `blockWritesOutsideWorkingDirectories` taking it back) and "Always-refused
+  paths" (the path-safety floor, which was entirely undocumented).
+
+#### Skills: the listing, inline shell execution and frontmatter
+
+- Added: `skillListingMaxDescChars` settings.json key -- caps how many
+  characters of each skill's `description`/`when_to_use` text the per-turn
+  skill listing shows. Longer text is cut at the cap; the skill is never
+  dropped and its name is always listed. Unset keeps the previous per-entry
+  default, so an unconfigured listing is unchanged.
+- Added: `skillOverrides` settings.json key -- set a skill's visibility from
+  settings instead of editing its SKILL.md. All four documented states work:
+  `on`, `name-only` (listed to Claude by name, without its description),
+  `user-invocable-only` (hidden from Claude, still in the `/` menu) and `off`
+  (hidden from both; invoking it by name reports the override instead of
+  "unknown command"). Plugin skills are unaffected, and entries match skill
+  names, not aliases.
+- Added: `disableSkillShellExecution` settings.json key -- turns off inline
+  shell execution for ``!`...`` `` in skills and custom commands from user,
+  project, plugin and additional-directory sources. Each command is replaced
+  with `[shell command execution disabled by policy]` and never spawned. It is
+  the outermost gate, so nothing a repository file, a command's own
+  `allowed-tools` or a hook says can re-enable it.
+- Fixed: a skill's frontmatter `disallowed-tools` is now enforced when YOU
+  invoke the skill with `/<name>`, not only when the model invokes it through
+  the Skill tool. The restriction is installed for the invoking turn and
+  cleared afterwards, in both the interactive REPL and `--print`/headless runs.
+  `allowed-tools` still only grants and never restricts, as documented.
+- Defect 1 (`/skill <name> <args>` bypassed both gates): extracted
+  `slash_expansion.resolveSkill` (the skill half of `resolve`) and added
+  `repl_commands.resolveSkillByName`; the `/skill` arm now resolves through the
+  same code as `/name`, so it gets the `skillOverrides` gate, the
+  user-invocable gate and the skill's `disallowed-tools`. It stays skill-only
+  (a `/skill deploy` must not expand a command called `deploy`) and still
+  raises `error.SkillNotFound` for an unknown name. The `allowed-tools` grant
+  is deliberately NOT added there (that arm never auto-approved a tool).
+- Defect 2 (a user turn's restriction was liftable mid-turn): `AgentRuntime`
+  gained a second, turn-scoped slot (`turn_skill_restriction`) that
+  `setActiveSkillRestriction` cannot reach, with `setTurnSkillRestriction` /
+  `restoreTurnSkillRestriction` (the mark saves and restores the previous
+  occupant instead of blanking the slot). `blockedBySkillRestriction` consults
+  both layers, so denials compose and neither layer widens the other; the
+  user's layer is consulted first so a refusal names the skill the user
+  invoked. The turn setter propagates an allocation failure instead of leaving
+  the pool open. Both front ends (`repl_commands` dispatch,
+  `sdk/headless.runTurn`) use the new pair via one shared
+  `installTurnSkillRestriction` helper.
+- Defect 3 (`skillOverrides` not enforced on the model-invoked run):
+  `tryExecuteSkillRun` now refuses when
+  `!spec.listing_visibility.listedToModel()`, in the same trace shape as the
+  disable-model-invocation check and ahead of it.
+- Defect 3b, found while pinning 3 black-box and NOT in the review:
+  `tryExecuteSkillRun` is not the path a real `Skill` call takes. It requires
+  `{"action":"run"}`, while the advertised contract (`tool_schemas.zig`) is
+  `{skill:"<name>"}` with no action, which `tool_dispatch.handleSkill` routes
+  to `tools/misc.skillAction` instead. The new bench scenario failed with the
+  body still in request 1 until the gate reached that path. `skillAction` is
+  the model's only door to a skill, so both audience gates now sit there --
+  `skillOverrides` and disable-model-invocation, which that path had been
+  bypassing all along -- for `action=run` and `action=read` alike, with
+  `tools/tool_error.marker` so the refusal is an error `tool_result`.
+- Test seam: `skill_settings.loadOverrides` returned the empty table in test
+  builds (so a developer's real `~/.claude/settings.json` cannot hide a skill
+  from a test), which made every override state untestable above the pure
+  layer. It now reads a borrowed `test_entries` list -- still empty by default
+  -- copied into the owned table the caller frees.
+- Benchmark: new scenario
+  `skill-overrides-hidden-skill-refuses-a-model-invoked-run`, calibrated
+  against the installed reference before being added; a second skill is left
+  fully visible so the `Skill` tool is advertised either way, and the proof is
+  the refused `tool_result` plus the body never reaching the model. Added to
+  `bench/reference_status.json` (369 entries).
+
+#### Hook events that never fired, and the token a StopFailure reports
+
+- `MessageDisplay` now actually fires -- once per completed assistant message,
+  with the documented `index: 0`, `final: true` and the whole message text in
+  `delta`. The event had an enum entry and a name but no call site, so a
+  configured hook was parsed, matched and never run.
+- `StopFailure`'s `error` reports the documented fixed-list token (a 429 is
+  `rate_limit`, a 529 is `server_error`) instead of zcode's internal error
+  name, so a matcher or a hook branching on `error` can match it. The
+  human-readable text stays in `error_details`.
+- A `StopFailure` for a failure raised before any request went out (missing
+  key, model not on the allowlist, blocked base URL) no longer inherits a stale
+  HTTP status from an earlier turn, which could report a config mistake as
+  `rate_limit`.
+- A `TaskCreated` hook blocking with exit 2 now returns its stderr to the model
+  as the `TaskCreate` tool's *error*, not as an ordinary success string that
+  read like a task had been created.
+- src/core/hook_event.zig: added `HttpStatusEvidence { attempt, request }` and
+  changed `stopFailureErrorFor(err, status)` to take it instead of a single
+  bare `u16`, so the two same-typed status stashes can no longer be confused at
+  a call site. `error.HttpStatusCode` and `error.HttpTransport` now map from
+  `status.attempt` (per transport attempt, 0 = no HTTP response) instead of the
+  turn-scoped latch; `error.CircuitBreakerOpen` keeps `status.request`, since
+  the breaker refuses above `beginAttempt()` and has no attempt of its own.
+  The ineffective `error.ConnectionRefused` probe was replaced with a real
+  regression test using `error.HttpTransport` plus a stale 429/401/402/500 turn
+  latch, plus the inverse direction (a genuinely throttled attempt still reads
+  `rate_limit`) and the `CircuitBreakerOpen` exception; the existing status
+  tests were converted to the new struct via an `answered(status)` helper that
+  mirrors production, where a real >= 400 sets both stashes in the same breath.
+- src/agent_runtime.zig: added `stopFailureStatusEvidence()` -- one documented
+  place that reads both `providers/common` stashes -- and routed the
+  `StopFailure` fire site through it instead of a bare
+  `common.lastErrorStatus()`, with a wiring regression test that drives the
+  real `providers/common` globals (`setLastErrorStatusForTest(429)` +
+  `setLastAttemptErrorStatusForTest(0)`), because the mapper was always correct
+  and only the caller was wrong -- a pure struct-literal test cannot catch
+  that.
+- docs/guides/hooks.md: documented that the token describes the failure that
+  actually ended the turn, so a turn whose first round was throttled and whose
+  last round died in the socket reads `unknown`, not the earlier round's
+  `rate_limit`.
+
+#### Startup: piped stdin, the instruction-file either/or, and thinking
+
+- A headless run no longer hangs forever when stdin is an inherited open pipe
+  nobody writes to (a CI runner, a supervisor, another agent). Readiness is now
+  checked before the piped-stdin read, `cat build-error.txt | zcode -p '...'`
+  still merges, and a skipped read says so on stderr.
+- With both a CLAUDE.md and an AGENTS.md in or above the working directory,
+  only the CLAUDE.md files load, as documented. An AGENTS.md still loads on its
+  own when there is no CLAUDE.md, and an explicit `@AGENTS.md` import still
+  works.
+- Implement the documented instruction-files option
+  (`pluginConfigs["cc-plugin-agents-md@builtin"].options.instructionFiles`):
+  `claude-md` loads the CLAUDE.md files only, `claude-md-and-agents-md` loads
+  both. Read from user, `--settings` and managed settings; a repository cannot
+  set it.
+- settings.json `alwaysThinkingEnabled: false` now reaches the wire as
+  `thinking.type: "disabled"` with no budget, for main-loop turns, subagent
+  turns and the compaction summary. `CLAUDE_CODE_DISABLE_THINKING` still omits
+  the parameter entirely and still outranks the setting.
+- src/cli/args.zig: replaced `stdin_first_byte_grace_ms` (250) and
+  `stdin_next_chunk_idle_ms` (2000) with `StdinWait`, `stdin_quiet_wait_ms`
+  (2s, quietness threshold only), `stdin_wait_default_ms` (10 min) and
+  `parseStdinWait`/`stdinWaitBudget` reading `ZCODE_STDIN_WAIT_MS`; added
+  `awaitStdinReadable(file, budget, announce) -> StdinReadiness` (two polls,
+  the second carrying the rest of the budget, or -1 for forever, with the
+  negative/overflow clamps `poll(2)` needs); extracted
+  `drainPipedStdin(allocator, file, budget, announce) -> PipedStdin{bytes, end}`
+  with `End = eof | nothing_piped | went_idle | capped | read_failed`, so both
+  input-loss paths are testable against a real pipe.
+  `mergePipedStdinIntoPrompt` now delegates to `drainPipedStdin`; mid-stream
+  abandonment and the byte cap each print a stderr diagnostic naming the bytes
+  kept; EOF is read from `error.EndOfStream` rather than a 0-byte read, so a
+  complete input and a failed read are no longer both a bare `break`. 5 new
+  regression tests, two driven by a real `/bin/sh` slow producer.
+- src/core/env_registry.zig: registered `ZCODE_STDIN_WAIT_MS` in `entries` and
+  in the registry-completeness test list.
+
+#### A plugin's components on disk
+
+- A plugin's `commands/` directory is now scanned, so a command file it ships
+  is invocable as `/<plugin>:<command>`. A subdirectory adds a segment, so
+  `commands/db/migrate.md` in a plugin named `my-plugin` is
+  `/my-plugin:db:migrate`, and the command's body reaches the model. The
+  namespace comes from the manifest `name`, not the plugin's folder.
+  Previously only the manifest's inline `commands` array was read, and that
+  array carries no body, so a plugin could not contribute a working slash
+  command at all.
+- A plugin's `hooks/hooks.json` is now read and its hooks run. The file is
+  dispatched through the settings.json hook engine, as the docs specify ("in
+  the same shape as the `hooks` object in `settings.json` [...] lets you copy
+  an existing settings hook in unchanged"), so a plugin hook gets the JSON
+  event payload on stdin, the `matcher`/`if` grammar, the shell form and the
+  full stdout contract. Hooks in `hooks/hooks.json` and in the manifest `hooks`
+  key both load.
+- `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}` are substituted in a
+  plugin hook's `command` and in each element of its exec-form `args`, and both
+  variables are exported into the hook's environment on the synchronous and the
+  backgrounded spawn alike. Without the substitution the documented
+  `"${CLAUDE_PLUGIN_ROOT}/scripts/format.sh"` command could not be resolved at
+  all.
+- A disabled plugin now contributes neither slash commands nor
+  `hooks/hooks.json` hooks, and for a workspace-installed plugin the workspace
+  trust status still decides, so repo-supplied plugin content cannot run
+  untrusted. `--bare` and `--safe-mode` continue to switch off a flag-loaded
+  plugin's `hooks/hooks.json` (the gate that sentence rests on previously
+  guarded a file nothing read), while a plugin's `commands/` keeps loading
+  under `--bare`, matching how its `skills/` already behaves.
+- src/core/plugin_settings.zig: `effectiveEnabled` now treats `trust_default`
+  as a ceiling for a `.workspace`-scope plugin (new
+  `workspaceTrustIsACeiling`), so a repo-committed `enabledPlugins` entry in
+  `.zcode/plugin_settings.json` or a project/local settings.json can only
+  disable such a plugin, never grant it; the module header documents the
+  exception. src/core/plugins.zig records at the `parseManifestFile` call site
+  that `enabled` is the sole gate on every executable plugin contribution and
+  points at the ceiling.
+- src/core/hooks.zig: two regression tests driving a real `pre_tool_use` event
+  through `hooks.run` for both executable surfaces (`hooks/hooks.json` granted
+  via the private file; a manifest `hooks` matcher granted via the
+  settings.json bridge), each with a `trust.allow` positive control so the
+  negative assertion is not vacuous; new `writeWorkspacePluginHooksFile`
+  helper.
+- src/core/plugin_mcp.zig: three tests that used `setEnabled(.workspace, true)`
+  on an untrusted workspace plugin now install at user scope with `HOME` pinned
+  via a new `installUserPlugin` helper, which also removes their dependence on
+  the developer's real trust store. src/core/test_helpers.zig: new shared
+  `HomeOverride` (pins `HOME`, clears `XDG_CONFIG_HOME`, pins `zcode_home`)
+  instead of a fourth hand-rolled copy.
+- src/session_cmds.zig: `cmdPluginsEnable` reads the state back and names the
+  reason (untrusted workspace ceiling, or a dependency demotion) instead of
+  printing success for a write that changed nothing.
+
+#### The weight of the advertised tool set
+
+- Cut the per-turn advertised tool schemas from 31.0 KB over 27 tools to
+  21.6 KB over 19, recovering ~2.3k prefill tokens on every request.
+  `EnterPlanMode`, `MultiEdit` and the five git tools are now deferred -- still
+  listed in the deferred-tool advisory and still loadable via `ToolSearch`, so
+  nothing is lost but the bytes.
+- Trimmed the prose from the heaviest advertised descriptions and schemas
+  (`Agent`, `Grep`, `ExitPlanMode`, `TaskCreate`, `WebFetch`, `Skill`) without
+  dropping a single field, and added a budget test that holds the advertised
+  set under 24 KB.
+- `Bash` now tells the model that a backgrounded command's output goes to the
+  `[background_output=<path>]` file and that `Read` is how to check on it. It
+  used to point at `Monitor`, a deferred tool, so backgrounding anything cost
+  an extra `ToolSearch` round-trip.
+- The `Bash` usage hint no longer calls `run_in_background` a millisecond
+  duration; it is a boolean.
+- Plan mode and review mode now advertise `ToolSearch`, so a planning turn can
+  reach the deferred half of the tool set at all.
+- src/tools/tool_schemas.zig: `AskUserQuestion` restored to
+  `ALWAYS_LOADED_TOOL_NAMES` and its description/json_schema trimmed
+  2476 -> 1701 B; `BENCH_R8_FLOOR`/`BENCH_R8_DEMOTED` updated; `ScheduleWakeup`
+  and `ListAgents` descriptions no longer spring a hidden `ToolSearch` hop for
+  `Monitor`/`SendMessage`; new `pub namesToolIdentifier` beside
+  `isDeferredTool`; new test "an advertised description may not steer the model
+  at a deferred tool".
+- src/core/prompt_helpers.zig: the always-sent "# Execution continuity" line no
+  longer steers at the deferred `MultiEdit`; new test "a prompt zcode always
+  sends may not tell the model to call a deferred tool" with the
+  `aroundDeferredAdvisory` splitter.
+- src/tools/tool_descriptions.zig: `FILE_WRITE` prefers `Edit` (not
+  `Edit`/`MultiEdit`); `SHELL`'s bullet no longer opens with the bare tool name
+  "Command".
+- src/agent_tools.zig: comments corrected -- only `EnterPlanMode` was demoted,
+  and a note on why `read_only_tool_names` membership cannot rescue a deferred
+  tool in plan mode.
+
+#### Release
+
+- build.zig.zon: version 0.12.83 -> 0.12.84; docs/man/zcode.1 version line
+  follows.
+
 ### Parity benchmark, round 7 (0.12.82)
 
 Round 7 of the parity loop, six lanes. A sixth completeness pass had taken the
