@@ -459,6 +459,21 @@ pub const Config = struct {
     /// to auto-deny any ask-tier decision instead of ever relaying it.
     /// Empty = flag absent, treated as "host".
     permission_prompts: []u8,
+    /// settings.json `permissions.denyInsteadOfPrompting`: "Set this to `true`
+    /// to keep a session running when nobody is there to answer a permission
+    /// prompt. Claude Code denies a tool call that would otherwise wait on a
+    /// prompt, and the turn continues."
+    ///
+    /// The session-wide sibling of `--permission-prompts none` (which the
+    /// docs name as the single-run way to get the same effect), so the two
+    /// share one reader: `Config.noApprovalSurface`. Scope is user/managed
+    /// plus `--settings` only -- a repository cannot set it -- which
+    /// `config_parse.applySettingsJsonBridge` enforces.
+    ///
+    /// Strictly one-way: `true` turns a would-be prompt into a recorded
+    /// denial, and `false` is "the same as unset" and can never make a call
+    /// that would otherwise be denied reachable.
+    deny_instead_of_prompting: bool,
     /// `--allow-dangerously-skip-permissions`: distinct from
     /// `--dangerously-skip-permissions` (which zcode maps directly onto
     /// `-y/--yolo`, already fully wired). This one only *permits* bypass to
@@ -694,6 +709,7 @@ pub const Config = struct {
             .no_session_persistence = false,
             .await_initialize = false,
             .permission_prompts = try allocator.dupe(u8, ""),
+            .deny_instead_of_prompting = false,
             .allow_dangerously_skip_permissions = false,
             .verbose = false,
             .disable_slash_commands = false,
@@ -837,6 +853,29 @@ pub const Config = struct {
             if (std.mem.eql(u8, pair.name, name)) return pair.value;
         }
         return null;
+    }
+
+    /// Does this session have anywhere to send a permission prompt?
+    ///
+    /// False means "a call that would prompt is denied instead", which the
+    /// public docs describe in two places with one behaviour:
+    ///
+    ///   * `--permission-prompts none` (headless, "Turn off permission
+    ///     prompts in unattended runs"): "your run doesn't consult the host
+    ///     or wait on it. Anything that would prompt is denied unless a
+    ///     `PermissionRequest` hook allows it";
+    ///   * `permissions.denyInsteadOfPrompting` (settings-reference): the
+    ///     same refusal, for every session kind rather than one `-p` run,
+    ///     and explicitly including the permission HOSTS -- "Claude Code
+    ///     doesn't ask your `canUseTool` callback or
+    ///     `--permission-prompt-tool`."
+    ///
+    /// Both are OR-ed here so there is exactly one predicate the approval
+    /// gate consults, and so neither can ever widen what the other refused:
+    /// this answers "no approver" or "the configured approver", never "allow".
+    pub fn noApprovalSurface(self: *const Config) bool {
+        if (self.deny_instead_of_prompting) return true;
+        return std.mem.eql(u8, self.permission_prompts, "none");
     }
 
     pub fn validate(self: *const Config) !void {
@@ -1378,6 +1417,41 @@ test "validate rejects an approval_mode that is neither a zcode mode nor a refer
     allocator.free(cfg.approval_mode);
     cfg.approval_mode = try allocator.dupe(u8, "not-a-real-mode");
     try testing.expectError(error.InvalidApprovalMode, cfg.validate());
+}
+
+test "bench-r7: noApprovalSurface is true for either documented switch and one-way in both" {
+    const allocator = testing.allocator;
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // Nothing set: a prompt still has somewhere to go (the stdin gate, the
+    // SDK host relay, or `--permission-prompt-tool`).
+    try testing.expect(!cfg.deny_instead_of_prompting);
+    try testing.expect(!cfg.noApprovalSurface());
+
+    // `--permission-prompts host` is the documented default and the flag's
+    // other spelling; neither removes the approver.
+    try cfg.setOwnedString(allocator, &cfg.permission_prompts, "host");
+    try testing.expect(!cfg.noApprovalSurface());
+
+    // `--permission-prompts none`: one headless run with nobody to ask.
+    try cfg.setOwnedString(allocator, &cfg.permission_prompts, "none");
+    try testing.expect(cfg.noApprovalSurface());
+
+    // `permissions.denyInsteadOfPrompting`: the same refusal for every
+    // session kind. Crucially it cannot be UNDONE by the flag's permissive
+    // spellings -- "false: the same as unset", never "ask after all".
+    try cfg.setOwnedString(allocator, &cfg.permission_prompts, "host");
+    cfg.deny_instead_of_prompting = true;
+    try testing.expect(cfg.noApprovalSurface());
+    try cfg.setOwnedString(allocator, &cfg.permission_prompts, "");
+    try testing.expect(cfg.noApprovalSurface());
+
+    // And the key's own `false` is inert, not a grant: with the flag on,
+    // turning the key off leaves the run without an approver.
+    cfg.deny_instead_of_prompting = false;
+    try cfg.setOwnedString(allocator, &cfg.permission_prompts, "none");
+    try testing.expect(cfg.noApprovalSurface());
 }
 
 test "init sets empty defaults for the new CLI-flag-carrier fields" {
