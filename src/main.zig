@@ -3786,6 +3786,7 @@ comptime {
     _ = @import("tools/git.zig");
     _ = @import("tools/http.zig");
     _ = @import("tools/shell.zig");
+    _ = @import("tools/background_lifetime_test.zig");
     _ = @import("tools/extended.zig");
     _ = @import("tools/fuzz_tests.zig");
     _ = @import("tools/fs_extra.zig");

@@ -64,6 +64,7 @@ const args_json = @import("../core/args_json.zig");
 const skills_mod = @import("../core/skills.zig");
 const slash_expansion = @import("../core/slash_expansion.zig");
 const skill_types = @import("../core/skill_types.zig");
+const detached_commands = @import("../core/detached_commands.zig");
 
 const agent_runtime = @import("../agent_runtime.zig");
 const AgentRuntime = agent_runtime.AgentRuntime;
@@ -1905,6 +1906,19 @@ pub fn runOutput(
     if (format == .stream_json) event_log.installDenialListener();
     defer if (format == .stream_json) uninstallDenialListener();
 
+    // Documented: "a run in non-interactive mode with the `-p` flag stays
+    // open after its result until that command exits". Declared BEFORE the
+    // turn so it is the last thing this function does -- after the result
+    // line has been written, which is the "after its result" half -- and so
+    // it also covers a turn that fails.
+    //
+    // This is the SDK-shaped path, which serves every `--output-format` other
+    // than `text`. While the wait lived only in `session_mgmt.zig` it covered
+    // the legacy text path alone, so a plain `--print --output-format json`
+    // run told the model its command was "still running and this session
+    // stays open for it until it exits" and then exited immediately.
+    defer detached_commands.awaitBeforeExit();
+
     var outcome = try runTurn(rc, prompt, relay, if (log_deltas) event_log.reporter() else null);
     defer outcome.deinit(allocator);
     const result = &outcome.result;
@@ -2345,6 +2359,11 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
         /// Run the stream-json input loop: read NDJSON from `reader`, dispatch
         /// each line, and emit SDK output for each completed `user` turn.
         pub fn run(self: *Self) !void {
+            // The dispatch loop returns when stdin closes, which is this
+            // process on its way out -- so the same "stay open until a
+            // backgrounded command exits" contract applies here as to a
+            // one-shot run, once rather than per turn.
+            defer detached_commands.awaitBeforeExit();
             // headless-sdk-12: --await-initialize blocks on the first stdin
             // line, requiring it to be an `initialize` control_request,
             // BEFORE anything else (including the normal dispatch loop) runs.

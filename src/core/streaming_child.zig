@@ -30,8 +30,10 @@
 //! discarded -- it is usually the most useful part.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const rt = @import("zcode_runtime");
 const clock = @import("clock.zig");
+const std_io = @import("std_io.zig");
 
 pub const Stream = enum { stdout, stderr };
 
@@ -89,6 +91,19 @@ pub const Options = struct {
     /// A `cancel` always terminates, whatever this says: the user asked for
     /// the command to stop, which is the opposite of moving it along.
     timeout_action: TimeoutAction = .terminate,
+    /// A directory the child still needs that the CALLER would otherwise
+    /// delete the moment this call returns -- the sandbox scratch dir bound
+    /// in as the child's `TMPDIR`.
+    ///
+    /// When the child is moved to the background the reaper takes the
+    /// deletion over and `Result.cleanup_dir_adopted` says so, because
+    /// "deleted when the command has finished" and "deleted when the tool
+    /// call returns" are the same instant for every command EXCEPT one that
+    /// outlives its call -- and for that one the caller's `defer` pulled the
+    /// writable scratch space out from under a sandbox that was still
+    /// running. The path is copied, so the caller keeps ownership of its own
+    /// string either way.
+    detached_cleanup_dir: ?[]const u8 = null,
 };
 
 pub const Result = struct {
@@ -103,6 +118,10 @@ pub const Result = struct {
     /// in that case, and whatever the child does next is its own business
     /// until `awaitDetached` collects it.
     detached: bool = false,
+    /// True when `Options.detached_cleanup_dir` was handed to the reaper: the
+    /// caller must NOT delete that directory, because the command still
+    /// running inside it is using it.
+    cleanup_dir_adopted: bool = false,
 
     pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
         allocator.free(self.stdout);
@@ -188,6 +207,15 @@ pub const max_detached = 8;
 var detached_live: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 var detached_pgids: [max_detached]std.atomic.Value(i32) = @splat(std.atomic.Value(i32).init(0));
 
+/// Set while `terminateDetached` is taking the background commands down.
+///
+/// The ordinary reaper is parked in `wait` and is released by the SIGTERM
+/// itself. The fallback reaper is in a poll loop instead (`awaitChildGone`),
+/// and a child that ignores SIGTERM would keep it there until the ceiling ran
+/// out -- holding the thread and the slot past the only moment anything wants
+/// them back. This is how that hold is recoverable.
+var detached_shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
 /// Number of detached children still running. 0 means nothing is pending.
 pub fn detachedCount() u32 {
     return detached_live.load(.acquire);
@@ -228,9 +256,84 @@ pub fn killDetachedGroups() void {
 /// leave processes behind that the user has no handle on.
 pub fn terminateDetached() void {
     if (detachedCount() == 0) return;
+    // Raised before the signal and dropped after the wait, so a fallback
+    // reaper polling a child that will not die stops polling and gives its
+    // thread and slot back instead of sitting out the ceiling.
+    detached_shutdown.store(true, .release);
+    defer detached_shutdown.store(false, .release);
     killDetachedGroups();
     _ = awaitDetached(2 * std.time.ns_per_s);
 }
+
+/// What one read from a child's pipe actually said.
+///
+/// `std.Io.File.readStreaming` documents BOTH halves of this and the old code
+/// collapsed them: "May return fewer bytes than buffer space available,
+/// INCLUDING 0" and "End-of-stream is indicated by `error.EndOfStream`". So a
+/// `catch 0` followed by `if (n == 0) closed = true` was wrong twice over --
+/// it ended the stream on a legal short read that said nothing, and it ended
+/// the stream on a transient read FAILURE as if the child had closed its
+/// output. The second one is the dangerous half: in the reaper it stops
+/// draining a pipe that the child is still writing to, so a chatty command
+/// wedges on a full pipe buffer and "moved to the background" quietly becomes
+/// "frozen forever"; and it is indistinguishable, from the outside, from the
+/// command having finished.
+const ReadStep = union(enum) {
+    /// Bytes arrived.
+    data: usize,
+    /// Nothing to read right now, and the stream is still open: a legal
+    /// zero-byte read, or `EAGAIN` after `poll` said the fd was ready (which
+    /// a second reader, or a short-lived readiness, can produce).
+    idle,
+    /// `error.EndOfStream`: every writer closed this pipe.
+    ended,
+    /// The read failed. The stream cannot be drained any more, but that is
+    /// OUR problem and says nothing about whether the child is still running.
+    failed: []const u8,
+};
+
+fn readStep(file: std.Io.File, buf: []u8) ReadStep {
+    const n = file.readStreaming(rt.io, &.{buf}) catch |err| switch (err) {
+        error.EndOfStream => return .ended,
+        // Readiness that evaporated before the read. Not an end, and not a
+        // failure -- poll again.
+        error.WouldBlock => return .idle,
+        else => return .{ .failed = @errorName(err) },
+    };
+    if (n == 0) return .idle;
+    return .{ .data = n };
+}
+
+/// Why a reaper stopped accounting for a detached child. Anything other than
+/// `.reaped` means the kernel never confirmed the child had exited, which is
+/// the one way a command that is still running can be reported as finished --
+/// so none of them is silent (see `reportDetachedFinish`).
+const FinishReason = union(enum) {
+    /// `wait` reaped the child: it is genuinely gone.
+    reaped,
+    /// `wait` failed, and the non-blocking reap below finished the job it did
+    /// not: the child had exited (or was no longer ours to wait for).
+    wait_failed_process_gone: []const u8,
+    /// `wait` failed and the child outlived the liveness ceiling below. The
+    /// command may still be running; we stop claiming otherwise.
+    wait_failed_still_alive: []const u8,
+};
+
+/// How long a reaper keeps probing a child that `wait` would not reap before
+/// it gives the slot up anyway.
+///
+/// It bounds ONE case: `wait` failed and the child is genuinely still running.
+/// A child that has exited is reaped by the first probe (see `probeOwnChild`),
+/// so no part of this ceiling is ever spent on a finished command.
+///
+/// Long, and deliberately not shortened: the slot this holds is also the only
+/// handle `killDetachedGroups` has on the child, so releasing it early does
+/// not "recover" anything -- it orphans a running command AND stops the
+/// end-of-run wait accounting for it. The ordinary path has no bound at all
+/// here (it is parked in `wait` for as long as the child lives), and
+/// `detached_shutdown` cuts this short the moment the session tears the
+/// background commands down, which is what makes the hold recoverable.
+const orphan_probe_ceiling_ns: u64 = 10 * std.time.ns_per_min;
 
 const ReapCtx = struct {
     allocator: std.mem.Allocator,
@@ -238,13 +341,28 @@ const ReapCtx = struct {
     /// The child's pid, kept separately because `wait` clears `child.id` --
     /// so reading it back afterwards would never free the registry slot.
     pgid: std.posix.pid_t,
+    /// The scratch directory the detached child is still using, owned here
+    /// (see `Options.detached_cleanup_dir`) and removed once it is gone.
+    cleanup_dir: ?[]u8 = null,
 };
 
 fn reapDetached(ctx: *ReapCtx) void {
+    var read_failure: ?[]const u8 = null;
+    var finish: FinishReason = .reaped;
     defer {
         const allocator = ctx.allocator;
-        releaseDetachedSlot(ctx.pgid);
+        const pgid = ctx.pgid;
+        reportDetachedFinish(pgid, finish, read_failure);
+        if (ctx.cleanup_dir) |dir| {
+            std.Io.Dir.cwd().deleteTree(rt.io, dir) catch {};
+            allocator.free(dir);
+        }
         allocator.destroy(ctx);
+        // The slot and the live count are released LAST, and only after the
+        // child's fate is settled above: `detachedCount()` reaching 0 is what
+        // tells a headless run it may exit, so releasing it early is exactly
+        // how a still-running command gets left behind.
+        releaseDetachedSlot(pgid);
         _ = detached_live.fetchSub(1, .release);
     }
 
@@ -269,15 +387,161 @@ fn reapDetached(ctx: *ReapCtx) void {
         const ready = std.posix.poll(fds[0..count], 50) catch 0;
         if (ready == 0) continue;
         if (out_slot) |slot| if (fds[slot].revents != 0) {
-            const n = ctx.child.stdout.?.readStreaming(rt.io, &.{&scratch}) catch 0;
-            if (n == 0) out_open = false;
+            switch (readStep(ctx.child.stdout.?, &scratch)) {
+                .data, .idle => {},
+                .ended => out_open = false,
+                .failed => |name| {
+                    out_open = false;
+                    read_failure = name;
+                },
+            }
         };
         if (err_slot) |slot| if (fds[slot].revents != 0) {
-            const n = ctx.child.stderr.?.readStreaming(rt.io, &.{&scratch}) catch 0;
-            if (n == 0) err_open = false;
+            switch (readStep(ctx.child.stderr.?, &scratch)) {
+                .data, .idle => {},
+                .ended => err_open = false,
+                .failed => |name| {
+                    err_open = false;
+                    read_failure = name;
+                },
+            }
         };
     }
-    _ = ctx.child.wait(rt.io) catch {};
+
+    // Both pipes are done with, so the child is on its way out: `wait` reaps
+    // it and that is the end of it.
+    //
+    // When `wait` FAILS, its silence says nothing about the child. The old
+    // code swallowed the error and fell straight into releasing the slot, so
+    // a wait that could not reap turned a live command into a finished one,
+    // the end-of-run wait saw nothing pending, and the process exited while
+    // the command was still working. Reap it without blocking instead, and
+    // keep the slot only for as long as it has not exited -- `probeOwnChild`
+    // is the whole of why that is not `kill(pid, 0)`.
+    if (ctx.child.wait(rt.io)) |_| {
+        finish = .reaped;
+    } else |err| {
+        const name = @errorName(err);
+        finish = if (awaitChildGone(ctx.pgid, orphan_probe_ceiling_ns))
+            .{ .wait_failed_process_gone = name }
+        else
+            .{ .wait_failed_still_alive = name };
+    }
+}
+
+/// What the kernel says about one of OUR OWN direct children.
+const ChildState = enum {
+    /// It has exited. Either this probe reaped it, or the kernel has no
+    /// unwaited child of ours by that pid any more.
+    gone,
+    /// It has not exited yet.
+    running,
+};
+
+/// Non-blocking reap of a direct child: `waitpid(pid, &status, WNOHANG)`.
+///
+/// This must NOT be `kill(pid, 0)`. The pid handed to the fallback is this
+/// process's own child, and the reason the fallback runs at all is that `wait`
+/// failed -- which leaves the child UNREAPED. So the moment it exits it is a
+/// zombie of ours, and a zombie is a live process entry: it answers
+/// `kill(pid, 0)` with success for as long as nobody reaps it, and nothing
+/// else ever will. Probing with `kill` therefore reported an exited command as
+/// running, and kept reporting that until the ceiling above ran out -- ten
+/// minutes of an OS thread, one of `max_detached` slots and a non-zero
+/// `detachedCount()`, which is the single thing that keeps a headless run from
+/// exiting, all spent on a command that had already finished. `terminateDetached`
+/// could not recover it either: SIGTERM does nothing to a zombie.
+///
+/// `waitpid` answers the question `kill` cannot, and finishes the job the
+/// failed `wait` left undone -- the zombie is reaped right here.
+///
+/// `kill(pid, 0)` stays the correct probe in `core/detached_commands.zig`,
+/// where the pid belongs to a double-forked command that is NOT our child:
+/// `waitpid` could only ever answer `ECHILD` for it, and its zombie is init's
+/// to reap.
+///
+/// Why the raw syscall: `std.posix` has no `waitpid` wrapper in 0.17 (reaping
+/// moved behind `Io`), and `Child.wait` cannot simply be retried --
+/// `Io.Threaded.childWaitPosix` nulls `child.id` from a `defer` even on the
+/// path that failed, and `Child.wait` asserts it is non-null.
+fn probeOwnChild(pid: std.posix.pid_t) ChildState {
+    if (pid <= 0) return .gone;
+    // Every build of this tree links libc (`build.zig` sets `link_libc` on
+    // each artifact, and `core/clock.zig` calls `std.c.nanosleep` outright),
+    // so `std.posix.system` is `std.c` and the status out-parameter is
+    // `?*c_int`. Stated as an assertion rather than branched on: a `*i32`
+    // branch for raw Linux syscalls would be code no build ever analyses.
+    comptime std.debug.assert(builtin.link_libc);
+    while (true) {
+        var status: c_int = undefined;
+        const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
+        switch (std.posix.errno(rc)) {
+            // 0 means "exists and has not exited". Anything else is the pid,
+            // which we have just reaped.
+            .SUCCESS => return if (rc == 0) .running else .gone,
+            .INTR => continue,
+            // ECHILD: no unwaited child of ours by that pid -- already reaped,
+            // or never ours. Nothing is left for this process to account for.
+            .CHILD => return .gone,
+            // Only EINVAL remains, and the flags are a compile-time constant.
+            // Give the slot up rather than hold a thread on a question this
+            // process cannot answer.
+            else => return .gone,
+        }
+    }
+}
+
+/// Poll `probeOwnChild` until the child has exited, the session starts tearing
+/// the background commands down, or the bound runs out. Used only when `wait`
+/// could not reap -- the ordinary path never gets here.
+fn awaitChildGone(pid: std.posix.pid_t, timeout_ns: u64) bool {
+    const start = clock.nowNanos();
+    while (probeOwnChild(pid) == .running) {
+        if (detached_shutdown.load(.acquire)) return false;
+        if (clock.nowNanos() - start >= @as(i128, @intCast(timeout_ns))) return false;
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    return true;
+}
+
+/// Say on stderr why a detached child stopped being accounted for, whenever
+/// that was anything but "the kernel reaped it".
+///
+/// This is permanent, not scaffolding. A command moved to the background has
+/// no task id, no log file and no handle of its own: if the reaper writes it
+/// off early the only observable is that the process exited and the command's
+/// effects never landed -- which looks exactly like the command having failed.
+/// One line on stderr is the difference between a reproducible diagnosis and a
+/// coin-flip bug report. The ordinary path prints nothing.
+fn reportDetachedFinish(pid: std.posix.pid_t, finish: FinishReason, read_failure: ?[]const u8) void {
+    if (read_failure) |name| {
+        std_io.stderrWriter().print(
+            "[zcode] background command pid={d}: stopped draining its output after a read error ({s}); its output is incomplete from here on\n",
+            .{ pid, name },
+        ) catch {};
+    }
+    switch (finish) {
+        .reaped => {},
+        .wait_failed_process_gone => |name| std_io.stderrWriter().print(
+            "[zcode] background command pid={d} considered finished: wait failed ({s}), but the child had exited and was reaped\n",
+            .{ pid, name },
+        ) catch {},
+        .wait_failed_still_alive => |name| std_io.stderrWriter().print(
+            "[zcode] background command pid={d} considered finished WITHOUT having exited: wait failed ({s}) and the child was still running after {d}s (or the session shut down first); nothing waits for it any more\n",
+            .{ pid, name, orphan_probe_ceiling_ns / std.time.ns_per_s },
+        ) catch {},
+    }
+}
+
+/// Say on stderr that a command which should have been moved to the
+/// background was stopped instead. Permanent for the same reason as
+/// `reportDetachedFinish`: from the outside, "we had no slot/thread for it" is
+/// indistinguishable from "the command was moved along and then died".
+fn reportDetachRefused(pid: std.posix.pid_t, reason: []const u8) void {
+    std_io.stderrWriter().print(
+        "[zcode] command pid={d} reached its timeout but could NOT be moved to the background ({s}); it was stopped instead\n",
+        .{ pid, reason },
+    ) catch {};
 }
 
 /// Wait for every detached child to exit, or until `timeout_ns` elapses
@@ -321,6 +585,10 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
     var out_open = child.stdout != null;
     var err_open = child.stderr != null;
     var outcome: Outcome = .exited;
+    // Set when a pipe stopped being readable because the READ failed rather
+    // than because the child closed it. The two look identical from the loop
+    // condition and mean opposite things about whether the child is done.
+    var drain_failure: ?[]const u8 = null;
 
     const start_ns = clock.nowNanos();
     while (out_open or err_open) {
@@ -358,14 +626,48 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
 
         if (out_slot) |slot| {
             if (fds[slot].revents != 0) {
-                if (!try drainOnce(allocator, child.stdout.?, .stdout, &out_capture, opts)) out_open = false;
+                switch (try drainOnce(allocator, child.stdout.?, .stdout, &out_capture, opts)) {
+                    .open => {},
+                    .ended => out_open = false,
+                    .failed => |name| {
+                        out_open = false;
+                        drain_failure = name;
+                    },
+                }
             }
         }
         if (err_slot) |slot| {
             if (fds[slot].revents != 0) {
-                if (!try drainOnce(allocator, child.stderr.?, .stderr, &err_capture, opts)) err_open = false;
+                switch (try drainOnce(allocator, child.stderr.?, .stderr, &err_capture, opts)) {
+                    .open => {},
+                    .ended => err_open = false,
+                    .failed => |name| {
+                        err_open = false;
+                        drain_failure = name;
+                    },
+                }
             }
         }
+    }
+
+    // A read FAILURE is not the child closing its output. Left as `.exited`
+    // it would mean "the command is done" -- and `wait` below would then park
+    // this call for as long as the command runs, past `timeout_ns` and past
+    // everything else, because the deadline is only checked by the loop we
+    // just left.
+    //
+    // What actually happened is that we stopped being able to follow the
+    // command, which is the same situation as it overrunning its deadline, so
+    // it takes the same route: under `.detach` it is MOVED to the background
+    // and still finishes its work (the reaper keeps it, and a one-shot run
+    // stays open for it); under `.terminate` it is stopped. Either way this
+    // call comes back instead of hanging, and the reason is on the record.
+    if (drain_failure) |name| {
+        if (outcome == .exited) outcome = .timed_out;
+        std_io.stderrWriter().print(
+            "[zcode] could not read the command's output ({s}); its output is incomplete and it is being handled as if it had reached its timeout\n",
+            .{name},
+        ) catch {};
     }
 
     // A timeout under `.detach` hands the still-running child to a reaper
@@ -376,33 +678,52 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
     // A full slot table means `max_detached` commands are already in the
     // background: fall through and stop this one, so the thread and process
     // cost of "moved to the background" stays bounded.
-    if (outcome == .timed_out and opts.timeout_action == .detach and child.id != null and
-        reserveDetachedSlot(child.id.?) != null)
-    {
-        const ctx = try allocator.create(ReapCtx);
-        ctx.* = .{ .allocator = allocator, .child = child, .pgid = child.id.? };
-        _ = detached_live.fetchAdd(1, .release);
-        if (std.Thread.spawn(.{}, reapDetached, .{ctx})) |thread| {
-            thread.detach();
-            return .{
-                .stdout = try out_capture.buf.toOwnedSlice(allocator),
-                .stderr = try err_capture.buf.toOwnedSlice(allocator),
-                .term = .{ .unknown = 0 },
-                .outcome = .timed_out,
-                .stdout_truncated = out_capture.truncated,
-                .stderr_truncated = err_capture.truncated,
-                .detached = true,
+    if (outcome == .timed_out and opts.timeout_action == .detach and child.id != null) {
+        const pid = child.id.?;
+        if (reserveDetachedSlot(pid) == null) {
+            reportDetachRefused(pid, "all background slots are in use");
+        } else {
+            // Copied, so the caller's own string stays the caller's.
+            const adopted_dir: ?[]u8 = if (opts.detached_cleanup_dir) |dir|
+                allocator.dupe(u8, dir) catch null
+            else
+                null;
+            const ctx = try allocator.create(ReapCtx);
+            ctx.* = .{
+                .allocator = allocator,
+                .child = child,
+                .pgid = pid,
+                .cleanup_dir = adopted_dir,
             };
-        } else |_| {
-            // No thread to hand it to: undo the bookkeeping and fall through
-            // to the terminate path rather than leaking an undrained child.
-            _ = detached_live.fetchSub(1, .release);
-            releaseDetachedSlot(child.id.?);
-            allocator.destroy(ctx);
+            _ = detached_live.fetchAdd(1, .release);
+            if (std.Thread.spawn(.{}, reapDetached, .{ctx})) |thread| {
+                thread.detach();
+                // `ctx` belongs to the reaper from here on -- it may already
+                // have been freed, so nothing below may read through it.
+                return .{
+                    .stdout = try out_capture.buf.toOwnedSlice(allocator),
+                    .stderr = try err_capture.buf.toOwnedSlice(allocator),
+                    .term = .{ .unknown = 0 },
+                    .outcome = .timed_out,
+                    .stdout_truncated = out_capture.truncated,
+                    .stderr_truncated = err_capture.truncated,
+                    .detached = true,
+                    .cleanup_dir_adopted = adopted_dir != null,
+                };
+            } else |err| {
+                // No thread to hand it to: undo the bookkeeping and fall
+                // through to the terminate path rather than leaking an
+                // undrained child.
+                _ = detached_live.fetchSub(1, .release);
+                releaseDetachedSlot(pid);
+                if (adopted_dir) |dir| allocator.free(dir);
+                allocator.destroy(ctx);
+                reportDetachRefused(pid, @errorName(err));
+            }
         }
     }
 
-    if (outcome != .exited) {
+    if (outcome != .exited or drain_failure != null) {
         if (child.id) |pid| {
             signalGroup(pid, std.posix.SIG.TERM);
             // Give the tree a moment to die politely, draining whatever it
@@ -427,16 +748,25 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
                 const ready = std.posix.poll(fds[0..count], 25) catch 0;
                 if (ready == 0) continue;
                 if (out_slot) |slot| if (fds[slot].revents != 0) {
-                    if (!try drainOnce(allocator, child.stdout.?, .stdout, &out_capture, opts)) out_open = false;
+                    switch (try drainOnce(allocator, child.stdout.?, .stdout, &out_capture, opts)) {
+                        .open => {},
+                        .ended, .failed => out_open = false,
+                    }
                 };
                 if (err_slot) |slot| if (fds[slot].revents != 0) {
-                    if (!try drainOnce(allocator, child.stderr.?, .stderr, &err_capture, opts)) err_open = false;
+                    switch (try drainOnce(allocator, child.stderr.?, .stderr, &err_capture, opts)) {
+                        .open => {},
+                        .ended, .failed => err_open = false,
+                    }
                 };
             }
             // SIGKILL cannot be ignored, so the direct child is guaranteed
             // dead (or already was) by the time `wait` runs below -- which is
             // what keeps this function from ever hanging.
-            if (out_open or err_open) signalGroup(pid, std.posix.SIG.KILL);
+            // A drain failure closed both pipes without the child having
+            // ended them, so the grace loop above could not run and SIGTERM
+            // alone is not enough to guarantee `wait` returns.
+            if (out_open or err_open or drain_failure != null) signalGroup(pid, std.posix.SIG.KILL);
         }
     }
 
@@ -457,24 +787,43 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
     };
 }
 
-/// One read from a ready pipe. Returns false when the stream has ended.
+/// One read from a ready pipe. Returns false when this stream is finished
+/// with -- either it ended or it can no longer be read.
 /// CLAUDE.md: pipes use `readStreaming` -- `pread` is ESPIPE on a pipe -- and
 /// the stream position advances itself, so no offset is tracked.
+///
+/// A zero-byte read keeps the stream open: `readStreaming` is documented to
+/// return fewer bytes than asked for "including 0", and signals end-of-stream
+/// with `error.EndOfStream` instead. Treating a short read as EOF ended the
+/// capture while the command was still talking.
 fn drainOnce(
     allocator: std.mem.Allocator,
     file: std.Io.File,
     stream: Stream,
     capture: *Capture,
     opts: Options,
-) !bool {
+) !DrainState {
     var buf: [4096]u8 = undefined;
-    const n = file.readStreaming(rt.io, &.{&buf}) catch return false;
-    if (n == 0) return false;
+    const n = switch (readStep(file, &buf)) {
+        .data => |n| n,
+        .idle => return .open,
+        .ended => return .ended,
+        .failed => |name| return .{ .failed = name },
+    };
     const bytes = buf[0..n];
     if (opts.on_chunk) |emit| emit(opts.on_chunk_ctx, stream, bytes);
     try capture.append(allocator, bytes, opts.max_bytes);
-    return true;
+    return .open;
 }
+
+const DrainState = union(enum) {
+    /// Still readable; keep polling it.
+    open,
+    /// Every writer closed it.
+    ended,
+    /// We can no longer read it, which says nothing about the child.
+    failed: []const u8,
+};
 
 const testing = std.testing;
 
@@ -549,6 +898,211 @@ test "a timeout under .detach keeps the child running instead of stopping it" {
     try testing.expectEqual(@as(u32, 0), detachedCount());
     const moved_exists = if (tmp.dir.access(rt.io, "moved.txt", .{})) |_| true else |_| false;
     try testing.expect(moved_exists);
+}
+
+test "readStep tells end-of-stream, a short read and a failed read apart" {
+    // `readStreaming` signals EOF with `error.EndOfStream` and is explicitly
+    // allowed to return 0 bytes without meaning EOF, so `catch 0` followed by
+    // `if (n == 0)` collapsed three different answers into one. The reaper then
+    // stopped draining a live pipe on a transient read error, which is how a
+    // command moved to the background became a command frozen on a full pipe.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const file = try tmp.dir.createFile(rt.io, "payload.txt", .{ .truncate = true });
+        defer file.close(rt.io);
+        try file.writeStreamingAll(rt.io, "hello");
+    }
+
+    var buf: [16]u8 = undefined;
+
+    // Bytes available -> data; at the end -> ended, NOT failed.
+    {
+        const file = try tmp.dir.openFile(rt.io, "payload.txt", .{});
+        defer file.close(rt.io);
+        try testing.expectEqual(@as(usize, 5), readStep(file, &buf).data);
+        try testing.expectEqual(ReadStep.ended, readStep(file, &buf));
+    }
+
+    // A handle that cannot be read at all -> failed, and the error is named so
+    // the diagnostics can say which one it was.
+    {
+        const file = try tmp.dir.createFile(rt.io, "writeonly.txt", .{ .truncate = true, .read = false });
+        defer file.close(rt.io);
+        switch (readStep(file, &buf)) {
+            .failed => |name| try testing.expect(name.len > 0),
+            else => |other| {
+                std.debug.print("expected a read failure, got {s}\n", .{@tagName(other)});
+                return error.ReadFailureNotReported;
+            },
+        }
+    }
+}
+
+test "a child that exited while wait could not reap it is finished at once" {
+    // RED against `kill(pid, 0)`: the pid the reaper's fallback is handed is
+    // this process's OWN child, and the dominant reason `wait` fails leaves
+    // that child UNREAPED -- so the instant it exits it is a zombie of ours,
+    // and a zombie is a live process entry that answers `kill(pid, 0)` with
+    // success for as long as nobody reaps it. Nothing else ever does.
+    const child = try std.process.spawn(rt.io, .{
+        .argv = &.{ "sh", "-c", "exit 0" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const pid = child.id.?;
+    // Deliberately never waited for: this IS the state a failed `wait` leaves
+    // the child in, and the reaper has no second `wait` to spend on it
+    // (`childWaitPosix` nulls `child.id` from a `defer` even when it fails,
+    // and `Child.wait` asserts on it).
+
+    // `kill(pid, 0)` cannot answer this question. Whether the child is still
+    // running or is already a zombie, it reports "alive" -- which is why the
+    // old fallback sat out its whole ceiling on a command that had finished.
+    try testing.expect(@import("detached_commands.zig").pidAlive(pid));
+
+    // Gone within milliseconds, not ten minutes -- and the zombie is reaped
+    // here rather than left behind for the life of the process.
+    const start = clock.nowNanos();
+    try testing.expect(awaitChildGone(pid, 10 * std.time.ns_per_s));
+    try testing.expect(clock.nowNanos() - start < 5 * std.time.ns_per_s);
+
+    // The same answer for a pid that is no longer an unwaited child of ours:
+    // the probe above reaped it, so this one gets ECHILD.
+    try testing.expectEqual(ChildState.gone, probeOwnChild(pid));
+
+    try testing.expectEqual(ChildState.gone, probeOwnChild(0));
+    try testing.expectEqual(ChildState.gone, probeOwnChild(-1));
+}
+
+test "a child that is still running keeps the reaper waiting, up to the bound" {
+    // The other half: `wait` failing must not turn a LIVE command into a
+    // finished one. That was the original defect -- the error was swallowed
+    // and the slot released anyway, so the end-of-run wait saw nothing
+    // pending and the process exited mid-command.
+    var child = try std.process.spawn(rt.io, .{
+        .argv = &.{ "sh", "-c", "sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const pid = child.id.?;
+
+    // A bound that expires while the child runs is reported, not waited
+    // through.
+    try testing.expectEqual(ChildState.running, probeOwnChild(pid));
+    try testing.expect(!awaitChildGone(pid, 100 * std.time.ns_per_ms));
+
+    // And the honest answer arrives once it has actually exited.
+    std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    try testing.expect(awaitChildGone(pid, 30 * std.time.ns_per_s));
+    child.id = null; // reaped by the probe above, not by `wait`
+}
+
+test "a reaper polling a child it could not reap stops when the session shuts down" {
+    // The bound is ten minutes, which is right for a command that is still
+    // working but wrong for the one moment something wants the thread and the
+    // slot back. `terminateDetached` raises this flag before it signals, so
+    // the poll loop lets go immediately -- it does not depend on the child
+    // having died, which is the case a SIGTERM the child ignores leaves open.
+    var child = try std.process.spawn(rt.io, .{
+        .argv = &.{ "sh", "-c", "sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const pid = child.id.?;
+    defer {
+        std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+        _ = awaitChildGone(pid, 30 * std.time.ns_per_s);
+        child.id = null;
+    }
+
+    detached_shutdown.store(true, .release);
+    defer detached_shutdown.store(false, .release);
+
+    const start = clock.nowNanos();
+    try testing.expect(!awaitChildGone(pid, orphan_probe_ceiling_ns));
+    try testing.expect(clock.nowNanos() - start < 5 * std.time.ns_per_s);
+}
+
+test "a detached child's scratch directory outlives the call and is removed after it" {
+    // `ExecutionPlan.deinit` deletes the sandbox scratch dir -- the child's
+    // writable TMPDIR -- the instant the tool call returns. For a command moved
+    // to the background that instant is in the MIDDLE of the command, so the
+    // directory the sandbox had been handed as scratch space vanished under a
+    // process that was still running. The reaper takes the deletion over.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const scratch = try std.fs.path.join(testing.allocator, &.{ dir, "scratch" });
+    defer testing.allocator.free(scratch);
+    try tmp.dir.createDir(rt.io, "scratch", .default_dir);
+
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", "echo started; sleep 0.6" },
+        .timeout_ns = 150 * std.time.ns_per_ms,
+        .timeout_action = .detach,
+        .detached_cleanup_dir = scratch,
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expect(result.detached);
+    // The caller is told not to delete it, because the command is still using
+    // it.
+    try testing.expect(result.cleanup_dir_adopted);
+    try testing.expect(if (tmp.dir.access(rt.io, "scratch", .{})) |_| true else |_| false);
+
+    // And it is not leaked either: the reaper removes it once the child is
+    // gone.
+    try testing.expect(awaitDetached(20 * std.time.ns_per_s));
+    try testing.expect(if (tmp.dir.access(rt.io, "scratch", .{})) |_| false else |_| true);
+}
+
+test "a detached child's slot is held until the child is gone, not until the drain ends" {
+    // `detachedCount()` reaching 0 is the signal a headless run uses to decide
+    // it may exit, so it has to mean "the command finished" and nothing else.
+    // This child holds its pipes open past the timeout (so it really is MOVED
+    // to the background), then closes them (`exec 1>&- 2>&-`) and only then
+    // does its work -- so the reaper's drain loop ends long before the command
+    // does, which is exactly the shape that used to release the slot early.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const marker = try std.fs.path.join(testing.allocator, &.{ dir, "after-eof.txt" });
+    defer testing.allocator.free(marker);
+    const script = try std.fmt.allocPrint(
+        testing.allocator,
+        "echo started; sleep 0.4; exec 1>&- 2>&-; sleep 1.2; echo done > {s}",
+        .{marker},
+    );
+    defer testing.allocator.free(script);
+
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", script },
+        .timeout_ns = 150 * std.time.ns_per_ms,
+        .timeout_action = .detach,
+    });
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.detached);
+
+    // Both pipes are at EOF by now, but the command is not finished, so the
+    // registry must still say so.
+    clock.sleepNanos(700 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u32, 1), detachedCount());
+    try testing.expect(if (tmp.dir.access(rt.io, "after-eof.txt", .{})) |_| false else |_| true);
+
+    try testing.expect(awaitDetached(20 * std.time.ns_per_s));
+    try testing.expect(if (tmp.dir.access(rt.io, "after-eof.txt", .{})) |_| true else |_| false);
 }
 
 test "a detached child stays reachable from the exit path, and is stopped there" {

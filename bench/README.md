@@ -313,16 +313,23 @@ and both the `no-network` sandbox profile and the `allow_network = false`
 classifier tested a tool-name prefix no MCP tool has carried since names were
 canonicalised, so they failed open. See the 0.12.85 section of `CHANGELOG.md`.
 
-One finding outlived its lane, and it is a property of the *harness* worth
-recording here: the three `bash-tool` scenarios that turn on a command
-outliving the tool call that started it are nondeterministic on a two-core
-ubuntu-latest runner. Two runs of the same commit scored 340/344 and 339/344
-with different members of the trio failing. Only a command *moved* to the
-background at its timeout is awaited before a headless run exits; a
-`run_in_background: true` task is spawned detached and nothing waits for it, so
-"a `-p` run stays open after its result until that command exits" is a race on
-that half. The scenarios are right and the gap is zcode's. See the 0.12.84
-section of `CHANGELOG.md`.
+One finding outlived its lane, and it is worth recording here because the
+symptom was a *flake* and the cause was not: the three `bash-tool` scenarios
+that turn on a command outliving the tool call that started it were
+nondeterministic on a two-core ubuntu-latest runner. Two runs of the same
+commit scored 340/344 and 339/344 with different members of the trio failing.
+Round 10 found and fixed the cause: **no `--output-format json` run waited for
+a backgrounded command at all.** The end-of-run wait was a private helper of
+`session_mgmt.zig`, which serves `--output-format text`, while every other
+output format is served by `sdk/headless.zig` — so the three scenarios, all of
+which run in `print-json` mode, exited straight after printing their result.
+Separately, a `run_in_background: true` task is double-forked away through
+`nohup` and had no registry at all, so even the text path could not have waited
+for it. Both halves now go through `core/detached_commands.zig`, which owns the
+registry for both kinds and the one end-of-run wait, and whose
+`every one-shot entry point waits` test is the guard against a third entry
+point appearing without one. The scenarios were right and the gap was zcode's.
+See the round-10 entry in `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,
