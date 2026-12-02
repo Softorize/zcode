@@ -7,6 +7,8 @@ const browser_bridge = @import("../mcp/browser_bridge.zig");
 const desc = @import("tool_descriptions.zig");
 const mcp_name = @import("../core/mcp_name.zig");
 const env_mod = @import("../core/env.zig");
+const tool_search_policy = @import("../core/tool_search_policy.zig");
+const comptime_str = @import("../core/comptime_str.zig");
 
 pub const builtin_schemas = [_]types.ToolSchema{
     // tools-02: the snake_case primaries for shell/file_read/file_write/
@@ -897,10 +899,18 @@ pub fn renderDeferredToolNamesList(allocator: std.mem.Allocator) ![]u8 {
 }
 
 /// Sanitize MCP tool descriptions to mitigate prompt injection.
-/// Strips control characters, truncates to max_len, and removes
+/// Strips control characters, cuts to `max_len` characters, and removes
 /// patterns that could be confused with system instructions.
+///
+/// `max_len` is the DOCUMENTED description limit resolved by
+/// `core/tool_search_policy.descriptionLimitFor` -- 4,096 characters for a
+/// tool that loads upfront, 16,384 for one loaded through tool search, or
+/// whatever `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` replaced both with. It
+/// used to be a hardcoded `512` at each call site, which (plus the
+/// `"MCP tool (<server>): "` prefix) is why an over-long description arrived
+/// at exactly 530 characters however the session was configured.
 fn sanitizeMcpDescription(allocator: std.mem.Allocator, raw: []const u8, max_len: usize) ![]u8 {
-    const capped = if (raw.len > max_len) raw[0..max_len] else raw;
+    const capped = tool_search_policy.cutToLimit(raw, max_len);
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
 
@@ -918,10 +928,91 @@ fn sanitizeMcpDescription(allocator: std.mem.Allocator, raw: []const u8, max_len
     return out.toOwnedSlice();
 }
 
+/// What a caller knows about the session that the MCP deferral policy needs
+/// and `tool_schemas` cannot read for itself.
+pub const McpAdvertiseOptions = struct {
+    /// The session's tool-search mode. Null reads `ENABLE_TOOL_SEARCH` (and
+    /// `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`) from the environment, which
+    /// is what every production caller wants; a test passes a mode to pin
+    /// one arm without touching the process environment.
+    mode: ?tool_search_policy.Mode = null,
+    /// `cfg.model_context_window`, for the `ENABLE_TOOL_SEARCH=auto`
+    /// threshold. 0 is "unknown", which keeps the documented default
+    /// (deferred) rather than guessing the definitions fit.
+    context_window_tokens: usize = 0,
+};
+
+/// One tool round's two halves: the schemas this request carries, and the
+/// names of the MCP tools it keeps behind `ToolSearch`.
+pub const ToolSet = struct {
+    advertised: []types.ToolSchema,
+    /// "Only tool names and server instructions load at session start."
+    deferred_mcp_names: [][]const u8,
+
+    pub fn deinit(self: *ToolSet, allocator: std.mem.Allocator) void {
+        freeSchemas(allocator, self.advertised);
+        freeToolNames(allocator, self.deferred_mcp_names);
+        self.* = undefined;
+    }
+};
+
+/// Back-compat entry point: the advertised tool set with the MCP deferral
+/// policy read from the environment and no context-window hint. Callers that
+/// have one (the agent runtime) should use `collectToolSet` so
+/// `ENABLE_TOOL_SEARCH=auto` can measure its threshold and so the deferred
+/// names come out of the same pass.
 pub fn collectSchemas(
     allocator: std.mem.Allocator,
     mcp: ?*mcp_client.Client,
     browser: ?*browser_bridge.BrowserBridge,
+) ![]types.ToolSchema {
+    return collectSchemasWithOptions(allocator, mcp, browser, .{});
+}
+
+pub fn collectSchemasWithOptions(
+    allocator: std.mem.Allocator,
+    mcp: ?*mcp_client.Client,
+    browser: ?*browser_bridge.BrowserBridge,
+    options: McpAdvertiseOptions,
+) ![]types.ToolSchema {
+    const set = try collectToolSet(allocator, mcp, browser, options);
+    freeToolNames(allocator, set.deferred_mcp_names);
+    return set.advertised;
+}
+
+/// The names of the MCP tools this session keeps behind `ToolSearch`.
+/// Caller frees with `freeToolNames`.
+pub fn collectDeferredMcpToolNames(
+    allocator: std.mem.Allocator,
+    mcp: ?*mcp_client.Client,
+    options: McpAdvertiseOptions,
+) ![][]const u8 {
+    const set = try collectToolSet(allocator, mcp, null, options);
+    freeSchemas(allocator, set.advertised);
+    return set.deferred_mcp_names;
+}
+
+pub fn collectToolSet(
+    allocator: std.mem.Allocator,
+    mcp: ?*mcp_client.Client,
+    browser: ?*browser_bridge.BrowserBridge,
+    options: McpAdvertiseOptions,
+) !ToolSet {
+    var names = std.array_list.Managed([]const u8).init(allocator);
+    errdefer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit();
+    }
+    const advertised = try collectAdvertisedSchemas(allocator, mcp, browser, options, &names);
+    return .{ .advertised = advertised, .deferred_mcp_names = try names.toOwnedSlice() };
+}
+
+fn collectAdvertisedSchemas(
+    allocator: std.mem.Allocator,
+    mcp: ?*mcp_client.Client,
+    browser: ?*browser_bridge.BrowserBridge,
+    options: McpAdvertiseOptions,
+    deferred_names: ?*std.array_list.Managed([]const u8),
 ) ![]types.ToolSchema {
     var out = std.array_list.Managed(types.ToolSchema).init(allocator);
     errdefer {
@@ -987,43 +1078,9 @@ pub fn collectSchemas(
     // dispatch changes were needed -- this is purely additive schema
     // discovery. mcp_servers_list/mcp_invoke remain available as the
     // fallback for servers that are not yet connected.
-    if (mcp) |client| blk: {
-        const servers = client.list() catch break :blk;
-        defer mcp_client.freeServers(allocator, servers);
-        for (servers) |server| {
-            // A live session is listed fresh; a server whose session has gone
-            // away is advertised from the last list this process saw of it.
-            // See `Client.cachedToolList` for why a dropped session must not
-            // take the server's tools out of the tool set: the terminal-error
-            // path of a `tools/call` clears the stdio session, so the round
-            // after a per-server `timeout` fired would otherwise offer no
-            // `mcp__*` tool at all. Neither branch connects.
-            const listed: ?[]mcp_client.ToolInfo = if (client.isConnected(server.name))
-                client.listTools(server.name) catch null
-            else
-                null;
-            defer if (listed) |l| mcp_client.freeToolInfos(allocator, l);
-            const server_tools: []const mcp_client.ToolInfo = listed orelse
-                (client.cachedToolList(server.name) orelse continue);
-            for (server_tools) |tool| {
-                try out.ensureUnusedCapacity(1);
-                const schema_name = try mcp_name.buildMcpToolName(allocator, server.name, tool.name);
-                errdefer allocator.free(schema_name);
-                const safe_desc = try sanitizeMcpDescription(allocator, tool.description, 512);
-                defer allocator.free(safe_desc);
-                const schema_desc = if (safe_desc.len > 0)
-                    try std.fmt.allocPrint(allocator, "MCP tool ({s}): {s}", .{ server.name, safe_desc })
-                else
-                    try std.fmt.allocPrint(allocator, "MCP tool ({s}): {s}", .{ server.name, tool.name });
-                errdefer allocator.free(schema_desc);
-                const dup_schema = try allocator.dupe(u8, tool.input_schema);
-                out.appendAssumeCapacity(.{
-                    .name = schema_name,
-                    .description = schema_desc,
-                    .json_schema = dup_schema,
-                });
-            }
-        }
+    if (mcp) |client| {
+        const plan = mcpDeferralPlan(allocator, client, options);
+        try appendMcpToolSchemas(allocator, &out, deferred_names, client, plan, .advertised);
     }
 
     // Discover tools from Chrome browser bridge
@@ -1032,11 +1089,17 @@ pub fn collectSchemas(
             const chrome_tools = bridge.listTools() catch try allocator.alloc(mcp_client.ToolInfo, 0);
             defer mcp_client.freeToolInfos(allocator, chrome_tools);
 
+            // The chrome bridge is a locally-attached, operator-enabled
+            // surface rather than a configured MCP server, so there is no
+            // `alwaysLoad` entry for it and nothing to defer it behind: its
+            // tools always load upfront, and they take the upfront
+            // description limit with them.
+            const chrome_desc_limit = tool_search_policy.descriptionLimitFor(false);
             for (chrome_tools) |tool| {
                 try out.ensureUnusedCapacity(1);
                 const schema_name = try mcp_name.buildMcpToolName(allocator, "chrome", tool.name);
                 errdefer allocator.free(schema_name);
-                const safe_chrome_desc = try sanitizeMcpDescription(allocator, tool.description, 512);
+                const safe_chrome_desc = try sanitizeMcpDescription(allocator, tool.description, chrome_desc_limit);
                 defer allocator.free(safe_chrome_desc);
                 const schema_desc = if (safe_chrome_desc.len > 0)
                     try std.fmt.allocPrint(allocator, "Chrome browser tool: {s}", .{safe_chrome_desc})
@@ -1054,6 +1117,164 @@ pub fn collectSchemas(
     }
 
     return out.toOwnedSlice();
+}
+
+/// Which side of the deferral line a caller wants.
+pub const McpSchemaSide = enum {
+    /// The tools whose full schemas go into this turn's request.
+    advertised,
+    /// The tools behind `ToolSearch`: named to the model, schema on demand.
+    deferred,
+    /// Both, for `ToolSearch` itself -- it must be able to load any MCP tool
+    /// the model asks for by name, advertised or not.
+    all,
+};
+
+/// Walk every MCP server with a live session (or a cached tool list) in this
+/// process and append one `mcp__<server>__<tool>` schema per tool on the
+/// requested side of `plan`.
+///
+/// A live session is listed fresh; a server whose session has gone away is
+/// advertised from the last list this process saw of it. See
+/// `Client.cachedToolList` for why a dropped session must not take the
+/// server's tools out of the tool set: the terminal-error path of a
+/// `tools/call` clears the stdio session, so the round after a per-server
+/// `timeout` fired would otherwise offer no `mcp__*` tool at all. Neither
+/// branch connects -- a slow or unreachable server never blocks this call,
+/// and only `Client.connectUpfrontServers` (once per session) establishes a
+/// session.
+///
+/// Dispatch already handles these names generically via `handleMcpDynamic` ->
+/// `mcp.invoke(server, tool, payload)`, so a deferred tool stays callable the
+/// moment the model has its schema.
+///
+/// `deferred_names`, when given, collects the NAME of every tool this pass
+/// skipped because it is deferred, in the same walk -- so the advertised set
+/// and the names the model is told about come out of one `tools/list` per
+/// server rather than two.
+fn appendMcpToolSchemas(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed(types.ToolSchema),
+    deferred_names: ?*std.array_list.Managed([]const u8),
+    client: *mcp_client.Client,
+    plan: tool_search_policy.Plan,
+    side: McpSchemaSide,
+) !void {
+    const servers = client.list() catch return;
+    defer mcp_client.freeServers(allocator, servers);
+    for (servers) |server| {
+        const server_policy = client.serverDeferralPolicy(server.name);
+        const listed: ?[]mcp_client.ToolInfo = if (client.isConnected(server.name))
+            client.listTools(server.name) catch null
+        else
+            null;
+        defer if (listed) |l| mcp_client.freeToolInfos(allocator, l);
+        const server_tools: []const mcp_client.ToolInfo = listed orelse
+            (client.cachedToolList(server.name) orelse continue);
+        for (server_tools) |tool| {
+            const deferred = plan.shouldDefer(server_policy, tool.always_load);
+            if (deferred) {
+                if (deferred_names) |names| {
+                    try names.ensureUnusedCapacity(1);
+                    const dup = try mcp_name.buildMcpToolName(allocator, server.name, tool.name);
+                    names.appendAssumeCapacity(dup);
+                }
+            }
+            switch (side) {
+                .advertised => if (deferred) continue,
+                .deferred => if (!deferred) continue,
+                .all => {},
+            }
+            // "The description of a tool that Claude loads through tool
+            // search: 16,384 characters" vs. 4,096 for one that loads
+            // upfront -- the same tool takes the shorter limit when it is
+            // not deferred.
+            const desc_limit = tool_search_policy.descriptionLimitFor(deferred);
+            try out.ensureUnusedCapacity(1);
+            const schema_name = try mcp_name.buildMcpToolName(allocator, server.name, tool.name);
+            errdefer allocator.free(schema_name);
+            const safe_desc = try sanitizeMcpDescription(allocator, tool.description, desc_limit);
+            defer allocator.free(safe_desc);
+            const schema_desc = if (safe_desc.len > 0)
+                try std.fmt.allocPrint(allocator, "MCP tool ({s}): {s}", .{ server.name, safe_desc })
+            else
+                try std.fmt.allocPrint(allocator, "MCP tool ({s}): {s}", .{ server.name, tool.name });
+            errdefer allocator.free(schema_desc);
+            const dup_schema = try allocator.dupe(u8, tool.input_schema);
+            out.appendAssumeCapacity(.{
+                .name = schema_name,
+                .description = schema_desc,
+                .json_schema = dup_schema,
+                .should_defer = deferred,
+            });
+        }
+    }
+}
+
+/// The `mcp__<server>__<tool>` schemas on one side of the deferral line.
+/// Caller frees with `freeSchemas`.
+pub fn collectMcpToolSchemas(
+    allocator: std.mem.Allocator,
+    client: *mcp_client.Client,
+    options: McpAdvertiseOptions,
+    side: McpSchemaSide,
+) ![]types.ToolSchema {
+    var out = std.array_list.Managed(types.ToolSchema).init(allocator);
+    errdefer {
+        for (out.items) |schema| {
+            allocator.free(schema.name);
+            allocator.free(schema.description);
+            allocator.free(schema.json_schema);
+        }
+        out.deinit();
+    }
+    const plan = mcpDeferralPlan(allocator, client, options);
+    try appendMcpToolSchemas(allocator, &out, null, client, plan, side);
+    return out.toOwnedSlice();
+}
+
+/// Free a name list from `collectDeferredMcpToolNames` / `ToolSet`.
+pub fn freeToolNames(allocator: std.mem.Allocator, names: [][]const u8) void {
+    for (names) |n| allocator.free(n);
+    allocator.free(names);
+}
+
+/// Resolve this session's MCP deferral policy. In `auto` mode the answer
+/// depends on the total weight of every tool that WOULD be deferred, so one
+/// extra read-only pass over the cached tool lists happens here; the other
+/// two modes need no pass at all.
+fn mcpDeferralPlan(
+    allocator: std.mem.Allocator,
+    client: *mcp_client.Client,
+    options: McpAdvertiseOptions,
+) tool_search_policy.Plan {
+    const mode = options.mode orelse tool_search_policy.modeFromEnv();
+    switch (mode) {
+        .auto => {},
+        else => return tool_search_policy.Plan.fromMode(mode, 0, options.context_window_tokens),
+    }
+    // A probe plan with tool search unconditionally on: its `advertised` set
+    // would be exactly the tools the mode cannot defer anyway, so its
+    // `deferred` set is the candidate set the threshold is measured over.
+    const probe = tool_search_policy.Plan{ .mode = .deferred, .auto_crossed = true };
+    var candidates = std.array_list.Managed(types.ToolSchema).init(allocator);
+    defer {
+        for (candidates.items) |schema| {
+            allocator.free(schema.name);
+            allocator.free(schema.description);
+            allocator.free(schema.json_schema);
+        }
+        candidates.deinit();
+    }
+    // Out of memory here must not change which tools are advertised, so the
+    // documented default (tool search on) stands.
+    appendMcpToolSchemas(allocator, &candidates, null, client, probe, .deferred) catch
+        return tool_search_policy.Plan.fromMode(mode, std.math.maxInt(usize), options.context_window_tokens);
+    var total: usize = 0;
+    for (candidates.items) |schema| {
+        total += tool_search_policy.definitionTokens(schema.name, schema.description, schema.json_schema);
+    }
+    return tool_search_policy.Plan.fromMode(mode, total, options.context_window_tokens);
 }
 
 /// tools-10: resolve the artifact-persistence threshold for a tool by name.
@@ -1997,7 +2218,17 @@ test "tools-03: a stub MCP server's tools are advertised as mcp__<server>__<tool
     }
     try testing.expect(client.isConnected("stub"));
 
-    const schemas = try collectSchemas(testing.allocator, &client, null);
+    // bench-r9: with tool search ON (the documented default) the server's
+    // tool is NOT advertised upfront -- it is named to the model and loaded
+    // through ToolSearch instead. `ENABLE_TOOL_SEARCH=false` is what puts it
+    // back in the request, so this test pins that arm explicitly rather than
+    // depending on the ambient environment.
+    const schemas = try collectSchemasWithOptions(
+        testing.allocator,
+        &client,
+        null,
+        .{ .mode = .upfront },
+    );
     defer freeSchemas(testing.allocator, schemas);
 
     var saw_it = false;
@@ -2005,9 +2236,238 @@ test "tools-03: a stub MCP server's tools are advertised as mcp__<server>__<tool
         if (std.mem.eql(u8, s.name, "mcp__stub__foo")) {
             saw_it = true;
             try testing.expect(std.mem.indexOf(u8, s.json_schema, "\"x\"") != null);
+            try testing.expect(!s.should_defer);
         }
     }
     try testing.expect(saw_it);
+}
+
+/// bench-r9 shared fixture: a newline-delimited-JSON stdio MCP server that
+/// declares `tools` and answers `tools/list` with the entries `tools_json`
+/// spells out. Returns a connected Client, or null when python3 is not
+/// usable here (the caller then skips).
+fn connectBenchR9StubServer(
+    tmp: *std.testing.TmpDir,
+    client_storage: *mcp_client.Client,
+    server_name: []const u8,
+    tools_json: []const u8,
+) !bool {
+    const helpers = @import("../core/test_helpers.zig");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "servers.json", .data = "[]" });
+    const script_body = try std.fmt.allocPrint(testing.allocator,
+        \\import sys, json
+        \\TOOLS = json.loads({f})
+        \\for line in sys.stdin:
+        \\    line = line.strip()
+        \\    if not line:
+        \\        continue
+        \\    msg = json.loads(line)
+        \\    rid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        out = {{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"stub","version":"1.0"}}}}}}
+        \\    elif method == "tools/list":
+        \\        out = {{"jsonrpc":"2.0","id":rid,"result":{{"tools":TOOLS}}}}
+        \\    elif rid is None:
+        \\        continue
+        \\    else:
+        \\        out = {{"jsonrpc":"2.0","id":rid,"error":{{"code":-32601,"message":"not supported"}}}}
+        \\    sys.stdout.write(json.dumps(out) + "\n")
+        \\    sys.stdout.flush()
+    , .{std.json.fmt(tools_json, .{})});
+    defer testing.allocator.free(script_body);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "stub_server.py", .data = script_body });
+    const script = try helpers.tmpDirPath(testing.allocator, tmp, "stub_server.py");
+    defer testing.allocator.free(script);
+    const registry = try helpers.tmpDirPath(testing.allocator, tmp, "servers.json");
+    defer testing.allocator.free(registry);
+
+    client_storage.* = try mcp_client.Client.init(testing.allocator, registry);
+    errdefer client_storage.deinit();
+    const transport = try std.fmt.allocPrint(testing.allocator, "python3 -I -u '{s}'", .{script});
+    defer testing.allocator.free(transport);
+    try client_storage.add(server_name, transport);
+
+    // Every false return deinits the client it just built, so a caller's
+    // `if (!up) return;` cannot leak it (python3 missing is the one path
+    // that reaches this on a machine where the suite still has to pass).
+    const tools = client_storage.listTools(server_name) catch |err| {
+        std.debug.print("skipping bench-r9 MCP schema test: {}\n", .{err});
+        client_storage.deinit();
+        return false;
+    };
+    mcp_client.freeToolInfos(testing.allocator, tools);
+    if (!client_storage.isConnected(server_name)) {
+        client_storage.deinit();
+        return false;
+    }
+    return true;
+}
+
+test "bench-r9 mcp-tool-search-defers: the default defers a connected server's tools and names them instead" {
+    if (@import("../core/env.zig").getenv("CI") != null) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var client: mcp_client.Client = undefined;
+    const up = try connectBenchR9StubServer(&tmp, &client, "bench",
+        \\[{"name":"echo","description":"echoes","inputSchema":{"type":"object"}},
+        \\ {"name":"eager","description":"marked upfront","inputSchema":{"type":"object"},
+        \\  "_meta":{"anthropic/alwaysLoad":true}}]
+    );
+    if (!up) return;
+    defer client.deinit();
+
+    // ── Tool search on (the documented default) ───────────────────────────
+    {
+        const schemas = try collectSchemasWithOptions(testing.allocator, &client, null, .{ .mode = .deferred });
+        defer freeSchemas(testing.allocator, schemas);
+        var saw_echo = false;
+        var saw_eager = false;
+        for (schemas) |s| {
+            if (std.mem.eql(u8, s.name, "mcp__bench__echo")) saw_echo = true;
+            if (std.mem.eql(u8, s.name, "mcp__bench__eager")) saw_eager = true;
+        }
+        // "All MCP tools deferred and loaded on demand."
+        try testing.expect(!saw_echo);
+        // ...except one the author marked `anthropic/alwaysLoad: true`:
+        // "if you leave alwaysLoad out, those marked tools load upfront".
+        try testing.expect(saw_eager);
+
+        const names = try collectDeferredMcpToolNames(testing.allocator, &client, .{ .mode = .deferred });
+        defer freeToolNames(testing.allocator, names);
+        var named_echo = false;
+        var named_eager = false;
+        for (names) |n| {
+            if (std.mem.eql(u8, n, "mcp__bench__echo")) named_echo = true;
+            if (std.mem.eql(u8, n, "mcp__bench__eager")) named_eager = true;
+        }
+        // "Only tool names ... load at session start": the deferred tool is
+        // named, and the advertised one is not double-listed.
+        try testing.expect(named_echo);
+        try testing.expect(!named_eager);
+    }
+
+    // ── ENABLE_TOOL_SEARCH=false ─────────────────────────────────────────
+    {
+        const schemas = try collectSchemasWithOptions(testing.allocator, &client, null, .{ .mode = .upfront });
+        defer freeSchemas(testing.allocator, schemas);
+        var saw_echo = false;
+        for (schemas) |s| {
+            if (std.mem.eql(u8, s.name, "mcp__bench__echo")) saw_echo = true;
+        }
+        try testing.expect(saw_echo);
+
+        const names = try collectDeferredMcpToolNames(testing.allocator, &client, .{ .mode = .upfront });
+        defer freeToolNames(testing.allocator, names);
+        try testing.expectEqual(@as(usize, 0), names.len);
+    }
+}
+
+test "bench-r9 max-mcp-description-length: the env override cuts the advertised description" {
+    if (@import("../core/env.zig").getenv("CI") != null) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var client: mcp_client.Client = undefined;
+    // 600 "d"s bracketed by two markers, so where the cut landed is visible.
+    const long_desc = "HEAD" ++ comptime_str.repeat("d", 600) ++ "TAIL";
+    const tools_json = try std.fmt.allocPrint(
+        testing.allocator,
+        "[{{\"name\":\"longdesc\",\"description\":{f},\"inputSchema\":{{\"type\":\"object\"}}}}]",
+        .{std.json.fmt(long_desc, .{})},
+    );
+    defer testing.allocator.free(tools_json);
+    const up = try connectBenchR9StubServer(&tmp, &client, "bench", tools_json);
+    if (!up) return;
+    defer client.deinit();
+
+    const env_mod_local = @import("../core/env.zig");
+    env_mod_local.clearOverrides();
+    defer env_mod_local.clearOverrides();
+
+    const findDesc = struct {
+        fn f(schemas: []const types.ToolSchema) ?[]const u8 {
+            for (schemas) |s| {
+                if (std.mem.eql(u8, s.name, "mcp__bench__longdesc")) return s.description;
+            }
+            return null;
+        }
+    }.f;
+
+    // No override: the whole 608-character description fits inside the
+    // documented 4,096-character upfront limit, so nothing is cut. The old
+    // hardcoded 512 would have cut it here.
+    {
+        const schemas = try collectSchemasWithOptions(testing.allocator, &client, null, .{ .mode = .upfront });
+        defer freeSchemas(testing.allocator, schemas);
+        const d = findDesc(schemas).?;
+        try testing.expect(std.mem.indexOf(u8, d, "HEAD") != null);
+        try testing.expect(std.mem.indexOf(u8, d, "TAIL") != null);
+    }
+
+    // CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=200: "Claude sees only the text
+    // before the cut."
+    {
+        try env_mod_local.setOverride(tool_search_policy.MAX_MCP_DESCRIPTION_LENGTH_ENV, "200");
+        const schemas = try collectSchemasWithOptions(testing.allocator, &client, null, .{ .mode = .upfront });
+        defer freeSchemas(testing.allocator, schemas);
+        const d = findDesc(schemas).?;
+        try testing.expect(std.mem.indexOf(u8, d, "HEAD") != null);
+        try testing.expect(std.mem.indexOf(u8, d, "TAIL") == null);
+        // 200 characters of description plus the "MCP tool (bench): " prefix.
+        try testing.expect(d.len <= 200 + "MCP tool (bench): ".len);
+    }
+
+    // The same tool, deferred, takes the longer tool-search limit by default
+    // -- and the SAME number once the override replaces both limits.
+    {
+        env_mod_local.clearOverrides();
+        const deferred = try collectMcpToolSchemas(testing.allocator, &client, .{ .mode = .deferred }, .deferred);
+        defer freeSchemas(testing.allocator, deferred);
+        const d = findDesc(deferred).?;
+        try testing.expect(std.mem.indexOf(u8, d, "TAIL") != null);
+
+        try env_mod_local.setOverride(tool_search_policy.MAX_MCP_DESCRIPTION_LENGTH_ENV, "200");
+        const cut = try collectMcpToolSchemas(testing.allocator, &client, .{ .mode = .deferred }, .deferred);
+        defer freeSchemas(testing.allocator, cut);
+        const cut_desc = findDesc(cut).?;
+        try testing.expect(std.mem.indexOf(u8, cut_desc, "TAIL") == null);
+    }
+}
+
+test "bench-r9: a server configured alwaysLoad:false keeps even an author-marked tool deferred" {
+    if (@import("../core/env.zig").getenv("CI") != null) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var client: mcp_client.Client = undefined;
+    const up = try connectBenchR9StubServer(&tmp, &client, "bench",
+        \\[{"name":"eager","description":"marked upfront","inputSchema":{"type":"object"},
+        \\  "_meta":{"anthropic/alwaysLoad":true}}]
+    );
+    if (!up) return;
+    defer client.deinit();
+
+    // Registered on disk with no `alwaysLoad` entry: the author's marking
+    // wins and the tool loads upfront.
+    {
+        const schemas = try collectSchemasWithOptions(testing.allocator, &client, null, .{ .mode = .deferred });
+        defer freeSchemas(testing.allocator, schemas);
+        var saw = false;
+        for (schemas) |s| {
+            if (std.mem.eql(u8, s.name, "mcp__bench__eager")) saw = true;
+        }
+        try testing.expect(saw);
+    }
+
+    // The same decision, via the pure policy, once the configuration says
+    // `alwaysLoad: false` -- "That includes tools that the server's author
+    // has marked to load upfront."
+    const plan = tool_search_policy.Plan.fromMode(.deferred, 0, 200_000);
+    try testing.expect(plan.shouldDefer(.{ .always_load = false }, true));
+    try testing.expect(tool_search_policy.Plan.upfront_only.shouldDefer(.{ .always_load = false }, true));
 }
 
 test "mcp: collectSchemas never initiates a connection, even with the startup-connect policy on" {

@@ -15,6 +15,12 @@ pub const DispatchOutcome = tool_dispatch.DispatchOutcome;
 
 pub const builtinSchemas = tool_schemas.builtinSchemas;
 pub const collectSchemas = tool_schemas.collectSchemas;
+pub const collectSchemasWithOptions = tool_schemas.collectSchemasWithOptions;
+pub const McpAdvertiseOptions = tool_schemas.McpAdvertiseOptions;
+pub const ToolSet = tool_schemas.ToolSet;
+pub const collectToolSet = tool_schemas.collectToolSet;
+pub const collectDeferredMcpToolNames = tool_schemas.collectDeferredMcpToolNames;
+pub const freeToolNames = tool_schemas.freeToolNames;
 pub const freeSchemas = tool_schemas.freeSchemas;
 pub const hasStructuredOutput = tool_schemas.hasStructuredOutput;
 pub const withEagerStructuredOutput = tool_schemas.withEagerStructuredOutput;

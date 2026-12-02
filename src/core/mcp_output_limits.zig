@@ -5,8 +5,6 @@
 
 const std = @import("std");
 
-/// Max characters for an MCP tool description advertised to the model.
-pub const MAX_DESC_LEN: usize = 2048;
 /// Tool results larger than this are spilled to disk rather than inlined.
 pub const MAX_RESULT_INLINE: usize = 100 * 1024;
 
@@ -17,17 +15,28 @@ fn utf8SafeLen(bytes: []const u8, n: usize) usize {
     return i;
 }
 
-/// Whether `desc` exceeds the description cap.
-pub fn descNeedsTruncate(desc: []const u8) bool {
-    return desc.len > MAX_DESC_LEN;
+/// Whether `desc` exceeds `max_len`.
+pub fn descNeedsTruncate(desc: []const u8, max_len: usize) bool {
+    return desc.len > max_len;
 }
 
-/// Truncate `desc` to the cap at a UTF-8 boundary, appending a marker. Returns
-/// `desc` unchanged (a dupe) when already within the cap. Caller frees.
-pub fn truncateDescription(allocator: std.mem.Allocator, desc: []const u8) ![]u8 {
-    if (!descNeedsTruncate(desc)) return allocator.dupe(u8, desc);
+/// Truncate `desc` to `max_len` at a UTF-8 boundary, appending a marker.
+/// Returns `desc` unchanged (a dupe) when already within the limit. Caller
+/// frees.
+///
+/// bench-r9: `max_len` is now a parameter. It used to be a module-local
+/// `MAX_DESC_LEN = 2048`, which was a SECOND, unrelated description cap: the
+/// MCP client applied it to every `tools/list` description before the tool
+/// set was built, so it silently won over the documented advertise limits
+/// (4,096 characters for a tool that loads upfront, 16,384 for one loaded
+/// through tool search) and over `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`.
+/// The caller now passes the limit `core/tool_search_policy` resolved, so the
+/// tree has one cap instead of two.
+pub fn truncateDescription(allocator: std.mem.Allocator, desc: []const u8, max_len: usize) ![]u8 {
+    if (!descNeedsTruncate(desc, max_len)) return allocator.dupe(u8, desc);
     const marker = "... [truncated]";
-    const keep = utf8SafeLen(desc, MAX_DESC_LEN - marker.len);
+    if (max_len <= marker.len) return allocator.dupe(u8, desc[0..utf8SafeLen(desc, max_len)]);
+    const keep = utf8SafeLen(desc, max_len - marker.len);
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ desc[0..keep], marker });
 }
 
@@ -90,21 +99,25 @@ pub fn elideErrorText(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 
 const testing = std.testing;
 
+/// The documented default for a tool description loaded through tool search,
+/// used as the limit in this file's own tests.
+const TEST_DESC_LEN: usize = 16_384;
+
 test "short descriptions pass through unchanged" {
-    const d = try truncateDescription(testing.allocator, "a short description");
+    const d = try truncateDescription(testing.allocator, "a short description", TEST_DESC_LEN);
     defer testing.allocator.free(d);
     try testing.expectEqualStrings("a short description", d);
-    try testing.expect(!descNeedsTruncate("short"));
+    try testing.expect(!descNeedsTruncate("short", TEST_DESC_LEN));
 }
 
 test "long descriptions are capped with a marker at a safe length" {
-    const big = try testing.allocator.alloc(u8, MAX_DESC_LEN + 500);
+    const big = try testing.allocator.alloc(u8, TEST_DESC_LEN + 500);
     defer testing.allocator.free(big);
     @memset(big, 'x');
-    try testing.expect(descNeedsTruncate(big));
-    const d = try truncateDescription(testing.allocator, big);
+    try testing.expect(descNeedsTruncate(big, TEST_DESC_LEN));
+    const d = try truncateDescription(testing.allocator, big, TEST_DESC_LEN);
     defer testing.allocator.free(d);
-    try testing.expect(d.len <= MAX_DESC_LEN);
+    try testing.expect(d.len <= TEST_DESC_LEN);
     try testing.expect(std.mem.endsWith(u8, d, "[truncated]"));
 }
 
@@ -113,12 +126,28 @@ test "utf8 truncation does not split a multibyte rune" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
     var i: usize = 0;
-    while (i < MAX_DESC_LEN + 100) : (i += 1) try buf.appendSlice(testing.allocator, "\xc3\xa9"); // é
-    const d = try truncateDescription(testing.allocator, buf.items);
+    while (i < TEST_DESC_LEN + 100) : (i += 1) try buf.appendSlice(testing.allocator, "\xc3\xa9"); // é
+    const d = try truncateDescription(testing.allocator, buf.items, TEST_DESC_LEN);
     defer testing.allocator.free(d);
     // The kept prefix (before the ASCII marker) must be valid UTF-8.
     const marker = "... [truncated]";
     try testing.expect(std.unicode.utf8ValidateSlice(d[0 .. d.len - marker.len]));
+}
+
+test "bench-r9: the caller's limit is what truncateDescription applies" {
+    const long = "HEAD0123456789012345678901234567890123456789TAIL";
+    // A 2,048-character module constant used to decide this. Now a caller
+    // that resolved a 20-character limit gets a 20-character cut.
+    const d = try truncateDescription(testing.allocator, long, 20);
+    defer testing.allocator.free(d);
+    try testing.expect(std.mem.startsWith(u8, d, "HEAD"));
+    try testing.expect(std.mem.indexOf(u8, d, "TAIL") == null);
+    try testing.expect(d.len <= 20 + "... [truncated]".len);
+    // A limit shorter than the marker itself still cuts rather than
+    // overflowing: the marker is dropped, not the cut.
+    const tiny = try truncateDescription(testing.allocator, long, 4);
+    defer testing.allocator.free(tiny);
+    try testing.expectEqualStrings("HEAD", tiny);
 }
 
 test "shouldSpill threshold" {

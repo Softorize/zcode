@@ -3,6 +3,7 @@ const rt = @import("zcode_runtime");
 const builtin = @import("builtin");
 const env_mod = @import("env.zig");
 const arg_parse = @import("../tools/arg_parse.zig");
+const mcp_name = @import("mcp_name.zig");
 
 pub const Decision = struct {
     allowed: bool,
@@ -203,6 +204,10 @@ pub fn authorizeToolBounds(
     }
 
     if (std.mem.eql(u8, profile, "no-network")) {
+        // bench-r9: `mcp_name.isMcpToolName` covers both MCP name spellings.
+        // The `mcp::` test it replaces matched no name this tree builds, so a
+        // canonical `mcp__<server>__<tool>` call went straight through a
+        // `no-network` profile.
         if (matchesToolName(tool_name, &.{
             "mcp_invoke",
             "WebFetch",
@@ -213,7 +218,7 @@ pub fn authorizeToolBounds(
             "http_request",
             "OpenPR",
             "open_pr",
-        }) or std.mem.startsWith(u8, tool_name, "mcp::")) {
+        }) or mcp_name.isMcpToolName(tool_name)) {
             return .{ .allowed = false, .reason = "no-network sandbox blocks MCP network calls" };
         }
         if (matchesToolName(tool_name, &.{ "shell", "Bash", "bash" }) and !hasShellSandboxBackend(profile) and !allowLegacyUnisolatedShell()) {
@@ -838,6 +843,17 @@ test "no-network blocks curl in shell" {
 test "no-network blocks mcp_invoke" {
     const d = authorizeTool("no-network", "/repo", "mcp_invoke", "name=fetch");
     try testing.expect(!d.allowed);
+}
+
+test "bench-r9: no-network blocks a canonical mcp__<server>__<tool> call, not just the legacy spelling" {
+    // Regression: the gate tested `startsWith(name, "mcp::")` alone, and
+    // every MCP tool name this tree builds is `mcp__<server>__<tool>` -- so
+    // the one spelling a real call arrives with went straight through a
+    // `no-network` profile. Fail-closed is the only acceptable direction here.
+    const canonical = authorizeTool("no-network", "/repo", "mcp__bench__echo", "text=hi");
+    try testing.expect(!canonical.allowed);
+    const legacy = authorizeTool("no-network", "/repo", "mcp::bench::echo", "text=hi");
+    try testing.expect(!legacy.allowed);
 }
 
 test "no-network allows file_read" {

@@ -88,6 +88,19 @@ pub fn buildMcpToolName(allocator: std.mem.Allocator, server: []const u8, tool: 
     return std.fmt.allocPrint(allocator, "mcp__{s}__{s}", .{ norm_server, norm_tool });
 }
 
+/// Is `name` an MCP tool name, in the canonical `mcp__<server>__<tool>`
+/// scheme or the legacy `mcp::<server>::<tool>` one dispatch still accepts?
+///
+/// bench-r9: the gates that decide whether a tool is a NETWORK call used to
+/// test `startsWith(name, "mcp::")` on its own. Every name this module builds
+/// is `mcp__`-prefixed, so those gates matched nothing and an MCP call went
+/// through a `no-network` sandbox and an `allow_network = false` policy
+/// unblocked -- a fail-OPEN direction. Both spellings belong in one predicate
+/// so a gate cannot be written against only half of them again.
+pub fn isMcpToolName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "mcp__") or std.mem.startsWith(u8, name, "mcp::");
+}
+
 pub const McpInfo = struct {
     /// Slice into the input name.
     server: []const u8,
@@ -177,6 +190,15 @@ test "mcpInfoFromString rejoins double-underscore tool (known limitation)" {
 test "mcpInfoFromString rejects non-mcp names" {
     try testing.expect(mcpInfoFromString("Write") == null);
     try testing.expect(mcpInfoFromString("mcp__") == null);
+}
+
+test "bench-r9: isMcpToolName covers the canonical and legacy spellings" {
+    try testing.expect(isMcpToolName("mcp__github__create_issue"));
+    try testing.expect(isMcpToolName("mcp__bench__echo"));
+    try testing.expect(isMcpToolName("mcp::demo::echo"));
+    try testing.expect(!isMcpToolName("mcp_invoke"));
+    try testing.expect(!isMcpToolName("Bash"));
+    try testing.expect(!isMcpToolName(""));
 }
 
 test "mcpInfoFromString server only yields null tool" {

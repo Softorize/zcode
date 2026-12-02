@@ -15,6 +15,8 @@ const prompt_helpers = @import("prompt_helpers.zig");
 const system_prompt = @import("system_prompt.zig");
 const skills_mod = @import("skills.zig");
 const env_mod = @import("env.zig");
+const mcp_name = @import("mcp_name.zig");
+const tool_search_policy = @import("tool_search_policy.zig");
 
 /// skills-09: model-awareness listing budget constants, mirroring Claude
 /// Code's prompt.ts getCharBudget (SKILL_BUDGET_CONTEXT_PERCENT=0.01,
@@ -917,35 +919,57 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
     // Previously capped at 16 unique servers with silent drop. Now we track
     // an overflow count so the reminder block explicitly mentions how many
     // servers were omitted rather than lying about the connected set.
+    //
+    // The server name is parsed with `mcp_name.mcpInfoFromString`, i.e. off
+    // the canonical `mcp__<server>__<tool>` spelling every MCP schema name is
+    // built with. This used to look for a `"mcp::"` prefix, which nothing has
+    // emitted since that scheme was canonicalised -- so the whole block,
+    // server-authored instructions included, never rendered.
+    //
+    // Deferred tools count too: under tool search a server's tools are not in
+    // `env.tool_schemas` at all, so `deferred_mcp_tool_names` and the servers
+    // that sent instructions are folded into the same set. Otherwise the
+    // model would be told nothing about a connected server whose tools it is
+    // expected to discover through ToolSearch.
     {
         var seen_servers: [16][]const u8 = undefined;
         var seen_count: usize = 0;
         var overflow_count: usize = 0;
-        for (env.tool_schemas) |tool| {
-            if (std.mem.startsWith(u8, tool.name, "mcp::")) {
-                const after_prefix = tool.name["mcp::".len..];
-                if (std.mem.indexOf(u8, after_prefix, "::")) |sep| {
-                    const server_name = after_prefix[0..sep];
-                    var already_seen = false;
-                    for (seen_servers[0..seen_count]) |s| {
-                        if (std.mem.eql(u8, s, server_name)) {
-                            already_seen = true;
-                            break;
-                        }
-                    }
-                    if (already_seen) continue;
-                    if (seen_count < seen_servers.len) {
-                        seen_servers[seen_count] = server_name;
-                        seen_count += 1;
-                    } else {
-                        overflow_count += 1;
-                    }
+        const note = struct {
+            fn add(
+                servers: *[16][]const u8,
+                count: *usize,
+                overflow: *usize,
+                server_name: []const u8,
+            ) void {
+                if (server_name.len == 0) return;
+                for (servers[0..count.*]) |s| {
+                    if (std.mem.eql(u8, s, server_name)) return;
+                }
+                if (count.* < servers.len) {
+                    servers[count.*] = server_name;
+                    count.* += 1;
+                } else {
+                    overflow.* += 1;
                 }
             }
+        }.add;
+        for (env.tool_schemas) |tool| {
+            const info = mcp_name.mcpInfoFromString(tool.name) orelse continue;
+            if (info.tool == null) continue;
+            note(&seen_servers, &seen_count, &overflow_count, info.server);
+        }
+        for (env.deferred_mcp_tool_names) |name| {
+            const info = mcp_name.mcpInfoFromString(name) orelse continue;
+            if (info.tool == null) continue;
+            note(&seen_servers, &seen_count, &overflow_count, info.server);
+        }
+        for (env.mcp_server_instructions) |instr| {
+            note(&seen_servers, &seen_count, &overflow_count, instr.name);
         }
         if (seen_count > 0) {
             try buf.writer().writeAll("\n<system-reminder name=\"zcode-mcp-servers\">\n");
-            try buf.writer().writeAll("MCP servers are connected. Tools prefixed with mcp:: are provided by external MCP servers.\n");
+            try buf.writer().writeAll("MCP servers are connected. Tools named mcp__<server>__<tool> are provided by external MCP servers.\n");
             try buf.writer().writeAll("When using MCP tools, pass arguments as JSON matching the tool's schema.\n");
             try buf.writer().writeAll("Connected MCP servers: ");
             for (seen_servers[0..seen_count], 0..) |name, i| {
@@ -956,6 +980,23 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
                 try buf.writer().print(" (+{d} more omitted)", .{overflow_count});
             }
             try buf.writer().writeByte('\n');
+
+            // The deferred half of the MCP tool set: names only, which is
+            // exactly what the docs describe loading at session start. Say
+            // how to get a schema in the same breath, so a model that wants
+            // one of these does not have to guess.
+            if (env.deferred_mcp_tool_names.len > 0) {
+                try buf.writer().writeAll(
+                    "These MCP tools exist but their schemas are NOT loaded this turn. " ++
+                        "Call ToolSearch with the name (for example ToolSearch(query=\"select:" ++
+                        "mcp__server__tool\")) to fetch a schema before invoking the tool. Deferred MCP tools: ",
+                );
+                for (env.deferred_mcp_tool_names, 0..) |name, i| {
+                    if (i > 0) try buf.writer().writeAll(", ");
+                    try buf.writer().writeAll(name);
+                }
+                try buf.writer().writeByte('\n');
+            }
 
             // Append per-server instruction blocks that the MCP servers
             // sent at handshake via InitializeResult.instructions. These
@@ -991,7 +1032,19 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
                     any_printed = true;
                 }
                 try buf.writer().print("\n## {s}\n", .{instr.name});
-                try writeEscapedSystemReminder(buf.writer(), instr.text);
+                // "Claude Code cuts a tool description or server
+                // instructions that run past these default limits, and
+                // Claude sees only the text before the cut": server
+                // instructions share the upfront-description limit (4,096
+                // characters by default, or whatever
+                // CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH replaced it with).
+                // Applied here, at render time, so the client's handshake
+                // cache keeps exactly what the server sent and the limit
+                // follows the environment without a reconnect.
+                try writeEscapedSystemReminder(
+                    buf.writer(),
+                    tool_search_policy.cutToLimit(instr.text, tool_search_policy.instructionsLimit()),
+                );
                 try buf.writer().writeByte('\n');
             }
 
@@ -2037,9 +2090,13 @@ test "cli-flags-10: build() threads cfg.system_prompt_override into the envelope
 
 test "renderPromptPacket surfaces MCP server instructions when attached" {
     const allocator = testing.allocator;
+    // bench-r9: the canonical name scheme. This literal used to read
+    // `mcp::kali::nmap_scan`, and the block that renders the reminder looked
+    // for that same dead `mcp::` prefix -- so the test agreed with the bug
+    // and the real `mcp__<server>__<tool>` names reached nothing.
     var schemas = [_]types.ToolSchema{
         .{
-            .name = "mcp::kali::nmap_scan",
+            .name = "mcp__kali__nmap_scan",
             .description = "run nmap",
             .json_schema = "{}",
         },
@@ -2065,14 +2122,79 @@ test "renderPromptPacket surfaces MCP server instructions when attached" {
     try testing.expect(std.mem.indexOf(u8, rendered.system, "Server-authored instructions:") != null);
     try testing.expect(std.mem.indexOf(u8, rendered.system, "## kali") != null);
     try testing.expect(std.mem.indexOf(u8, rendered.system, "Always pass a target to nmap_scan.") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "Connected MCP servers: kali") != null);
 }
 
-test "renderPromptPacket omits instructions for servers not in tool schemas" {
+test "bench-r9 mcp-server-instructions: a deferred server's instructions still reach the prompt" {
     const allocator = testing.allocator;
-    // No tool schemas -> server reminder block not emitted -> no
-    // instructions surfaced even when the envelope has them.
+    // Tool search is on, so the server has NO advertised schema at all --
+    // only its deferred tool names and its instructions. "Only tool names
+    // and server instructions load at session start."
+    //
+    // This replaces an older test that asserted the opposite ("omits
+    // instructions for servers not in tool schemas"). The guard it was
+    // protecting -- not leaking a removed server's cached instructions --
+    // now lives where it belongs, in `mcp.Client.collectServerInstructions`,
+    // which only reports a server that still has a live session; see its
+    // test in `mcp/client.zig`. Keeping the check here as well would mean a
+    // server whose tools are deferred (the documented default) silently lost
+    // the instructions that are supposed to tell Claude when to search for
+    // those very tools.
+    const deferred_names = [_][]const u8{"mcp__kali__nmap_scan"};
     const mcp_instrs = [_]types.McpServerInstruction{
-        .{ .name = "ghost-server", .text = "This should not appear." },
+        .{ .name = "kali", .text = "Always pass a target to nmap_scan." },
+    };
+    const env = types.PromptEnvelope{
+        .system_policy = "base-policy",
+        .instruction_stack = &.{},
+        .user_turn = "scan localhost",
+        .tool_schemas = &.{},
+        .history = &.{},
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(100, 10, 10),
+        .cache_hints = &.{},
+        .mcp_server_instructions = &mcp_instrs,
+        .deferred_mcp_tool_names = &deferred_names,
+    };
+
+    var rendered = try renderPromptPacket(allocator, &env);
+    defer rendered.deinit(allocator);
+
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "Connected MCP servers: kali") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "Always pass a target to nmap_scan.") != null);
+    // The deferred name is advertised, with the way to load its schema.
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "mcp__kali__nmap_scan") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "ToolSearch") != null);
+}
+
+test "bench-r9: a server with neither tools nor instructions produces no MCP reminder" {
+    const allocator = testing.allocator;
+    const env = types.PromptEnvelope{
+        .system_policy = "base-policy",
+        .instruction_stack = &.{},
+        .user_turn = "hello",
+        .tool_schemas = &.{},
+        .history = &.{},
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(100, 10, 10),
+        .cache_hints = &.{},
+    };
+
+    var rendered = try renderPromptPacket(allocator, &env);
+    defer rendered.deinit(allocator);
+
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-mcp-servers") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "Connected MCP servers") == null);
+}
+
+test "bench-r9: server instructions are cut at the documented limit" {
+    const allocator = testing.allocator;
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const long_text = "HEAD" ++ @import("comptime_str.zig").repeat("i", 400) ++ "TAIL";
+    const mcp_instrs = [_]types.McpServerInstruction{
+        .{ .name = "kali", .text = long_text },
     };
     const env = types.PromptEnvelope{
         .system_policy = "base-policy",
@@ -2086,11 +2208,22 @@ test "renderPromptPacket omits instructions for servers not in tool schemas" {
         .mcp_server_instructions = &mcp_instrs,
     };
 
-    var rendered = try renderPromptPacket(allocator, &env);
-    defer rendered.deinit(allocator);
+    // 408 characters is well inside the documented 4,096-character default.
+    {
+        var rendered = try renderPromptPacket(allocator, &env);
+        defer rendered.deinit(allocator);
+        try testing.expect(std.mem.indexOf(u8, rendered.system, "TAIL") != null);
+    }
 
-    try testing.expect(std.mem.indexOf(u8, rendered.system, "This should not appear.") == null);
-    try testing.expect(std.mem.indexOf(u8, rendered.system, "## ghost-server") == null);
+    // "Claude Code uses that number for both limits" -- including the one on
+    // server instructions.
+    {
+        try env_mod.setOverride(tool_search_policy.MAX_MCP_DESCRIPTION_LENGTH_ENV, "100");
+        var rendered = try renderPromptPacket(allocator, &env);
+        defer rendered.deinit(allocator);
+        try testing.expect(std.mem.indexOf(u8, rendered.system, "HEAD") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered.system, "TAIL") == null);
+    }
 }
 
 test "context budget adds overflow marker" {

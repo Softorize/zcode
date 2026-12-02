@@ -7,6 +7,7 @@ const common = @import("common.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const egress = @import("../core/egress.zig");
+const mcp_name = @import("../core/mcp_name.zig");
 
 const LocalAdapter = struct {
     base_url: []u8,
@@ -319,7 +320,7 @@ fn buildSystemPromptWithTools(allocator: std.mem.Allocator, system_prompt: []con
     const filter_tools = tool_schemas.len > 20;
 
     for (tool_schemas) |schema| {
-        if (filter_tools and !isCoreLocalTool(schema.name) and !std.mem.startsWith(u8, schema.name, "mcp::")) {
+        if (filter_tools and !isCoreLocalTool(schema.name) and !mcp_name.isMcpToolName(schema.name)) {
             continue;
         }
         try buf.appendSlice("\n## ");
