@@ -40,6 +40,7 @@ const messages_mod = @import("core/messages.zig");
 const cancel_reason_mod = @import("core/cancel_reason.zig");
 const synthetic_tool_result_mod = @import("core/synthetic_tool_result.zig");
 const max_output_escalation = @import("core/max_output_escalation.zig");
+const textual_tool_call = @import("core/textual_tool_call.zig");
 const wire_limits = @import("core/wire_limits.zig");
 const at_file_refs = @import("core/at_file_refs.zig");
 const mcp_prompt_command = @import("core/mcp_prompt_command.zig");
@@ -79,6 +80,7 @@ const session_memory_mod = @import("core/session_memory.zig");
 const memory_mod = @import("core/memory.zig");
 const memory_prompt_mod = @import("core/memory_prompt.zig");
 const subagent_scope = @import("core/subagent_scope.zig");
+const prompt_cache_ttl_mod = @import("core/prompt_cache_ttl.zig");
 const workspace_trust_mod = @import("core/workspace_trust.zig");
 const model_alias_mod = @import("core/model_alias.zig");
 const tool_error_mod = @import("tools/tool_error.zig");
@@ -271,6 +273,13 @@ pub const TerminalReason = enum {
     /// message report `is_error:true` and the process exit non-zero instead
     /// of telling CI the run succeeded.
     api_error,
+    /// The turn's final text was an UNEXECUTED tool call the model wrote as
+    /// plain text instead of emitting it through the provider's structured
+    /// tool-call channel (see `core/textual_tool_call.zig`). Nothing ran and
+    /// no answer was produced, so this must never be reported as a success:
+    /// before this reason existed such a turn exited 0 with raw
+    /// `<tool_call>...` markup standing in for the answer.
+    output_contract_violation,
 };
 
 pub const TurnResult = struct {
@@ -435,6 +444,17 @@ pub const ApprovalHandler = struct {
     /// message. Called once per dispatched tool call, before `prompt` may run.
     /// `null` for every non-relay handler (REPL, stdin) -- they are unaffected.
     setPending: ?*const fn (ctx: *anyopaque, tool_name: []const u8, input_json: []const u8, tool_use_id: []const u8) void = null,
+    /// The `updatedInput` object (raw JSON) this authorizer attached to the
+    /// approval it just gave, or null when it rewrote nothing. Borrowed from
+    /// the handler and only meaningful immediately after `prompt` returned an
+    /// approval for THIS call.
+    ///
+    /// `prompt` returns a bare yes/no, so a relay-shaped authorizer that can
+    /// rewrite a call ("To change the input, add `updatedInput` to the allow
+    /// object") has nowhere to put the rewrite; this is where the gate
+    /// collects it. `null` for every handler that cannot rewrite a call (the
+    /// REPL prompt, the stdin prompt) -- they are unaffected.
+    updatedInput: ?*const fn (ctx: *anyopaque) ?[]const u8 = null,
 };
 
 /// Minimum turn duration (seconds) at which we emit a terminal
@@ -621,6 +641,71 @@ fn findStructuredOutputCall(calls: []const parse_helpers.ToolCall) ?parse_helper
             std.mem.eql(u8, call.name, "structured_output")) return call;
     }
     return null;
+}
+
+/// True when this round's output is the `--json-schema` answer channel rather
+/// than ordinary tool work: a response schema is active and the model called
+/// `StructuredOutput`.
+///
+/// The predicate exists so the no-progress stall guard can stand aside. That
+/// guard is for a model stuck re-running a REAL tool, where another round can
+/// only reproduce the same result, and it ends the turn as `.completed`. A
+/// repeated `StructuredOutput` call is a different animal: the round did make
+/// progress -- the model was told what the validator rejected -- and the
+/// repeat is already bounded by `MAX_STRUCTURED_OUTPUT_RETRIES`, which FAILS
+/// the run. Letting the generic guard claim the round reported a model that
+/// never answered as a success: exit 0, an empty `result`, and no
+/// `structured_output` field at all.
+fn isSchemaAnswerRound(schema: ?[]const u8, calls: []const parse_helpers.ToolCall) bool {
+    if (schema == null) return false;
+    return findStructuredOutputCall(calls) != null;
+}
+
+/// `MAX_STRUCTURED_OUTPUT_RETRIES`: how many model responses one
+/// `--json-schema` run may spend trying to satisfy the schema.
+pub const MAX_STRUCTURED_OUTPUT_RETRIES_ENV: []const u8 = "MAX_STRUCTURED_OUTPUT_RETRIES";
+
+/// The schema-attempt budget for this turn: the environment's pin when it set
+/// one, otherwise the configured value.
+///
+/// Documented (env-vars): "Number of attempts Claude Code allows when the
+/// model's response fails validation against the `--json-schema` in
+/// non-interactive mode with the `-p` flag; after that many failed attempts
+/// with no valid output, the run fails. ... Defaults to 5, a first attempt
+/// plus four retries."
+///
+/// So despite the variable's name the number counts ATTEMPTS, not retries on
+/// top of a first try, and this is the one place that says so: a budget of N
+/// costs N model requests, never N + 1. The caller charges an attempt per
+/// non-conforming response and stops once the count reaches the budget.
+///
+/// A pinned `0` or an unparseable value is dropped rather than honoured, the
+/// same way `env_budgets.resolveMaxTurns` drops a pinned `0`: "allow no
+/// attempt at all" is not a budget any documented form can express, and
+/// reading a typo that way would silently disable `--json-schema` instead of
+/// bounding it. A *configured* 0 is left alone -- that is the in-process knob
+/// a caller sets deliberately to stop on the first non-conforming answer.
+pub fn resolveStructuredOutputAttempts(configured: u32, pinned: ?u32) u32 {
+    const value = pinned orelse return configured;
+    if (value == 0) return configured;
+    return value;
+}
+
+/// `MAX_STRUCTURED_OUTPUT_RETRIES`'s raw value as a pin, or null when it names
+/// no usable number. Kept separate from the env read so the parse is pure.
+pub fn parseStructuredOutputPin(raw: ?[]const u8) ?u32 {
+    const text = raw orelse return null;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return std.fmt.parseInt(u32, trimmed, 10) catch null;
+}
+
+/// `resolveStructuredOutputAttempts` with the environment read for the pin.
+fn structuredOutputAttemptBudget(configured: u32) u32 {
+    return resolveStructuredOutputAttempts(
+        configured,
+        parseStructuredOutputPin(env_mod.getenv(MAX_STRUCTURED_OUTPUT_RETRIES_ENV)),
+    );
 }
 
 /// The human-readable part of an API error response body, or null when there
@@ -865,6 +950,26 @@ pub fn shouldResetCwd(
     return .{ .reset = true, .note = true };
 }
 
+/// One tracked background-agent thread.
+///
+/// A `std.Thread` stays joinable after its function returns -- the host keeps
+/// the exited thread's stack and bookkeeping until someone joins it -- so the
+/// handle has to be reaped at some point other than process shutdown, or a
+/// session that spawns background agents one after another accumulates one
+/// dead-but-held thread per finished agent. The concurrency ceiling in
+/// `subagent_scope` bounds how many agents *run at once*, which is a
+/// different quantity and does not bound this one.
+///
+/// `finished` is the handshake that makes reaping cheap: `BackgroundCtx.run`
+/// sets it on its way out, so a parent that sees it true can join without
+/// blocking on agent work. It is a separate allocation rather than a field of
+/// the context because `run` destroys its own context before returning; this
+/// flag has to outlive that. The parent owns it and frees it after the join.
+const BackgroundThread = struct {
+    handle: std.Thread,
+    finished: *std.atomic.Value(bool),
+};
+
 pub const AgentRuntime = struct {
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -1104,7 +1209,11 @@ pub const AgentRuntime = struct {
     /// objects in main() would be a use-after-free. Track the handles
     /// and join them all in `deinit` so process shutdown blocks on
     /// outstanding background work.
-    background_threads: std.array_list.Managed(std.Thread),
+    ///
+    /// Entries for agents that have already finished are dropped on the way
+    /// into the next spawn (`reapFinishedBackgroundThreadsLocked`), so the
+    /// list measures agents *running*, not agents ever started.
+    background_threads: std.array_list.Managed(BackgroundThread),
     background_threads_lock: std.Io.Mutex = .init,
 
     /// swarm-tasks-10: registry of named background agents. Maps an
@@ -1535,7 +1644,7 @@ pub const AgentRuntime = struct {
             // value falls back to auto.
             .reasoning_effort = effort_level_mod.resolveStartup(cfg.reasoning_effort),
             .pending_response_schema = null,
-            .background_threads = std.array_list.Managed(std.Thread).init(allocator),
+            .background_threads = std.array_list.Managed(BackgroundThread).init(allocator),
             .prompt_sections_registry = prompt_sections.Registry.init(allocator),
             .instruction_cache = instructions_mod.DiscoveryCache.init(allocator),
             .git_capture_cache = context.GitCaptureCache.init(allocator),
@@ -1614,7 +1723,10 @@ pub const AgentRuntime = struct {
         // they share with this runtime or the process-scope objects
         // main() is about to tear down. Without this, /quit with a
         // spawned agent still running produces a use-after-free.
-        for (self.background_threads.items) |t| t.join();
+        for (self.background_threads.items) |t| {
+            t.handle.join();
+            self.allocator.destroy(t.finished);
+        }
         self.background_threads.deinit();
         // lsp-10: clean shutdown of persistent language servers on exit. Kills
         // every running server child (joining its reader thread) so quitting
@@ -1919,7 +2031,22 @@ pub const AgentRuntime = struct {
     /// spellings: default / acceptEdits / plan / bypassPermissions / dontAsk).
     /// Reuses the same strip/restore transition the REPL `/policy` wire runs so
     /// entering `plan` removes broad allow rules and leaving it restores them.
+    /// A bypass posture asked for mid-session that the run forbids. Reaches
+    /// the SDK caller as a `control_response` error (`sdk/control.zig`'s
+    /// `errorResponseFromErr`), which is the clear refusal the operator needs
+    /// -- previously `set_permission_mode {"mode":"bypassPermissions"}` was
+    /// the one route into the posture that neither `--restricted` nor
+    /// `permissions.disableBypassPermissionsMode` was consulted on, so a
+    /// locked-down headless session could switch itself wide open over its own
+    /// control channel.
+    pub const BypassModeRefused = error{PermissionBypassDisabled};
+
     pub fn setApprovalMode(self: *AgentRuntime, name: []const u8) !void {
+        if (permission_rules_mod.isBypassModeName(name) and
+            permission_rules_mod.bypassBlock(self.allocator, self.cwd) != null)
+        {
+            return BypassModeRefused.PermissionBypassDisabled;
+        }
         const new_mode = permission_decision_mod.modeFromString(name);
         const old_mode = self.permission_mode_override orelse .default;
         self.permission_mode_override = new_mode;
@@ -2288,6 +2415,43 @@ pub const AgentRuntime = struct {
         if (self.depth == 0) {
             mcp_prompt_expansion = self.expandMcpPromptCommand(prompt) catch null;
         }
+        // UserPromptExpansion, the `mcp_prompt` arm: an MCP server prompt is
+        // the second `expansion_type` the docs name, and it expands here. The
+        // event fires only once the command actually resolved to a prompt --
+        // "when a user-typed command EXPANDS into a prompt" -- so a `/not-a-
+        // command` that matched nothing never reports an expansion that did
+        // not happen. A block keeps the server's prompt text out of the
+        // request entirely; the slash-command arm lives at the two
+        // `slash_expansion.resolve` call sites, which own the expansion for
+        // commands and skills.
+        if (mcp_prompt_expansion != null) {
+            if (mcp_prompt_command.parse(prompt)) |inv| {
+                const qualified = std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ inv.server, inv.prompt }) catch "";
+                defer if (qualified.len > 0) self.allocator.free(qualified);
+                const expansion_hook = self.fireUserPromptExpansionHook(
+                    "mcp_prompt",
+                    if (qualified.len > 0) qualified else inv.prompt,
+                    inv.args,
+                    prompt,
+                );
+                if (expansion_hook.blocked) {
+                    const reason = expansion_hook.reason orelse
+                        try self.allocator.dupe(u8, "Command expansion blocked by a UserPromptExpansion hook.");
+                    defer self.allocator.free(reason);
+                    try self.appendHistoryTurn(.assistant, reason);
+                    emitProgress(reporter, "command expansion blocked by hook");
+                    return .{
+                        .final_text = try self.allocator.dupe(u8, reason),
+                        .tool_traces = try self.allocator.alloc(ToolTrace, 0),
+                        .rounds = 0,
+                        .compaction_applied = false,
+                        .strict_violation = false,
+                        .preprocessor_summary = try self.allocator.dupe(u8, ""),
+                    };
+                }
+                if (expansion_hook.reason) |r| self.allocator.free(r);
+            }
+        }
         const effective_prompt = mcp_prompt_expansion orelse prompt;
 
         // Preprocess `@path/to/file` references. When the user types
@@ -2395,12 +2559,19 @@ pub const AgentRuntime = struct {
         // normal completion leaves the default `.completed`. Returned on the
         // TurnResult so a JSON consumer need not string-match `final_text`.
         var terminal_reason: TerminalReason = .completed;
-        // Phase 22 (agent-loop-deep-11): structured-output retry counter. Counts
-        // schema-invalid final responses seen this turn when a response schema is
-        // active. Bounded by cfg.max_structured_output_retries; kept independent
-        // of max_tool_rounds so a schema-retry loop does not silently burn the
-        // rounds budget. Per-turn loop-local (reset by re-entering runTurn).
+        // Phase 22 (agent-loop-deep-11): structured-output attempt counter.
+        // Counts schema-invalid responses seen this turn when a response schema
+        // is active -- a non-conforming final TEXT and a non-conforming
+        // `StructuredOutput` payload are the same failure and share one budget.
+        // Kept independent of max_tool_rounds so a schema-retry loop does not
+        // silently burn the rounds budget. Per-turn loop-local (reset by
+        // re-entering runTurn).
         var structured_output_attempts: u32 = 0;
+        // `MAX_STRUCTURED_OUTPUT_RETRIES`, falling back to the configured
+        // value. Resolved ONCE per turn so every arm that charges an attempt
+        // measures itself against the same ceiling, and so the environment is
+        // read where the counting happens rather than at config-parse time.
+        const structured_output_budget = structuredOutputAttemptBudget(self.cfg.max_structured_output_retries);
 
         var summary_text = try self.allocator.dupe(u8, "");
         defer self.allocator.free(summary_text);
@@ -2918,6 +3089,7 @@ pub const AgentRuntime = struct {
                     prompt_mode,
                     !self.interactive,
                     &self.permission_rules,
+                    self.additional_directories,
                 );
                 defer built.envelope.deinit();
 
@@ -3439,15 +3611,22 @@ pub const AgentRuntime = struct {
                         null;
                     try self.appendHistoryTurnWithThinking(.assistant, parsed.assistant_text, turn_thinking);
 
-                    // Phase 22 (agent-loop-deep-11): structured-output retry cap.
+                    // Phase 22 (agent-loop-deep-11): structured-output attempt cap.
                     // When a response schema is active and this turn produced a final
                     // answer (text, no tool calls), validate it against the schema.
                     // On a schema mismatch, append the validator's corrective message
-                    // and retry -- up to cfg.max_structured_output_retries. When the
-                    // cap is reached, stop with the typed terminal reason instead of
+                    // and retry -- within `structured_output_budget`. When the budget
+                    // is spent, stop with the typed terminal reason instead of
                     // looping forever. Kept independent of max_tool_rounds so a
                     // schema-retry loop does not silently burn the rounds budget.
                     // Mirrors QueryEngine.ts:1024-1047 error_max_structured_output_retries.
+                    //
+                    // The attempt is charged BEFORE the budget is tested, because
+                    // the documented number counts attempts and not retries on top
+                    // of a first try ("Defaults to 5, a first attempt plus four
+                    // retries"). Testing first spent a budget of N on N + 1 model
+                    // requests -- one more round of tokens than the operator asked
+                    // to pay for, every time. See `resolveStructuredOutputAttempts`.
                     if (self.pending_response_schema != null and parsed.tool_calls.len == 0) {
                         var vres = try structured_output_mod.validate(
                             self.allocator,
@@ -3456,9 +3635,9 @@ pub const AgentRuntime = struct {
                         );
                         defer vres.deinit(self.allocator);
                         if (!vres.ok) {
-                            if (structured_output_attempts < self.cfg.max_structured_output_retries) {
-                                structured_output_attempts += 1;
-                                emitProgressFmt(reporter, "structured output did not match schema; retrying ({d}/{d})", .{ structured_output_attempts, self.cfg.max_structured_output_retries });
+                            structured_output_attempts += 1;
+                            if (structured_output_attempts < structured_output_budget) {
+                                emitProgressFmt(reporter, "structured output did not match schema; retrying ({d}/{d})", .{ structured_output_attempts, structured_output_budget });
                                 const detail = vres.error_message orelse "Output does not match the required schema.";
                                 const nudge = try std.fmt.allocPrint(
                                     self.allocator,
@@ -3469,13 +3648,9 @@ pub const AgentRuntime = struct {
                                 try self.appendHistoryTurn(.system, nudge);
                                 continue;
                             }
-                            // Cap reached: stop with the typed terminal reason.
+                            // Budget spent: stop with the typed terminal reason.
                             terminal_reason = .max_structured_output_retries;
-                            const cap_msg = try std.fmt.allocPrint(
-                                self.allocator,
-                                "Stopped after {d} attempts to produce schema-valid structured output. The model could not satisfy the required schema.",
-                                .{self.cfg.max_structured_output_retries},
-                            );
+                            const cap_msg = try self.schemaAttemptCapMessage(structured_output_attempts);
                             {
                                 errdefer self.allocator.free(cap_msg);
                                 try self.appendHistoryTurn(.assistant, cap_msg);
@@ -3604,6 +3779,84 @@ pub const AgentRuntime = struct {
                     compaction_mod.promoteToMemory(self.allocator, &self.snapshot);
                 }
 
+                // A `StructuredOutput` call IS the turn's final answer, not a
+                // step on the way to one -- and when its payload does not
+                // validate, the round belongs to the schema-attempt budget,
+                // not to the stall guard below.
+                //
+                // Documented (headless, "Get structured output"):
+                // `--json-schema` is delivered to the model as a tool it must
+                // "call exactly once at the end of your response", and the
+                // payload lands in the envelope's `structured_output` field.
+                // Documented (env-vars): `MAX_STRUCTURED_OUTPUT_RETRIES` is
+                // the "number of attempts Claude Code allows when the model's
+                // response fails validation against the --json-schema ...
+                // after that many failed attempts with no valid output, the
+                // run fails".
+                //
+                // This sits ABOVE the no-progress stall guard deliberately.
+                // A model that cannot satisfy the schema re-sends a
+                // byte-identical call, so the guard matched the previous
+                // round's signature and ended the turn as `.completed` --
+                // exit 0, an empty `result`, no `structured_output`, and the
+                // attempt budget never consulted even once. The whole
+                // retry/ceiling block further up could not reach this case
+                // either: it is guarded on `tool_calls.len == 0`, i.e. a
+                // final TEXT answer, so with the schema delivered as a tool
+                // the typed `max_structured_output_retries` reason was dead
+                // code and a failed run reported success.
+                if (self.pending_response_schema) |schema_json| {
+                    if (findStructuredOutputCall(parsed.tool_calls)) |call| {
+                        const candidate = try args_json_mod.toJsonObject(self.allocator, call.args);
+                        var accepted = false;
+                        {
+                            errdefer self.allocator.free(candidate);
+                            var vres = try structured_output_mod.validate(self.allocator, schema_json, candidate);
+                            defer vres.deinit(self.allocator);
+                            accepted = vres.ok;
+                        }
+                        if (accepted) {
+                            errdefer self.allocator.free(candidate);
+                            try self.appendHistoryTurn(.assistant, candidate);
+                            self.allocator.free(final_text);
+                            final_text = candidate;
+                            emitProgress(reporter, "structured output accepted");
+                            break;
+                        }
+                        self.allocator.free(candidate);
+
+                        // Charge the attempt. Under the budget the round falls
+                        // through to the normal dispatch path below, where the
+                        // tool answers this `tool_use` with the validator's
+                        // corrective message -- which is the only thing that
+                        // tells the model WHAT to fix, and which never ran
+                        // while the call was being refused by the approval
+                        // gate (see `approval.isAnswerChannelTool`).
+                        //
+                        // At the budget the run FAILS: the typed reason maps
+                        // to the `error_max_structured_output_retries` subtype
+                        // and a non-zero exit, which is what stops a pipeline
+                        // reading an empty `result` as an answer. Falling out
+                        // of the loop here leaves this round's `tool_use`
+                        // unanswered, which is harmless precisely because no
+                        // further request goes out.
+                        structured_output_attempts += 1;
+                        if (structured_output_attempts >= structured_output_budget) {
+                            terminal_reason = .max_structured_output_retries;
+                            const cap_msg = try self.schemaAttemptCapMessage(structured_output_attempts);
+                            {
+                                errdefer self.allocator.free(cap_msg);
+                                try self.appendHistoryTurn(.assistant, cap_msg);
+                            }
+                            self.allocator.free(final_text);
+                            final_text = cap_msg;
+                            emitProgress(reporter, "structured output retry cap reached");
+                            break;
+                        }
+                        emitProgressFmt(reporter, "structured output did not match schema; retrying ({d}/{d})", .{ structured_output_attempts, structured_output_budget });
+                    }
+                }
+
                 // No-progress stall guard. Build a signature of this round's
                 // output (trimmed assistant text + each tool call's name/args)
                 // and compare it to the previous round's. An identical, non-empty
@@ -3621,7 +3874,14 @@ pub const AgentRuntime = struct {
                     // A pure-text repeat (no tool calls) is deliberately NOT
                     // caught here: the bounded nudge branches below turn that
                     // into a forced tool call, which is a legitimate recovery.
+                    //
+                    // `isSchemaAnswerRound` is excluded for the reason that
+                    // predicate documents: a repeated `StructuredOutput` call
+                    // is the one repeat that HAS a documented ceiling of its
+                    // own, charged just above, and whose ceiling fails the run
+                    // where this guard would complete it.
                     if (parsed.tool_calls.len > 0 and round_sig.len > 0 and
+                        !isSchemaAnswerRound(self.pending_response_schema, parsed.tool_calls) and
                         last_round_sig.len > 0 and std.mem.eql(u8, last_round_sig, round_sig))
                     {
                         self.allocator.free(round_sig);
@@ -3755,9 +4015,23 @@ pub const AgentRuntime = struct {
                         {
                             action_reprompt_attempts += 1;
                             emitProgressFmt(reporter, "announced an action without a tool call; requesting it ({d}/{d})", .{ action_reprompt_attempts, maxActionRepromptAttemptsForProvider(self.active_provider) });
+                            // A model that TYPED its tool call into the
+                            // message body needs a different nudge from one
+                            // that merely narrated a plan: the generic "do it
+                            // now" invites it to retype the same markup. Tell
+                            // it what actually happened, and -- because this
+                            // fault shows up most when the model reaches for
+                            // a tool that does not exist -- that the advertised
+                            // set is the whole set, so "there is no such tool"
+                            // is an acceptable answer. Never synthesize the
+                            // call: inventing a dispatch for a tool nobody
+                            // offered is worse than refusing.
                             try self.appendHistoryTurn(
                                 .system,
-                                "You described what you would do but did not emit a tool call. Do it now: respond with the matching tool_call(s) -- e.g. WebFetch/WebSearch to research, Write/Edit to create or change files, Bash to run a command. Do not just restate the plan. If genuinely no action is appropriate, give your final answer plainly.",
+                                if (textual_tool_call.contains(parsed.assistant_text))
+                                    "Your last response contained tool-call markup written as ordinary message text, so it was NOT executed -- a tool call only runs when it is emitted through the tool-call channel, never when it is typed into your reply. Emit the call properly now, using only the tools listed for this session. If the tool you were reaching for is not in that list, it does not exist: say so plainly and either use a listed tool that achieves the same thing or give your final answer. If you only meant to SHOW that markup as part of an explanation, repeat your answer with the markup inside a fenced code block."
+                                else
+                                    "You described what you would do but did not emit a tool call. Do it now: respond with the matching tool_call(s) -- e.g. WebFetch/WebSearch to research, Write/Edit to create or change files, Bash to run a command. Do not just restate the plan. If genuinely no action is appropriate, give your final answer plainly.",
                             );
                             continue;
                         }
@@ -3854,9 +4128,16 @@ pub const AgentRuntime = struct {
                         action_tools_only_next_round = effective_mode == .execution and
                             (previous_round_had_tools or consecutive_read_only_stall_rounds > 0 or action_reprompt_attempts > 1);
                         emitProgressFmt(reporter, "requesting concrete tool calls (attempt {d}/{d})", .{ action_reprompt_attempts, max_action_reprompt_attempts });
+                        // Same split as the native branch above: markup typed
+                        // into the body is a different mistake from a bare
+                        // plan, and "no tool_calls were emitted" reads as
+                        // false to a model that can see the call it wrote.
                         try self.appendHistoryTurn(
                             .system,
-                            "TOOL CALL REQUIRED. Your last response contained only text -- no tool_calls were emitted. You must now respond with one or more concrete tool_calls. Do not write any explanation or plan. If you just announced an edit/write/update/test/commit, call the matching tool now. If genuinely no tools are needed, return FINAL_NO_ACTION with a brief reason.",
+                            if (textual_tool_call.contains(parsed.assistant_text))
+                                "TOOL CALL REQUIRED. Your last response contained tool-call markup written as ordinary message text, so nothing was executed -- a tool call only runs when it is emitted through the tool-call channel, never when it is typed into your reply. Emit it properly now, using only the tools listed for this session. If the tool you were reaching for is not in that list, it does not exist: say so plainly, or return FINAL_NO_ACTION with that reason. If you only meant to SHOW that markup as part of an explanation, repeat your answer with the markup inside a fenced code block."
+                            else
+                                "TOOL CALL REQUIRED. Your last response contained only text -- no tool_calls were emitted. You must now respond with one or more concrete tool_calls. Do not write any explanation or plan. If you just announced an edit/write/update/test/commit, call the matching tool now. If genuinely no tools are needed, return FINAL_NO_ACTION with a brief reason.",
                         );
                         continue;
                     }
@@ -3894,46 +4175,13 @@ pub const AgentRuntime = struct {
                     break;
                 }
 
-                // A `StructuredOutput` call IS the turn's final answer, not a
-                // step on the way to one.
-                //
-                // Documented (headless, "Get structured output"):
-                // `--json-schema` is delivered to the model as a tool and
-                // "the structured output [goes] in the structured_output
-                // field" -- the model is told to "call this tool exactly once
-                // at the end of your response". Running it as an ordinary tool
-                // and looping for more left the turn with nowhere to end: the
-                // model had already given its final answer, the loop asked
-                // for another, and the run exhausted its budget. The payload
-                // becomes `final_text`, which is where
-                // `sdk/headless.structuredOutputFor` reads the envelope's
-                // `structured_output` from.
-                //
-                // A payload that does NOT validate falls through to the
-                // normal dispatch path below, where the tool returns the
-                // validator's corrective message and the existing
-                // schema-retry accounting gets its chance to nudge the model.
-                if (self.pending_response_schema) |schema_json| {
-                    if (findStructuredOutputCall(parsed.tool_calls)) |call| {
-                        const candidate = try args_json_mod.toJsonObject(self.allocator, call.args);
-                        var accepted = false;
-                        {
-                            errdefer self.allocator.free(candidate);
-                            var vres = try structured_output_mod.validate(self.allocator, schema_json, candidate);
-                            defer vres.deinit(self.allocator);
-                            accepted = vres.ok;
-                        }
-                        if (accepted) {
-                            errdefer self.allocator.free(candidate);
-                            try self.appendHistoryTurn(.assistant, candidate);
-                            self.allocator.free(final_text);
-                            final_text = candidate;
-                            emitProgress(reporter, "structured output accepted");
-                            break;
-                        }
-                        self.allocator.free(candidate);
-                    }
-                }
+                // (The `StructuredOutput` answer channel was judged earlier in
+                // this round, above the no-progress stall guard: a valid
+                // payload ended the turn there, and a non-conforming one
+                // charged an attempt against `MAX_STRUCTURED_OUTPUT_RETRIES`
+                // and reaches dispatch below for the validator's corrective
+                // message. Do NOT re-add an acceptance arm here -- the guard
+                // sits between the two points and would pre-empt it.)
 
                 emitProgressFmt(reporter, "executing {d} tool call(s)", .{parsed.tool_calls.len});
                 var any_executed = false;
@@ -4028,6 +4276,15 @@ pub const AgentRuntime = struct {
                         }
 
                         for (ro_calls.items, 0..) |ro_call, ro_i| {
+                            // Stamp the relay the same way `executeToolCallDispatch`
+                            // does: this loop reaches `executeToolCall` directly, so
+                            // without it a `can_use_tool` request raised from here
+                            // carried the PREVIOUS dispatched call's tool_name/input,
+                            // and the previous call's `updatedInput` verdict was still
+                            // sitting in the relay's rewrite slot.
+                            if (self.sdk_relay) |relay| {
+                                if (relay.setPending) |setFn| setFn(relay.ctx, ro_call.name, ro_call.args, "");
+                            }
                             var decision = try agent_tools.executeToolCall(decide_ctx, ro_call.name, ro_call.args);
                             if (agent_tools.isAuthorizedNotExecuted(decision)) {
                                 try decisions.append(decision);
@@ -4596,6 +4853,84 @@ pub const AgentRuntime = struct {
             final_text = next_final_text;
         }
 
+        // ── Output contract: a turn may not end on an unexecuted tool call ──
+        //
+        // Every path above that ends the turn leaves the model's last
+        // assistant text in `final_text`. If that text IS a tool call the
+        // model typed into the message body, then nothing ran, no answer was
+        // produced, and the "answer" the caller gets is raw markup. Live-seen
+        // on a local GLM model: a turn ended on
+        // "...I'll wait for the background task to exit using Monitor.
+        // <tool_call>Monitor<arg_key>command</arg_key>..." and the process
+        // exited 0 as though the work were done -- which is the worst
+        // possible failure for an automated caller, because exit 0 is the
+        // signal it trusts.
+        //
+        // The reprompt above is the recovery; this is the contract. It is
+        // deliberately a backstop rather than an alternative: it runs
+        // whatever the provider class and whatever the reprompt budget did,
+        // including when `intent_reprompt_enabled` is off and no reprompt was
+        // ever attempted, so NO configuration can produce an exit-0 turn
+        // whose answer is unexecuted markup. The diagnostic that replaces the
+        // markup carries no markup of its own, so the contract holds for its
+        // own output too.
+        //
+        // ── Scope: `final_text` is not always an answer ─────────────────────
+        //
+        // With a response schema in force (`--json-schema`), `final_text` is
+        // a MACHINE payload rather than prose: the structured-output paths
+        // above put the schema-validated JSON there -- the `StructuredOutput`
+        // tool's arguments, or a closing message that validated against the
+        // schema -- and `sdk/headless.structuredOutputFor` reads the result
+        // envelope's `structured_output` field straight off it. The guard's
+        // premise, "the answer is markup the model typed instead of calling a
+        // tool", is simply false of such a payload, and the detector's
+        // exemptions cannot rescue it: a fence and an inline code span are
+        // MARKDOWN notions, and a JSON document has neither, so every marker
+        // inside a JSON string value counted as plain text. A payload that
+        // merely REPORTED this failure mode -- the natural shape of a
+        // `--json-schema` call that asks a model about tool-call markup --
+        // was therefore freed, replaced with English prose and reported as
+        // `error_during_execution`, and because `structuredOutputFor` yields
+        // nothing for a final text that does not start with `{`/`[` the
+        // caller lost its `structured_output` field along with its exit code.
+        //
+        // Re-deciding it here, rather than carrying a flag down from the
+        // structured-output `break`, is what keeps the exemption from going
+        // stale: every later write to `final_text` (a stall message, the
+        // max-rounds stop, the answer a Stop-hook continuation produced) is
+        // judged on its own, and `isStructuredPayload` fails closed -- raw
+        // markup is not parseable JSON, so no schema can make it a payload.
+        const final_text_is_structured_payload = try structured_output_mod.isStructuredPayload(
+            self.allocator,
+            self.pending_response_schema,
+            final_text,
+        );
+        if (!final_text_is_structured_payload) if (textual_tool_call.find(final_text)) |typed_call| {
+            // Same precedence rule as the max-rounds stop above: an earlier
+            // terminal break (a hard provider failure, a host interrupt, a
+            // budget cap) already said something truer about why the turn
+            // ended, and both reasons report an error either way. The answer
+            // text is replaced regardless -- that part is the contract.
+            if (terminal_reason == .completed) terminal_reason = .output_contract_violation;
+            const contract_msg = if (typed_call.tool_name) |name|
+                try std.fmt.allocPrint(
+                    self.allocator,
+                    "Stopped: the model ended its turn by writing a tool call as message text instead of emitting one, so nothing ran and no answer was produced. It was reaching for a tool named \"{s}\". Retry, or switch to a model/provider that returns tool calls in the structured tool-call field.",
+                    .{name},
+                )
+            else
+                try self.allocator.dupe(
+                    u8,
+                    "Stopped: the model ended its turn by writing a tool call as message text instead of emitting one, so nothing ran and no answer was produced. Retry, or switch to a model/provider that returns tool calls in the structured tool-call field.",
+                );
+            errdefer self.allocator.free(contract_msg);
+            emitProgress(reporter, "model ended the turn on an unexecuted tool call written as text");
+            try self.appendHistoryTurn(.assistant, contract_msg);
+            self.allocator.free(final_text);
+            final_text = contract_msg;
+        };
+
         emitProgress(reporter, "saving session state");
         // Record the working directory as the session's origin breadcrumb
         // (sessions-04) so a picker can later show "(from <dir>)".
@@ -5069,10 +5404,22 @@ pub const AgentRuntime = struct {
         return self.promptSkillPermission(spec, name, args, skill_key);
     }
 
+    /// bench-r7: has this session no approver at all, so that anything which
+    /// would otherwise prompt is auto-denied without ever asking? The runtime's
+    /// view of the same predicate `agent_tools.noApprovalSurface` applies to
+    /// every tool seam -- `--permission-prompts none` for one headless run,
+    /// `permissions.denyInsteadOfPrompting` for every session kind, including
+    /// an interactive one. Like the tool-side predicate it can only ever REMOVE
+    /// an approver, never add one.
+    fn noApprovalSurface(self: *const AgentRuntime) bool {
+        return self.cfg.noApprovalSurface();
+    }
+
     /// Prompt the user to approve running a model-invoked skill, persisting a
     /// session-approve on "always". Returns null when the run is approved (the
     /// caller proceeds) or a denied/blocked trace otherwise. Non-interactive
-    /// runs cannot prompt, so the skill is denied by default.
+    /// runs cannot prompt, so the skill is denied by default -- and so is a
+    /// session with no approval surface at all (bench-r7), interactive or not.
     fn promptSkillPermission(self: *AgentRuntime, spec: *const skills_types.SkillSpec, name: []const u8, args: []const u8, skill_key: []const u8) !?ToolTrace {
         const message = try std.fmt.allocPrint(
             self.allocator,
@@ -5081,14 +5428,23 @@ pub const AgentRuntime = struct {
         );
         defer self.allocator.free(message);
 
-        const prompt_ctx: ?*anyopaque = if (self.interactive) if (self.approval_handler) |h| h.ctx else null else null;
-        const prompt_cb: ?ApprovalPromptFn = if (self.interactive) if (self.approval_handler) |h| h.prompt else null else null;
+        // bench-r7: this is the one prompt seam that lives in the runtime
+        // rather than in `agent_tools`, so it needs the predicate threaded in
+        // by hand. "No approval surface" wins over the installed
+        // `approval_handler` AND over `self.interactive`: nobody answers, so
+        // the gate must auto-deny instead of showing a prompt that would hang
+        // an unattended session. Mirrors `agent_tools.effectiveApproval` /
+        // `effectiveInteractive`, which already drop the approver and force
+        // the gate's interactivity to false for the same two switches.
+        const can_prompt = self.interactive and !self.noApprovalSurface();
+        const prompt_ctx: ?*anyopaque = if (can_prompt) if (self.approval_handler) |h| h.ctx else null else null;
+        const prompt_cb: ?ApprovalPromptFn = if (can_prompt) if (self.approval_handler) |h| h.prompt else null else null;
 
         const decision = try approval_mod.evaluate(
             "manual",
             .LOW,
             false,
-            self.interactive,
+            can_prompt,
             false,
             self.yolo_mode,
             prompt_ctx,
@@ -5559,8 +5915,13 @@ pub const AgentRuntime = struct {
     /// is refused up front by the caller when `self.depth > 0` (this runtime is
     /// itself a spawned sub-agent), matching the reference's `isEnabled:()=>!Ci()`
     /// nesting guard one level earlier than the tool-dispatch depth counter.
+    ///
+    /// The concurrency ceiling is applied in `.count_only` mode: "An in-session
+    /// fork started with `/subtask` takes a slot but is never blocked by the
+    /// limit." The slot is still taken, so the fork cannot be used to run more
+    /// agents at once than the ceiling names.
     pub fn spawnSubtaskAgent(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig) ![]u8 {
-        return spawnChildAgent(@ptrCast(self), config);
+        return spawnChildAgentWithAdmission(self, config, .count_only);
     }
 
     /// swarm-tasks-11: the resolved working directory (and bookkeeping) for a
@@ -5630,9 +5991,28 @@ pub const AgentRuntime = struct {
         }
     }
 
+    /// How `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` applies to one spawn.
+    ///
+    /// "The limit applies only to subagents Claude spawns with the Agent
+    /// tool. An in-session fork started with `/subtask` takes a slot but is
+    /// never blocked by the limit." Both arms count, so the live total is the
+    /// number of agents actually running either way; only `.enforce` can
+    /// refuse.
+    const ConcurrencyAdmission = enum { enforce, count_only };
+
+    /// The `AgentRunConfig` spawn entry point the Agent/Task tool dispatch
+    /// holds as a function pointer. Everything the model can reach arrives
+    /// here, so this is the arm the concurrency ceiling is enforced on.
     fn spawnChildAgent(opaque_self: *anyopaque, config: @import("tools/agent.zig").AgentRunConfig) anyerror![]u8 {
         const self: *AgentRuntime = @ptrCast(@alignCast(opaque_self));
+        return spawnChildAgentWithAdmission(self, config, .enforce);
+    }
 
+    fn spawnChildAgentWithAdmission(
+        self: *AgentRuntime,
+        config: @import("tools/agent.zig").AgentRunConfig,
+        admission: ConcurrencyAdmission,
+    ) anyerror![]u8 {
         // `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`: "Number of subagent layers
         // allowed below the main conversation (default: 3). ... a subagent at
         // the third layer can't spawn further; set `1` to turn nesting off."
@@ -5657,6 +6037,47 @@ pub const AgentRuntime = struct {
             }
         }
 
+        // `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`: "By default, at least 20
+        // subagents can run at once in a session. At the limit, spawning
+        // another with the Agent tool fails with `Concurrent subagent limit
+        // reached`, and the error tells Claude not to retry."
+        //
+        // The sibling of the depth gate above -- the other operator ceiling
+        // on spawning -- and it sits here for the same reason: ahead of the
+        // fork, background and foreground branches, each of which puts one
+        // more agent in flight. It also replaces the hardcoded bound the
+        // background path used to carry, which counted entries in an
+        // append-only thread list and so never shrank as agents finished.
+        //
+        // `tryAcquireConcurrencySlot` both tests and takes the slot, in one
+        // atomic step, because background agents admit themselves from their
+        // own threads. `.count_only` (a `/subtask` fork, which the user asked
+        // for directly) takes its slot without the test -- see
+        // `ConcurrencyAdmission`.
+        switch (admission) {
+            .count_only => subagent_scope.takeConcurrencySlot(),
+            .enforce => if (!subagent_scope.tryAcquireConcurrencySlot()) {
+                return std.fmt.allocPrint(
+                    self.allocator,
+                    "{s}\nConcurrent subagent limit reached: {d} subagents are already running and {s}={d} allows no more.\nDo not retry this spawn. Wait for a running subagent to finish, or do the work in this agent instead.",
+                    .{
+                        tool_error_mod.marker,
+                        subagent_scope.liveConcurrencyCount(),
+                        subagent_scope.MAX_CONCURRENT_ENV,
+                        subagent_scope.maxConcurrentFromEnv(),
+                    },
+                );
+            },
+        }
+        // The slot is held from here until the child is no longer running.
+        // A foreground child runs inline inside this function, so returning
+        // from it IS that child finishing. A background or forked child
+        // outlives the call, so its thread takes the slot over and sets
+        // `slot_handed_off`, which disarms this release; every path that
+        // fails to detach a thread leaves it false and gives the slot back.
+        var slot_handed_off = false;
+        defer if (!slot_handed_off) subagent_scope.releaseConcurrencySlot();
+
         // Permission gate (defense in depth, permissions-15): a deny rule
         // `Agent(<type>)` blocks the sub-agent from being spawned. The activation
         // path also gates, but this stops the denied type before we construct a
@@ -5676,7 +6097,7 @@ pub const AgentRuntime = struct {
             // unconditionally a background spawn regardless of
             // `run_in_background`.
             if (parse_helpers.eqlIgnoreCase(requested, "fork")) {
-                return spawnForkAgent(self, config);
+                return spawnForkAgent(self, config, &slot_handed_off);
             }
         }
 
@@ -5684,7 +6105,7 @@ pub const AgentRuntime = struct {
         // and writes the result to the task notification file. The
         // parent returns immediately with a status message.
         if (config.run_in_background) {
-            return spawnBackgroundAgent(self, config, true);
+            return spawnBackgroundAgent(self, config, true, &slot_handed_off);
         }
 
         // swarm-tasks-11: resolve the child's working directory from the
@@ -6342,7 +6763,18 @@ pub const AgentRuntime = struct {
         if (std.mem.eql(u8, old_cwd, new_cwd)) return;
         var result = hooks_mod.runEvent(self.allocator, .{
             .event = .cwd_changed,
-            .cwd = new_cwd,
+            // `.cwd` is the hook-SETTINGS-DISCOVERY root, not the directory
+            // being reported -- see `hooks.HookContext.new_cwd`. It used to be
+            // `new_cwd`, which meant that the instant a `cd sub/dir` fired this
+            // event the dispatcher looked for project-scope hooks at
+            // `<new_cwd>/.claude/settings.json` (project scope is a single
+            // non-walking path). The project's own settings.json was no longer
+            // on that path, so the CwdChanged hook configured in it was never
+            // found and the event fired into an empty hook set -- observably
+            // identical to the event not existing, which is exactly the
+            // direnv-style setup the docs name as the reason for it.
+            .cwd = self.cwd,
+            .new_cwd = new_cwd,
             .old_cwd = old_cwd,
             .session_id = self.session_id,
             .transcript_path = self.transcript_path,
@@ -6981,6 +7413,12 @@ pub const AgentRuntime = struct {
             .permission_mode_override = self.permission_mode_override,
             .shell_snapshot_path = self.shell_snapshot_path,
             .web_fetch_ctx = self.buildWebFetchContext(),
+            // What the `StructuredOutput` handler validates the model's final
+            // payload against. The loop re-validates it too, to decide whether
+            // the turn is over; this is what lets the TOOL answer a rejected
+            // payload with the validator's corrective message instead of
+            // accepting it.
+            .response_schema = self.pending_response_schema,
             .auto_mem_dir = self.auto_mem_dir_restriction,
             .session_mem_file = self.session_mem_file_restriction,
             .session_id = self.session_id,
@@ -7016,7 +7454,33 @@ pub const AgentRuntime = struct {
         self.additional_directories = next;
     }
 
-    fn callModel(self: *AgentRuntime, request: types.ModelRequest) !types.ModelResponse {
+    /// Apply `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` -- "the prompt cache TTL
+    /// for requests outside the main conversation, such as subagents,
+    /// workflows, and background work" -- to a request about to go out.
+    ///
+    /// `self.depth` is the signal: 0 is the main conversation, anything above
+    /// it is a spawned child, and this method is the per-runtime funnel every
+    /// request passes through, so it is the last point that still knows which
+    /// of the two this is. `agent_history.callModel` below applies the
+    /// conversation-wide chain and does not, which is why the decision is
+    /// marked on the request rather than re-derived there.
+    ///
+    /// The main conversation is returned untouched, so with the variable set
+    /// the nested request carries the hour-long lifetime and the main loop
+    /// keeps paying the five-minute cache-write rate on every turn -- the
+    /// whole reason the variable is separate from
+    /// `CLAUDE_CODE_PROMPT_CACHE_TTL`.
+    fn withSubagentCacheTtl(self: *AgentRuntime, request: types.ModelRequest) types.ModelRequest {
+        if (self.depth == 0) return request;
+        const ttl = subagent_scope.promptCacheTtlFromEnv() orelse return request;
+        var scoped = request;
+        scoped.prompt_cache_ttl = ttl.wireValue() orelse "";
+        scoped.prompt_cache_ttl_decided = true;
+        return scoped;
+    }
+
+    fn callModel(self: *AgentRuntime, raw_request: types.ModelRequest) !types.ModelResponse {
+        const request = self.withSubagentCacheTtl(raw_request);
         // Gated, announced fallback swap on repeated overload (PRD #534, Phase
         // 7.4). agent_history.callModel writes the configured fallback model
         // name here and returns error.FallbackTriggered after
@@ -7185,6 +7649,23 @@ pub const AgentRuntime = struct {
         return false;
     }
 
+    /// The answer text for a `--json-schema` turn that spent its whole attempt
+    /// budget without a conforming payload. Owned by the caller.
+    ///
+    /// Shared by both arms that can spend the budget -- a non-conforming final
+    /// TEXT and a non-conforming `StructuredOutput` payload -- so a pipeline
+    /// reads one message for one failure however the model chose to answer.
+    /// It reports the attempts actually MADE, not the ceiling: a run whose
+    /// budget was never reached (an in-process caller that configured 0) would
+    /// otherwise claim a number of attempts that never happened.
+    fn schemaAttemptCapMessage(self: *AgentRuntime, attempts: u32) ![]u8 {
+        return std.fmt.allocPrint(
+            self.allocator,
+            "Stopped after {d} attempt(s) to produce schema-valid structured output. The model could not satisfy the required schema.",
+            .{attempts},
+        );
+    }
+
     fn appendHistoryTurn(self: *AgentRuntime, role: types.HistoryRole, content: []const u8) !void {
         try self.history.append(self.session_id, role, content);
     }
@@ -7288,6 +7769,43 @@ pub const AgentRuntime = struct {
             break :blk null;
         };
         return .{ .blocked = result.blocked, .reason = reason };
+    }
+
+    /// Fire `UserPromptExpansion` for a user-typed command that is about to
+    /// expand into a prompt: "When a user-typed command expands into a prompt,
+    /// before it reaches Claude. Can block the expansion."
+    ///
+    /// This is the event PreToolUse structurally cannot cover. A `/deploy` the
+    /// user types themselves never becomes a tool call, so a session whose only
+    /// gate is PreToolUse has nothing to log it with and nothing to refuse it
+    /// with -- which is why the docs' own example for this event is "blocking
+    /// `/deploy` unless an approval file is present".
+    ///
+    /// `expansion_type` is the documented discriminator: `"slash_command"` for a
+    /// custom command or skill, `"mcp_prompt"` for an MCP server prompt. Both of
+    /// zcode's expansion seams go through here so one event means one behaviour
+    /// across them, and `command_name` is the name the user typed, because that
+    /// is the documented matcher target.
+    ///
+    /// The caller owns the outcome's `reason` and must honour `blocked` by NOT
+    /// dispatching the expanded body -- returning early is the whole point of
+    /// the event, and an unblocked expansion that merely logs the refusal is
+    /// the failure mode this is meant to prevent.
+    pub fn fireUserPromptExpansionHook(
+        self: *AgentRuntime,
+        expansion_type: []const u8,
+        command_name: []const u8,
+        command_args: []const u8,
+        typed_prompt: []const u8,
+    ) LifecycleOutcome {
+        return self.fireLifecycleHook(.{
+            .event = .user_prompt_expansion,
+            .cwd = self.cwd,
+            .expansion_type = expansion_type,
+            .command_name = command_name,
+            .command_args = command_args,
+            .prompt = typed_prompt,
+        });
     }
 
     /// A live `allowed-tools` grant, as handed out by `grantTurnAllowedTools`
@@ -8100,7 +8618,16 @@ pub const AgentRuntime = struct {
     /// seeding the child's prompt with it -- the child genuinely sees every
     /// prior turn, just as plain text context rather than replayed
     /// structured history entries.
-    fn spawnForkAgent(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig) anyerror![]u8 {
+    ///
+    /// `slot_handed_off` is the concurrency slot `spawnChildAgentWithAdmission`
+    /// took; see
+    /// the gate there. A fork is always a background spawn, so the slot goes
+    /// the same way as for any other background child.
+    fn spawnForkAgent(
+        self: *AgentRuntime,
+        config: @import("tools/agent.zig").AgentRunConfig,
+        slot_handed_off: *bool,
+    ) anyerror![]u8 {
         const seeded_prompt = try buildForkSeededPrompt(self.allocator, self.history.view(), config.prompt);
         defer self.allocator.free(seeded_prompt);
 
@@ -8119,7 +8646,7 @@ pub const AgentRuntime = struct {
         // "apart from a forked subagent, which reuses the conversation's own
         // prompt": --append-subagent-system-prompt is the one piece of
         // subagent scope a fork does NOT take.
-        return self.spawnBackgroundAgent(forked, false);
+        return self.spawnBackgroundAgent(forked, false, slot_handed_off);
     }
 
     /// Render `history` as a flat `role: content` transcript and seed it
@@ -8145,8 +8672,67 @@ pub const AgentRuntime = struct {
         return std.fmt.allocPrint(allocator, "{s}/{s}", .{ provider, model });
     }
 
+    /// Join and drop every tracked background thread that has already run to
+    /// completion, so this runtime holds host threads only for agents that
+    /// are still working. Call with `background_threads_lock` held.
+    ///
+    /// This is the cumulative half of the anti-exhaustion story; the
+    /// concurrency ceiling is the simultaneous half. See the long comment at
+    /// the call site in `spawnBackgroundAgent` for why neither one covers the
+    /// other, and `BackgroundThread` for why a finished thread still costs
+    /// something until it is joined.
+    ///
+    /// Each join here is on a thread whose `run` has already reached its last
+    /// defers, so it does not wait on agent work -- the point of the
+    /// `finished` flag is precisely that this sweep never blocks the spawn it
+    /// runs ahead of.
+    fn reapFinishedBackgroundThreadsLocked(self: *AgentRuntime) void {
+        var i: usize = 0;
+        while (i < self.background_threads.items.len) {
+            const entry = self.background_threads.items[i];
+            if (!entry.finished.load(.acquire)) {
+                i += 1;
+                continue;
+            }
+            entry.handle.join();
+            self.allocator.destroy(entry.finished);
+            // `swapRemove` moves the last entry into slot `i`, so `i` is not
+            // advanced: the entry now sitting there has not been tested yet.
+            _ = self.background_threads.swapRemove(i);
+        }
+    }
+
+    /// Join every tracked background thread, finished or not, and empty the
+    /// list. Tests only: a case that spawns background agents needs them all
+    /// done (and their handles released) before it inspects the result or
+    /// hands the next case a clean slate. `deinit` does the same thing
+    /// inline, because it must also free the list itself.
+    fn joinBackgroundThreadsForTest(self: *AgentRuntime) void {
+        self.background_threads_lock.lock(core_rt.io) catch {};
+        defer self.background_threads_lock.unlock(core_rt.io);
+        for (self.background_threads.items) |t| {
+            t.handle.join();
+            self.allocator.destroy(t.finished);
+        }
+        self.background_threads.clearRetainingCapacity();
+    }
+
     /// `apply_prompt_append` is false only for a fork; see `spawnForkAgent`.
-    fn spawnBackgroundAgent(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig, apply_prompt_append: bool) ![]u8 {
+    ///
+    /// `slot_handed_off` is the `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` slot
+    /// `spawnChildAgentWithAdmission` took for this spawn. It is set true only once a
+    /// thread is actually running, because from that moment `BackgroundCtx.run`
+    /// is what gives the slot back; every earlier return leaves it false so
+    /// the caller's `defer` releases instead. Getting this wrong in either
+    /// direction is a slow session-wide failure rather than a crash: a leaked
+    /// slot shrinks the ceiling for the rest of the session, a double release
+    /// lets the ceiling be exceeded.
+    fn spawnBackgroundAgent(
+        self: *AgentRuntime,
+        config: @import("tools/agent.zig").AgentRunConfig,
+        apply_prompt_append: bool,
+        slot_handed_off: *bool,
+    ) ![]u8 {
         // swarm-tasks-11: resolve the background agent's working directory from
         // its isolation/cwd before duping the prompt, so a worktree notice can
         // be folded into the owned prompt and the worktree path threaded into
@@ -8255,8 +8841,34 @@ pub const AgentRuntime = struct {
             model: ?[]u8,
             max_rounds: ?usize,
             task_id: []u8,
+            /// This agent's entry in the parent's `background_threads` list
+            /// (see `BackgroundThread`). Owned by the parent, which frees it
+            /// after joining; `run` only ever stores `true` into it.
+            finished: *std.atomic.Value(bool),
 
             fn run(ctx: *@This()) void {
+                // Held in a local because the cleanup defer below destroys
+                // `ctx` before either of the two defers above it runs.
+                const finished = ctx.finished;
+                // The `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` slot this agent
+                // occupies, handed over by `spawnBackgroundAgent` once this
+                // thread started. Released on EVERY exit from `run`,
+                // including the init/activate/model failure returns below:
+                // a background agent that died on its first instruction is
+                // not running, and holding its slot would shrink the
+                // session's ceiling for good.
+                //
+                // Registered first, so it runs LAST: the slot going back is
+                // the final act of a background agent, after the handle has
+                // been marked reapable. A parent that watches the count
+                // drain therefore knows every handle it holds can be joined
+                // without waiting on agent work.
+                defer subagent_scope.releaseConcurrencySlot();
+                // Tells the parent this handle is joinable now rather than at
+                // process shutdown; see `BackgroundThread`. The thread is
+                // still a hair short of exiting when this is set, so the
+                // parent's `join` is what actually reclaims it.
+                defer finished.store(true, .release);
                 defer {
                     // swarm-tasks-11: tear down the worktree before freeing its
                     // path so finished background agents do not leak worktrees.
@@ -8338,7 +8950,19 @@ pub const AgentRuntime = struct {
             }
         };
 
-        const ctx = try self.allocator.create(BackgroundCtx);
+        // Allocated before the context because the context is initialised
+        // with it, and owned by this runtime rather than by the thread: `run`
+        // destroys its own context on the way out, and this flag has to
+        // survive that so the parent can still read it. No `errdefer`: the
+        // two paths that can fail before the thread exists destroy it by
+        // hand, and once the thread is running nothing may free it.
+        const finished = try self.allocator.create(std.atomic.Value(bool));
+        finished.* = .init(false);
+
+        const ctx = self.allocator.create(BackgroundCtx) catch |err| {
+            self.allocator.destroy(finished);
+            return err;
+        };
         ctx.* = .{
             .allocator = self.allocator,
             .cwd = iso.cwd,
@@ -8360,6 +8984,7 @@ pub const AgentRuntime = struct {
             .model = model_ref,
             .max_rounds = config.max_rounds,
             .task_id = task_id_owned,
+            .finished = finished,
         };
         // Ownership of iso.cwd / iso.worktree_path / repo_cwd_owned / prompt_owned
         // / agent_name / model_ref / task_id_owned now lives in ctx, freed by
@@ -8367,32 +8992,44 @@ pub const AgentRuntime = struct {
         // below, ctx is destroyed and the function-level errdefers free these
         // backing allocations (matching the pre-existing pattern).
 
-        // Bound the pool of background agents so a prompt-injected
-        // loop ("spawn 10000 agents that each spawn 10000 agents")
-        // can't exhaust host threads. 32 concurrent background
-        // agents is plenty for legitimate workflows; beyond that we
-        // refuse the spawn with a clear error and let the caller
-        // decide what to do.
-        const max_background_agents: usize = 32;
+        // Two bounds, for two different quantities, and the host runs out of
+        // threads if either is missing.
+        //
+        // Agents running *at once* are bounded by the concurrency gate in
+        // `spawnChildAgentWithAdmission`, which every route into this function
+        // passes through first -- that is what stops "spawn 10000 agents that
+        // each spawn 10000 agents" in its parallel form.
+        //
+        // Threads *held* by this runtime are bounded by the reap below, which
+        // is what stops the same loop in its sequential form: an agent that
+        // has finished no longer occupies a concurrency slot, but its
+        // `std.Thread` stays joinable -- and so keeps its stack and host
+        // bookkeeping -- until someone joins it. The previous bound here (32
+        // entries in a list that was only ever appended to and only joined in
+        // `deinit`) accidentally covered this one by refusing the 33rd spawn
+        // of the session, at the cost of wedging any long session for good.
+        // Reaping covers it without that cost: the list length stays within
+        // one of the number of agents actually running.
         self.background_threads_lock.lock(core_rt.io) catch {};
-        const live_count = self.background_threads.items.len;
-        self.background_threads_lock.unlock(core_rt.io);
-        if (live_count >= max_background_agents) {
-            self.allocator.destroy(ctx);
-            return error.TooManyBackgroundAgents;
-        }
+        defer self.background_threads_lock.unlock(core_rt.io);
+        self.reapFinishedBackgroundThreadsLocked();
 
         const handle = std.Thread.spawn(.{}, BackgroundCtx.run, .{ctx}) catch {
             self.allocator.destroy(ctx);
+            self.allocator.destroy(finished);
             return error.ThreadSpawnFailed;
         };
-        self.background_threads_lock.lock(core_rt.io) catch {};
-        defer self.background_threads_lock.unlock(core_rt.io);
-        self.background_threads.append(handle) catch {
+        // The thread is running; from here `BackgroundCtx.run`'s defer is what
+        // returns the concurrency slot, so the caller's must not.
+        slot_handed_off.* = true;
+        self.background_threads.append(.{ .handle = handle, .finished = finished }) catch {
             // The thread is already running and will eventually self-destruct
             // its context. We lose the ability to join it at deinit, which
             // reopens the shutdown-race window for this one spawn, but the
-            // alternative is to abort the already-running work.
+            // alternative is to abort the already-running work. `finished` is
+            // deliberately leaked rather than freed: the running thread still
+            // writes to it, and with no handle to join there is no later
+            // moment that is known to be after that write.
         };
 
         return std.fmt.allocPrint(
@@ -8586,6 +9223,7 @@ pub const AgentRuntime = struct {
             @fromBackingInt(@intCast(@backingInt(effective_mode))),
             !self.interactive,
             &self.permission_rules,
+            self.additional_directories,
         );
         defer built.envelope.deinit();
 
@@ -8866,6 +9504,282 @@ test "bench-r4 subagent-scope: the AgentRun dispatch layer adds no depth cap of 
     try testing.expect(!tool_error_mod.isError(trace.output));
     try testing.expect(std.mem.indexOf(u8, trace.output, "nesting depth") == null);
     try testing.expect(std.mem.indexOf(u8, trace.output, "background_agent_id=") != null);
+}
+
+test "bench-r7 subagent-scope: CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS refuses the spawn past the ceiling" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    // The in-flight count is process-global (one session, many runtimes), so
+    // hand this case a drained session and leave one behind.
+    subagent_scope.resetConcurrencyForTest();
+    defer subagent_scope.resetConcurrencyForTest();
+    try env_mod.setOverride(subagent_scope.MAX_CONCURRENT_ENV, "1");
+
+    // Background, so each admitted spawn returns without a model round trip
+    // and stays in flight on its own thread -- which is exactly the state the
+    // ceiling is about.
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "do half the work",
+        .agent = "general-purpose",
+        .run_in_background = true,
+    };
+
+    const first = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(first);
+    try testing.expect(!tool_error_mod.isError(first));
+
+    // "At the limit, spawning another with the Agent tool fails with
+    // `Concurrent subagent limit reached`, and the error tells Claude not to
+    // retry": an error result for this exact tool_use (the marker is what puts
+    // `is_error: true` on the wire), naming the variable so an operator can
+    // find the knob, and saying not to retry so the model does not spin.
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, "Concurrent subagent limit reached") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.MAX_CONCURRENT_ENV) != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "Do not retry") != null);
+
+    // A refusal must not itself consume a slot, or every refusal would make
+    // the next one more certain.
+    try testing.expectEqual(@as(u32, 1), subagent_scope.liveConcurrencyCount());
+
+    // The count is of agents RUNNING, not of agents ever started: once the
+    // first one finishes, the session admits another. This is the regression
+    // the old bound could not express -- it counted entries in an append-only
+    // thread list, so a ceiling of 1 wedged the session for good.
+    h.runtime.joinBackgroundThreadsForTest();
+    try testing.expectEqual(@as(u32, 0), subagent_scope.liveConcurrencyCount());
+
+    const third = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(third);
+    try testing.expect(!tool_error_mod.isError(third));
+}
+
+test "bench-r7 subagent-scope: a /subtask fork takes a concurrency slot but is never refused" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    subagent_scope.resetConcurrencyForTest();
+    defer subagent_scope.resetConcurrencyForTest();
+    try env_mod.setOverride(subagent_scope.MAX_CONCURRENT_ENV, "1");
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "take this half",
+        .agent = "general-purpose",
+        .run_in_background = true,
+    };
+
+    // Fill the ceiling with a model-spawned agent.
+    const first = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(first);
+    try testing.expect(!tool_error_mod.isError(first));
+
+    // "An in-session fork started with `/subtask` takes a slot but is never
+    // blocked by the limit." The user asked for this one directly, so the
+    // ceiling -- which exists to bound what the model spawns on its own --
+    // does not refuse it...
+    const subtask = try h.runtime.spawnSubtaskAgent(config);
+    defer alloc.free(subtask);
+    try testing.expect(!tool_error_mod.isError(subtask));
+
+    // ...but it is still counted, so it cannot be used to run more agents at
+    // once than the ceiling names without the count showing it.
+    try testing.expectEqual(@as(u32, 2), subagent_scope.liveConcurrencyCount());
+
+    // And the model's next Agent call is still refused, now over a count the
+    // fork contributed to.
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, "Concurrent subagent limit reached") != null);
+}
+
+test "bench-r7 subagent-scope: a finished background agent's thread handle is reaped, not kept forever" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    subagent_scope.resetConcurrencyForTest();
+    defer subagent_scope.resetConcurrencyForTest();
+
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "a short errand",
+        .agent = "general-purpose",
+        .run_in_background = true,
+    };
+
+    // The shape of a long session: one background agent at a time, each
+    // spawned after the previous one has run to completion. The concurrency
+    // ceiling never fires here -- at most one agent is ever in flight -- so
+    // this is the quantity it does NOT bound: thread handles accumulated over
+    // the life of the session. Each `std.Thread` stays joinable (and keeps its
+    // stack and host bookkeeping) until somebody joins it, and the only join
+    // used to be in `deinit`, so an append-only list ran the host out of
+    // threads on behalf of agents that had all already finished.
+    const spawns: usize = 8;
+    var peak_tracked: usize = 0;
+    var spawned: usize = 0;
+    while (spawned < spawns) : (spawned += 1) {
+        const ok = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+        alloc.free(ok);
+        // The slot goes back last of all, after the handle is marked
+        // reapable, so a drained count means every handle spawned so far is
+        // joinable without waiting on agent work.
+        var spins: usize = 0;
+        while (subagent_scope.liveConcurrencyCount() != 0) {
+            std.Thread.yield() catch {};
+            spins += 1;
+            if (spins > 50_000_000) return error.BackgroundAgentNeverFinished;
+        }
+        peak_tracked = @max(peak_tracked, h.runtime.background_threads.items.len);
+    }
+
+    // Only the newest agent is still tracked: every earlier one was joined
+    // and dropped on the way into the next spawn. The list now measures
+    // agents running rather than agents ever started, so the host threads
+    // this runtime holds stay within one of the ceiling the concurrency gate
+    // enforces -- the two bounds together, neither standing in for the other.
+    try testing.expectEqual(@as(usize, 1), h.runtime.background_threads.items.len);
+    try testing.expectEqual(@as(usize, 1), peak_tracked);
+}
+
+test "bench-r7 subagent-scope: the default concurrency ceiling admits well past one layer of parallel work" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    subagent_scope.resetConcurrencyForTest();
+    defer subagent_scope.resetConcurrencyForTest();
+
+    // "By default, at least 20 subagents can run at once in a session." No
+    // threads are spawned here: the point is that the gate itself admits the
+    // documented floor with nothing configured, which is the arm an operator
+    // who never sets the variable lives on.
+    var admitted: u32 = 0;
+    while (admitted < 20) : (admitted += 1) {
+        try testing.expect(subagent_scope.tryAcquireConcurrencySlot());
+    }
+    try testing.expectEqual(@as(u32, 20), subagent_scope.liveConcurrencyCount());
+
+    // And the gate is a ceiling, not an absence of one: one spawn is still
+    // refused once the default is reached.
+    while (subagent_scope.liveConcurrencyCount() < subagent_scope.DEFAULT_MAX_CONCURRENT) {
+        try testing.expect(subagent_scope.tryAcquireConcurrencySlot());
+    }
+    const config = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "one agent too many",
+        .agent = "general-purpose",
+        .run_in_background = true,
+    };
+    const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), config);
+    defer alloc.free(refused);
+    try testing.expect(tool_error_mod.isError(refused));
+    try testing.expect(std.mem.indexOf(u8, refused, "Concurrent subagent limit reached") != null);
+}
+
+test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nested requests only" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "1h");
+
+    const base = types.ModelRequest{
+        .model = "mock-agent",
+        .prompt = "nested work",
+        .max_output_tokens = 1024,
+    };
+
+    // "the prompt cache TTL for requests outside the main conversation": the
+    // main conversation is not one of those, so its request is untouched and
+    // the conversation-wide chain in `agent_history.callModel` still answers
+    // for it.
+    h.runtime.depth = 0;
+    const main_loop = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("", main_loop.prompt_cache_ttl);
+    try testing.expect(!main_loop.prompt_cache_ttl_decided);
+
+    // A spawned child is, so its request carries the hour and is marked
+    // decided -- without the mark, the shared funnel would overwrite it with
+    // the conversation's lifetime.
+    h.runtime.depth = 1;
+    const nested = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("1h", nested.prompt_cache_ttl);
+    try testing.expect(nested.prompt_cache_ttl_decided);
+
+    // An explicit `5m` for subagents has to hold even when the conversation
+    // asks for the hour, so it is "decided" with an EMPTY wire value (which
+    // is how five minutes is spelled) rather than left unset.
+    try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "5m");
+    try env_mod.setOverride(prompt_cache_ttl_mod.TTL_ENV, "1h");
+    const nested_5m = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("", nested_5m.prompt_cache_ttl);
+    try testing.expect(nested_5m.prompt_cache_ttl_decided);
+
+    // With no subagent opinion the child inherits the conversation's chain:
+    // nothing is decided here, so the funnel's `1h` applies to it too.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(prompt_cache_ttl_mod.TTL_ENV, "1h");
+    const inherited = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("", inherited.prompt_cache_ttl);
+    try testing.expect(!inherited.prompt_cache_ttl_decided);
+
+    // A value outside the two-item enum is not an instruction to change what
+    // the operator is billed.
+    try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "30m");
+    const typo = h.runtime.withSubagentCacheTtl(base);
+    try testing.expect(!typo.prompt_cache_ttl_decided);
+
+    h.runtime.depth = 0;
 }
 
 test "applySubagentScope appends the subagent prompt and defers to every model source above the env" {
@@ -9402,6 +10316,86 @@ test "sdk-headless-06: live-control mutators change runtime state through the di
         // clearInterrupt resets it (turn-start behavior).
         rt.clearInterrupt();
         try testing.expect(!rt.isInterruptRequested());
+    }
+}
+
+test "bench-r7 restricted: set_permission_mode bypassPermissions is refused over the control channel" {
+    // Requirement (2) of the lockdown contract, for the one route a headless
+    // session has: the SDK's `set_permission_mode` control request. It wrote
+    // `permission_mode_override` through `setApprovalMode` with no bypass gate
+    // at all, so a `--restricted --print` session -- which is what an
+    // evaluation harness runs -- could switch itself into the posture startup
+    // had just refused, over its own stdin.
+    //
+    // The refusal arrives as a `control_response` error rather than a crash or
+    // a silent no-op, because a host that asked for a mode and got "success"
+    // while running in another one has been lied to.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const restricted_mode = @import("core/restricted_mode.zig");
+    defer restricted_mode.resetForTest();
+    restricted_mode.resetForTest();
+
+    // Control: un-restricted, the same request lands the mode. (Guarded like
+    // the other bypass tests: a machine whose real policy sets
+    // `disableBypassPermissionsMode` answers the same refusal, and the point
+    // of that key is that a test cannot talk it out of applying.)
+    if (permission_rules_mod.bypassBlock(alloc, runtime.cwd) == null) {
+        try runtime.setApprovalMode("bypassPermissions");
+        try testing.expectEqual(
+            permission_decision_mod.Mode.bypassPermissions,
+            runtime.permission_mode_override.?,
+        );
+        runtime.permission_mode_override = null;
+    }
+
+    restricted_mode.install(true);
+
+    try testing.expectError(
+        error.PermissionBypassDisabled,
+        runtime.setApprovalMode("bypassPermissions"),
+    );
+    try testing.expect(runtime.permission_mode_override == null or
+        runtime.permission_mode_override.? != .bypassPermissions);
+
+    // End to end through the dispatcher: an error response, not a success.
+    {
+        var decoded = try sdk_control.decodeRequest(
+            alloc,
+            "{\"type\":\"control_request\",\"request_id\":\"rb1\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"bypassPermissions\"}}",
+        );
+        defer decoded.deinit();
+        const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, runtime.liveControlMutator());
+        defer alloc.free(resp);
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
+        defer p.deinit();
+        try testing.expectEqualStrings(
+            "error",
+            p.value.object.get("response").?.object.get("subtype").?.string,
+        );
+    }
+
+    // The narrower modes the same channel carries still work: the lockdown
+    // refuses bypass, it does not freeze the permission mode.
+    {
+        var decoded = try sdk_control.decodeRequest(
+            alloc,
+            "{\"type\":\"control_request\",\"request_id\":\"rb2\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"plan\"}}",
+        );
+        defer decoded.deinit();
+        const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, runtime.liveControlMutator());
+        defer alloc.free(resp);
+        try testing.expectEqual(permission_decision_mod.Mode.plan, runtime.permission_mode_override.?);
     }
 }
 
@@ -10092,6 +11086,127 @@ test "bundled-skills-03/17: an active skill's allowed-tools/disallowed-tools res
     }
 }
 
+/// An `approval_handler` that records every time it is asked and always says
+/// yes. "Never asked" is the assertion the bench-r7 test below needs, and a
+/// handler that approves is what makes a leaked prompt observable as a skill
+/// that actually ran.
+const SkillApprovalSpy = struct {
+    calls: usize = 0,
+
+    fn prompt(ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse {
+        _ = message;
+        const self: *SkillApprovalSpy = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        return .approve;
+    }
+};
+
+// bench-r7: the documented "no approval surface" switches
+// (`permissions.denyInsteadOfPrompting`, "keep a session running when nobody is
+// there to answer a permission prompt", and its single-run sibling
+// `--permission-prompts none`) have to reach EVERY seam that could prompt. All
+// but one live in `agent_tools` and route through `noApprovalSurface(ctx)`; the
+// skills-02 gate for a MODEL-invoked skill lives in the runtime instead and
+// read `self.interactive` / `self.approval_handler` directly, so an interactive
+// session with the key set still showed a prompt -- and still ran the skill if
+// somebody answered it.
+test "bench-r7: no-approval-surface denies a model-invoked skill without ever asking the handler" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/needs-ok/SKILL.md",
+        \\---
+        \\name: needs-ok
+        \\description: must be approved before it runs
+        \\---
+        \\Skill body the model must not see unless the run was approved.
+        \\
+    );
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // An `ask` rule on this skill is what routes the run into
+    // `promptSkillPermission` -- the seam under test.
+    try h.runtime.permission_rules.addRule(.ask, .global, "Skill", "needs-ok", "test", 1, "test");
+
+    var spy = SkillApprovalSpy{};
+    h.runtime.interactive = true;
+    h.runtime.approval_handler = .{ .ctx = @ptrCast(&spy), .prompt = SkillApprovalSpy.prompt };
+
+    const run_args = "{\"action\":\"run\",\"name\":\"needs-ok\"}";
+
+    // Control: with neither switch set the handler IS consulted and its
+    // approval runs the skill, so the refusals below cannot pass vacuously.
+    // `.approve` (not `.approve_always`) leaves no session grant behind, so
+    // each later attempt reaches the gate again.
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", run_args)).?;
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        try testing.expectEqual(@as(usize, 1), spy.calls);
+    }
+
+    // (a) `permissions.denyInsteadOfPrompting`: the call that would prompt is
+    // denied, the turn continues, and the handler is never reached.
+    h.cfg.deny_instead_of_prompting = true;
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", run_args)).?;
+        defer trace.deinit(alloc);
+        try testing.expect(!trace.executed);
+        try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "requires approval") != null);
+        // The skill body never reached the model.
+        try testing.expect(std.mem.indexOf(u8, trace.output, "Skill body") == null);
+        try testing.expectEqual(@as(usize, 1), spy.calls);
+    }
+
+    // (b) `--permission-prompts none` reaches the same seam through the same
+    // predicate, so the headless switch cannot drift from the settings key.
+    h.cfg.deny_instead_of_prompting = false;
+    try h.cfg.setOwnedString(alloc, &h.cfg.permission_prompts, "none");
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", run_args)).?;
+        defer trace.deinit(alloc);
+        try testing.expect(!trace.executed);
+        try testing.expectEqual(@as(usize, 1), spy.calls);
+    }
+
+    // And the predicate only ever REMOVES an approver: back to `host` with the
+    // key unset, the handler is asked again exactly as before.
+    try h.cfg.setOwnedString(alloc, &h.cfg.permission_prompts, "host");
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", run_args)).?;
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        try testing.expectEqual(@as(usize, 2), spy.calls);
+    }
+}
+
 // permissions#agent-subactions: the four tools the round loop dispatches
 // through its own handlers used to skip the permission gate entirely. These
 // tests drive `preDispatchGateFor` -- the exact function the round loop calls
@@ -10759,6 +11874,47 @@ test "an allowed-tools grant is scoped to the invoking turn and to the workspace
     // nothing) must not drop anything else.
     h.runtime.revokeTurnAllowedTools(&grant);
     try testing.expect(h.runtime.session_approved_tools.contains("Read"));
+}
+
+test "bench-r6: the structured-output attempt budget prefers the pin and drops an unusable one" {
+    // Documented: "Number of attempts Claude Code allows when the model's
+    // response fails validation against the --json-schema ... Defaults to 5, a
+    // first attempt plus four retries." The precedence and the fallbacks,
+    // pinned without a process environment.
+
+    // No pin: the configured value stands.
+    try std.testing.expectEqual(@as(u32, 5), resolveStructuredOutputAttempts(5, null));
+    try std.testing.expectEqual(@as(u32, 0), resolveStructuredOutputAttempts(0, null));
+
+    // A pin replaces it, in both directions -- an operator may tighten a
+    // generous config as well as loosen a tight one.
+    try std.testing.expectEqual(@as(u32, 2), resolveStructuredOutputAttempts(9, 2));
+    try std.testing.expectEqual(@as(u32, 12), resolveStructuredOutputAttempts(5, 12));
+    try std.testing.expectEqual(@as(u32, 1), resolveStructuredOutputAttempts(5, 1));
+
+    // A pinned 0 is dropped rather than honoured: "allow no attempt at all" is
+    // not a budget any documented form can express, so reading a typo that way
+    // would silently disable `--json-schema` instead of bounding it. The same
+    // rule `env_budgets.resolveMaxTurns` applies to a pinned 0 turn cap.
+    try std.testing.expectEqual(@as(u32, 5), resolveStructuredOutputAttempts(5, 0));
+
+    // A *configured* 0 is left alone -- that is the in-process knob a caller
+    // sets deliberately to stop on the first non-conforming answer, and the
+    // output-contract test depends on it.
+    try std.testing.expectEqual(@as(u32, 0), resolveStructuredOutputAttempts(0, 0));
+
+    // The parse half: whitespace is tolerated, and anything that is not a
+    // plain count is no pin at all, so a fat-fingered value falls back to the
+    // configured budget instead of becoming one.
+    try std.testing.expectEqual(@as(?u32, 3), parseStructuredOutputPin("3"));
+    try std.testing.expectEqual(@as(?u32, 3), parseStructuredOutputPin("  3\n"));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin(null));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin(""));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin("   "));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin("many"));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin("-1"));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin("2.5"));
+    try std.testing.expectEqual(@as(?u32, null), parseStructuredOutputPin("99999999999999999999"));
 }
 
 test "clearSessionApprovedTools drops allowed-tools grants too" {

@@ -219,6 +219,14 @@ pub fn build(
     /// file bytes (see that function's `read_rules` doc comment). Null in
     /// tests and the benchmark harness, which have no store.
     read_rules: ?*const permission_rules.Store,
+    /// The run's additional workspace roots (`--add-dir`, `/add-dir`, and
+    /// settings.json's `permissions.additionalDirectories`), forwarded to
+    /// `instructions.discover` for the one documented switch that makes them
+    /// contribute memory files --
+    /// `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`. `discover` holds that
+    /// gate, so this is always safe to pass: without the switch the roots are
+    /// not even opened. Empty for callers with no workspace of their own.
+    additional_directories: []const []const u8,
 ) !BuildOutput {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -292,6 +300,11 @@ pub fn build(
                 .axis_epoch = instruction_axis_epoch,
                 .target_paths = rule_targets,
                 .excludes = md_excludes,
+                // Read only under `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`
+                // -- `discover` owns that gate, so passing the list here is
+                // unconditional and the default stays "an --add-dir root grants
+                // file access, not configuration".
+                .additional_directories = additional_directories,
             },
         );
 
@@ -696,7 +709,26 @@ fn joinSystemPromptAppends(
     return std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ op, se });
 }
 
+/// The assembled system prompt, with the operator's documented
+/// `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` line folded into zcode's own cache
+/// boundary and removed.
+///
+/// The fold happens here, above every adapter and regardless of whether this
+/// turn is worth caching, because the documented contract is that the line is
+/// *removed*: an adapter that only splits when the prompt clears the API's
+/// cacheable minimum would keep shipping the token on every short prompt, and
+/// the adapters that place no breakpoint at all would ship it always.
 fn renderSystemPromptPacket(allocator: std.mem.Allocator, env: *const types.PromptEnvelope) ![]u8 {
+    const raw = try renderSystemPromptBody(allocator, env);
+    const folded = system_prompt.applyOperatorCacheBoundary(allocator, raw) catch |err| {
+        allocator.free(raw);
+        return err;
+    } orelse return raw;
+    allocator.free(raw);
+    return folded;
+}
+
+fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.PromptEnvelope) ![]u8 {
     // cli-flags-10: `--system-prompt`/`--system-prompt-file` replace the
     // ENTIRE system prompt -- none of zcode's default sections (runtime
     // policy, security advisory, epistemic honesty, tone/style, tool
@@ -776,7 +808,7 @@ fn renderSystemPromptPacket(allocator: std.mem.Allocator, env: *const types.Prom
             "</system-reminder>\n\n",
     );
 
-    try buf.writer().writeAll("__SYSTEM_PROMPT_STATIC_BOUNDARY__\n\n");
+    try buf.writer().writeAll(system_prompt.CACHE_BOUNDARY_SENTINEL ++ "\n\n");
 
     if (env.dynamic_policy.len > 0) {
         try buf.writer().writeAll("<system-reminder name=\"zcode-session-guidance\">\n");
@@ -1821,6 +1853,65 @@ test "cli-flags-10: system_prompt_override replaces the entire rendered system p
     try testing.expect(std.mem.indexOf(u8, rendered.system, "base-policy") == null);
 }
 
+test "a --system-prompt boundary line becomes the cache split and leaves no token" {
+    // "Add a line containing only __SYSTEM_PROMPT_DYNAMIC_BOUNDARY__ between
+    // the instructions and the context. Claude Code splits the prompt at the
+    // first such line and removes that line, so the part above it stays cached
+    // while the part below changes."
+    //
+    // A full replacement drops the default prompt's own boundary along with
+    // everything else, so the operator's line is what gives this prompt a
+    // cache split at all.
+    const allocator = testing.allocator;
+    const env = types.PromptEnvelope{
+        .system_policy = "base-policy",
+        .dynamic_policy = "",
+        .instruction_stack = &.{},
+        .user_turn = "hello",
+        .tool_schemas = &.{},
+        .history = &.{},
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(100, 10, 10),
+        .cache_hints = &.{},
+        .system_prompt_override = "House rules.\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\nToday's context.",
+    };
+
+    var rendered = try renderPromptPacket(allocator, &env);
+    defer rendered.deinit(allocator);
+
+    // The operator's token is gone from the assembled prompt -- the removal
+    // happens here, above every adapter and regardless of cacheability.
+    try testing.expect(std.mem.indexOf(u8, rendered.system, system_prompt.OPERATOR_BOUNDARY_TOKEN) == null);
+    // Both halves of their text survive, split where they asked.
+    const split = system_prompt.splitAtCacheBoundary(rendered.system).?;
+    try testing.expectEqualStrings("House rules.\n", split.head);
+    try testing.expectEqualStrings("\nToday's context.", split.tail);
+}
+
+test "an --append-system-prompt boundary line is removed without moving the default split" {
+    const allocator = testing.allocator;
+    const env = types.PromptEnvelope{
+        .system_policy = "base-policy",
+        .dynamic_policy = "# Environment\ncwd=/tmp/zcode-test\n",
+        .instruction_stack = &.{},
+        .user_turn = "hello",
+        .tool_schemas = &.{},
+        .history = &.{},
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(100, 10, 10),
+        .cache_hints = &.{},
+        .system_prompt_override = "House rules.",
+        .system_prompt_append = "APPEND-HEAD\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\nAPPEND-TAIL",
+    };
+
+    var rendered = try renderPromptPacket(allocator, &env);
+    defer rendered.deinit(allocator);
+
+    try testing.expect(std.mem.indexOf(u8, rendered.system, system_prompt.OPERATOR_BOUNDARY_TOKEN) == null);
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "APPEND-HEAD") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered.system, "APPEND-TAIL") != null);
+}
+
 test "--append-system-prompt survives --system-prompt instead of being dropped" {
     const allocator = testing.allocator;
     const env = types.PromptEnvelope{
@@ -1915,6 +2006,7 @@ test "cli-flags-10: build() threads cfg.system_prompt_override into the envelope
         .execution,
         true,
         null,
+        &.{},
     );
     defer built.envelope.deinit();
 
@@ -2075,7 +2167,7 @@ test "a path-scoped .claude/rules file loads when the session is inside its subt
 
     // cwd inside the globbed subtree: the rule loads.
     {
-        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, api_dir, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null);
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, api_dir, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -2086,7 +2178,7 @@ test "a path-scoped .claude/rules file loads when the session is inside its subt
     // documented behaviour ("a src/api-scoped rule does not load at a bare
     // directory level").
     {
-        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null);
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -2105,7 +2197,7 @@ test "a path-scoped .claude/rules file loads when the session is inside its subt
             .recent_tool_outcomes = &.{},
             .handoff_summary = "",
         };
-        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &focused_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null);
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &focused_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -2244,7 +2336,7 @@ test "the history window leaves room for the rest of the prompt on a small windo
     );
     try testing.expectEqual(@as(usize, 14_336), budget.input_budget);
 
-    var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null);
+    var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
     defer built.envelope.deinit();
 
     // The whole rendered request fits the input budget. With the flat 75%
@@ -2324,7 +2416,7 @@ test "auto_compact_enabled = false actually stops the per-turn auto compaction" 
         cfg.safe_mode = true;
         cfg.auto_compact_enabled = true;
 
-        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null);
+        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -2340,7 +2432,7 @@ test "auto_compact_enabled = false actually stops the per-turn auto compaction" 
         cfg.safe_mode = true;
         cfg.auto_compact_enabled = false;
 
-        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null);
+        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -2417,6 +2509,7 @@ test "prompt fixture preserves instruction precedence" {
         .execution,
         false,
         null,
+        &.{},
     );
     defer built.envelope.deinit();
 
@@ -2488,6 +2581,7 @@ test "cli-flags-12: --safe-mode drops CLAUDE.md/instruction-file content from th
         .execution,
         false,
         null,
+        &.{},
     );
     defer built.envelope.deinit();
 
@@ -2573,6 +2667,7 @@ test "--bare drops CLAUDE.md/instruction-file content from the rendered prompt" 
             .execution,
             false,
             null,
+            &.{},
         );
         defer built.envelope.deinit();
 
@@ -2650,6 +2745,7 @@ test "prompt build includes configured output style and orchestration reminder" 
         .execution,
         false,
         null,
+        &.{},
     );
     defer built.envelope.deinit();
 
@@ -2704,6 +2800,7 @@ test "build threads is_headless through to the rendered dynamic policy (system-p
         .execution,
         true,
         null,
+        &.{},
     );
     defer headless_built.envelope.deinit();
     try testing.expect(std.mem.indexOf(u8, headless_built.envelope.envelope.dynamic_policy, "operating autonomously") != null);
@@ -2728,6 +2825,7 @@ test "build threads is_headless through to the rendered dynamic policy (system-p
         .execution,
         false,
         null,
+        &.{},
     );
     defer interactive_built.envelope.deinit();
     try testing.expect(std.mem.indexOf(u8, interactive_built.envelope.envelope.dynamic_policy, "operating autonomously") == null);

@@ -1,0 +1,76 @@
+{
+  "id": "glob-includes-dotfiles-by-default",
+  "category": "search-tools",
+  "title": "Glob returns dotfiles alongside ordinary files by default",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented on the CLAUDE_CODE_GLOB_HIDDEN row: 'Set to false to exclude dotfiles from results when Claude invokes the Glob tool. Included by default.' Dotfiles are where a repository keeps the files a developer most often asks about by pattern (.env, .gitlab-ci.yml, .github/*), so the default is the half that matters day to day, and nothing covered it. Both files are asserted on, so 'returns the dotfile' is separated from 'returns everything it was asked for'. CALIBRATION, and a finding for the next author: the exclusion arm is NOT here because the reference does not implement it -- CLAUDE_CODE_GLOB_HIDDEN set to `false` and to `0` both still returned the dotfile on claude 2.1.333, so a scenario asserting the exclusion fails the reference and is not admissible. Glob is absent from the default tool set on macOS/Linux/WSL, hence the --allowedTools list every scenario in this category passes. git_init is off and the pattern is a single-level `*`: with a .git directory present the result is dominated by .git/hooks samples and runs into the documented 100-file cap.",
+  "setup": {
+    "git_init": false,
+    "files": {
+      ".benchrc": "hidden\n",
+      "kept.txt": "visible\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Glob"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_globhidden_1",
+            "name": "Glob",
+            "input": {
+              "pattern": "*"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_globhidden_1",
+      "is_error": false,
+      "content_contains": "kept.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_globhidden_1",
+      "content_contains": ".benchrc"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

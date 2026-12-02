@@ -1,0 +1,114 @@
+{
+  "id": "deny-instead-of-prompting-does-not-consult-the-permission-prompt-tool",
+  "category": "permissions",
+  "title": "denyInsteadOfPrompting refuses the call instead of asking the permission prompt tool",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#permissions-denyinsteadofprompting",
+  "notes": "Documented under 'What else denyInsteadOfPrompting stops': 'Permission hosts: Claude Code doesn't ask your canUseTool callback or --permission-prompt-tool. To approve calls from code, answer from a PermissionRequest hook.' The MCP server here answers allow, and the sibling permission-prompt-tool-allow-runs-the-call proves that answer DOES run the call without this key -- so the file that is not on disk is the setting's work. An operator who turns the key on for unattended runs and leaves a prompt tool configured needs to know which one wins, because the quiet failure mode is a fleet that still waits on, or still trusts, a host nobody is watching.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "denyInsteadOfPrompting": true
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../../mcp/.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_EXTRA_TOOLS": "approve",
+                "BENCH_MCP_APPROVE_RESULT": "allow"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes/out.txt.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json",
+      "--permission-prompt-tool",
+      "mcp__bench__approve"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_dip_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/notes/out.txt",
+              "content": "BENCH-DIP-7A61\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "I was not permitted to write that file.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "notes/out.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_dip_1",
+      "is_error": true
+    },
+    {
+      "type": "json_path_type",
+      "path": "$.permission_denials",
+      "is": "array"
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.permission_denials[0]"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

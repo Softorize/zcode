@@ -1,0 +1,35 @@
+{
+  "id": "model-overrides-setting-maps-the-model-id-on-the-wire",
+  "category": "settings-config",
+  "title": "modelOverrides sends the mapped provider model id instead of the Anthropic one",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#modeloverrides",
+  "notes": "Documented: 'modelOverrides | Map Anthropic model IDs to provider-specific model IDs, such as Amazon Bedrock inference profile ARNs. Each model picker entry then uses its mapped value when calling the provider API ... Scope: Any file. Type: object mapping model ID to provider model ID.' This is how an administrator routes each model version to one inference profile or deployment for governance and cost allocation, and a CLI that ignores the key silently bills the wrong account. The run asks for the model id by its Anthropic spelling and the mapping points it at a value the scenario invented, so the id on the wire shows whether the map was applied; model-flag-sent-verbatim pins the unmapped default.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "modelOverrides": {
+        "claude-sonnet-4-5-20250929": "bench-provider-profile-5e12"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Mapped model checked.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_model", "request_index": 0, "equals": "bench-provider-profile-5e12"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

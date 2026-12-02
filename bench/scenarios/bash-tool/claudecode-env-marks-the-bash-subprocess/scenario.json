@@ -1,0 +1,69 @@
+{
+  "id": "claudecode-env-marks-the-bash-subprocess",
+  "category": "bash-tool",
+  "title": "CLAUDECODE is set to 1 in the Bash tool's subprocess",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDECODE | Set to 1 in subprocesses Claude Code spawns (Bash and PowerShell tools, tmux sessions, hook commands, status line commands, stdio MCP server subprocesses) ... Use to detect when a script is running inside a subprocess spawned by Claude Code.' Every CI script and Makefile that branches on 'am I being run by the agent' reads this one variable, and nothing in the suite covered it. The harness strips CLAUDECODE from the environment it builds (the env -i discipline in bench/README.md), so a value in the file can only have been exported by the CLI itself. The command writes the value to disk rather than printing it, so the assertion never reads a tool_result the CLI formatted.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the marker variable."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_claudecode_1",
+            "name": "Bash",
+            "input": {
+              "command": "printenv CLAUDECODE > claudecode-env.txt",
+              "description": "Record CLAUDECODE"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_equals",
+      "path": "claudecode-env.txt",
+      "value": "1\n"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

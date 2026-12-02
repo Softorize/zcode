@@ -1,0 +1,37 @@
+{
+  "id": "fallback-model-setting-switches-after-an-overload",
+  "category": "settings-config",
+  "title": "The fallbackModel setting moves the turn to a backup model when the primary stays overloaded",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#fallbackmodel",
+  "notes": "Documented: 'fallbackModel | Name backup models for Claude Code to try, in order, when your primary model is overloaded or unavailable ... Scope: Any file. Type: array of model aliases or IDs ... Per-session overrides: --fallback-model takes precedence over this key for one session.' fallback-model-flag-switches-after-an-overload pins the flag; the key is the arm a team sets once so every unattended run survives an overload, and it reads from merged settings rather than argv. Every 529 carries retry-after 0 so the scenario stays fast. The assertion reads the model id on the last main-loop request -- the one the mock answers -- so it names no retry count.",
+
+  "timeout_sec": 120,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "fallbackModel": ["haiku"]
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say something once a model is available."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "overloaded", "retry_after": "0", "repeat": 4},
+      {"type": "assistant", "text": "Answered by the fallback model.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.result", "contains": "Answered by the fallback model."},
+    {"type": "request_model", "request_index": 0, "contains": "sonnet"},
+    {"type": "request_model", "request_index": -1, "contains": "haiku"},
+    {"type": "wall_time", "max_sec": 90}
+  ]
+}

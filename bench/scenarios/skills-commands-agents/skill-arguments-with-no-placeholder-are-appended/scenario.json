@@ -1,0 +1,52 @@
+{
+  "id": "skill-arguments-with-no-placeholder-are-appended",
+  "category": "skills-commands-agents",
+  "title": "Arguments to a skill with no placeholder are appended to the skill content",
+  "doc_url": "https://code.claude.com/docs/en/skills#pass-arguments-to-skills",
+  "notes": "Documented: 'If you invoke a skill with arguments but no placeholder in the skill's content receives one, Claude Code appends ARGUMENTS: <your input> to the end of the skill content so Claude still sees what you typed.' The body marker proves the skill expanded at all, and the argument marker proves the typed input survived that expansion -- a CLI that drops the tail of the command line silently loses the only part of the prompt the user wrote.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-args/SKILL.md": "---\nname: bench-args\ndescription: Summarise the bench args notes. Use when the user asks about bench args.\n---\n\nARGS-BODY-2E77 has no placeholder at all. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-args BENCH-ARGVAL-5E22"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Arguments seen.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "ARGS-BODY-2E77",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-ARGVAL-5E22",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

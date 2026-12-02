@@ -9,6 +9,7 @@ const mcp_config = @import("mcp_config.zig");
 const frontmatter = @import("frontmatter.zig");
 const skill_types = @import("skill_types.zig");
 const bare_mode = @import("bare_mode.zig");
+const restricted_mode = @import("restricted_mode.zig");
 
 pub const AgentScope = enum {
     builtin,
@@ -238,7 +239,16 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]AgentSpec {
     // What it skips is every other disk scan -- `.claude/agents`,
     // `~/.claude/agents`, `~/.zcode/agents`, the workspace dir, and the
     // *installed* plugins' `agents/` dirs.
-    if (!bare_mode.skipsDiscovery()) {
+    //
+    // `--restricted` skips the same disk scans with the same four survivors.
+    // A subagent definition is prompt text plus a tool list, and the tool list
+    // cannot re-grant what the mode removed (`agent_tools.ToolRemoval` filters
+    // the advertised AND the dispatched set from `Config.restricted`,
+    // whichever agent is active) -- but frontmatter in a project subagent can
+    // declare its own hooks, and those run. So `<cwd>/.claude/agents` is
+    // workspace-supplied executable content and is not loaded. See
+    // `core/restricted_mode.zig`.
+    if (!bare_mode.skipsDiscovery() and !restricted_mode.skipsWorkspaceExtensions()) {
         try appendDiscoveredAgents(allocator, &out, cwd);
     } else {
         appendPluginAgents(allocator, &out, cwd) catch {};
@@ -1065,6 +1075,59 @@ test "--bare skips subagent auto-discovery but keeps builtins and --agents defin
     try testing.expect(hasAgentNamed(bare, "cli-probe"));
     var builtins: usize = 0;
     for (bare) |a| {
+        if (a.scope == .builtin) builtins += 1;
+        try testing.expect(a.scope == .builtin or a.scope == .cli);
+    }
+    try testing.expect(builtins > 0);
+}
+
+test "bench-r7 restricted: --restricted skips subagent auto-discovery, keeping builtins and --agents" {
+    // Requirement (3) and the subagent half of requirement (4): a subagent
+    // defined by the evaluated checkout is not loaded, because its frontmatter
+    // can declare hooks. The built-in agents (compiled in, so the Agent tool
+    // still has types to dispatch to) and `--agents` (launcher-supplied, like
+    // `--settings`) survive -- which is also what proves the exclusion is the
+    // lockdown's doing and not a broken fixture.
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    defer restricted_mode.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers_mod.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    try env_mod.setOverride("HOME", cwd);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    const agents_dir = try std.fs.path.join(testing.allocator, &.{ cwd, ".zcode", "agents" });
+    defer testing.allocator.free(agents_dir);
+    try std.Io.Dir.cwd().createDirPath(rt.io, agents_dir);
+    const file_path = try std.fs.path.join(testing.allocator, &.{ agents_dir, "restricted-probe.json" });
+    defer testing.allocator.free(file_path);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{
+        .sub_path = file_path,
+        .data =
+        \\{"name":"restricted-probe","description":"on disk","system_prompt":"From the disk."}
+        ,
+    });
+    try env_mod.setOverride(ENV_CLI_AGENTS_JSON,
+        \\{"cli-probe":{"description":"from the flag","prompt":"From the flag."}}
+    );
+
+    {
+        const found = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, found);
+        try testing.expect(hasAgentNamed(found, "restricted-probe"));
+        try testing.expect(hasAgentNamed(found, "cli-probe"));
+    }
+
+    restricted_mode.install(true);
+    const locked = try list(testing.allocator, cwd);
+    defer freeList(testing.allocator, locked);
+    try testing.expect(!hasAgentNamed(locked, "restricted-probe"));
+    try testing.expect(hasAgentNamed(locked, "cli-probe"));
+    var builtins: usize = 0;
+    for (locked) |a| {
         if (a.scope == .builtin) builtins += 1;
         try testing.expect(a.scope == .builtin or a.scope == .cli);
     }

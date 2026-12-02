@@ -1,0 +1,52 @@
+{
+  "id": "disable-model-invocation-keeps-the-skill-out-of-the-listing",
+  "category": "skills-commands-agents",
+  "title": "disable-model-invocation keeps a skill's description out of the model's listing",
+  "doc_url": "https://code.claude.com/docs/en/skills#control-who-invokes-a-skill",
+  "notes": "Documented: 'disable-model-invocation: true | Claude can't invoke the skill on its own', and the table's 'When loaded into context' column for that row reads 'Description not in context'. skill-description-listed proves the same shaped marker DOES arrive for an ordinary skill, so the pair pins the field rather than a skill that failed to load. The docs name /deploy and /send-slack-message as the use: a side-effecting workflow a daily user wants off the model's menu.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-gated/SKILL.md": "---\nname: bench-gated\ndescription: GATED-DESC-7D02 -- deploy the bench project. Use when the user asks to deploy.\ndisable-model-invocation: true\n---\n\nGATED-BODY-18AC is the gated body. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "GATED-DESC-7D02",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "GATED-BODY-18AC",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

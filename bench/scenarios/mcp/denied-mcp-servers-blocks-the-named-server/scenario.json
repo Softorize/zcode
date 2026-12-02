@@ -1,0 +1,60 @@
+{
+  "id": "denied-mcp-servers-blocks-the-named-server",
+  "category": "mcp",
+  "title": "deniedMcpServers refuses to load a server named in the denylist",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#deniedmcpservers",
+  "notes": "Documented: 'Block specific MCP servers. Claude Code refuses to load a matching server wherever it's defined, including plugin servers, servers passed with --mcp-config ... Type: array of objects, each with exactly one key: serverName'. Two servers are started from the same fixture under different names and only one is on the denylist, so the scenario separates 'honours the denylist' from 'dropped every server'. The existing mcp-deny-rule-blocks-server covers a permissions deny *rule* on a server's tools, which is a different mechanism: the rule leaves the server loaded and refuses its calls, while this key stops the server loading at all, which is what an admin relies on to keep an unvetted server out of a fleet.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "deniedMcpServers": [
+        {"serverName": "blocked"}
+      ]
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "blocked": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            },
+            "kept": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["mcp__kept__echo"], "request_index": 0},
+    {"type": "request_tools_exclude", "names": ["mcp__blocked__echo"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -286,6 +286,67 @@ pub fn projectSlug(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}-{x}", .{ sanitized[0..MAX_SANITIZED_PROJECT_SLUG_LEN], hash });
 }
 
+/// `CLAUDE_CODE_PROJECT_DIR_NAME`: the operator's chosen name for the
+/// `projects/<name>` directory this session's files live under, in place of one
+/// derived from the working-directory path.
+///
+/// Documented as "set together with `CLAUDE_CONFIG_DIR` to choose the
+/// `projects/` directory name Claude Code stores that session's transcripts and
+/// auto memory under, in place of one derived from the working directory path
+/// ... reads it only from the environment you start `claude` from, never from a
+/// settings file `env` block". Both seams that build such a path consult this:
+/// `session/store.projectDirForCwd` (transcripts) and
+/// `core/memory.memoryDirPathForCwd` (auto memory). The "never from a settings
+/// `env` block" half is enforced in `main.zig`'s `appliesLateSafely`.
+///
+/// What it is FOR is a multi-tenant or per-job runner: the derived slug is a
+/// sanitised absolute path, so a caller that wants to collect a run's
+/// transcripts afterwards has to reconstruct that sanitisation from the outside
+/// and gets it wrong the moment the checkout moves. Naming the directory makes
+/// the location something the launcher already knows.
+///
+/// **It must name a directory, not a path.** The value is interpolated into
+/// `<zcode_home>/projects/<name>/...`, so a separator or a `..` in it would
+/// move the session's files outside the `projects/` tree entirely -- including
+/// over `<zcode_home>`'s own config, credential and policy files one level up.
+/// Nothing in this variable's documented purpose needs a path, so anything that
+/// is not a single plain component is refused and the derived slug is used
+/// instead: that way an invalid value degrades to the ordinary behaviour rather
+/// than writing somewhere surprising. A control byte is refused on the same
+/// footing -- it cannot help, and it makes the resulting path unquotable in
+/// every log line and shell command that later mentions it.
+///
+/// Returns a slice borrowed from `core/env.zig`'s override map or the process
+/// environment, both of which outlive any path built from it.
+pub fn projectDirNameOverride() ?[]const u8 {
+    const env = @import("env.zig");
+    const raw = env.getenv("ZCODE_PROJECT_DIR_NAME") orelse
+        env.getenv("CLAUDE_CODE_PROJECT_DIR_NAME") orelse return null;
+    const name = std.mem.trim(u8, raw, " \t\r\n");
+    if (!projectDirNameIsSafe(name)) {
+        if (name.len != 0) std.log.warn(
+            "CLAUDE_CODE_PROJECT_DIR_NAME: ignoring {d}-byte value -- it must be a single directory name, " ++
+                "with no '/' or '\\', no '.'/'..' and no control characters",
+            .{name.len},
+        );
+        return null;
+    }
+    return name;
+}
+
+/// A single plain directory component: no separators, no `.`/`..`, no control
+/// bytes, and within the one-component length every filesystem of interest
+/// enforces (255 bytes). See `projectDirNameOverride`.
+fn projectDirNameIsSafe(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |c| {
+        if (c == '/' or c == '\\') return false;
+        if (c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
 pub fn ensureDir(path: []const u8) !void {
     std.Io.Dir.cwd().createDirPath(rt.io, path) catch |err| switch (err) {
         error.PathAlreadyExists => {},
@@ -429,4 +490,74 @@ test "projectSlug sanitizes non-alnum bytes and handles empty/long input" {
     defer alloc.free(b);
     try testing.expect(!std.mem.eql(u8, a, b));
     try testing.expect(a.len > MAX_SANITIZED_PROJECT_SLUG_LEN);
+}
+
+test "CLAUDE_CODE_PROJECT_DIR_NAME names the projects/ directory, under either spelling" {
+    const env = @import("env.zig");
+    defer env.clearOverrides();
+
+    // The regression: nothing in the tree read this variable, so both seams
+    // that build `<zcode_home>/projects/<name>/...` -- transcripts
+    // (`session/store.projectDirForCwd`) and auto memory
+    // (`core/memory.memoryDirPathForCwd`) -- used a path-derived slug
+    // unconditionally and the documented variable did nothing.
+    env.clearOverrides();
+    try testing.expect(projectDirNameOverride() == null);
+
+    try env.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", "tenant-a");
+    try testing.expectEqualStrings("tenant-a", projectDirNameOverride().?);
+
+    // Surrounding whitespace is an export artefact, not part of the name.
+    try env.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", "  tenant-a\n");
+    try testing.expectEqualStrings("tenant-a", projectDirNameOverride().?);
+
+    // The zcode-spelled alias wins, per `core/env.zig`'s dual-name convention.
+    try env.setOverride("ZCODE_PROJECT_DIR_NAME", "tenant-z");
+    try testing.expectEqualStrings("tenant-z", projectDirNameOverride().?);
+}
+
+test "a project dir name that is not a single component is refused, not interpolated" {
+    const env = @import("env.zig");
+    defer env.clearOverrides();
+
+    // The value is interpolated into `<zcode_home>/projects/<name>/...`, so a
+    // separator or a `..` would move this session's transcript and auto memory
+    // out of the `projects/` tree -- one level up is `<zcode_home>` itself,
+    // which holds the config, the credential store and the policy file. An
+    // invalid value degrades to the derived slug rather than writing
+    // somewhere surprising.
+    const refused = [_][]const u8{
+        "",
+        "   ",
+        ".",
+        "..",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "/absolute",
+        "trailing/",
+        "nul\x00byte",
+        "newline\nname",
+    };
+    for (refused) |value| {
+        env.clearOverrides();
+        try env.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", value);
+        try testing.expect(projectDirNameOverride() == null);
+    }
+
+    // A name longer than one path component can be is refused too, so the
+    // failure is a readable fallback rather than ENAMETOOLONG from somewhere
+    // deep in a write.
+    env.clearOverrides();
+    try env.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", comptime_str.repeat("n", 256));
+    try testing.expect(projectDirNameOverride() == null);
+
+    env.clearOverrides();
+    try env.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", comptime_str.repeat("n", 255));
+    try testing.expect(projectDirNameOverride() != null);
+
+    // A dotted name that is neither `.` nor `..` is an ordinary directory.
+    env.clearOverrides();
+    try env.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", ".hidden-tenant");
+    try testing.expectEqualStrings(".hidden-tenant", projectDirNameOverride().?);
 }

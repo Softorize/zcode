@@ -1,0 +1,52 @@
+{
+  "id": "simple-env-skips-claude-md",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_SIMPLE=1 starts a run without the project's CLAUDE.md",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_SIMPLE | Set to 1 to run with a minimal system prompt and the Bash, file read, and file edit tools ... Equivalent to passing --bare.' bare-mode-skips-claude-md pins the flag; the variable is the arm a wrapper script or a CI image sets process-wide, and the CLI reference names it as what --bare sets. The marker is the scenario's own string in CLAUDE.md, and the claude-md scenarios prove it arrives without the variable.",
+  "setup": {
+    "git_init": true,
+    "instructions": "Project codename: BENCH-SIMPLE-MARKER-4D72."
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_SIMPLE": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SIMPLE-MARKER-4D72",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "id": "prompt-cache-ttl-setting-asks-for-the-one-hour-cache",
+  "category": "settings-config",
+  "title": "The promptCacheTtl setting puts the one-hour lifetime on every breakpoint",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#promptcachettl",
+  "notes": "Documented: 'promptCacheTtl | Choose how long the prompt cache holds the main conversation. This key applies to your interactive, -p, and Agent SDK turns ... Type: string, one of \"5m\" ... \"1h\" ... Scope: Any file.' The sibling prompt-cache-ttl-env-asks-for-the-one-hour-cache pins the environment arm, which the documented precedence list puts above this key; the two are separate code paths in any CLI (one reads the process environment, the other the merged settings), and an operator who standardises a fleet does it from settings rather than from every shell. The rule is at user scope because a headless run is documented to fail closed on project-scope grants, and this benchmark puts every settings value a run must honour there.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "promptCacheTtl": "1h"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Cache lifetime checked.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_cache_control", "where": "system", "min": 1, "request_index": 0},
+    {"type": "request_cache_ttl", "where": "system", "equals": "1h", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

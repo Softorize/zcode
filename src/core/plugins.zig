@@ -12,6 +12,7 @@ const plugin_policy = @import("plugin_policy.zig");
 const plugin_version = @import("plugin_version.zig");
 const lsp_config = @import("lsp/config.zig");
 const bare_mode = @import("bare_mode.zig");
+const restricted_mode = @import("restricted_mode.zig");
 
 pub const PluginScope = enum {
     user,
@@ -273,7 +274,17 @@ pub fn listWithErrors(
     // in bare mode [...] in the hooks/hooks.json of a plugin you load with a
     // flag"), and that is the hook engine's gate in hooks_snapshot.zig -- which
     // clears `plugin_hooks_allowed` in bare mode -- not this one.
-    if (!bare_mode.skipsDiscovery()) {
+    //
+    // `--restricted` narrows the list the same way and keeps the same
+    // carve-out: `--plugin-dir`/`--plugin-url` arrive from OUTSIDE the
+    // sandbox, exactly like the `--settings` a restricted run still loads, so
+    // a launcher keeps its own way to supply a plugin while the three
+    // installed roots -- one of them `<cwd>/.zcode/plugins`, inside the
+    // evaluated checkout -- contribute nothing. A plugin manifest's
+    // `hooks/hooks.json` runs a command, which is why this gate matters more
+    // than the skills and agents it also narrows. See
+    // `core/restricted_mode.zig`.
+    if (!bare_mode.skipsDiscovery() and !restricted_mode.skipsWorkspaceExtensions()) {
         if (userPluginsRoot(allocator)) |root| {
             defer allocator.free(root);
             try appendPluginsFromRoot(allocator, &out, root, .user, cwd, true);
@@ -1355,6 +1366,66 @@ test "a plugin dir named by --plugin-dir is loaded, named from its manifest" {
         try testing.expectEqualStrings(plug_dir, p.root_path);
     }
     try testing.expect(found);
+}
+
+test "bench-r7 restricted: --restricted drops the installed plugin roots and keeps --plugin-dir" {
+    // Requirement (3): an installed plugin is not loaded under `--restricted`.
+    // A plugin's manifest hooks RUN a command, and one of the three installed
+    // roots is `<cwd>/.zcode/plugins`, inside the evaluated checkout. A plugin
+    // named on the command line arrives from outside the sandbox -- the same
+    // bargain `--settings` and `--mcp-config` strike -- so it survives, which
+    // is also what keeps the assertion non-vacuous.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/plugins/installedplug");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/plugins/installedplug/plugin.json",
+        .data = "{\"name\":\"installedplug\",\"version\":\"1.0.0\"}",
+    });
+    try tmp.dir.createDirPath(rt.io, "plug/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plug/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"flagplug\",\"version\":\"0.0.1\"}",
+    });
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const plug_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "plug");
+    defer allocator.free(plug_dir);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    defer restricted_mode.resetForTest();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const hasNamed = struct {
+        fn f(specs: []const PluginSpec, name: []const u8) bool {
+            for (specs) |p| if (std.mem.eql(u8, p.name, name)) return true;
+            return false;
+        }
+    }.f;
+
+    {
+        const found = try list(allocator, cwd);
+        defer freeList(allocator, found);
+        try testing.expect(hasNamed(found, "installedplug"));
+        try testing.expect(hasNamed(found, "flagplug"));
+    }
+
+    restricted_mode.install(true);
+    const locked = try list(allocator, cwd);
+    defer freeList(allocator, locked);
+    try testing.expect(!hasNamed(locked, "installedplug"));
+    try testing.expect(hasNamed(locked, "flagplug"));
 }
 
 // A `--plugin-dir` that cannot be loaded must stay non-fatal AND stop being

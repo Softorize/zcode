@@ -1,0 +1,44 @@
+{
+  "id": "http-proxy-env-is-honoured-for-the-api-host",
+  "category": "settings-config",
+  "title": "HTTP_PROXY with no NO_PROXY exemption routes the API call through the proxy",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'HTTP_PROXY | HTTP proxy server for network connections'. This is the half of the proxy pair that proves the variable is read at all: the proxy is a port nothing listens on and nothing exempts the API host, so a CLI that honours HTTP_PROXY cannot reach the mock and the run has to fail with no request arriving. Its sibling no-proxy-keeps-the-run-off-a-dead-http-proxy is the same configuration plus the exemption, and succeeds. A CLI that silently ignores proxy configuration passes the sibling and fails this one, which is the point of asserting both. CALIBRATION: without CLAUDE_CODE_MAX_RETRIES=0 the reference keeps retrying the refused proxy connection past the scenario timeout, so the variable (pinned on its own by max-retries-env-bounds-the-retry-count) is set to make the failure prompt.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "HTTP_PROXY": "http://127.0.0.1:9",
+      "HTTPS_PROXY": "http://127.0.0.1:9",
+      "CLAUDE_CODE_MAX_RETRIES": "0"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "This reply must never be reached.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

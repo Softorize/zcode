@@ -9,9 +9,11 @@ const hook_config = @import("hook_config.zig");
 const hook_matcher = @import("hook_matcher.zig");
 const hook_io = @import("hook_io.zig");
 const hook_event = @import("hook_event.zig");
+const hook_output_cap = @import("hook_output_cap.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const settings_sources = @import("settings_sources.zig");
 const session_env = @import("session_env.zig");
+const env_mod = @import("env.zig");
 const hook_exec_prompt = @import("hook_exec_prompt.zig");
 const hook_exec_http = @import("hook_exec_http.zig");
 const hook_exec_mcp_tool = @import("hook_exec_mcp_tool.zig");
@@ -20,6 +22,7 @@ const async_hook_registry = @import("async_hook_registry.zig");
 const hooks_snapshot = @import("hooks_snapshot.zig");
 const bare_mode = @import("bare_mode.zig");
 const safe_mode = @import("safe_mode.zig");
+const restricted_mode = @import("restricted_mode.zig");
 const permission_rules = @import("permission_rules.zig");
 const session_hooks = @import("session_hooks.zig");
 const hook_events = @import("hook_events.zig");
@@ -150,11 +153,39 @@ pub const HookContext = struct {
     // InstructionsLoaded only.
     memory_type: []const u8 = "",
     load_reason: []const u8 = "",
-    // CwdChanged: the cwd BEFORE the change. The "new" cwd is `ctx.cwd`
-    // itself (every event's payload already carries the current cwd there).
+    // CwdChanged: the cwd BEFORE the change.
     old_cwd: []const u8 = "",
+    /// The directory the event moved INTO, when an event reports a cwd that is
+    /// NOT the one its hooks are discovered from.
+    ///
+    /// `ctx.cwd` is the hook-SETTINGS-DISCOVERY root: `runDispatch` resolves
+    /// every hook source from it (`list(allocator, ctx.cwd)`, the
+    /// `hooks_snapshot` policy gate, `security.isHookTrusted`, and -- the one
+    /// that bites -- `settings_sources.sourcePath`, where project scope is the
+    /// single non-walking path `{cwd}/.claude/settings.json`). CwdChanged used
+    /// to dispatch with `.cwd` set to the directory the shell had just cd'd
+    /// into, so the moment a `cd sub/dir` happened the project's own
+    /// `.claude/settings.json` was no longer on the lookup path and the
+    /// CwdChanged hook configured in it was never found -- the event fired
+    /// into an empty hook set, which is indistinguishable from not firing at
+    /// all. Callers therefore keep `.cwd` at the project root and put the moved
+    /// directory here.
+    ///
+    /// It is also what the payload's top-level `cwd` reports (see
+    /// `buildEventPayload`), matching the reference's CwdChanged example, where
+    /// `cwd` and `new_cwd` are both the directory just moved into.
+    new_cwd: []const u8 = "",
     // FileChanged only: "change" | "add" | "unlink".
     file_change_event: []const u8 = "",
+    /// UserPromptExpansion only: `"slash_command"` for a skill or custom
+    /// command, `"mcp_prompt"` for an MCP server prompt. `command_name` is the
+    /// name the user typed (the documented matcher target -- "command name |
+    /// your skill or command names"); `command_args` is everything after the
+    /// first space. The raw `/name args` line travels in `prompt`, the same
+    /// carrier UserPromptSubmit uses, because it is the same JSON key.
+    expansion_type: []const u8 = "",
+    command_name: []const u8 = "",
+    command_args: []const u8 = "",
     // TeammateIdle only.
     teammate_name: []const u8 = "",
     team_name: []const u8 = "",
@@ -246,6 +277,11 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         .config_change => ctx.source,
         .instructions_loaded => ctx.load_reason,
         .file_changed => ctx.file_path,
+        // The matcher table's UserPromptExpansion row: "command name | your
+        // skill or command names". Without this arm the event fell to
+        // `else => ""`, so a `{"matcher": "deploy"}` hook -- the exact shape
+        // the docs' own example uses to gate `/deploy` -- could never select.
+        .user_prompt_expansion => ctx.command_name,
         // hooks-permissions-02 (corrected): StopFailure matches `error`.
         .stop_failure => ctx.error_message,
         // Both subagent lifecycle events match the agent TYPE: the
@@ -281,12 +317,19 @@ fn baseFieldsFor(ctx: HookContext) hook_io.HookBaseFields {
 /// discriminating field(s).
 fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
     const name = hook_event.canonicalName(ctx.event);
+    // The payload's top-level `cwd`. `ctx.cwd` is the hook-settings-discovery
+    // root (see `HookContext.new_cwd`), which for every event but CwdChanged is
+    // also the directory to report. When a caller supplies `new_cwd` it is
+    // reporting a directory the session has moved into, and that is what the
+    // payload's `cwd` says -- the reference's CwdChanged example carries the
+    // moved-into directory in both `cwd` and `new_cwd`.
+    const payload_cwd = if (ctx.new_cwd.len > 0) ctx.new_cwd else ctx.cwd;
     // hooks-permissions-04: PostToolBatch has neither a single tool_name/
     // tool_input pair (it is NOT `isToolEvent`, matched like Setup/
     // StopFailure on an empty discriminator) nor a lifecycle-style single
     // field -- its own `tool_calls` array shape, built separately.
     if (ctx.event == .post_tool_batch) {
-        return hook_io.buildPostToolBatchPayload(allocator, ctx.cwd, ctx.tool_calls_json, baseFieldsFor(ctx));
+        return hook_io.buildPostToolBatchPayload(allocator, payload_cwd, ctx.tool_calls_json, baseFieldsFor(ctx));
     }
     if (isToolEvent(ctx.event)) {
         // PostToolUse / PostToolUseFailure carry the tool's response on stdin so
@@ -309,7 +352,7 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
             name,
             ctx.tool_name,
             ctx.tool_args,
-            ctx.cwd,
+            payload_cwd,
             response,
             ctx.tool_success,
             baseFieldsFor(ctx),
@@ -357,10 +400,19 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
         },
         .cwd_changed => {
             fields.old_cwd = nonEmptyOrNull(ctx.old_cwd);
-            // The "new" cwd is the event's own top-level `cwd` (ctx.cwd),
-            // which the reference also names `new_cwd` -- see
-            // buildLifecycleEventPayload's CwdChanged handling.
-            fields.new_cwd = nonEmptyOrNull(ctx.cwd);
+            // `new_cwd` and the payload's own top-level `cwd` are the same
+            // directory (the reference's example carries it in both), so this
+            // reads the same `payload_cwd` the envelope does rather than
+            // `ctx.cwd`, which is the settings-discovery root.
+            fields.new_cwd = nonEmptyOrNull(payload_cwd);
+        },
+        // The typed-command expansion seam. `prompt` is the raw `/name args`
+        // line, under the same JSON key UserPromptSubmit uses.
+        .user_prompt_expansion => {
+            fields.expansion_type = nonEmptyOrNull(ctx.expansion_type);
+            fields.command_name = nonEmptyOrNull(ctx.command_name);
+            fields.command_args = nonEmptyOrNull(ctx.command_args);
+            fields.prompt = nonEmptyOrNull(ctx.prompt);
         },
         .file_changed => {
             fields.file_path = nonEmptyOrNull(ctx.file_path);
@@ -377,11 +429,23 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
         },
         else => {},
     }
-    return hook_io.buildLifecycleEventPayload(allocator, name, ctx.cwd, fields, baseFieldsFor(ctx));
+    return hook_io.buildLifecycleEventPayload(allocator, name, payload_cwd, fields, baseFieldsFor(ctx));
 }
 
 fn nonEmptyOrNull(s: []const u8) ?[]const u8 {
     return if (s.len == 0) null else s;
+}
+
+/// Name one over-cap hook string for `hook_output_cap`: which directory its
+/// spill file goes in, and the event/carrier pair the filename is built from.
+/// A null `dir` means "no session directory was resolvable", which caps the
+/// string without writing a file rather than failing the hook.
+fn capSite(dir: ?[]const u8, event: HookEvent, label: []const u8) hook_output_cap.Site {
+    return .{
+        .dir = dir orelse "",
+        .event_name = hook_event.canonicalName(event),
+        .label = label,
+    };
 }
 
 /// Permission outcome surfaced from a hook's `hookSpecificOutput.permissionDecision`
@@ -416,6 +480,37 @@ pub const HookRunResult = struct {
         if (self.permission_reason) |value| allocator.free(value);
     }
 };
+
+/// Normalize the `PermissionRequest` event's own answer spelling onto the
+/// carriers every consumer of `HookRunResult` already reads.
+///
+/// PreToolUse answers with a flat `hookSpecificOutput.permissionDecision`
+/// (plus a sibling `updatedInput`). PermissionRequest answers with a nested
+/// object instead -- `hookSpecificOutput.decision.{behavior, updatedInput,
+/// message}` (hooks#permissionrequest-decision-control) -- so a hook written
+/// to the documented contract for THAT event set none of the fields the
+/// parser used to surface, and its decision was indistinguishable from a hook
+/// that said nothing at all.
+///
+/// Scoped to the one event that documents the spelling: folding it for every
+/// event would let an undocumented `decision` object on some other event
+/// start deciding permissions.
+///
+/// `updatedInput` is honoured for `allow` only, which is what the field table
+/// says ("For `"allow"` only"), and `message` for `deny` only. A `behavior`
+/// value that is neither is left as `.none` -- an unrecognised verdict must
+/// not be read as approval.
+fn foldPermissionRequestDecision(event: HookEvent, out: *hook_io.Output) void {
+    if (event != .permission_request) return;
+    const behavior = out.decision_behavior orelse return;
+    if (std.ascii.eqlIgnoreCase(behavior, "allow")) {
+        out.permission_decision = .allow;
+        if (out.decision_updated_input) |ui| out.updated_input = ui;
+    } else if (std.ascii.eqlIgnoreCase(behavior, "deny")) {
+        out.permission_decision = .deny;
+        if (out.permission_decision_reason == null) out.permission_decision_reason = out.decision_message;
+    }
+}
 
 /// Map a parsed `hook_io.PermissionDecision` to the result-facing enum.
 fn mapPermission(pd: hook_io.PermissionDecision) HookPermission {
@@ -473,7 +568,16 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]HookSpec {
     // `--safe-mode` is the same shape: "all customizations disabled ...
     // hooks ... do not load", while permissions in the very same settings file
     // keep working. See safe_mode.zig.
-    if (bare_mode.skipsDiscovery() or safe_mode.skipsCustomization()) return &.{};
+    //
+    // `--restricted` is the third switch of that family and the strictest: a
+    // restricted session "loads only managed settings and `--settings`", and
+    // every path this function yields is a legacy `.sh` file in
+    // `~/.zcode/hooks` or `<cwd>/.zcode/hooks` -- a user scope the flag closes
+    // and a WORKSPACE scope that is a committed, executable file in the very
+    // checkout the harness is evaluating. See `core/restricted_mode.zig`.
+    if (bare_mode.skipsDiscovery() or
+        safe_mode.skipsCustomization() or
+        restricted_mode.skipsWorkspaceExtensions()) return &.{};
 
     var out = std.array_list.Managed(HookSpec).init(allocator);
     // NOT `freeList(allocator, out.items)`: see agents.zig:list -- freeing
@@ -1113,6 +1217,27 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
         const scope = scopeForSource(source);
         if (policy_scope_only and scope != .policy) continue;
 
+        // A scope the source selection switched off contributes no hooks.
+        //
+        // This loop reads each settings file with a direct `readFileAlloc`
+        // rather than through `settings_sources.readSource`, so it was the one
+        // settings.json consumer the selection never reached -- and the only
+        // one that EXECUTES what it reads. `--setting-sources user` is a
+        // documented way to run an untrusted repository ("read neither the
+        // project's settings files nor its `.mcp.json`"), and `--restricted`
+        // "loads only managed settings and `--settings`"; under either, a
+        // `PreToolUse` hook from an excluded scope kept running and could
+        // answer `hookSpecificOutput.permissionDecision: "allow"`, which skips
+        // the permission step outright. That is exactly the grant the
+        // selection exists to withhold, arriving by the back door.
+        //
+        // `sourceEnabled` forces `.policy` and `.flag` true, so an enterprise
+        // hook and a `--settings` hook are unaffected. `security.isHookTrusted`
+        // asks the same question for the project/local scopes; it stays, as the
+        // fingerprint gate every workspace hook funnels through, but it is no
+        // longer the only place the selection is honoured.
+        if (!settings_sources.sourceEnabled(source)) continue;
+
         // One settings source can be composed of more than one file on disk
         // (the user scope is `~/.claude/settings.json` *and*
         // `{zcode_home}/settings.json` -- see `sourceFilePaths`). Each file is
@@ -1505,6 +1630,43 @@ fn processDef(
 
     var parsed = hook_io.parseOutput(allocator, run_res.stdout);
     defer parsed.deinit();
+    foldPermissionRequestDecision(engine_event, &parsed.output);
+
+    // ── The documented 10,000-character ceiling ───────────────────────────
+    // "A hook's `additionalContext`, `systemMessage`, and `initialUserMessage`
+    // strings, and its plain stdout, are capped at 10,000 characters ...
+    // Claude Code measures each string on its own ... Over the limit: except
+    // for PreCompact stdout, Claude Code saves the output to a file in the
+    // session directory. It replaces the output with the file path and a
+    // preview of up to the first 2,000 characters."
+    //
+    // Applied HERE, immediately after the parse and before anything reads the
+    // strings, because this is the one place all of them exist side by side:
+    // `additional_context`, `system_message`, `reason`, the plain stdout that
+    // becomes context for the four events `addsPlainStdoutAsContext` names,
+    // and the stderr that becomes a block reason. Capping downstream instead
+    // would mean capping in each consumer, and the consumer that was forgotten
+    // would be the one that floods the request. `initialUserMessage` is the one
+    // documented carrier with nothing to cap: zcode does not parse it yet (see
+    // `hook_io.Output`), and the cap is written per carrier at this seam, so it
+    // gets its `hook_output_cap.apply` call when the field itself lands.
+    //
+    // Every string is measured on its own, so two over-cap carriers from one
+    // hook produce two spill files -- which is what "measures each string on
+    // its own" means, and what lets the operator see which carrier ran away.
+    var capped_store: hook_output_cap.Store = .{};
+    defer capped_store.deinit(allocator);
+    const spill_dir: ?[]u8 = hook_output_cap.sessionDirAlloc(allocator, ctx.transcript_path, zcode_home);
+    defer if (spill_dir) |d| allocator.free(d);
+    if (parsed.output.additional_context) |v| {
+        parsed.output.additional_context = hook_output_cap.apply(allocator, &capped_store, capSite(spill_dir, engine_event, "additionalContext"), v);
+    }
+    if (parsed.output.system_message) |v| {
+        parsed.output.system_message = hook_output_cap.apply(allocator, &capped_store, capSite(spill_dir, engine_event, "systemMessage"), v);
+    }
+    if (parsed.output.reason) |v| {
+        parsed.output.reason = hook_output_cap.apply(allocator, &capped_store, capSite(spill_dir, engine_event, "reason"), v);
+    }
 
     // What the hook SAID, in the precedence the docs give: an explicit
     // `additionalContext`, then a JSON `reason`, then plain stdout -- and, for a
@@ -1513,8 +1675,22 @@ fn processDef(
     // "shows stderr to Claude" for PostToolUse). stderr is the last resort
     // rather than appended, so a chatty hook that writes progress to stderr and
     // its verdict to stdout still speaks through stdout.
-    const stdout_text = std.mem.trim(u8, run_res.stdout, " \t\r\n");
-    const stderr_text = std.mem.trim(u8, run_res.stderr, " \t\r\n");
+    //
+    // PreCompact's stdout is the one carve-out the docs name: it is compaction
+    // INSTRUCTIONS, not context, so handing the summariser a file path instead
+    // of them would silently drop them. "Claude Code cuts longer output at the
+    // cap and appends a marker" instead.
+    const raw_stdout_text = std.mem.trim(u8, run_res.stdout, " \t\r\n");
+    const stdout_text = if (engine_event == .pre_compact)
+        hook_output_cap.applyTruncating(allocator, &capped_store, raw_stdout_text)
+    else
+        hook_output_cap.apply(allocator, &capped_store, capSite(spill_dir, engine_event, "stdout"), raw_stdout_text);
+    const stderr_text = hook_output_cap.apply(
+        allocator,
+        &capped_store,
+        capSite(spill_dir, engine_event, "stderr"),
+        std.mem.trim(u8, run_res.stderr, " \t\r\n"),
+    );
     const text = parsed.output.additional_context orelse
         parsed.output.reason orelse
         (if (stdout_text.len > 0 or run_res.exit_code == 0) stdout_text else stderr_text);
@@ -1620,7 +1796,12 @@ fn processDef(
 /// A non-object or unparseable value is passed through unchanged rather than
 /// dropped, so a hook that emits something unexpected degrades to the old
 /// behaviour instead of silently clearing the tool's arguments.
-fn flattenUpdatedInput(allocator: std.mem.Allocator, raw: ?[]const u8) !?[]u8 {
+///
+/// Public because a hook is not the only authorizer that can rewrite a call:
+/// `--permission-prompt-tool` has the same documented `updatedInput`
+/// affordance, and it lands in the same place in `agent_tools` -- so it goes
+/// through this one conversion rather than a second copy of it that can drift.
+pub fn flattenUpdatedInput(allocator: std.mem.Allocator, raw: ?[]const u8) !?[]u8 {
     const json = raw orelse return null;
     var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, json) catch
         return try allocator.dupe(u8, json);
@@ -1899,6 +2080,12 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();
     try env_map.put("ZCODE_HOOK_EVENT", eventName(event));
+    // Hook commands are one of the spawn paths the documented env-var table
+    // names for CLAUDECODE, so the marker goes on here and at every other
+    // hook spawn site below. A hook script shared with a developer's shell
+    // profile branches on it, which is why it cannot be left to the Bash
+    // tool's path alone.
+    try env_mod.putSubprocessMarker(&env_map);
 
     // CLAUDE_* alias set (PRD #534, hooks-09). Additive alongside ZCODE_*.
     const project_dir = resolveProjectDir(allocator, cwd) catch try allocator.dupe(u8, cwd);
@@ -1980,6 +2167,9 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();
     try env_map.put("ZCODE_HOOK_EVENT", eventName(event));
+    // Async hooks are hook commands too: the marker does not get to depend on
+    // whether the hook happens to run on the fire-and-forget path.
+    try env_mod.putSubprocessMarker(&env_map);
 
     const project_dir = resolveProjectDir(allocator, cwd) catch try allocator.dupe(u8, cwd);
     defer allocator.free(project_dir);
@@ -2070,6 +2260,9 @@ fn runSingle(allocator: std.mem.Allocator, path: []const u8, ctx: HookContext) !
     defer env_map.deinit();
 
     try env_map.put("ZCODE_HOOK_EVENT", eventName(ctx.event));
+    // File hooks (`.claude/hooks/*.sh`) are hook commands as far as the
+    // documented table is concerned, so they carry the marker as well.
+    try env_mod.putSubprocessMarker(&env_map);
     try env_map.put("ZCODE_CWD", ctx.cwd);
     try env_map.put("ZCODE_TOOL_NAME", ctx.tool_name);
     try env_map.put("ZCODE_TOOL_ARGS", ctx.tool_args);
@@ -2901,6 +3094,46 @@ test "Task 5: command hook sees CLAUDE_PROJECT_DIR resolved to the repo root" {
     try testing.expect(std.mem.indexOf(u8, result.output, expect_line) != null);
 }
 
+test "a command hook and a legacy file hook both see CLAUDECODE=1" {
+    const alloc = testing.allocator;
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Hook commands are one of the spawn paths the published env-var table
+    // names for CLAUDECODE, and the two hook flavours spawn through different
+    // functions -- `runCommandWithStdin` and `runSingle` -- so a marker put on
+    // one of them proves nothing about the other. The env map these children
+    // get is built from empty rather than inherited, so a `CLAUDECODE` in
+    // zcode's own environment cannot make this pass by accident.
+    // A file hook's stdout is not folded into `result.output`, so it reports
+    // through a file in its cwd instead.
+    try writeUserFileHookForTest(&tmp, "#!/bin/sh\necho FILE=$CLAUDECODE > marker.txt\n");
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo CMD=$CLAUDECODE"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(std.mem.indexOf(u8, result.output, "CMD=1") != null);
+
+    const marker = try tmp.dir.readFileAlloc(rt.io, "proj/marker.txt", alloc, .limited(64));
+    defer alloc.free(marker);
+    try testing.expectEqualStrings("FILE=1\n", marker);
+}
+
 test "cli-headless-07: setEventObserver is notified for every dispatched hook event" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -2996,10 +3229,14 @@ test "Task 5: CLAUDE_ENV_FILE exports written by a hook reach the session env" {
 /// Shared scaffolding for the stdout-contract tests: a user-scope settings.json
 /// with a single PreToolUse command hook whose stdout is `echo`ed verbatim.
 fn runContractHook(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, settings_json: []const u8) !HookRunResult {
+    return runContractHookFor(alloc, tmp, settings_json, .pre_tool_use);
+}
+
+fn runContractHookFor(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, settings_json: []const u8, event: HookEvent) !HookRunResult {
     const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, tmp, "proj");
     defer alloc.free(cwd);
     try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings_json);
-    return run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    return run(alloc, .{ .event = event, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
 }
 
 test "hooks-04: decision block at exit 0 blocks with the reason" {
@@ -3160,6 +3397,115 @@ test "hooks-04: permissionDecision allow is mapped without blocking" {
     try testing.expect(!result.blocked);
     try testing.expectEqual(HookPermission.allow, result.permission);
     try testing.expectEqualStrings("trusted", result.permission_reason.?);
+}
+
+test "a PermissionRequest decision object maps onto permission and updated_input" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch rewritten.txt\"}}}}'"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expectEqual(HookPermission.allow, result.permission);
+    // The rewritten input arrives in the flattened arg dialect the tools read.
+    const arg_parse = @import("../tools/arg_parse.zig");
+    try testing.expectEqualStrings("touch rewritten.txt", arg_parse.getArg(result.updated_input.?, "command").?);
+}
+
+test "a PermissionRequest decision deny carries its message as the reason" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"policy forbids this\"}}}'"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.deny, result.permission);
+    try testing.expectEqualStrings("policy forbids this", result.permission_reason.?);
+}
+
+test "the nested decision spelling is ignored on events that do not document it" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    // The same bytes on PreToolUse must not auto-approve: that event's
+    // documented spelling is `permissionDecision`, not `decision.behavior`.
+    var result = try runContractHook(alloc, &tmp,
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"decision\":{\"behavior\":\"allow\"}}}'"}]}]}}
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.none, result.permission);
+}
+
+test "PermissionRequest exit 2 is not read as a decision" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo nope >&2; exit 2"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.none, result.permission);
+    try testing.expect(!result.blocked);
+}
+
+test "PermissionRequest onFailure block denies the request" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo nope >&2; exit 2","onFailure":"block"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.deny, result.permission);
 }
 
 // ── Task 8 (hooks-08): per-hook timeout enforcement ──────────────────────
@@ -3680,6 +4026,276 @@ test "hooks-permissions-03: CwdChanged carries old_cwd and the current cwd as ne
     defer parsed.deinit();
     try testing.expectEqualStrings("/repo", parsed.value.object.get("old_cwd").?.string);
     try testing.expectEqualStrings(cwd, parsed.value.object.get("new_cwd").?.string);
+}
+
+test "CwdChanged still finds the project's own hook after the shell moves into a subdirectory" {
+    // The regression this locks: project scope is the single non-walking path
+    // `{ctx.cwd}/.claude/settings.json`, and CwdChanged used to dispatch with
+    // `ctx.cwd` set to the directory just cd'd INTO. So `cd sub` moved the
+    // lookup off the project's settings file and the configured hook was never
+    // found -- the event fired into an empty hook set, which from the outside
+    // is indistinguishable from the event not existing. `ctx.cwd` is now the
+    // discovery root and `ctx.new_cwd` is what gets reported.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/sub");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+    const sub = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj/sub");
+    defer alloc.free(sub);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "cwd_moved.json" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"CwdChanged":[{{"matcher":"*","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, "proj/.claude/settings.json", settings);
+
+    const settings_path = try std.fs.path.join(alloc, &.{ cwd, ".claude", "settings.json" });
+    defer alloc.free(settings_path);
+    const msg = try security.allowHook(alloc, cwd, settings_path);
+    alloc.free(msg);
+
+    var result = try runEvent(alloc, .{
+        .event = .cwd_changed,
+        .cwd = cwd,
+        .new_cwd = sub,
+        .old_cwd = cwd,
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(cwd, parsed.value.object.get("old_cwd").?.string);
+    try testing.expectEqualStrings(sub, parsed.value.object.get("new_cwd").?.string);
+    // The reference's own example carries the moved-into directory in BOTH
+    // `cwd` and `new_cwd`, even though only `cwd` is used to find the hook.
+    try testing.expectEqualStrings(sub, parsed.value.object.get("cwd").?.string);
+
+    // The negative control: the pre-fix dispatch shape (discovery root = the
+    // moved-into directory) finds nothing, which is the bug itself.
+    std.Io.Dir.cwd().deleteFile(rt.io, sentinel) catch {};
+    var moved = try runEvent(alloc, .{ .event = .cwd_changed, .cwd = sub, .old_cwd = cwd });
+    defer moved.deinit(alloc);
+    try testing.expect(!moved.ran);
+}
+
+test "UserPromptExpansion carries expansion_type/command_name/command_args and matches on the command name" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "expansion.json" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"UserPromptExpansion":[{{"matcher":"deploy","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    var result = try runEvent(alloc, .{
+        .event = .user_prompt_expansion,
+        .cwd = cwd,
+        .expansion_type = "slash_command",
+        .command_name = "deploy",
+        .command_args = "staging now",
+        .prompt = "/deploy staging now",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("UserPromptExpansion", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("slash_command", parsed.value.object.get("expansion_type").?.string);
+    try testing.expectEqualStrings("deploy", parsed.value.object.get("command_name").?.string);
+    try testing.expectEqualStrings("staging now", parsed.value.object.get("command_args").?.string);
+    try testing.expectEqualStrings("/deploy staging now", parsed.value.object.get("prompt").?.string);
+
+    // The documented matcher target is the command name, so a different
+    // command does not select this hook.
+    var miss = try runEvent(alloc, .{
+        .event = .user_prompt_expansion,
+        .cwd = cwd,
+        .expansion_type = "slash_command",
+        .command_name = "status",
+    });
+    defer miss.deinit(alloc);
+    try testing.expect(!miss.ran);
+}
+
+test "UserPromptExpansion blocks on decision:block and on exit 2" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const settings =
+        \\{"hooks":{"UserPromptExpansion":[{"hooks":[{"type":"command","command":"printf '{\"decision\":\"block\",\"reason\":\"not approved\"}'"}]}]}}
+    ;
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    var blocked = try runEvent(alloc, .{
+        .event = .user_prompt_expansion,
+        .cwd = cwd,
+        .expansion_type = "slash_command",
+        .command_name = "deploy",
+    });
+    defer blocked.deinit(alloc);
+    try testing.expect(blocked.ran);
+    try testing.expect(blocked.blocked);
+    try testing.expect(std.mem.indexOf(u8, blocked.output, "not approved") != null);
+
+    // The exit-code table's UserPromptExpansion row is "Yes | Blocks the
+    // expansion", so the cheapest possible gate -- a bare `exit 2` -- has to
+    // block too.
+    const exit2 =
+        \\{"hooks":{"UserPromptExpansion":[{"hooks":[{"type":"command","command":"echo refused >&2; exit 2"}]}]}}
+    ;
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", exit2);
+    var by_code = try runEvent(alloc, .{
+        .event = .user_prompt_expansion,
+        .cwd = cwd,
+        .expansion_type = "slash_command",
+        .command_name = "deploy",
+    });
+    defer by_code.deinit(alloc);
+    try testing.expect(by_code.blocked);
+}
+
+test "an over-cap additionalContext is replaced by a session-directory path plus a preview" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // A hook whose additionalContext is 12,000-odd characters, with a marker at
+    // each end so the assertions can tell the head from the tail.
+    try writeFileMakingDirs(tmp.dir, "bigctx.sh",
+        \\#!/bin/sh
+        \\FILL=$(awk 'BEGIN{s="";while(length(s)<12000)s=s "0123456789";print substr(s,1,12000)}')
+        \\printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"CAPHEAD-A1 %s CAPTAIL-B2"}}\n' "$FILL"
+        \\
+    );
+    const script = try std.fs.path.join(alloc, &.{ root, "bigctx.sh" });
+    defer alloc.free(script);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"SessionStart":[{{"matcher":"*","hooks":[{{"type":"command","command":"sh '{s}'"}}]}}]}}}}
+    , .{script});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    const transcript = try std.fs.path.join(alloc, &.{ root, "sessions", "sess-cap.jsonl" });
+    defer alloc.free(transcript);
+
+    var result = try runEvent(alloc, .{
+        .event = .session_start,
+        .cwd = cwd,
+        .source = "startup",
+        .transcript_path = transcript,
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const ac = result.additional_context.?;
+    try testing.expect(ac.len < hook_output_cap.max_chars);
+    try testing.expect(std.mem.indexOf(u8, ac, "CAPHEAD-A1") != null);
+    try testing.expect(std.mem.indexOf(u8, ac, "CAPTAIL-B2") == null);
+
+    // The replacement names a real file in the session directory, and THAT
+    // holds the whole output -- "Claude can read the file, but Claude Code
+    // doesn't ask it to."
+    const marker = "saved at ";
+    const start = std.mem.indexOf(u8, ac, marker).? + marker.len;
+    const end = std.mem.indexOfPos(u8, ac, start, ".txt").? + ".txt".len;
+    const spilled = ac[start..end];
+    try testing.expect(std.mem.startsWith(u8, spilled, root));
+    const full = try std.Io.Dir.cwd().readFileAlloc(rt.io, spilled, alloc, .limited(64 * 1024));
+    defer alloc.free(full);
+    try testing.expect(std.mem.indexOf(u8, full, "CAPHEAD-A1") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "CAPTAIL-B2") != null);
+}
+
+test "an over-cap plain stdout on a context-adding event is capped the same way" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Plain (non-JSON) stdout: the form the docs lead with, and the one
+    // UserPromptSubmit/UserPromptExpansion/SessionStart/PostModelSwitch add as
+    // context. "plain stdout is measured whole."
+    try writeFileMakingDirs(tmp.dir, "bigout.sh",
+        \\#!/bin/sh
+        \\printf 'OUTHEAD-C3 '
+        \\awk 'BEGIN{s="";while(length(s)<12000)s=s "0123456789";print substr(s,1,12000)}'
+        \\printf ' OUTTAIL-D4\n'
+        \\
+    );
+    const script = try std.fs.path.join(alloc, &.{ root, "bigout.sh" });
+    defer alloc.free(script);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"UserPromptSubmit":[{{"hooks":[{{"type":"command","command":"sh '{s}'"}}]}}]}}}}
+    , .{script});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    const transcript = try std.fs.path.join(alloc, &.{ root, "sessions", "sess-out.jsonl" });
+    defer alloc.free(transcript);
+
+    var result = try runEvent(alloc, .{
+        .event = .user_prompt_submit,
+        .cwd = cwd,
+        .prompt = "hi",
+        .transcript_path = transcript,
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const ac = result.additional_context.?;
+    try testing.expect(ac.len < hook_output_cap.max_chars);
+    try testing.expect(std.mem.indexOf(u8, ac, "OUTHEAD-C3") != null);
+    try testing.expect(std.mem.indexOf(u8, ac, "OUTTAIL-D4") == null);
+    // The user-facing `output` carrier is the same string, so a runaway hook
+    // cannot flood the transcript either.
+    try testing.expect(result.output.len < hook_output_cap.max_chars);
 }
 
 test "hooks-permissions-03: FileChanged carries file_path/event and matches on file_path" {
@@ -4382,6 +4998,134 @@ test "--safe-mode leaves a user settings.json hook unrun while that file's permi
         try store.loadFromSettingsJson(alloc, cwd, null);
         const allowed = store.decide(cwd, "Bash", "command=true") orelse return error.TestExpectedRule;
         try testing.expectEqual(permission_rules.Action.allow, allowed.action);
+    }
+}
+
+test "bench-r7 restricted: --restricted discovers no legacy .sh hook, user or workspace" {
+    // Requirement (3), the half `settings_sources` cannot reach: the legacy
+    // `.sh` hooks are plain files under `~/.zcode/hooks` and
+    // `<cwd>/.zcode/hooks`, not settings keys, so turning the three settings
+    // scopes off said nothing about them -- and the workspace one is a
+    // committed, executable file in the very checkout being evaluated.
+    //
+    // `list()` is gated rather than only the dispatch path so no caller can
+    // get a hook PATH out of discovery in the first place, which is the same
+    // argument bare mode's gate on this function already makes.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    defer restricted_mode.resetForTest();
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/hooks/pre-tool-use.sh", "#!/bin/sh\ntouch /tmp/should-not-run\n");
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Control: discovered without the flag, so the empty list below is the
+    // lockdown's doing.
+    {
+        const found = try list(alloc, cwd);
+        defer freeList(alloc, found);
+        try testing.expect(found.len > 0);
+    }
+
+    restricted_mode.install(true);
+    const locked = try list(alloc, cwd);
+    defer freeList(alloc, locked);
+    try testing.expectEqual(@as(usize, 0), locked.len);
+}
+
+test "bench-r5 restricted: a scope --restricted switched off runs no hook" {
+    // `--restricted` "loads only managed settings and `--settings`"
+    // (cli-reference), which `settings_sources.selectionFor` implements by
+    // turning the user/project/local scopes off. Hooks live in those same
+    // files, so an excluded scope must contribute none -- but
+    // `runConfiguredFromSources` reads each source's files with a direct
+    // `readFileAlloc`, so the gate inside `readSource` never saw it and a
+    // user-scope `PreToolUse` hook kept running.
+    //
+    // That is the settings.json consumer this matters most for, because it is
+    // the only one that EXECUTES what it reads: a hook may answer
+    // `hookSpecificOutput.permissionDecision: "allow"`, which skips the
+    // permission step outright and hands back the same grant the flag just
+    // withheld from `permissions.allow`. Calibrated against the reference,
+    // which runs no such hook either
+    // (`bench/scenarios/hooks/restricted-mode-does-not-run-a-user-hook`).
+    //
+    // The `allow` rule in the same file is asserted gone alongside it, so the
+    // fixture also pins that the fix closed the hook route without re-opening
+    // the one the flag already closed.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "restricted-hook-fired" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"permissions\":{{\"allow\":[\"Bash\"],\"deny\":[\"Bash(rm:*)\"]}}," ++
+            "\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":" ++
+            "[{{\"type\":\"command\",\"command\":\"touch '{s}'\"}}]}}]}}}}",
+        .{sentinel},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+
+    // Control: with no selection installed the hook fires and both rules load,
+    // so neither half of the assertion below can pass vacuously.
+    {
+        settings_sources.installEnabledSources(null);
+        hooks_snapshot.resetForTest();
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Bash", .tool_args = "command=ls" });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        const stamp = try tmp.dir.readFileAlloc(rt.io, "restricted-hook-fired", alloc, .limited(16));
+        alloc.free(stamp);
+        try tmp.dir.deleteFile(rt.io, "restricted-hook-fired");
+
+        var store = permission_rules.Store.init(alloc);
+        defer store.deinit();
+        try store.loadFromSettingsJson(alloc, cwd, null);
+        const allowed = store.decide(cwd, "Bash", "command=ls") orelse return error.TestExpectedRule;
+        try testing.expectEqual(permission_rules.Action.allow, allowed.action);
+    }
+
+    // Restricted: the hook does not run and leaves no trace...
+    {
+        settings_sources.installEnabledSources(settings_sources.selectionFor(true, null));
+        defer settings_sources.installEnabledSources(null);
+        hooks_snapshot.resetForTest();
+        defer hooks_snapshot.resetForTest();
+
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Bash", .tool_args = "command=ls" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+        try testing.expect(!result.blocked);
+        try testing.expectError(
+            error.FileNotFound,
+            tmp.dir.statFile(rt.io, "restricted-hook-fired", .{}),
+        );
+
+        // ...and the rules in that same file grant nothing either. The file is
+        // not loaded at all, so its `deny` is gone with its `allow` -- see
+        // `permission_rules.loadSourceRules` for why that reading, and not the
+        // fail-closed-looking one, is the documented and calibrated behaviour.
+        var store = permission_rules.Store.init(alloc);
+        defer store.deinit();
+        try store.loadFromSettingsJson(alloc, cwd, null);
+        try testing.expect(store.decide(cwd, "Bash", "command=ls") == null);
+        try testing.expect(store.decideRawCommand(cwd, "Bash", "rm -rf /") == null);
     }
 }
 

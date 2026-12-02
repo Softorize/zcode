@@ -57,7 +57,31 @@ pub const DiscoverOptions = struct {
     /// kept loading. Collected with `loadClaudeMdExcludes`; the caller owns
     /// the slice.
     excludes: []const ExcludePattern = &.{},
+    /// The run's `--add-dir` workspace roots, for the one documented switch
+    /// that makes them contribute memory.
+    ///
+    /// These are read ONLY when `additionalDirectoryMemoryEnabled()` is true.
+    /// The default is the opposite: "--add-dir grants file access; Claude Code
+    /// doesn't discover most .claude/ configuration from these directories"
+    /// (code.claude.com/docs/en/permissions). So a caller may always pass the
+    /// list and the gate below decides -- the opt-in cannot be forgotten at a
+    /// call site, and a root that is not opted in is never even stat'd.
+    additional_directories: []const []const u8 = &.{},
 };
+
+/// `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`: "Set to 1 to load memory
+/// files from directories specified with --add-dir. Loads CLAUDE.md,
+/// .claude/CLAUDE.md, .claude/rules/*.md, and CLAUDE.local.md. By default,
+/// additional directories do not load memory files."
+///
+/// Strictly opt-in, and deliberately not an `isEnvDefinedFalsy` pair: the
+/// default arm is the documented permissions behaviour, so anything other than
+/// an explicit truthy value leaves an added directory's instruction files
+/// unread. A directory handed to `--add-dir` is a widening of the sandbox, and
+/// a widening must not quietly become "and also take instructions from here".
+pub fn additionalDirectoryMemoryEnabled() bool {
+    return env.isEnvTruthy("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD");
+}
 
 /// One `claudeMdExcludes` pattern, plus the limit that comes with where it was
 /// written.
@@ -146,6 +170,16 @@ fn hashDecisionInputs(opts: DiscoverOptions) u64 {
         h.update(e.pattern);
         h.update(&[_]u8{0});
         h.update(e.root orelse "");
+        h.update(&[_]u8{0});
+    }
+    // The extra workspace roots and the switch that admits them are both
+    // per-turn inputs to "which files load": a `/add-dir` mid-session, or a
+    // mid-session change to the switch, has to bust a cached entry set rather
+    // than keep serving the decision taken under the old list.
+    h.update(&[_]u8{2});
+    h.update(&[_]u8{if (additionalDirectoryMemoryEnabled()) 1 else 0});
+    for (opts.additional_directories) |d| {
+        h.update(d);
         h.update(&[_]u8{0});
     }
     return h.final();
@@ -364,6 +398,42 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         &sequence,
         &omitted_due_budget,
     );
+
+    // `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`: the opt-in that makes an
+    // `--add-dir` root contribute memory. The gate is here, not at the call
+    // site, so the default stays the documented "additional directories do not
+    // load memory files" even if a caller passes the list unconditionally --
+    // and so an un-opted-in root is never opened.
+    //
+    // An added root is a PEER of the project, not an ancestor of cwd, so it
+    // gets a scope distance just below `$HOME`'s: its instructions rank under
+    // everything on the cwd -> repo-root walk (which is the more specific
+    // scope for the work in hand) and above the user's own global file. Each
+    // root is its own containment root, exactly like the project's: a root
+    // handed to `--add-dir` is still repository-supplied content, so an
+    // `@import` or a symlink inside it may not reach outside it.
+    if (additionalDirectoryMemoryEnabled()) {
+        for (opts.additional_directories) |root| {
+            if (root.len == 0) continue;
+            const root_abs = toAbsolutePath(allocator, root) catch continue;
+            defer allocator.free(root_abs);
+            if (scanned_dirs.contains(root_abs)) continue;
+            try putUniqueMapKey(allocator, &scanned_dirs, root_abs);
+            try scanDirectoryCandidates(
+                allocator,
+                root_abs,
+                root_abs,
+                std.math.maxInt(u16) - 1,
+                opts,
+                &list,
+                &seen_sources,
+                &total_used,
+                &sequence,
+                &omitted_due_budget,
+            );
+            if (total_used >= opts.total_cap) break;
+        }
+    }
 
     if (home) |home_path| {
         if (!scanned_dirs.contains(home_path)) {
@@ -2587,6 +2657,16 @@ test "the instruction kill switch is not defeated by a warm discovery cache" {
 // ── memory-09: path-scoped conditional instruction rules ──────────────
 
 /// True when one of the discovered entries was sourced from a file
+/// True when some entry's CONTENT contains `needle`. The additional-directory
+/// tests assert on content rather than on path, because each root is its own
+/// tmp dir and their files share basenames.
+fn entriesContainContent(entries: []const types.InstructionEntry, needle: []const u8) bool {
+    for (entries) |e| {
+        if (std.mem.indexOf(u8, e.content, needle) != null) return true;
+    }
+    return false;
+}
+
 /// whose path ends in `suffix` (e.g. "api.md").
 fn entriesContainSource(entries: []const types.InstructionEntry, suffix: []const u8) bool {
     for (entries) |e| {
@@ -3258,4 +3338,116 @@ test "canonicalizePath resolves symlinks" {
     const canonical = try canonicalizePath(testing.allocator, link_path);
     defer testing.allocator.free(canonical);
     try testing.expectEqualStrings(real_path, canonical);
+}
+
+test "an --add-dir root contributes memory files only under the documented opt-in" {
+    // "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD -- Set to 1 to load memory
+    // files from directories specified with --add-dir. Loads CLAUDE.md,
+    // .claude/CLAUDE.md, .claude/rules/*.md, and CLAUDE.local.md. By default,
+    // additional directories do not load memory files."
+    var project = testing.tmpDir(.{});
+    defer project.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &project);
+    defer testing.allocator.free(cwd);
+    try project.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "PROJECT-OWN\n" });
+
+    var extra = testing.tmpDir(.{});
+    defer extra.cleanup();
+    const extra_root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &extra);
+    defer testing.allocator.free(extra_root);
+    try extra.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "ADDED-ROOT-ROOT\n" });
+    try extra.dir.createDirPath(rt.io, ".claude/rules");
+    try extra.dir.writeFile(rt.io, .{ .sub_path = ".claude/CLAUDE.md", .data = "ADDED-ROOT-DOTDIR\n" });
+    try extra.dir.writeFile(rt.io, .{ .sub_path = ".claude/rules/extra.md", .data = "ADDED-ROOT-RULE\n" });
+    try extra.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.local.md", .data = "ADDED-ROOT-LOCAL\n" });
+
+    const roots = [_][]const u8{extra_root};
+    const opts: DiscoverOptions = .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .additional_directories = &roots,
+    };
+
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    // Default: the switch is unset, so the added root contributes nothing --
+    // while the project's own file still loads, which is what separates
+    // "loaded nothing" from "loaded the wrong thing".
+    {
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainContent(entries, "PROJECT-OWN"));
+        try testing.expect(!entriesContainContent(entries, "ADDED-ROOT-ROOT"));
+        try testing.expect(!entriesContainContent(entries, "ADDED-ROOT-DOTDIR"));
+        try testing.expect(!entriesContainContent(entries, "ADDED-ROOT-RULE"));
+        try testing.expect(!entriesContainContent(entries, "ADDED-ROOT-LOCAL"));
+    }
+
+    // Opted in: all four documented shapes load, and the project keeps its own.
+    {
+        try env.setOverride("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainContent(entries, "PROJECT-OWN"));
+        try testing.expect(entriesContainContent(entries, "ADDED-ROOT-ROOT"));
+        try testing.expect(entriesContainContent(entries, "ADDED-ROOT-DOTDIR"));
+        try testing.expect(entriesContainContent(entries, "ADDED-ROOT-RULE"));
+        try testing.expect(entriesContainContent(entries, "ADDED-ROOT-LOCAL"));
+    }
+}
+
+test "only an explicit truthy opt-in admits an added root's memory" {
+    // The default arm is the documented permissions behaviour ("--add-dir
+    // grants file access; Claude Code doesn't discover most .claude/
+    // configuration from these directories"), so anything that is not an
+    // affirmative value leaves the root unread. Widening the sandbox must not
+    // quietly become "and take instructions from here too".
+    var project = testing.tmpDir(.{});
+    defer project.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &project);
+    defer testing.allocator.free(cwd);
+
+    var extra = testing.tmpDir(.{});
+    defer extra.cleanup();
+    const extra_root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &extra);
+    defer testing.allocator.free(extra_root);
+    try extra.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "ADDED-ROOT-ROOT\n" });
+
+    const roots = [_][]const u8{extra_root};
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    for ([_][]const u8{ "0", "false", "off", "", "sure" }) |value| {
+        try env.setOverride("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", value);
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .additional_directories = &roots,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(!entriesContainContent(entries, "ADDED-ROOT-ROOT"));
+    }
+}
+
+test "the opt-in and the root list are part of the discovery cache key" {
+    // A /add-dir mid-session, or a change to the switch, must not keep serving
+    // the entry set discovered under the previous list.
+    const base: DiscoverOptions = .{ .per_file_cap = 1, .total_cap = 1 };
+    const roots_a = [_][]const u8{"/tmp/one"};
+    const roots_b = [_][]const u8{"/tmp/two"};
+
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var with_a = base;
+    with_a.additional_directories = &roots_a;
+    var with_b = base;
+    with_b.additional_directories = &roots_b;
+    try testing.expect(hashDecisionInputs(with_a) != hashDecisionInputs(base));
+    try testing.expect(hashDecisionInputs(with_a) != hashDecisionInputs(with_b));
+
+    const before = hashDecisionInputs(with_a);
+    try env.setOverride("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
+    try testing.expect(hashDecisionInputs(with_a) != before);
 }

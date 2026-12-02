@@ -1,0 +1,72 @@
+{
+  "id": "preskillshellcommand-hook-fires-for-a-skill-injected-command",
+  "category": "hooks",
+  "title": "PreSkillShellCommand runs before a skill's injected shell command",
+  "doc_url": "https://code.claude.com/docs/en/hooks#preskillshellcommand",
+  "notes": "Documented: 'PreSkillShellCommand | Runs before an injected command, a shell command that runs while a skill or a command such as /security-review loads. PreToolUse hooks don't fire for injected commands ... Matcher: use Bash|PowerShell to cover both tools that run injected commands.' An operator who audits or gates every shell command through PreToolUse has no coverage of this path at all, which is the reason the event exists. The payload assertion reads the documented event name only.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "hooks": {
+        "PreSkillShellCommand": [
+          {
+            "matcher": "Bash|PowerShell",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh",
+                "timeout": 30
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-inject/SKILL.md": "---\nname: bench-inject\ndescription: Show the injected bench value. Use when the user asks for the injected bench value.\nallowed-tools: Bash(cat *)\n---\n\nThe injected value is !`cat {WORKDIR}/injected.txt`. Reply with one short line.\n",
+      "injected.txt": "INJECTED-VALUE-3B81\n",
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/injected-hook.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-inject"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Value read.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "injected-hook.log",
+      "contains": "PreSkillShellCommand"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

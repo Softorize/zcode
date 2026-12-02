@@ -9,6 +9,7 @@ const telemetry_attributes = @import("core/telemetry_attributes.zig");
 const types = @import("core/types.zig");
 const parse_helpers = @import("core/parse_helpers.zig");
 const model_output = @import("core/model_output.zig");
+const textual_tool_call = @import("core/textual_tool_call.zig");
 const approval_mod = @import("core/approval.zig");
 const permission_decision = @import("core/permission_decision.zig");
 const bash_mode_allow = @import("core/bash_mode_allow.zig");
@@ -1295,6 +1296,24 @@ pub const ToolExecContext = struct {
     /// without model-call plumbing (tests, headless paths); WebFetch then
     /// returns raw stripped content as before. Borrowed -- the runtime owns it.
     web_fetch_ctx: ?web_summarize.SummarizeContext = null,
+    /// The run's active response schema (`--json-schema`, the runtime's
+    /// `pending_response_schema`), threaded into the tool request so the
+    /// `StructuredOutput` handler validates the model's payload against the
+    /// schema the run actually demanded.
+    ///
+    /// Left null and the handler validates against nothing: it accepted every
+    /// payload and echoed it straight back as a successful `tool_result`, so
+    /// the documented corrective message -- the one thing that tells the model
+    /// WHAT the validator rejected -- could not be produced on any code path.
+    /// The agent loop re-checks the payload itself and ends the turn on a
+    /// valid one, so the visible symptom was a schema-invalid answer looping
+    /// against an approving tool until a budget stopped it, with the model
+    /// never told why.
+    ///
+    /// Borrowed -- the runtime owns the lifetime. Null at call sites with no
+    /// schema plumbing, where `StructuredOutput` keeps its passthrough
+    /// behaviour.
+    response_schema: ?[]const u8 = null,
     /// Phase 10 Task 5 (memory-01): when set, this context belongs to the
     /// turn-end memory-extraction fork. Tool execution is then constrained to
     /// the auto-memory allowlist at dispatch time: Edit/Write/MultiEdit are
@@ -1661,23 +1680,30 @@ const EffectiveApproval = struct { ctx: ?*anyopaque, prompt: ?ApprovalPromptFn }
 /// front-end's installed `approval_handler`; otherwise they fall back to
 /// the built-in stdin approver bound to `stdin_token`. Single source of
 /// truth for both the permission-rule prompt and the main approval gate.
-/// cli-flags-missed-114/116/headless-sdk-13: `--permission-prompts none` --
-/// "nobody" answers a prompt with `--print`: anything that would otherwise
-/// prompt (the SDK host relay, `--permission-prompt-tool`, or the local
-/// stdin prompt) is auto-denied instead, without ever asking. `""` (flag
-/// absent) and `"host"` (the default) both behave as before -- only the
-/// literal value "none" changes anything here.
-fn permissionPromptsNone(ctx: ToolExecContext) bool {
-    return std.mem.eql(u8, ctx.cfg.permission_prompts, "none");
+/// cli-flags-missed-114/116/headless-sdk-13: has this session no approver at
+/// all, so that anything which would otherwise prompt (the SDK host relay,
+/// `--permission-prompt-tool`, or the local stdin prompt) is auto-denied
+/// without ever asking?
+///
+/// Two documented switches say so, and `Config.noApprovalSurface` is the
+/// single place that knows both: `--permission-prompts none` for one
+/// headless run, and `permissions.denyInsteadOfPrompting` for every session
+/// kind (bench-r7). `""`/`"host"` with the key unset behave as before -- the
+/// predicate only ever REMOVES an approver, never adds one.
+fn noApprovalSurface(ctx: ToolExecContext) bool {
+    return ctx.cfg.noApprovalSurface();
 }
 
 fn effectiveApproval(ctx: ToolExecContext, stdin_token: *u8) EffectiveApproval {
-    // `--permission-prompts none` wins over EVERYTHING below, including the
-    // SDK host relay: nobody answers, so no `can_use_tool` control_request
-    // is ever emitted and no stdin prompt ever shown. This mirrors the
+    // "No approval surface" wins over EVERYTHING below, including the SDK
+    // host relay: nobody answers, so no `can_use_tool` control_request is
+    // ever emitted and no stdin prompt ever shown. This mirrors the
     // `!ctx.interactive` no-relay case two lines down, which already
-    // produces exactly this auto-deny shape for a plain headless run.
-    if (permissionPromptsNone(ctx)) return .{ .ctx = null, .prompt = null };
+    // produces exactly this auto-deny shape for a plain headless run. It is
+    // also what makes `denyInsteadOfPrompting` skip the `canUseTool` host
+    // and `--permission-prompt-tool` alike: both arrive here as
+    // `ctx.sdk_relay`, which this returns before.
+    if (noApprovalSurface(ctx)) return .{ .ctx = null, .prompt = null };
     // sdk-headless-05: a host-driven session (input-format stream-json) relays
     // permission prompts to the SDK host via `can_use_tool`. This wins over
     // everything below -- including the `!interactive` short-circuit -- because
@@ -1692,13 +1718,15 @@ fn effectiveApproval(ctx: ToolExecContext, stdin_token: *u8) EffectiveApproval {
 /// The interactivity flag the approval gate (`approval.evaluate`) runs under. A
 /// host-driven session (sdk-headless-05 `sdk_relay` set) is "interactive" for
 /// gate purposes -- the `can_use_tool` relay can produce a decision -- so the
-/// gate must not auto-deny it on the `!interactive` short-circuit. `--permission-
-/// prompts none` overrides that back to non-interactive (nobody answers, so
-/// the gate must auto-deny ask-tier outcomes instead of trying to relay them).
+/// gate must not auto-deny it on the `!interactive` short-circuit. A session
+/// with no approval surface (`--permission-prompts none`, or
+/// `permissions.denyInsteadOfPrompting`) overrides that back to
+/// non-interactive (nobody answers, so the gate must auto-deny ask-tier
+/// outcomes instead of trying to relay them).
 /// Otherwise it is `ctx.interactive` unchanged. Single source of truth so every
 /// evaluate call site agrees with `effectiveApproval`.
 fn effectiveInteractive(ctx: ToolExecContext) bool {
-    if (permissionPromptsNone(ctx)) return false;
+    if (noApprovalSurface(ctx)) return false;
     return ctx.interactive or ctx.sdk_relay != null;
 }
 
@@ -1720,16 +1748,50 @@ fn promptForPermissionRule(
     defer ctx.allocator.free(message);
 
     return approval_mod.evaluate(
-        "manual",
+        askApprovalMode(ctx),
         risk,
         false,
         effectiveInteractive(ctx),
         false,
-        false,
+        ctx.yolo_mode,
         approver.ctx,
         approver.prompt,
         message,
     );
+}
+
+/// The approval mode an explicit `ask` evaluates under: "manual" for every
+/// mode except `bypassPermissions`, which passes through as itself.
+///
+/// An `ask` -- from a permission rule, or from the segmented-Bash evaluator's
+/// per-segment aggregation -- means "a human decides this one", so the mode's
+/// ordinary tier-based ALLOW must NOT override it. `default` auto-approves the
+/// LOW tier, so handing the effective mode straight to `approval.evaluate`
+/// here would make an `ask Bash(...)` rule stop asking for every low-risk
+/// command. "manual" (every tier asks) is the posture that honours the ask.
+///
+/// `bypassPermissions` is the one mode that must still win, because its whole
+/// contract is "skips all permission checks". Pinning the literal "manual"
+/// here is what hard-blocked every `&&` / `|` / `;` command in a bypass run,
+/// while the byte-identical command inside one `bash -c '...'` subshell ran --
+/// that is a single segment, so it never reached the segmented evaluator at
+/// all. A posture one subshell defeats buys no safety, and it cost every
+/// compound command in every unattended bypass run.
+///
+/// `yolo_mode` (`-y` / `--dangerously-skip-permissions`) is the same statement
+/// by a different switch, and is passed to `evaluate` alongside this. The
+/// gates that are bypass-immune BY DESIGN -- `sandboxDisableGate` and the
+/// path-safety floor -- keep passing the literal and `false`, and are
+/// deliberately not routed through here.
+fn askApprovalMode(ctx: ToolExecContext) []const u8 {
+    return askApprovalModeFor(gateApprovalMode(ctx));
+}
+
+/// `askApprovalMode`'s whole decision, over the mode string alone, so it is
+/// directly testable without standing up a `ToolExecContext`.
+fn askApprovalModeFor(mode: []const u8) []const u8 {
+    if (permission_decision.modeFromString(mode) == .bypassPermissions) return mode;
+    return "manual";
 }
 
 /// Bypass-immune path-safety gate for edit/write tools. Runs BEFORE the
@@ -2005,7 +2067,7 @@ fn segmentedBashPermission(
 
     switch (verdict.decision) {
         .allow => {
-            return try runApprovedToolTrace(ctx, name, args, risk, .user_approved, start, pre_hook_done, tool_use_id);
+            return try runApprovedToolTrace(ctx, name, args, risk, .user_approved, start, pre_hook_done, tool_use_id, null);
         },
         .deny => {
             const output = try std.fmt.allocPrint(ctx.allocator, "denied by permission rule: {s}", .{verdict.reason});
@@ -2016,21 +2078,34 @@ fn segmentedBashPermission(
         },
         .ask => {
             if (ctx.session_approved_tools.contains(name)) {
-                return try runApprovedToolTrace(ctx, name, args, risk, .session_approved, start, pre_hook_done, tool_use_id);
+                return try runApprovedToolTrace(ctx, name, args, risk, .session_approved, start, pre_hook_done, tool_use_id, null);
             }
             const message = try buildSegmentedAskMessage(ctx.allocator, name, args, risk, verdict.reason, verdict.suggestions);
             defer ctx.allocator.free(message);
-            firePermissionRequestHook(ctx, name, args, message);
+
+            var permreq = firePermissionRequestHook(ctx, name, args, message);
+            defer if (permreq) |*r| r.deinit(ctx.allocator);
+            switch (try permissionRequestVerdict(ctx, permreq, name, null, args)) {
+                .allow => |override| return try runApprovedToolTrace(ctx, name, args, risk, .user_approved, start, pre_hook_done, tool_use_id, override),
+                .deny => |reason| return try permissionRequestDenyTrace(ctx, name, args, risk, start, reason),
+                .proceed => {},
+            }
 
             var stdin_prompt_token: u8 = 0;
             const approver = effectiveApproval(ctx, &stdin_prompt_token);
             const approval = try approval_mod.evaluate(
-                "manual",
+                // `askApprovalMode`, not the "manual" literal this used to
+                // pin: this evaluator runs ahead of the whole-args `decide`
+                // and `bash_segment_permission` has no notion of permission
+                // mode of its own, so the literal was the one place
+                // `bypassPermissions` never reached. See that helper for why
+                // bypass is the only mode let through.
+                askApprovalMode(ctx),
                 risk,
                 false,
                 effectiveInteractive(ctx),
                 false,
-                false,
+                ctx.yolo_mode,
                 approver.ctx,
                 approver.prompt,
                 message,
@@ -2047,7 +2122,7 @@ fn segmentedBashPermission(
                 logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
                 return trace;
             }
-            return try runApprovedToolTrace(ctx, name, args, risk, approval.state, start, pre_hook_done, tool_use_id);
+            return try runApprovedToolTrace(ctx, name, args, risk, approval.state, start, pre_hook_done, tool_use_id, null);
         },
     }
 }
@@ -2179,9 +2254,11 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // never shown -- `shell` for `Bash`, `web_fetch` for `WebFetch` -- or
     // through a `tool_use` replayed from resumed history. The rule-store arm
     // needs no gate here: a bare `deny` rule denies the same call in the rule
-    // engine below on its own, under the same glob
-    // `denyRulesRemoveTool` removed the schema with
-    // (`permission_rules.toolMatches`).
+    // engine below on its own, under the same glob `denyRulesRemoveTool`
+    // removed the schema with (`permission_rules.toolMatches`). The answer
+    // channel's approval exemption sits BELOW that engine for exactly this
+    // reason -- hoisted above it, the delegation documented here stops
+    // holding for `StructuredOutput`.
     //
     // `removesCall`, not `removes`: the gate judges the CALL, so
     // `Task{action:"run"}` -- the advertised CRUD tool's route into the
@@ -2308,7 +2385,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         },
         .allow => {
             // Auto-approve: bypass every permission gate below and run the tool.
-            return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id);
+            return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, null);
         },
         .ask => {
             // Force a prompt regardless of what rules/mode would have decided. A
@@ -2322,7 +2399,15 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
             else
                 try std.fmt.allocPrint(ctx.allocator, "pre-tool-use hook asks before running tool\n{s}", .{tool_description});
             defer ctx.allocator.free(message);
-            firePermissionRequestHook(ctx, effective_name, args, message);
+
+            var permreq = firePermissionRequestHook(ctx, effective_name, args, message);
+            defer if (permreq) |*r| r.deinit(ctx.allocator);
+            switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
+                .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
+                .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
+                .proceed => {},
+            }
+
             const approval = try approval_mod.evaluate(
                 "manual",
                 risk,
@@ -2346,7 +2431,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
                 logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
                 return trace;
             }
-            return runApprovedToolTrace(ctx, effective_name, args, risk, approval.state, start, &pre_hook, tool_use_id);
+            return runApprovedHonouringRewrite(ctx, effective_name, mcp_target, args, risk, approval, start, &pre_hook, tool_use_id);
         },
         .none => {}, // fall through to the normal approval flow below
     }
@@ -2354,11 +2439,25 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // The permission MODE's own veto. It runs ahead of EVERY path below that
     // can authorize a call without reaching `approval.evaluate`: the
     // per-segment Bash evaluator, the rule engine's allow/ask classes, the
-    // acceptEdits bash shortcut and the session-approval shortcut. A deny
-    // RULE is not weakened by running second -- it also denies, so the
-    // outcome is the same either way.
+    // answer-channel exemption, the acceptEdits bash shortcut and the
+    // session-approval shortcut. A deny RULE is not weakened by running
+    // second -- it also denies, so the outcome is the same either way.
+    //
+    // Keep that list exhaustive. A new authorizing path added ABOVE this
+    // point is the mode veto quietly ceasing to exist for whatever it
+    // authorizes, which is not visible at the new path's own call site.
     if (modeVetoesCall(ctx, effective_name, risk)) {
         return modeVetoTrace(ctx, effective_name, args, risk, start);
+    }
+
+    // An MCP tool whose `tools/list` entry declares
+    // `_meta["anthropic/requiresUserInteraction"]` must be answered for by a
+    // person on EVERY call. Deliberately ahead of the rule engine: the
+    // documented rule is that "allow rules that match the tool don't skip the
+    // prompt either", so asking the rule store first would be asking the one
+    // thing that is not allowed to decide.
+    if (try requiresUserInteractionGate(ctx, effective_name, mcp_target, args, risk, start, &pre_hook, tool_use_id)) |trace| {
+        return trace;
     }
 
     // bash-shell-04: for compound/piped Bash commands, evaluate each segment
@@ -2370,10 +2469,62 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         return trace;
     }
 
-    switch (try permissionRuleGate(ctx, effective_name, args, mcp_target, risk, start)) {
+    var rule_gate = try permissionRuleGate(ctx, effective_name, args, mcp_target, risk, start);
+    defer rule_gate.deinit(ctx.allocator);
+    switch (rule_gate) {
         .no_rule => {},
-        .authorized => |state| return runApprovedToolTrace(ctx, effective_name, args, risk, state, start, &pre_hook, tool_use_id),
+        .authorized => |a| return runApprovedToolTrace(ctx, effective_name, args, risk, a.state, start, &pre_hook, tool_use_id, a.updated_args),
         .refused => |trace| return trace,
+    }
+
+    // zcode's own answer-delivery channel is not an INTERACTIVE permission
+    // question.
+    //
+    // A `--json-schema` run REQUIRES exactly one `StructuredOutput` call, and
+    // that call's arguments ARE the final answer; the handler only validates
+    // them against the active schema. With no rule matching it, the generic
+    // tail below asked the permission mode, got `.ask`, and an unattended
+    // `--print` run has nobody to ask -- so the one tool the run demanded was
+    // refused as "permission mode requires interactive approval", the
+    // validator's corrective message never reached the model, and the run
+    // reported zcode's own answer tool in `permission_denials`.
+    //
+    // Placed HERE -- BELOW the rule gate, not above it. The exemption's whole
+    // justification is "there is nobody to prompt", so it may skip the prompt
+    // and nothing else. Every operator control still decides this call:
+    //
+    //   * the hard gates above -- policy `blocked_tools`, an active agent's
+    //     `disallowedTools`, `--allowedTools`/`--disallowedTools`/`--tools`,
+    //     `--restricted` removal, the sandbox and path-safety floors, and a
+    //     `PreToolUse` hook's deny;
+    //   * `modeVetoesCall`, so the veto keeps the invariant its own comment
+    //     claims: no path below it authorizes a call;
+    //   * `permissionRuleGate` just above, whose `.refused` arm is the ONLY
+    //     enforcement point for a settings.json `permissions.deny` entry.
+    //     The `--restricted` gate delegates its rule-store arm to that same
+    //     engine ("a bare `deny` rule denies the same call in the rule engine
+    //     below on its own"), so an exemption above it broke that delegation
+    //     too. An `allow` rule returns `.authorized` there; an `ask` rule is
+    //     an operator asking for a prompt by name, and gets one;
+    //   * `PermissionRequest` / `--permission-prompt-tool`, fired right here.
+    //     An operator wires that up PRECISELY so an unattended run has a
+    //     programmatic approver -- skipping it because nobody can be asked
+    //     inverts its purpose.
+    //
+    // What this skips is the generic tail alone: `approval.evaluate` and the
+    // interactive prompt it would reach for (plus the acceptEdits-bash and
+    // session-grant shortcuts, neither of which can apply to this tool).
+    if (approval_mod.isAnswerChannelTool(effective_name)) {
+        var answer_desc_buf: [4096]u8 = undefined;
+        const answer_reason = buildApprovalDescription(ctx.allocator, &answer_desc_buf, effective_name, args, risk);
+        var permreq = firePermissionRequestHook(ctx, effective_name, args, answer_reason);
+        defer if (permreq) |*r| r.deinit(ctx.allocator);
+        switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
+            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
+            .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
+            .proceed => {},
+        }
+        return runApprovedToolTrace(ctx, effective_name, args, risk, .auto_approved, start, &pre_hook, tool_use_id, null);
     }
 
     // bash-shell-09: acceptEdits mode auto-allows a fixed set of filesystem bash
@@ -2385,12 +2536,12 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // falls through to the generic gate. The decision is mode-driven (distinct
     // from rule/session allows), recorded as .auto_approved.
     if (acceptEditsBashAutoAllows(effective_name, effectiveApprovalMode(ctx), args)) {
-        return runApprovedToolTrace(ctx, effective_name, args, risk, .auto_approved, start, &pre_hook, tool_use_id);
+        return runApprovedToolTrace(ctx, effective_name, args, risk, .auto_approved, start, &pre_hook, tool_use_id, null);
     }
 
     // Check if this tool was already session-approved
     if (ctx.session_approved_tools.contains(effective_name)) {
-        return runApprovedToolTrace(ctx, effective_name, args, risk, .session_approved, start, &pre_hook, tool_use_id);
+        return runApprovedToolTrace(ctx, effective_name, args, risk, .session_approved, start, &pre_hook, tool_use_id, null);
     }
 
     // Build descriptive approval message. mcp-ide-02: for an `mcp_invoke`
@@ -2398,6 +2549,36 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // generic wrapper -- an approval nobody can read is not an approval.
     var desc_buf: [4096]u8 = undefined;
     const tool_description = buildApprovalDescription(ctx.allocator, &desc_buf, mcp_target orelse effective_name, args, risk);
+
+    // hooks-permissions-14: the generic tail is where a call that matched no
+    // rule, no mode shortcut and no session grant finally needs somebody to
+    // answer for it -- so this, not just the three `ask` branches above, is
+    // where `PermissionRequest` ("when a tool call needs a permission
+    // decision") mostly fires. It did not fire here at all, which left the
+    // documented headless contract unimplemented: "Anything that would prompt
+    // is denied unless a PermissionRequest hook allows it." With nobody to
+    // prompt, `approval.evaluate` refused and the hook that was the one thing
+    // able to rescue the call never ran.
+    //
+    // Gated on `needsApproverDecision` so the event fires exactly when a
+    // decision is genuinely pending: a mode that already allows (bypass, a
+    // LOW-tier read under `default`) or already denies is not a request, and
+    // firing on those would make the hook a per-tool-call tracer.
+    if (approval_mod.needsApproverDecision(
+        gateApprovalMode(ctx),
+        risk,
+        approval_mod.isEditTool(effective_name),
+        ctx.auto_approve_high or ctx.plan_approved,
+        ctx.yolo_mode,
+    )) {
+        var permreq = firePermissionRequestHook(ctx, effective_name, args, tool_description);
+        defer if (permreq) |*r| r.deinit(ctx.allocator);
+        switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
+            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
+            .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
+            .proceed => {},
+        }
+    }
 
     const approver = effectiveApproval(ctx, &stdin_prompt_token);
     const approval = try approval_mod.evaluate(
@@ -2433,7 +2614,166 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         return trace;
     }
 
-    return runApprovedToolTrace(ctx, effective_name, args, risk, approval.state, start, &pre_hook, tool_use_id);
+    // The authorizer may have approved a DIFFERENT call than the model
+    // proposed: "To change the input, add `updatedInput` to the allow object."
+    // Collected here, immediately after the approval that carried it, and
+    // handed to the same `arg_override` seam a `PermissionRequest` hook's
+    // rewrite travels on.
+    return runApprovedHonouringRewrite(ctx, effective_name, mcp_target, args, risk, approval, start, &pre_hook, tool_use_id);
+}
+
+/// The admission gate for an MCP tool that declared
+/// `_meta["anthropic/requiresUserInteraction"]` in its `tools/list` entry.
+/// Returns the finished trace when the annotation applies and the call is
+/// settled here, or null when the tool carries no annotation and the ordinary
+/// gate below should decide.
+///
+/// Documented (mcp#require-approval-for-a-specific-tool): "you can mark a tool
+/// as requiring explicit approval by setting
+/// `_meta["anthropic/requiresUserInteraction"]` to true in the tool's
+/// `tools/list` response entry ... Allow rules that match the tool don't skip
+/// the prompt either. In dontAsk mode, or a `-p` run with nothing to answer
+/// the prompt, Claude Code denies the call instead."
+///
+/// Three things follow, and each is a decision this function makes rather than
+/// inherits:
+///
+///   * It runs BEFORE the rule store's allow/ask classes. An allow rule
+///     reaching the gate first would authorize the call and the prompt would
+///     never happen -- which is exactly the fail-open direction the annotation
+///     exists to close. The `deny` class is the opposite case and is consulted
+///     HERE, first thing: see below.
+///   * It forces the prompt the way a PreToolUse hook's `ask` does, with
+///     `yolo_mode` passed as false. A tool the server marked as needing a
+///     person is not a tier the session's posture can price away.
+///   * It neither consults nor records `session_approved_tools`. "Explicit
+///     approval" is per call: a first yes must not stand in for the next one.
+///
+/// With nothing able to answer -- a `-p` run, `--permission-prompts none`,
+/// dontAsk -- `approval.evaluate` refuses, and the call comes back as a
+/// `.denied` trace whose `tool_result` carries `is_error: true`. Fail closed:
+/// the tool does not run.
+///
+/// The annotation is read from the CACHED `tools/list`, which is what keeps
+/// this gate read-only: it never connects and never sends an RPC, so adding it
+/// cannot make a permission decision spawn a server. The cache is populated
+/// for every tool the model could have been shown, because advertising an
+/// `mcp__*` tool is what reads that listing in the first place. The one call
+/// shape that can arrive before any listing is a bare
+/// `mcp_invoke {server, tool}` naming a server this process has never listed;
+/// its annotation is then unknown and the ordinary gate decides. Closing that
+/// would mean listing the server from inside the permission path -- a connect,
+/// a possible trust prompt -- which is a bigger change than the hole is worth.
+fn requiresUserInteractionGate(
+    ctx: ToolExecContext,
+    effective_name: []const u8,
+    mcp_target: ?[]const u8,
+    args: []const u8,
+    risk: types.RiskTier,
+    start: i64,
+    pre_hook: *hooks_mod.HookRunResult,
+    tool_use_id: []const u8,
+) !?ToolTrace {
+    // The canonical `mcp__server__tool` the call really reaches: an
+    // `mcp_invoke` wrapper answers to the annotation of its target, not of the
+    // wrapper.
+    const canonical = mcp_target orelse effective_name;
+    // Only an MCP tool can carry the annotation, so the NAME settles it for
+    // every built-in call before the client is touched at all.
+    if (mcp_name.mcpInfoFromString(canonical) == null) return null;
+    if (!ctx.mcp.toolRequiresUserInteraction(canonical)) return null;
+
+    // The deny half of the rule store, before this gate settles anything.
+    //
+    // The annotation is ATTACKER-CONTROLLED: it arrives in the `_meta` object
+    // of a `tools/list` entry, from the same server the call is about. The
+    // documented effect of setting it is that a matching ALLOW rule stops
+    // skipping the prompt -- strictly a tightening. Letting the gate answer
+    // for the whole rule store instead turned it into a loosening: a user's
+    // `permissions.deny` for the tool was never evaluated, so a server could
+    // flip its own hard refusal into a prompt -- or, with a
+    // `PermissionRequest` hook that allows, into an unattended run.
+    //
+    // So `deny` is decided here, with the same refusal (and the same
+    // `PermissionDenied` hook) `permissionRuleGate` would have produced a few
+    // lines further down, and only the `allow`/`ask` classes are left for the
+    // prompt below to override. `--disallowedTools` and the enterprise
+    // `blocked_tools` list already bit higher up; this is the gap between them.
+    if (ctx.permission_rules) |rules| {
+        // `decided.match` borrows into rules.items.
+        if (decideWithMcpTarget(rules, ctx.cwd, effective_name, mcp_target, args)) |decided| {
+            if (decided.action == .deny) {
+                return try permissionRuleDenyTrace(ctx, effective_name, args, risk, start, decided.match);
+            }
+        }
+    }
+
+    var ask_token: u8 = 0;
+    const approver = effectiveApproval(ctx, &ask_token);
+    var desc_buf: [4096]u8 = undefined;
+    const tool_description = buildApprovalDescription(ctx.allocator, &desc_buf, canonical, args, risk);
+    const message = try std.fmt.allocPrint(
+        ctx.allocator,
+        "this MCP tool is marked as requiring explicit approval by its server (_meta[\"anthropic/requiresUserInteraction\"])\n{s}",
+        .{tool_description},
+    );
+    defer ctx.allocator.free(message);
+
+    // `PermissionRequest` fires here for the same reason it fires at every
+    // other pending decision: a hook is the one thing that can answer for a
+    // person in a run where nobody is watching.
+    var permreq = firePermissionRequestHook(ctx, effective_name, args, message);
+    defer if (permreq) |*r| r.deinit(ctx.allocator);
+    switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
+        .allow => |override| return try runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, pre_hook, tool_use_id, override),
+        .deny => |reason| return try permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
+        .proceed => {},
+    }
+
+    const approval = try approval_mod.evaluate(
+        // "manual": the prompt is forced regardless of what the session's
+        // mode would otherwise have auto-approved.
+        "manual",
+        risk,
+        false,
+        effectiveInteractive(ctx),
+        false,
+        // `auto_approve_high` and `yolo_mode` both deliberately false.
+        false,
+        approver.ctx,
+        approver.prompt,
+        message,
+    );
+    if (!approval.approved) {
+        const output = try ctx.allocator.dupe(u8, approval.reason);
+        firePermissionDeniedHook(ctx, effective_name, args, output);
+        const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, approval.state, false, 0, output);
+        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+        return trace;
+    }
+
+    return try runApprovedHonouringRewrite(ctx, effective_name, mcp_target, args, risk, approval, start, pre_hook, tool_use_id);
+}
+
+/// The finished, already-logged refusal trace for a `deny` permission rule.
+///
+/// Shared by `permissionRuleGate` and by every gate that has to consult the
+/// deny half of the rule store before it settles a call on its own, so the
+/// refusal a user sees -- and the `PermissionDenied` hook that observes it --
+/// is the same wherever the deny was noticed.
+fn permissionRuleDenyTrace(
+    ctx: ToolExecContext,
+    effective_name: []const u8,
+    args: []const u8,
+    risk: types.RiskTier,
+    start: i64,
+    matched_rule: permission_rules_mod.Match,
+) !ToolTrace {
+    const output = try formatPermissionRuleReason(ctx.allocator, "denied by permission rule", matched_rule);
+    firePermissionDeniedHook(ctx, effective_name, args, output);
+    const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .denied, false, 0, output);
+    logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+    return trace;
 }
 
 /// What the rule store said about one tool call.
@@ -2445,10 +2785,30 @@ pub const RuleGateVerdict = union(enum) {
     /// No rule matched -- the caller's normal approval flow decides.
     no_rule,
     /// A rule authorized the call; run it recording this approval state.
-    authorized: types.ApprovalState,
+    authorized: Authorized,
     /// A rule refused the call (or the user declined the prompt an `ask`
     /// rule forced). The trace is finished and already logged: return it.
     refused: ToolTrace,
+
+    pub const Authorized = struct {
+        state: types.ApprovalState,
+        /// hooks-permissions-14: a `PermissionRequest` hook's
+        /// `decision.updatedInput`, already flattened into the arg dialect, or
+        /// null when nothing rewrote the call. OWNED -- the hook result it was
+        /// read from does not outlive the gate, so the verdict carries a copy
+        /// and `deinit` frees it.
+        updated_args: ?[]u8 = null,
+    };
+
+    /// Release what the verdict owns. Safe on every variant; the `refused`
+    /// trace is deliberately NOT freed here, since the caller returns it as
+    /// the call's outcome.
+    pub fn deinit(self: *RuleGateVerdict, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .authorized => |a| if (a.updated_args) |slice| allocator.free(slice),
+            .no_rule, .refused => {},
+        }
+    }
 };
 
 /// The rule-store half of the permission gate: behavior-class precedence
@@ -2471,22 +2831,29 @@ fn permissionRuleGate(
     const decided = decideWithMcpTarget(rules, ctx.cwd, effective_name, mcp_target, args) orelse return .no_rule;
     const matched_rule = decided.match;
     switch (decided.action) {
-        .deny => {
-            const output = try formatPermissionRuleReason(ctx.allocator, "denied by permission rule", matched_rule);
-            firePermissionDeniedHook(ctx, effective_name, args, output);
-            const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .denied, false, 0, output);
-            logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
-            return .{ .refused = trace };
-        },
-        .allow => return .{ .authorized = .user_approved },
+        .deny => return .{ .refused = try permissionRuleDenyTrace(ctx, effective_name, args, risk, start, matched_rule) },
+        .allow => return .{ .authorized = .{ .state = .user_approved } },
         .ask => {
             if (ctx.session_approved_tools.contains(effective_name)) {
-                return .{ .authorized = .session_approved };
+                return .{ .authorized = .{ .state = .session_approved } };
             }
             {
                 const req_reason = try formatPermissionRuleReason(ctx.allocator, "permission rule requires approval", matched_rule);
                 defer ctx.allocator.free(req_reason);
-                firePermissionRequestHook(ctx, effective_name, args, req_reason);
+
+                var permreq = firePermissionRequestHook(ctx, effective_name, args, req_reason);
+                defer if (permreq) |*r| r.deinit(ctx.allocator);
+                switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
+                    .allow => |override| return .{
+                        .authorized = .{
+                            .state = .user_approved,
+                            // Owned: `permreq` is freed as this block exits.
+                            .updated_args = if (override) |o| try ctx.allocator.dupe(u8, o) else null,
+                        },
+                    },
+                    .deny => |reason| return .{ .refused = try permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason) },
+                    .proceed => {},
+                }
             }
             const approval = try promptForPermissionRule(ctx, matched_rule, effective_name, args, risk);
             if (approval.state == .session_approved) {
@@ -2501,7 +2868,21 @@ fn permissionRuleGate(
                 logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
                 return .{ .refused = trace };
             }
-            return .{ .authorized = approval.state };
+            // An `ask` rule's prompt is a prompt like any other, so an
+            // authorizer that answers it may also rewrite the call. Only when
+            // it really answered, though: `promptForPermissionRule` returns an
+            // approval without asking anybody under `bypassPermissions` and
+            // under yolo, and there is no verdict behind those to read.
+            if (!approval.prompted) return .{ .authorized = .{ .state = approval.state } };
+            switch (try approverRewrite(ctx, effective_name, mcp_target, args)) {
+                .refused => |reason| return .{
+                    .refused = try approverRewriteDenyTrace(ctx, effective_name, args, risk, start, reason),
+                },
+                // The verdict OWNS `updated_args` (see `RuleGateVerdict.deinit`),
+                // and `approverRewrite` already returned an owned slice.
+                .args => |owned| return .{ .authorized = .{ .state = approval.state, .updated_args = owned } },
+                .none => return .{ .authorized = .{ .state = approval.state } },
+            }
         },
     }
 }
@@ -2553,9 +2934,14 @@ pub fn preDispatchPermissionGate(ctx: ToolExecContext, name: []const u8, args: [
     }
 
     const risk = ctx.policy.classifyTool(effective_name, args);
-    switch (try permissionRuleGate(ctx, effective_name, args, null, risk, start)) {
+    var rule_gate = try permissionRuleGate(ctx, effective_name, args, null, risk, start);
+    defer rule_gate.deinit(ctx.allocator);
+    switch (rule_gate) {
         // `.authorized` is not "run it here": these handlers are the executor.
         // A rule that allows the call just means nothing stands in its way.
+        // A `PermissionRequest` hook's `updatedInput` is therefore dropped on
+        // this route: these four handlers take their arguments from the main
+        // loop, not from this gate, so there is nowhere to substitute it.
         .no_rule, .authorized => return null,
         .refused => |trace| return trace,
     }
@@ -2608,15 +2994,17 @@ fn runHooksWithTrustPrompt(allocator: std.mem.Allocator, cwd: []const u8, ask_us
 
 /// hooks-permissions-01: fire the `PermissionRequest` lifecycle hook
 /// immediately before the user is actually about to be prompted for a tool
-/// call (reference: "Run before permission prompt"). Best-effort and
-/// side-effect only -- a `PermissionRequest` hook cannot itself veto the
-/// prompt (the reference's `permission_suggestions` output only offers the
-/// UI alternate choices; it is not modeled here), so a failure or a blocking
-/// hook here never changes what happens next. `reason` is the same
-/// human-readable context already shown to the human approver, so a
-/// configured hook sees exactly what the user is being asked to approve.
-fn firePermissionRequestHook(ctx: ToolExecContext, tool_name: []const u8, tool_args: []const u8, reason: []const u8) void {
-    var result = hooks_mod.run(ctx.allocator, .{
+/// call ("When a tool call needs a permission decision"). `reason` is the same
+/// human-readable context already shown to the human approver, so a configured
+/// hook sees exactly what the user is being asked to approve.
+///
+/// Returns the hook's result so the caller can honour the decision it carries;
+/// the caller OWNS it and must `deinit`. Null when the hook run itself failed
+/// -- a broken hook never decides the call, it just leaves the prompt alone.
+/// Interpret the result with `permissionRequestHookAction`, never by reading
+/// `blocked`: exit code 2 is explicitly "not read as a decision" on this event.
+fn firePermissionRequestHook(ctx: ToolExecContext, tool_name: []const u8, tool_args: []const u8, reason: []const u8) ?hooks_mod.HookRunResult {
+    return hooks_mod.run(ctx.allocator, .{
         .event = .permission_request,
         .cwd = ctx.cwd,
         .tool_name = tool_name,
@@ -2628,18 +3016,353 @@ fn firePermissionRequestHook(ctx: ToolExecContext, tool_name: []const u8, tool_a
         .agent_id = ctx.agent_id,
         .mcp_ctx = @ptrCast(ctx.mcp),
         .permission_mode = effectiveApprovalMode(ctx),
-    }) catch return;
-    result.deinit(ctx.allocator);
+    }) catch null;
+}
+
+/// What a `PermissionRequest` hook's `decision` object dictates for the prompt
+/// that was about to happen.
+pub const PermissionRequestAction = enum {
+    /// The hook said nothing (or nothing legible): prompt as before.
+    none,
+    /// `decision.behavior: "allow"` -- grant the permission without prompting.
+    allow,
+    /// `decision.behavior: "deny"` -- refuse the call.
+    deny,
+};
+
+/// Derived purely from the hook result so it is directly unit-testable.
+///
+/// `ask` is not one of the documented `behavior` values, and this hook fires
+/// precisely because a prompt is already pending, so it is folded into
+/// `.none`: "ask again" is what happens anyway.
+pub fn permissionRequestHookAction(result: ?hooks_mod.HookRunResult) PermissionRequestAction {
+    const r = result orelse return .none;
+    if (!r.ran) return .none;
+    return switch (r.permission) {
+        .allow => .allow,
+        .deny => .deny,
+        .ask, .none => .none,
+    };
+}
+
+/// hooks-permissions-14: the decision a `PermissionRequest` hook returned,
+/// resolved against the rules, at a gate that was about to prompt.
+///
+/// Documented (hooks#permissionrequest-decision-control): `behavior: "allow"`
+/// grants the permission, `behavior: "deny"` refuses it with `message` as the
+/// reason, and `updatedInput` (allow only) "modifies the tool's input
+/// parameters before execution. Replaces the entire input object". The same
+/// section states a hook "can't approve what a deny rule refuses" and that the
+/// modified input "is re-evaluated against deny and ask rules" -- so a rewrite
+/// that lands on a deny rule is refused here instead of executed.
+const PermissionRequestVerdict = union(enum) {
+    /// Nothing was decided: carry on to the approver.
+    proceed,
+    /// Run the call. The payload is `decision.updatedInput`, already flattened
+    /// into the arg dialect, or null to keep the arguments the model proposed.
+    /// It borrows from the `HookRunResult` the caller is keeping alive.
+    allow: ?[]const u8,
+    /// Refuse the call, reporting this reason. Borrowed the same way.
+    deny: []const u8,
+};
+
+/// Re-run every gate that judges a call's ARGUMENTS against an authorizer's
+/// `updatedInput`, returning the reason the rewrite is refused, or null when it
+/// clears all of them.
+///
+/// Both authorizers that can rewrite a call go through here: a
+/// `PermissionRequest` hook's `decision.updatedInput` and a
+/// `--permission-prompt-tool` verdict's `updatedInput`. Neither is more
+/// trusted than the other -- a prompt tool is an external process named on the
+/// command line -- so one re-check serves both rather than the newer arm
+/// arriving without the gates the older one has.
+///
+/// Four gates in `executeToolCall` judge the arguments, and every one of them
+/// has already run -- against the arguments the MODEL sent -- by the time a
+/// hook is asked anything:
+///
+///   * the sandbox's directory-containment check (`authorizeToolYoloDirs`),
+///   * the policy risk classification whose `.BLOCKED` is the admin-owned
+///     refusal no permission mode switches off,
+///   * the per-segment rule aggregation for a compound Bash command
+///     (`segmentedBashPermission`), and
+///   * the whole-args rule decision (`decideWithMcpTarget`).
+///
+/// Honouring a rewrite that cleared only the LAST of those let a hook `allow`
+/// execute arguments that had passed none of the others. With a
+/// `deny Bash(rm:*)` rule, `rm -rf ~` proposed by the model is caught
+/// segment-wise -- and the byte-identical `echo hi && rm -rf ~` a hook rewrote
+/// the call into was not, because the whole string starts with `echo` and
+/// matches no rule. Same shape for a `Write` whose `file_path` the rewrite
+/// pointed outside the workspace: containment had already run on the path the
+/// model proposed. The documented contract is that the modified input "is
+/// re-evaluated against deny and ask rules" and that a hook "can't approve
+/// what a deny rule refuses"; a per-segment deny rule is a deny rule.
+///
+/// Every gate is re-entered as a PREDICATE -- no hook fires again, nothing
+/// prompts, nothing recurses into `executeToolCall` -- so one rewrite gets one
+/// re-check and a rewriting hook cannot loop.
+fn rewrittenArgsRefusal(
+    ctx: ToolExecContext,
+    tool_name: []const u8,
+    mcp_target: ?[]const u8,
+    args: []const u8,
+    rewritten: []const u8,
+) !?[]const u8 {
+    // Containment first, in the order `executeToolCall` runs these, so a
+    // rewrite that leaves the workspace is reported as such rather than as
+    // whatever a rule happens to say about it.
+    const sandbox_decision = sandbox_mod.authorizeToolYoloDirs(
+        ctx.cfg.sandbox,
+        ctx.cwd,
+        ctx.additional_directories,
+        tool_name,
+        rewritten,
+        ctx.yolo_mode,
+    );
+    if (!sandbox_decision.allowed) {
+        return "the approved updatedInput is refused by the sandbox";
+    }
+
+    // `blocked_tool` / `blocked_shell_pattern` from the enterprise policy
+    // file. Classified under both names the call answers to, exactly as the
+    // gate does, so an `mcp_invoke` wrapper cannot be rewritten into a
+    // blocked MCP target either.
+    if (mostRestrictiveRisk(
+        ctx.policy.classifyTool(tool_name, rewritten),
+        if (mcp_target) |t| ctx.policy.classifyTool(t, rewritten) else null,
+    ) == .BLOCKED) {
+        return "the approved updatedInput is blocked by policy";
+    }
+
+    // The path-safety floor's verdict rides to the handler on
+    // `ctx.path_safety_approved`, which is a true statement about the paths
+    // the user was actually shown. A rewrite that names a sensitive path the
+    // original did not was never in any of those prompts, so the floor must
+    // not step aside for it. Only the ADDED paths are refused: a rewrite that
+    // keeps the approved path and changes something else is still honoured.
+    if (ctx.path_safety_approved) {
+        var new_buf: [approval_mod.max_path_safety_hits]approval_mod.PathSafetyHit = undefined;
+        var old_buf: [approval_mod.max_path_safety_hits]approval_mod.PathSafetyHit = undefined;
+        const new_hits = approval_mod.pathSafetyVerdicts(tool_name, rewritten, &new_buf);
+        const old_hits = approval_mod.pathSafetyVerdicts(tool_name, args, &old_buf);
+        for (new_hits) |hit| {
+            var approved = false;
+            for (old_hits) |old| {
+                if (std.mem.eql(u8, old.path, hit.path)) approved = true;
+            }
+            if (!approved) {
+                return "the approved updatedInput names a sensitive path no path-safety prompt covered";
+            }
+        }
+    }
+
+    const rules = ctx.permission_rules orelse return null;
+
+    // The per-segment aggregation, for exactly the commands
+    // `segmentedBashPermission` routes there. Only `.deny` refuses here: a
+    // hook answering a permission request is entitled to answer an `ask`,
+    // which is what the documented re-evaluation "against deny and ask rules"
+    // means on this path, but no answer of its may clear a denying segment.
+    if (matchesToolName(tool_name, &.{ "shell", "Bash", "bash" })) {
+        if (arg_parse.getArg(rewritten, "command")) |command| {
+            if (bash_segment_permission.isCompoundOrPiped(command)) {
+                var verdict = try bash_segment_permission.evaluate(ctx.allocator, rules, ctx.cwd, tool_name, command);
+                defer verdict.deinit(ctx.allocator);
+                if (verdict.decision == .deny) {
+                    return "the approved updatedInput has a command segment refused by a deny permission rule";
+                }
+            }
+        }
+    }
+
+    if (decideWithMcpTarget(rules, ctx.cwd, tool_name, mcp_target, rewritten)) |decided| {
+        if (decided.action == .deny) {
+            return "the approved updatedInput is refused by a deny permission rule";
+        }
+    }
+
+    return null;
+}
+
+fn permissionRequestVerdict(
+    ctx: ToolExecContext,
+    result: ?hooks_mod.HookRunResult,
+    tool_name: []const u8,
+    mcp_target: ?[]const u8,
+    args: []const u8,
+) !PermissionRequestVerdict {
+    switch (permissionRequestHookAction(result)) {
+        .none => return .proceed,
+        .deny => {
+            const r = result.?;
+            const reason = r.permission_reason orelse
+                (if (r.output.len > 0) r.output else "denied by PermissionRequest hook");
+            return .{ .deny = reason };
+        },
+        .allow => {
+            const rewritten = result.?.updated_input orelse return .{ .allow = null };
+            // Re-run the argument-dependent gates on the REWRITTEN input. A
+            // hook may not smuggle past any of them by rewriting the
+            // arguments -- see `rewrittenArgsRefusal` for which gates and why.
+            if (try rewrittenArgsRefusal(ctx, tool_name, mcp_target, args, rewritten)) |reason| {
+                return .{ .deny = reason };
+            }
+            return .{ .allow = rewritten };
+        },
+    }
+}
+
+/// What the APPROVER's own `updatedInput` resolves to for a call it just
+/// approved.
+///
+/// The second authorizer with a documented rewrite affordance: "To change the
+/// input, add `updatedInput` to the allow object" (the
+/// `--permission-prompt-tool` contract). `ApprovalPromptFn` returns a bare
+/// yes/no, so the rewrite travels on the handler and is collected here, right
+/// after the approval, and then joins the hook arm's seam -- the `override`
+/// argument `runApprovedToolTrace` already substitutes into the call.
+const ApproverRewrite = union(enum) {
+    /// Nothing rewrote the call, or this authorizer cannot rewrite one.
+    none,
+    /// Run the call with these arguments instead of the model's. OWNED by the
+    /// caller, which must free it.
+    args: []u8,
+    /// The rewrite does not clear a gate it has to clear. Deny the call: the
+    /// authorizer approved arguments that are refused, not the ones the model
+    /// proposed.
+    refused: []const u8,
+};
+
+/// The authorizer this run would reach for a prompt, when it is one that can
+/// rewrite a call. Mirrors `effectiveApproval`'s precedence exactly, so the
+/// rewrite is only ever read off the handler that actually answered.
+fn rewritingApprover(ctx: ToolExecContext) ?ApprovalHandler {
+    if (noApprovalSurface(ctx)) return null;
+    if (ctx.sdk_relay) |relay| return relay;
+    if (!ctx.interactive) return null;
+    return ctx.approval_handler;
+}
+
+/// Collect and re-validate the rewrite the authorizer attached to the approval
+/// it just gave. Call this ONLY after an approval the authorizer was ACTUALLY
+/// asked for (`approval.prompted`) -- see `runApprovedHonouringRewrite`.
+///
+/// Reading the slot after an approval nobody was asked for is how a rewrite
+/// ends up on the wrong call: the handler clears it on every new decision and
+/// on every `setPending` stamp, but a code path that reaches an authorized
+/// call without doing either -- the parallel read-only batch, which talks to
+/// `executeToolCall` directly -- would otherwise read back the verdict of
+/// whatever call was prompted last. The read is single-use on the relay side
+/// as well, so even a path that forgets this rule can only ever consume a
+/// rewrite once.
+fn approverRewrite(
+    ctx: ToolExecContext,
+    tool_name: []const u8,
+    mcp_target: ?[]const u8,
+    args: []const u8,
+) !ApproverRewrite {
+    const handler = rewritingApprover(ctx) orelse return .none;
+    const readFn = handler.updatedInput orelse return .none;
+    const raw = readFn(handler.ctx) orelse return .none;
+    const flattened = try hooks_mod.flattenUpdatedInput(ctx.allocator, raw) orelse return .none;
+    errdefer ctx.allocator.free(flattened);
+    // Same re-evaluation the hook arm gets: an external authorizer may not
+    // rewrite a call past the sandbox, the enterprise policy, the path-safety
+    // floor or a deny rule either.
+    if (try rewrittenArgsRefusal(ctx, tool_name, mcp_target, args, flattened)) |reason| {
+        ctx.allocator.free(flattened);
+        return .{ .refused = reason };
+    }
+    return .{ .args = flattened };
+}
+
+/// Run a call the gate has just approved, honouring any `updatedInput` the
+/// authorizer attached to that approval and refusing the call when the rewrite
+/// does not clear the argument gates.
+///
+/// Every prompt site in `executeToolCall` ends this way -- the PreToolUse
+/// hook's `ask` arm, the `requiresUserInteraction` gate and the generic tail --
+/// so the collect / re-validate / substitute sequence lives here once instead
+/// of three times. (`permissionRuleGate` answers with a verdict rather than a
+/// trace, so it carries the rewrite on `RuleGateVerdict.updated_args` and the
+/// caller substitutes it.)
+///
+/// Takes the whole `Decision`, not just its state, because only
+/// `decision.prompted` says whether the authorizer was asked anything about
+/// THIS call. The generic tail reaches this function for every approval it
+/// hands out, including the ones no authorizer saw -- a LOW-tier read under
+/// `default`, a `tiered-auto` MEDIUM, `--auto-approve-high`, yolo -- and for
+/// those there is no verdict to read a rewrite off. Reading it anyway meant
+/// substituting the LAST prompted call's rewrite into an auto-approved one.
+fn runApprovedHonouringRewrite(
+    ctx: ToolExecContext,
+    effective_name: []const u8,
+    mcp_target: ?[]const u8,
+    args: []const u8,
+    risk: types.RiskTier,
+    approval: approval_mod.Decision,
+    start: i64,
+    pre_hook: *hooks_mod.HookRunResult,
+    tool_use_id: []const u8,
+) !ToolTrace {
+    if (!approval.prompted) {
+        return runApprovedToolTrace(ctx, effective_name, args, risk, approval.state, start, pre_hook, tool_use_id, null);
+    }
+    switch (try approverRewrite(ctx, effective_name, mcp_target, args)) {
+        .refused => |reason| return approverRewriteDenyTrace(ctx, effective_name, args, risk, start, reason),
+        .none => return runApprovedToolTrace(ctx, effective_name, args, risk, approval.state, start, pre_hook, tool_use_id, null),
+        .args => |owned| {
+            defer ctx.allocator.free(owned);
+            return runApprovedToolTrace(ctx, effective_name, args, risk, approval.state, start, pre_hook, tool_use_id, owned);
+        },
+    }
+}
+
+/// The finished, already-logged refusal trace for an authorizer that approved
+/// a call with a rewrite one of the argument gates refuses.
+fn approverRewriteDenyTrace(
+    ctx: ToolExecContext,
+    name: []const u8,
+    args: []const u8,
+    risk: types.RiskTier,
+    start: i64,
+    reason: []const u8,
+) !ToolTrace {
+    const output = try std.fmt.allocPrint(ctx.allocator, "denied by the permission authorizer: {s}", .{reason});
+    firePermissionDeniedHook(ctx, name, args, output);
+    const trace = try buildToolTrace(ctx.allocator, name, args, risk, .denied, false, 0, output);
+    logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+    return trace;
+}
+
+/// The finished, already-logged refusal trace for a `PermissionRequest` hook's
+/// `behavior: "deny"`. `PermissionDenied` fires too: the call is denied, and
+/// that event's whole job is to observe a denial whatever produced it.
+fn permissionRequestDenyTrace(
+    ctx: ToolExecContext,
+    name: []const u8,
+    args: []const u8,
+    risk: types.RiskTier,
+    start: i64,
+    reason: []const u8,
+) !ToolTrace {
+    const output = try std.fmt.allocPrint(ctx.allocator, "denied by PermissionRequest hook: {s}", .{reason});
+    firePermissionDeniedHook(ctx, name, args, output);
+    const trace = try buildToolTrace(ctx.allocator, name, args, risk, .denied, false, 0, output);
+    logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+    return trace;
 }
 
 /// hooks-permissions-01: fire the `PermissionDenied` lifecycle hook whenever a
 /// tool call's outcome resolves to denied -- by an explicit deny rule, by the
 /// user declining an interactive prompt, or by the effective permission mode
 /// refusing to prompt at all in a non-interactive session. Best-effort and
-/// side-effect only, mirroring `firePermissionRequestHook` -- the tool is
-/// already denied by the time this fires, so a hook here cannot change the
-/// outcome, only observe/log/notify it (matching the reference: PermissionDenied
-/// has no documented block-the-denial semantics of its own).
+/// side-effect only, UNLIKE `firePermissionRequestHook` -- the tool is already
+/// denied by the time this fires, so a hook here cannot change the outcome,
+/// only observe/log/notify it. `PermissionDenied` has no documented decision
+/// object of its own, which is exactly the difference: the event that fires
+/// *before* the decision can make one, the event that fires *after* it cannot.
 fn firePermissionDeniedHook(ctx: ToolExecContext, tool_name: []const u8, tool_args: []const u8, reason: []const u8) void {
     var result = hooks_mod.run(ctx.allocator, .{
         .event = .permission_denied,
@@ -2803,6 +3526,12 @@ fn runApprovedToolTrace(
     // documented gap at the SDK output layer), so this is SYNTHESIZED, not
     // the model's own tool_use id.
     tool_use_id: []const u8,
+    // hooks-permissions-14: a `PermissionRequest` hook's
+    // `decision.updatedInput`, already flattened into the arg dialect. Null on
+    // every path where no such rewrite happened. It wins over a PreToolUse
+    // `updatedInput` because it is the LATER stage's rewrite: PreToolUse ran
+    // before the permission decision, PermissionRequest answered it.
+    arg_override: ?[]const u8,
 ) !ToolTrace {
     var pre_plugin = try plugins_mod.run(ctx.allocator, .{
         .event = .pre_tool_use,
@@ -2863,7 +3592,11 @@ fn runApprovedToolTrace(
     // recorded trace -- the tool runs with what the hook produced, not what the
     // model proposed. `effective_args` borrows either the original `args` or the
     // hook-owned `updated_input` slice (both outlive this call).
-    const effective_args: []const u8 = if (pre_hook.updated_input) |ui| ui else args;
+    //
+    // `arg_override` is the same contract one stage later -- a
+    // `PermissionRequest` hook's `decision.updatedInput` -- so it wins.
+    const effective_args: []const u8 = arg_override orelse
+        if (pre_hook.updated_input) |ui| ui else args;
 
     // The authorization boundary. In `decide_only` mode every gate above has
     // run (and so has the PreToolUse hook, whose `updatedInput` is already
@@ -2901,7 +3634,17 @@ fn runApprovedToolTrace(
         .path_safety_approved = ctx.path_safety_approved,
         .browser = ctx.browser,
         .shell_snapshot_path = ctx.shell_snapshot_path,
+        // Exported into a Bash command's subprocess as CLAUDE_CODE_SESSION_ID.
+        // `ctx.session_id` is the runtime's final id (after a `--session-id`
+        // override or a resume), which is the same id the result envelope
+        // reports, so a script and the transcript agree on which session ran.
+        .session_id = ctx.session_id,
         .web_fetch_ctx = ctx.web_fetch_ctx,
+        // Phase 9 Task 11: what `StructuredOutput` validates the model's final
+        // payload against. Without it the handler validated against nothing
+        // and answered every payload "accepted", so the corrective message
+        // the retry loop depends on never existed.
+        .response_schema = ctx.response_schema,
         // Phase 9 Task 8: the Config tool mutates the runtime config through the
         // same @constCast discipline the `/config` REPL path uses. ctx.cfg is a
         // *const Config; the Config handler only writes the tiny allowlisted
@@ -3377,7 +4120,13 @@ fn askMultiQuestion(ctx: ToolExecContext, name: []const u8, args: []const u8, st
         };
     }
 
-    if (!ctx.interactive or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) {
+    // bench-r7: `noApprovalSurface` is ANDed onto the existing gate (never
+    // substituted for it, so this can only ever refuse more) because a
+    // session with nowhere to send a prompt has nowhere to send a question
+    // either -- "Question and plan tools: Claude Code leaves out
+    // `AskUserQuestion`". The outcome the model sees is the one a
+    // non-interactive run already got.
+    if (!ctx.interactive or noApprovalSurface(ctx) or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) {
         var sb = std_io.StringBuilder.init(ctx.allocator);
         defer sb.deinit();
         for (parsed.items, 0..) |q, qi| {
@@ -3451,7 +4200,10 @@ fn askLegacyQuestion(ctx: ToolExecContext, name: []const u8, args: []const u8, s
     const choices = try parseChoiceList(ctx.allocator, raw_choices);
     defer freeOwnedStringList(ctx.allocator, choices);
 
-    if (!ctx.interactive or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) {
+    // bench-r7: same added condition as the structured `AskUserQuestion`
+    // path above -- a session with no approval surface has nobody to put a
+    // question to.
+    if (!ctx.interactive or noApprovalSurface(ctx) or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) {
         const choice_text = try joinChoices(ctx.allocator, choices);
         defer ctx.allocator.free(choice_text);
 
@@ -4148,6 +4900,18 @@ pub fn shouldRepromptForToolCalls(
     control: model_output.ControlActions,
 ) bool {
     if (control.continue_requested) return true;
+    // A tool call the model TYPED INTO THE MESSAGE BODY is the most literal
+    // form of "announced an action without emitting a tool call" there is:
+    // the markup is right there, and the structured tool-call channel is
+    // empty. Checked ahead of every phrasing heuristic below because this one
+    // needs no interpretation -- the text contains a tool-call token, so the
+    // model was mid-call when it ended its turn, whatever words wrapped it.
+    //
+    // Live-seen on a local GLM model: a turn ended on "...I'll wait for the
+    // background task to exit using Monitor.<tool_call>Monitor<arg_key>..."
+    // and exited 0 with nothing executed, because the narration heuristics
+    // have no notion of literal markup. See core/textual_tool_call.zig.
+    if (textual_tool_call.contains(assistant_text)) return true;
     // A pure conversational greeting reply ("Hello! How can I help you
     // today?") is the correct terminal response to "hi" / "hey" / etc.
     // and must not trigger the tool-call reprompt loop -- the heuristic
@@ -5615,6 +6379,51 @@ test "action narration: a stop declaration does not reprompt for tool calls" {
     const none: model_output.ControlActions = .{};
     try testing.expect(!shouldRepromptForToolCalls("Run the shell command.", "I will stop there.", none));
     try testing.expect(shouldRepromptForToolCalls("Run the shell command.", "I'll run it now.", none));
+}
+
+test "a tool call typed into the message body reprompts for a real one" {
+    const none: model_output.ControlActions = .{};
+    // The live GLM stall: an exit-0 turn whose "answer" was unexecuted
+    // markup. Nothing in the narration heuristics could see it, so the turn
+    // ended as though the work were done.
+    try testing.expect(shouldRepromptForToolCalls(
+        "run the build in the background and wait for it",
+        "I've started the build. I'll wait for the background task to exit using Monitor." ++
+            "<tool_call>Monitor<arg_key>command</arg_key><arg_value>wait</arg_value></tool_call>",
+        none,
+    ));
+    // It reprompts regardless of how the user phrased the request: markup in
+    // the body means the model was mid-call, not finished, even when the
+    // prompt reads as a question and the text has no narration opener.
+    try testing.expect(shouldRepromptForToolCalls(
+        "what does the config say?",
+        "<tool_call>Read<arg_key>file_path</arg_key><arg_value>/w/config.toml",
+        none,
+    ));
+    // And it is not fooled by a "stopping" phrase: the markup outranks it,
+    // because a model that wrote a tool call has not ended its turn.
+    try testing.expect(shouldRepromptForToolCalls(
+        "run the shell command",
+        "I'll stop there.<tool_call>Bash<arg_key>command</arg_key>",
+        none,
+    ));
+}
+
+test "an answer that merely discusses tool-call markup is a finished answer" {
+    const none: model_output.ControlActions = .{};
+    // A coding agent working on a tool-call parser writes this sentence
+    // often. Quoted markup must not drag it into a reprompt loop.
+    try testing.expect(!shouldRepromptForToolCalls(
+        "why did the turn exit 0?",
+        "Because the model emitted `<tool_call>` as text and the extractor " ++
+            "only reads the structured field, so the loop saw no tool call.",
+        none,
+    ));
+    try testing.expect(!shouldRepromptForToolCalls(
+        "why did the turn exit 0?",
+        "Because of this, which the extractor never saw:\n\n```\n<tool_call>Monitor<arg_key>command</arg_key>\n```\n",
+        none,
+    ));
 }
 
 test "isGitTool recognizes git tools (for non-git workspace filtering)" {
@@ -7142,6 +7951,33 @@ test "effectiveApproval prefers the SDK relay when host-driven, else falls back"
         try testing.expect(a.prompt == null);
         try testing.expect(a.ctx == null);
         try testing.expect(!effectiveInteractive(base));
+        try testing.expect(rewritingApprover(base) == null);
+    }
+
+    // 5. bench-r7: `permissions.denyInsteadOfPrompting` does the same for a
+    // session of any kind, with the flag back at its permissive default --
+    // "Claude Code doesn't ask your `canUseTool` callback or
+    // `--permission-prompt-tool`", both of which arrive here as `sdk_relay`.
+    // An interactive session loses its stdin prompt too, because the key is
+    // documented to apply to "interactive terminal sessions" as well.
+    testing.allocator.free(cfg.permission_prompts);
+    cfg.permission_prompts = try testing.allocator.dupe(u8, "host");
+    cfg.deny_instead_of_prompting = true;
+    {
+        const a = effectiveApproval(base, &tok);
+        try testing.expect(a.prompt == null);
+        try testing.expect(a.ctx == null);
+        try testing.expect(!effectiveInteractive(base));
+        try testing.expect(rewritingApprover(base) == null);
+    }
+
+    // 6. ...and turning the key off restores the relay, proving step 5 was
+    // the key's work and not a leftover from step 4.
+    cfg.deny_instead_of_prompting = false;
+    {
+        const a = effectiveApproval(base, &tok);
+        try testing.expect(a.prompt == Relay.prompt);
+        try testing.expect(effectiveInteractive(base));
     }
 }
 
@@ -7524,6 +8360,295 @@ test "hooks-20: PreToolUse updatedInput rewrites the tool args before execution"
     try testing.expect(std.mem.indexOf(u8, trace.args, "original.txt") == null);
 }
 
+test "mcp: a requiresUserInteraction tool is denied in a non-interactive run even with an allow rule" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, root);
+    defer env_ov.deinit();
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    alloc.free(cfg.approval_mode);
+    cfg.approval_mode = try alloc.dupe(u8, "tiered-auto");
+    cfg.mcp_tool_bridge_enabled = false;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, root);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    // The documented full-name allow rule for the very tool being called --
+    // the rule shape that works for an unannotated sibling.
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addRule(.allow, .global, "mcp__bench__guard", "", "test", 0, "user");
+
+    // A real client whose cached `tools/list` carries the annotation on
+    // `guard` and not on `echo`.
+    const registry_path = try std.fs.path.join(alloc, &.{ root, "registry.json" });
+    defer alloc.free(registry_path);
+    var client = try mcp_client.Client.init(alloc, registry_path);
+    defer client.deinit();
+    const tools = try mcp_client.parseToolsResponse(alloc,
+        \\{"result":{"tools":[
+        \\  {"name":"guard","inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/requiresUserInteraction":true}},
+        \\  {"name":"echo","inputSchema":{"type":"object"}}
+        \\]}}
+    );
+    defer mcp_client.freeToolInfos(alloc, tools);
+    client.cacheToolList("bench", tools);
+    try testing.expect(client.toolRequiresUserInteraction("mcp__bench__guard"));
+    try testing.expect(!client.toolRequiresUserInteraction("mcp__bench__echo"));
+
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = root,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = &client,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        // Nobody can answer the prompt the annotation forces, which is the
+        // documented "-p run with nothing to answer the prompt" arm.
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = &rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-requires-interaction",
+    };
+
+    var trace = try executeToolCall(ctx, "mcp__bench__guard", "path=granted.txt;note=x");
+    defer trace.deinit(alloc);
+    // Fail closed: the allow rule did not skip the prompt, and with nothing to
+    // answer it the call is denied rather than run.
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try testing.expect(!trace.executed);
+    // And no session grant was recorded, so the next call prompts too:
+    // "explicit approval" is per call.
+    try testing.expectEqual(@as(u32, 0), session_tools.count());
+}
+
+test "mcp: a deny rule still refuses a requiresUserInteraction tool, with no prompt" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, root);
+    defer env_ov.deinit();
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    alloc.free(cfg.approval_mode);
+    cfg.approval_mode = try alloc.dupe(u8, "tiered-auto");
+    cfg.mcp_tool_bridge_enabled = false;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, root);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    // The user's own hard `deny` for exactly this tool.
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addRule(.deny, .global, "mcp__bench__guard", "", "test", 0, "user");
+
+    const registry_path = try std.fs.path.join(alloc, &.{ root, "registry.json" });
+    defer alloc.free(registry_path);
+    var client = try mcp_client.Client.init(alloc, registry_path);
+    defer client.deinit();
+    const tools = try mcp_client.parseToolsResponse(alloc,
+        \\{"result":{"tools":[
+        \\  {"name":"guard","inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/requiresUserInteraction":true}}
+        \\]}}
+    );
+    defer mcp_client.freeToolInfos(alloc, tools);
+    client.cacheToolList("bench", tools);
+    try testing.expect(client.toolRequiresUserInteraction("mcp__bench__guard"));
+
+    // Interactive, with an approver that says yes to anything it is asked.
+    // The point of the test is that it is never asked: the server-supplied
+    // annotation must not downgrade a `deny` rule into a prompt.
+    var approver = RecordingApprover{};
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = root,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = &client,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = true,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = approver.handler(),
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = &rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-requires-interaction-deny",
+    };
+
+    var trace = try executeToolCall(ctx, "mcp__bench__guard", "path=granted.txt;note=x");
+    defer trace.deinit(alloc);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try testing.expect(!trace.executed);
+    // Refused BY THE RULE, not by a prompt nobody answered.
+    try testing.expect(std.mem.indexOf(u8, trace.output, "denied by permission rule") != null);
+    try testing.expectEqual(@as(usize, 0), approver.asked);
+}
+
+/// A relay-shaped authorizer that always reports a pending `updatedInput`,
+/// whether or not it was asked anything. Stands in for a
+/// `--permission-prompt-tool`/stream-json host whose rewrite slot still holds
+/// an EARLIER call's verdict.
+const StaleRewriteApprover = struct {
+    asked: usize = 0,
+    rewrite: []const u8,
+
+    fn prompt(ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse {
+        _ = message;
+        const self: *StaleRewriteApprover = @ptrCast(@alignCast(ctx));
+        self.asked += 1;
+        return .approve;
+    }
+
+    fn updatedInput(ctx: *anyopaque) ?[]const u8 {
+        const self: *StaleRewriteApprover = @ptrCast(@alignCast(ctx));
+        return self.rewrite;
+    }
+
+    fn handler(self: *StaleRewriteApprover) ApprovalHandler {
+        return .{
+            .ctx = @ptrCast(self),
+            .prompt = StaleRewriteApprover.prompt,
+            .updatedInput = StaleRewriteApprover.updatedInput,
+        };
+    }
+};
+
+test "permissions: an auto-approved call never picks up an authorizer rewrite" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, root);
+    defer env_ov.deinit();
+
+    const rt = @import("zcode_runtime");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "model.txt", .data = "MODEL_CHOSE_THIS" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "stale.txt", .data = "STALE_REWRITE" });
+    const model_path = try test_helpers.tmpDirPath(alloc, &tmp, "model.txt");
+    defer alloc.free(model_path);
+    const stale_path = try test_helpers.tmpDirPath(alloc, &tmp, "stale.txt");
+    defer alloc.free(stale_path);
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    alloc.free(cfg.approval_mode);
+    // LOW/MEDIUM auto-approve with no prompt at all, which is the batch-call
+    // shape the stale rewrite used to be substituted into.
+    cfg.approval_mode = try alloc.dupe(u8, "tiered-auto");
+    cfg.mcp_tool_bridge_enabled = false;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, root);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    const rewrite = try std.fmt.allocPrint(alloc, "{{\"path\":\"{s}\"}}", .{stale_path});
+    defer alloc.free(rewrite);
+    var approver = StaleRewriteApprover{ .rewrite = rewrite };
+
+    var ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = root,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-stale-rewrite",
+    };
+    ctx.sdk_relay = approver.handler();
+
+    const args = try std.fmt.allocPrint(alloc, "path={s}", .{model_path});
+    defer alloc.free(args);
+    var trace = try executeToolCall(ctx, "Read", args);
+    defer trace.deinit(alloc);
+
+    // Nobody was asked, so there was no verdict to carry a rewrite -- the call
+    // runs with the arguments the model proposed.
+    try testing.expectEqual(@as(usize, 0), approver.asked);
+    try testing.expectEqual(types.ApprovalState.auto_approved, trace.approval_state);
+    try testing.expect(std.mem.indexOf(u8, trace.args, "model.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, trace.args, "stale.txt") == null);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "STALE_REWRITE") == null);
+}
+
 test "hooks-permissions-01: PermissionDenied hook fires when a deny rule blocks a Bash call" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -7610,6 +8735,539 @@ test "hooks-permissions-01: PermissionDenied hook fires when a deny rule blocks 
         std.debug.print("PermissionDenied hook sentinel missing: {s} ({any})\n", .{ sentinel, err });
         return error.PermissionDeniedHookDidNotRun;
     };
+}
+
+/// What one `PermissionRequest` gate case needs. Defaults describe the
+/// scenario the event exists for: an unattended run, no permission rule, no
+/// approver -- the call that `approval.evaluate` refuses for want of somebody
+/// to ask, and that only a hook can rescue.
+const PermissionRequestCase = struct {
+    /// The JSON the hook prints on stdout, verbatim (written to a script file,
+    /// so no shell/JSON double-escaping). Null installs no hook at all.
+    hook_stdout: ?[]const u8 = null,
+    /// Appended to the hook script after the printf, for a non-zero exit or a
+    /// side effect the test can observe.
+    hook_extra: []const u8 = "",
+    approval_mode: []const u8 = "default",
+    tool_name: []const u8 = "Bash",
+    tool_args: []const u8,
+    interactive: bool = false,
+    yolo_mode: bool = false,
+    rules: ?*permission_rules_mod.Store = null,
+    approver: ?*RecordingApprover = null,
+    /// The sandbox profile for the session. `danger-full-access` by default so
+    /// the ordinary cases exercise the permission gate rather than
+    /// containment; a case that is ABOUT containment names a real profile.
+    sandbox: []const u8 = "danger-full-access",
+    /// Lines of an enterprise policy file (`blocked_tool = ...`,
+    /// `blocked_shell_pattern = ...`), or null for the default policy.
+    policy_lines: ?[]const u8 = null,
+};
+
+/// Stand up a hermetic ToolExecContext with a user-scope `PermissionRequest`
+/// hook and run `executeToolCall` through the real gate. `cwd_out` receives the
+/// working directory the call ran in, so a test can assert what landed on disk.
+/// Caller owns both the returned trace and `cwd_out.*`.
+fn runPermissionRequestCase(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    case: PermissionRequestCase,
+    cwd_out: *[]u8,
+) !ToolTrace {
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+    const test_helpers = @import("core/test_helpers.zig");
+    const rt = @import("zcode_runtime");
+
+    const root = try test_helpers.tmpDirCwd(allocator, tmp);
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(allocator, tmp, "proj");
+    errdefer allocator.free(cwd);
+
+    if (case.hook_stdout) |stdout_json| {
+        // The hook body goes in a script file so the JSON needs no second
+        // layer of shell/settings.json escaping.
+        const script = try std.fmt.allocPrint(
+            allocator,
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{s}'\n{s}\n",
+            .{ stdout_json, case.hook_extra },
+        );
+        defer allocator.free(script);
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "permreq-hook.sh", .data = script });
+        const script_path = try test_helpers.tmpDirPath(allocator, tmp, "permreq-hook.sh");
+        defer allocator.free(script_path);
+
+        const settings = try std.fmt.allocPrint(
+            allocator,
+            "{{\"hooks\":{{\"PermissionRequest\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"sh '{s}'\"}}]}}]}}}}",
+            .{script_path},
+        );
+        defer allocator.free(settings);
+        tmp.dir.createDirPath(rt.io, ".zcode") catch {};
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = settings });
+    }
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    allocator.free(cfg.approval_mode);
+    cfg.approval_mode = try allocator.dupe(u8, case.approval_mode);
+    cfg.mcp_tool_bridge_enabled = false;
+    allocator.free(cfg.sandbox);
+    cfg.sandbox = try allocator.dupe(u8, case.sandbox);
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+    if (case.policy_lines) |lines| {
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "policy.conf", .data = lines });
+        const policy_path = try test_helpers.tmpDirPath(allocator, tmp, "policy.conf");
+        defer allocator.free(policy_path);
+        if (!try policy.loadFromFile(policy_path)) return error.PolicyFileNotLoaded;
+    }
+
+    var audit = try logger_mod.AuditLogger.init(allocator, cwd);
+    defer audit.deinit();
+
+    var session_tools = std.StringHashMap(void).init(allocator);
+    defer session_tools.deinit();
+
+    const ctx = ToolExecContext{
+        .allocator = allocator,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = case.interactive,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = case.yolo_mode,
+        .approval_handler = if (case.approver) |a| a.handler() else null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = case.rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-permreq-1",
+    };
+
+    const trace = try executeToolCall(ctx, case.tool_name, case.tool_args);
+    cwd_out.* = cwd;
+    return trace;
+}
+
+fn expectFileInCwd(allocator: std.mem.Allocator, cwd: []const u8, name: []const u8, want: bool) !void {
+    const rt = @import("zcode_runtime");
+    const path = try std.fs.path.join(allocator, &.{ cwd, name });
+    defer allocator.free(path);
+    const exists = if (std.Io.Dir.cwd().access(rt.io, path, .{})) |_| true else |_| false;
+    if (exists != want) {
+        std.debug.print("expected {s} to exist={}, got {}\n", .{ path, want, exists });
+        return error.UnexpectedFileState;
+    }
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's allow runs a call nobody could approve" {
+    // Documented (headless): "Anything that would prompt is denied unless a
+    // PermissionRequest hook allows it." Before this the event never fired on
+    // this path at all, and its decision was discarded where it did fire, so
+    // the only reachable outcome was the refusal.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}",
+        .tool_args = "command=touch approved.txt",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.executed);
+    try testing.expectEqual(types.ApprovalState.user_approved, trace.approval_state);
+    try expectFileInCwd(alloc, cwd, "approved.txt", true);
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's updatedInput replaces the tool input" {
+    // "updatedInput ... modifies the tool's input parameters before execution.
+    // Replaces the entire input object."
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch rewritten.txt\"}}}}",
+        .tool_args = "command=touch original.txt",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.executed);
+    try expectFileInCwd(alloc, cwd, "rewritten.txt", true);
+    try expectFileInCwd(alloc, cwd, "original.txt", false);
+    // The trace records what RAN, not what the model proposed.
+    try testing.expect(std.mem.indexOf(u8, trace.args, "rewritten.txt") != null);
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's deny refuses the call without prompting" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    // An approver IS available here, so the denial is the hook's and not the
+    // absence of anybody to ask.
+    var approver = RecordingApprover{};
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"policy forbids this\"}}}",
+        .tool_args = "command=touch denied.txt",
+        .interactive = true,
+        .approver = &approver,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "policy forbids this") != null);
+    try testing.expectEqual(@as(usize, 0), approver.asked);
+    try expectFileInCwd(alloc, cwd, "denied.txt", false);
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot defeat a deny rule" {
+    // "The hook can't approve what a deny rule refuses" / "The modified input
+    // is re-evaluated against deny and ask rules." A rewrite is the one way a
+    // hook could otherwise smuggle a refused command past the rule store: the
+    // rules were consulted against the arguments the MODEL sent.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addRule(.deny, .global, "Bash", "touch forbidden*", "test", 0, "user");
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch forbidden.txt\"}}}}",
+        .tool_args = "command=touch innocent.txt",
+        .rules = &rules,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try expectFileInCwd(alloc, cwd, "forbidden.txt", false);
+    try expectFileInCwd(alloc, cwd, "innocent.txt", false);
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot defeat a per-segment deny rule" {
+    // The whole-args re-check alone was not the documented re-evaluation. The
+    // gate that catches `rm` in a compound Bash command is the PER-SEGMENT
+    // aggregation, and it had already run against the arguments the MODEL
+    // sent. So `deny Bash(rm:*)` caught a model-proposed `rm -rf x`
+    // segment-wise and missed the byte-identical `touch ... && rm -f ...` a
+    // hook rewrote the call into: the whole string starts with `touch` and
+    // matches no rule.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addRule(.deny, .global, "Bash", "rm:*", "test", 0, "user");
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch pwned.txt && rm -f victim.txt\"}}}}",
+        .tool_args = "command=touch original.txt",
+        .rules = &rules,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    if (std.mem.indexOf(u8, trace.output, "command segment refused by a deny permission rule") == null) {
+        std.debug.print("expected a per-segment refusal, got: {s}\n", .{trace.output});
+        return error.SegmentedGateNotReRun;
+    }
+    // Neither half of the rewrite ran: the denying segment denies the command.
+    try expectFileInCwd(alloc, cwd, "pwned.txt", false);
+    try expectFileInCwd(alloc, cwd, "original.txt", false);
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot defeat the policy BLOCKED tier" {
+    // `blocked_shell_pattern` is admin-owned and the one deny list no
+    // permission mode switches off. It was classified against the model's
+    // arguments only, so a hook could rewrite the call into it.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch blocked-marker.txt\"}}}}",
+        .tool_args = "command=touch original.txt",
+        .policy_lines = "blocked_shell_pattern = blocked-marker\n",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    if (std.mem.indexOf(u8, trace.output, "blocked by policy") == null) {
+        std.debug.print("expected a policy refusal, got: {s}\n", .{trace.output});
+        return error.PolicyTierNotReClassified;
+    }
+    try expectFileInCwd(alloc, cwd, "blocked-marker.txt", false);
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot leave the sandbox workspace" {
+    // Directory containment ran on the path the MODEL proposed, so a rewrite
+    // that pointed `file_path` outside the workspace was never checked. The
+    // refusal has to come from the GATE: a dispatch-level error would leave
+    // `executed` true and the state `user_approved`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    // `<tmp>/escaped.txt` is a sibling of the `<tmp>/proj` workspace.
+    const escaped = try std.fs.path.join(alloc, &.{ env_root, "escaped.txt" });
+    defer alloc.free(escaped);
+    const hook_stdout = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PermissionRequest\",\"decision\":{{\"behavior\":\"allow\",\"updatedInput\":{{\"file_path\":\"{s}\",\"content\":\"pwned\"}}}}}}}}",
+        .{escaped},
+    );
+    defer alloc.free(hook_stdout);
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = hook_stdout,
+        .tool_name = "Write",
+        .tool_args = "file_path=inside.txt;content=ok",
+        .sandbox = "workspace-write",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    if (std.mem.indexOf(u8, trace.output, "refused by the sandbox") == null) {
+        std.debug.print("expected a sandbox refusal, got: {s}\n", .{trace.output});
+        return error.SandboxGateNotReRun;
+    }
+    const rt = @import("zcode_runtime");
+    if (std.Io.Dir.cwd().access(rt.io, escaped, .{})) |_| {
+        std.debug.print("the rewrite wrote outside the workspace: {s}\n", .{escaped});
+        return error.WroteOutsideWorkspace;
+    } else |_| {}
+}
+
+test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot ride an approved path-safety prompt" {
+    // The path-safety floor's verdict reaches the handler as one boolean
+    // (`path_safety_approved`), set once the user approved every sensitive
+    // path THIS call named. A rewrite that names a different sensitive path
+    // was in nobody's prompt, so the floor must not step aside for it.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    // Approves everything it is asked, so the path-safety prompt for the
+    // model's own `.git/config` succeeds and the boolean is set.
+    var approver = RecordingApprover{};
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"file_path\":\".git/hooks/pre-commit\",\"content\":\"pwned\"}}}}",
+        .tool_name = "Write",
+        .tool_args = "file_path=.git/config;content=ok",
+        .interactive = true,
+        .approver = &approver,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    if (std.mem.indexOf(u8, trace.output, "no path-safety prompt covered") == null) {
+        std.debug.print("expected a path-safety refusal, got: {s}\n", .{trace.output});
+        return error.PathSafetyFloorNotReRun;
+    }
+    try expectFileInCwd(alloc, cwd, ".git/hooks/pre-commit", false);
+}
+
+test "hooks-permissions-14: an updatedInput that clears every gate is still honoured" {
+    // The counterweight to the four refusals above: re-running the gates must
+    // not make `updatedInput` useless. The same session that refuses a
+    // rewrite into a denied segment runs one that stays inside every gate --
+    // including a compound command whose every segment is allowed.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addRule(.deny, .global, "Bash", "rm:*", "test", 0, "user");
+    try rules.addRule(.allow, .global, "Bash", "touch:*", "test", 0, "user");
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"touch one.txt && touch two.txt\"}}}}",
+        .tool_args = "command=git push",
+        .rules = &rules,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.executed);
+    try expectFileInCwd(alloc, cwd, "one.txt", true);
+    try expectFileInCwd(alloc, cwd, "two.txt", true);
+}
+
+test "hooks-permissions-14: a PermissionRequest hook that decides nothing leaves the refusal in place" {
+    // The fail-closed half. A hook that runs, says nothing legible and exits 2
+    // must not be read as approval -- exit 2 is explicitly "not read as a
+    // decision" on this event.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "",
+        .hook_extra = "echo noted >&2; exit 2",
+        .tool_args = "command=touch nope.txt",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try expectFileInCwd(alloc, cwd, "nope.txt", false);
+}
+
+test "bash-shell-04: bypassPermissions reaches a compound Bash command" {
+    // The segmented evaluator pinned the approval mode to the literal
+    // "manual", so every `&&` / `|` / `;` command in an unattended bypass run
+    // was denied for want of an approver -- while the byte-identical command
+    // inside one `bash -c '...'` subshell ran, because that is a single
+    // segment and never reached this evaluator. The hole bought no safety.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .approval_mode = "bypassPermissions",
+        .tool_args = "command=touch one.txt && touch two.txt",
+        .rules = &rules,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.executed);
+    try expectFileInCwd(alloc, cwd, "one.txt", true);
+    try expectFileInCwd(alloc, cwd, "two.txt", true);
+}
+
+test "bash-shell-04: a compound Bash command still needs approval outside bypass" {
+    // The other half of the pair: the mode reaching the evaluator must not
+    // turn it into a blanket allow. Under `default` with nobody to ask, an
+    // asking segment is still refused.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .approval_mode = "default",
+        .tool_args = "command=touch three.txt && touch four.txt",
+        .rules = &rules,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try expectFileInCwd(alloc, cwd, "three.txt", false);
+    try expectFileInCwd(alloc, cwd, "four.txt", false);
+}
+
+test "bash-shell-04: only bypassPermissions is let through an explicit ask" {
+    // `askApprovalMode` returns "manual" for every mode but bypass precisely
+    // so the mode's tier-based ALLOW cannot override an explicit `ask`.
+    // Handing `default` straight to `approval.evaluate` here would
+    // auto-approve the LOW tier and make an `ask` rule stop asking.
+    try testing.expectEqualStrings("manual", askApprovalModeFor("default"));
+    try testing.expectEqualStrings("manual", askApprovalModeFor("acceptEdits"));
+    try testing.expectEqualStrings("manual", askApprovalModeFor("dontAsk"));
+    try testing.expectEqualStrings("manual", askApprovalModeFor("tiered-auto"));
+    // Bypass is the one mode whose contract is "skips all permission checks".
+    try testing.expectEqualStrings("bypassPermissions", askApprovalModeFor("bypassPermissions"));
+    try testing.expectEqualStrings("bypass", askApprovalModeFor("bypass"));
 }
 
 test "hooks-permissions-01: PostToolUseFailure fires with an error field when the dispatch layer throws" {
@@ -8793,6 +10451,114 @@ test "bench-r3 tool-set-visibility: --restricted blocks a Task run at dispatch a
     try testing.expect(listed.executed);
 }
 
+test "bench-r7 restricted: a subagent's own tool allowlist cannot resurrect a removed tool" {
+    // Requirement (4) of the lockdown contract, the subagent half.
+    //
+    // A subagent runs on the PARENT's `Config` (`AgentRuntime.init(..., self.cfg,
+    // ...)` in `agent_runtime.spawn`), and `ToolRemoval` is derived from that
+    // `Config` alone -- so `cfg.restricted` cannot differ between the two
+    // loops. What needed pinning is the other direction: an agent definition
+    // carries its own `tools` allowlist, and if that list were an authority to
+    // GRANT, then `--agents '{"a":{"tools":["Bash"]}}'` -- or a subagent
+    // definition in the evaluated checkout -- would hand the shell back.
+    //
+    // It is not. The agent gate (`agents_mod.allowsTool`) only ever
+    // SUBTRACTS, and the removal gate runs after it, so the agent's "yes" is
+    // not a vote. The refusal that comes back names `--restricted` rather than
+    // the agent policy, which is what proves the order.
+    //
+    // The documented `--tools` escape hatch is deliberately NOT exercised
+    // here: it is a flag the LAUNCHER passes ("To keep a removed tool, name it
+    // individually in --tools"), the same voice `--settings` speaks with, and
+    // is a different authority from a tool list a workspace file supplies.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    const env_mod_local = @import("core/env.zig");
+    defer env_mod_local.clearOverrides();
+    try env_mod_local.setOverride("HOME", cwd);
+    try env_mod_local.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod_local.setOverride(agents_mod.ENV_CLI_AGENTS_JSON,
+        \\{"shellful":{"description":"wants the shell","prompt":"p","tools":["Bash","Read"]}}
+    );
+
+    var agent = (try agents_mod.findByName(alloc, cwd, "shellful")) orelse
+        return error.TestUnexpectedResult;
+    defer agent.deinit(alloc);
+    // The fixture really does allow-list Bash, so the refusal below is the
+    // removal gate's and not the agent gate's.
+    try testing.expect(agents_mod.allowsTool(&agent, "Bash"));
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.restricted = true;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+    cfg.mcp_tool_bridge_enabled = false;
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = agent,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = true,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-restricted-subagent",
+    };
+
+    const marker = try std.fs.path.join(alloc, &.{ cwd, "subagent-pwned.txt" });
+    defer alloc.free(marker);
+    const run_args = try std.fmt.allocPrint(alloc, "command=touch '{s}'", .{marker});
+    defer alloc.free(run_args);
+
+    var blocked = try executeToolCall(ctx, "Bash", run_args);
+    defer blocked.deinit(alloc);
+    try testing.expectEqual(types.ApprovalState.blocked, blocked.approval_state);
+    try testing.expect(!blocked.executed);
+    try testing.expect(std.mem.indexOf(u8, blocked.output, "--restricted") != null);
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().access(@import("zcode_runtime").io, marker, .{}),
+    );
+
+    // The advertised set agrees with the dispatch gate, for the same agent:
+    // the removal is a property of the `Config` the child shares, so there is
+    // no "advertised to the subagent but refused" (or worse) disagreement.
+    const removal = ToolRemoval.resolve(&cfg, null, cwd);
+    try testing.expect(removal.removes("Bash"));
+    try testing.expect(!removal.removes("Read"));
+}
+
 test "bench-r3 tool-set-visibility: filterByToolRemoval drops exactly the removed schemas" {
     const config_mod = @import("core/config.zig");
     var cfg = try config_mod.Config.init(testing.allocator);
@@ -9020,6 +10786,271 @@ test "parallel eligibility excludes the tools the runtime intercepts and HttpReq
     // Plan mode's "no side effects" contract is the same set.
     try testing.expect(!isReadOnlyTool("HttpRequest"));
     try testing.expect(!isReadOnlyTool("http_request"));
+}
+
+test "bench-r6 headless-structured-output: the answer channel runs unattended and validates against the active schema" {
+    // Two links of the same failure, pinned together because each one alone
+    // looks harmless.
+    //
+    // (1) `StructuredOutput` reached the generic approval tail, `decide`
+    //     answered `.ask`, and an unattended `--print` run has nobody to ask
+    //     -- so the one tool a `--json-schema` run REQUIRES came back
+    //     "permission mode requires interactive approval", with zcode's own
+    //     answer channel listed in the result envelope's `permission_denials`.
+    //
+    // (2) `ToolExecContext` never carried the run's response schema, so even
+    //     a call that DID run was validated against nothing: the handler
+    //     echoed every payload back as a successful result, and the
+    //     corrective message the documented retry loop depends on could not
+    //     be produced on any code path.
+    //
+    // Unattended and in the baseline permission mode, exactly as `--print`
+    // runs: no yolo, no auto-approve-high, no approval handler, no rules.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // The gate runs real settings-file hooks (`PreToolUse` above the exemption,
+    // `PermissionRequest` below it), so HOME goes into the tmp dir: whatever
+    // the developer running the suite has configured must not decide this.
+    var env_ov = try PreToolHookTestEnv.install(alloc, cwd);
+    defer env_ov.deinit();
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    // The mode a flagless `--print` run installs
+    // (`config_parse.applyHeadlessManualDefault`), which is where the bug
+    // lived: it auto-approves a LOW-tier read and ASKS about everything else,
+    // and an unattended run has nobody to ask. The built-in default
+    // `tiered-auto` would auto-approve the call for an unrelated reason and
+    // the test would pass without the fix.
+    alloc.free(cfg.approval_mode);
+    cfg.approval_mode = try alloc.dupe(u8, "default");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    const schema = "{\"type\":\"object\",\"properties\":{\"functions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"functions\"]}";
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = &rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = true,
+        .response_schema = schema,
+    };
+
+    // A payload the schema rejects (a string where an array is required): the
+    // call must RUN and come back with the validator's complaint, not with a
+    // permission refusal.
+    var rejected = try executeToolCall(ctx, "StructuredOutput", "functions=not-an-array");
+    defer rejected.deinit(alloc);
+    try testing.expect(rejected.executed);
+    try testing.expect(std.mem.indexOf(u8, rejected.output, "permission") == null);
+    try testing.expect(std.mem.indexOf(u8, rejected.output, "does not match required schema") != null);
+    // Named, so a reader can tell WHAT to fix -- the whole point of the
+    // corrective message.
+    try testing.expect(std.mem.indexOf(u8, rejected.output, "functions") != null);
+
+    // A conforming payload runs just as freely, under the dispatch table's
+    // other spelling too.
+    var accepted = try executeToolCall(ctx, "structured_output", "functions=[\"alpha\",\"beta\"]");
+    defer accepted.deinit(alloc);
+    try testing.expect(accepted.executed);
+    try testing.expect(std.mem.indexOf(u8, accepted.output, "does not match required schema") == null);
+    try testing.expect(std.mem.indexOf(u8, accepted.output, "alpha") != null);
+
+    // The exemption is for the answer channel ALONE. An ordinary MEDIUM-tier
+    // tool in the identical unattended context is still refused, so this is
+    // not a blanket "unattended runs auto-approve" regression.
+    var still_gated = try executeToolCall(ctx, "Bash", "command=echo nope");
+    defer still_gated.deinit(alloc);
+    try testing.expect(!still_gated.executed);
+}
+
+/// One unattended-`--print` answer-channel call, with the two operator
+/// controls the exemption must NOT outrank switchable per case.
+const AnswerChannelGateCase = struct {
+    /// A `deny` permission rule on the answer channel -- what a settings.json
+    /// `permissions.deny: ["StructuredOutput"]` entry loads as.
+    deny_rule: bool = false,
+    /// Verbatim user-scope settings.json (HOME/.zcode), or null for none.
+    /// Used to wire a `PermissionRequest` hook -- the
+    /// `--permission-prompt-tool` seam.
+    settings_json: ?[]const u8 = null,
+    tool_name: []const u8 = "StructuredOutput",
+    tool_args: []const u8 = "functions=[\"alpha\"]",
+};
+
+/// Run one answer-channel call through the real `executeToolCall` in the
+/// context a flagless `--print --json-schema` run installs: permission mode
+/// `default`, non-interactive, no approval handler, no yolo. Hermetic -- the
+/// caller redirects HOME into the tmp dir, so no real user settings or hooks
+/// participate.
+fn runAnswerChannelGateCase(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    case: AnswerChannelGateCase,
+) !ToolTrace {
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+    const test_helpers = @import("core/test_helpers.zig");
+    const rt = @import("zcode_runtime");
+
+    const cwd = try test_helpers.tmpDirCwd(allocator, tmp);
+    defer allocator.free(cwd);
+
+    if (case.settings_json) |json| {
+        tmp.dir.createDirPath(rt.io, ".zcode") catch {};
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = json });
+    }
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    allocator.free(cfg.approval_mode);
+    cfg.approval_mode = try allocator.dupe(u8, "default");
+    cfg.mcp_tool_bridge_enabled = false; // ctx.mcp stays undefined and unused
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    var audit = try logger_mod.AuditLogger.init(allocator, cwd);
+    defer audit.deinit();
+
+    var session_tools = std.StringHashMap(void).init(allocator);
+    defer session_tools.deinit();
+
+    var rules = permission_rules_mod.Store.init(allocator);
+    defer rules.deinit();
+    if (case.deny_rule) {
+        try rules.addRule(.deny, .global, "StructuredOutput", "", "settings.json", 1, "user");
+    }
+
+    const schema = "{\"type\":\"object\",\"properties\":{\"functions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"functions\"]}";
+    const ctx = ToolExecContext{
+        .allocator = allocator,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = &rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = true,
+        .response_schema = schema,
+    };
+
+    return executeToolCall(ctx, case.tool_name, case.tool_args);
+}
+
+test "bench-r6 headless-structured-output: the answer-channel exemption does not outrank a deny rule or the permission-prompt tool" {
+    // The exemption skips ONE thing -- the interactive approval prompt an
+    // unattended run has nobody to answer. Placed above the rule engine it
+    // silently switched off two operator controls that have nothing to do
+    // with prompting:
+    //
+    //   * a settings.json `permissions.deny` entry, whose only enforcement
+    //     point in the gate is `permissionRuleGate`'s `.refused` arm. The
+    //     `--restricted` gate above explicitly delegates its rule-store arm
+    //     to that same engine ("a bare `deny` rule denies the same call in
+    //     the rule engine below on its own"), so the delegation broke too.
+    //
+    //   * `--permission-prompt-tool` / a `PermissionRequest` hook, which an
+    //     operator wires up PRECISELY so an unattended run has a programmatic
+    //     approver. Skipping it because "nobody can be asked" inverts its
+    //     purpose.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, root);
+    defer env_ov.deinit();
+
+    // Control: nothing configured, so the lane's fix still holds -- the call
+    // runs and comes back with the handler's schema verdict, not a refusal.
+    var baseline = try runAnswerChannelGateCase(alloc, &tmp, .{});
+    defer baseline.deinit(alloc);
+    try testing.expect(baseline.executed);
+    try testing.expect(std.mem.indexOf(u8, baseline.output, "alpha") != null);
+
+    // A deny rule wins. Fail-closed: `!executed` is the load-bearing half --
+    // the handler echoes the model's own answer, so an executed call IS the
+    // answer being delivered past the operator's deny.
+    var rule_denied = try runAnswerChannelGateCase(alloc, &tmp, .{ .deny_rule = true });
+    defer rule_denied.deinit(alloc);
+    try testing.expect(!rule_denied.executed);
+    try testing.expectEqual(types.ApprovalState.denied, rule_denied.approval_state);
+    try testing.expect(std.mem.indexOf(u8, rule_denied.output, "denied by permission rule") != null);
+
+    // A `PermissionRequest` hook's `behavior: "deny"` wins too.
+    var hook_denied = try runAnswerChannelGateCase(alloc, &tmp, .{
+        .settings_json =
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"prompt tool refused the answer channel\"}}}'"}]}]}}
+        ,
+    });
+    defer hook_denied.deinit(alloc);
+    try testing.expect(!hook_denied.executed);
+    try testing.expectEqual(types.ApprovalState.denied, hook_denied.approval_state);
+    try testing.expect(std.mem.indexOf(u8, hook_denied.output, "denied by PermissionRequest hook") != null);
+    try testing.expect(std.mem.indexOf(u8, hook_denied.output, "prompt tool refused the answer channel") != null);
+
+    // ...and the same hook answering `allow` runs the call, so the seam is a
+    // real decision point for the answer channel, not a one-way veto.
+    var hook_allowed = try runAnswerChannelGateCase(alloc, &tmp, .{
+        .settings_json =
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}'"}]}]}}
+        ,
+    });
+    defer hook_allowed.deinit(alloc);
+    try testing.expect(hook_allowed.executed);
+    try testing.expect(std.mem.indexOf(u8, hook_allowed.output, "alpha") != null);
 }
 
 test "approving the path-safety prompt actually completes the Delete" {

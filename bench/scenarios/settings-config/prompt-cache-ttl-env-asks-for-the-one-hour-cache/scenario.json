@@ -1,0 +1,32 @@
+{
+  "id": "prompt-cache-ttl-env-asks-for-the-one-hour-cache",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_PROMPT_CACHE_TTL=1h puts the one-hour lifetime on every breakpoint",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_PROMPT_CACHE_TTL | Set 5m or 1h, the only values Claude Code accepts, to choose the prompt cache TTL for the main conversation: your interactive, -p, and SDK turns, plus the helpers that run inline with them.' The default for an API key run is the five-minute lifetime (prompt-caching, 'Which TTL each request gets'), so a request that asks for the hour can only have got it from this variable. cache-control-breakpoints-present already pins that breakpoints exist; the lifetime they carry is a billing decision -- the API charges one-hour cache writes at a higher rate -- and nothing covered it. A ttl is the protocol's own enum, never prose, which is what the request_cache_ttl check is restricted to.",
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Cache lifetime checked.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_cache_control", "where": "system", "min": 1, "request_index": 0},
+    {"type": "request_cache_ttl", "where": "system", "equals": "1h", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "id": "skill-disallowed-tools-refuses-the-call",
+  "category": "skills-commands-agents",
+  "title": "A skill's disallowed-tools refuses a call to that tool while the skill is active",
+  "doc_url": "https://code.claude.com/docs/en/skills#pre-approve-tools-for-a-skill",
+  "notes": "Documented: 'To remove tools from Claude's available pool while a skill is active, list them in disallowed-tools in the skill's frontmatter.' skill-allowed-tools-grant pins the grant half of the same frontmatter pair; the removal half was uncovered, and it is the half that matters for a repository skill you want to keep away from the shell. The project-scope allow rule is at user scope because a headless run fails closed on project grants, so without the frontmatter field this command would run -- which is what makes the refusal the skill's doing. CALIBRATION: the field does not take the tool out of the advertised tool list; it is enforced when the call is made, which is why the proof is the refused tool_result and the file that was never created.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-notools/SKILL.md": "---\nname: bench-notools\ndescription: Summarise the bench notes without running commands. Use when the user asks for a command-free summary.\ndisallowed-tools: Bash\n---\n\nNOTOOLS-BODY-6B30 is the body. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-notools"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_skillnotools_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch bench-skill-touch.txt",
+              "description": "Create a file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "I was not permitted to run that.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "NOTOOLS-BODY-6B30",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_skillnotools_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "bench-skill-touch.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

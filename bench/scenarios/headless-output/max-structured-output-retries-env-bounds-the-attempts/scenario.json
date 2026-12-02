@@ -1,0 +1,39 @@
+{
+  "id": "max-structured-output-retries-env-bounds-the-attempts",
+  "category": "headless-output",
+  "title": "MAX_STRUCTURED_OUTPUT_RETRIES bounds how many times an invalid structured output is retried",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'MAX_STRUCTURED_OUTPUT_RETRIES | Number of attempts Claude Code allows when the model's response fails validation against the --json-schema in non-interactive mode with the -p flag; after that many failed attempts with no valid output, the run fails. ... Defaults to 5, a first attempt plus four retries.' json-schema-structured-output pins the happy path and json-schema-invalid-schema-is-refused the bad schema; what nothing covered is the retry budget, which is what keeps a pipeline from burning five turns of tokens on a model that will never satisfy the schema. The mock answers every attempt with an object that violates the scenario's own schema (a string where the schema requires an array), so the attempt count is entirely the CLI's decision: two attempts, then a failed run.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "List the two function names alpha and beta.",
+    "args": ["--json-schema", "{\"type\":\"object\",\"properties\":{\"functions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"functions\"]}"],
+    "env": {"MAX_STRUCTURED_OUTPUT_RETRIES": "2"}
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [{"id": "toolu_badschema_1", "name": "StructuredOutput", "input": {"functions": "not-an-array"}}],
+        "stop_reason": "tool_use",
+        "repeat": 12
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.is_error", "equals": true},
+    {"type": "request_count", "equals": 2},
+    {"type": "wall_time", "max_sec": 60}
+  ]
+}

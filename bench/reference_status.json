@@ -34,6 +34,10 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agents-flag-invalid-json-is-refused": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "agents-flag-json-defines-agent": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -44,6 +48,10 @@
     },
     "allow-bash-exact-rule-matches-one-command": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "allowed-mcp-servers-blocks-a-server-not-on-the-list": {
+      "category": "mcp",
       "status": "pass"
     },
     "allowed-tools-flag-permits-bash": {
@@ -68,6 +76,14 @@
     },
     "apikeyhelper-command-supplies-the-credential": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "append-subagent-system-prompt-file-reaches-the-subagent": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "append-subagent-system-prompt-flag-and-file-cannot-be-combined": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "append-subagent-system-prompt-reaches-the-subagent": {
@@ -226,6 +242,14 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "claudecode-env-marks-a-hook-command": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "claudecode-env-marks-the-bash-subprocess": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "command-allowed-tools-grant": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -266,6 +290,10 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "cwdchanged-hook-fires-when-a-bash-command-changes-the-directory": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "dangerously-skip-permissions-flag-runs-bash": {
       "category": "permissions",
       "status": "pass"
@@ -278,6 +306,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "debug-logs-dir-env-places-the-debug-log": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "default-headless-denies-bash": {
       "category": "permissions",
       "status": "pass"
@@ -286,11 +318,19 @@
       "category": "permissions",
       "status": "pass"
     },
+    "denied-mcp-servers-blocks-the-named-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "deny-agent-rule-blocks-that-subagent": {
       "category": "permissions",
       "status": "pass"
     },
     "deny-bash-input-parameter-rule-blocks-a-background-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "deny-instead-of-prompting-does-not-consult-the-permission-prompt-tool": {
       "category": "permissions",
       "status": "pass"
     },
@@ -320,6 +360,10 @@
     },
     "disable-interleaved-thinking-env-drops-the-beta-value": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-model-invocation-keeps-the-skill-out-of-the-listing": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "disable-prompt-caching-env-removes-every-breakpoint": {
@@ -390,6 +434,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "enable-prompt-caching-1h-env-asks-for-the-one-hour-cache": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "enable-tasks-zero-swaps-the-task-tools-for-todowrite": {
       "category": "tools",
       "status": "pass"
@@ -406,8 +454,20 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "fallback-model-setting-switches-after-an-overload": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "force-prompt-caching-5m-env-outranks-the-one-hour-request": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "fork-session-flag-is-accepted-in-print-mode": {
       "category": "sessions",
+      "status": "pass"
+    },
+    "forward-subagent-text-env-tags-messages-with-parent-tool-use-id": {
+      "category": "headless-output",
       "status": "pass"
     },
     "forward-subagent-text-tags-messages-with-parent-tool-use-id": {
@@ -419,6 +479,10 @@
       "status": "pass"
     },
     "glob-ignores-gitignore": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "glob-includes-dotfiles-by-default": {
       "category": "search-tools",
       "status": "pass"
     },
@@ -482,8 +546,16 @@
       "category": "search-tools",
       "status": "pass"
     },
+    "haiku-alias-resolves-to-pinned-model-env": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "help-flag-exits-zero-without-an-api-call": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "hook-additional-context-over-the-cap-becomes-a-preview": {
+      "category": "hooks",
       "status": "pass"
     },
     "hook-command-receives-claude-project-dir": {
@@ -496,6 +568,10 @@
     },
     "hook-stdin-payload-fields": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "http-proxy-env-is-honoured-for-the-api-host": {
+      "category": "settings-config",
       "status": "pass"
     },
     "import-missing-file-tolerated": {
@@ -512,6 +588,10 @@
     },
     "include-partial-messages-stream-events": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "init-flag-runs-the-init-setup-hook-and-still-runs-the-query": {
+      "category": "hooks",
       "status": "pass"
     },
     "input-format-stream-json-stdin": {
@@ -538,7 +618,15 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "json-schema-format-keyword-is-an-annotation": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "json-schema-invalid-schema-is-refused": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-schema-run-without-structured-output-omits-the-field": {
       "category": "headless-output",
       "status": "pass"
     },
@@ -566,12 +654,20 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "max-concurrent-subagents-env-refuses-the-second-spawn": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "max-output-tokens-env-sets-the-request-max-tokens": {
       "category": "settings-config",
       "status": "pass"
     },
     "max-retries-env-bounds-the-retry-count": {
       "category": "resilience",
+      "status": "pass"
+    },
+    "max-structured-output-retries-env-bounds-the-attempts": {
+      "category": "headless-output",
       "status": "pass"
     },
     "max-thinking-tokens-env-sets-the-thinking-budget": {
@@ -623,6 +719,10 @@
       "status": "pass"
     },
     "mcp-large-output-persisted": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-max-result-size-chars-keeps-a-large-result-inline": {
       "category": "mcp",
       "status": "pass"
     },
@@ -682,8 +782,16 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "model-overrides-setting-maps-the-model-id-on-the-wire": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "nested-claude-md-on-demand": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "no-proxy-keeps-the-run-off-a-dead-http-proxy": {
+      "category": "settings-config",
       "status": "pass"
     },
     "no-session-persistence-writes-no-transcript": {
@@ -730,6 +838,22 @@
       "category": "permissions",
       "status": "pass"
     },
+    "permission-prompt-tool-allow-runs-the-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-prompt-tool-deny-refuses-the-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-prompt-tool-invalid-result-does-not-run-the-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-prompt-tool-updated-input-rewrites-the-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "permission-prompts-none-denies-and-records-it": {
       "category": "permissions",
       "status": "pass"
@@ -751,6 +875,10 @@
       "status": "pass"
     },
     "plugin-dir-skill-namespaced": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-dirs-env-loads-the-plugin": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -783,6 +911,10 @@
       "status": "pass"
     },
     "posttooluse-stdin-has-tool-response": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "preskillshellcommand-hook-fires-for-a-skill-injected-command": {
       "category": "hooks",
       "status": "pass"
     },
@@ -830,11 +962,23 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "project-dir-name-env-names-the-transcript-directory": {
+      "category": "sessions",
+      "status": "pass"
+    },
     "project-settings-env-beats-user-settings-env": {
       "category": "settings-config",
       "status": "pass"
     },
     "project-settings-env-cannot-set-home": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "prompt-cache-ttl-env-asks-for-the-one-hour-cache": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "prompt-cache-ttl-setting-asks-for-the-one-hour-cache": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -878,8 +1022,24 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "requires-user-interaction-mcp-tool-is-denied-in-a-print-run": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "restricted-env-is-ignored-from-a-settings-env-block": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "restricted-env-starts-the-session-in-restricted-mode": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "restricted-flag-removes-the-command-running-tools": {
       "category": "tools",
+      "status": "pass"
+    },
+    "restricted-mode-does-not-run-a-user-hook": {
+      "category": "hooks",
       "status": "pass"
     },
     "restricted-mode-honours-an-allow-rule-from-the-settings-flag": {
@@ -920,6 +1080,10 @@
     },
     "rules-plain-loads-at-launch": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "safe-mode-env-skips-claude-md-and-a-user-hook": {
+      "category": "settings-config",
       "status": "pass"
     },
     "safe-mode-skips-claude-md-and-user-hooks": {
@@ -998,7 +1162,15 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "simple-env-skips-claude-md": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "skill-allowed-tools-grant": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-arguments-with-no-placeholder-are-appended": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -1007,6 +1179,18 @@
       "status": "pass"
     },
     "skill-description-listed": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-disallowed-tools-refuses-the-call": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-injected-command-output-reaches-the-request": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-overrides-name-only-hides-the-description": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -1056,6 +1240,10 @@
     },
     "subagent-model-env-sets-the-subagent-model": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "subagent-prompt-cache-ttl-env-asks-for-the-one-hour-cache": {
+      "category": "settings-config",
       "status": "pass"
     },
     "subagent-spawn-depth-one-refuses-nesting": {
@@ -1146,6 +1334,14 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "userpromptexpansion-block-stops-the-command-from-expanding": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "userpromptexpansion-hook-fires-for-a-slash-command": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "userpromptsubmit-adds-context": {
       "category": "hooks",
       "status": "pass"
@@ -1183,5 +1379,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-01"
+  "updated_at": "2026-12-02T00:45:42Z"
 }

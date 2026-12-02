@@ -1,0 +1,46 @@
+{
+  "id": "json-schema-run-without-structured-output-omits-the-field",
+  "category": "headless-output",
+  "title": "A --json-schema run that produces no structured output omits the field",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented: 'If a run ends without valid structured output, for example because Claude declined the request, the response has no structured_output field. Before your script uses structured_output, check that the field is present.' The mock ends the turn with ordinary text instead of answering the schema, so the envelope must carry no structured_output at all -- a CLI that emitted an empty object or a null there would make every consumer's presence check pass on nothing. json-schema-structured-output pins the present arm.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Report the contact address.",
+    "args": [
+      "--json-schema",
+      "{\"type\":\"object\",\"properties\":{\"email\":{\"type\":\"string\"}},\"required\":[\"email\"]}"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "I would rather not answer that.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result"
+    },
+    {
+      "type": "json_path_absent",
+      "path": "$.structured_output"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

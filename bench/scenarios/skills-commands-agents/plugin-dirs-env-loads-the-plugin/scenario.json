@@ -1,0 +1,61 @@
+{
+  "id": "plugin-dirs-env-loads-the-plugin",
+  "category": "skills-commands-agents",
+  "title": "CLAUDE_CODE_PLUGIN_DIRS loads a plugin the way the flag does",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_PLUGIN_DIRS | Plugin directories to load for the session, each loaded the way a --plugin-dir flag loads it. Separate multiple paths with : on Unix ... Give each path as an absolute path or start it with ~, because Claude Code skips relative paths.' plugin-dir-skill-namespaced pins the flag; the variable is how a devcontainer or a CI image ships a plugin to every invocation without owning the command line. The marker is the scenario's own plugin skill body, and the plugin name comes from the manifest rather than the folder, so a CLI that guessed from the path fails too.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plugenv/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchplugenv",
+          "version": "0.0.1",
+          "description": "A local plugin loaded from the environment."
+        }
+      },
+      "{WORKDIR}/plugenv/skills/review/SKILL.md": "---\nname: review\ndescription: PLUGINENV-DESC-2B55 -- review the bench changes.\n---\n\nPLUGINENV-BODY-8D41 is the plugin review brief. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/benchplugenv:review",
+    "env": {
+      "CLAUDE_CODE_PLUGIN_DIRS": "{WORKDIR}/plugenv"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Plugin review ran.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "PLUGINENV-BODY-8D41",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "id": "append-subagent-system-prompt-file-reaches-the-subagent",
+  "category": "memory-instructions",
+  "title": "--append-subagent-system-prompt-file appends a file only to subagent prompts",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented: '--append-subagent-system-prompt-file | Load text from a file and append it to subagent system prompts. An alternative to --append-subagent-system-prompt for text too long to pass on the command line.' The flag pair for the main conversation is covered on both arms (append-system-prompt-flag and append-system-prompt-file-flag); the subagent pair had only its inline arm. The marker is the scenario's own file content and must land in the nested loop's system blocks and nowhere in the main conversation's request.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-subfile.md": "---\nname: bench-subfile\ndescription: A subagent that receives an appended system prompt from a file.\nbackground: false\n---\n\nYou are the bench subagent. Reply with one line and stop.\n",
+      "subagent-rules.txt": "Subagent rule marker: BENCH-SUBFILE-7E51.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench subfile agent.",
+    "args": [
+      "--append-subagent-system-prompt-file",
+      "{WORKDIR}/subagent-rules.txt"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_subfile_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-subfile",
+              "description": "Run the bench subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SUBFILE-REPLY-4C08",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SUBFILE-7E51",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-SUBFILE-7E51",
+      "where": "system",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

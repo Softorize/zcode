@@ -1,0 +1,36 @@
+{
+  "id": "no-proxy-keeps-the-run-off-a-dead-http-proxy",
+  "category": "settings-config",
+  "title": "NO_PROXY exempts the API host from a proxy that would refuse the connection",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'HTTP_PROXY | HTTP proxy server for network connections' and 'NO_PROXY | List of domains and IPs to which requests will be directly issued, bypassing proxy'. The proxy named here is a port nothing listens on, so the run can only succeed if NO_PROXY took the API host out of the proxy's hands -- which is exactly the configuration a corporate network needs for an internal gateway or a loopback LLM endpoint sitting behind a proxied internet. The sibling http-proxy-env-is-honoured-for-the-api-host is the other half: the same dead proxy with no exemption has to stop the run, so neither scenario passes for a CLI that ignores both variables.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "HTTP_PROXY": "http://127.0.0.1:9",
+      "HTTPS_PROXY": "http://127.0.0.1:9",
+      "NO_PROXY": "127.0.0.1,localhost"
+    }
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Reached the endpoint directly.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 50}
+  ]
+}

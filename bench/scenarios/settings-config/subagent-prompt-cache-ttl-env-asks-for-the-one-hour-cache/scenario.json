@@ -1,0 +1,77 @@
+{
+  "id": "subagent-prompt-cache-ttl-env-asks-for-the-one-hour-cache",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL puts the one-hour lifetime on the subagent's request only",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL | Set 5m or 1h ... to choose the prompt cache TTL for requests outside the main conversation, such as subagents, workflows, and background work.' The paired assertions read the two requests separately, which is the whole point of the variable: it must not change the main conversation's lifetime, where the higher cache-write price would apply to every turn. prompt-cache-ttl-env-asks-for-the-one-hour-cache covers the main-conversation variable.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-subfile.md": "---\nname: bench-subfile\ndescription: A subagent that receives an appended system prompt from a file.\nbackground: false\n---\n\nYou are the bench subagent. Reply with one line and stop.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench subfile agent.",
+    "env": {
+      "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL": "1h"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_subfile_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-subfile",
+              "description": "Run the bench subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SUBFILE-REPLY-4C08",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_cache_ttl",
+      "where": "system",
+      "equals": "1h",
+      "request_index": 1
+    },
+    {
+      "type": "request_cache_ttl",
+      "where": "system",
+      "absent": true,
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

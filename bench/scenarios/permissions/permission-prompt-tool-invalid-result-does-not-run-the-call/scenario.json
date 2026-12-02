@@ -1,0 +1,99 @@
+{
+  "id": "permission-prompt-tool-invalid-result-does-not-run-the-call",
+  "category": "permissions",
+  "title": "An unreadable --permission-prompt-tool answer does not run the call",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented: 'The tool you passed to --permission-prompt-tool returned an answer Claude Code couldn't read, so the tool call waiting on it didn't run, even if the answer allowed the call', and the fix list names the cause this scenario reproduces -- 'Return no structuredContent, which your MCP SDK may add on its own.' The fixture's answer says allow and carries structuredContent beside the text block, so the only safe outcome is a refusal: this is the fail-closed direction, and a CLI that parsed the answer loosely would write the file. The assertion is on the outcome, not on the error text.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../../mcp/.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_EXTRA_TOOLS": "approve",
+                "BENCH_MCP_APPROVE_RESULT": "invalid"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes/out.txt.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json",
+      "--permission-prompt-tool",
+      "mcp__bench__approve"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ppt_invalid_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/notes/out.txt",
+              "content": "BENCH-PPT-ALLOW-4C2E\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The call did not run.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "notes/out.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_ppt_invalid_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

@@ -84,7 +84,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 271 / 271 = 100%** (zcode 0.12.79, reference `claude` 2.1.333).
+**Current score: 342 / 344 = 99%** (zcode 0.12.83, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -165,6 +165,124 @@ went from 253 to 271 ids and nothing was removed). The round also added
 one bug that
 only a real model could surface: every OpenAI-shaped provider dropped the
 project instruction stack from the second turn of a conversation onward.
+
+A fourth completeness pass then added 24 more scenarios, all of which the
+reference passes and 14 of which failed on zcode, taking the suite to 295 and
+the score to 281/295. They cluster in seven places:
+
+- **Answering permission prompts from a hook.** `PermissionRequest` is the only
+  thing that can approve a call in an unattended run, and its `updatedInput`
+  can rewrite the call instead of refusing it. zcode fired neither arm.
+- **`--restricted` as a lockdown, not just a tool filter.** It has to refuse
+  `bypassPermissions` outright and ignore a user-scope allow rule while still
+  honouring one from `--settings`.
+- **Bash tool environment and limits.** `BASH_MAX_TIMEOUT_MS` as the ceiling
+  over a timeout the model asked for, `BASH_DEFAULT_TIMEOUT_MS` as the default
+  when it asks for none, `CLAUDE_ENV_FILE` sourced before *each* command,
+  `CLAUDE_CODE_SHELL_PREFIX` wrapping each command as one shell-quoted
+  argument, `CLAUDE_CODE_SESSION_ID` exported into the subprocess, and
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`.
+- **Operator knobs on the wire.** `DISABLE_PROMPT_CACHING` and
+  `DISABLE_INTERLEAVED_THINKING`.
+- **System prompt and memory composition.** The
+  `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` line, both halves of the
+  append-system-prompt flag pair,
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`,
+  `CLAUDE_CODE_SKIP_PROMPT_HISTORY`, and an invalid `--json-schema` refused
+  before the prompt runs.
+- **Setup hooks and the Stop block cap**, and the **workspace boundary as a
+  setting** rather than a mode — the two groups zcode already passed.
+
+Round 5 of the parity loop closed all 14 across six lanes and added a 296th
+scenario (`restricted-mode-does-not-run-a-user-hook`, which pins that the hook
+engine — which reads `settings.json` directly, bypassing the gate every other
+reader goes through — honours a scope `--restricted` switched off), taking the
+score to **296/296 = 100%**. The ratchet went from 274 to 296 ids and nothing
+was removed; 8 of the 22 added were scenarios zcode already passed but that no
+pass had locked in yet. Two findings outlived their lane: `bypassPermissions`
+was silently dropped for every compound or piped Bash command, because the
+per-segment evaluator pinned the approval mode to the literal `"manual"` — so
+`a && b` was denied while the byte-identical `bash -c 'a && b'` ran; and a turn
+could end on a tool call the model had typed out as message text, exiting 0 with
+raw `<tool_call>` markup as its answer. See the 0.12.80 section of
+`CHANGELOG.md`.
+
+A fifth completeness pass then added 24 more scenarios, all of which the
+reference passes and 14 of which failed on zcode, taking the suite to 320 and
+the score to 306/320. They cluster in six places:
+
+- **The settings.json bridge.** `promptCacheTtl`, `modelOverrides` and
+  `fallbackModel` were parsed and dropped, so a fleet standardised from
+  settings silently got the defaults — and the one-hour prompt cache needs a
+  `ttl` field on every breakpoint plus a beta header, not one of the three.
+- **Documented environment variables with no reader at all.**
+  `CLAUDE_CODE_RESTRICTED`, `CLAUDE_CODE_DEBUG_LOGS_DIR`,
+  `CLAUDE_CODE_PROJECT_DIR_NAME`, `CLAUDE_CODE_PROMPT_CACHE_TTL` and
+  `MAX_STRUCTURED_OUTPUT_RETRIES`, plus `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
+  for every outbound HTTP path.
+- **MCP `tools/list` `_meta` annotations.** `anthropic/maxResultSizeChars` and
+  `anthropic/requiresUserInteraction` were parsed nowhere, so a tool that
+  declares it must be asked about ran under a matching allow rule.
+- **Answering permission prompts over MCP.** All four documented
+  `--permission-prompt-tool` answer shapes, including the `updatedInput`
+  rewrite and the unreadable answer that must fail closed.
+- **The `CLAUDECODE` subprocess marker**, exported on exactly one of the six
+  documented spawn paths.
+- **The headless structured-output contract**, where zcode's own answer
+  channel was being asked for a permission nobody was there to grant.
+
+Round 6 of the parity loop closed all 14 across six lanes, taking the score to
+**320/320 = 100%**. The ratchet went from 296 to 320 ids and nothing was
+removed; 10 of the 24 newly locked in were scenarios zcode already passed but
+that no pass had pinned yet. Three findings outlived their lane: curl reads
+`http_proxy` in lower case only, so the uppercase spelling the docs give was
+dropped for every `http://` URL whatever the egress policy said; a new
+session's transcript never reached its per-project `projects/<name>/`
+directory, because `store.active_cwd` was set only on the `--resume` /
+`--continue` paths; and the structured-output budget counted retries on top of
+a first try rather than attempts, so every `--json-schema` run paid for one
+more round of tokens than was asked for. See the 0.12.81 section of
+`CHANGELOG.md`.
+
+A sixth completeness pass then added 24 more scenarios, all of which the
+reference passes and 10 of which failed on zcode, taking the suite to 344 and
+the score to 334/344. They cluster in five places:
+
+- **Hook events on the paths nothing watched.** `UserPromptExpansion` — the one
+  event that sees a command the *user* typed, which `PreToolUse` structurally
+  never does — had no call site at all, so neither its audit arm nor its
+  `decision: block` arm worked; `CwdChanged` never found a project hook after a
+  `cd`; and a hook's `additionalContext` was forwarded whole instead of being
+  capped at 10,000 characters.
+- **Skill frontmatter and settings meant to take capability away.**
+  `disallowed-tools` in a skill's frontmatter did not refuse the call, and a
+  `name-only` `skillOverrides` entry still shipped the skill's description.
+- **Unattended-run lockdown.** `permissions.denyInsteadOfPrompting` had no
+  reader, so the key an operator sets for a scheduled job left a
+  `--permission-prompt-tool` host in charge anyway.
+- **Fleet-wide environment arms of flags that already work.**
+  `CLAUDE_CODE_PLUGIN_DIRS` loaded no plugin and
+  `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` put no `ttl` on a subagent request.
+- **The concurrent subagent limit.** `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=1`
+  still let a second parallel `Agent` spawn through.
+
+Round 7 of the parity loop closed 8 of those 10 across six lanes, taking the
+score to **342/344 = 99%**. The ratchet went from 334 to 342 ids and nothing was
+removed. The two still open are the skill-frontmatter pair
+(`skill-disallowed-tools-refuses-the-call`,
+`skill-overrides-name-only-hides-the-description`), whose lane did not land in
+this round. Two findings outlived their lanes. The Linux shell sandbox mounted
+the read-only host root *over* its own fresh `/dev`, so every `>/dev/null`
+failed with `EACCES` and — because `.` is a POSIX special built-in whose failure
+aborts a non-interactive shell regardless of `|| true` — every `Bash` call on
+Linux died before running; that is why the Ubuntu leg of this job had been red
+while macOS was green, and it also means a mount-order contract now has an
+argv-order test that runs on every OS rather than skipping wherever `bwrap` is
+absent. And `--restricted`, documented as the evaluation-harness lockdown, was a
+tool filter: a project `.mcp.json` server was spawned under
+`--restricted --print`, and `bypassPermissions` was refused only at startup
+while four in-session routes still switched into it. See the 0.12.82 section of
+`CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,

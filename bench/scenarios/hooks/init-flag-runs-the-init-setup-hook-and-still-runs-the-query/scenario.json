@@ -1,0 +1,94 @@
+{
+  "id": "init-flag-runs-the-init-setup-hook-and-still-runs-the-query",
+  "category": "hooks",
+  "title": "-p --init runs the init Setup hooks and then runs the prompt",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented: '--init | Run Setup hooks with the init matcher before the session (print mode only)', against '--init-only | Run Setup and SessionStart hooks, then exit without starting a conversation'. setup-hook-fires-with-init-only pins the exiting form and setup-hook-maintenance-matcher-is-selected-by-the-flag the other matcher; the difference this scenario pins is that --init does not exit -- the init hook runs and the turn still happens, which is what a script that needs a prepared workspace before its one prompt relies on. The maintenance hook is configured as well, so a CLI that fires every Setup hook whatever the flag fails.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "Setup": [
+          {
+            "matcher": "init",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/init-hook.sh"
+              }
+            ]
+          },
+          {
+            "matcher": "maintenance",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/maint-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "init-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/init.log\"\nexit 0\n"
+      },
+      "maint-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/maint.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--init"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Initialised.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "init.log",
+      "contains": "Setup"
+    },
+    {
+      "type": "file_contains",
+      "path": "init.log",
+      "value": "init"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "maint.log"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Initialised."
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -8,6 +8,16 @@ pub const Decision = struct {
     approved: bool,
     state: types.ApprovalState,
     reason: []const u8,
+    /// True only when `evaluate` actually invoked `prompt_cb` for THIS call.
+    ///
+    /// The approval STATE cannot answer that question: `yolo_mode` and
+    /// `auto_approve_high` both report `.user_approved` with nobody asked, and
+    /// a mode-driven allow reports `.auto_approved`. Callers that read
+    /// something off the authorizer after an approval -- the `updatedInput`
+    /// rewrite a `--permission-prompt-tool` or stream-json host attaches to
+    /// its verdict -- need the narrower fact, or they read a verdict that was
+    /// issued for a different call.
+    prompted: bool = false,
 };
 
 /// True for the file-mutation tools that `acceptEdits` mode auto-approves.
@@ -52,6 +62,49 @@ pub fn isPathSafetyTool(name: []const u8) bool {
         if (std.mem.eql(u8, name, t)) return true;
     }
     return false;
+}
+
+/// True for the synthetic tool that is not a tool at all: zcode's own
+/// answer-delivery channel for a `--json-schema` run.
+///
+/// `StructuredOutput` carries the model's FINAL ANSWER as its arguments. Its
+/// handler validates that payload against the active response schema and
+/// returns either the canonical JSON or the validator's corrective message
+/// (`tools/tool_dispatch.handleStructuredOutput`); it touches no file, runs no
+/// command and reaches no network. There is nothing for a user to grant, and
+/// no permission mode, rule or prompt should stand between the model and the
+/// answer channel the run REQUIRES it to use.
+///
+/// Gating it was a self-inflicted deadlock. The call matched no rule, so the
+/// generic tail asked `decide` for a verdict, `decide` answered `.ask`, and an
+/// unattended `--print` run has nobody to ask -- so `evaluate` refused with
+/// "permission mode requires interactive approval". The documented corrective
+/// loop lives on that same dispatch path, so the model was never told what the
+/// validator rejected; it re-sent the identical call; and the run ended with
+/// zcode's own answer tool listed in the envelope's `permission_denials`.
+///
+/// Both spellings the dispatch table answers to, so this agrees with
+/// `tools/tool_dispatch.zig`'s name table rather than drifting from it.
+///
+/// Deliberately NOT a blanket bypass: the justification is "there is nobody to
+/// prompt", so the exemption skips the INTERACTIVE prompt and nothing else.
+/// `agent_tools.executeToolCall` consults it below every operator control, and
+/// each of these still decides the call: the enterprise policy's
+/// `blocked_tools`, an active agent's `disallowedTools`,
+/// `--allowedTools`/`--disallowedTools`/`--tools`, `--restricted` removal, the
+/// sandbox and path-safety floors, a `PreToolUse` hook's deny, the permission
+/// mode's veto, a settings.json `permissions.deny`/`allow`/`ask` rule, and a
+/// `PermissionRequest` hook / `--permission-prompt-tool`. So an operator who
+/// switched the tool off, or who answers for unattended runs programmatically,
+/// still does.
+///
+/// What it skips is the gate's generic tail: `evaluate` and the terminal prompt
+/// it would reach for. Keep it there -- hoisting it above the rule gate makes a
+/// `deny` rule and the permission-prompt tool silently stop biting, since the
+/// rule gate's `.refused` arm is a `deny` entry's only enforcement point.
+pub fn isAnswerChannelTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "StructuredOutput") or
+        std.mem.eql(u8, name, "structured_output");
 }
 
 /// The offending path plus the reason, when the path-safety floor trips.
@@ -112,6 +165,56 @@ pub fn pathSafetyVerdicts(
     return out[0..n];
 }
 
+/// Does this call reach the point where somebody has to answer for it?
+///
+/// True exactly when `evaluate`, given the same mode/tier/flags, would consult
+/// the approver callback -- and therefore also exactly when it would refuse for
+/// want of one in an unattended run. False when the mode has already decided
+/// (bypassPermissions allows, plan mode denies an edit, yolo approves, an
+/// unknown mode fails closed): nothing is pending, so nobody is being asked.
+///
+/// This is the predicate the `PermissionRequest` hook fires on. That event is
+/// documented as firing "when a tool call needs a permission decision", and the
+/// headless contract that depends on it -- "Anything that would prompt is
+/// denied unless a PermissionRequest hook allows it" -- is about this branch
+/// specifically. Without the predicate the gate would have to either fire the
+/// event on every call no rule matched (including the LOW-tier reads the mode
+/// silently auto-approves) or re-derive the branch structure and drift from it.
+///
+/// `interactive` is deliberately NOT a parameter: whether a prompt can be
+/// *answered* is a different question from whether one is *pending*, and the
+/// unattended run where no answer is possible is the case that most needs the
+/// hook to fire.
+pub fn needsApproverDecision(
+    approval_mode: []const u8,
+    tier: types.RiskTier,
+    is_edit: bool,
+    auto_approve_high: bool,
+    yolo_mode: bool,
+) bool {
+    if (tier == .BLOCKED) return false;
+    if (yolo_mode) return false;
+
+    if (permission_decision.isDecidableModeName(approval_mode)) {
+        const mode = permission_decision.modeFromString(approval_mode);
+        if (permission_decision.decide(mode, null, tier, is_edit, false) != .ask) return false;
+        return !(auto_approve_high and tier == .HIGH);
+    }
+    if (std.mem.eql(u8, approval_mode, "strict")) {
+        if (tier == .LOW) return false;
+        return !(auto_approve_high and tier == .HIGH);
+    }
+    if (std.mem.eql(u8, approval_mode, "manual")) {
+        return !auto_approve_high;
+    }
+    if (std.mem.eql(u8, approval_mode, "tiered-auto")) {
+        if (tier == .LOW or tier == .MEDIUM) return false;
+        return !(auto_approve_high and tier == .HIGH);
+    }
+    // Unknown mode: `evaluate` denies without consulting anybody.
+    return false;
+}
+
 pub fn evaluate(
     approval_mode: []const u8,
     tier: types.RiskTier,
@@ -156,9 +259,9 @@ pub fn evaluate(
                 const msg = tool_description orelse "Approve action?";
                 const response = try prompt_cb.?(prompt_ctx.?, msg);
                 return switch (response) {
-                    .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user" },
-                    .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session" },
-                    .deny => .{ .approved = false, .state = .denied, .reason = "denied by user" },
+                    .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user", .prompted = true },
+                    .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session", .prompted = true },
+                    .deny => .{ .approved = false, .state = .denied, .reason = "denied by user", .prompted = true },
                 };
             },
         }
@@ -180,9 +283,9 @@ pub fn evaluate(
         const msg = tool_description orelse "Approve strict-mode action?";
         const response = try prompt_cb.?(prompt_ctx.?, msg);
         return switch (response) {
-            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user" },
-            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session" },
-            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user" },
+            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user", .prompted = true },
+            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session", .prompted = true },
+            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user", .prompted = true },
         };
     }
 
@@ -196,9 +299,9 @@ pub fn evaluate(
         const msg = tool_description orelse "Approve tool invocation?";
         const response = try prompt_cb.?(prompt_ctx.?, msg);
         return switch (response) {
-            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user" },
-            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session" },
-            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user" },
+            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user", .prompted = true },
+            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session", .prompted = true },
+            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user", .prompted = true },
         };
     }
 
@@ -218,9 +321,9 @@ pub fn evaluate(
         const msg = tool_description orelse "Approve high-risk action?";
         const response = try prompt_cb.?(prompt_ctx.?, msg);
         return switch (response) {
-            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user" },
-            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session" },
-            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user" },
+            .approve => .{ .approved = true, .state = .user_approved, .reason = "approved by user", .prompted = true },
+            .approve_always => .{ .approved = true, .state = .session_approved, .reason = "approved always for session", .prompted = true },
+            .deny => .{ .approved = false, .state = .denied, .reason = "denied by user", .prompted = true },
         };
     }
 
@@ -354,6 +457,28 @@ test "reference mode dontAsk denies high without rules" {
     try testing.expect(low.approved);
 }
 
+test "the answer channel is recognised under both dispatch spellings and nothing else" {
+    // The predicate the tool gate exempts from the approval decision. It must
+    // cover both names `tools/tool_dispatch.zig`'s table answers to -- the gate
+    // sees whichever one the model emitted -- and it must stay that narrow: a
+    // name that merely LOOKS related is an ordinary tool, and widening this
+    // would hand an unattended run a silent auto-approval it never asked for.
+    try testing.expect(isAnswerChannelTool("StructuredOutput"));
+    try testing.expect(isAnswerChannelTool("structured_output"));
+
+    try testing.expect(!isAnswerChannelTool("StructuredOutputWrite"));
+    try testing.expect(!isAnswerChannelTool("structured_output_write"));
+    try testing.expect(!isAnswerChannelTool("Structured"));
+    try testing.expect(!isAnswerChannelTool("Write"));
+    try testing.expect(!isAnswerChannelTool("Bash"));
+    try testing.expect(!isAnswerChannelTool(""));
+
+    // And it is a DIFFERENT question from the two path-shaped predicates, so
+    // exempting it cannot drag the path-safety floor along with it.
+    try testing.expect(!isEditTool("StructuredOutput"));
+    try testing.expect(!isPathSafetyTool("StructuredOutput"));
+}
+
 test "the `default` baseline mode is evaluated, never treated as an unknown mode" {
     // Regression: `config_parse.applyHeadlessManualDefault` installs the
     // string "default" for a flagless `--print` run, and
@@ -387,4 +512,63 @@ test "the `default` baseline mode is evaluated, never treated as an unknown mode
     const bogus = try evaluate("no-such-mode", .LOW, false, false, false, false, null, null, null);
     try testing.expect(!bogus.approved);
     try testing.expectEqualStrings("unknown approval mode", bogus.reason);
+}
+
+// Exhaustive cross-product check that `needsApproverDecision` agrees with
+// `evaluate` on every combination the gate can hand either of them.
+//
+// The predicate necessarily restates `evaluate`'s branch structure, and a
+// hand-written sample of cases would let the two drift apart silently -- a
+// drift whose symptom is a `PermissionRequest` hook that stops firing on
+// exactly the calls it exists to rescue. So the agreement is asserted
+// directly: run `evaluate` with a recording approver and compare whether it
+// was consulted against what the predicate said.
+test "needsApproverDecision agrees with evaluate on every mode/tier/flag combination" {
+    const Recorder = struct {
+        called: bool = false,
+        fn cb(ctx: *anyopaque, _: []const u8) anyerror!types.ApprovalResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.called = true;
+            return .approve;
+        }
+    };
+
+    const modes = [_][]const u8{
+        "default",      "manual",            "acceptEdits", "accept-edits",
+        "plan",         "bypassPermissions", "bypass",      "dontAsk",
+        "dont-ask",     "auto",              "strict",      "tiered-auto",
+        "no-such-mode",
+    };
+    const tiers = [_]types.RiskTier{ .LOW, .MEDIUM, .HIGH, .BLOCKED };
+
+    for (modes) |mode| {
+        for (tiers) |tier| {
+            for ([_]bool{ false, true }) |is_edit| {
+                for ([_]bool{ false, true }) |auto_high| {
+                    for ([_]bool{ false, true }) |yolo| {
+                        var rec: Recorder = .{};
+                        _ = try evaluate(
+                            mode,
+                            tier,
+                            is_edit,
+                            true, // interactive, so the callback is reachable
+                            auto_high,
+                            yolo,
+                            @ptrCast(&rec),
+                            Recorder.cb,
+                            "desc",
+                        );
+                        const predicted = needsApproverDecision(mode, tier, is_edit, auto_high, yolo);
+                        if (predicted != rec.called) {
+                            std.debug.print(
+                                "mismatch: mode={s} tier={t} is_edit={} auto_high={} yolo={} predicted={} consulted={}\n",
+                                .{ mode, tier, is_edit, auto_high, yolo, predicted, rec.called },
+                            );
+                            return error.PredicateDisagreesWithEvaluate;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

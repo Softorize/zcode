@@ -1,0 +1,51 @@
+{
+  "id": "append-subagent-system-prompt-flag-and-file-cannot-be-combined",
+  "category": "memory-instructions",
+  "title": "The two subagent append flags together are refused before the run starts",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented: '--append-subagent-system-prompt-file ... The two flags can't be combined.' The main-conversation pair is the opposite rule -- append-system-prompt-flag-and-file-both-apply pins that those two DO combine -- so a CLI that treats the two pairs alike is wrong on one of them. Only the exit status and the absence of traffic are asserted, never the wording.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "subagent-rules.txt": "Subagent rule marker: BENCH-SUBFILE-7E51.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "This prompt must never be sent.",
+    "args": [
+      "--append-subagent-system-prompt",
+      "Inline subagent rule.",
+      "--append-subagent-system-prompt-file",
+      "{WORKDIR}/subagent-rules.txt"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "This turn must never be consumed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "stdout_not_contains",
+      "value": "This turn must never be consumed."
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

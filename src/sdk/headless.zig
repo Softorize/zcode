@@ -585,6 +585,11 @@ pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
         },
         .aborted => .{ .subtype = .error_during_execution, .stop_reason = "abort" },
         .api_error => .{ .subtype = .error_during_execution, .stop_reason = "error" },
+        // The model ended its turn on a tool call it wrote as message text,
+        // so nothing ran and there is no answer. Mapped to an error for the
+        // same reason `.aborted` is: a `--print` caller that reads exit 0 and
+        // the final text would be handed raw tool-call markup as its result.
+        .output_contract_violation => .{ .subtype = .error_during_execution, .stop_reason = "error" },
     };
 }
 
@@ -1002,6 +1007,9 @@ const PromptToolGate = struct {
             .ctx = @ptrCast(&self.approver),
             .prompt = structured_io.RelayApprover.promptCb,
             .setPending = structured_io.RelayApprover.setPendingCb,
+            // The named authorizer may approve a call with a rewritten input;
+            // this is how the tool gate collects it.
+            .updatedInput = structured_io.RelayApprover.updatedInputCb,
         };
     }
 };
@@ -1169,15 +1177,51 @@ fn runTurn(
     // behaviour across both front ends.
     var tools_grant = AgentRuntime.AllowedToolsGrant{};
     defer runtime.revokeTurnAllowedTools(&tools_grant);
+
+    // UserPromptExpansion: "When a user-typed command expands into a prompt,
+    // before it reaches Claude. Can block the expansion." It fires only on a
+    // command that actually resolved, so a prompt that merely starts with a
+    // slash never reports an expansion that did not happen -- and it fires
+    // BEFORE the tool grant below, because `allowed-tools` is part of what the
+    // expansion buys and a blocked expansion must buy nothing.
+    var expansion_blocked: ?[]u8 = null;
+    defer if (expansion_blocked) |r| allocator.free(r);
     const effective_prompt: []const u8 = switch (expansion) {
         .expanded => |e| blk: {
+            const inv = slash_expansion.parse(prompt);
+            const hook_outcome = runtime.fireUserPromptExpansionHook(
+                "slash_command",
+                if (inv) |i| i.name else e.name,
+                if (inv) |i| i.args else "",
+                prompt,
+            );
+            if (hook_outcome.blocked) {
+                expansion_blocked = hook_outcome.reason orelse
+                    try allocator.dupe(u8, "Command expansion blocked by a UserPromptExpansion hook.");
+                break :blk prompt;
+            }
+            if (hook_outcome.reason) |r| allocator.free(r);
             tools_grant = runtime.grantTurnAllowedTools(e.allowed_tools);
             break :blk e.prompt;
         },
         else => prompt,
     };
 
-    var result = try runtime.handlePromptDetailedWithReporter(effective_prompt, reporter);
+    // A blocked expansion ends the turn without a single model request: the
+    // whole point of `decision: "block"` is that the command body never
+    // reaches Claude, so synthesizing the turn result here (rather than
+    // sending anything) is what makes the block real. This mirrors the
+    // UserPromptSubmit block inside `AgentRuntime.handlePrompt*`, down to the
+    // default `.completed` terminal reason -- a hook refusing a command is a
+    // normal outcome, not a run failure.
+    var result = if (expansion_blocked) |reason| agent_runtime.TurnResult{
+        .final_text = try allocator.dupe(u8, reason),
+        .tool_traces = try allocator.alloc(agent_runtime.ToolTrace, 0),
+        .rounds = 0,
+        .compaction_applied = false,
+        .strict_violation = false,
+        .preprocessor_summary = try allocator.dupe(u8, ""),
+    } else try runtime.handlePromptDetailedWithReporter(effective_prompt, reporter);
     defer result.deinit(allocator);
 
     // headless-sdk-07/missed-182: map the completed tool traces BEFORE
@@ -1655,9 +1699,19 @@ pub fn runOutput(
     // `--permission-prompt-tool`, if any, for this turn. `gate` lives in this
     // frame so the approver's borrowed `&gate.dispatcher` stays valid for the
     // whole turn.
+    //
+    // bench-r7: not when this session has no approval surface. A prompt tool
+    // is a permission HOST, and `permissions.denyInsteadOfPrompting`
+    // documents that Claude Code "doesn't ask your `canUseTool` callback or
+    // `--permission-prompt-tool`" -- so the authorizer is never built, not
+    // merely never reached. `agent_tools.effectiveApproval` refuses it a
+    // second time (it is the gate every transport shares); this site is the
+    // one that keeps the MCP round trip from existing at all.
     var gate: PromptToolGate = undefined;
     var relay: ?agent_runtime.ApprovalHandler = null;
-    if (rc.caps.permission_prompt_tool) |tool_name| {
+    const prompt_tool: ?[]const u8 =
+        if (rc.cfg.noApprovalSurface()) null else rc.caps.permission_prompt_tool;
+    if (prompt_tool) |tool_name| {
         gate = PromptToolGate.init(rc, tool_name);
         gate.arm();
         relay = gate.handler();
@@ -2051,20 +2105,32 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // stamped by setPendingCb at the runtime's single dispatch call
             // site) and, via `dispatchCanUseTool`, block-reads the host's
             // control_response.
-            runtime.sdk_relay = .{
-                .ctx = @ptrCast(&self.relay_approver.?),
-                .prompt = structured_io.RelayApprover.promptCb,
-                .setPending = structured_io.RelayApprover.setPendingCb,
-            };
-            // cli-headless-03: a named `--permission-prompt-tool` overrides
-            // the host relay for this session -- the operator pointed at a
-            // specific authorizer, so that tool decides every call (and a
-            // tool that cannot be reached denies).
-            if (self.rc.caps.permission_prompt_tool) |tool_name| {
-                self.prompt_tool_gate = PromptToolGate.init(self.rc, tool_name);
-                self.prompt_tool_gate.arm();
-                self.prompt_tool_gate_armed = true;
-                runtime.sdk_relay = self.prompt_tool_gate.handler();
+            // bench-r7: both halves of the documented sentence "Claude Code
+            // doesn't ask your `canUseTool` callback or
+            // `--permission-prompt-tool`" are these next two blocks, so a
+            // session with no approval surface
+            // (`permissions.denyInsteadOfPrompting`, or `--permission-prompts
+            // none`) installs neither and leaves `sdk_relay` null: the host
+            // never sees a `can_use_tool` request to answer, and the turn
+            // keeps going on a recorded denial instead of a reply nobody is
+            // there to send.
+            if (!self.rc.cfg.noApprovalSurface()) {
+                runtime.sdk_relay = .{
+                    .ctx = @ptrCast(&self.relay_approver.?),
+                    .prompt = structured_io.RelayApprover.promptCb,
+                    .setPending = structured_io.RelayApprover.setPendingCb,
+                    .updatedInput = structured_io.RelayApprover.updatedInputCb,
+                };
+                // cli-headless-03: a named `--permission-prompt-tool`
+                // overrides the host relay for this session -- the operator
+                // pointed at a specific authorizer, so that tool decides
+                // every call (and a tool that cannot be reached denies).
+                if (self.rc.caps.permission_prompt_tool) |tool_name| {
+                    self.prompt_tool_gate = PromptToolGate.init(self.rc, tool_name);
+                    self.prompt_tool_gate.arm();
+                    self.prompt_tool_gate_armed = true;
+                    runtime.sdk_relay = self.prompt_tool_gate.handler();
+                }
             }
             self.runtime = runtime;
             return runtime;
@@ -2086,7 +2152,9 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
 
             const decision = try self.awaitDecision(req_id);
             return switch (decision) {
-                .approve, .approve_always => .allow,
+                // The host's `control_response` carries a yes/no only, so a
+                // host-relay approval never rewrites the input.
+                .approve, .approve_always => structured_io.RelayDecision.allow_unchanged,
                 .deny => .deny,
             };
         }

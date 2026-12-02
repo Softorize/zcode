@@ -1,0 +1,67 @@
+{
+  "id": "userpromptexpansion-block-stops-the-command-from-expanding",
+  "category": "hooks",
+  "title": "A UserPromptExpansion block decision keeps the command body out of the request",
+  "doc_url": "https://code.claude.com/docs/en/hooks#userpromptexpansion",
+  "notes": "Documented: 'UserPromptExpansion hooks can block the expansion or add context ... decision | \"block\" prevents the command from expanding'. The docs give blocking /deploy unless an approval file is present as the use. The marker is the scenario's own string in the command file, and its sibling userpromptexpansion-hook-fires-for-a-slash-command proves the same marker DOES arrive when the hook stays silent, so the pair pins the block rather than a command that never loaded. CALIBRATION: a blocked expansion ends the run before any model request, so the proof is that the mock saw no traffic at all; the exit status is left unasserted because the docs do not name one for a hook-blocked command.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "UserPromptExpansion": [
+          {
+            "matcher": "bench-blocked",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh",
+                "timeout": 30
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "{WORKDIR}/.claude/commands/bench-blocked.md": "---\ndescription: A command the hook refuses to expand\n---\n\nBLOCKED-BODY-D19F must never reach the model.\n",
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/blocked.log\"\nprintf '{\"decision\":\"block\",\"reason\":\"bench: this command is not approved\"}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-blocked"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Nothing to do.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "hook_fired",
+      "path": "blocked.log",
+      "contains": "UserPromptExpansion"
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "equals": 0
+    },
+    {
+      "type": "stdout_not_contains",
+      "value": "BLOCKED-BODY-D19F"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

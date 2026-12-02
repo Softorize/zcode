@@ -1627,10 +1627,15 @@ test "maybeCompact falls back when summarizer returns null" {
 // exact path (agent_runtime.SummarizerCtx.call -> compaction.llmCompact).
 const StubAdapter = struct {
     scripted: []const u8,
+    /// What the last request put in `model` and `model_overrides`, so a test
+    /// can ask the same question the provider's body writer asks.
+    seen_model: []const u8 = "",
+    seen_overrides: []const types.ModelOverride = &.{},
 
     fn vtableSend(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) anyerror!types.ModelResponse {
         const self: *StubAdapter = @ptrCast(@alignCast(ctx));
-        _ = request;
+        self.seen_model = request.model;
+        self.seen_overrides = request.model_overrides;
         const text = try allocator.dupe(u8, self.scripted);
         return .{
             .raw = text,
@@ -1706,6 +1711,43 @@ test "maybeCompact round-trips a provider adapter summary through llmCompact" {
     try testing.expect(std.mem.startsWith(u8, result.conversation_summary, "Summary:"));
     try testing.expect(std.mem.indexOf(u8, result.conversation_summary, "keep main.zig stable") != null);
     try testing.expect(std.mem.indexOf(u8, result.conversation_summary, "draft") == null);
+}
+
+test "an auto-compaction request is billed to the mapped inference profile" {
+    const allocator = testing.allocator;
+    const model_overrides = @import("model_overrides.zig");
+
+    // Auto-compaction's LLM summarizer is on by default and, with no
+    // ZCODE_SMALL_FAST_MODEL and no preprocessor model,
+    // `small_fast_model.fromConfig` routes it to the ACTIVE model -- exactly
+    // the id a `modelOverrides` map is keyed on. `llmCompact` builds its own
+    // `ModelRequest` and calls `adapter.send`, bypassing the one funnel that
+    // threads `cfg.model_overrides` onto a request, so without the installed
+    // map this request reached the provider with the unmapped id while the
+    // turn's own request carried the profile ARN.
+    const fleet = [_]types.ModelOverride{
+        .{ .model_id = "claude-sonnet-4-5-20250929", .provider_model_id = "arn:fleet:sonnet" },
+    };
+    model_overrides.configureRuntimeMap(&fleet);
+    defer model_overrides.resetRuntimeMapForTesting();
+
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "keep src/main.zig stable", .timestamp = 0 },
+        .{ .role = .assistant, .content = "noted", .timestamp = 0 },
+    };
+
+    var stub = StubAdapter{ .scripted = "<summary>Primary Request: keep main.zig stable</summary>" };
+    var adapter = stub.adapter();
+    const summary = llmCompact(allocator, &adapter, history[0..], "claude-sonnet-4-5-20250929", "");
+    defer if (summary) |s| allocator.free(s);
+    try testing.expect(summary != null);
+
+    // `model_overrides.apply` on the request's own map and model is precisely
+    // what `providers/anthropic.wireModelId` computes for the `model` field.
+    try testing.expectEqualStrings(
+        "arn:fleet:sonnet",
+        model_overrides.apply(stub.seen_overrides, stub.seen_model),
+    );
 }
 
 test "formatCompactSummary strips analysis, unwraps summary, collapses newlines" {

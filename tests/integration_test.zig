@@ -909,6 +909,74 @@ test "--max-turns still reports error_max_turns when the cap is what stopped the
     try testing.expect(result.exit_code != 0);
 }
 
+test "a turn that ends on a typed-out tool call exits non-zero, not 0 with markup" {
+    // The output contract, end to end through the real binary. A model that
+    // writes its tool call into the MESSAGE BODY leaves the structured
+    // tool-call channel empty, so every extractor reports "no tool calls" and
+    // the loop reads that as a finished answer: live-seen on a local GLM
+    // model, which ended a turn on raw `<tool_call>Monitor<arg_key>...` and
+    // exited 0 with nothing executed. Exit 0 is the one signal an automated
+    // caller trusts, so this is the worst shape the failure could take.
+    //
+    // `intent_reprompt_enabled = false` is the discriminating configuration:
+    // with the nudge loop off there is no recovery round at all, so only the
+    // end-of-turn contract stands between the markup and a successful-looking
+    // run. An operator who turned the nudge off must still not be told the
+    // work was done.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io(), "workspace");
+    try tmp.dir.createDirPath(rt.io(), ".zcode");
+    try tmp.dir.writeFile(rt.io(), .{
+        .sub_path = ".zcode/config.toml",
+        .data = "intent_reprompt_enabled = false\n",
+    });
+    const home_dir = try realPathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(home_dir);
+    const workspace_dir = try realPathAlloc(testing.allocator, tmp.dir, "workspace");
+    defer testing.allocator.free(workspace_dir);
+
+    // The verbatim shape of the live stall, reaching for a `Monitor` tool
+    // zcode does not have, with `tool_calls` empty exactly as the provider
+    // handed it over.
+    const responses = [_][]const u8{
+        "{\"assistant\":\"I'll wait for the background task to exit using Monitor." ++
+            "<tool_call>Monitor<arg_key>command</arg_key><arg_value>wait</arg_value></tool_call>\"," ++
+            "\"tool_calls\":[],\"control\":{\"continue\":false}}",
+    };
+    const scripted = try scriptResponsesJson(testing.allocator, responses[0..]);
+    defer testing.allocator.free(scripted);
+
+    const result = try runZcodeWithEnvAtPath(testing.allocator, &.{
+        "--provider", "mock",
+        "--model",    "mock-agent",
+        "--print",    "--output-format",
+        "json",       "run the build in the background and wait for it",
+    }, &.{
+        .{ .key = "HOME", .value = home_dir },
+        .{ .key = "ZCODE_MOCK_RESPONSES", .value = scripted },
+    }, workspace_dir);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    var parsed = try parseJsonOutput(testing.allocator, result.stdout);
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    // The run is reported as a failure, and the process says so.
+    try testing.expectEqualStrings("error_during_execution", try objectString(obj, "subtype"));
+    try testing.expect(obj.get("is_error").?.bool);
+    try testing.expect(result.exit_code != 0);
+
+    // And the "answer" is a diagnostic, not the markup -- which also names
+    // the tool the model was reaching for, the one clue a user needs here.
+    const answer = try objectString(obj, "result");
+    try testing.expect(std.mem.indexOf(u8, answer, "<tool_call>") == null);
+    try testing.expect(std.mem.indexOf(u8, answer, "<arg_key>") == null);
+    try testing.expect(std.mem.indexOf(u8, answer, "Monitor") != null);
+}
+
 test "prompt inspect summary reports skipped preprocessor and omits packets" {
     const result = try runZcode(testing.allocator, &.{ "prompt", "inspect", "--json", "--summary", "fix", "tests" });
     defer testing.allocator.free(result.stdout);

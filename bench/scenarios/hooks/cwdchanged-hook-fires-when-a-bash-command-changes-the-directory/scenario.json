@@ -1,0 +1,114 @@
+{
+  "id": "cwdchanged-hook-fires-when-a-bash-command-changes-the-directory",
+  "category": "hooks",
+  "title": "A cd in the main conversation fires CwdChanged with both directories",
+  "doc_url": "https://code.claude.com/docs/en/hooks#cwdchanged",
+  "notes": "Documented: 'CwdChanged | Runs when a shell command in the main conversation changes the working directory, for example when Claude executes a cd command', and its input carries old_cwd and new_cwd. bash-cwd-carries-over pins that the directory change itself persists; nothing covered the event a direnv-style setup hangs on. The assertions read the documented field names and the scenario's own directory name out of the payload the hook copied, so nothing model-facing is pinned.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "files": {
+      "sub-bench-dir/anchor.txt": "anchor\n",
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/cwd.log\"\nexit 0\n"
+      }
+    },
+    "hooks": {
+      "CwdChanged": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/hook.sh",
+              "timeout": 30
+            }
+          ],
+          "matcher": "*"
+        }
+      ]
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Move into sub-bench-dir."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cwdhook_1",
+            "name": "Bash",
+            "input": {
+              "command": "cd {WORKDIR}/sub-bench-dir",
+              "description": "Move into sub-bench-dir"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cwdhook_2",
+            "name": "Bash",
+            "input": {
+              "command": "sleep 2",
+              "description": "Wait a moment"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Moved.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "cwd.log",
+      "contains": "CwdChanged"
+    },
+    {
+      "type": "file_contains",
+      "path": "cwd.log",
+      "value": "new_cwd"
+    },
+    {
+      "type": "file_contains",
+      "path": "cwd.log",
+      "value": "sub-bench-dir"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

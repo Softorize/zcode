@@ -367,6 +367,24 @@ pub const CliOptions = struct {
     /// produces an error so a misconfigured pipeline doesn't
     /// silently run with no override.
     _owned_append_system_prompt: ?[]u8 = null,
+    /// The `--append-system-prompt` text on its own, before the file half is
+    /// merged in. Borrowed from argv.
+    ///
+    /// The two halves are tracked separately because they COMBINE rather than
+    /// override: "you can also pass a flag together with its own file form,
+    /// such as `--append-system-prompt` with `--append-system-prompt-file`,
+    /// and Claude Code uses both" (cli-reference, system-prompt flags). Both
+    /// arms used to write `append_system_prompt` directly, so whichever flag
+    /// came last silently erased the other -- and since the file arm is
+    /// written below the inline arm in the parse loop, in practice the file
+    /// always won and the inline text never reached a request.
+    /// `mergeAppendSystemPrompt` recomputes the single field downstream reads
+    /// from these two, so order of appearance does not matter and a repeated
+    /// flag is last-wins within its own half.
+    _append_system_prompt_inline: ?[]const u8 = null,
+    /// The `--append-system-prompt-file` contents on their own, owned. See
+    /// `_append_system_prompt_inline`.
+    _owned_append_system_prompt_file: ?[]u8 = null,
     /// CLI-supplied `--append-subagent-system-prompt`: "Append custom text to
     /// the end of every subagent's system prompt, nested subagents included,
     /// apart from a forked subagent, which reuses the conversation's own
@@ -587,9 +605,14 @@ pub const CliOptions = struct {
     /// can gate that tool's registration on it; zcode's pre-existing
     /// "Brief" tool (file-attach-as-context) is unrelated and unaffected.
     brief: bool = false,
-    /// `--restricted`: restricted mode for evaluation harnesses -- removes
+    /// `--restricted`: restricted mode for evaluation harnesses. Removes
     /// WebFetch and the built-in tools that run commands or code from the
-    /// advertised tool set. See `Config.restricted`.
+    /// advertised tool set, loads only managed settings and `--settings`,
+    /// refuses `bypassPermissions`, and loads nothing that executes code from
+    /// the workspace. `Config.restricted` carries the same decision for
+    /// consumers that hold a `Config`, and `core/restricted_mode.zig` is the
+    /// module-level contract for the whole lockdown (it also latches this flag
+    /// process-wide for the gates that hold neither struct).
     restricted: bool = false,
     /// `--dry-run`: for `zcode project purge`, list what would be deleted
     /// without deleting anything.
@@ -646,6 +669,11 @@ pub const CliOptions = struct {
             self._owned_append_system_prompt = null;
             self.append_system_prompt = null;
         }
+        if (self._owned_append_system_prompt_file) |owned| {
+            allocator.free(owned);
+            self._owned_append_system_prompt_file = null;
+        }
+        self._append_system_prompt_inline = null;
         if (self._owned_append_subagent_system_prompt) |owned| {
             allocator.free(owned);
             self._owned_append_subagent_system_prompt = null;
@@ -891,6 +919,62 @@ pub fn mergePipedStdinIntoPrompt(allocator: std.mem.Allocator, opts: *CliOptions
     return merged;
 }
 
+/// Recompute `append_system_prompt` from its inline and file halves.
+///
+/// `--append-system-prompt` and `--append-system-prompt-file` COMBINE:
+/// "With Claude Code v2.1.283 or later, you can also pass a flag together
+/// with its own file form, such as `--append-system-prompt` with
+/// `--append-system-prompt-file`, and Claude Code uses both" (cli-reference,
+/// system-prompt flags).
+///
+/// The documented order is the part that is easy to get backwards, so it is
+/// the reason this is a function and not two assignments: "Claude receives
+/// the default system prompt followed by the contents of `style.md`, a blank
+/// line, and then `Always reply in French`. The file's contents come first
+/// even if you pass `--append-system-prompt` before
+/// `--append-system-prompt-file`." So the FILE half always leads, the inline
+/// half always trails, and argv order has no say in it.
+///
+/// Called after either half changes rather than once at the end of the parse
+/// loop, so the single field downstream reads (`append_system_prompt`, which
+/// `core/config_parse.zig` folds into `cfg.append_system_prompt`) is correct
+/// at every point, and a repeated flag is last-wins within its own half
+/// without disturbing the other.
+///
+/// The join right-trims line endings off the file half before adding the
+/// blank line, so the separator is exactly one blank line whether or not the
+/// file ended with a newline. A half that is absent is not represented at
+/// all -- with only one flag present the value is that flag's text verbatim,
+/// which is what the single-flag cases have always produced.
+fn mergeAppendSystemPrompt(allocator: std.mem.Allocator, options: *CliOptions) !void {
+    if (options._owned_append_system_prompt) |old| {
+        allocator.free(old);
+        options._owned_append_system_prompt = null;
+    }
+    const file_half = options._owned_append_system_prompt_file;
+    const inline_half = options._append_system_prompt_inline;
+
+    if (file_half == null) {
+        // Borrowed from argv, exactly as the inline-only path always was.
+        options.append_system_prompt = inline_half;
+        return;
+    }
+    if (inline_half == null) {
+        // Copied rather than aliased onto `_owned_append_system_prompt_file`
+        // so there is one ownership rule: `append_system_prompt` either
+        // borrows argv or points at `_owned_append_system_prompt`.
+        const only_file = try allocator.dupe(u8, file_half.?);
+        options._owned_append_system_prompt = only_file;
+        options.append_system_prompt = only_file;
+        return;
+    }
+
+    const head = std.mem.trimEnd(u8, file_half.?, "\r\n");
+    const merged = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ head, inline_half.? });
+    options._owned_append_system_prompt = merged;
+    options.append_system_prompt = merged;
+}
+
 pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions {
     // cli-flags-25: `claude -v` (with NO other arguments) prints the
     // version and exits; zcode keeps `-v` bound to --verbose everywhere
@@ -1019,6 +1103,31 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                     options.json_schema = bytes;
                 } else {
                     options.json_schema = raw;
+                }
+                // The schema is compiled HERE, at the flag's own seam, and a
+                // bad one ends the process before anything else happens.
+                //
+                // Documented (errors page): an invalid schema means `claude`
+                // "exits with code 1 instead of running the prompt". Until
+                // this check existed the value was only ever used to validate
+                // the MODEL's output, so a typo was discovered five
+                // structured-output retries into a paid run and surfaced as
+                // `error_max_structured_output_retries` -- the right exit code
+                // for the wrong reason, after six requests that could not
+                // possibly have succeeded. Validating at parse time costs
+                // nothing and is the only place that runs before every mode's
+                // first request.
+                //
+                // `core/json_schema_validate.zig` owns the three documented
+                // messages and prints them; this returns the distinct error
+                // tag so `main.zig` can exit 1 (the documented code for this
+                // failure) without adding a generic second line.
+                const schema_check = @import("../core/json_schema_validate.zig");
+                var schema_outcome = try schema_check.validate(allocator, options.json_schema.?);
+                defer schema_outcome.deinit(allocator);
+                if (schema_outcome != .ok) {
+                    schema_check.report(schema_outcome);
+                    return error.InvalidJsonSchema;
                 }
                 options.headless = true;
             } else if (std.mem.eql(u8, arg, "--fork-session")) {
@@ -1273,7 +1382,8 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                     );
                     return error.FlagValueTooLarge;
                 }
-                options.append_system_prompt = raw;
+                options._append_system_prompt_inline = raw;
+                try mergeAppendSystemPrompt(allocator, &options);
             } else if (std.mem.eql(u8, arg, "--append-system-prompt-file") or std.mem.startsWith(u8, arg, "--append-system-prompt-file=")) {
                 const path = try parseFlagValue(argv, &i, arg, "--append-system-prompt-file");
                 // Read the file now so downstream code only sees a
@@ -1314,8 +1424,9 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                     // generic "flag value is out of range" line.
                     return error.FlagFileUnreadable;
                 };
-                options._owned_append_system_prompt = bytes;
-                options.append_system_prompt = bytes;
+                if (options._owned_append_system_prompt_file) |old| allocator.free(old);
+                options._owned_append_system_prompt_file = bytes;
+                try mergeAppendSystemPrompt(allocator, &options);
             } else if (std.mem.eql(u8, arg, "--append-subagent-system-prompt") or std.mem.startsWith(u8, arg, "--append-subagent-system-prompt=")) {
                 const raw = try parseFlagValue(argv, &i, arg, "--append-subagent-system-prompt");
                 // Same 64 KiB inline cap and the same reasoning as
@@ -3113,6 +3224,7 @@ pub fn printUsage(writer: anytype) !void {
         \\      --disallowedTools, --disallowed-tools <tools...>  Comma/repeatable deny-list of tool names
         \\      --tools <tools...>          Restrict the available tool set; "" disables all, "default" is unrestricted
         \\      --restricted                Restricted mode for evaluation harnesses: removes WebFetch and the built-in tools that run commands or code (name one in --tools to keep it)
+        \\                                  Also a lockdown: loads only managed settings and --settings, refuses bypassPermissions, and loads no workspace hooks, .mcp.json, plugins, commands, subagents or skills
         \\      --mcp-config <json-or-path> Load MCP servers from a JSON file or inline JSON string (repeatable)
         \\      --strict-mcp-config         Only use --mcp-config servers, ignoring .mcp.json/managed config
         \\      --plugin-dir <path>         Load a plugin from a directory for this session only (repeatable)
@@ -3386,6 +3498,180 @@ test "parse --append-system-prompt-file reads file contents" {
     defer opts.deinit(allocator);
 
     try testing.expectEqualStrings("Follow Elizabeth style guide.\n", opts.append_system_prompt.?);
+}
+
+test "bench-r5 append-system-prompt: the flag and its file form combine, file half first, in either argv order" {
+    // Documented (cli-reference, system-prompt flags): "you can also pass a
+    // flag together with its own file form, such as `--append-system-prompt`
+    // with `--append-system-prompt-file`, and Claude Code uses both" --
+    // followed by the order, which is the part that was wrong rather than
+    // merely missing: "Claude receives the default system prompt followed by
+    // the contents of `style.md`, a blank line, and then `Always reply in
+    // French`. The file's contents come first even if you pass
+    // `--append-system-prompt` before `--append-system-prompt-file`."
+    //
+    // Both arms used to assign `append_system_prompt` directly, and the file
+    // arm sits below the inline arm in the parse loop, so the file half
+    // always won and the inline text reached no request at all.
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "style.md", .data = "Cite file paths.\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer allocator.free(cwd);
+    const file_path = try std.fs.path.join(allocator, &.{ cwd, "style.md" });
+    defer allocator.free(file_path);
+
+    // Inline first on the command line...
+    {
+        const argv = [_][]const u8{
+            "--append-system-prompt",      "Answer in one line.",
+            "--append-system-prompt-file", file_path,
+            "run",                         "summarize",
+        };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings("Cite file paths.\n\nAnswer in one line.", opts.append_system_prompt.?);
+    }
+
+    // ...and file first. Same result: argv order has no say in it.
+    {
+        const argv = [_][]const u8{
+            "--append-system-prompt-file", file_path,
+            "--append-system-prompt",      "Answer in one line.",
+            "run",                         "summarize",
+        };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings("Cite file paths.\n\nAnswer in one line.", opts.append_system_prompt.?);
+    }
+}
+
+test "bench-r5 append-system-prompt: a repeated flag is last-wins within its own half" {
+    // The merge recomputes from two halves, so repeating one flag must not
+    // disturb the other -- the failure mode a single shared field had.
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "first.md", .data = "FIRST FILE" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "second.md", .data = "SECOND FILE" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer allocator.free(cwd);
+    const first = try std.fs.path.join(allocator, &.{ cwd, "first.md" });
+    defer allocator.free(first);
+    const second = try std.fs.path.join(allocator, &.{ cwd, "second.md" });
+    defer allocator.free(second);
+
+    const argv = [_][]const u8{
+        "--append-system-prompt-file", first,
+        "--append-system-prompt",      "inline one",
+        "--append-system-prompt-file", second,
+        "--append-system-prompt",      "inline two",
+        "run",                         "x",
+    };
+    var opts = try parse(allocator, argv[0..]);
+    defer opts.deinit(allocator);
+    try testing.expectEqualStrings("SECOND FILE\n\ninline two", opts.append_system_prompt.?);
+}
+
+test "bench-r5 append-system-prompt: the separator is one blank line whether or not the file ends in a newline" {
+    // "the contents of `style.md`, a blank line, and then ..." is one blank
+    // line, so a file that already ends with a newline must not produce two.
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "nonl.md", .data = "no trailing newline" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "manynl.md", .data = "many trailing newlines\n\n\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer allocator.free(cwd);
+
+    for ([_][]const u8{ "nonl.md", "manynl.md" }) |name| {
+        const path = try std.fs.path.join(allocator, &.{ cwd, name });
+        defer allocator.free(path);
+        const argv = [_][]const u8{
+            "--append-system-prompt-file", path,
+            "--append-system-prompt",      "tail",
+            "run",                         "x",
+        };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        const merged = opts.append_system_prompt.?;
+        try testing.expect(std.mem.endsWith(u8, merged, "\n\ntail"));
+        try testing.expect(std.mem.indexOf(u8, merged, "\n\n\n") == null);
+    }
+}
+
+test "bench-r5 json-schema: an invalid schema is refused at parse time, before any request" {
+    // Documented (errors page): an invalid `--json-schema` means `claude`
+    // "exits with code 1 instead of running the prompt". The parse seam is
+    // the only place that runs before every mode's first request, so the
+    // check lives there and the distinct error tag is what lets `main.zig`
+    // exit 1 rather than the 2 it uses for ordinary usage errors.
+    const allocator = testing.allocator;
+    {
+        const argv = [_][]const u8{ "--json-schema", "{\"type\":\"not-a-real-type\"}", "run", "x" };
+        try testing.expectError(error.InvalidJsonSchema, parse(allocator, argv[0..]));
+    }
+    {
+        const argv = [_][]const u8{ "--json-schema", "{\"type\":", "run", "x" };
+        try testing.expectError(error.InvalidJsonSchema, parse(allocator, argv[0..]));
+    }
+    {
+        const argv = [_][]const u8{ "--json-schema", "[]", "run", "x" };
+        try testing.expectError(error.InvalidJsonSchema, parse(allocator, argv[0..]));
+    }
+    // The `@file` form is validated the same way, and the bytes it read are
+    // released on the failure path -- `parse`'s `errdefer options.deinit`
+    // covers `_owned_json_schema`, and `testing.allocator` is what proves it.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "bad.json", .data = "{\"type\":\"nope\"}" });
+        const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(cwd);
+        const at_path = try std.fmt.allocPrint(allocator, "@{s}/bad.json", .{cwd});
+        defer allocator.free(at_path);
+
+        const argv = [_][]const u8{ "--json-schema", at_path, "run", "x" };
+        try testing.expectError(error.InvalidJsonSchema, parse(allocator, argv[0..]));
+    }
+    // A file half read by an EARLIER flag is released too, which is the arm
+    // that pins `_owned_append_system_prompt_file` into `deinit`: that field
+    // is new, and a flag which fails after it is filled is exactly how it
+    // would leak.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = "rules.md", .data = "some rules\n" });
+        const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(cwd);
+        const rules = try std.fs.path.join(allocator, &.{ cwd, "rules.md" });
+        defer allocator.free(rules);
+
+        const argv = [_][]const u8{
+            "--append-system-prompt-file", rules,
+            "--append-system-prompt",      "inline too",
+            "--json-schema",               "{\"type\":\"nope\"}",
+            "run",                         "x",
+        };
+        try testing.expectError(error.InvalidJsonSchema, parse(allocator, argv[0..]));
+    }
+    // ...and a valid one still parses, including through the `@file` form's
+    // sibling path (covered separately) -- this is the no-false-positive arm.
+    {
+        const argv = [_][]const u8{
+            "--json-schema",
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"format\":\"email\"}},\"required\":[\"a\"]}",
+            "run",
+            "x",
+        };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.json_schema != null);
+    }
 }
 
 test "parse --append-system-prompt-file on missing file errors" {

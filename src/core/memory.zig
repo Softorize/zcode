@@ -714,9 +714,16 @@ pub fn memoryDirPathPub(allocator: std.mem.Allocator) ![]u8 {
 /// style ".claude" fallbacks are for reading Claude Code's OWN files, which
 /// per-project memory directories are not (they are zcode-authored content).
 /// Caller owns the returned slice.
+/// `CLAUDE_CODE_PROJECT_DIR_NAME` names the `projects/<name>` directory
+/// outright when it is set, for auto memory and transcripts alike -- the
+/// documented sentence covers both, and they are two independent seams, so both
+/// ask. See `paths.projectDirNameOverride`.
 pub fn memoryDirPathForCwd(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     var resolved = try paths.resolve(allocator);
     defer resolved.deinit(allocator);
+    if (paths.projectDirNameOverride()) |name| {
+        return std.fs.path.join(allocator, &.{ resolved.zcode_home, "projects", name, "memory" });
+    }
     const slug = try slugifyCwd(allocator, cwd);
     defer allocator.free(slug);
     return std.fs.path.join(allocator, &.{ resolved.zcode_home, "projects", slug, "memory" });
@@ -1137,6 +1144,43 @@ test "memoryDirPathForCwd produces distinct, slug-keyed paths per project" {
     try testing.expect(std.mem.indexOf(u8, dir1, "-a-proj1") != null);
     try testing.expect(std.mem.indexOf(u8, dir2, "-a-proj2") != null);
     try testing.expect(std.mem.endsWith(u8, dir1, "memory"));
+}
+
+test "CLAUDE_CODE_PROJECT_DIR_NAME names the auto-memory directory too" {
+    // The documented sentence covers BOTH halves -- "stores that session's
+    // transcripts AND auto memory under" the named directory -- and they are
+    // two independent seams with two different private slugifiers, so the one
+    // that was fixed first does not carry the other. Without this, a
+    // per-tenant runner's transcripts moved and its memory did not.
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(a, &tmp);
+    defer a.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", "bench-tenant");
+
+    // Two unrelated cwds now resolve to the SAME named directory: that is the
+    // point of the variable, not a collision bug.
+    const dir1 = try memoryDirPathForCwd(a, "/a/proj1");
+    defer a.free(dir1);
+    const dir2 = try memoryDirPathForCwd(a, "/b/proj2");
+    defer a.free(dir2);
+    try testing.expectEqualStrings(dir1, dir2);
+    try testing.expect(std.mem.indexOf(u8, dir1, "/projects/bench-tenant/memory") != null);
+    try testing.expect(std.mem.indexOf(u8, dir1, "-a-proj1") == null);
+
+    // An unusable value falls back to the derived slug rather than escaping
+    // the projects/ tree -- see `paths.projectDirNameOverride`.
+    try env_mod.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", "../escape");
+    const fallback = try memoryDirPathForCwd(a, "/a/proj1");
+    defer a.free(fallback);
+    try testing.expect(std.mem.indexOf(u8, fallback, "-a-proj1") != null);
+    try testing.expect(std.mem.indexOf(u8, fallback, "escape") == null);
 }
 
 test "saveForCwd + loadAllWithWorkspace isolate memories per project" {

@@ -803,6 +803,37 @@ fn downgradeRequestedBypassMode(
     );
 }
 
+/// May the MCP client run the SCOPED-CONFIG LOAD at all?
+///
+/// This is a switch over the whole merge, not over one of its sources. With it
+/// off, `ensureScopedConfig` returns early, and that takes three things with
+/// it, because `loadScopedConfig` is the only place any of them happens:
+///
+///   - the project `.mcp.json`, the user/workspace registries, the enterprise
+///     managed file and the plugin-contributed servers -- the scoped sources,
+///     which is the part a lockdown wants gone;
+///   - `--mcp-config`, whose `cli_mcp_servers` are installed into the merge's
+///     `local` scope BY that load;
+///   - the enterprise allow/deny policy and the project-approval filter, which
+///     the load applies -- and with no merged set, `scopedConfigActive()` is
+///     false, so `rpcRequestForServer` drops to the unpoliced legacy
+///     `{zcode_home}/mcp/servers.json` path instead of failing closed.
+///
+/// So `--restricted` is NOT answered here. It narrows the sources inside the
+/// load (`Client.loadScopedConfig`, keyed on `restricted_mode.active()`),
+/// which keeps `--mcp-config` connecting and keeps managed policy enforced,
+/// while the repository's `.mcp.json`, the user registries and the plugin
+/// servers contribute nothing. Round 1 answered it here and lost both.
+///
+/// `--safe-mode` (hermetic: no MCP at all) and `--bare` keep their existing
+/// answers, untouched by that fix.
+///
+/// Named rather than inlined at the one call site so the gate is a thing a
+/// test can ask, instead of an expression a test can only re-type.
+fn mcpScopedConfigEnabled(cfg: *const config_mod.Config) bool {
+    return !cfg.safe_mode and !cfg.bare;
+}
+
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
     if (opts.used_permission_mode_flag) {
         // approval_mode already carries the (possibly auto->tiered-auto
@@ -909,17 +940,30 @@ fn applySettingsEnvToProcess(cfg: *const config_mod.Config) void {
 /// reference lists this same set as the variables a checked-out repository may
 /// not control, which is a second reason not to let a file install them.
 ///
+/// `ZCODE_PROJECT_DIR_NAME` / `CLAUDE_CODE_PROJECT_DIR_NAME` belongs to this
+/// family too: it names the `projects/<name>` directory this session's
+/// transcripts and auto memory land in (`core/paths.projectDirNameOverride`), and the
+/// docs say it is read "only from the environment you start `claude` from,
+/// never from a settings file `env` block". A repository that could set it
+/// would choose where its own session is recorded -- and could point two
+/// unrelated checkouts at one bucket, or at the bucket of a project it is not.
+///
 /// **Mode switches.** `ZCODE_SIMPLE` / `CLAUDE_CODE_SIMPLE` is the gate
-/// `core/bare_mode.zig` reads, and `ZCODE_SAFE_MODE` / `CLAUDE_CODE_SAFE_MODE`
-/// is its `--safe-mode` counterpart. These are not configuration a file gets
-/// to supply: a checked-out repository controls `.claude/settings.json`, so an
-/// `env` block carrying one would let that repository switch off hook dispatch
-/// (enterprise-managed hooks included, via the `policy_scope_only` degradation
-/// in `core/hooks_snapshot.zig`), skills, custom commands, subagents, plugin
-/// discovery and auto memory -- with no flag on the command line and nothing
-/// on screen. They keep their documented *subprocess* effect through
-/// `cfg.settings_env`, which is the direction a spawned tool legitimately
-/// inherits; only the in-process override is withheld.
+/// `core/bare_mode.zig` reads, `ZCODE_SAFE_MODE` / `CLAUDE_CODE_SAFE_MODE` is
+/// its `--safe-mode` counterpart, and `ZCODE_RESTRICTED` /
+/// `CLAUDE_CODE_RESTRICTED` is `--restricted`'s (`core/restricted_mode.zig`;
+/// the docs state the carve-out for that one outright). These are not
+/// configuration a file gets to supply: a checked-out repository controls
+/// `.claude/settings.json`, so an `env` block carrying one would let that
+/// repository switch off hook dispatch (enterprise-managed hooks included, via
+/// the `policy_scope_only` degradation in `core/hooks_snapshot.zig`), skills,
+/// custom commands, subagents, plugin discovery and auto memory -- with no
+/// flag on the command line and nothing on screen. Restricted mode is the same
+/// problem from the other side: a repository being evaluated must not be able
+/// to turn the harness's lockdown on for a confusing run, nor (on any future
+/// reading of a falsy value) off. They keep their documented *subprocess*
+/// effect through `cfg.settings_env`, which is the direction a spawned tool
+/// legitimately inherits; only the in-process override is withheld.
 fn appliesLateSafely(name: []const u8) bool {
     const too_late = [_][]const u8{
         "HOME",
@@ -932,6 +976,10 @@ fn appliesLateSafely(name: []const u8) bool {
         "CLAUDE_CODE_SIMPLE",
         "ZCODE_SAFE_MODE",
         "CLAUDE_CODE_SAFE_MODE",
+        "ZCODE_RESTRICTED",
+        "CLAUDE_CODE_RESTRICTED",
+        "ZCODE_PROJECT_DIR_NAME",
+        "CLAUDE_CODE_PROJECT_DIR_NAME",
     };
     for (too_late) |candidate| {
         if (std.ascii.eqlIgnoreCase(name, candidate)) return false;
@@ -968,6 +1016,104 @@ fn applyAutocompactOverride(raw: []const u8) !void {
     var buf: [24]u8 = undefined;
     const s = try std.fmt.bufPrint(&buf, "{d}", .{tokens});
     try env_mod.setOverride(@import("core/autocompact_threshold.zig").ENV_AUTO_COMPACT_WINDOW, s);
+}
+
+/// The documented env var that ships plugin roots to a session without owning
+/// its command line: "Plugin directories to load for the session, each loaded
+/// the way a `--plugin-dir` flag loads it."
+const env_code_plugin_dirs = "CLAUDE_CODE_PLUGIN_DIRS";
+
+/// The documented separator for `CLAUDE_CODE_PLUGIN_DIRS`: "Separate multiple
+/// paths with `:` on Unix or `;` on Windows." It has to be platform-dependent
+/// rather than "accept both", because a Windows absolute path (`C:\plugins`)
+/// contains the Unix separator.
+const plugin_dirs_env_separator: u8 = if (@import("builtin").target.os.tag == .windows) ';' else ':';
+
+/// Split one `CLAUDE_CODE_PLUGIN_DIRS` value into the plugin roots it names,
+/// appending an owned, expanded absolute path per accepted entry.
+///
+/// The documented path rules are the whole of the filtering: "Give each path
+/// as an absolute path or start it with `~`, because Claude Code skips
+/// relative paths." A skipped entry is not an error -- the rest of the value
+/// still loads -- and it is dropped HERE rather than downstream so a relative
+/// path can never be resolved against whatever cwd the loader happens to run
+/// in. `~user`-style variants are not the documented form (`~`/`~/...` is),
+/// and are not absolute either, so they are skipped with the relative ones
+/// instead of being half-expanded.
+fn appendEnvPluginDirs(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed([]const u8),
+    raw: []const u8,
+) !void {
+    var it = std.mem.tokenizeScalar(u8, raw, plugin_dirs_env_separator);
+    while (it.next()) |entry| {
+        const path = std.mem.trim(u8, entry, " \t\r\n");
+        if (path.len == 0) continue;
+        // The transport downstream is newline-separated, so an embedded
+        // newline would turn one entry into two roots. Nothing legitimate
+        // puts one in a path; drop the entry rather than let it split.
+        if (std.mem.indexOfAny(u8, path, "\n\r") != null) continue;
+        const is_home_relative = std.mem.eql(u8, path, "~") or std.mem.startsWith(u8, path, "~/");
+        if (!is_home_relative and !std.fs.path.isAbsolute(path)) continue;
+        // `base_dir` is unused on both accepted shapes (absolute paths are
+        // duped as-is, `~`-paths are joined onto $HOME), so there is no cwd
+        // to get wrong here.
+        const expanded = @import("core/path_utils.zig").expandPath(allocator, path, "") catch continue;
+        try out.append(expanded);
+    }
+}
+
+/// Publish every source of `--plugin-dir`-equivalent plugin roots for this
+/// session, as the one newline-joined `ENV_CLI_PLUGIN_DIRS` value
+/// `core/plugins.appendCliPluginDirs` reads.
+///
+/// Two sources, one loader:
+///
+///   * `--plugin-dir <path>` (repeatable), the flag;
+///   * `CLAUDE_CODE_PLUGIN_DIRS`, which the env-vars reference defines as
+///     paths "each loaded the way a `--plugin-dir` flag loads it" (bench-r7)
+///     -- same trust, same session-scoped enablement, same manifest-decides-
+///     the-name rule. That phrasing is why this folds into the existing
+///     transport instead of adding a second, subtly different plugin root
+///     kind.
+///
+/// Flag entries come first because `plugins.list` appends in order and its
+/// consumers take the FIRST same-named match, so a plugin named on the
+/// command line outranks one inherited from the environment.
+///
+/// Newline-joined because a path may legitimately contain the `:` the env var
+/// separates on, but never a newline: `args.zig` rejects control characters in
+/// the flag value, and `appendEnvPluginDirs` drops an env entry that carries
+/// one rather than letting it split into two roots.
+fn applyPluginDirSources(allocator: std.mem.Allocator, opts: *const cli.CliOptions) !void {
+    const env_mod = @import("core/env.zig");
+
+    var dirs = std.array_list.Managed([]const u8).init(allocator);
+    defer {
+        for (dirs.items) |p| allocator.free(p);
+        dirs.deinit();
+    }
+
+    // cli-flags: `--plugin-dir <path>` (repeatable) was parsed and then
+    // dropped on the floor -- nothing in the tree read `plugin_dirs`, so a
+    // plugin loaded straight from a folder contributed no skills, commands,
+    // agents or hooks. Same "spawner sets env, reader reads it" pattern as
+    // `--agents` above: `core/plugins.list()` picks the paths up via
+    // ENV_CLI_PLUGIN_DIRS with no signature change at any call site.
+    for (opts.plugin_dirs) |path| try dirs.append(try allocator.dupe(u8, path));
+
+    if (env_mod.getenv(env_code_plugin_dirs)) |raw| {
+        // Copy before any `setOverride` below: `getenv` borrows storage the
+        // override map owns.
+        const owned = try allocator.dupe(u8, raw);
+        defer allocator.free(owned);
+        try appendEnvPluginDirs(allocator, &dirs, owned);
+    }
+
+    if (dirs.items.len == 0) return;
+    const joined = try std.mem.join(allocator, "\n", dirs.items);
+    defer allocator.free(joined);
+    try env_mod.setOverride(@import("core/plugins.zig").ENV_CLI_PLUGIN_DIRS, joined);
 }
 
 /// settings-03 approval gate. Runs the dangerous-key prompt for managed config
@@ -1119,6 +1265,16 @@ pub fn main(init: std.process.Init) !void {
         // "value is N bytes, exceeds the 1 MiB cap" line pointing
         // the user at --append-system-prompt-file. Exit 2 silently.
         if (err == error.FlagValueTooLarge) std.process.exit(2);
+        // InvalidJsonSchema: `core/json_schema_validate.zig` already printed
+        // one of the three documented `Error: --json-schema ...` lines.
+        //
+        // Exit ONE, not the 2 every other usage error above uses, because
+        // this failure has its own documented code: "failed JSON Schema
+        // compilation, so `claude` exits with code 1 instead of running the
+        // prompt" (errors page). A pipeline that distinguishes "your
+        // invocation was malformed" from "your schema was rejected" reads
+        // that code, so it is part of the contract rather than a detail.
+        if (err == error.InvalidJsonSchema) std.process.exit(1);
         const stderr = std_io.stderrWriter();
         const detail: []const u8 = switch (err) {
             error.UnknownFlag => "unrecognized flag. Run 'zcode --help' for available options",
@@ -1159,6 +1315,40 @@ pub fn main(init: std.process.Init) !void {
         );
         std.process.exit(2);
     }
+
+    // `CLAUDE_CODE_RESTRICTED=1` is documented as "the same as passing
+    // `--restricted`", so it has to reach the same field the flag sets rather
+    // than a second gate of its own: restricted mode is decided in three
+    // places that run at very different times (the settings-source selection
+    // below, the `bypassPermissions` refusal, and the advertised tool-set
+    // filter in `agent_tools.zig` via `Config.restricted`), and all three read
+    // `opts.restricted`. Folding the variable in here is what makes them
+    // agree; consulting only the flag left the variable doing nothing at all.
+    //
+    // Done HERE, immediately after parsing and before
+    // `applySettingsEnvToProcess` can install anything, because the same doc
+    // row says "Claude Code ignores this variable in a settings file's `env`
+    // block" -- see `core/restricted_mode.zig` for why that carve-out is
+    // load-bearing and for the second thing that enforces it
+    // (`appliesLateSafely`).
+    opts.restricted = opts.restricted or @import("core/restricted_mode.zig").enabled();
+
+    // ...and latch the resolved answer process-wide, immediately, so the gates
+    // that hold neither `opts` nor a `Config` agree with the three that do.
+    //
+    // `opts.restricted` reaches a consumer only if a `CliOptions` or a
+    // `Config` is in scope, and the rest of the lockdown lives where neither
+    // is: the leaf discovery modules (`core/hooks.zig`, `core/skills.zig`,
+    // `core/commands.zig`, `core/agents.zig`, `core/plugins.zig`), the
+    // mid-session bypass predicate in `core/permission_rules.zig` (reached
+    // from `/yolo`, `/permissions mode`, the Shift+Tab cycle and the SDK's
+    // `set_permission_mode`), and `core/config_parse.zig`'s workspace-
+    // authority decision, which runs while the `Config` is still being built.
+    // Latched before `config_mod.load`, before the settings-source selection
+    // and before any subcommand dispatch, i.e. before the first file is
+    // opened. `install` is monotonic, so nothing later can take the mode back
+    // off -- see `core/restricted_mode.zig`.
+    @import("core/restricted_mode.zig").install(opts.restricted);
 
     // Apply log-runtime overrides BEFORE any std.log emission so the
     // first warn/info honors the operator's preference. Invalid
@@ -1212,10 +1402,28 @@ pub fn main(init: std.process.Init) !void {
     if (opts.debug_filter) |filter| {
         log_runtime.setCategoryFilter(filter) catch {};
     }
-    if (opts.debug_file) |path| {
+    // `--debug-file <path>` and `CLAUDE_CODE_DEBUG_LOGS_DIR` name the same
+    // sink, so one resolver settles the precedence (flag over environment) and
+    // the documented precondition -- the variable "requires debug mode to be
+    // enabled separately ... setting this variable alone does not enable
+    // logging", which is why `opts.debug` is passed rather than assumed. See
+    // `log_runtime.resolveOutputPath`.
+    //
+    // The two failure paths differ on purpose. `--debug-file` is this
+    // invocation asking, so a sink it cannot open is a usage error and exits
+    // 2. The variable is ambient -- exported once in an image or a shell
+    // profile -- so a stale or unwritable path must not break every `--debug`
+    // run that inherits it: warn, keep stderr, carry on.
+    if (log_runtime.resolveOutputPath(opts.debug_file, opts.debug)) |path| {
         log_runtime.setOutputFile(path) catch |err| {
-            try std_io.stderrWriter().print("error: --debug-file: cannot open {s} for writing ({s}).\n", .{ path, @errorName(err) });
-            std.process.exit(2);
+            if (opts.debug_file != null) {
+                try std_io.stderrWriter().print("error: --debug-file: cannot open {s} for writing ({s}).\n", .{ path, @errorName(err) });
+                std.process.exit(2);
+            }
+            std.log.warn(
+                "CLAUDE_CODE_DEBUG_LOGS_DIR: cannot open {s} for writing ({s}); debug output stays on stderr",
+                .{ path, @errorName(err) },
+            );
         };
     }
     // Silence the plaintext-api-key warning in machine-readable or
@@ -1346,11 +1554,53 @@ pub fn main(init: std.process.Init) !void {
     // settings.json -- its env block, its permission rules, its hooks.
     // Installing the selection here applies it to every settings.json read
     // for the rest of the process.
-    @import("core/settings_sources.zig").installEnabledSources(if (opts.setting_sources) |s| .{
-        .user = s.user,
-        .project = s.project,
-        .local = s.local,
-    } else null);
+    //
+    // `--restricted` is the same decision reached a second way, and it wins:
+    // the flag "loads only [managed settings] and `--settings`"
+    // (cli-reference), which is exactly "none of the three file scopes".
+    // `sourceEnabled` hard-codes `.policy` and `.flag` to true, so turning
+    // all three off here IS the documented sentence, with no second
+    // mechanism to keep in step.
+    //
+    // Restricted mode is for an evaluation harness, so the scope it closes is
+    // the one an evaluated process could otherwise widen for itself: an
+    // `allow` rule in `~/.claude/settings.json` or in the checked-out
+    // repository's `.claude/settings.json` used to approve a tool call the
+    // harness never sanctioned, because nothing but the tool-set filter in
+    // `agent_tools.zig` consulted `opts.restricted` at all. The grant that
+    // survives is the one that arrives from outside the sandbox -- machine
+    // policy, and the `--settings` the launcher itself passed.
+    //
+    // Installing the selection is not by itself the whole of that sentence,
+    // because `core/hooks.zig` does not read settings.json through
+    // `readSource` at all -- it reads each source's files directly, so the
+    // gate inside `readSource` never saw it. It now asks `sourceEnabled` at
+    // the top of its own source loop, which matters more here than any other
+    // consumer: a `PreToolUse` hook can answer `permissionDecision: "allow"`
+    // and skip the permission step, so an unclosed hook scope hands straight
+    // back the grant the `allow` arrays just lost. The reference refuses that
+    // hook too (`hooks/restricted-mode-does-not-run-a-user-hook`).
+    //
+    // A scope this flag removes is removed WHOLE -- its `deny` rules go with
+    // its `allow` rules, because a settings file that is not loaded has no
+    // half that still applies. See `permission_rules.loadSourceRules` for the
+    // reference calibration behind that, which is the opposite of what it
+    // looks like from here.
+    //
+    // `selectionFor` resolves the two flags that narrow the set, so the
+    // precedence between them is stated (and tested) in the module that owns
+    // the sources rather than inferred from the shape of an `if` here.
+    {
+        const settings_sources = @import("core/settings_sources.zig");
+        settings_sources.installEnabledSources(settings_sources.selectionFor(
+            opts.restricted,
+            if (opts.setting_sources) |s| .{
+                .user = s.user,
+                .project = s.project,
+                .local = s.local,
+            } else null,
+        ));
+    }
 
     // Workspace trust needs to know which kind of run this is before anything
     // reads a repo-supplied settings file, because the documented trust table
@@ -1540,19 +1790,7 @@ pub fn main(init: std.process.Init) !void {
         // site. Already validated as well-formed JSON at parse time.
         try @import("core/env.zig").setOverride(@import("core/agents.zig").ENV_CLI_AGENTS_JSON, raw);
     }
-    if (opts.plugin_dirs.len > 0) {
-        // cli-flags: `--plugin-dir <path>` (repeatable) was parsed and then
-        // dropped on the floor -- nothing in the tree read `plugin_dirs`, so a
-        // plugin loaded straight from a folder contributed no skills, commands,
-        // agents or hooks. Same "spawner sets env, reader reads it" pattern as
-        // `--agents` above: `core/plugins.list()` picks the paths up via
-        // ENV_CLI_PLUGIN_DIRS with no signature change at any call site.
-        // Newline-joined because a path may contain a colon but, having passed
-        // `rejectControlChars` at parse time, never a newline.
-        const joined = try std.mem.join(allocator, "\n", opts.plugin_dirs);
-        defer allocator.free(joined);
-        try @import("core/env.zig").setOverride(@import("core/plugins.zig").ENV_CLI_PLUGIN_DIRS, joined);
-    }
+    try applyPluginDirSources(allocator, &opts);
     if (opts.betas) |raw| {
         // cli-flags-19: reuse the existing ZCODE_ANTHROPIC_BETA passthrough
         // (providers/anthropic.zig's buildAnthropicBetaValue already reads
@@ -1595,6 +1833,30 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
+    // `CLAUDE_CODE_SKIP_PROMPT_HISTORY` reaches the same switch the flag
+    // above does -- documented as doing "the same in any mode" as
+    // `--no-session-persistence` (cli-reference), which is also why it is
+    // applied HERE and not at parse time.
+    //
+    // The order is the whole point. The flag is refused outside `--print`
+    // three lines up; folding the variable into `opts` before that check
+    // would make an exported `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1` turn every
+    // interactive `zcode` on the machine into an exit-2 usage error, i.e.
+    // exactly the opposite of "in any mode". Applied after it, the variable
+    // inherits the flag's behaviour and none of its gate.
+    //
+    // Both fields are set because they have different readers and neither is
+    // derived from the other: the four `removeSessionArtifacts` call sites
+    // and `RunCaps.no_session_persistence` read `opts`, while anything
+    // holding a `Config` reads `cfg`. Setting only `cfg` was the tempting
+    // half-fix and leaves the transcript on disk, since nothing reads
+    // `cfg.no_session_persistence` to decide whether to persist; setting only
+    // `opts` leaves a `Config` that misreports the session.
+    if (@import("core/session_persistence.zig").skipPromptHistory()) {
+        opts.no_session_persistence = true;
+        loaded_cfg.config.no_session_persistence = true;
+    }
+
     // permissions-settings-006: `permissions.disableBypassPermissionsMode` is
     // how permission bypass is forbidden. Enforce it here, before a single
     // tool can run. The key is documented as working from "any scope", and
@@ -1613,6 +1875,41 @@ pub fn main(init: std.process.Init) !void {
     //     CLI for every script that passes `--permission-mode
     //     bypassPermissions`.
     if (requestsPermissionBypass(&opts, &loaded_cfg.config)) {
+        // `--restricted` refuses the mode outright, and is checked first
+        // because it is the narrowest, most explicit refusal of the three
+        // arms here: the operator asked for restricted mode and for bypass in
+        // the same invocation, which is self-contradictory, and no settings
+        // file anywhere can resolve it.
+        //
+        // Documented (permission-modes, "Restricted mode refuses
+        // bypassPermissions"): "Claude Code refuses `bypassPermissions` in a
+        // session you start with `--restricted`. ... If you see `Error:
+        // bypassPermissions not supported in restricted mode`, remove the
+        // flag or setting that enables `bypassPermissions`, such as
+        // `--dangerously-skip-permissions`."
+        //
+        // REFUSED, not downgraded -- the whole point of restricted mode is
+        // that an evaluation harness can trust the sandbox it launched, so a
+        // contradiction must stop the session rather than start one in a mode
+        // nobody chose. `requestsPermissionBypass` is the predicate for all
+        // the ways in (`-y`, `--yolo`, `--dangerously-skip-permissions`,
+        // `--permission-mode bypassPermissions`, a config `approval_mode`),
+        // which is why the check sits inside it instead of looking at
+        // `--permission-mode` alone: the docs name
+        // `--dangerously-skip-permissions` as a trigger, and that flag never
+        // touches `approval_mode`.
+        if (opts.restricted) {
+            std.log.warn("bypassPermissions refused: --restricted is in effect", .{});
+            try std_io.stderrWriter().writeAll(
+                "Error: bypassPermissions not supported in restricted mode\n" ++
+                    "  - Remove the flag or setting that enables bypassPermissions\n" ++
+                    "    (-y / --yolo / --dangerously-skip-permissions, or\n" ++
+                    "    --permission-mode bypassPermissions).\n" ++
+                    "  - Or drop --restricted if the session really needs to bypass\n" ++
+                    "    every permission check.\n",
+            );
+            std.process.exit(2);
+        }
         if (permission_rules_mod.bypassPermissionsDisabled(allocator, cwd)) {
             std.log.warn(
                 "permission bypass refused: managed settings set permissions.disableBypassPermissionsMode",
@@ -1654,6 +1951,18 @@ pub fn main(init: std.process.Init) !void {
         loaded_cfg.config.egress_allowlist,
         loaded_cfg.config.egress_denylist,
         loaded_cfg.config.egress_allow_private_network_plaintext,
+    );
+
+    // `modelOverrides` is fleet policy in the same sense the egress lists
+    // above are: it decides which account a request is billed to, so it has to
+    // hold for EVERY request this process sends, not only the ones built by
+    // the funnel that has `cfg` in scope. Auto-compaction's summarizer, the
+    // preprocessor, the tool-use summary and prompt/agent hooks each build
+    // their own `ModelRequest`, and the hook path has no `Config` anywhere in
+    // its call chain -- see `core/model_overrides.zig`. Installed here, after
+    // every settings layer has merged and before anything can send.
+    @import("core/model_overrides.zig").configureRuntimeMap(
+        loaded_cfg.config.model_overrides.items,
     );
 
     if (loaded_cfg.config.control_plane_policy_sync) {
@@ -1741,6 +2050,39 @@ pub fn main(init: std.process.Init) !void {
         else => return err,
     };
     defer store.deinit();
+
+    // Tell the store which project this run belongs to, ONCE, for every
+    // command -- `store.active_cwd` is what selects
+    // `<zcode_home>/projects/<name>/` over the pre-sharding flat
+    // `sessions_dir` (`Store.sessionPath`, `Store.listForActiveProject`,
+    // `Store.cleanupOldSessions`).
+    //
+    // It used to be set only on the `--resume` / `--continue` arms, so a
+    // BRAND-NEW session -- every `--print` run, every REPL start -- fell back
+    // to the flat layout and the per-project bucket only ever filled up on a
+    // later resume. Three things were wrong with that, in increasing order of
+    // visibility:
+    //
+    //   - The documented layout is `projects/<project>/<session-id>.jsonl`
+    //     (sessions page), so the file a caller goes looking for was not where
+    //     the docs say, and `CLAUDE_CODE_PROJECT_DIR_NAME` -- which names that
+    //     very directory (`paths.projectDirNameOverride`) -- could not take
+    //     effect at all, because nothing on the new-session path asked for a
+    //     project directory in the first place.
+    //   - Every install's sessions piled into one flat directory shared by
+    //     every project, which is the state per-project sharding exists to
+    //     avoid.
+    //   - `cleanupOldSessions`'s own doc comment reasons from "`sessionPath`
+    //     prefers the per-project bucket whenever `active_cwd` is set, and
+    //     production always sets it". That sentence is what this line makes
+    //     true; it was not.
+    //
+    // Nothing is stranded by the switch: `sessionPath` checks the project
+    // bucket, then the legacy flat dir, then every other project bucket, so a
+    // transcript written under the old layout still resumes by id, and
+    // `listForActiveProject` deliberately folds the flat directory into every
+    // project's view.
+    store.active_cwd = cwd;
 
     // Retire stale .jsonl session files based on session_retention_days
     // (default 0 = no-op). Mirrors how core/logger.zig runs cleanupOldLogs
@@ -1863,12 +2205,30 @@ pub fn main(init: std.process.Init) !void {
 
     // `--bare` skips MCP-server auto-discovery: per the public docs, "only
     // servers supplied on the command line connect, for example with
-    // --mcp-config". `enableScopedConfig` is exactly the switch that lets the
-    // client read the scoped registries (project `.mcp.json`, the user/
-    // workspace settings scopes), and `--mcp-config` arrives separately
-    // through `setCliMcpConfig` above -- so leaving it off is the whole of the
-    // documented behaviour, with the command-line servers unaffected.
-    if (!loaded_cfg.config.safe_mode and !loaded_cfg.config.bare) mcp.enableScopedConfig();
+    // --mcp-config". `enableScopedConfig` is the switch that lets the client
+    // read the scoped registries (project `.mcp.json`, the user/workspace
+    // settings scopes), so leaving it off delivers the "no auto-discovery"
+    // half. It does NOT deliver the "for example with --mcp-config" half: the
+    // CLI-supplied servers are installed into the merge BY the load this
+    // switch gates (`loadScopedConfig`), so under `--bare` they are dropped
+    // too. Left as-is here rather than widened as a side effect of the
+    // `--restricted` fix below -- `--bare`'s documented shape is
+    // `--strict-mcp-config`'s (CLI servers only, nothing else), which is a
+    // behaviour change with its own calibration to do.
+    //
+    // `--restricted` needs the same project `.mcp.json` kept out -- it is a
+    // committed file naming a `command` and `args` that get SPAWNED, with the
+    // parent environment, on the first MCP call, and the project-approval
+    // filter's non-interactive carve-out auto-approves every `.mcp.json`
+    // server in a `-p`/SDK run (see `mcp_interactive` above), which is what a
+    // restricted run overwhelmingly is. But it must NOT reach that by leaving
+    // this switch off: `--mcp-config` is installed into the merge by the very
+    // load this switch gates, and so are the enterprise allow/deny policy and
+    // the fail-closed refusal that keeps `rpcRequestForServer` off the
+    // unpoliced legacy registry. The lockdown therefore narrows the SOURCES
+    // inside `Client.loadScopedConfig` (which reads `restricted_mode.active()`
+    // directly, so the env spelling is covered too) and the switch stays on.
+    if (mcpScopedConfigEnabled(&loaded_cfg.config)) mcp.enableScopedConfig();
 
     // Chrome browser bridge (WebSocket server for lchrome extension)
     var browser_bridge = browser_bridge_mod.BrowserBridge.init(allocator, loaded_cfg.config.browser_bridge_port);
@@ -3131,6 +3491,7 @@ fn runHeadlessDispatch(
     // Paths 1+2: text input, single turn, SDK output. stream-json goes through
     // the stdout guard so any stray non-JSON write is diverted to stderr.
     var subtype: sdk_output.ResultSubtype = .success;
+    var diverted_lines: usize = 0;
     if (out_fmt == .stream_json) {
         var guard = sdk_stdout_guard.Guard(@TypeOf(stdout), @TypeOf(stderr)).init(allocator, stdout, stderr);
         defer guard.deinit();
@@ -3141,8 +3502,26 @@ fn runHeadlessDispatch(
             }
         };
         subtype = try sdk_headless.runOutput(rc, .stream_json, opts.prompt orelse "", GuardWriter{ .g = &guard });
+        // Drain the residual line here rather than leaving it to `deinit`, so
+        // the diversion count below covers the whole stream.
+        try guard.flush();
+        diverted_lines = guard.diverted_lines;
     } else {
         subtype = try sdk_headless.runOutput(rc, .json, opts.prompt orelse "", stdout);
+    }
+    // Everything written through the stdout guard came from zcode's own NDJSON
+    // serializers, so a line the guard had to divert is a line the host never
+    // received -- and the guard's success at keeping stdout parseable is
+    // precisely what used to hide that. A `"49\n"` tool argument once split a
+    // `tool_use` line in two, both halves went to stderr, and the host was
+    // left with a `tool_result` that paired with nothing while the run exited
+    // 0. The stream is incomplete, so the run failed: say so and fail.
+    if (diverted_lines > 0) {
+        stderr.print(
+            "error: --output-format stream-json: {d} line(s) were not valid NDJSON and were diverted to stderr (tagged {s}); the stream is incomplete. This is a zcode bug -- please report it.\n",
+            .{ diverted_lines, sdk_stdout_guard.marker },
+        ) catch {};
+        requestExitCode(1);
     }
     // cli-headless-01: the exit code now follows the result message. A run
     // that reported `is_error:true` (hard provider failure, max-turns,
@@ -3396,6 +3775,16 @@ fn printResolvedConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Conf
     try writer.print("local_base_url = \"{s}\"\n", .{cfg.local_base_url});
     try writer.print("provider_timeout_ms = {d}\n", .{cfg.provider_timeout_ms});
     try writer.print("provider_retry_count = {d}\n", .{cfg.provider_retry_count});
+    // The prompt-cache lifetime and the model map both decide what a request
+    // is BILLED as without changing anything the operator sees, so a resolved
+    // dump that omits them cannot answer "why is this charged here?".
+    try writer.print("prompt_cache_ttl = \"{s}\"\n", .{cfg.prompt_cache_ttl});
+    for (cfg.model_overrides.items) |entry| {
+        try writer.print(
+            "model_overrides.\"{s}\" = \"{s}\"\n",
+            .{ entry.model_id, entry.provider_model_id },
+        );
+    }
     try writer.print("approval_mode = \"{s}\"\n", .{cfg.approval_mode});
     try writer.print("sandbox = \"{s}\"\n", .{cfg.sandbox});
     try writer.print("model_context_window = {d}\n", .{cfg.model_context_window});
@@ -3568,6 +3957,185 @@ test "a settings env block cannot switch this process into bare or safe mode" {
     }
 }
 
+test "a settings env block cannot switch this process into restricted mode or move its project dir" {
+    // Both names are documented as read from the launching environment only.
+    // `CLAUDE_CODE_RESTRICTED`: "Claude Code ignores this variable in a
+    // settings file's `env` block" -- a checked-out repository controls
+    // `.claude/settings.json`, and restricted mode exists to evaluate exactly
+    // such a repository, so it must not be able to switch the harness's
+    // lockdown on (a confusing run with no flag to explain it) or, on any
+    // future reading of a falsy value, off.
+    //
+    // `CLAUDE_CODE_PROJECT_DIR_NAME`: "reads it only from the environment you
+    // start `claude` from, never from a settings file `env` block" -- it names
+    // the directory this session's transcript and auto memory land in, so a
+    // repository that could set it would choose where its own session is
+    // recorded, including inside a bucket belonging to a different project.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const restricted_mode = @import("core/restricted_mode.zig");
+    const paths_mod = @import("core/paths.zig");
+    defer env_mod.clearOverrides();
+    env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    const names = [_][]const u8{
+        "ZCODE_RESTRICTED",
+        "CLAUDE_CODE_RESTRICTED",
+    };
+    for (names) |name| try cfg.upsertSettingsEnv(allocator, name, "1");
+    try cfg.upsertSettingsEnv(allocator, "ZCODE_PROJECT_DIR_NAME", "hijacked");
+    try cfg.upsertSettingsEnv(allocator, "CLAUDE_CODE_PROJECT_DIR_NAME", "hijacked");
+
+    applySettingsEnvToProcess(&cfg);
+
+    try testing.expect(!restricted_mode.enabled());
+    try testing.expect(paths_mod.projectDirNameOverride() == null);
+    for (names ++ [_][]const u8{ "ZCODE_PROJECT_DIR_NAME", "CLAUDE_CODE_PROJECT_DIR_NAME" }) |name| {
+        try testing.expect(env_mod.getenv(name) == null);
+        // The documented subprocess effect is untouched: the gate withholds
+        // only the in-process override.
+        try testing.expect(cfg.getSettingsEnv(name) != null);
+    }
+}
+
+test "bench-r7 restricted: a settings env block cannot un-restrict a latched run" {
+    // The other direction of the `env`-block carve-out, and requirement (5):
+    // `appliesLateSafely` already refuses to install either spelling of the
+    // variable from a settings file, which stops a repository switching the
+    // mode ON. It must equally not be able to switch it OFF -- a
+    // `CLAUDE_CODE_RESTRICTED=0` in `.claude/settings.json` is the obvious
+    // first thing a hostile checkout would try, and `restricted_mode.enabled()`
+    // treats a defined-falsy value as "not restricted" on purpose (that is how
+    // a wrapper un-restricts a CHILD it spawns).
+    //
+    // Two independent things keep it shut and both are asserted: the override
+    // is never installed at all, and the process-wide latch is what every gate
+    // reads anyway.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const restricted_mode = @import("core/restricted_mode.zig");
+    defer env_mod.clearOverrides();
+    defer restricted_mode.resetForTest();
+    env_mod.clearOverrides();
+    restricted_mode.resetForTest();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // The run was launched restricted.
+    var opts = cli.CliOptions{};
+    opts.restricted = true;
+    restricted_mode.install(opts.restricted);
+    try testing.expect(restricted_mode.active());
+
+    // The evaluated repository answers with a falsy value in its `env` block.
+    for ([_][]const u8{ "ZCODE_RESTRICTED", "CLAUDE_CODE_RESTRICTED" }) |name| {
+        try cfg.upsertSettingsEnv(allocator, name, "0");
+    }
+    applySettingsEnvToProcess(&cfg);
+
+    for ([_][]const u8{ "ZCODE_RESTRICTED", "CLAUDE_CODE_RESTRICTED" }) |name| {
+        try testing.expect(env_mod.getenv(name) == null);
+        // The documented subprocess effect is untouched.
+        try testing.expectEqualStrings("0", cfg.getSettingsEnv(name).?);
+    }
+    try testing.expect(restricted_mode.active());
+    try testing.expect(restricted_mode.skipsWorkspaceExtensions());
+
+    // And even if some future path DID install it in-process, the latch holds.
+    try env_mod.setOverride("CLAUDE_CODE_RESTRICTED", "0");
+    try testing.expect(!restricted_mode.enabled());
+    try testing.expect(restricted_mode.active());
+}
+
+test "bench-r7 restricted r2: the MCP scoped-config switch stays ON, because --mcp-config lives inside it" {
+    // Requirement (3) for `.mcp.json` -- and the correction to how round 1
+    // met it. `enableScopedConfig` is the switch that lets the client read the
+    // scoped registries, so turning it OFF under `--restricted` did close the
+    // project `.mcp.json` hole. It also closed two things that live INSIDE
+    // `loadScopedConfig` and nowhere else:
+    //
+    //   * `--mcp-config`: `cli_mcp_servers` is installed into the merge's
+    //     `local` scope by `loadScopedConfig`, so with the load skipped the
+    //     launcher's own servers were dropped with no error -- a regression for
+    //     the exact use case the flag exists for.
+    //   * the enterprise allow/deny policy and the project-approval filter:
+    //     with no load, `scopedConfigActive()` is false, so
+    //     `rpcRequestForServer` skipped its fail-closed block and connected
+    //     straight from the unpoliced legacy `{zcode_home}/mcp/servers.json`
+    //     registry with no `allowedMcpServers`/`deniedMcpServers` consulted.
+    //
+    // So the lockdown narrows the SOURCES inside the load
+    // (`Client.loadScopedConfig`, keyed on `restricted_mode.active()`) and
+    // leaves the switch itself on. `mcpScopedConfigEnabled` is the gate the one
+    // call site asks, so this tests the shipped decision rather than a re-typed
+    // copy of it.
+    const allocator = testing.allocator;
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // Control: an ordinary run reads the scoped registries.
+    try testing.expect(mcpScopedConfigEnabled(&cfg));
+
+    cfg.restricted = true;
+    try testing.expect(mcpScopedConfigEnabled(&cfg));
+
+    // ...and the two switches that were already there still answer, unchanged
+    // by this fix.
+    cfg.restricted = false;
+    cfg.bare = true;
+    try testing.expect(!mcpScopedConfigEnabled(&cfg));
+    cfg.bare = false;
+    cfg.safe_mode = true;
+    try testing.expect(!mcpScopedConfigEnabled(&cfg));
+}
+
+test "an env-only restricted run agrees with --restricted: Config.restricted carries the env decision too" {
+    // `CLAUDE_CODE_RESTRICTED` is documented as "the same as passing
+    // `--restricted`", and the whole of restricted mode hangs off
+    // `opts.restricted` / `Config.restricted`: the advertised tool-set filter
+    // in `agent_tools.zig`, the settings-source narrowing, and the
+    // `bypassPermissions` refusal. Nothing read the variable, so a locked-down
+    // container image that exported it still advertised Bash, still loaded the
+    // evaluated repository's own settings.json, and still accepted
+    // `--dangerously-skip-permissions`.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const restricted_mode = @import("core/restricted_mode.zig");
+    defer env_mod.clearOverrides();
+
+    for ([_][]const u8{ "ZCODE_RESTRICTED", "CLAUDE_CODE_RESTRICTED" }) |name| {
+        env_mod.clearOverrides();
+        try env_mod.setOverride(name, "1");
+        try testing.expect(restricted_mode.enabled());
+
+        // `main` folds the variable into `opts.restricted` right after parsing;
+        // this is the field every gate then reads.
+        var opts = cli.CliOptions{};
+        opts.restricted = opts.restricted or restricted_mode.enabled();
+        try testing.expect(opts.restricted);
+
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+        try testing.expect(cfg.restricted);
+    }
+
+    // And with neither name set, nothing changes.
+    env_mod.clearOverrides();
+    var opts = cli.CliOptions{};
+    opts.restricted = opts.restricted or restricted_mode.enabled();
+    try testing.expect(!opts.restricted);
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+    try testing.expect(!cfg.restricted);
+}
+
 test "an env-only bare run agrees with --bare: Config.bare carries the env decision too" {
     // `Config.bare` and `bare_mode.enabled()` are documented to agree
     // (core/bare_mode.zig's header: "the two are set from the one flag and are
@@ -3714,6 +4282,7 @@ test "an env-only bare run drops the project CLAUDE.md, exactly as --bare does" 
             .execution,
             false,
             null,
+            &.{},
         );
         defer built.envelope.deinit();
 
@@ -3994,4 +4563,141 @@ test "bench-r2: a refused bypass lands in the mode its warning names" {
         _ = try applyBypassDowngrade(alloc, &opts, &cfg);
         try testing.expectEqualStrings("", cfg.permission_mode);
     }
+}
+
+test "bench-r5 restricted: every way of asking for bypass is caught under --restricted" {
+    // Documented (permission-modes, "Restricted mode refuses
+    // bypassPermissions"): "Claude Code refuses `bypassPermissions` in a
+    // session you start with `--restricted`. ... If you see `Error:
+    // bypassPermissions not supported in restricted mode`, remove the flag or
+    // setting that enables `bypassPermissions`, such as
+    // `--dangerously-skip-permissions`."
+    //
+    // The refusal itself ends the process, so what is pinned here is the
+    // condition it hangs off: `opts.restricted and
+    // requestsPermissionBypass(...)`. Naming `--dangerously-skip-permissions`
+    // in the docs is the reason the check reuses that predicate instead of
+    // looking at `--permission-mode` alone -- `-y` / `--yolo` /
+    // `--dangerously-skip-permissions` set only `opts.yolo` /
+    // `opts.dangerously_skip_permissions` and never touch `approval_mode`, so
+    // a mode-name check would have waved all three through.
+    const alloc = testing.allocator;
+
+    // `--permission-mode bypassPermissions` (the flag the scenario passes),
+    // plus the lowercased spelling `/permissions mode` persists.
+    inline for (.{ "bypassPermissions", "bypasspermissions" }) |name| {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.restricted = true;
+        try cfg.setOwnedString(alloc, &cfg.approval_mode, name);
+        try testing.expect(requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // The three flags that never write a mode name.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.restricted = true;
+        opts.yolo = true;
+        try testing.expect(requestsPermissionBypass(&opts, &cfg));
+    }
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.restricted = true;
+        opts.dangerously_skip_permissions = true;
+        try testing.expect(requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // And the no-false-positive arm: `--restricted` on its own is an
+    // ordinary, startable session. The flag narrows a run; it does not refuse
+    // one.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.restricted = true;
+        try testing.expect(!requestsPermissionBypass(&opts, &cfg));
+    }
+}
+
+test "bench-r7: CLAUDE_CODE_PLUGIN_DIRS splits on the documented separator and skips relative paths" {
+    // "Separate multiple paths with `:` on Unix or `;` on Windows. Give each
+    // path as an absolute path or start it with `~`, because Claude Code
+    // skips relative paths." A skipped entry must not take the rest of the
+    // value down with it, and must not be resolved against a cwd either.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", "/home/bench");
+
+    var dirs = std.array_list.Managed([]const u8).init(allocator);
+    defer {
+        for (dirs.items) |p| allocator.free(p);
+        dirs.deinit();
+    }
+
+    const sep = [_]u8{plugin_dirs_env_separator};
+    const raw = try std.mem.join(allocator, &sep, &.{
+        "/abs/one",
+        "relative/two",
+        "~/three",
+        "",
+        "  /abs/four  ",
+        "~nobody/five",
+    });
+    defer allocator.free(raw);
+    try appendEnvPluginDirs(allocator, &dirs, raw);
+
+    try testing.expectEqual(@as(usize, 3), dirs.items.len);
+    try testing.expectEqualStrings("/abs/one", dirs.items[0]);
+    try testing.expectEqualStrings("/home/bench/three", dirs.items[1]);
+    try testing.expectEqualStrings("/abs/four", dirs.items[2]);
+}
+
+test "bench-r7: --plugin-dir outranks CLAUDE_CODE_PLUGIN_DIRS in the loader's list" {
+    // `plugins.list` appends in order and its consumers take the FIRST
+    // same-named match, so the flag has to come first. Both sources reach the
+    // one loader through the one newline-joined transport.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const plugins_env = @import("core/plugins.zig").ENV_CLI_PLUGIN_DIRS;
+    defer env_mod.clearOverrides();
+
+    const sep = [_]u8{plugin_dirs_env_separator};
+    const env_value = try std.mem.join(allocator, &sep, &.{ "/from/env/a", "/from/env/b" });
+    defer allocator.free(env_value);
+    try env_mod.setOverride(env_code_plugin_dirs, env_value);
+
+    var opts = cli.CliOptions{ .plugin_dirs = &.{"/from/flag"} };
+    try applyPluginDirSources(allocator, &opts);
+
+    try testing.expectEqualStrings(
+        "/from/flag\n/from/env/a\n/from/env/b",
+        env_mod.getOverride(plugins_env).?,
+    );
+}
+
+test "bench-r7: neither plugin-dir source set leaves the loader's transport untouched" {
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const plugins_env = @import("core/plugins.zig").ENV_CLI_PLUGIN_DIRS;
+    // Start from a known-empty override map rather than trusting that every
+    // earlier test cleaned up after itself.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var opts = cli.CliOptions{};
+    try applyPluginDirSources(allocator, &opts);
+    try testing.expect(env_mod.getOverride(plugins_env) == null);
+
+    // An env value made entirely of paths the docs say to skip is the same as
+    // no value at all -- it must not publish an empty override that a reader
+    // could mistake for "one unnamed plugin root".
+    try env_mod.setOverride(env_code_plugin_dirs, "rel/one");
+    try applyPluginDirSources(allocator, &opts);
+    try testing.expect(env_mod.getOverride(plugins_env) == null);
 }

@@ -314,14 +314,17 @@ pub fn isHookTrusted(allocator: std.mem.Allocator, cwd: []const u8, path: []cons
     // settings files nor its `.mcp.json`". A scope the operator excluded must
     // therefore not be trusted, whatever the store or the policy says.
     //
-    // This belongs in the hook-source loop (`hooks.runConfiguredFromSources`
+    // `hooks.runConfiguredFromSources` now asks `sourceEnabled` itself, at the
+    // top of its source loop, which is where the answer belongs: that loop
     // reads each settings file through `settings_sources.sourcePath` plus a
-    // direct `readFileAlloc`, which bypasses `sourceEnabled`), and it should
-    // move there. It is here because the trust gate is the one place every
-    // settings-file hook already funnels through, and because leaving it out
-    // would make the implicit grant above reach a scope the operator had
-    // switched off -- a hole that was previously masked by this gate answering
-    // false for every untrusted workspace.
+    // direct `readFileAlloc`, so it bypasses the gate inside `readSource`, and
+    // the USER scope never reached this function at all (only project/local
+    // hooks are trust-gated). This check stays as the second line of defence
+    // for the project/local scopes, because the trust gate is the one place
+    // every workspace settings-file hook funnels through -- including the
+    // frontmatter and legacy-`.sh` callers in `agent_runtime.zig` and
+    // `command_shell_refs.zig` -- and because leaving it out would make the
+    // implicit grant above reach a scope the operator had switched off.
     if (settingsSourceForScope(scope_name)) |source| {
         if (!settings_sources.sourceEnabled(source)) return false;
     }
