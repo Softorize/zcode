@@ -803,6 +803,37 @@ fn downgradeRequestedBypassMode(
     );
 }
 
+/// May the MCP client run the SCOPED-CONFIG LOAD at all?
+///
+/// This is a switch over the whole merge, not over one of its sources. With it
+/// off, `ensureScopedConfig` returns early, and that takes three things with
+/// it, because `loadScopedConfig` is the only place any of them happens:
+///
+///   - the project `.mcp.json`, the user/workspace registries, the enterprise
+///     managed file and the plugin-contributed servers -- the scoped sources,
+///     which is the part a lockdown wants gone;
+///   - `--mcp-config`, whose `cli_mcp_servers` are installed into the merge's
+///     `local` scope BY that load;
+///   - the enterprise allow/deny policy and the project-approval filter, which
+///     the load applies -- and with no merged set, `scopedConfigActive()` is
+///     false, so `rpcRequestForServer` drops to the unpoliced legacy
+///     `{zcode_home}/mcp/servers.json` path instead of failing closed.
+///
+/// So `--restricted` is NOT answered here. It narrows the sources inside the
+/// load (`Client.loadScopedConfig`, keyed on `restricted_mode.active()`),
+/// which keeps `--mcp-config` connecting and keeps managed policy enforced,
+/// while the repository's `.mcp.json`, the user registries and the plugin
+/// servers contribute nothing. Round 1 answered it here and lost both.
+///
+/// `--safe-mode` (hermetic: no MCP at all) and `--bare` keep their existing
+/// answers, untouched by that fix.
+///
+/// Named rather than inlined at the one call site so the gate is a thing a
+/// test can ask, instead of an expression a test can only re-type.
+fn mcpScopedConfigEnabled(cfg: *const config_mod.Config) bool {
+    return !cfg.safe_mode and !cfg.bare;
+}
+
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
     if (opts.used_permission_mode_flag) {
         // approval_mode already carries the (possibly auto->tiered-auto
@@ -1301,6 +1332,23 @@ pub fn main(init: std.process.Init) !void {
     // load-bearing and for the second thing that enforces it
     // (`appliesLateSafely`).
     opts.restricted = opts.restricted or @import("core/restricted_mode.zig").enabled();
+
+    // ...and latch the resolved answer process-wide, immediately, so the gates
+    // that hold neither `opts` nor a `Config` agree with the three that do.
+    //
+    // `opts.restricted` reaches a consumer only if a `CliOptions` or a
+    // `Config` is in scope, and the rest of the lockdown lives where neither
+    // is: the leaf discovery modules (`core/hooks.zig`, `core/skills.zig`,
+    // `core/commands.zig`, `core/agents.zig`, `core/plugins.zig`), the
+    // mid-session bypass predicate in `core/permission_rules.zig` (reached
+    // from `/yolo`, `/permissions mode`, the Shift+Tab cycle and the SDK's
+    // `set_permission_mode`), and `core/config_parse.zig`'s workspace-
+    // authority decision, which runs while the `Config` is still being built.
+    // Latched before `config_mod.load`, before the settings-source selection
+    // and before any subcommand dispatch, i.e. before the first file is
+    // opened. `install` is monotonic, so nothing later can take the mode back
+    // off -- see `core/restricted_mode.zig`.
+    @import("core/restricted_mode.zig").install(opts.restricted);
 
     // Apply log-runtime overrides BEFORE any std.log emission so the
     // first warn/info honors the operator's preference. Invalid
@@ -2157,12 +2205,30 @@ pub fn main(init: std.process.Init) !void {
 
     // `--bare` skips MCP-server auto-discovery: per the public docs, "only
     // servers supplied on the command line connect, for example with
-    // --mcp-config". `enableScopedConfig` is exactly the switch that lets the
-    // client read the scoped registries (project `.mcp.json`, the user/
-    // workspace settings scopes), and `--mcp-config` arrives separately
-    // through `setCliMcpConfig` above -- so leaving it off is the whole of the
-    // documented behaviour, with the command-line servers unaffected.
-    if (!loaded_cfg.config.safe_mode and !loaded_cfg.config.bare) mcp.enableScopedConfig();
+    // --mcp-config". `enableScopedConfig` is the switch that lets the client
+    // read the scoped registries (project `.mcp.json`, the user/workspace
+    // settings scopes), so leaving it off delivers the "no auto-discovery"
+    // half. It does NOT deliver the "for example with --mcp-config" half: the
+    // CLI-supplied servers are installed into the merge BY the load this
+    // switch gates (`loadScopedConfig`), so under `--bare` they are dropped
+    // too. Left as-is here rather than widened as a side effect of the
+    // `--restricted` fix below -- `--bare`'s documented shape is
+    // `--strict-mcp-config`'s (CLI servers only, nothing else), which is a
+    // behaviour change with its own calibration to do.
+    //
+    // `--restricted` needs the same project `.mcp.json` kept out -- it is a
+    // committed file naming a `command` and `args` that get SPAWNED, with the
+    // parent environment, on the first MCP call, and the project-approval
+    // filter's non-interactive carve-out auto-approves every `.mcp.json`
+    // server in a `-p`/SDK run (see `mcp_interactive` above), which is what a
+    // restricted run overwhelmingly is. But it must NOT reach that by leaving
+    // this switch off: `--mcp-config` is installed into the merge by the very
+    // load this switch gates, and so are the enterprise allow/deny policy and
+    // the fail-closed refusal that keeps `rpcRequestForServer` off the
+    // unpoliced legacy registry. The lockdown therefore narrows the SOURCES
+    // inside `Client.loadScopedConfig` (which reads `restricted_mode.active()`
+    // directly, so the env spelling is covered too) and the switch stays on.
+    if (mcpScopedConfigEnabled(&loaded_cfg.config)) mcp.enableScopedConfig();
 
     // Chrome browser bridge (WebSocket server for lchrome extension)
     var browser_bridge = browser_bridge_mod.BrowserBridge.init(allocator, loaded_cfg.config.browser_bridge_port);
@@ -3933,6 +3999,99 @@ test "a settings env block cannot switch this process into restricted mode or mo
         // only the in-process override.
         try testing.expect(cfg.getSettingsEnv(name) != null);
     }
+}
+
+test "bench-r7 restricted: a settings env block cannot un-restrict a latched run" {
+    // The other direction of the `env`-block carve-out, and requirement (5):
+    // `appliesLateSafely` already refuses to install either spelling of the
+    // variable from a settings file, which stops a repository switching the
+    // mode ON. It must equally not be able to switch it OFF -- a
+    // `CLAUDE_CODE_RESTRICTED=0` in `.claude/settings.json` is the obvious
+    // first thing a hostile checkout would try, and `restricted_mode.enabled()`
+    // treats a defined-falsy value as "not restricted" on purpose (that is how
+    // a wrapper un-restricts a CHILD it spawns).
+    //
+    // Two independent things keep it shut and both are asserted: the override
+    // is never installed at all, and the process-wide latch is what every gate
+    // reads anyway.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const restricted_mode = @import("core/restricted_mode.zig");
+    defer env_mod.clearOverrides();
+    defer restricted_mode.resetForTest();
+    env_mod.clearOverrides();
+    restricted_mode.resetForTest();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // The run was launched restricted.
+    var opts = cli.CliOptions{};
+    opts.restricted = true;
+    restricted_mode.install(opts.restricted);
+    try testing.expect(restricted_mode.active());
+
+    // The evaluated repository answers with a falsy value in its `env` block.
+    for ([_][]const u8{ "ZCODE_RESTRICTED", "CLAUDE_CODE_RESTRICTED" }) |name| {
+        try cfg.upsertSettingsEnv(allocator, name, "0");
+    }
+    applySettingsEnvToProcess(&cfg);
+
+    for ([_][]const u8{ "ZCODE_RESTRICTED", "CLAUDE_CODE_RESTRICTED" }) |name| {
+        try testing.expect(env_mod.getenv(name) == null);
+        // The documented subprocess effect is untouched.
+        try testing.expectEqualStrings("0", cfg.getSettingsEnv(name).?);
+    }
+    try testing.expect(restricted_mode.active());
+    try testing.expect(restricted_mode.skipsWorkspaceExtensions());
+
+    // And even if some future path DID install it in-process, the latch holds.
+    try env_mod.setOverride("CLAUDE_CODE_RESTRICTED", "0");
+    try testing.expect(!restricted_mode.enabled());
+    try testing.expect(restricted_mode.active());
+}
+
+test "bench-r7 restricted r2: the MCP scoped-config switch stays ON, because --mcp-config lives inside it" {
+    // Requirement (3) for `.mcp.json` -- and the correction to how round 1
+    // met it. `enableScopedConfig` is the switch that lets the client read the
+    // scoped registries, so turning it OFF under `--restricted` did close the
+    // project `.mcp.json` hole. It also closed two things that live INSIDE
+    // `loadScopedConfig` and nowhere else:
+    //
+    //   * `--mcp-config`: `cli_mcp_servers` is installed into the merge's
+    //     `local` scope by `loadScopedConfig`, so with the load skipped the
+    //     launcher's own servers were dropped with no error -- a regression for
+    //     the exact use case the flag exists for.
+    //   * the enterprise allow/deny policy and the project-approval filter:
+    //     with no load, `scopedConfigActive()` is false, so
+    //     `rpcRequestForServer` skipped its fail-closed block and connected
+    //     straight from the unpoliced legacy `{zcode_home}/mcp/servers.json`
+    //     registry with no `allowedMcpServers`/`deniedMcpServers` consulted.
+    //
+    // So the lockdown narrows the SOURCES inside the load
+    // (`Client.loadScopedConfig`, keyed on `restricted_mode.active()`) and
+    // leaves the switch itself on. `mcpScopedConfigEnabled` is the gate the one
+    // call site asks, so this tests the shipped decision rather than a re-typed
+    // copy of it.
+    const allocator = testing.allocator;
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // Control: an ordinary run reads the scoped registries.
+    try testing.expect(mcpScopedConfigEnabled(&cfg));
+
+    cfg.restricted = true;
+    try testing.expect(mcpScopedConfigEnabled(&cfg));
+
+    // ...and the two switches that were already there still answer, unchanged
+    // by this fix.
+    cfg.restricted = false;
+    cfg.bare = true;
+    try testing.expect(!mcpScopedConfigEnabled(&cfg));
+    cfg.bare = false;
+    cfg.safe_mode = true;
+    try testing.expect(!mcpScopedConfigEnabled(&cfg));
 }
 
 test "an env-only restricted run agrees with --restricted: Config.restricted carries the env decision too" {

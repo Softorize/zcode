@@ -22,6 +22,7 @@ const async_hook_registry = @import("async_hook_registry.zig");
 const hooks_snapshot = @import("hooks_snapshot.zig");
 const bare_mode = @import("bare_mode.zig");
 const safe_mode = @import("safe_mode.zig");
+const restricted_mode = @import("restricted_mode.zig");
 const permission_rules = @import("permission_rules.zig");
 const session_hooks = @import("session_hooks.zig");
 const hook_events = @import("hook_events.zig");
@@ -567,7 +568,16 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]HookSpec {
     // `--safe-mode` is the same shape: "all customizations disabled ...
     // hooks ... do not load", while permissions in the very same settings file
     // keep working. See safe_mode.zig.
-    if (bare_mode.skipsDiscovery() or safe_mode.skipsCustomization()) return &.{};
+    //
+    // `--restricted` is the third switch of that family and the strictest: a
+    // restricted session "loads only managed settings and `--settings`", and
+    // every path this function yields is a legacy `.sh` file in
+    // `~/.zcode/hooks` or `<cwd>/.zcode/hooks` -- a user scope the flag closes
+    // and a WORKSPACE scope that is a committed, executable file in the very
+    // checkout the harness is evaluating. See `core/restricted_mode.zig`.
+    if (bare_mode.skipsDiscovery() or
+        safe_mode.skipsCustomization() or
+        restricted_mode.skipsWorkspaceExtensions()) return &.{};
 
     var out = std.array_list.Managed(HookSpec).init(allocator);
     // NOT `freeList(allocator, out.items)`: see agents.zig:list -- freeing
@@ -4989,6 +4999,44 @@ test "--safe-mode leaves a user settings.json hook unrun while that file's permi
         const allowed = store.decide(cwd, "Bash", "command=true") orelse return error.TestExpectedRule;
         try testing.expectEqual(permission_rules.Action.allow, allowed.action);
     }
+}
+
+test "bench-r7 restricted: --restricted discovers no legacy .sh hook, user or workspace" {
+    // Requirement (3), the half `settings_sources` cannot reach: the legacy
+    // `.sh` hooks are plain files under `~/.zcode/hooks` and
+    // `<cwd>/.zcode/hooks`, not settings keys, so turning the three settings
+    // scopes off said nothing about them -- and the workspace one is a
+    // committed, executable file in the very checkout being evaluated.
+    //
+    // `list()` is gated rather than only the dispatch path so no caller can
+    // get a hook PATH out of discovery in the first place, which is the same
+    // argument bare mode's gate on this function already makes.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    defer restricted_mode.resetForTest();
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/hooks/pre-tool-use.sh", "#!/bin/sh\ntouch /tmp/should-not-run\n");
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Control: discovered without the flag, so the empty list below is the
+    // lockdown's doing.
+    {
+        const found = try list(alloc, cwd);
+        defer freeList(alloc, found);
+        try testing.expect(found.len > 0);
+    }
+
+    restricted_mode.install(true);
+    const locked = try list(alloc, cwd);
+    defer freeList(alloc, locked);
+    try testing.expectEqual(@as(usize, 0), locked.len);
 }
 
 test "bench-r5 restricted: a scope --restricted switched off runs no hook" {

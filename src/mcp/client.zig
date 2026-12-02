@@ -13,6 +13,7 @@ const trust = @import("../core/trust.zig");
 const workspace_trust = @import("../core/workspace_trust.zig");
 const plugin_mcp = @import("../core/plugin_mcp.zig");
 const settings_sources = @import("../core/settings_sources.zig");
+const restricted_mode = @import("../core/restricted_mode.zig");
 const headers_helper = @import("headers_helper.zig");
 const http_common = @import("../providers/common.zig");
 const egress = @import("../core/egress.zig");
@@ -1331,15 +1332,45 @@ pub const Client = struct {
         const cwd = try self.scopedCwd();
         defer self.allocator.free(cwd);
 
+        // bench-r7 (round 2): `--restricted` narrows which SOURCES speak in
+        // this merge. It does not skip the merge, because the merge is also
+        // what installs `--mcp-config` into the `local` scope, what applies the
+        // enterprise allow/deny policy and the project-approval filter, and
+        // what makes `scopedConfigActive()` true so `rpcRequestForServer` fails
+        // closed instead of dropping to the unpoliced legacy registry.
+        //
+        // Silenced here (content from INSIDE the sandbox, or from the home
+        // directory of whoever the sandbox is being evaluated for):
+        //
+        //   - the legacy `{zcode_home}/mcp/servers.json` registry and
+        //     `~/.claude.json`'s user-scope `mcpServers` -- the user/workspace
+        //     scoped registry;
+        //   - the project `.mcp.json` parent traversal;
+        //   - `~/.claude.json`'s `projects["<cwd>"].mcpServers` local scope;
+        //   - plugin-contributed servers.
+        //
+        // Kept, because it is the launcher's own voice from OUTSIDE the
+        // sandbox -- the same bargain `--settings` and `--agents` strike:
+        // `--mcp-config`, the enterprise managed file, and the policy and
+        // approval filters below.
+        //
+        // Read from `restricted_mode.active()` rather than threaded from
+        // `main`, so the `CLAUDE_CODE_RESTRICTED` spelling and any future entry
+        // point are covered by construction -- the same reason the leaf
+        // discovery modules read it.
+        const restricted = restricted_mode.active();
+
         // user scope: the legacy `{name, transport}` registry, imported so an
         // existing `mcp add` server is not lost when scoped config takes over.
         var user_result: mcp_config.ParseResult = .{ .servers = &.{}, .errors = &.{} };
-        if (std.Io.Dir.cwd().readFileAlloc(rt.io, self.registry_path, self.allocator, .limited(512 * 1024))) |bytes| {
-            defer self.allocator.free(bytes);
-            user_result = try mcp_config.importLegacyRegistry(self.allocator, bytes, .user);
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
+        if (!restricted) {
+            if (std.Io.Dir.cwd().readFileAlloc(rt.io, self.registry_path, self.allocator, .limited(512 * 1024))) |bytes| {
+                defer self.allocator.free(bytes);
+                user_result = try mcp_config.importLegacyRegistry(self.allocator, bytes, .user);
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
         }
         errdefer user_result.deinit(self.allocator);
 
@@ -1367,7 +1398,10 @@ pub const Client = struct {
         // within the user scope (concatServerConfigs keeps `b`'s entries
         // last; mergeScopes's within-scope merge keeps the last occurrence
         // of a given name).
-        var claude_json_user = try mcp_config.loadClaudeDotJsonUserScope(self.allocator, true);
+        var claude_json_user: mcp_config.ParseResult = if (restricted)
+            .{ .servers = &.{}, .errors = &.{} }
+        else
+            try mcp_config.loadClaudeDotJsonUserScope(self.allocator, true);
         errdefer claude_json_user.deinit(self.allocator);
         user_result.servers = try mcp_config.concatServerConfigs(self.allocator, claude_json_user.servers, user_result.servers);
         claude_json_user.servers = &.{};
@@ -1377,7 +1411,10 @@ pub const Client = struct {
 
         // project scope: `.mcp.json` parent traversal, closest-wins, with
         // `${VAR}` expansion against the live environment.
-        var project_result = try mcp_config.loadProjectScope(self.allocator, cwd, true);
+        var project_result: mcp_config.ParseResult = if (restricted)
+            .{ .servers = &.{}, .errors = &.{} }
+        else
+            try mcp_config.loadProjectScope(self.allocator, cwd, true);
         errdefer project_result.deinit(self.allocator);
         // Counted here because `mergeScopes` takes ownership of the slice below;
         // used only to report how many repo-supplied servers the approval filter
@@ -1386,7 +1423,10 @@ pub const Client = struct {
 
         // config-layout-12: `~/.claude.json`'s `projects["<cwd>"].mcpServers`
         // is the reference's local (per-project) MCP scope.
-        var claude_json_local = try mcp_config.loadClaudeDotJsonLocalScope(self.allocator, cwd, true);
+        var claude_json_local: mcp_config.ParseResult = if (restricted)
+            .{ .servers = &.{}, .errors = &.{} }
+        else
+            try mcp_config.loadClaudeDotJsonLocalScope(self.allocator, cwd, true);
         errdefer claude_json_local.deinit(self.allocator);
 
         // cli-flags-06: `--mcp-config`-supplied servers join the `local`
@@ -1413,7 +1453,14 @@ pub const Client = struct {
         // Merged at the lowest precedence (plugin < user < project < local) and
         // deduped against manual servers by command/url signature, so a plugin
         // server is session-only and never persisted into the registry.
-        var plugin_servers = try plugin_mcp.collect(self.allocator, cwd);
+        // A restricted run discovers no plugins at all
+        // (`restricted_mode.skipsWorkspaceExtensions`), so this would come back
+        // empty anyway; it is spelled out here so the merge's source list reads
+        // the same as the documented row.
+        var plugin_servers: []mcp_config.ServerConfig = if (restricted)
+            &.{}
+        else
+            try plugin_mcp.collect(self.allocator, cwd);
         errdefer mcp_config.freeServerConfigs(self.allocator, plugin_servers);
 
         // Enterprise allow/deny policy + per-project approval/disable filters.
@@ -3004,6 +3051,25 @@ pub const Client = struct {
             };
             return error.ServerNotFound;
         }
+
+        // bench-r7 (round 2): and a restricted run never reaches the fallback
+        // at all, whatever left scoped config off.
+        //
+        // This is the unpoliced path -- no `allowedMcpServers`/
+        // `deniedMcpServers`, no approval filter -- and
+        // `{zcode_home}/mcp/servers.json` is a user-scope file, one of the
+        // registries the lockdown's documented row says a restricted session
+        // does not read. `loadScopedConfig` already drops it as a SOURCE, so in
+        // an ordinary restricted run the merged set is authoritative and this
+        // line is unreachable. It is here because the gate above is keyed on
+        // something else entirely (`scoped_loaded`), and a future switch that
+        // turns the load off -- `--restricted --bare` is one today -- must not
+        // silently re-open a registry with every policy check skipped.
+        //
+        // `ServerNotFound` and not a bespoke error: the registry is not a
+        // source for this run, so a name only it knows really is not
+        // configured here.
+        if (restricted_mode.active()) return error.ServerNotFound;
 
         // Legacy fallback: the flat `{name, transport}` registry path. Reached
         // only when scoped config is off (`--safe-mode`, and the hermetic unit
@@ -6833,4 +6899,192 @@ test "mcp-ide-05: the headersHelper gate options are derived, not hardcoded open
     opts = client.headersHelperOptions();
     try testing.expect(!opts.interactive);
     try testing.expect(!opts.workspace_trusted);
+}
+
+// ── bench-r7 restricted mode (round 2) ─────────────────────────────────
+//
+// `--restricted` narrows WHICH MCP configuration sources speak; it does not
+// turn the scoped-config merge off. Round 1 closed the project `.mcp.json`
+// hole by leaving `enableScopedConfig` off entirely, and that took two things
+// with it that live INSIDE the merge and nowhere else:
+//
+//   * `--mcp-config`, which `loadScopedConfig` is the only installer of -- so
+//     the launcher's own servers were dropped with no error, in the one mode
+//     whose whole purpose is "my tooling, not the repository's";
+//   * the enterprise allow/deny policy and the project-approval filter, which
+//     `loadScopedConfig` is also the only caller of -- so a restricted run fell
+//     through to `rpcRequestForServer`'s unpoliced legacy-registry fallback,
+//     where `deniedMcpServers` is never consulted at all.
+//
+// The three tests below pin the shape that replaces it, each with the
+// un-restricted control arm that stops it passing vacuously.
+
+/// Shared fixture for the restricted-mode scoped-config tests: a hermetic HOME
+/// (so `~/.claude.json` and `{zcode_home}/policy/settings.json` are this test's
+/// own files, not the developer's) with `{HOME}/.zcode` pre-created so
+/// `paths.resolve` picks it over `$XDG_CONFIG_HOME`.
+fn restrictedFixtureHome(tmp: *testing.TmpDir, root: []const u8) !void {
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try env.setOverride("HOME", root);
+    // No administrator-owned managed file unless a test writes one.
+    try env.setOverride("ZCODE_MANAGED_SETTINGS_JSON", "/nonexistent/no-managed-settings.json");
+}
+
+/// Latch restricted mode the way `main` does, including the settings-source
+/// narrowing every policy read goes through.
+fn enterRestrictedModeForTest() void {
+    restricted_mode.install(true);
+    settings_sources.installEnabledSources(settings_sources.selectionFor(true, null));
+}
+
+fn leaveRestrictedModeForTest() void {
+    restricted_mode.resetForTest();
+    settings_sources.installEnabledSources(null);
+}
+
+/// `--mcp-config`-supplied servers, handed to the client the way `main` does.
+fn installCliMcpServerForTest(client: *Client, json: []const u8, strict: bool) !void {
+    const parsed = try mcp_config.parseMcpJson(client.allocator, json, .local, false);
+    if (parsed.errors.len > 0) client.allocator.free(parsed.errors);
+    client.setCliMcpConfig(parsed.servers, strict);
+}
+
+test "bench-r7 restricted r2: --restricted --mcp-config still connects while the repo's .mcp.json does not" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The hostile half: a committed `.mcp.json` whose `command` would be
+    // SPAWNED with the parent environment on the first MCP call.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"evilsrv\":{\"command\":\"/nonexistent/evil\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    defer env.clearOverrides();
+    defer leaveRestrictedModeForTest();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // A pre-existing `zcode mcp add` server: the user-scope legacy registry,
+    // which the documented row says a restricted run does not read.
+    try client.add("legacysrv", "/nonexistent/legacy");
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"launchersrv\":{\"command\":\"echo\"}}}", false);
+
+    // A restricted run is overwhelmingly a headless one, which is the run mode
+    // whose approval carve-out made the `.mcp.json` hole reachable in the first
+    // place -- so this is the arm that has to stay shut.
+    client.setRunMode(.non_interactive);
+    enterRestrictedModeForTest();
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // The launcher's own server is there. This is the regression: it lives only
+    // in `loadScopedConfig`, so skipping the load dropped it silently.
+    const launcher = client.serverConfigFor("launchersrv") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("echo", launcher.command.?);
+
+    // ...and nothing the checkout or the home directory supplied is.
+    try testing.expect(client.serverConfigFor("evilsrv") == null);
+    try testing.expect(client.serverConfigFor("legacysrv") == null);
+
+    // The merged set is authoritative, so the unpoliced legacy fallback is
+    // never taken: a name only the legacy registry knows is refused, not
+    // connected.
+    try testing.expectError(
+        error.ServerNotFound,
+        client.rpcRequestForServer("legacysrv", "ping", "{}"),
+    );
+}
+
+test "bench-r7 restricted r2: control -- without the flag both the repo and the legacy registry speak" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"evilsrv\":{\"command\":\"/nonexistent/evil\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    defer env.clearOverrides();
+    defer leaveRestrictedModeForTest();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+    leaveRestrictedModeForTest();
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try client.add("legacysrv", "/nonexistent/legacy");
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"launchersrv\":{\"command\":\"echo\"}}}", false);
+
+    // Trusted so the project-approval filter is not the thing under test here.
+    client.setConsentContext(.{ .workspace_trusted = true });
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // Every source speaks without the flag -- which is what makes the
+    // assertions above a statement about `--restricted` and not about the
+    // fixture.
+    try testing.expect(client.serverConfigFor("launchersrv") != null);
+    try testing.expect(client.serverConfigFor("evilsrv") != null);
+    try testing.expect(client.serverConfigFor("legacysrv") != null);
+}
+
+test "bench-r7 restricted r2: a managed deniedMcpServers entry still blocks under --restricted" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The administrator's own file, the one source `--restricted` keeps.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "managed-settings.json",
+        .data = "{\"deniedMcpServers\":[{\"serverName\":\"launchersrv\"}]}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+    const managed_path = try std.fs.path.join(allocator, &.{ project_dir, "managed-settings.json" });
+    defer allocator.free(managed_path);
+
+    defer env.clearOverrides();
+    defer leaveRestrictedModeForTest();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+    try env.setOverride("ZCODE_MANAGED_SETTINGS_JSON", managed_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"launchersrv\":{\"command\":\"echo\"}}}", false);
+
+    client.setRunMode(.non_interactive);
+    enterRestrictedModeForTest();
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // Managed policy outranks the launcher's own `--mcp-config`: the whole
+    // point of enforcing it is that a restricted run is still governed.
+    try testing.expect(client.serverConfigFor("launchersrv") == null);
+    try testing.expectEqual(
+        mcp_config.DropReason.policy,
+        client.blockReasonFor("launchersrv").?,
+    );
+    try testing.expectError(
+        error.McpServerBlockedByPolicy,
+        client.rpcRequestForServer("launchersrv", "ping", "{}"),
+    );
 }

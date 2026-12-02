@@ -9,6 +9,7 @@ const frontmatter = @import("frontmatter.zig");
 const command_namespace = @import("command_namespace.zig");
 const shell_refs = @import("command_shell_refs.zig");
 const bare_mode = @import("bare_mode.zig");
+const restricted_mode = @import("restricted_mode.zig");
 
 pub const CommandScope = enum {
     user,
@@ -147,7 +148,15 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]CommandSpec {
     // faster with bare mode"). Every source below is a disk scan of a
     // user/workspace/`.claude` commands directory; zcode's own built-in slash
     // commands do not come from here, so none of them are affected.
-    if (bare_mode.skipsDiscovery()) return out.toOwnedSlice();
+    //
+    // `--restricted` skips the same scans, and for a sharper reason than bare
+    // mode has: a custom command's body can carry a `!`-prefixed shell
+    // preamble that runs before the model sees anything
+    // (`core/command_shell_refs.zig`), so `<cwd>/.claude/commands/*.md` in an
+    // evaluated checkout is executable content the lockdown must not load.
+    // See `core/restricted_mode.zig`.
+    if (bare_mode.skipsDiscovery() or
+        restricted_mode.skipsWorkspaceExtensions()) return out.toOwnedSlice();
 
     if (userCommandsRoot(allocator)) |root| {
         defer allocator.free(root);
@@ -839,6 +848,45 @@ test "--bare skips custom-command auto-discovery" {
     defer freeList(allocator, bare);
     try testing.expect(findInList(bare, "bare-probe") == null);
     try testing.expectEqual(@as(usize, 0), bare.len);
+}
+
+test "bench-r7 restricted: --restricted skips custom-command auto-discovery" {
+    // Requirement (3): a custom command in the evaluated checkout is not
+    // loaded. A command body can carry a `!`-prefixed shell preamble that runs
+    // before the model sees anything, so `.claude/commands/*.md` is
+    // workspace-supplied executable content. zcode's own built-in slash
+    // commands do not come from `list()`, so nothing a restricted session
+    // needs is lost.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    defer restricted_mode.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/restricted-probe.md",
+        .data = "---\ndescription: probe\n---\n!touch /tmp/should-not-run\n",
+    });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+    try env_mod.setOverride("HOME", cwd);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    // Control: discovered without the flag.
+    {
+        const found = try list(allocator, cwd);
+        defer freeList(allocator, found);
+        try testing.expect(findInList(found, "restricted-probe") != null);
+    }
+
+    restricted_mode.install(true);
+    const locked = try list(allocator, cwd);
+    defer freeList(allocator, locked);
+    try testing.expect(findInList(locked, "restricted-probe") == null);
+    try testing.expectEqual(@as(usize, 0), locked.len);
 }
 
 test "renderRun binds named arguments from frontmatter" {
