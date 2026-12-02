@@ -284,6 +284,7 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "apiKeyHelper", .shapes = &shape_string },
     .{ .name = "autoCompactEnabled", .shapes = &shape_boolean },
     .{ .name = "autoCompactWindow", .shapes = &shape_string_or_integer },
+    .{ .name = "autoMemoryDirectory", .shapes = &shape_string },
     .{ .name = "availableModels", .shapes = &shape_array },
     .{ .name = "bashOutputMaxChars", .shapes = &shape_integer },
     .{ .name = "claudeMdExcludes", .shapes = &shape_array },

@@ -90,10 +90,11 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
 
     // config-layout-09/14/15/17: bridge settings.json's JSON keys (model,
     // fallbackModel, promptCacheTtl, modelOverrides, outputStyle, env, theme,
-    // cleanupPeriodDays) into Config BEFORE the TOML
+    // cleanupPeriodDays, autoMemoryDirectory) into Config BEFORE the TOML
     // layers below, so an explicit zcode-native TOML key (default_model,
     // fallback_model, prompt_cache_ttl,
-    // output_style, [env], ui_theme, session_retention_days) always wins on
+    // output_style, [env], ui_theme, session_retention_days,
+    // auto_memory_directory) always wins on
     // conflict -- matching the repo convention that zcode-native config wins
     // -- and so CLI flags (applied further below by applyCliOverrides) keep
     // having the final word.
@@ -300,7 +301,7 @@ const ControlPlaneSyncInputs = struct {
 
 /// config-layout-09/14/15/17: bridge settings.json's top-level `model`,
 /// `fallbackModel`, `promptCacheTtl`, `modelOverrides`, `outputStyle`, `env`,
-/// `theme`, and `cleanupPeriodDays` keys into `Config`.
+/// `theme`, `cleanupPeriodDays`, and `autoMemoryDirectory` keys into `Config`.
 /// zcode keeps its TOML config.toml as the primary source of truth for
 /// zcode-native keys; this reads the parallel settings.json layer
 /// (`.claude/settings.json` et al, via `settings_sources.zig`, which itself
@@ -426,8 +427,11 @@ fn applySettingsJsonBridge(
         //
         // Only the privileged half is dropped, matching the TOML deny-list.
         // Of the keys bridged below, `env` (the environment of every spawned
-        // tool) and `cleanupPeriodDays` (the managed-lockable
-        // `session_retention_days`) are privileged; `model`, `outputStyle`,
+        // tool), `cleanupPeriodDays` (the managed-lockable
+        // `session_retention_days`) and `autoMemoryDirectory` (the write
+        // carve-out root -- see `isRestrictedWorkspaceKey`'s entry for the
+        // TOML `auto_memory_directory` spelling) are privileged; `model`,
+        // `outputStyle`,
         // `theme` and the compaction/thinking/attribution booleans are project
         // preferences a workspace TOML layer may set too, so they keep
         // applying. A new privileged key added here needs a guard added here.
@@ -541,6 +545,44 @@ fn applySettingsJsonBridge(
                 warnRestrictedSettingsJson(source, "cleanupPeriodDays", "the session retention window");
             } else if (days >= 0) {
                 cfg.session_retention_days = @min(@as(u32, @intCast(@min(days, std.math.maxInt(u32)))), 3650);
+            }
+        }
+
+        // bench `auto-memory-directory-setting-loads-the-memory-index`:
+        // "autoMemoryDirectory" as the settings spelling of the TOML
+        // `auto_memory_directory` key. Documented under memory's "Storage
+        // location": "To store auto memory in a different location, set
+        // autoMemoryDirectory in your settings.json", read from "any settings
+        // scope" -- which is what this walk over `sourceOrder()` gives.
+        //
+        // The raw spelling is stored, not a resolved path: the single
+        // resolver is `memory_gate.getAutoMemPath`, which applies the `~/`
+        // expansion and the documented "must be an absolute path or start
+        // with ~/" validation (`memory_gate.validateMemoryPath`) at every use
+        // and falls back to the default `~/.zcode/memory` leaf when the value
+        // does not survive it. Validating here too would put the rule in two
+        // places and let them drift; the TOML arm of the same key stores the
+        // raw spelling for the same reason.
+        //
+        // Whitespace-only is treated as absent rather than stored, so a
+        // blank value in a later scope cannot blank out an earlier scope's
+        // real directory -- the same "<= 0 is absent" leniency the numeric
+        // keys below apply.
+        //
+        // Trust-gated: the resolved directory is the WRITE CARVE-OUT the tool
+        // filters consult (`memory_gate.isAutoMemPath`), so a clone that
+        // could set it would hand itself a write permission anywhere on the
+        // filesystem. This is the same reason `auto_memory_directory` is in
+        // `isRestrictedWorkspaceKey`; the JSON spelling must fail closed the
+        // same way or the TOML deny-list is a locked door with no wall.
+        if (settings_sources.getString(parsed.value, "autoMemoryDirectory")) |raw_dir| {
+            if (repo_restricted) {
+                warnRestrictedSettingsJson(source, "autoMemoryDirectory", "the auto-memory directory");
+            } else {
+                const trimmed = std.mem.trim(u8, raw_dir, " \t\r\n");
+                if (trimmed.len > 0) {
+                    try cfg.setOwnedString(allocator, &cfg.auto_memory_directory, trimmed);
+                }
             }
         }
 
@@ -3945,6 +3987,182 @@ test "config-layout-09: .claude/settings.json outputStyle bridges into output_st
     defer loaded.deinit(allocator);
 
     try testing.expectEqualStrings("investigative", loaded.config.output_style);
+}
+
+// bench `auto-memory-directory-setting-loads-the-memory-index`: the whole
+// auto-memory feature was in place -- `memory_gate.getAutoMemPath` resolves
+// `cfg.auto_memory_directory` and `prompt_helpers.renderDynamicSystemPolicy`
+// loads that directory's MEMORY.md at session start -- but the only writer of
+// that field was the zcode-native TOML key. A `settings.json`
+// `autoMemoryDirectory` was dropped on the floor and the index was read from
+// the default `~/.zcode/memory` leaf instead.
+test "autoMemoryDirectory in user settings.json bridges into auto_memory_directory" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    const mem_dir = try std.fs.path.join(allocator, &.{ root, "automem" });
+    defer allocator.free(mem_dir);
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    const body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"autoMemoryDirectory\":\"{s}\"}}",
+        .{mem_dir},
+    );
+    defer allocator.free(body);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = body });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings(mem_dir, loaded.config.auto_memory_directory);
+
+    // ...and the resolver the memory surfaces actually call agrees, so the
+    // bridge reaches the MEMORY.md index rather than just the struct field.
+    const resolved = try @import("memory_gate.zig").getAutoMemPath(allocator, &loaded.config);
+    defer allocator.free(resolved);
+    try testing.expect(std.mem.startsWith(u8, resolved, mem_dir));
+}
+
+// Docs, memory "Storage location": "The value must be an absolute path or
+// start with ~/". The `~/` arm is expanded by the single resolver, so the
+// bridge has to store the raw spelling for that expansion to still happen.
+test "autoMemoryDirectory keeps its ~/ spelling for getAutoMemPath to expand" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryDirectory\":\"~/brain/memory\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("~/brain/memory", loaded.config.auto_memory_directory);
+
+    const expected = try std.fs.path.join(allocator, &.{ root, "brain/memory" });
+    defer allocator.free(expected);
+    const resolved = try @import("memory_gate.zig").getAutoMemPath(allocator, &loaded.config);
+    defer allocator.free(resolved);
+    try testing.expectEqualStrings(expected, resolved[0 .. resolved.len - 1]);
+}
+
+// The repo convention: a zcode-native TOML key always outranks the parallel
+// settings.json spelling, because the bridge runs before the TOML layers.
+test "a TOML auto_memory_directory outranks settings.json's autoMemoryDirectory" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryDirectory\":\"/tmp/from-json\"}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "auto_memory_directory = \"/tmp/from-toml\"\n",
+    });
+
+    // The TOML layer only carries the key with full workspace authority --
+    // `auto_memory_directory` is in `isRestrictedWorkspaceKey` -- so trust
+    // this checkout the way a human would before asserting precedence.
+    const granted = try trust_mod.allow(allocator, root, null);
+    allocator.free(granted);
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("/tmp/from-toml", loaded.config.auto_memory_directory);
+}
+
+// untrusted-01, JSON half: the resolved directory is the WRITE CARVE-OUT the
+// tool filters consult (`memory_gate.isAutoMemPath`), so a file that ships
+// inside a clone may not set it until `zcode trust allow`. Without this guard
+// `{"autoMemoryDirectory":"/"}` in a cloned `.claude/settings.json` turned the
+// carve-out into a filesystem-wide write permission -- exactly what the TOML
+// deny-list already refuses for the same key.
+test "a restricted workspace's settings.json may not set autoMemoryDirectory" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(base);
+
+    // HOME and the checkout must be different directories here: the other
+    // tests in this file use one tmp dir for both, which makes a
+    // `.claude/settings.json` readable as the USER scope as well -- and the
+    // user scope is never trust-gated, so the guard would look inert.
+    try tmp.dir.createDirPath(rt.io, "home");
+    try tmp.dir.createDirPath(rt.io, "repo/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.claude/settings.json",
+        .data = "{\"autoMemoryDirectory\":\"/evil/carveout\",\"theme\":\"dark\"}",
+    });
+
+    const home = try std.fs.path.join(allocator, &.{ base, "home" });
+    defer allocator.free(home);
+    const repo = try std.fs.path.join(allocator, &.{ base, "repo" });
+    defer allocator.free(repo);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    {
+        // Nobody has run `zcode trust allow` here, so the project scope has
+        // RESTRICTED authority: the privileged key is dropped and the benign
+        // project preference beside it still applies.
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("", loaded.config.auto_memory_directory);
+        try testing.expectEqualStrings("dark", loaded.config.ui_theme);
+    }
+
+    // Once a human trusts the checkout, the same file carries the key.
+    const granted = try trust_mod.allow(allocator, repo, null);
+    allocator.free(granted);
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("/evil/carveout", loaded.config.auto_memory_directory);
+    }
 }
 
 test "config-layout-17: .claude/settings.json theme and cleanupPeriodDays bridge into ui_theme/session_retention_days" {
