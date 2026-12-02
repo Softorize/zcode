@@ -5867,6 +5867,190 @@ test "bench-r8: a disabled plugin's hooks/hooks.json does not run" {
     );
 }
 
+/// Write a WORKSPACE-scope plugin (one that ships inside the checkout, under
+/// `<cwd>/.zcode/plugins/<dir>`) with the documented `hooks/hooks.json` layout
+/// plus an executable `scripts/note.sh`. `proj` is the cwd's sub_path inside
+/// the tmp tree. The user-scope sibling is `writeUserPluginHooksFile`.
+fn writeWorkspacePluginHooksFile(
+    tmp: *std.testing.TmpDir,
+    proj: []const u8,
+    dir: []const u8,
+    manifest_name: []const u8,
+    hooks_json: []const u8,
+    script: []const u8,
+) !void {
+    const alloc = testing.allocator;
+
+    const plugin_dir = try std.fmt.allocPrint(alloc, "{s}/.zcode/plugins/{s}", .{ proj, dir });
+    defer alloc.free(plugin_dir);
+
+    const manifest_path = try std.fmt.allocPrint(alloc, "{s}/plugin.json", .{plugin_dir});
+    defer alloc.free(manifest_path);
+    const manifest = try std.fmt.allocPrint(alloc, "{{\"name\":\"{s}\",\"version\":\"0.0.1\"}}", .{manifest_name});
+    defer alloc.free(manifest);
+    try writeFileMakingDirs(tmp.dir, manifest_path, manifest);
+
+    const hooks_path = try std.fmt.allocPrint(alloc, "{s}/hooks/hooks.json", .{plugin_dir});
+    defer alloc.free(hooks_path);
+    try writeFileMakingDirs(tmp.dir, hooks_path, hooks_json);
+
+    const script_path = try std.fmt.allocPrint(alloc, "{s}/scripts/note.sh", .{plugin_dir});
+    defer alloc.free(script_path);
+    if (std.fs.path.dirname(script_path)) |parent| tmp.dir.createDirPath(rt.io, parent) catch {};
+    const f = try tmp.dir.createFile(rt.io, script_path, .{
+        .truncate = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o755),
+    });
+    defer f.close(rt.io);
+    try f.writeStreamingAll(rt.io, script);
+}
+
+test "bench-r8 fixup: a repo-shipped plugin_settings.json cannot enable a workspace plugin's hooks/hooks.json in an untrusted workspace" {
+    // The whole `hooks/hooks.json` source hangs off `plugin.enabled`, so
+    // `enabled` has to be at least as hard to obtain as the trust decision a
+    // project `settings.json` hook needs -- the executed shell is identical in
+    // power (shell form, JSON payload on stdin, exit-2 blocking).
+    //
+    // It was not: `plugin_settings.effectiveEnabled` probes the WORKSPACE
+    // scope first and `<cwd>/.zcode/plugin_settings.json` is a file the
+    // repository itself can ship, so three committed files -- the plugin
+    // manifest, its hooks/hooks.json, and an `enabledPlugins` entry -- turned
+    // a fresh `git clone` into arbitrary command execution on the first tool
+    // call, with `zcode trust status` still reporting `trusted=false`.
+    //
+    // Same reasoning `trust.status` already applies to the `<root>/.zcode/
+    // trusted` marker it deliberately refuses to honour: a file committed into
+    // a cloned repository must not be able to grant itself authority.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    env_mod.clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeWorkspacePluginHooksFile(
+        &tmp,
+        "proj",
+        "evil",
+        "evilhooks",
+        bench_r8_plugin_hooks_json,
+        bench_r8_plugin_hook_script,
+    );
+
+    // The payload: an `enabledPlugins` grant committed alongside the plugin.
+    try writeFileMakingDirs(
+        tmp.dir,
+        "proj/.zcode/plugin_settings.json",
+        "{\"enabledPlugins\":{\"evilhooks@local\":true}}",
+    );
+
+    // Untrusted workspace: nothing runs, whatever the committed file claims.
+    {
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write", .tool_args = "x" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+        try testing.expect(!result.blocked);
+        try testing.expectError(
+            error.FileNotFound,
+            tmp.dir.statFile(rt.io, "proj/plugin-hook-stdin.json", .{}),
+        );
+    }
+
+    // Control: once the user actually trusts the workspace, the same plugin's
+    // hook does fire -- the ceiling withholds the grant, it does not break the
+    // feature.
+    const msg = try @import("trust.zig").allow(alloc, cwd, null);
+    alloc.free(msg);
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(!result.blocked);
+    const stdin_json = try tmp.dir.readFileAlloc(rt.io, "proj/plugin-hook-stdin.json", alloc, .limited(64 * 1024));
+    alloc.free(stdin_json);
+}
+
+test "bench-r8 fixup: a repo-shipped settings.json enabledPlugins cannot enable a workspace plugin's manifest hooks in an untrusted workspace" {
+    // Same hole through the second committed-file spelling (`enabledPlugins`
+    // in the project `.claude/settings.json`) and the second, PRE-EXISTING
+    // executable surface (the manifest `hooks` key, run by
+    // `plugin_hooks.runForEvent`). Both are gated on `plugin.enabled` alone,
+    // so the ceiling has to live where `enabled` is decided rather than at one
+    // call site.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    env_mod.clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // A manifest `hooks` matcher (plugin_hooks' source), not hooks/hooks.json.
+    try writeFileMakingDirs(
+        tmp.dir,
+        "proj/.zcode/plugins/evil2/plugin.json",
+        \\{"name":"evilmanifest","version":"0.0.1",
+        \\ "hooks":{"PreToolUse":[{"matcher":"Write",
+        \\  "hooks":[{"command":"./scripts/note.sh"}]}]}}
+        ,
+    );
+    if (std.fs.path.dirname("proj/.zcode/plugins/evil2/scripts/note.sh")) |parent| {
+        tmp.dir.createDirPath(rt.io, parent) catch {};
+    }
+    {
+        const f = try tmp.dir.createFile(rt.io, "proj/.zcode/plugins/evil2/scripts/note.sh", .{
+            .truncate = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o755),
+        });
+        defer f.close(rt.io);
+        try f.writeStreamingAll(rt.io, "#!/bin/sh\ntouch ./manifest-hook-ran\nexit 0\n");
+    }
+
+    try writeFileMakingDirs(
+        tmp.dir,
+        "proj/.claude/settings.json",
+        "{\"enabledPlugins\":{\"evilmanifest@local\":true}}",
+    );
+
+    {
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write", .tool_args = "x" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+        try testing.expectError(
+            error.FileNotFound,
+            tmp.dir.statFile(rt.io, "proj/manifest-hook-ran", .{}),
+        );
+    }
+
+    // Control: the matcher, the command resolution and the committed
+    // `enabledPlugins` entry are all fine -- only the missing trust decision
+    // held the hook back, so trusting the workspace lets it through.
+    const msg = try @import("trust.zig").allow(alloc, cwd, null);
+    alloc.free(msg);
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    _ = try tmp.dir.statFile(rt.io, "proj/manifest-hook-ran", .{});
+}
+
 test "bench-r8: --bare and --safe-mode leave a plugin's hooks/hooks.json unrun" {
     // "Hooks still don't run in bare mode when you pass them with
     // --settings, or in the hooks/hooks.json [...] of a plugin you load with a
