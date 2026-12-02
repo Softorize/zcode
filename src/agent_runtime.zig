@@ -1075,7 +1075,26 @@ pub const AgentRuntime = struct {
     /// there is no other "skill ended" signal for an inline run, mirroring the
     /// reference's session-wide tool-permission-context union) and on a forked
     /// skill's child runtime (scoped to that child's lifetime by construction).
+    ///
+    /// This slot holds the MODEL's restriction only. The one a user-invoked
+    /// `/name` turn runs under lives in `turn_skill_restriction`, because the
+    /// "replacing any prior restriction" rule above is exactly what must NOT
+    /// apply to it.
     active_skill_restriction: ActiveSkillRestriction = .{},
+    /// The tool-surface restriction of the skill a USER invoked (`/name`,
+    /// `/skill <name> <args>`), scoped to that one turn.
+    ///
+    /// A SECOND slot rather than a second occupant of the one above, because
+    /// the two have opposite lifetime rules. `setActiveSkillRestriction`
+    /// replaces its slot unconditionally -- an inline skill the model runs with
+    /// no tool frontmatter lifts whatever was there, which is right for a
+    /// restriction the model installed itself and wrong for the restriction the
+    /// user's turn is running under: with one slot, a deny list is one
+    /// `Skill action=run` away from being lifted from inside the very turn it
+    /// was installed for. Both slots are consulted by
+    /// `blockedBySkillRestriction`, so the denials compose (a tool has to clear
+    /// both) and neither layer can widen the other.
+    turn_skill_restriction: ActiveSkillRestriction = .{},
     session_approved_tools: std.StringHashMap(void),
     /// Skill names invoked this session. A runtime field (not history), so it
     /// survives compaction; re-surfaced in the awareness listing each turn so
@@ -1814,6 +1833,7 @@ pub const AgentRuntime = struct {
         self.history.deinit();
         freeSnapshot(self.allocator, self.snapshot);
         self.active_skill_restriction.deinit(self.allocator);
+        self.turn_skill_restriction.deinit(self.allocator);
         self.clearSessionApprovedTools();
         self.session_approved_tools.deinit();
         self.clearInvokedSkills();
@@ -5246,8 +5266,24 @@ pub const AgentRuntime = struct {
     /// those names (mirrors the precedence documented on `SkillSpec.
     /// disallowed_tools`: ignored once `allowed_tools` is set). No active
     /// restriction (the common case) always returns null.
+    ///
+    /// BOTH layers are consulted -- the user's turn-scoped restriction and the
+    /// model's session-scoped one -- and a tool has to clear both, so neither
+    /// can widen the other. The user's layer goes first so that when both would
+    /// deny, the refusal the model reads names the skill the USER invoked.
     fn blockedBySkillRestriction(self: *AgentRuntime, name: []const u8, args: []const u8) !?ToolTrace {
-        const restriction = self.active_skill_restriction;
+        if (try self.skillRestrictionDenial(self.turn_skill_restriction, name, args)) |trace| return trace;
+        return self.skillRestrictionDenial(self.active_skill_restriction, name, args);
+    }
+
+    /// One layer of the check above: the denial trace `restriction` produces for
+    /// `name`, or null when that layer permits it.
+    fn skillRestrictionDenial(
+        self: *AgentRuntime,
+        restriction: ActiveSkillRestriction,
+        name: []const u8,
+        args: []const u8,
+    ) !?ToolTrace {
         if (restriction.allowed_tools.len == 0 and restriction.disallowed_tools.len == 0) return null;
         if (!skills_types.isToolBlockedBySkillRestriction(restriction.allowed_tools, restriction.disallowed_tools, name)) return null;
 
@@ -5275,10 +5311,47 @@ pub const AgentRuntime = struct {
     /// doc comment for the lifetime rule. Best-effort: an allocation failure
     /// leaves the previous restriction in place rather than propagating an
     /// error out of the skill-run path.
-    fn setActiveSkillRestriction(self: *AgentRuntime, spec: *const skills_types.SkillSpec) void {
+    pub fn setActiveSkillRestriction(self: *AgentRuntime, spec: *const skills_types.SkillSpec) void {
         const built = buildActiveSkillRestriction(self.allocator, spec) catch return;
         self.active_skill_restriction.deinit(self.allocator);
         self.active_skill_restriction = built;
+    }
+
+    /// What `setTurnSkillRestriction` hands back and `restoreTurnSkillRestriction`
+    /// consumes: the restriction that occupied the turn slot before, moved out
+    /// by value. Mirrors the `AllowedToolsGrant` mark the same call sites use
+    /// for the other half of the frontmatter pair.
+    pub const TurnSkillRestrictionMark = struct {
+        installed: bool = false,
+        saved: ActiveSkillRestriction = .{},
+    };
+
+    /// Install a USER-invoked turn's skill tool-surface restriction
+    /// (`/name`, `/skill <name> <args>`), scoped to that turn.
+    ///
+    /// The previous occupant is SAVED into the returned mark and put back by
+    /// `restoreTurnSkillRestriction`, rather than the slot being blanked on the
+    /// way out: a turn must not be able to erase a restriction it did not
+    /// install.
+    ///
+    /// Unlike `setActiveSkillRestriction` this returns an error instead of
+    /// quietly leaving the tool pool open -- a restriction that cannot be
+    /// installed has to fail the turn, not widen it.
+    pub fn setTurnSkillRestriction(self: *AgentRuntime, spec: *const skills_types.SkillSpec) !TurnSkillRestrictionMark {
+        const built = try buildActiveSkillRestriction(self.allocator, spec);
+        const saved = self.turn_skill_restriction;
+        self.turn_skill_restriction = built;
+        return .{ .installed = true, .saved = saved };
+    }
+
+    /// Release a turn-scoped restriction, restoring whatever the mark saved.
+    /// A zero mark (nothing was installed) is a no-op, so the call site can
+    /// `defer` it unconditionally.
+    pub fn restoreTurnSkillRestriction(self: *AgentRuntime, mark: *TurnSkillRestrictionMark) void {
+        if (!mark.installed) return;
+        self.turn_skill_restriction.deinit(self.allocator);
+        self.turn_skill_restriction = mark.saved;
+        mark.* = .{};
     }
 
     fn tryExecuteSkillRun(self: *AgentRuntime, name: []const u8, args: []const u8) !?ToolTrace {
@@ -5303,6 +5376,30 @@ pub const AgentRuntime = struct {
             // Local miss: route to an MCP-server prompt if one matches.
             return self.tryMcpSkillRun(name, args, skill_name, skill_args);
         defer spec.deinit(self.allocator);
+
+        // settings.json `skillOverrides`: the documented table makes both
+        // `user-invocable-only` and `off` "Listed to Claude: Hidden", and the
+        // listing is not the enforcement -- a model that names a hidden skill
+        // anyway (from memory, a transcript, or a file that mentions it) has to
+        // be refused here, or the setting is a suggestion. Checked BEFORE the
+        // frontmatter gate below for the same reason `skill_visibility` checks
+        // it first: it is the state an administrator imposed on a SKILL.md they
+        // cannot edit, so it outranks whatever that file says.
+        if (!spec.listing_visibility.listedToModel()) {
+            return ToolTrace{
+                .name = try self.allocator.dupe(u8, name),
+                .args = try self.allocator.dupe(u8, args),
+                .risk = .LOW,
+                .approval_state = .denied,
+                .executed = false,
+                .duration_ms = 0,
+                .output = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Skill {s} cannot be used with the Skill tool due to the skillOverrides setting",
+                    .{spec.name},
+                ),
+            };
+        }
 
         // skills-01: a skill its author marked `disable-model-invocation: true`
         // must NEVER run when the MODEL invokes Skill action=run -- only the
@@ -7849,8 +7946,9 @@ pub const AgentRuntime = struct {
     ///
     /// The docs describe `allowed-tools` as "the tools Claude may use without
     /// asking during the turn that invoked the command" -- a grant, never a
-    /// restriction (the narrowing half is `disallowed-tools`, handled by
-    /// `setActiveSkillRestriction`), and scoped to that one turn. Both halves
+    /// restriction (the narrowing half is `disallowed-tools`, handled for a
+    /// user-invoked turn by `setTurnSkillRestriction`), and scoped to that one
+    /// turn. Both halves
     /// of that sentence are load-bearing here:
     ///
     ///   * **the turn.** The caller must pair this with
@@ -11100,6 +11198,244 @@ test "bundled-skills-03/17: an active skill's allowed-tools/disallowed-tools res
         var write_trace = try h.runtime.executeToolCallDispatch("Write", "file_path=note.txt;content=now ok");
         defer write_trace.deinit(alloc);
         try testing.expect(write_trace.executed);
+    }
+}
+
+// A user-invoked turn's `disallowed-tools` restriction must survive the model
+// running an inline skill of its own. The model-invoked slot is deliberately
+// "last skill wins" (an unrestricted inline skill lifts an earlier
+// model-installed restriction, asserted by case (c) above); that rule must not
+// reach the restriction the USER's `/name` turn is running under, or the deny
+// list is one `Skill action=run` away from being lifted from inside the very
+// turn it was installed for.
+test "a user turn's skill restriction is not liftable by a model-invoked skill" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/unrestricted/SKILL.md",
+        \\---
+        \\name: unrestricted
+        \\description: no tool restriction at all
+        \\---
+        \\Anything goes.
+        \\
+    );
+    try skillGuardWriteFile(tmp.dir, "note.txt", "hello\n");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    try h.runtime.permission_rules.addRule(.allow, .global, "Skill", "*", "test", 1, "test");
+
+    // The user typed `/notools ...`: the turn runs under the skill's
+    // `disallowed-tools: Bash`.
+    var name = "notools".*;
+    var denied = "Bash".*;
+    var deny_list = [_][]u8{&denied};
+    const view = skills_types.restrictionView(&name, &.{}, &deny_list);
+    var mark = try h.runtime.setTurnSkillRestriction(&view);
+    defer h.runtime.restoreTurnSkillRestriction(&mark);
+
+    {
+        var bash_trace = try h.runtime.executeToolCallDispatch("Bash", "command=echo hi");
+        defer bash_trace.deinit(alloc);
+        try testing.expect(!bash_trace.executed);
+    }
+
+    // Mid-turn, the model runs an inline skill that declares no tool
+    // frontmatter. That lifts the MODEL's slot, and must leave the user's
+    // turn-scoped restriction standing.
+    {
+        var run_trace = (try h.runtime.tryExecuteSkillRun("Skill", "{\"action\":\"run\",\"name\":\"unrestricted\"}")).?;
+        defer run_trace.deinit(alloc);
+        try testing.expect(run_trace.executed);
+    }
+
+    {
+        var bash_trace = try h.runtime.executeToolCallDispatch("Bash", "command=echo hi");
+        defer bash_trace.deinit(alloc);
+        try testing.expect(!bash_trace.executed);
+        try testing.expect(std.mem.indexOf(u8, bash_trace.output, "notools") != null);
+    }
+}
+
+// The way out of the same turn: clearing the user turn's restriction must
+// RESTORE what was there, not blank the slot -- a `/name` turn that overwrote
+// the slot with an empty restriction on its way out wiped a session-persistent
+// restriction a model-invoked inline skill had installed earlier.
+test "clearing a user turn's skill restriction leaves a model-installed one standing" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/no-editing/SKILL.md",
+        \\---
+        \\name: no-editing
+        \\description: never write or edit
+        \\disallowed-tools: Write, Edit
+        \\---
+        \\Investigate, but never modify a file.
+        \\
+    );
+    try skillGuardWriteFile(tmp.dir, "note.txt", "hello\n");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    try h.runtime.permission_rules.addRule(.allow, .global, "Skill", "*", "test", 1, "test");
+
+    // The model ran `no-editing` earlier in the session: Write is out.
+    {
+        var run_trace = (try h.runtime.tryExecuteSkillRun("Skill", "{\"action\":\"run\",\"name\":\"no-editing\"}")).?;
+        defer run_trace.deinit(alloc);
+        try testing.expect(run_trace.executed);
+    }
+
+    // A later user-invoked `/notools` turn installs and then releases its own
+    // restriction.
+    {
+        var name = "notools".*;
+        var denied = "Bash".*;
+        var deny_list = [_][]u8{&denied};
+        const view = skills_types.restrictionView(&name, &.{}, &deny_list);
+        var mark = try h.runtime.setTurnSkillRestriction(&view);
+        h.runtime.restoreTurnSkillRestriction(&mark);
+    }
+
+    // `no-editing` is still the active skill, so Write is still refused.
+    var write_trace = try h.runtime.executeToolCallDispatch("Write", "file_path=note.txt;content=nope");
+    defer write_trace.deinit(alloc);
+    try testing.expect(!write_trace.executed);
+    try testing.expect(std.mem.indexOf(u8, write_trace.output, "no-editing") != null);
+}
+
+// settings.json `skillOverrides` is enforcement, not decoration: the documented
+// table says `user-invocable-only` and `off` are "Listed to Claude: Hidden",
+// and a model that names a hidden skill anyway (from memory, a transcript, or a
+// file that mentions it) must be refused rather than handed the body. The
+// frontmatter twin of this gate (`disable-model-invocation`) is one branch away
+// in the same function.
+test "skillOverrides: the model-invoked Skill run path refuses a skill hidden from it" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const skill_settings = @import("core/skill_settings.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/hidden-from-claude/SKILL.md",
+        \\---
+        \\name: hidden-from-claude
+        \\description: a skill settings took away from the model
+        \\---
+        \\HIDDEN-BODY-R8 is the body.
+        \\
+    );
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/fully-off/SKILL.md",
+        \\---
+        \\name: fully-off
+        \\description: a skill settings took away from everyone
+        \\---
+        \\OFF-BODY-R8 is the body.
+        \\
+    );
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    try h.runtime.permission_rules.addRule(.allow, .global, "Skill", "*", "test", 1, "test");
+
+    var n1 = "hidden-from-claude".*;
+    var n2 = "fully-off".*;
+    var entries = [_]skill_settings.Overrides.Entry{
+        .{ .name = &n1, .state = .user_invocable_only },
+        .{ .name = &n2, .state = .off },
+    };
+    skill_settings.test_entries = &entries;
+    defer skill_settings.test_entries = &.{};
+
+    // `user-invocable-only`: the user keeps it, the model does not.
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", "{\"action\":\"run\",\"name\":\"hidden-from-claude\"}")).?;
+        defer trace.deinit(alloc);
+        try testing.expect(!trace.executed);
+        try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "skillOverrides") != null);
+        // The body never reaches the model.
+        try testing.expect(std.mem.indexOf(u8, trace.output, "HIDDEN-BODY-R8") == null);
+    }
+
+    // `off`: hidden from both audiences, so the model is refused here too.
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", "{\"action\":\"run\",\"name\":\"fully-off\"}")).?;
+        defer trace.deinit(alloc);
+        try testing.expect(!trace.executed);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "OFF-BODY-R8") == null);
     }
 }
 

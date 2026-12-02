@@ -31,6 +31,64 @@ pub fn contextName(ctx: SkillContext) []const u8 {
     };
 }
 
+/// How much of a skill the two audiences get to see, as the settings.json
+/// `skillOverrides` map states it (public docs, "Override skill visibility from
+/// settings"). The documented table:
+///
+///     value                   listed to Claude     in the `/` menu
+///     "on"                    name + description   yes
+///     "name-only"             name only            yes
+///     "user-invocable-only"   hidden               yes
+///     "off"                   hidden               hidden
+///
+/// A skill absent from `skillOverrides` is `.on`, which is why that is the
+/// field default on `SkillSpec` -- a construction site that knows nothing about
+/// overrides keeps the pre-existing behaviour.
+///
+/// The enum lives in this leaf module (rather than beside the settings reader
+/// in `skill_settings.zig`) so `SkillSpec` can carry it without this module
+/// gaining a dependency on the settings machinery.
+pub const ListingVisibility = enum {
+    on,
+    name_only,
+    user_invocable_only,
+    off,
+
+    /// Whether the awareness listing injected for the model may show this
+    /// skill at all.
+    pub fn listedToModel(self: ListingVisibility) bool {
+        return switch (self) {
+            .on, .name_only => true,
+            .user_invocable_only, .off => false,
+        };
+    }
+
+    /// Whether the listing may show the skill's description/when-to-use text,
+    /// as opposed to its bare name.
+    pub fn showsDescription(self: ListingVisibility) bool {
+        return self == .on;
+    }
+
+    /// Whether the user-facing `/` menu (and `/name` invocation) may reach it.
+    pub fn listedToUser(self: ListingVisibility) bool {
+        return self != .off;
+    }
+};
+
+/// Parse one `skillOverrides` value: exactly the four documented spellings,
+/// case- and whitespace-insensitive. Returns null for anything else, so an
+/// unrecognised value is SKIPPED and the skill keeps its default `.on` -- a
+/// typo must not be able to hide a skill, and guessing at a near-miss spelling
+/// would make a typo and a real state indistinguishable to whoever wrote it.
+pub fn parseListingVisibility(raw: []const u8) ?ListingVisibility {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(trimmed, "on")) return .on;
+    if (std.ascii.eqlIgnoreCase(trimmed, "name-only")) return .name_only;
+    if (std.ascii.eqlIgnoreCase(trimmed, "user-invocable-only")) return .user_invocable_only;
+    if (std.ascii.eqlIgnoreCase(trimmed, "off")) return .off;
+    return null;
+}
+
 pub const SkillSpec = struct {
     name: []u8,
     description: []u8,
@@ -85,6 +143,13 @@ pub const SkillSpec = struct {
     /// the loader itself does not interpret), preserved opaquely the same way
     /// `hooks_json` is. Empty string = no metadata declared.
     metadata_json: []u8,
+    /// settings.json `skillOverrides` state for this skill, resolved at load
+    /// time by `skills.applyOverrides` from the table `skill_settings`
+    /// reads off the settings sources (see `ListingVisibility`).
+    /// Defaults to `.on` -- the documented behaviour for a skill with no
+    /// override entry -- so every construction site that predates the setting
+    /// keeps working unchanged. Not an owned field: nothing to free.
+    listing_visibility: ListingVisibility = .on,
 
     pub fn deinit(self: *SkillSpec, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -154,6 +219,48 @@ pub fn clone(allocator: std.mem.Allocator, skill: *const SkillSpec) !SkillSpec {
         .disallowed_tools = try dupeStrList(allocator, skill.disallowed_tools),
         .argument_hint = try allocator.dupe(u8, skill.argument_hint),
         .metadata_json = try allocator.dupe(u8, skill.metadata_json),
+        // Not an owned field, but it must be carried: `findByName` clones the
+        // spec it returns, and a clone that reset this to the `.on` default
+        // would hand every consumer downstream of it an un-overridden skill.
+        .listing_visibility = skill.listing_visibility,
+    };
+}
+
+/// A NON-OWNING `SkillSpec` carrying only the three fields the agent runtime's
+/// skill tool-surface restriction reads (`name`, `allowed_tools`,
+/// `disallowed_tools`); every other field is an empty borrowed slice.
+///
+/// It exists for the user-invoked `/name` path, which resolves a skill, keeps
+/// only the frontmatter the turn has to act on, and drops the spec long before
+/// the restriction is installed. Rebuilding a whole owned spec there just to
+/// hand three lists to `AgentRuntime.setActiveSkillRestriction` would allocate
+/// (and have to free) a dozen strings nobody reads.
+///
+/// The result owns NOTHING: never call `deinit` on it, and never let it outlive
+/// the slices passed in.
+pub fn restrictionView(name: []u8, allowed_tools: [][]u8, disallowed_tools: [][]u8) SkillSpec {
+    return .{
+        .name = name,
+        .description = &.{},
+        .when_to_use = &.{},
+        .prompt = &.{},
+        .scope = .user,
+        .source_path = &.{},
+        .allowed_tools = allowed_tools,
+        .arg_names = &.{},
+        .model = &.{},
+        .effort = &.{},
+        .context = .inline_skill,
+        .agent = &.{},
+        .paths = &.{},
+        .user_invocable = true,
+        .disable_model_invocation = false,
+        .version = &.{},
+        .aliases = &.{},
+        .hooks_json = &.{},
+        .disallowed_tools = disallowed_tools,
+        .argument_hint = &.{},
+        .metadata_json = &.{},
     };
 }
 
@@ -1074,4 +1181,21 @@ test "parseBool and parseContext defaults" {
     try testing.expectEqual(SkillContext.fork, parseContext("fork"));
     try testing.expectEqual(SkillContext.inline_skill, parseContext(null));
     try testing.expectEqual(SkillContext.inline_skill, parseContext("inline"));
+}
+
+test "restrictionView carries only the three restriction fields and owns nothing" {
+    var name = "notools".*;
+    var tool = "Bash".*;
+    var disallowed = [_][]u8{&tool};
+    const view = restrictionView(&name, &.{}, &disallowed);
+
+    try std.testing.expectEqualStrings("notools", view.name);
+    try std.testing.expectEqual(@as(usize, 0), view.allowed_tools.len);
+    try std.testing.expectEqual(@as(usize, 1), view.disallowed_tools.len);
+    try std.testing.expectEqualStrings("Bash", view.disallowed_tools[0]);
+    // Every other string field is empty, so nothing downstream mistakes the
+    // view for a loadable skill -- and there is nothing to free.
+    try std.testing.expectEqual(@as(usize, 0), view.prompt.len);
+    try std.testing.expectEqual(@as(usize, 0), view.description.len);
+    try std.testing.expectEqual(@as(usize, 0), view.source_path.len);
 }

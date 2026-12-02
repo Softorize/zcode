@@ -303,6 +303,7 @@ comptime {
     _ = @import("core/skill_types.zig");
     _ = @import("core/skill_listing.zig");
     _ = @import("core/skill_visibility.zig");
+    _ = @import("core/skill_settings.zig");
     _ = @import("core/skillify.zig");
     _ = @import("core/command_namespace.zig");
     _ = @import("core/cron.zig");

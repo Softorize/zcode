@@ -804,11 +804,35 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         if (std.mem.indexOfScalar(u8, requested, ' ')) |space_idx| {
             const name = std.mem.trim(u8, requested[0..space_idx], " \t");
             const args = std.mem.trim(u8, requested[space_idx + 1 ..], " \t");
-            const prompt = try skills_mod.renderRun(allocator, runtime.cwd, name, args, runtime.session_id);
-            defer allocator.free(prompt);
-            // Record the invocation for usage-frequency ranking (misc-utils-15).
-            skill_usage_mod.recordSkill(allocator, name);
-            return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(prompt, null, .execution));
+            // `/skill <name> <args>` is the same user-invoked skill run as
+            // `/name` -- the `/` typeahead emits exactly this spelling (see
+            // `renderPromptSuggestionSkills`) -- so it resolves through the
+            // same code and gets the same gates (`skillOverrides`,
+            // `user-invocable`) and the same frontmatter. It used to call
+            // `skills.renderRun` straight, which made it the one spelling that
+            // honoured neither.
+            //
+            // The resolver records the invocation for usage-frequency ranking
+            // (misc-utils-15), so there is no `recordSkill` call left here.
+            const outcome = try resolveSkillByName(allocator, runtime.cwd, name, args, runtime.session_id);
+            switch (outcome) {
+                // No such skill: the same `error.SkillNotFound` the direct
+                // `renderRun` call raised, so the REPL's error reporting is
+                // unchanged.
+                .none => return error.SkillNotFound,
+                .message => |msg| return @as(?[]u8, msg),
+                .prompt => |resolved| {
+                    var owned = resolved;
+                    defer owned.deinit(allocator);
+                    // The skill's `disallowed-tools`, for this turn only. The
+                    // `allowed-tools` grant the `/name` path takes is
+                    // deliberately NOT taken here: this arm never auto-approved
+                    // a tool, and widening it is not this fix's business.
+                    var skill_mark = try installTurnSkillRestriction(runtime, &owned);
+                    defer runtime.restoreTurnSkillRestriction(&skill_mark);
+                    return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(owned.text, null, .execution));
+                },
+            }
         }
         return @as(?[]u8, try skills_mod.renderDetail(allocator, runtime.cwd, requested));
     }
@@ -3110,12 +3134,45 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
                 // session-wide (let alone persisted) permission.
                 var tools_grant = runtime.grantTurnAllowedTools(owned.allowed_tools);
                 defer runtime.revokeTurnAllowedTools(&tools_grant);
+                // ...and the OTHER half of that frontmatter pair.
+                var skill_mark = try installTurnSkillRestriction(runtime, &owned);
+                defer runtime.restoreTurnSkillRestriction(&skill_mark);
                 return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(owned.text, null, .execution));
             },
         }
     }
 
     return null;
+}
+
+/// Install a resolved `/name` (or `/skill <name> <args>`) invocation's skill
+/// restriction for the turn it is about to dispatch, returning the mark the
+/// caller releases on the way out.
+///
+/// A skill's `disallowed-tools` removes those tools from the model's pool while
+/// the skill is active, and "in the main conversation, the restriction clears
+/// when you send a message after the turn that invokes the skill ends" -- so it
+/// is installed for this turn and released on the way out, exactly like the
+/// `allowed-tools` grant beside it. Enforcement is
+/// `AgentRuntime.blockedBySkillRestriction`, consulted at every tool dispatch.
+///
+/// It goes into the runtime's TURN-scoped slot, not the model's: an inline
+/// skill the model runs mid-turn replaces the model's slot unconditionally, so
+/// a user's restriction kept there would be liftable from inside the very turn
+/// it was installed for.
+///
+/// Only `disallowed-tools` installs anything. `allowed-tools` must NOT: the
+/// docs are explicit that it "does not restrict which tools are available:
+/// every tool remains callable", so narrowing the pool to it would turn a grant
+/// into a cage -- and a custom slash command's `allowed-tools` would start
+/// blocking every other tool.
+fn installTurnSkillRestriction(
+    runtime: *AgentRuntime,
+    resolved: *const Resolved,
+) !AgentRuntime.TurnSkillRestrictionMark {
+    if (resolved.disallowed_tools.len == 0) return .{};
+    const view = skill_types.restrictionView(resolved.name, &.{}, resolved.disallowed_tools);
+    return runtime.setTurnSkillRestriction(&view);
 }
 
 /// Result of resolving a `/<name>` slash command against custom commands and
@@ -3145,10 +3202,23 @@ pub const ResolveOutcome = union(enum) {
 pub const Resolved = struct {
     text: []u8,
     allowed_tools: [][]u8,
+    /// A skill's `disallowed-tools` frontmatter: the tools removed from the
+    /// model's pool for the turn that invoked the skill. Carried for the same
+    /// reason `allowed_tools` is -- the enforcement machinery
+    /// (`AgentRuntime.blockedBySkillRestriction`) existed and was fed only by
+    /// the MODEL-invoked `Skill action=run` path, so a user typing `/name`
+    /// bought the skill's grants and none of its restrictions. Empty for a
+    /// custom slash command, which has no such frontmatter key.
+    disallowed_tools: [][]u8 = &.{},
+    /// The resolved skill/command name, used as the restriction's label in the
+    /// refusal the model is shown. Owned.
+    name: []u8,
 
     pub fn deinit(self: *Resolved, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
+        allocator.free(self.name);
         skill_types.freeStrList(allocator, self.allowed_tools);
+        skill_types.freeStrList(allocator, self.disallowed_tools);
     }
 };
 
@@ -3167,17 +3237,49 @@ pub fn resolveCustomOrSkill(allocator: std.mem.Allocator, cwd: []const u8, comma
     // does NOT drop the expansion's `allowed_tools` any more: dropping it made
     // the same `/name` buy different permissions depending on which front end
     // the user typed it into.
-    var outcome = try slash_expansion.resolve(allocator, cwd, command, session_id);
+    return narrowOutcome(allocator, try slash_expansion.resolve(allocator, cwd, command, session_id));
+}
+
+/// Resolve the built-in `/skill <name> [args]` spelling: a SKILL by name, with
+/// no custom-command step (`/skill deploy` must not expand a command called
+/// `deploy`).
+///
+/// It shares `slash_expansion.resolveSkill` with the `/name` path above so both
+/// spellings of "run this skill" get the same gates and the same frontmatter.
+/// Before they shared it, this one called `skills.renderRun` directly and so
+/// honoured neither `skillOverrides` nor the skill's own `disallowed-tools`.
+pub fn resolveSkillByName(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+    session_id: []const u8,
+) !ResolveOutcome {
+    return narrowOutcome(allocator, try slash_expansion.resolveSkill(allocator, cwd, name, args, session_id));
+}
+
+/// Move an expansion's owned fields into the REPL's narrower `Resolved` shape.
+fn narrowOutcome(allocator: std.mem.Allocator, resolved: slash_expansion.Outcome) !ResolveOutcome {
+    var outcome = resolved;
     switch (outcome) {
         .none => return .none,
         .message => |m| return .{ .message = m },
         .expanded => |*exp| {
             const prompt = exp.prompt;
             const allowed = exp.allowed_tools;
+            const disallowed = exp.disallowed_tools;
+            const name = exp.name;
             exp.prompt = &.{};
             exp.allowed_tools = &.{};
+            exp.disallowed_tools = &.{};
+            exp.name = &.{};
             exp.deinit(allocator);
-            return .{ .prompt = .{ .text = prompt, .allowed_tools = allowed } };
+            return .{ .prompt = .{
+                .text = prompt,
+                .allowed_tools = allowed,
+                .disallowed_tools = disallowed,
+                .name = name,
+            } };
         },
     }
 }
@@ -5626,6 +5728,9 @@ fn renderPromptSuggestionSkills(allocator: std.mem.Allocator, runtime: *AgentRun
 
     for (skills) |skill| {
         if (!skill.user_invocable) continue;
+        // settings.json `skillOverrides: off` -- hidden from the `/` menu, and
+        // so from the typeahead cache that feeds it.
+        if (!skill.listing_visibility.listedToUser()) continue;
         const command = try std.fmt.allocPrint(allocator, "/skill {s}", .{skill.name});
         defer allocator.free(command);
         const label = try std.fmt.allocPrint(allocator, "skill:{s}", .{skill.name});
@@ -9113,6 +9218,169 @@ test "resolveCustomOrSkill carries the command's allowed-tools through to the ca
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "resolveCustomOrSkill carries a skill's disallowed-tools through to the caller" {
+    // The other half of the pair above. `grantTurnAllowedTools` was the only
+    // thing the dispatch path read, so a skill's `disallowed-tools` -- whose
+    // enforcement machinery already existed -- never reached the turn and the
+    // restriction object stayed empty for every USER-invoked `/name`.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/notools");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/notools/SKILL.md",
+        .data = "---\nname: notools\ndescription: Summarise without running commands\ndisallowed-tools: Bash\n---\nNOTOOLS-BODY is the body.\n",
+    });
+
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    const outcome = try resolveCustomOrSkill(allocator, cwd, "/notools", "");
+    switch (outcome) {
+        .prompt => |resolved| {
+            var owned = resolved;
+            defer owned.deinit(allocator);
+            try testing.expectEqual(@as(usize, 0), owned.allowed_tools.len);
+            try testing.expectEqual(@as(usize, 1), owned.disallowed_tools.len);
+            try testing.expectEqualStrings("Bash", owned.disallowed_tools[0]);
+            try testing.expectEqualStrings("notools", owned.name);
+            // The restriction the dispatch path installs is built from exactly
+            // those two lists, and only the deny half: `allowed-tools` "does
+            // not restrict which tools are available".
+            const view = skill_types.restrictionView(owned.name, &.{}, owned.disallowed_tools);
+            try testing.expectEqual(@as(usize, 0), view.allowed_tools.len);
+            try testing.expectEqualStrings("Bash", view.disallowed_tools[0]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolveSkillByName carries the same gates and frontmatter as the /name path" {
+    // `/skill <name> <args>` used to call `skills.renderRun` directly: it was
+    // the one user-facing spelling of "run this skill" that honoured neither
+    // the `skillOverrides` gate nor the skill's own `disallowed-tools`, even
+    // though the `/` typeahead emits exactly that spelling.
+    const allocator = testing.allocator;
+    const skill_settings = @import("core/skill_settings.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/notools");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/notools/SKILL.md",
+        .data = "---\nname: notools\ndescription: Summarise without running commands\ndisallowed-tools: Bash\n---\nNOTOOLS-BODY is the body.\n",
+    });
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/hidden");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/hidden/SKILL.md",
+        .data = "---\nname: hidden\ndescription: Turned off from settings\n---\nHIDDEN-BODY is the body.\n",
+    });
+
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // The frontmatter half: the restriction the dispatch path installs reaches
+    // this spelling too.
+    {
+        const outcome = try resolveSkillByName(allocator, cwd, "notools", "summarise", "");
+        switch (outcome) {
+            .prompt => |resolved| {
+                var owned = resolved;
+                defer owned.deinit(allocator);
+                try testing.expect(std.mem.indexOf(u8, owned.text, "NOTOOLS-BODY") != null);
+                try testing.expect(std.mem.indexOf(u8, owned.text, "summarise") != null);
+                try testing.expectEqual(@as(usize, 1), owned.disallowed_tools.len);
+                try testing.expectEqualStrings("Bash", owned.disallowed_tools[0]);
+                try testing.expectEqualStrings("notools", owned.name);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // The settings half: `skillOverrides: off` refuses the run instead of
+    // rendering the body.
+    {
+        var hidden_name = "hidden".*;
+        var entries = [_]skill_settings.Overrides.Entry{.{ .name = &hidden_name, .state = .off }};
+        skill_settings.test_entries = &entries;
+        defer skill_settings.test_entries = &.{};
+
+        const outcome = try resolveSkillByName(allocator, cwd, "hidden", "do it", "");
+        switch (outcome) {
+            .message => |msg| {
+                defer allocator.free(msg);
+                try testing.expect(std.mem.indexOf(u8, msg, "skillOverrides") != null);
+                try testing.expect(std.mem.indexOf(u8, msg, "HIDDEN-BODY") == null);
+            },
+            .prompt => |resolved| {
+                var owned = resolved;
+                owned.deinit(allocator);
+                return error.TestUnexpectedResult;
+            },
+            .none => return error.TestUnexpectedResult,
+        }
+    }
+
+    // A custom command of the same name is NOT reachable through this spelling:
+    // `/skill deploy` names a skill, never a command.
+    {
+        try tmp.dir.createDirPath(rt.io, ".claude/commands");
+        try tmp.dir.writeFile(rt.io, .{
+            .sub_path = ".claude/commands/cmdonly.md",
+            .data = "---\ndescription: a command, not a skill\n---\nCMD-BODY\n",
+        });
+        const outcome = try resolveSkillByName(allocator, cwd, "cmdonly", "", "");
+        switch (outcome) {
+            .none => {},
+            .message => |m| {
+                allocator.free(m);
+                return error.TestUnexpectedResult;
+            },
+            .prompt => |resolved| {
+                var owned = resolved;
+                owned.deinit(allocator);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+}
+
+test "/skill <name> <args> refuses a skill that skillOverrides turned off" {
+    // The dispatch arm itself, not just the resolver: a skill set to "off" is
+    // refused by `/hidden` and hidden from all four menus, so the second
+    // spelling must not still run it.
+    const allocator = testing.allocator;
+    const skill_settings = @import("core/skill_settings.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    // `RewindTestHarness` runs the session in `<root>/workspace`.
+    try tmp.dir.createDirPath(rt.io, "workspace/.claude/skills/hidden");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "workspace/.claude/skills/hidden/SKILL.md",
+        .data = "---\nname: hidden\ndescription: Turned off from settings\n---\nHIDDEN-BODY is the body.\n",
+    });
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+
+    var hidden_name = "hidden".*;
+    var entries = [_]skill_settings.Overrides.Entry{.{ .name = &hidden_name, .state = .off }};
+    skill_settings.test_entries = &entries;
+    defer skill_settings.test_entries = &.{};
+
+    const out = try replCommandCallback(&h.runtime, allocator, "/skill hidden do it");
+    try testing.expect(out != null);
+    defer allocator.free(out.?);
+    try testing.expect(std.mem.indexOf(u8, out.?, "skillOverrides") != null);
+    // The body was never rendered into a prompt, let alone dispatched.
+    try testing.expect(std.mem.indexOf(u8, out.?, "HIDDEN-BODY") == null);
 }
 
 test "resolveCustomOrSkill returns none for a genuinely unknown command" {

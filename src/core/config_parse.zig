@@ -576,6 +576,22 @@ fn applySettingsJsonBridge(
             cfg.always_thinking_enabled = v;
         }
 
+        // bench-r8: "skillListingMaxDescChars" (int) ->
+        // skill_listing_max_desc_chars. A per-entry cap on the skill
+        // awareness listing's description text; see that field's doc comment.
+        //
+        // <= 0 is treated as absent, like `bashOutputMaxChars` above: a
+        // literal 0 would mean "show the model no description for any skill",
+        // which is what `skillOverrides: name-only` is for, per skill, and is
+        // never what someone writing a cap meant. No upper clamp -- a cap
+        // larger than the longest description is simply inert, and the
+        // whole-listing character budget still bounds the output.
+        if (settings_sources.getInt(parsed.value, "skillListingMaxDescChars")) |chars| {
+            if (chars > 0) {
+                cfg.skill_listing_max_desc_chars = @intCast(@min(chars, std.math.maxInt(u32)));
+            }
+        }
+
         // config-layout-17: "autoCompactWindow" -> auto_compact_window (a
         // token count). The reference accepts a raw/shorthand string
         // ("auto", "500k", "200000") or a bare number; both forms are
@@ -4026,6 +4042,47 @@ test "config-layout-17: .claude/settings.json alwaysThinkingEnabled/autoCompactW
     try testing.expect(loaded.config.always_thinking_enabled);
     try testing.expectEqual(@as(u32, 500_000), loaded.config.auto_compact_window);
     try testing.expect(!loaded.config.include_co_authored_by);
+}
+
+test "bench-r8: .claude/settings.json skillListingMaxDescChars bridges into Config" {
+    const allocator = testing.allocator;
+
+    const cases = [_]struct { data: []const u8, expect: u32 }{
+        // A plain cap.
+        .{ .data = "{\"skillListingMaxDescChars\":48}", .expect = 48 },
+        // The documented default, stated explicitly.
+        .{ .data = "{\"skillListingMaxDescChars\":1536}", .expect = 1536 },
+        // <= 0 is treated as absent: 0 already means "unset" to the consumer,
+        // and a literal 0 ("show no description for any skill") is what
+        // skillOverrides: name-only is for, per skill.
+        .{ .data = "{\"skillListingMaxDescChars\":0}", .expect = 0 },
+        .{ .data = "{\"skillListingMaxDescChars\":-5}", .expect = 0 },
+        // A wrong-shaped value is skipped, not coerced.
+        .{ .data = "{\"skillListingMaxDescChars\":\"48\"}", .expect = 0 },
+        // Absent.
+        .{ .data = "{}", .expect = 0 },
+    };
+
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(root);
+
+        const env_mod = @import("env.zig");
+        defer env_mod.clearOverrides();
+        try env_mod.setOverride("HOME", root);
+        try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+        try tmp.dir.createDirPath(rt.io, ".claude");
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = case.data });
+
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, root, &opts);
+        defer loaded.deinit(allocator);
+
+        try testing.expectEqual(case.expect, loaded.config.skill_listing_max_desc_chars);
+    }
 }
 
 test "bench-r7: permissions.denyInsteadOfPrompting is a user/managed key a repository cannot set" {

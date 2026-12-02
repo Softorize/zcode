@@ -55,6 +55,7 @@ const bash_seg = @import("bash_segment_permission.zig");
 const security = @import("security.zig");
 const paths = @import("paths.zig");
 const hooks = @import("hooks.zig");
+const skill_settings = @import("skill_settings.zig");
 
 /// Wall-clock bound on one injected command.
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -95,7 +96,29 @@ pub const Options = struct {
     /// from disk", which is what the real call sites want; tests inject a
     /// store so they stay hermetic.
     rules: ?*const pr.Store = null,
+    /// settings.json `disableSkillShellExecution`. Null means "read it from the
+    /// settings sources", which is what the real call sites want; tests set it
+    /// explicitly so they never read the developer's own settings.
+    ///
+    /// When true, no command in the body is spawned at ALL -- each reference is
+    /// replaced with `POLICY_DISABLED_TEXT`. The gate is deliberately the
+    /// outermost one, ahead of the trust note, `allowed-tools`,
+    /// the permission rules and the `PreSkillShellCommand` hook: it is a policy
+    /// switch an administrator sets in managed settings, so nothing a command
+    /// file, a repository or a hook says may re-enable it, and no diagnostic
+    /// should hint at how to.
+    shell_execution_disabled: ?bool = null,
 };
+
+/// The exact replacement text the public docs specify for a reference that
+/// `disableSkillShellExecution` suppressed: "Each command is replaced with
+/// `[shell command execution disabled by policy]` instead of being run."
+///
+/// It names no command and suggests no fix, unlike every other bracketed note
+/// in this module: the other notes are addressed to the command's author, who
+/// can act on them, whereas this one is a policy decision the author is not
+/// being invited to work around.
+pub const POLICY_DISABLED_TEXT = "[shell command execution disabled by policy]";
 
 /// True when `body` contains at least one `` !`...` `` reference. Lets callers
 /// skip the copy entirely for the overwhelmingly common case.
@@ -109,13 +132,25 @@ pub fn expand(allocator: std.mem.Allocator, body: []const u8, opts: Options) ![]
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
 
+    // The POLICY gate, resolved once per body and before anything else: with
+    // `disableSkillShellExecution` set, every reference in the body is replaced
+    // and no process is ever spawned. Resolved up here (rather than per
+    // reference) so a body with eight references costs one settings read.
+    // A display-only render (`execute = false`) already replaces every
+    // reference with its own note and spawns nothing, so it does not need the
+    // policy -- and must not pay for a settings read to learn it.
+    // `hasRefs` gates the disk read the same way it gates the rule-store read
+    // below: a body with nothing to expand must not cost five settings reads.
+    const policy_disabled = opts.execute and (opts.shell_execution_disabled orelse
+        (hasRefs(body) and skill_settings.shellExecutionDisabled(allocator, opts.cwd)));
+
     // The FILE-level gate, resolved once per body: a workspace-origin file
     // ships inside the repository, so nothing in it may execute until the user
     // has trusted that exact file content. When this is set, every reference in
     // the body is refused with it.
     var trust_note: ?[]u8 = null;
     defer if (trust_note) |n| allocator.free(n);
-    if (opts.execute and opts.origin == .workspace) {
+    if (opts.execute and !policy_disabled and opts.origin == .workspace) {
         trust_note = try workspaceTrustRefusal(allocator, opts);
     }
 
@@ -125,7 +160,7 @@ pub fn expand(allocator: std.mem.Allocator, body: []const u8, opts: Options) ![]
     var owned_rules: ?pr.Store = null;
     defer if (owned_rules) |*s| s.deinit();
     var rules: ?*const pr.Store = opts.rules;
-    if (rules == null and opts.execute and trust_note == null and hasRefs(body)) {
+    if (rules == null and opts.execute and !policy_disabled and trust_note == null and hasRefs(body)) {
         owned_rules = loadSessionRules(allocator, opts.cwd);
         if (owned_rules != null) rules = &owned_rules.?;
     }
@@ -145,6 +180,13 @@ pub fn expand(allocator: std.mem.Allocator, body: []const u8, opts: Options) ![]
 
         if (cmd.len == 0) {
             try out.appendSlice("[zcode: empty !`` command]");
+            continue;
+        }
+        if (policy_disabled) {
+            // Replaced, not run. `ran` is deliberately NOT incremented: it
+            // bounds how many processes one body may spawn, and this body
+            // spawns none.
+            try out.appendSlice(POLICY_DISABLED_TEXT);
             continue;
         }
         ran += 1;
@@ -620,4 +662,96 @@ test "expand: a failing command reports its exit code instead of looking like ou
     });
     defer alloc.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "exited 3") != null);
+}
+
+test "expand: disableSkillShellExecution replaces every command instead of running it" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Same body, same `allowed-tools`, same user-installed origin as the
+    // "runs an authorised command" test above -- the ONLY difference is the
+    // policy switch, and the command must not spawn. The replacement is the
+    // documented text, with no command name and no hint at a workaround.
+    const out = try expand(alloc, "before !`touch pwned` and !`echo hello` after", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash(*)"},
+        .source = "demo",
+        .origin = .user_installed,
+        .shell_execution_disabled = true,
+    });
+    defer alloc.free(out);
+    try testing.expectEqualStrings(
+        "before " ++ POLICY_DISABLED_TEXT ++ " and " ++ POLICY_DISABLED_TEXT ++ " after",
+        out,
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "touch pwned") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "allowed-tools") == null);
+
+    const marker = try std.fs.path.join(alloc, &.{ cwd, "pwned" });
+    defer alloc.free(marker);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, marker, .{}));
+}
+
+test "expand: disableSkillShellExecution is not undone by a trusted workspace file" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // The policy is the outermost gate: a workspace file reports the policy
+    // text, not the trust refusal, and nothing runs either way. Checking the
+    // ordering matters because the trust note is per-body and would otherwise
+    // have shadowed the policy note for every repository skill.
+    const out = try expand(alloc, "!`touch pwned`", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash(*)"},
+        .source = "demo",
+        .origin = .workspace,
+        .shell_execution_disabled = true,
+    });
+    defer alloc.free(out);
+    try testing.expectEqualStrings(POLICY_DISABLED_TEXT, out);
+
+    const marker = try std.fs.path.join(alloc, &.{ cwd, "pwned" });
+    defer alloc.free(marker);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, marker, .{}));
+}
+
+test "expand: disableSkillShellExecution false keeps the documented default behaviour" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const out = try expand(alloc, "before !`echo hello` after", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash(echo:*)"},
+        .source = "demo",
+        .origin = .user_installed,
+        .shell_execution_disabled = false,
+    });
+    defer alloc.free(out);
+    try testing.expectEqualStrings("before hello after", out);
+}
+
+test "expand: disableSkillShellExecution leaves a body with no references alone" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const out = try expand(alloc, "a plain body with a bare ! and a `backtick`", .{
+        .cwd = cwd,
+        .source = "demo",
+        .origin = .user_installed,
+        .shell_execution_disabled = true,
+    });
+    defer alloc.free(out);
+    try testing.expectEqualStrings("a plain body with a bare ! and a `backtick`", out);
 }

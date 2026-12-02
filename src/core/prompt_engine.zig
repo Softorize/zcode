@@ -516,7 +516,14 @@ pub fn build(
     const skills_listing = if (@import("builtin").is_test or cfg.safe_mode or cfg.bare or cfg.disable_slash_commands)
         try a.dupe(u8, "")
     else
-        skills_mod.renderModelListing(a, cwd, snapshot.file_focus, snapshot.activated_conditional_skills, skill_listing_budget) catch try a.dupe(u8, "");
+        skills_mod.renderModelListing(
+            a,
+            cwd,
+            snapshot.file_focus,
+            snapshot.activated_conditional_skills,
+            skill_listing_budget,
+            cfg.skill_listing_max_desc_chars,
+        ) catch try a.dupe(u8, "");
 
     // regression fix: build the inner envelope (every field of which may
     // call `a.dupe`, and `a.dupe` may grow the arena to a new backing block)
