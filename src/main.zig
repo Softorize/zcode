@@ -987,6 +987,104 @@ fn applyAutocompactOverride(raw: []const u8) !void {
     try env_mod.setOverride(@import("core/autocompact_threshold.zig").ENV_AUTO_COMPACT_WINDOW, s);
 }
 
+/// The documented env var that ships plugin roots to a session without owning
+/// its command line: "Plugin directories to load for the session, each loaded
+/// the way a `--plugin-dir` flag loads it."
+const env_code_plugin_dirs = "CLAUDE_CODE_PLUGIN_DIRS";
+
+/// The documented separator for `CLAUDE_CODE_PLUGIN_DIRS`: "Separate multiple
+/// paths with `:` on Unix or `;` on Windows." It has to be platform-dependent
+/// rather than "accept both", because a Windows absolute path (`C:\plugins`)
+/// contains the Unix separator.
+const plugin_dirs_env_separator: u8 = if (@import("builtin").target.os.tag == .windows) ';' else ':';
+
+/// Split one `CLAUDE_CODE_PLUGIN_DIRS` value into the plugin roots it names,
+/// appending an owned, expanded absolute path per accepted entry.
+///
+/// The documented path rules are the whole of the filtering: "Give each path
+/// as an absolute path or start it with `~`, because Claude Code skips
+/// relative paths." A skipped entry is not an error -- the rest of the value
+/// still loads -- and it is dropped HERE rather than downstream so a relative
+/// path can never be resolved against whatever cwd the loader happens to run
+/// in. `~user`-style variants are not the documented form (`~`/`~/...` is),
+/// and are not absolute either, so they are skipped with the relative ones
+/// instead of being half-expanded.
+fn appendEnvPluginDirs(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed([]const u8),
+    raw: []const u8,
+) !void {
+    var it = std.mem.tokenizeScalar(u8, raw, plugin_dirs_env_separator);
+    while (it.next()) |entry| {
+        const path = std.mem.trim(u8, entry, " \t\r\n");
+        if (path.len == 0) continue;
+        // The transport downstream is newline-separated, so an embedded
+        // newline would turn one entry into two roots. Nothing legitimate
+        // puts one in a path; drop the entry rather than let it split.
+        if (std.mem.indexOfAny(u8, path, "\n\r") != null) continue;
+        const is_home_relative = std.mem.eql(u8, path, "~") or std.mem.startsWith(u8, path, "~/");
+        if (!is_home_relative and !std.fs.path.isAbsolute(path)) continue;
+        // `base_dir` is unused on both accepted shapes (absolute paths are
+        // duped as-is, `~`-paths are joined onto $HOME), so there is no cwd
+        // to get wrong here.
+        const expanded = @import("core/path_utils.zig").expandPath(allocator, path, "") catch continue;
+        try out.append(expanded);
+    }
+}
+
+/// Publish every source of `--plugin-dir`-equivalent plugin roots for this
+/// session, as the one newline-joined `ENV_CLI_PLUGIN_DIRS` value
+/// `core/plugins.appendCliPluginDirs` reads.
+///
+/// Two sources, one loader:
+///
+///   * `--plugin-dir <path>` (repeatable), the flag;
+///   * `CLAUDE_CODE_PLUGIN_DIRS`, which the env-vars reference defines as
+///     paths "each loaded the way a `--plugin-dir` flag loads it" (bench-r7)
+///     -- same trust, same session-scoped enablement, same manifest-decides-
+///     the-name rule. That phrasing is why this folds into the existing
+///     transport instead of adding a second, subtly different plugin root
+///     kind.
+///
+/// Flag entries come first because `plugins.list` appends in order and its
+/// consumers take the FIRST same-named match, so a plugin named on the
+/// command line outranks one inherited from the environment.
+///
+/// Newline-joined because a path may legitimately contain the `:` the env var
+/// separates on, but never a newline: `args.zig` rejects control characters in
+/// the flag value, and `appendEnvPluginDirs` drops an env entry that carries
+/// one rather than letting it split into two roots.
+fn applyPluginDirSources(allocator: std.mem.Allocator, opts: *const cli.CliOptions) !void {
+    const env_mod = @import("core/env.zig");
+
+    var dirs = std.array_list.Managed([]const u8).init(allocator);
+    defer {
+        for (dirs.items) |p| allocator.free(p);
+        dirs.deinit();
+    }
+
+    // cli-flags: `--plugin-dir <path>` (repeatable) was parsed and then
+    // dropped on the floor -- nothing in the tree read `plugin_dirs`, so a
+    // plugin loaded straight from a folder contributed no skills, commands,
+    // agents or hooks. Same "spawner sets env, reader reads it" pattern as
+    // `--agents` above: `core/plugins.list()` picks the paths up via
+    // ENV_CLI_PLUGIN_DIRS with no signature change at any call site.
+    for (opts.plugin_dirs) |path| try dirs.append(try allocator.dupe(u8, path));
+
+    if (env_mod.getenv(env_code_plugin_dirs)) |raw| {
+        // Copy before any `setOverride` below: `getenv` borrows storage the
+        // override map owns.
+        const owned = try allocator.dupe(u8, raw);
+        defer allocator.free(owned);
+        try appendEnvPluginDirs(allocator, &dirs, owned);
+    }
+
+    if (dirs.items.len == 0) return;
+    const joined = try std.mem.join(allocator, "\n", dirs.items);
+    defer allocator.free(joined);
+    try env_mod.setOverride(@import("core/plugins.zig").ENV_CLI_PLUGIN_DIRS, joined);
+}
+
 /// settings-03 approval gate. Runs the dangerous-key prompt for managed config
 /// files when warranted. Kept thin: all classification + fingerprint logic
 /// lives in the testable core/managed_security.zig; this function owns only the
@@ -1644,19 +1742,7 @@ pub fn main(init: std.process.Init) !void {
         // site. Already validated as well-formed JSON at parse time.
         try @import("core/env.zig").setOverride(@import("core/agents.zig").ENV_CLI_AGENTS_JSON, raw);
     }
-    if (opts.plugin_dirs.len > 0) {
-        // cli-flags: `--plugin-dir <path>` (repeatable) was parsed and then
-        // dropped on the floor -- nothing in the tree read `plugin_dirs`, so a
-        // plugin loaded straight from a folder contributed no skills, commands,
-        // agents or hooks. Same "spawner sets env, reader reads it" pattern as
-        // `--agents` above: `core/plugins.list()` picks the paths up via
-        // ENV_CLI_PLUGIN_DIRS with no signature change at any call site.
-        // Newline-joined because a path may contain a colon but, having passed
-        // `rejectControlChars` at parse time, never a newline.
-        const joined = try std.mem.join(allocator, "\n", opts.plugin_dirs);
-        defer allocator.free(joined);
-        try @import("core/env.zig").setOverride(@import("core/plugins.zig").ENV_CLI_PLUGIN_DIRS, joined);
-    }
+    try applyPluginDirSources(allocator, &opts);
     if (opts.betas) |raw| {
         // cli-flags-19: reuse the existing ZCODE_ANTHROPIC_BETA passthrough
         // (providers/anthropic.zig's buildAnthropicBetaValue already reads
@@ -4377,4 +4463,82 @@ test "bench-r5 restricted: every way of asking for bypass is caught under --rest
         opts.restricted = true;
         try testing.expect(!requestsPermissionBypass(&opts, &cfg));
     }
+}
+
+test "bench-r7: CLAUDE_CODE_PLUGIN_DIRS splits on the documented separator and skips relative paths" {
+    // "Separate multiple paths with `:` on Unix or `;` on Windows. Give each
+    // path as an absolute path or start it with `~`, because Claude Code
+    // skips relative paths." A skipped entry must not take the rest of the
+    // value down with it, and must not be resolved against a cwd either.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", "/home/bench");
+
+    var dirs = std.array_list.Managed([]const u8).init(allocator);
+    defer {
+        for (dirs.items) |p| allocator.free(p);
+        dirs.deinit();
+    }
+
+    const sep = [_]u8{plugin_dirs_env_separator};
+    const raw = try std.mem.join(allocator, &sep, &.{
+        "/abs/one",
+        "relative/two",
+        "~/three",
+        "",
+        "  /abs/four  ",
+        "~nobody/five",
+    });
+    defer allocator.free(raw);
+    try appendEnvPluginDirs(allocator, &dirs, raw);
+
+    try testing.expectEqual(@as(usize, 3), dirs.items.len);
+    try testing.expectEqualStrings("/abs/one", dirs.items[0]);
+    try testing.expectEqualStrings("/home/bench/three", dirs.items[1]);
+    try testing.expectEqualStrings("/abs/four", dirs.items[2]);
+}
+
+test "bench-r7: --plugin-dir outranks CLAUDE_CODE_PLUGIN_DIRS in the loader's list" {
+    // `plugins.list` appends in order and its consumers take the FIRST
+    // same-named match, so the flag has to come first. Both sources reach the
+    // one loader through the one newline-joined transport.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const plugins_env = @import("core/plugins.zig").ENV_CLI_PLUGIN_DIRS;
+    defer env_mod.clearOverrides();
+
+    const sep = [_]u8{plugin_dirs_env_separator};
+    const env_value = try std.mem.join(allocator, &sep, &.{ "/from/env/a", "/from/env/b" });
+    defer allocator.free(env_value);
+    try env_mod.setOverride(env_code_plugin_dirs, env_value);
+
+    var opts = cli.CliOptions{ .plugin_dirs = &.{"/from/flag"} };
+    try applyPluginDirSources(allocator, &opts);
+
+    try testing.expectEqualStrings(
+        "/from/flag\n/from/env/a\n/from/env/b",
+        env_mod.getOverride(plugins_env).?,
+    );
+}
+
+test "bench-r7: neither plugin-dir source set leaves the loader's transport untouched" {
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const plugins_env = @import("core/plugins.zig").ENV_CLI_PLUGIN_DIRS;
+    // Start from a known-empty override map rather than trusting that every
+    // earlier test cleaned up after itself.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var opts = cli.CliOptions{};
+    try applyPluginDirSources(allocator, &opts);
+    try testing.expect(env_mod.getOverride(plugins_env) == null);
+
+    // An env value made entirely of paths the docs say to skip is the same as
+    // no value at all -- it must not publish an empty override that a reader
+    // could mistake for "one unnamed plugin root".
+    try env_mod.setOverride(env_code_plugin_dirs, "rel/one");
+    try applyPluginDirSources(allocator, &opts);
+    try testing.expect(env_mod.getOverride(plugins_env) == null);
 }

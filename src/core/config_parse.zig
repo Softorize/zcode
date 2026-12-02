@@ -583,6 +583,36 @@ fn applySettingsJsonBridge(
             cfg.include_co_authored_by = v;
         }
 
+        // bench-r7: `permissions.denyInsteadOfPrompting` -- the documented
+        // switch that keeps an unwatched session moving by DENYING anything
+        // that would wait on a permission prompt, instead of prompting (and,
+        // per "What else denyInsteadOfPrompting stops", instead of asking a
+        // `canUseTool` host or `--permission-prompt-tool`). The gate that
+        // reads it is `Config.noApprovalSurface`, shared with
+        // `--permission-prompts none`.
+        //
+        // Two deliberate narrowings, both straight from the docs:
+        //
+        //   * **Scope** is "`User or managed`, and `--settings`. A repository
+        //     can't set it for you." So `.project`/`.local` -- the files
+        //     inside the clone -- are skipped outright rather than merely
+        //     trust-gated: it is the one documented key whose scope list
+        //     excludes them even in a trusted repo.
+        //   * **Only `true` is a value.** "`false`: the same as unset; calls
+        //     are still denied if another of these sources sets `true`", so
+        //     this never assigns `false` over an earlier source's `true`.
+        //     The key can make a call unreachable, never reachable.
+        if (switch (source) {
+            .user, .flag, .policy => true,
+            .project, .local => false,
+        }) {
+            if (settings_sources.getObject(parsed.value, "permissions")) |perms| {
+                if (settings_sources.getBool(perms, "denyInsteadOfPrompting")) |v| {
+                    if (v) cfg.deny_instead_of_prompting = true;
+                }
+            }
+        }
+
         // config-layout-14: top-level "env" object, applied through the same
         // validation/expansion/precedence pipeline as a TOML `[env]` table.
         //
@@ -3975,6 +4005,88 @@ test "config-layout-17: .claude/settings.json alwaysThinkingEnabled/autoCompactW
     try testing.expect(loaded.config.always_thinking_enabled);
     try testing.expectEqual(@as(u32, 500_000), loaded.config.auto_compact_window);
     try testing.expect(!loaded.config.include_co_authored_by);
+}
+
+test "bench-r7: permissions.denyInsteadOfPrompting is a user/managed key a repository cannot set" {
+    // "Scope: `User or managed`, and `--settings`. A repository can't set it
+    // for you." A project/local settings.json is a file inside the clone, so
+    // it is skipped outright rather than trust-gated.
+    const allocator = testing.allocator;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+
+    const test_helpers = @import("test_helpers.zig");
+    const home = try test_helpers.tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+    const cwd = try test_helpers.tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try cwd_tmp.dir.createDirPath(rt.io, ".claude");
+    try cwd_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"denyInsteadOfPrompting\":true}}",
+    });
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, cwd, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expect(!loaded.config.deny_instead_of_prompting);
+        try testing.expect(!loaded.config.noApprovalSurface());
+    }
+
+    // The user scope does set it, and that is what the approval gate reads.
+    try home_tmp.dir.createDirPath(rt.io, ".claude");
+    try home_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"denyInsteadOfPrompting\":true}}",
+    });
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, cwd, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expect(loaded.config.deny_instead_of_prompting);
+        try testing.expect(loaded.config.noApprovalSurface());
+    }
+}
+
+test "bench-r7: a later source's denyInsteadOfPrompting:false does not undo an earlier true" {
+    // "`false`: the same as unset; calls are still denied if another of these
+    // sources sets `true`." `--settings` (the `.flag` scope) is read AFTER
+    // the user scope in `sourceOrder()`, so a plain last-wins assignment here
+    // would hand a session its approval surface back -- the one direction
+    // this key must never move in.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"denyInsteadOfPrompting\":true}}",
+    });
+
+    settings_sources.installFlagSource("{\"permissions\":{\"denyInsteadOfPrompting\":false}}");
+    defer settings_sources.installFlagSource(null);
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+    try testing.expect(loaded.config.deny_instead_of_prompting);
 }
 
 test "repl-ux-missed-128/130: .claude/settings.json autoCompactEnabled:false bridges into Config" {

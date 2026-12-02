@@ -1680,23 +1680,30 @@ const EffectiveApproval = struct { ctx: ?*anyopaque, prompt: ?ApprovalPromptFn }
 /// front-end's installed `approval_handler`; otherwise they fall back to
 /// the built-in stdin approver bound to `stdin_token`. Single source of
 /// truth for both the permission-rule prompt and the main approval gate.
-/// cli-flags-missed-114/116/headless-sdk-13: `--permission-prompts none` --
-/// "nobody" answers a prompt with `--print`: anything that would otherwise
-/// prompt (the SDK host relay, `--permission-prompt-tool`, or the local
-/// stdin prompt) is auto-denied instead, without ever asking. `""` (flag
-/// absent) and `"host"` (the default) both behave as before -- only the
-/// literal value "none" changes anything here.
-fn permissionPromptsNone(ctx: ToolExecContext) bool {
-    return std.mem.eql(u8, ctx.cfg.permission_prompts, "none");
+/// cli-flags-missed-114/116/headless-sdk-13: has this session no approver at
+/// all, so that anything which would otherwise prompt (the SDK host relay,
+/// `--permission-prompt-tool`, or the local stdin prompt) is auto-denied
+/// without ever asking?
+///
+/// Two documented switches say so, and `Config.noApprovalSurface` is the
+/// single place that knows both: `--permission-prompts none` for one
+/// headless run, and `permissions.denyInsteadOfPrompting` for every session
+/// kind (bench-r7). `""`/`"host"` with the key unset behave as before -- the
+/// predicate only ever REMOVES an approver, never adds one.
+fn noApprovalSurface(ctx: ToolExecContext) bool {
+    return ctx.cfg.noApprovalSurface();
 }
 
 fn effectiveApproval(ctx: ToolExecContext, stdin_token: *u8) EffectiveApproval {
-    // `--permission-prompts none` wins over EVERYTHING below, including the
-    // SDK host relay: nobody answers, so no `can_use_tool` control_request
-    // is ever emitted and no stdin prompt ever shown. This mirrors the
+    // "No approval surface" wins over EVERYTHING below, including the SDK
+    // host relay: nobody answers, so no `can_use_tool` control_request is
+    // ever emitted and no stdin prompt ever shown. This mirrors the
     // `!ctx.interactive` no-relay case two lines down, which already
-    // produces exactly this auto-deny shape for a plain headless run.
-    if (permissionPromptsNone(ctx)) return .{ .ctx = null, .prompt = null };
+    // produces exactly this auto-deny shape for a plain headless run. It is
+    // also what makes `denyInsteadOfPrompting` skip the `canUseTool` host
+    // and `--permission-prompt-tool` alike: both arrive here as
+    // `ctx.sdk_relay`, which this returns before.
+    if (noApprovalSurface(ctx)) return .{ .ctx = null, .prompt = null };
     // sdk-headless-05: a host-driven session (input-format stream-json) relays
     // permission prompts to the SDK host via `can_use_tool`. This wins over
     // everything below -- including the `!interactive` short-circuit -- because
@@ -1711,13 +1718,15 @@ fn effectiveApproval(ctx: ToolExecContext, stdin_token: *u8) EffectiveApproval {
 /// The interactivity flag the approval gate (`approval.evaluate`) runs under. A
 /// host-driven session (sdk-headless-05 `sdk_relay` set) is "interactive" for
 /// gate purposes -- the `can_use_tool` relay can produce a decision -- so the
-/// gate must not auto-deny it on the `!interactive` short-circuit. `--permission-
-/// prompts none` overrides that back to non-interactive (nobody answers, so
-/// the gate must auto-deny ask-tier outcomes instead of trying to relay them).
+/// gate must not auto-deny it on the `!interactive` short-circuit. A session
+/// with no approval surface (`--permission-prompts none`, or
+/// `permissions.denyInsteadOfPrompting`) overrides that back to
+/// non-interactive (nobody answers, so the gate must auto-deny ask-tier
+/// outcomes instead of trying to relay them).
 /// Otherwise it is `ctx.interactive` unchanged. Single source of truth so every
 /// evaluate call site agrees with `effectiveApproval`.
 fn effectiveInteractive(ctx: ToolExecContext) bool {
-    if (permissionPromptsNone(ctx)) return false;
+    if (noApprovalSurface(ctx)) return false;
     return ctx.interactive or ctx.sdk_relay != null;
 }
 
@@ -3229,7 +3238,7 @@ const ApproverRewrite = union(enum) {
 /// rewrite a call. Mirrors `effectiveApproval`'s precedence exactly, so the
 /// rewrite is only ever read off the handler that actually answered.
 fn rewritingApprover(ctx: ToolExecContext) ?ApprovalHandler {
-    if (permissionPromptsNone(ctx)) return null;
+    if (noApprovalSurface(ctx)) return null;
     if (ctx.sdk_relay) |relay| return relay;
     if (!ctx.interactive) return null;
     return ctx.approval_handler;
@@ -4111,7 +4120,13 @@ fn askMultiQuestion(ctx: ToolExecContext, name: []const u8, args: []const u8, st
         };
     }
 
-    if (!ctx.interactive or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) {
+    // bench-r7: `noApprovalSurface` is ANDed onto the existing gate (never
+    // substituted for it, so this can only ever refuse more) because a
+    // session with nowhere to send a prompt has nowhere to send a question
+    // either -- "Question and plan tools: Claude Code leaves out
+    // `AskUserQuestion`". The outcome the model sees is the one a
+    // non-interactive run already got.
+    if (!ctx.interactive or noApprovalSurface(ctx) or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) {
         var sb = std_io.StringBuilder.init(ctx.allocator);
         defer sb.deinit();
         for (parsed.items, 0..) |q, qi| {
@@ -4185,7 +4200,10 @@ fn askLegacyQuestion(ctx: ToolExecContext, name: []const u8, args: []const u8, s
     const choices = try parseChoiceList(ctx.allocator, raw_choices);
     defer freeOwnedStringList(ctx.allocator, choices);
 
-    if (!ctx.interactive or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) {
+    // bench-r7: same added condition as the structured `AskUserQuestion`
+    // path above -- a session with no approval surface has nobody to put a
+    // question to.
+    if (!ctx.interactive or noApprovalSurface(ctx) or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) {
         const choice_text = try joinChoices(ctx.allocator, choices);
         defer ctx.allocator.free(choice_text);
 
@@ -7933,6 +7951,33 @@ test "effectiveApproval prefers the SDK relay when host-driven, else falls back"
         try testing.expect(a.prompt == null);
         try testing.expect(a.ctx == null);
         try testing.expect(!effectiveInteractive(base));
+        try testing.expect(rewritingApprover(base) == null);
+    }
+
+    // 5. bench-r7: `permissions.denyInsteadOfPrompting` does the same for a
+    // session of any kind, with the flag back at its permissive default --
+    // "Claude Code doesn't ask your `canUseTool` callback or
+    // `--permission-prompt-tool`", both of which arrive here as `sdk_relay`.
+    // An interactive session loses its stdin prompt too, because the key is
+    // documented to apply to "interactive terminal sessions" as well.
+    testing.allocator.free(cfg.permission_prompts);
+    cfg.permission_prompts = try testing.allocator.dupe(u8, "host");
+    cfg.deny_instead_of_prompting = true;
+    {
+        const a = effectiveApproval(base, &tok);
+        try testing.expect(a.prompt == null);
+        try testing.expect(a.ctx == null);
+        try testing.expect(!effectiveInteractive(base));
+        try testing.expect(rewritingApprover(base) == null);
+    }
+
+    // 6. ...and turning the key off restores the relay, proving step 5 was
+    // the key's work and not a leftover from step 4.
+    cfg.deny_instead_of_prompting = false;
+    {
+        const a = effectiveApproval(base, &tok);
+        try testing.expect(a.prompt == Relay.prompt);
+        try testing.expect(effectiveInteractive(base));
     }
 }
 

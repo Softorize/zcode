@@ -1699,9 +1699,19 @@ pub fn runOutput(
     // `--permission-prompt-tool`, if any, for this turn. `gate` lives in this
     // frame so the approver's borrowed `&gate.dispatcher` stays valid for the
     // whole turn.
+    //
+    // bench-r7: not when this session has no approval surface. A prompt tool
+    // is a permission HOST, and `permissions.denyInsteadOfPrompting`
+    // documents that Claude Code "doesn't ask your `canUseTool` callback or
+    // `--permission-prompt-tool`" -- so the authorizer is never built, not
+    // merely never reached. `agent_tools.effectiveApproval` refuses it a
+    // second time (it is the gate every transport shares); this site is the
+    // one that keeps the MCP round trip from existing at all.
     var gate: PromptToolGate = undefined;
     var relay: ?agent_runtime.ApprovalHandler = null;
-    if (rc.caps.permission_prompt_tool) |tool_name| {
+    const prompt_tool: ?[]const u8 =
+        if (rc.cfg.noApprovalSurface()) null else rc.caps.permission_prompt_tool;
+    if (prompt_tool) |tool_name| {
         gate = PromptToolGate.init(rc, tool_name);
         gate.arm();
         relay = gate.handler();
@@ -2095,21 +2105,32 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // stamped by setPendingCb at the runtime's single dispatch call
             // site) and, via `dispatchCanUseTool`, block-reads the host's
             // control_response.
-            runtime.sdk_relay = .{
-                .ctx = @ptrCast(&self.relay_approver.?),
-                .prompt = structured_io.RelayApprover.promptCb,
-                .setPending = structured_io.RelayApprover.setPendingCb,
-                .updatedInput = structured_io.RelayApprover.updatedInputCb,
-            };
-            // cli-headless-03: a named `--permission-prompt-tool` overrides
-            // the host relay for this session -- the operator pointed at a
-            // specific authorizer, so that tool decides every call (and a
-            // tool that cannot be reached denies).
-            if (self.rc.caps.permission_prompt_tool) |tool_name| {
-                self.prompt_tool_gate = PromptToolGate.init(self.rc, tool_name);
-                self.prompt_tool_gate.arm();
-                self.prompt_tool_gate_armed = true;
-                runtime.sdk_relay = self.prompt_tool_gate.handler();
+            // bench-r7: both halves of the documented sentence "Claude Code
+            // doesn't ask your `canUseTool` callback or
+            // `--permission-prompt-tool`" are these next two blocks, so a
+            // session with no approval surface
+            // (`permissions.denyInsteadOfPrompting`, or `--permission-prompts
+            // none`) installs neither and leaves `sdk_relay` null: the host
+            // never sees a `can_use_tool` request to answer, and the turn
+            // keeps going on a recorded denial instead of a reply nobody is
+            // there to send.
+            if (!self.rc.cfg.noApprovalSurface()) {
+                runtime.sdk_relay = .{
+                    .ctx = @ptrCast(&self.relay_approver.?),
+                    .prompt = structured_io.RelayApprover.promptCb,
+                    .setPending = structured_io.RelayApprover.setPendingCb,
+                    .updatedInput = structured_io.RelayApprover.updatedInputCb,
+                };
+                // cli-headless-03: a named `--permission-prompt-tool`
+                // overrides the host relay for this session -- the operator
+                // pointed at a specific authorizer, so that tool decides
+                // every call (and a tool that cannot be reached denies).
+                if (self.rc.caps.permission_prompt_tool) |tool_name| {
+                    self.prompt_tool_gate = PromptToolGate.init(self.rc, tool_name);
+                    self.prompt_tool_gate.arm();
+                    self.prompt_tool_gate_armed = true;
+                    runtime.sdk_relay = self.prompt_tool_gate.handler();
+                }
             }
             self.runtime = runtime;
             return runtime;
