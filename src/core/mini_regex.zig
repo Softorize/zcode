@@ -12,10 +12,21 @@
 //!   *   zero-or-more of the preceding atom (greedy, backtracking)
 //!   +   one-or-more of the preceding atom
 //!   ?   zero-or-one of the preceding atom
-//!   ()  grouping
+//!   {n} counted repetition, also `{n,}` and `{n,m}`
+//!   ()  grouping, capturing or `(?:...)` -- this engine captures nothing
 //!   |   alternation (lowest precedence, splits the whole pattern/group)
 //!   []  character class, with ranges (a-z) and leading `^` negation
+//!   \b  word boundary (and `\B`, its negation) -- zero-width
 //!   \\x escape of a metacharacter (so `\.` is a literal dot)
+//!
+//! The last three joined the set for `tools/search_fallback.zig`, the
+//! in-process Grep engine that answers when the host has no `rg`: a search
+//! for `def rule_417\b` used to be REFUSED there ("the builtin fallback
+//! engine does not support word boundary"), which cost an agent a whole turn
+//! on an ordinary pattern, and `(?:a|b)` used to match the literal text
+//! `?:a` -- a wrong answer presented as a right one. Any `(?` form other
+//! than `(?:` (lookaround, inline flags, named groups) is rejected rather
+//! than mis-read.
 //!
 //! An invalid pattern returns `false` (never panics), matching the reference's
 //! "log and treat as no match" behavior at `utils/hooks.ts:1376-1380`.
@@ -88,15 +99,20 @@ pub fn findChecked(pattern: []const u8, text: []const u8) Error!?Span {
 
 // --- AST -------------------------------------------------------------------
 
-const NodeKind = enum { literal, any, class, group, alt, concat };
+const NodeKind = enum { literal, any, class, group, alt, concat, word_boundary };
 
-const Quant = enum { one, star, plus, opt };
+const Quant = enum { one, star, plus, opt, repeat };
 
 const Node = struct {
     kind: NodeKind,
     quant: Quant = .one,
+    /// `.repeat` only: the inclusive `{n,m}` bounds. `rep_max` is
+    /// `maxInt(u32)` for the open form `{n,}`.
+    rep_min: u32 = 0,
+    rep_max: u32 = std.math.maxInt(u32),
 
-    // literal
+    // literal; also `word_boundary`, where it is 'b' (at a boundary) or 'B'
+    // (not at one).
     ch: u8 = 0,
     // class
     class: ClassRef = .{},
@@ -261,10 +277,8 @@ const Parser = struct {
                 continue;
             }
 
-            const atom = try self.parseAtom();
-            const q = self.parseQuant();
-            var node = atom;
-            node.quant = q;
+            var node = try self.parseAtom();
+            self.parseQuant(&node);
             if (n >= local.len) return error.InvalidPattern;
             local[n] = node;
             n += 1;
@@ -286,22 +300,88 @@ const Parser = struct {
         };
     }
 
-    fn parseQuant(self: *Parser) Quant {
-        switch (self.peek() orelse return .one) {
+    /// Apply the quantifier that follows `node`'s atom, if any. Writes
+    /// `node.quant` (and the `{n,m}` bounds) in place rather than returning a
+    /// `Quant`, because counted repetition carries two numbers with it.
+    fn parseQuant(self: *Parser, node: *Node) void {
+        switch (self.peek() orelse return) {
             '*' => {
                 _ = self.advance();
-                return .star;
+                node.quant = .star;
             },
             '+' => {
                 _ = self.advance();
-                return .plus;
+                node.quant = .plus;
             },
             '?' => {
                 _ = self.advance();
-                return .opt;
+                node.quant = .opt;
             },
-            else => return .one,
+            '{' => self.parseCountedRepeat(node),
+            else => {},
         }
+    }
+
+    /// `{n}`, `{n,}` or `{n,m}` -- PCRE/ripgrep counted repetition.
+    ///
+    /// A `{` that does not open a well-formed bound is left UNCONSUMED and the
+    /// atom keeps its `.one` quantifier, so the next `parseAtom` reads the
+    /// brace as a literal. That is JavaScript `RegExp` behaviour, which is
+    /// what this engine's other caller -- the hook matcher -- is specified
+    /// against (`new RegExp("a{}")` is a literal there, not an error).
+    ///
+    /// The Grep fallback is deliberately STRICTER on top of this: ripgrep
+    /// rejects `interface{}`, and Grep is documented to report a pattern
+    /// ripgrep rejects as a tool error, so `search_fallback.countedRepeatEnd`
+    /// refuses such a pattern before it ever reaches this parser.
+    fn parseCountedRepeat(self: *Parser, node: *Node) void {
+        const save = self.pos;
+        self.pos += 1; // consume '{'
+
+        const min = self.parseDecimal() orelse {
+            self.pos = save;
+            return;
+        };
+        var max: u32 = min;
+        if (self.peek() == @as(u8, ',')) {
+            self.pos += 1;
+            if (self.peek() == @as(u8, '}')) {
+                max = std.math.maxInt(u32); // `{n,}`
+            } else {
+                max = self.parseDecimal() orelse {
+                    self.pos = save;
+                    return;
+                };
+            }
+        }
+        if (self.peek() != @as(u8, '}') or max < min) {
+            self.pos = save;
+            return;
+        }
+        self.pos += 1; // consume '}'
+        node.quant = .repeat;
+        node.rep_min = min;
+        node.rep_max = max;
+    }
+
+    /// A run of ASCII digits as a `u32`, or null when there is none or it
+    /// overflows. Leaves `pos` untouched on failure.
+    fn parseDecimal(self: *Parser) ?u32 {
+        const start = self.pos;
+        var value: u32 = 0;
+        while (self.pos < self.src.len and self.src[self.pos] >= '0' and self.src[self.pos] <= '9') {
+            value = std.math.mul(u32, value, 10) catch {
+                self.pos = start;
+                return null;
+            };
+            value = std.math.add(u32, value, self.src[self.pos] - '0') catch {
+                self.pos = start;
+                return null;
+            };
+            self.pos += 1;
+        }
+        if (self.pos == start) return null;
+        return value;
     }
 
     /// Parse a single atom (no quantifier): literal, `.`, `(...)`, or `[...]`.
@@ -310,6 +390,19 @@ const Parser = struct {
         switch (c) {
             '.' => return Node{ .kind = .any },
             '(' => {
+                // `(?:...)` is a non-capturing group: this engine captures
+                // nothing anyway, so it is the same as `(...)`. Before this,
+                // the `?` fell through to `parseAtom`'s literal branch and
+                // `(?:abc)` matched the five characters `?:abc` -- a wrong
+                // answer presented as a right one. Any OTHER `(?` form
+                // (lookaround, inline flags, named groups) is refused rather
+                // than mis-read for the same reason.
+                if (self.peek() == @as(u8, '?')) {
+                    if (self.pos + 1 >= self.src.len or self.src[self.pos + 1] != ':') {
+                        return error.InvalidPattern;
+                    }
+                    self.pos += 2;
+                }
                 const inner = try self.parseAlternation();
                 if (self.peek() != @as(u8, ')')) return error.InvalidPattern;
                 _ = self.advance(); // consume ')'
@@ -322,9 +415,15 @@ const Parser = struct {
             },
             '[' => return try self.parseClass(),
             '\\' => {
-                // Escape: next char is a literal metacharacter.
+                // Escape: next char is a literal metacharacter...
                 if (self.atEnd()) return error.InvalidPattern;
                 const esc = self.advance();
+                // ...except the two word-boundary assertions, which are
+                // zero-width positions rather than characters. `\bfoo\b` is
+                // the single commonest content-search pattern there is (find
+                // the identifier `foo`, not `foobar`), and reading `\b` as a
+                // literal `b` would answer a different question.
+                if (esc == 'b' or esc == 'B') return Node{ .kind = .word_boundary, .ch = esc };
                 return Node{ .kind = .literal, .ch = esc };
             },
             ')' => return error.InvalidPattern, // stray close paren
@@ -463,13 +562,23 @@ fn matchSeq(children: []const Node, ci: usize, text: []const u8, pos: usize, ste
             }
             return matchSeq(children, ci + 1, text, pos, steps);
         },
-        .star => return matchRepeat(children, ci, text, pos, 0, steps),
-        .plus => return matchRepeat(children, ci, text, pos, 1, steps),
+        .star => return matchRepeat(children, ci, text, pos, 0, std.math.maxInt(u32), steps),
+        .plus => return matchRepeat(children, ci, text, pos, 1, std.math.maxInt(u32), steps),
+        .repeat => return matchRepeat(children, ci, text, pos, child.rep_min, child.rep_max, steps),
     }
 }
 
-/// Greedy repetition for `*` (min=0) and `+` (min=1) with backtracking.
-fn matchRepeat(children: []const Node, ci: usize, text: []const u8, pos: usize, min: usize, steps: *usize) ?usize {
+/// Greedy repetition for `*` (min=0), `+` (min=1) and `{n,m}` (min=n, max=m),
+/// with backtracking.
+fn matchRepeat(
+    children: []const Node,
+    ci: usize,
+    text: []const u8,
+    pos: usize,
+    min: usize,
+    max: usize,
+    steps: *usize,
+) ?usize {
     const child = children[ci];
 
     // Record each end position reachable by consuming the atom greedily, then
@@ -481,10 +590,21 @@ fn matchRepeat(children: []const Node, ci: usize, text: []const u8, pos: usize, 
 
     // ends_buf[r] = input position after consuming the atom `r` times greedily.
     var cur = pos;
-    while (count < ends_buf.len) {
+    while (count < ends_buf.len and count - 1 < max) {
         if (!step(steps)) return null;
         const np = matchAtom(child, text, cur, steps) orelse break;
-        if (np == cur) break; // zero-width match guard (e.g. `a*` where atom matched empty)
+        if (np == cur) {
+            // Zero-width atom (`\b*`, or `(a*)*` where the inner matched
+            // empty). Every repetition lands on the same position, so record
+            // just enough of them to satisfy `min` and stop -- looping would
+            // never advance. Before this the loop simply broke, which left
+            // `\b+` and `\b{1}` unmatchable.
+            while (count <= min and count < ends_buf.len) {
+                ends_buf[count] = np;
+                count += 1;
+            }
+            break;
+        }
         ends_buf[count] = np;
         count += 1;
         cur = np;
@@ -535,8 +655,27 @@ fn matchAtom(node: Node, text: []const u8, pos: usize, steps: *usize) ?usize {
             const inner = node.children[0];
             return matchConcatOrAlt(inner, text, pos, steps);
         },
+        .word_boundary => {
+            // Zero-width: a position, not a character. `\b` holds where a
+            // word byte meets a non-word byte (or the edge of the subject);
+            // `\B` holds everywhere else.
+            const before = pos > 0 and isWordByte(text[pos - 1]);
+            const after = pos < text.len and isWordByte(text[pos]);
+            const at_boundary = before != after;
+            const want = node.ch == 'b';
+            if (at_boundary == want) return pos;
+            return null;
+        },
         else => return null,
     }
+}
+
+/// PCRE's `\w` for the purposes of `\b`: ASCII letters, digits and `_`. A
+/// UTF-8 continuation byte is deliberately NOT a word byte, which is the
+/// byte-oriented reading this engine works in throughout.
+fn isWordByte(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+        (c >= '0' and c <= '9') or c == '_';
 }
 
 // --- public entry that sets the class-items view --------------------------
@@ -616,6 +755,87 @@ test "mini_regex: escape of metacharacters" {
     try testing.expect(matches("^a\\.c$", "a.c"));
     try testing.expect(!matches("^a\\.c$", "abc"));
     try testing.expect(matches("\\$", "cost is $5"));
+}
+
+test "mini_regex: word boundaries are zero-width and ASCII-word-based" {
+    // The round-9 pattern: find the identifier, not the longer one that
+    // starts with it. This is what `tools/search_fallback.zig` used to refuse.
+    try testing.expect(matches("def rule_417\\b", "def rule_417(ctx):"));
+    try testing.expect(!matches("def rule_417\\b", "def rule_4171(ctx):"));
+
+    // Both edges of the subject count as boundaries.
+    try testing.expect(matches("\\bfoo\\b", "foo"));
+    try testing.expect(matches("\\bfoo\\b", "a foo b"));
+    try testing.expect(!matches("\\bfoo\\b", "foobar"));
+    try testing.expect(!matches("\\bfoo\\b", "barfoo"));
+    // `_` and digits are word bytes, so they are not boundaries.
+    try testing.expect(!matches("\\bfoo\\b", "foo_bar"));
+    try testing.expect(!matches("\\bfoo\\b", "foo1"));
+    // Punctuation is.
+    try testing.expect(matches("\\bfoo\\b", "foo-bar"));
+    try testing.expect(matches("\\bfoo\\b", "(foo)"));
+
+    // `\B` is the negation.
+    try testing.expect(matches("\\Bar\\b", "bar"));
+    try testing.expect(!matches("\\Bba", "bar"));
+
+    // Zero-width, so it consumes nothing: the span is the literal alone.
+    const span = find("\\bfoo\\b", "a foo b").?;
+    try testing.expectEqual(@as(usize, 2), span.start);
+    try testing.expectEqual(@as(usize, 5), span.end);
+
+    // A quantified zero-width atom terminates instead of spinning, and a
+    // `min` of one or more is still satisfiable.
+    try testing.expect(matches("\\b*foo", "foo"));
+    try testing.expect(matches("\\b+foo", "foo"));
+    try testing.expect(matches("x\\B*y", "xy"));
+}
+
+test "mini_regex: counted repetition, with a non-quantifier brace as a literal" {
+    try testing.expect(matches("^a{2}$", "aa"));
+    try testing.expect(!matches("^a{2}$", "a"));
+    try testing.expect(!matches("^a{2}$", "aaa"));
+    try testing.expect(matches("^a{2,3}$", "aaa"));
+    try testing.expect(!matches("^a{2,3}$", "aaaa"));
+    try testing.expect(matches("^a{2,}$", "aaaaa"));
+    try testing.expect(!matches("^a{3,}$", "aa"));
+    // Zero lower bound.
+    try testing.expect(matches("^ab{0,2}c$", "ac"));
+    // The quantifier binds to the preceding ATOM, group included.
+    try testing.expect(matches("^(ab){2}$", "abab"));
+    // Backtracking still works around it.
+    try testing.expect(matches("^a{1,3}ab$", "aaab"));
+
+    // A brace that opens no well-formed bound is a literal here, matching
+    // JavaScript `RegExp` (what the hook matcher is specified against). The
+    // Grep fallback refuses such a pattern one layer up, because ripgrep
+    // rejects it -- see `search_fallback.countedRepeatEnd`.
+    try testing.expect(matches("interface{}", "var x interface{} = nil"));
+    try testing.expect(matches("^a{b}$", "a{b}"));
+    try testing.expect(matches("^a{2$", "a{2"));
+    // `{3,2}` is not a bound either (max below min), so it stays literal.
+    try testing.expect(matches("^a{3,2}$", "a{3,2}"));
+}
+
+test "mini_regex: (?:...) is a non-capturing group and other (? forms are refused" {
+    // Before this, `?` fell through to the literal branch and `(?:a|b)`
+    // matched the text `?:a` -- the one failure mode this engine refuses to
+    // have, a wrong answer dressed as a right one.
+    try testing.expect(matches("^(?:foo|bar)_id$", "bar_id"));
+    // The discriminating pair: under the old literal reading the first
+    // alternative was the five characters `?:foo`, so this pattern matched
+    // the text `?:foo` and NOT the text `foo`. Both halves flipped.
+    try testing.expect(matches("^(?:foo|bar)$", "foo"));
+    try testing.expect(!matches("^(?:foo|bar)$", "?:foo"));
+    try testing.expect(matches("^(?:ab)+$", "abab"));
+
+    // Lookaround, inline flags and named groups are rejected rather than
+    // mis-read; `matches` reports no match and `matchesChecked` says why.
+    try testing.expectError(error.InvalidPattern, matchesChecked("(?=foo)", "foo"));
+    try testing.expectError(error.InvalidPattern, matchesChecked("(?!foo)", "bar"));
+    try testing.expectError(error.InvalidPattern, matchesChecked("(?i)foo", "FOO"));
+    try testing.expectError(error.InvalidPattern, matchesChecked("(?<n>a)", "a"));
+    try testing.expect(!matches("(?=foo)", "foo"));
 }
 
 test "mini_regex: invalid pattern returns false (no panic)" {

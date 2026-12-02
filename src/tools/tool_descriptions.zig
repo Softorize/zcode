@@ -13,7 +13,7 @@
 // Bash" section) -- milliseconds (not seconds) for timeout, the
 // "Command output is displayed to you, not reliably to the user" caveat, the
 // interactive-flags-unsupported note, the `gh` CLI steer, "branch first if on
-// the default branch", and a Monitor/until-loop pointer instead of the stale
+// the default branch", and a background until-loop pointer instead of the stale
 // stale task-polling reference. Attribution lines are reworded to zcode's own identity
 // (never claim to be Claude Code / Anthropic's product) while keeping the
 // underlying-model co-author line, which is a factual attribution, not a
@@ -48,7 +48,15 @@ pub const SHELL =
     // `zcode-tool-protocol` reminder in core/prompt_engine.zig now says the
     // same thing; the two surfaces disagreeing is what produced the improvised
     // redirect in the first place.
-    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. The command's own output is already captured for you there, so pass the command exactly as you would in the foreground: no `&`, and no `>`/`2>&1` redirection of your own. `Read` the path if you need to see it -- no other tool is needed. You are re-invoked when the command exits, so do not sit in a poll loop waiting. Foreground `sleep` is blocked.\n" ++
+    // bench-r10 (b): this bullet used to end "Foreground `sleep` is blocked.",
+    // which is both inaccurate (a `sleep`-prefixed foreground command runs --
+    // `shell.startsWithSleep` only excludes it from the move-to-background
+    // carve-out at its timeout) and a dead end. With no route stated, the
+    // model went looking for one: in 5 of 5 live runs it spent a whole turn
+    // on `ToolSearch select:Monitor` and then never called Monitor, because
+    // backgrounding the wait is all it needed and this tool already does it.
+    // The complete route belongs here, where it costs no round-trip.
+    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. The command's own output is already captured for you there, so pass the command exactly as you would in the foreground: no `&`, and no `>`/`2>&1` redirection of your own. `Read` the path if you need to see it -- no other tool is needed. You are re-invoked when the command exits, so do not sit in a poll loop waiting. To wait for a condition, background the whole wait (`until <check>; do sleep 2; done`) rather than sleeping in the foreground, where a `sleep`-prefixed command is stopped at its timeout instead of being moved to the background.\n" ++
     "\n" ++
     "# Git\n" ++
     "- Interactive flags (`-i`, e.g. `git rebase -i`, `git add -i`) are not supported in this environment.\n" ++
@@ -65,7 +73,7 @@ pub const SHELL =
 // and the Bash JSON schema in tool_schemas.zig). Only `timeout` is a
 // duration.
 pub const SHELL_USAGE =
-    "Use for non-interactive shell commands not covered by a dedicated tool. Interactive terminals (vim, less, top, ssh, REPLs) belong in `/!`, not Bash. Always quote paths with spaces. Prefer Grep/Glob/Read for file discovery and content search. `timeout` is in milliseconds; `run_in_background` is a boolean, and its `[background_output=<path>]` log already captures the command's output, so add no redirection of your own. A blocked foreground `sleep` means use Monitor with an until-loop instead.";
+    "Use for non-interactive shell commands not covered by a dedicated tool. Interactive terminals (vim, less, top, ssh, REPLs) belong in `/!`, not Bash. Always quote paths with spaces. Prefer Grep/Glob/Read for file discovery and content search. `timeout` is in milliseconds; `run_in_background` is a boolean, and its `[background_output=<path>]` log already captures the command's output, so add no redirection of your own. Wait for a condition by backgrounding the whole `until` loop, not by sleeping in the foreground.";
 
 pub const FILE_READ =
     "Reads a file from the local filesystem. Assume this tool can read any file on the machine; if the user provides a path, trust it.\n" ++

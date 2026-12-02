@@ -592,6 +592,7 @@ pub fn build(
     const envelope_out = types.PromptEnvelope{
         .system_policy = system_policy,
         .dynamic_policy = dynamic_policy,
+        .headless = is_headless,
         .instruction_stack = instruction_stack,
         .user_turn = try a.dupe(u8, user_turn),
         .working_context = try a.dupe(u8, working_context),
@@ -880,12 +881,20 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
     // bullet (an "ultrareview" explainer for /code-review ultra) is omitted:
     // zcode has no such command, and claiming one exists would violate the
     // "never make zcode claim features it doesn't have" rule.
-    try buf.writer().writeAll(
-        "<system-reminder name=\"zcode-session-tips\">\n" ++
-            " - If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth login`), suggest they type `/! <command>` in the prompt -- the `/!` prefix runs the command in this session so its output lands directly in the conversation.\n" ++
-            " - When the user types `/<skill-name>`, invoke it via Skill. Only use skills listed in the user-invocable skills section -- don't guess.\n" ++
-            "</system-reminder>\n\n",
-    );
+    //
+    // bench-r10 (a): both bullets are about something the USER TYPES AT THE
+    // PROMPT -- "suggest they type `/! <command>`", "when the user types
+    // `/<skill-name>`". A `-p` run has no prompt to type at and no next user
+    // turn, so in a headless session this is advice the model cannot act on.
+    // Omitted there with the slash-command catalogue, for the same reason.
+    if (!env.headless) {
+        try buf.writer().writeAll(
+            "<system-reminder name=\"zcode-session-tips\">\n" ++
+                " - If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth login`), suggest they type `/! <command>` in the prompt -- the `/!` prefix runs the command in this session so its output lands directly in the conversation.\n" ++
+                " - When the user types `/<skill-name>`, invoke it via Skill. Only use skills listed in the user-invocable skills section -- don't guess.\n" ++
+                "</system-reminder>\n\n",
+        );
+    }
 
     // Skill awareness: the model discovers available skills here and invokes
     // them via the Skill tool (or the user via /<name>). Per-turn + dynamic so
@@ -1989,6 +1998,47 @@ test "cli-flags-10: system_prompt_override replaces the entire rendered system p
     try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-runtime-policy") == null);
     try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-epistemic-honesty") == null);
     try testing.expect(std.mem.indexOf(u8, rendered.system, "base-policy") == null);
+}
+
+test "bench-r10: the session-tips reminder is interactive only" {
+    // Both of its bullets are about something the user TYPES AT THE PROMPT
+    // (`/! <command>`, `/<skill-name>`), which a `-p` run has none of -- so
+    // in a headless session it is prefill the model cannot act on. Dropped
+    // alongside the slash-command catalogue, for the same reason (see
+    // `prompt_helpers`' bench-r10 headless test).
+    const allocator = testing.allocator;
+    const base = types.PromptEnvelope{
+        .system_policy = "base-policy",
+        .dynamic_policy = "",
+        .instruction_stack = &.{},
+        .user_turn = "hello",
+        .tool_schemas = &.{},
+        .history = &.{},
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(100, 10, 10),
+        .cache_hints = &.{},
+    };
+
+    {
+        var env = base;
+        env.headless = false;
+        var rendered = try renderPromptPacket(allocator, &env);
+        defer rendered.deinit(allocator);
+        try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-session-tips") != null);
+    }
+
+    {
+        var env = base;
+        env.headless = true;
+        var rendered = try renderPromptPacket(allocator, &env);
+        defer rendered.deinit(allocator);
+        try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-session-tips") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered.system, "/<skill-name>") == null);
+        // One section, not a mode: everything else still ships.
+        try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-runtime-policy") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-tool-protocol") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered.system, "zcode-security-advisory") != null);
+    }
 }
 
 test "a --system-prompt boundary line becomes the cache split and leaves no token" {

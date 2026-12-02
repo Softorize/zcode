@@ -309,6 +309,14 @@ pub const PromptEnvelope = struct {
     /// <system-reminder name="zcode-skills"> section so the model discovers and
     /// invokes skills. See core/skills.renderModelListing.
     skills_listing: []const u8 = "",
+    /// True when this turn is running non-interactively (`-p` / the SDK), so
+    /// there is no prompt for the user to type into between turns. The
+    /// sections that only make sense when there is -- the `/!` passthrough
+    /// hint and the `/<skill-name>` routing rule -- are omitted from the
+    /// system prompt then. `renderDynamicSystemPolicy` takes the same answer
+    /// as its own `is_headless` argument; this field carries it to the
+    /// sections `prompt_engine` renders directly.
+    headless: bool = false,
     /// When true, omit the JSON response-contract section: the provider does
     /// native tool-calling, so telling the model to emit JSON is redundant and
     /// off-spec vs Claude Code (PRD #533). Set for native-capable providers.
