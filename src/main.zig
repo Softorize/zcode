@@ -178,6 +178,7 @@ comptime {
     _ = @import("core/shell_snapshot.zig");
     _ = @import("core/shell_completion.zig");
     _ = @import("core/bash_segment_permission.zig");
+    _ = @import("core/bash_file_access.zig");
     _ = @import("core/permission_decision.zig");
     _ = @import("core/dangerous_permissions.zig");
     _ = @import("core/permission_mode_cycle.zig");

@@ -278,20 +278,19 @@ fn renderOne(
     // repo-supplied file writing its own `allowed-tools: Bash(*)` must not be
     // able to out-vote a `permissions.deny` rule the user -- or, far more to
     // the point, their fleet administrator through managed settings -- set. The
-    // segmented evaluator is used rather than a single whole-string `decide`
-    // so a deny on ANY segment wins. Only `.deny` blocks: `.ask` means "needs
-    // approval", and here the file's `allowed-tools` entry IS that approval.
+    // whole bash-side verdict is used rather than a single whole-string
+    // `decide` so a deny on ANY segment wins -- and so does a `Read`/`Edit`
+    // deny on a file the command names. Only `.deny` blocks: `.ask` means
+    // "needs approval", and here the file's `allowed-tools` entry IS that
+    // approval.
     if (rules) |store| {
-        var verdict = bash_seg.evaluate(allocator, store, opts.cwd, "Bash", cmd) catch null;
-        if (verdict) |*v| {
-            defer v.deinit(allocator);
-            if (v.decision == .deny) {
-                return std.fmt.allocPrint(
-                    allocator,
-                    "[zcode: !`{s}` was not run: a Bash permission rule denies it ({s}). An allowed-tools entry cannot override a deny rule.]",
-                    .{ cmd, v.reason },
-                );
-            }
+        const deny = bash_seg.denyReason(allocator, store, opts.cwd, "Bash", cmd) catch null;
+        if (deny) |reason| {
+            return std.fmt.allocPrint(
+                allocator,
+                "[zcode: !`{s}` was not run: a Bash permission rule denies it ({s}). An allowed-tools entry cannot override a deny rule.]",
+                .{ cmd, reason },
+            );
         }
     }
 

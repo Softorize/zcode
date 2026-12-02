@@ -2111,16 +2111,21 @@ fn buildToolArgRepairGuidance(allocator: std.mem.Allocator, name: []const u8, ar
     return null;
 }
 
-/// bash-shell-04: per-segment permission evaluation for compound/piped Bash
-/// commands. Runs BEFORE the whole-args `decide` so a denying or asking
-/// segment short-circuits the single-rule match (avoids double-prompting).
+/// bash-shell-04: the bash-side permission evaluation -- per-segment rule
+/// aggregation for compound/piped commands, and the `Read`/`Edit` check on
+/// the files ANY bash command names (its redirect targets, its `tee`
+/// destinations, a recognised file command's operands). Runs BEFORE the
+/// whole-args `decide` so a denying or asking segment short-circuits the
+/// single-rule match (avoids double-prompting).
 ///
-/// Returns a finished `ToolTrace` when the segmented evaluation reaches a
-/// verdict that should end the call here (deny -> denied trace; ask the user
+/// Returns a finished `ToolTrace` when that evaluation reaches a verdict
+/// that should end the call here (deny -> denied trace; ask the user
 /// declined -> denied trace) or that the call may proceed (allow / approved
 /// ask -> the executed trace via `runApprovedToolTrace`). Returns null when
-/// this command is NOT a compound/piped Bash command, in which case the
-/// caller falls through to the normal single-command rule flow.
+/// the bash side has nothing to say -- a single command whose files no file
+/// rule covers -- in which case the caller falls through to the normal
+/// single-command rule flow. `bash_segment_permission.verdictFor` draws that
+/// line.
 fn segmentedBashPermission(
     ctx: ToolExecContext,
     name: []const u8,
@@ -2137,9 +2142,8 @@ fn segmentedBashPermission(
     const rules = ctx.permission_rules orelse return null;
     if (!matchesToolName(name, &.{ "shell", "Bash", "bash" })) return null;
     const command = arg_parse.getArg(args, "command") orelse return null;
-    if (!bash_segment_permission.isCompoundOrPiped(command)) return null;
 
-    var verdict = try bash_segment_permission.evaluate(ctx.allocator, rules, ctx.cwd, name, command);
+    var verdict = (try bash_segment_permission.verdictFor(ctx.allocator, rules, ctx.cwd, name, command)) orelse return null;
     defer verdict.deinit(ctx.allocator);
 
     switch (verdict.decision) {
@@ -3251,18 +3255,22 @@ fn rewrittenArgsRefusal(
 
     const rules = ctx.permission_rules orelse return null;
 
-    // The per-segment aggregation, for exactly the commands
-    // `segmentedBashPermission` routes there. Only `.deny` refuses here: a
-    // hook answering a permission request is entitled to answer an `ask`,
-    // which is what the documented re-evaluation "against deny and ask rules"
-    // means on this path, but no answer of its may clear a denying segment.
+    // The bash-side verdict, exactly the one `segmentedBashPermission` runs,
+    // so a rewrite cannot reach a denied command segment OR a file a
+    // `Read`/`Edit` deny rule covers. Only `.deny` refuses here: a hook
+    // answering a permission request is entitled to answer an `ask`, which is
+    // what the documented re-evaluation "against deny and ask rules" means on
+    // this path, but no answer of its may clear a deny.
     if (matchesToolName(tool_name, &.{ "shell", "Bash", "bash" })) {
         if (arg_parse.getArg(rewritten, "command")) |command| {
-            if (bash_segment_permission.isCompoundOrPiped(command)) {
-                var verdict = try bash_segment_permission.evaluate(ctx.allocator, rules, ctx.cwd, tool_name, command);
+            if (try bash_segment_permission.verdictFor(ctx.allocator, rules, ctx.cwd, tool_name, command)) |verdict_in| {
+                var verdict = verdict_in;
                 defer verdict.deinit(ctx.allocator);
                 if (verdict.decision == .deny) {
-                    return "the approved updatedInput has a command segment refused by a deny permission rule";
+                    return if (std.mem.eql(u8, verdict.reason, bash_segment_permission.REASON_FILE_RULE_DENY))
+                        "the approved updatedInput names a file a deny permission rule covers"
+                    else
+                        "the approved updatedInput has a command segment refused by a deny permission rule";
                 }
             }
         }
