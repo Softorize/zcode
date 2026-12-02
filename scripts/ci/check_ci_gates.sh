@@ -195,6 +195,57 @@ $(grep -oE 'scripts/ci/[A-Za-z0-9_./-]+\.sh' "$doc" | sort -u)
 EOF
 done
 
+# ------------------------------------- 6. Linux sandbox backend is installed
+# A Linux job that runs the test suite or the parity benchmark must install
+# bubblewrap. bwrap is the ONLY enforced shell-sandbox backend on Linux: with
+# it absent, `hasShellSandboxBackend` is false for every enforced profile, so
+# the sandboxed-shell tests skip themselves and the benchmark's ~52
+# Bash-dependent scenarios measure the unsandboxed fallback instead of the
+# thing we ship. Both failures are silent -- a skip and a pass.
+#
+# This is rule 3's sibling. Rule 3 stops the ubuntu leg being told not to run
+# the tests; this stops it running them with the backend missing, which looks
+# green for the same reason.
+#
+# The parity-bench job scored for weeks on a bwrap that ubuntu-latest merely
+# happened to ship, while the benchmark's Bash leg was failing outright for an
+# unrelated reason -- a runner-image change could have swapped one silent
+# failure for another with nothing to show it.
+#
+# Checked per JOB, not per file: a sibling job installing bubblewrap says
+# nothing about this one.
+sandboxless_linux_jobs="$(awk '
+  function flush() {
+    if (linux && needs && !has)
+      printf "%s: job \"%s\"\n", FILENAME, job
+    linux = 0; needs = 0; has = 0
+  }
+  BEGIN { linux = 0; needs = 0; has = 0; job = "" }
+  {
+    line = $0
+    if (match(line, /(^|[ \t])#/)) line = substr(line, 1, RSTART - 1)
+
+    # A key at exactly two-space indent starts the next job.
+    if (line ~ /^  [A-Za-z0-9_-]+:[ \t]*$/) {
+      flush()
+      job = line
+      sub(/^  /, "", job); sub(/:[ \t]*$/, "", job)
+      next
+    }
+    if (line ~ /ubuntu/) linux = 1
+    if (line ~ /zig build[ \t]+test(-integration)?([ \t]|$)/) needs = 1
+    if (line ~ /bench\/run\.sh/) needs = 1
+    if (line ~ /bubblewrap/) has = 1
+  }
+  END { flush() }
+' "$workflows/ci.yml")"
+if [ -n "$sandboxless_linux_jobs" ]; then
+  fail "a Linux ci.yml job runs tests or the benchmark without installing bubblewrap."
+  echo "      bwrap is the only enforced shell-sandbox backend on Linux; without it" >&2
+  echo "      the sandbox tests skip and the benchmark measures the fallback." >&2
+  echo "$sandboxless_linux_jobs" >&2
+fi
+
 if [ "$failures" -gt 0 ]; then
   echo "" >&2
   echo "$failures CI gate problem(s). The documented gate set and the enforced" >&2
