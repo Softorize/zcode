@@ -566,7 +566,7 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
     if (over_cap) {
         std.log.warn("provider stream carried more than {d} tool calls; the extras were dropped", .{MAX_STREAM_TOOL_CALLS});
     }
-    if (calls.items.len == 0) return allocator.dupe(u8, "") catch "";
+    if (calls.items.len == 0) return parseJsonlToolCalls(allocator, raw);
     for (calls.items) |c| {
         if (c.args_failed) {
             // Fail closed: see PendingToolCall.args_failed.
@@ -602,6 +602,38 @@ pub fn parseSseToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
     }
     out.writer().writeByte(']') catch {};
     return out.toOwnedSlice() catch allocator.dupe(u8, "") catch "";
+}
+
+/// Tool calls from a streamed body that is NOT server-sent events: one bare
+/// JSON object per line, which is what Ollama's `/api/chat` writes when
+/// `"stream": true`.
+///
+/// Such a stream delivers a native function call WHOLE inside one line
+/// (`{"message":{"role":"assistant","tool_calls":[{"function":{...}}]}}`)
+/// rather than as the argument fragments `parseSseToolCalls` reassembles, and
+/// that function's loop skips every line without a `data:` prefix -- so a
+/// streamed local turn dropped every native tool call it made. That is why
+/// the local adapter's streaming path used to inline its tool schemas into
+/// the system prompt as prose instead of sending a `tools` array at all.
+///
+/// Delegates each candidate line to `extractNativeToolCalls`, so the emitted
+/// shape is byte-for-byte what the same provider's non-streaming reply
+/// produces. Only reached when the SSE reassembly found nothing, so an SSE
+/// provider's frames never go near it.
+fn parseJsonlToolCalls(allocator: std.mem.Allocator, raw: []const u8) []u8 {
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        // A JSON object, and not an SSE frame: those were handled by the caller.
+        if (trimmed.len == 0 or trimmed[0] != '{') continue;
+        const found = extractNativeToolCalls(allocator, trimmed);
+        if (found.len == 0) continue;
+        defer allocator.free(found);
+        // `extractNativeToolCalls` returns `[]const u8`; this function owns a
+        // mutable slice like every other return path here.
+        return allocator.dupe(u8, found) catch "";
+    }
+    return allocator.dupe(u8, "") catch "";
 }
 
 /// Did the stream finish this slot's argument text? An empty accumulation is
@@ -1339,6 +1371,38 @@ test "parseSseText returns empty for json payloads without extractable text" {
     defer allocator.free(parsed);
 
     try testing.expectEqualStrings("", parsed);
+}
+
+test "parseSseToolCalls recovers a native tool call from Ollama JSONL frames" {
+    // Ollama's streaming transport is not SSE: one bare JSON object per line,
+    // with a native function call delivered whole inside one of them. Every
+    // line was skipped by the `data:`-only loop, so a streamed local turn
+    // dropped the tool call entirely -- which is why the local adapter's
+    // streaming path used to describe its tools in prose instead of sending
+    // them.
+    const allocator = testing.allocator;
+    const raw =
+        "{\"model\":\"qwen\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":false}\n" ++
+        "{\"model\":\"qwen\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":" ++
+        "[{\"function\":{\"name\":\"Read\",\"arguments\":{\"file_path\":\"/tmp/a.zig\"}}}]},\"done\":false}\n" ++
+        "{\"model\":\"qwen\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n";
+
+    const out = parseSseToolCalls(allocator, raw);
+    defer allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"Read\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "/tmp/a.zig") != null);
+}
+
+test "parseSseToolCalls stays empty on a JSONL stream that called no tool" {
+    const allocator = testing.allocator;
+    const raw =
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"done\":false}\n" ++
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n";
+
+    const out = parseSseToolCalls(allocator, raw);
+    defer allocator.free(out);
+    try testing.expectEqualStrings("", out);
 }
 
 test "parseSseToolCalls keys parallel OpenAI tool calls on the stream index" {

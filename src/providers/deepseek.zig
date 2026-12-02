@@ -103,7 +103,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         if (retries > 0) try common.checkCancelled();
         if (!self.cb.allowRequest()) return error.CircuitBreakerOpen;
 
-        const raw = common.callHttpJson(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms) catch |err| {
+        const raw = common.callHttpJsonForGeneration(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms) catch |err| {
             self.cb.recordFailure();
             if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
             const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
@@ -172,7 +172,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
     try w.print(",\"temperature\":{d:.3}", .{request.temperature});
-    try w.writeAll(",\"stream\":true}");
+    try w.writeAll(common.openai_stream_body_tail);
 
     common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);
     common.appendResponseSchemaToBody(&body_buf, request.response_schema, request.response_schema_name);
@@ -185,6 +185,12 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
 
 fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest, chunk_cb: ?common.StreamChunkCallback) ![]const u8 {
     const self: *DeepSeekAdapter = @ptrCast(@alignCast(ctx));
+
+    // The breaker gate `send` has always had. Streaming has no retry loop
+    // under it, so without this the breaker could neither open on a dead
+    // endpoint nor record the success that closes it again -- and since a
+    // headless run streams, that was every request in `-p` mode.
+    try common.allowStreamRequest(&self.cb);
 
     const key = self.api_key orelse return error.MissingApiKey;
     const auth = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{key});
@@ -200,7 +206,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
     try w.print(",\"temperature\":{d:.3}", .{request.temperature});
-    try w.writeAll(",\"stream\":true}");
+    try w.writeAll(common.openai_stream_body_tail);
 
     common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);
     common.appendResponseSchemaToBody(&body_buf, request.response_schema, request.response_schema_name);
@@ -208,7 +214,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{self.base_url});
     defer allocator.free(endpoint);
 
-    return common.callHttpJsonStreamWithCallback(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms, chunk_cb);
+    return common.recordStreamOutcome(&self.cb, common.callHttpJsonStreamWithCallback(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms, chunk_cb));
 }
 
 fn healthcheck(ctx: *anyopaque, allocator: std.mem.Allocator) !void {

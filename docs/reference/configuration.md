@@ -92,7 +92,7 @@ not taking effect.
 | `available_models` | empty | Comma-separated allow-list offered by `/models`. |
 | `fallback_provider`, `fallback_model` | empty | Where to route when the primary provider is overloaded. |
 | `local_base_url` | `http://127.0.0.1:11434` | Ollama-compatible endpoint for the `local` provider. |
-| `provider_timeout_ms` | `60000` | Per-request timeout. |
+| `provider_timeout_ms` | `60000` | How long a provider connection may make **no progress** before the request is abandoned — an idle / time-to-first-byte budget, not a cap on how long a reply may take. A generation that keeps producing output runs as long as it needs to, under a separate absolute ceiling (10x this value, at least 30 minutes, at most 6 hours). Raise it for a slow local model that takes a long time to emit its first token. |
 | `provider_retry_count` | `2` | Retries per request. |
 | `approval_mode` | `tiered-auto` | `tiered-auto`, `manual` or `strict`. See the permissions guide. |
 | `sandbox` | `workspace-write` | `read-only`, `workspace-write`, `no-network`, `danger-full-access`. |

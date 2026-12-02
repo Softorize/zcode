@@ -88,13 +88,15 @@ pub const ProgressReporter = struct {
     update: *const fn (ctx: *anyopaque, summary: []const u8) void,
     emit_edit_block: ?*const fn (ctx: *anyopaque, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize, success: bool) void = null,
     emit_stream_chunk: ?*const fn (ctx: *anyopaque, chunk: []const u8) void = null,
-    /// cli-headless-07: set by a NON-interactive caller that needs the
-    /// provider's live per-chunk deltas (`--include-partial-messages`), which
-    /// is otherwise impossible: `agent_history.callWithAdapterOnce` only takes
-    /// the streaming path for an interactive session with
-    /// `interactive_streaming` on, so a headless turn never produces a chunk.
-    /// Defaults false, so an interactive session's own
-    /// `interactive_streaming = false` opt-out keeps working unchanged.
+    /// cli-headless-07: set by a caller that needs the provider's live
+    /// per-chunk deltas (`--include-partial-messages`) no matter what the
+    /// config says. Every run now takes the streaming transport by default
+    /// (`agent_history.streamingBranchSelected`), so this flag is no longer
+    /// what gets a headless turn onto that path -- it is what keeps it there
+    /// through the `interactive_streaming = false` / `--no-stream` opt-out,
+    /// whose contract is "do not show me partial text", not "do not give me
+    /// the deltas I explicitly asked for". Defaults false, so that opt-out
+    /// keeps working for every other caller.
     stream_chunks_requested: bool = false,
     end_stream: ?*const fn (ctx: *anyopaque) void = null,
     emit_tool_output: ?*const fn (ctx: *anyopaque, tool_name: []const u8, tool_detail: []const u8, output: []const u8) void = null,

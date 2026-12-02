@@ -1,4 +1,4 @@
-.TH ZCODE 1 "2026-12-02" "zcode 0.12.84" "User Commands"
+.TH ZCODE 1 "2026-12-02" "zcode 0.12.85" "User Commands"
 .SH NAME
 zcode \- Enterprise coding agent CLI
 .SH SYNOPSIS
@@ -147,7 +147,7 @@ Flags:
       --no-fullscreen
       --no-spinner
       --no-thinking-summary
-      --no-stream
+      --no-stream                 Collect each provider reply in one request instead of streaming it. For a provider or proxy that cannot do server-sent events; costs the per-token output and the salvageable partial on a dropped connection, and spends provider_timeout_ms waiting for the first byte, which on this path is the whole generation
       --preprocessor | --no-preprocessor
       --preprocessor-provider <name>
       --preprocessor-model <id|provider/id>
