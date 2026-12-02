@@ -277,6 +277,38 @@ pub const LifecycleFields = struct {
     @"error": ?[]const u8 = null,
     error_details: ?[]const u8 = null,
     last_assistant_message: ?[]const u8 = null,
+    /// MessageDisplay's three batch fields. Documented as:
+    ///
+    ///   * `index` -- "Zero-based index of this batch within the message";
+    ///   * `final` -- "`true` on the message's last batch. Each message has
+    ///     exactly one final batch";
+    ///   * `delta` -- "The newly completed lines since the prior batch ... In
+    ///     Agent SDK and `claude -p` runs, the single call carries the entire
+    ///     message".
+    ///
+    /// `index`/`final` are the only lifecycle fields that are NOT strings:
+    /// `final` has to be the JSON literal `true`, because the documented
+    /// end-of-message test is `final`, not a non-empty delta, and a hook
+    /// doing `if .final` on the string `"true"` would also fire on `"false"`.
+    /// They are optional-typed so the field set stays "emitted only when the
+    /// caller set it", like every other field here.
+    ///
+    /// `delta` is separate from `message` on purpose: `message` is
+    /// Notification's free-text body, and a MessageDisplay hook reads
+    /// `.delta`.
+    message_index: ?u32 = null,
+    message_final: ?bool = null,
+    message_delta: ?[]const u8 = null,
+    /// MessageDisplay's `message_id`: "UUID of the assistant message being
+    /// displayed. Stable across every batch of the same message. This is not
+    /// the API `msg_…` id". Emitted under the reference's literal
+    /// `"message_id"` key.
+    ///
+    /// The documented `turn_id` has no honest zcode source and is
+    /// deliberately absent rather than fabricated: zcode's per-turn identity
+    /// is `prompt_id`, which is already on the payload as a common field and
+    /// is not a UUID.
+    message_id: ?[]const u8 = null,
 };
 
 /// Build the stdin JSON for a non-tool lifecycle event (SessionStart,
@@ -333,6 +365,12 @@ pub fn buildLifecycleEventPayload(
     if (fields.@"error") |v| try w.print(",\"error\":{f}", .{std.json.fmt(v, .{})});
     if (fields.error_details) |v| try w.print(",\"error_details\":{f}", .{std.json.fmt(v, .{})});
     if (fields.last_assistant_message) |v| try w.print(",\"last_assistant_message\":{f}", .{std.json.fmt(v, .{})});
+    // MessageDisplay. `index`/`final` are emitted as JSON number/boolean, not
+    // as strings -- see `LifecycleFields`'s doc comment.
+    if (fields.message_id) |v| try w.print(",\"message_id\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.message_index) |v| try w.print(",\"index\":{d}", .{v});
+    if (fields.message_final) |v| try w.print(",\"final\":{s}", .{if (v) "true" else "false"});
+    if (fields.message_delta) |v| try w.print(",\"delta\":{f}", .{std.json.fmt(v, .{})});
     try writeBaseFields(w, base);
     try w.writeAll("}");
     return allocator.dupe(u8, builder.items());
@@ -1107,13 +1145,16 @@ test "hooks-permissions-02 (corrected): buildLifecycleEventPayload emits StopFai
         testing.allocator,
         "StopFailure",
         "/repo",
-        .{ .@"error" = "RateLimited", .error_details = "Rate limited by the API provider.", .last_assistant_message = "Here is the plan..." },
+        // `error` is a documented fixed-list token (`hook_event
+        // .StopFailureError`), NOT zcode's `@errorName` -- a hook matching on
+        // `rate_limit` has to see `rate_limit`.
+        .{ .@"error" = "rate_limit", .error_details = "Rate limited by the API provider.", .last_assistant_message = "Here is the plan..." },
         .{},
     );
     defer testing.allocator.free(p);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
-    try testing.expectEqualStrings("RateLimited", parsed.value.object.get("error").?.string);
+    try testing.expectEqualStrings("rate_limit", parsed.value.object.get("error").?.string);
     try testing.expectEqualStrings("Rate limited by the API provider.", parsed.value.object.get("error_details").?.string);
     try testing.expectEqualStrings("Here is the plan...", parsed.value.object.get("last_assistant_message").?.string);
 }

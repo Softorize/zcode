@@ -193,6 +193,26 @@ pub fn taskCreate(allocator: std.mem.Allocator, cwd: []const u8, title: []const 
     return taskCreateWithOptions(allocator, cwd, title, summary, owner, "normal", "", null, "", "");
 }
 
+/// What a TaskCreate attempt produced: the model-facing text, plus whether
+/// that text is a *refusal* rather than a result.
+///
+/// The distinction exists because a blocking `TaskCreated` hook is documented
+/// to come back to the model as the tool's ERROR: "Claude Code deletes the
+/// task and returns your message to Claude as the tool's error." Returning the
+/// refusal as a plain success string -- which is all a `![]u8` signature can
+/// express -- reaches the model as `is_error: false`, i.e. as if the task had
+/// been created and this were its description. A model that cannot tell a
+/// refusal from a result has no reason to stop and ask for a ticket number,
+/// which is the entire point of the gate.
+pub const CreateOutcome = struct {
+    text: []u8,
+    /// True only on the TaskCreated-hook refusal path: the task was created,
+    /// the hook vetoed it, and the task has been deleted again. `text` is the
+    /// hook's own message (its stderr on the exit-2 path, its `reason` on the
+    /// JSON-decision path), which the caller surfaces as the tool's error.
+    blocked: bool = false,
+};
+
 // Validate that `metadata_json` is a JSON object (or empty). The reference task
 // schema (tasks.ts:86) types `metadata` as `Record<string, unknown>`, so a
 // non-object payload (array, scalar) is rejected. Returns the canonical raw
@@ -206,6 +226,11 @@ fn validateMetadata(allocator: std.mem.Allocator, metadata_json: []const u8) ![]
     return trimmed;
 }
 
+/// `taskCreateWithOptionsDetailed`, for the callers that only ever want the
+/// text (every internal, non-model-facing creator: the REPL, the team/agent
+/// plumbing, tests). A refusal still deletes the task and still returns the
+/// hook's message -- only the `blocked` bit is dropped, and these callers have
+/// no `tool_result` to mark with it.
 pub fn taskCreateWithOptions(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -218,6 +243,22 @@ pub fn taskCreateWithOptions(
     active_form: []const u8,
     metadata_json: []const u8,
 ) ![]u8 {
+    const outcome = try taskCreateWithOptionsDetailed(allocator, cwd, title, summary, owner, priority, deps, command, active_form, metadata_json);
+    return outcome.text;
+}
+
+pub fn taskCreateWithOptionsDetailed(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    title: []const u8,
+    summary: []const u8,
+    owner: []const u8,
+    priority: []const u8,
+    deps: []const u8,
+    command: ?[]const u8,
+    active_form: []const u8,
+    metadata_json: []const u8,
+) !CreateOutcome {
     // Validate metadata before any filesystem side effects so a bad payload
     // fails cleanly without leaving a partial `.task` file behind.
     const metadata_to_store = try validateMetadata(allocator, metadata_json);
@@ -273,16 +314,21 @@ pub fn taskCreateWithOptions(
         const del = taskDelete(allocator, cwd, rec.id) catch null;
         if (del) |d| allocator.free(d);
         const msg = if (hook_res.message.len > 0) hook_res.message else rec.title;
-        return std.fmt.allocPrint(allocator, "task creation blocked by TaskCreated hook\nreason={s}", .{msg});
+        // `blocked` is what makes this reach the model as the tool's error
+        // rather than as an ordinary result -- see `CreateOutcome`.
+        return .{
+            .text = try std.fmt.allocPrint(allocator, "task creation blocked by TaskCreated hook\nreason={s}", .{msg}),
+            .blocked = true,
+        };
     }
 
     try appendTaskNotification(allocator, cwd, rec.id, "created", rec.status, rec.title);
 
-    return std.fmt.allocPrint(
+    return .{ .text = try std.fmt.allocPrint(
         allocator,
         "task created\nid={s}\nstatus={s}\npriority={s}\ntitle={s}",
         .{ rec.id, rec.status, rec.priority, rec.title },
-    );
+    ) };
 }
 
 pub fn taskGet(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) ![]u8 {
@@ -2679,6 +2725,45 @@ test "Task 14: TaskCreated hook exiting 2 blocks creation and deletes the task" 
         }
     } else |_| {}
     try testing.expectEqual(@as(usize, 0), count);
+}
+
+test "a TaskCreated block is reported as the tool's error, not as a result" {
+    // The documented contract: "Claude Code deletes the task and returns your
+    // message to Claude as the tool's error ... Claude Code returns the stderr
+    // text as the message." The regression this pins: the refusal used to come
+    // back through a `![]u8` signature, so the dispatch layer had no way to
+    // know it was a refusal and the model saw `is_error: false` -- i.e. a
+    // created task whose description happened to be the hook's complaint.
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    try writeTrustedTaskCreatedHook(allocator, &tmp, cwd, "echo tasks need a ticket number; exit 2");
+
+    const blocked = try taskCreateWithOptionsDetailed(allocator, cwd, "Risky task", "", "", "normal", "", null, "", "");
+    defer allocator.free(blocked.text);
+    try testing.expect(blocked.blocked);
+    try testing.expect(std.mem.indexOf(u8, blocked.text, "tasks need a ticket number") != null);
+
+    // And the happy path is NOT an error, so an ordinary creation keeps
+    // reaching the model as a successful tool_result.
+    try writeTrustedTaskCreatedHook(allocator, &tmp, cwd, "exit 0");
+    const allowed = try taskCreateWithOptionsDetailed(allocator, cwd, "Fine task", "", "", "normal", "", null, "", "");
+    defer allocator.free(allowed.text);
+    try testing.expect(!allowed.blocked);
+    try testing.expect(std.mem.indexOf(u8, allowed.text, "task created") != null);
 }
 
 test "Task 14: TaskCreated hook exiting 0 lets the task persist" {

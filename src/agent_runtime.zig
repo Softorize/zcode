@@ -67,6 +67,8 @@ const structured_output_mod = @import("tools/structured_output.zig");
 const model_usage_mod = @import("core/model_usage.zig");
 const hooks_mod = @import("core/hooks.zig");
 const hook_io_mod = @import("core/hook_io.zig");
+const hook_event_module = @import("core/hook_event.zig");
+const uuid_mod = @import("core/uuid.zig");
 const plugins_mod = @import("core/plugins.zig");
 const async_hook_registry = @import("core/async_hook_registry.zig");
 const agent_registry_mod = @import("core/agent_registry.zig");
@@ -322,6 +324,34 @@ pub const TurnResult = struct {
         allocator.free(self.tool_traces);
     }
 };
+
+/// Gather the HTTP-status evidence for a `StopFailure` payload's `error`
+/// token. One function, not two reads at the fire site, because the two
+/// stashes `providers/common` keeps are both `u16` and mean different things,
+/// and feeding the wrong one is a silent mislabel on the single field an
+/// operator's matcher branches on:
+///
+///   - `lastAttemptErrorStatus()` is per transport attempt -- `beginAttempt()`
+///     zeroes it at the top of both transport paths, so **0 means that attempt
+///     got no HTTP response at all**. That is the honest evidence for the
+///     error classes that may have had no response: `error.HttpTransport` is
+///     what a curl that failed to spawn, died on a signal, produced
+///     unparseable output, or exited with an unrecognised code all raise.
+///   - `lastErrorStatus()` is turn-scoped. Its only reset is
+///     `beginNewRequest()` from `handlePrompt*` under `if (self.depth == 0)`:
+///     never between the rounds of a turn, and never for a sub-agent. So a
+///     turn whose round 1 was throttled and recovered still reads 429 when
+///     round 3 dies in the socket -- which is how a network outage came out as
+///     `"error":"rate_limit"`.
+///
+/// `stopFailureErrorFor` picks per error class; this just hands it both,
+/// labelled.
+fn stopFailureStatusEvidence() hook_event_module.HttpStatusEvidence {
+    return .{
+        .attempt = common.lastAttemptErrorStatus(),
+        .request = common.lastErrorStatus(),
+    };
+}
 
 /// Build a no-progress signature for one model round: the trimmed assistant
 /// text, then each tool call's name and args, unit-separated (0x1f). Two
@@ -3316,11 +3346,22 @@ pub const AgentRuntime = struct {
                     // fields BEFORE this error becomes the newest history
                     // turn, so `last_assistant_message` still reflects what
                     // the assistant said before the API error (null on the
-                    // very first turn). Both `@errorName(err)` and
-                    // `description` are static strings (comptime literals in
-                    // `describeProviderError`'s switch), so no allocation is
-                    // needed to keep them alive past this catch block.
-                    stop_failure_error = @errorName(err);
+                    // very first turn). Both the mapped token and
+                    // `description` are static strings (a `@tagName` and a
+                    // comptime literal in `describeProviderError`'s switch),
+                    // so no allocation is needed to keep them alive past this
+                    // catch block.
+                    //
+                    // The `error` field is a DOCUMENTED FIXED LIST, so it is
+                    // the mapped token (`rate_limit`), not `@errorName(err)`
+                    // (`RateLimited`) -- see `hook_event.StopFailureError`.
+                    // The human prose stays in `error_details`, which is
+                    // where a hook that wants to print something reads from.
+                    //
+                    // Both status stashes go in -- see
+                    // `stopFailureStatusEvidence` for why passing only the
+                    // turn-scoped one mislabelled a network outage.
+                    stop_failure_error = hook_event_module.stopFailureErrorFor(err, stopFailureStatusEvidence()).token();
                     stop_failure_details = description;
                     stop_failure_last_assistant = blk: {
                         const turns = self.history.view();
@@ -3520,6 +3561,16 @@ pub const AgentRuntime = struct {
                     if (call.id.len == 0) continue;
                     try wire_conv.addToolUse(call.id, call.name, call.raw_input);
                 }
+
+                // This round's assistant MESSAGE is now complete and settled:
+                // the response is parsed, the turn was not cancelled, and the
+                // text is the text that gets displayed. One MessageDisplay
+                // per message from here -- see `fireMessageDisplayHook` for
+                // why one batch, and why a text-free tool-call round fires
+                // nothing. Placed before the local synthesis fallbacks below
+                // so the hook sees what the MODEL said, not a command zcode
+                // promoted out of a fenced block afterwards.
+                self.fireMessageDisplayHook(parsed.assistant_text);
 
                 // Synthesis: when the model emits ONLY a first-person
                 // promise plus a fenced shell block (no tool_calls
@@ -8187,6 +8238,68 @@ pub const AgentRuntime = struct {
         result.deinit(self.allocator);
     }
 
+    /// Fire `MessageDisplay` once for a completed assistant message.
+    ///
+    /// The event had an enum entry and a canonical name but NO call site
+    /// anywhere in the tree, so every `MessageDisplay` hook an operator
+    /// configured was parsed, matched, and then never run -- the quiet kind of
+    /// gap where the settings file looks right and nothing happens.
+    ///
+    /// zcode emits exactly ONE batch per message: `index` 0, `final` true,
+    /// and the whole message text in `delta`. That is the documented
+    /// non-interactive contract verbatim -- "In non-interactive runs,
+    /// including Agent SDK queries and `claude -p`, MessageDisplay runs once
+    /// per assistant message instead of once per batch of lines. The single
+    /// call arrives after the message completes and carries the full message
+    /// text: `index` is `0`, `final` is `true`, and `delta` holds the entire
+    /// message." It is also a correct (if coarse) interactive run: the
+    /// interactive contract's own invariant is "each message has exactly one
+    /// final batch", and the docs state a collecting hook "receives the same
+    /// total text in both modes". Splitting an interactive run into per-line
+    /// batches would need a streaming display seam zcode does not have, and
+    /// inventing intermediate `final: false` batches that do not correspond
+    /// to anything actually painted would be worse than one honest batch.
+    ///
+    /// Called once per model response, from the point the round's assistant
+    /// text is settled -- NOT per streamed line and not per turn, so a turn
+    /// with three tool rounds fires three times (three messages) and a
+    /// tool-call-only round with no text fires not at all, because nothing
+    /// was displayed.
+    ///
+    /// Fire-and-forget, like `fireNotificationHook`/`fireStopFailureHook`:
+    /// MessageDisplay is not blocking-capable
+    /// (`hook_event.isBlockingCapable(.message_display) == false`) and its
+    /// exit code is documented as ignored ("The original text is displayed").
+    /// The `displayContent` output field, which would substitute the text on
+    /// screen only, is deliberately not honoured yet: it changes nothing the
+    /// model or the transcript sees, and zcode has no display-substitution
+    /// seam to apply it at.
+    fn fireMessageDisplayHook(self: *AgentRuntime, message_text: []const u8) void {
+        if (!hooksLiveEnabled()) return;
+        if (message_text.len == 0) return;
+        // Minted here, after the enabled check, so a run with no hooks never
+        // touches the RNG. One id per message, which is all the documented
+        // "stable across every batch of the same message" needs when there is
+        // exactly one batch.
+        var msg_id: [36]u8 = undefined;
+        uuid_mod.v4Hex(&msg_id);
+        var result = hooks_mod.runEvent(self.allocator, .{
+            .event = .message_display,
+            .cwd = self.cwd,
+            .message_id = &msg_id,
+            .message_index = 0,
+            .message_final = true,
+            .message_delta = message_text,
+            .session_id = self.session_id,
+            .transcript_path = self.transcript_path,
+            .prompt_id = self.promptId(),
+            .agent_id = self.agentId(),
+            .mcp_ctx = @ptrCast(self.mcp),
+            .permission_mode = self.effectiveLivePermissionModeString(),
+        }) catch return;
+        result.deinit(self.allocator);
+    }
+
     /// hooks-permissions-03: fire one `InstructionsLoaded` per memory file
     /// `self.instruction_cache` just (re-)discovered (called immediately
     /// after a genuine cache miss -- see the `prompt_engine.build` call
@@ -12294,4 +12407,45 @@ test "clearSessionApprovedTools drops allowed-tools grants too" {
     try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") == null);
     // The user's durable rule is untouched.
     try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "rm -rf /") != null);
+}
+
+test "StopFailure's status evidence reads the per-attempt stash, not just the turn latch" {
+    // The regression this pins is a WIRING one, which is why it reads the real
+    // `providers/common` globals instead of hand-built struct literals: the
+    // mapper was correct, the fire site handed it `lastErrorStatus()` alone.
+    //
+    // The state reproduced here is mid-turn round 3: an earlier round of the
+    // SAME turn latched a 429 (it was retried and recovered, so the turn ran
+    // on), and this round's curl died before any response -- `beginAttempt()`
+    // left the per-attempt status at 0 and nothing set it again.
+    // `beginNewRequest` does not run between rounds, so the 429 is still
+    // there. Reporting `rate_limit` for a socket failure is the one token an
+    // operator pages on.
+    defer common.beginNewRequest();
+    common.setLastErrorStatusForTest(429);
+    common.setLastAttemptErrorStatusForTest(0);
+
+    const ev = stopFailureStatusEvidence();
+    try testing.expectEqual(@as(u16, 0), ev.attempt);
+    try testing.expectEqual(@as(u16, 429), ev.request);
+    try testing.expectEqual(
+        hook_event_module.StopFailureError.unknown,
+        hook_event_module.stopFailureErrorFor(error.HttpTransport, ev),
+    );
+
+    // A round that really was throttled still reads `rate_limit`: the fix
+    // narrows the evidence, it does not drop it.
+    common.setLastAttemptErrorStatusForTest(429);
+    try testing.expectEqual(
+        hook_event_module.StopFailureError.rate_limit,
+        hook_event_module.stopFailureErrorFor(error.HttpTransport, stopFailureStatusEvidence()),
+    );
+
+    // And a breaker that refused before any attempt still reads the turn
+    // latch, because it has no attempt of its own.
+    common.setLastAttemptErrorStatusForTest(0);
+    try testing.expectEqual(
+        hook_event_module.StopFailureError.rate_limit,
+        hook_event_module.stopFailureErrorFor(error.CircuitBreakerOpen, stopFailureStatusEvidence()),
+    );
 }
