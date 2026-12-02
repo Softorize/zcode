@@ -285,6 +285,16 @@ pub fn build(
     else
         instructions.loadClaudeMdExcludes(a, cwd) catch &.{};
 
+    // `pluginConfigs["cc-plugin-agents-md@builtin"].options.instructionFiles`,
+    // read per turn for the same reason the excludes are: it is part of the
+    // same "which instruction files load" decision, and a mid-session settings
+    // reload must be able to change it. `discover` hashes it into the
+    // discovery cache key, so a change busts the cached entry set.
+    const instruction_files = if (skip_instruction_discovery)
+        instructions.InstructionFileSelection.claude_md_or_agents_md
+    else
+        instructions.loadInstructionFileSelection(a, cwd);
+
     const instruction_stack = if (skip_instruction_discovery)
         try a.alloc(types.InstructionEntry, 0)
     else
@@ -300,6 +310,7 @@ pub fn build(
                 .axis_epoch = instruction_axis_epoch,
                 .target_paths = rule_targets,
                 .excludes = md_excludes,
+                .instruction_files = instruction_files,
                 // Read only under `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`
                 // -- `discover` owns that gate, so passing the list here is
                 // unconditional and the default stays "an --add-dir root grants
@@ -2448,8 +2459,20 @@ test "prompt fixture preserves instruction precedence" {
     defer tmp.cleanup();
 
     try tmp.dir.createDirPath(rt.io, "repo");
-    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/AGENTS.md", .data = "agent instructions" });
-    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/ZCODE.md", .data = "zcode instructions" });
+    // Two spellings of the project memory file that genuinely coexist.
+    // AGENTS.md used to stand in for the lower-precedence one, but the
+    // documented default is an either/or (`instructions.InstructionFileSelection`):
+    // with a ZCODE.md present the AGENTS.md is not loaded at all, so the pair
+    // could no longer say anything about ORDER -- which is what this test is
+    // for. ZCODE.md (100) over CLAUDE.md (80) is the same precedence question
+    // between two files that both load.
+    //
+    // Asserted on unique CONTENT markers rather than on the filenames: the
+    // tmpDir sits under `.zig-cache/` inside this repository, so the upward
+    // walk legitimately reaches zcode's own CLAUDE.md and a filename search
+    // would match its source line too.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/CLAUDE.md", .data = "LOWER-PRECEDENCE-MARKER-4E71" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/ZCODE.md", .data = "HIGHER-PRECEDENCE-MARKER-9B03" });
 
     // Resolve to an absolute path -- instruction discovery walks the
     // filesystem from cwd, so a relative "repo" string wouldn't find
@@ -2523,9 +2546,11 @@ test "prompt fixture preserves instruction precedence" {
     try testing.expect(std.mem.indexOf(u8, rendered, "required_next_action=inspect_or_act") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "[USER]") != null);
 
-    const zig_idx = std.mem.indexOf(u8, rendered, "ZCODE.md") orelse return error.MissingZcodeInstruction;
-    const agents_idx = std.mem.indexOf(u8, rendered, "AGENTS.md") orelse return error.MissingAgentsInstruction;
-    try testing.expect(zig_idx < agents_idx);
+    const higher_idx = std.mem.indexOf(u8, rendered, "HIGHER-PRECEDENCE-MARKER-9B03") orelse
+        return error.MissingZcodeInstruction;
+    const lower_idx = std.mem.indexOf(u8, rendered, "LOWER-PRECEDENCE-MARKER-4E71") orelse
+        return error.MissingClaudeInstruction;
+    try testing.expect(higher_idx < lower_idx);
 }
 
 test "cli-flags-12: --safe-mode drops CLAUDE.md/instruction-file content from the rendered prompt" {

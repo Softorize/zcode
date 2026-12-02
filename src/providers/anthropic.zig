@@ -681,10 +681,17 @@ fn budgetForEffort(effort: types.ReasoningEffort) u32 {
 /// `MAX_THINKING_TOKENS` at the default `.auto` effort put a `thinking` block
 /// on the wire with no beta token, so interleaved thinking never applied.
 const ThinkingPlan = struct {
-    /// `thinking.budget_tokens`, or null to omit the parameter entirely.
-    budget: ?u32,
+    /// The `thinking` parameter this request carries: absent, the API's
+    /// `{"type":"disabled"}` off position, or an enabled budget. See
+    /// `wire_limits.ThinkingParam` for why "off" has two spellings.
+    param: wire_limits.ThinkingParam,
     /// Whether to ask for `interleaved-thinking-2025-05-14`.
     interleaved: bool,
+
+    /// `thinking.budget_tokens` when thinking is actually on, else null.
+    fn budget(self: ThinkingPlan) ?u32 {
+        return self.param.budget();
+    }
 };
 
 /// Resolve `ThinkingPlan` for a request. Reads the operator's env knobs via
@@ -694,22 +701,29 @@ const ThinkingPlan = struct {
 fn planThinking(request: types.ModelRequest) ThinkingPlan {
     // `/effort` is no longer the only way in: an operator-set
     // MAX_THINKING_TOKENS is a budget on its own, so the parameter appears at
-    // the default `.auto` effort too. null means "omit the parameter", which
-    // is what CLAUDE_CODE_DISABLE_THINKING and MAX_THINKING_TOKENS=0 produce.
-    const budget: ?u32 = if (!modelSupportsExtendedThinking(request.model))
-        null
+    // the default `.auto` effort too.
+    //
+    // A model with no extended thinking at all gets `.omit`, not `.disabled`:
+    // `thinking` is a parameter of the extended-thinking feature, and the
+    // older ids that predate it reject the key whichever `type` it carries.
+    // The settings key is about turning a feature off, not about teaching an
+    // old model to say no.
+    const param: wire_limits.ThinkingParam = if (!modelSupportsExtendedThinking(request.model))
+        .omit
     else
-        wire_limits.resolveThinkingBudget(
+        wire_limits.resolveThinkingParam(
             wire_limits.thinkingDisabled(),
+            wire_limits.alwaysThinkingSetting(),
             wire_limits.thinkingBudgetOverride(),
             budgetForEffort(request.reasoning_effort),
             wire_limits.wireMaxOutputTokens(request.max_output_tokens),
         );
     return .{
-        .budget = budget,
+        .param = param,
         // The beta only advertises thinking that is actually enabled, and only
-        // on the 4.x family that accepts the token.
-        .interleaved = budget != null and modelSupportsInterleavedThinking(request.model),
+        // on the 4.x family that accepts the token. `.disabled` is not
+        // enabled thinking, so it advertises nothing either.
+        .interleaved = param.budget() != null and modelSupportsInterleavedThinking(request.model),
     };
 }
 
@@ -765,8 +779,8 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     // Figure out thinking mode before we write temperature -- extended
     // thinking requires temperature=1.0, and if we committed to some
     // other temperature up front we would have to go back and patch it.
-    const thinking_budget: ?u32 = planThinking(request).budget;
-    const use_thinking = thinking_budget != null;
+    const thinking_param = planThinking(request).param;
+    const use_thinking = thinking_param.budget() != null;
 
     // Collect .system history turns and elevate them into the Anthropic
     // system field. These are reprompt directives injected by zcode's
@@ -803,8 +817,18 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         const clamped_temp: f32 = if (request.temperature < 0) 0 else if (request.temperature > 1) 1 else request.temperature;
         try writer.print(",\"temperature\":{d:.3}", .{clamped_temp});
     }
-    if (thinking_budget) |budget| {
-        try writer.print(",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}", .{budget});
+    switch (thinking_param) {
+        // No key at all: `CLAUDE_CODE_DISABLE_THINKING`, a model that has no
+        // extended thinking, or simply nothing asking for any.
+        .omit => {},
+        // The Messages API's off position. No `budget_tokens`: the field is
+        // only valid on the `enabled` form, and a budget alongside
+        // `"type":"disabled"` is a 400.
+        .disabled => try writer.writeAll(",\"thinking\":{\"type\":\"disabled\"}"),
+        .enabled => |budget| try writer.print(
+            ",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}",
+            .{budget},
+        ),
     }
     if (request.system_prompt.len > 0 or has_reprompt) {
         // The cache boundary is a marker for THIS function, not prompt content.
@@ -2035,7 +2059,7 @@ test "writeRequestBody omits thinking when CLAUDE_CODE_DISABLE_THINKING is set" 
     // anthropic-beta -- which is exactly what the strict gateway this switch
     // exists for still sees, and which the Messages API itself rejects when
     // thinking is not enabled. So the switch turned a working run into a 400.
-    try testing.expect(planThinking(req).budget == null);
+    try testing.expect(planThinking(req).budget() == null);
     // Asserted through the seam the three request entrypoints actually use,
     // so a site that goes back to deciding for itself fails here.
     const beta = try betaValueForRequest(testing.allocator, req, false);
@@ -2058,7 +2082,7 @@ test "planThinking advertises the interleaved beta for a MAX_THINKING_TOKENS bud
         .max_output_tokens = 16384,
         .reasoning_effort = .auto,
     };
-    try testing.expectEqual(@as(?u32, 4096), planThinking(req).budget);
+    try testing.expectEqual(@as(?u32, 4096), planThinking(req).budget());
 
     const beta = try betaValueForRequest(testing.allocator, req, false);
     try testing.expect(beta != null);
@@ -2081,7 +2105,7 @@ test "planThinking keeps the interleaved beta off a model that cannot take it" {
         .max_output_tokens = 16384,
         .reasoning_effort = .high,
     };
-    try testing.expect(planThinking(req).budget != null);
+    try testing.expect(planThinking(req).budget() != null);
     const beta = try betaValueForRequest(testing.allocator, req, false);
     try testing.expect(beta == null);
 }
@@ -2127,6 +2151,128 @@ test "writeRequestBody omits thinking when MAX_THINKING_TOKENS is zero" {
         .reasoning_effort = .high,
     };
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+}
+
+test "bench-r8: alwaysThinkingEnabled false writes thinking type disabled with no budget" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+    // A band that would otherwise put a budget on the wire, so the `disabled`
+    // object is the setting doing its job and not a vacuous pass.
+    wire_limits.installAlwaysThinkingSetting(false);
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        .reasoning_effort = .high,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\":{\"type\":\"disabled\"}") != null);
+    // `budget_tokens` is only valid on the enabled form; sending one here is a 400.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "budget_tokens") == null);
+    // Thinking is off, so the temperature=1.0 clamp must not apply and the
+    // interleaved beta must not be advertised.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":0.300") != null);
+    try testing.expect(try betaValueForRequest(testing.allocator, req, false) == null);
+}
+
+test "bench-r8: the env switch and the settings key are different shapes on the wire" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        .reasoning_effort = .high,
+    };
+
+    // CLAUDE_CODE_DISABLE_THINKING exists for a gateway that rejects the
+    // parameter, so it removes the key rather than spelling "off" as an
+    // object the gateway would still have to parse.
+    {
+        try env_mod.setOverride(wire_limits.DISABLE_THINKING_ENV, "1");
+        wire_limits.installAlwaysThinkingSetting(null);
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+    }
+
+    // Both at once: the compatibility knob still wins.
+    {
+        wire_limits.installAlwaysThinkingSetting(false);
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+    }
+
+    // The setting alone: the API's own off position.
+    {
+        env_mod.clearOverrides();
+        wire_limits.installAlwaysThinkingSetting(false);
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\":{\"type\":\"disabled\"}") != null);
+    }
+}
+
+test "bench-r8: alwaysThinkingEnabled true leaves the request exactly as it was" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        .reasoning_effort = .high,
+    };
+
+    var without = std_io.StringBuilder.init(testing.allocator);
+    defer without.deinit();
+    try writeRequestBody(without.writer(), testing.allocator, req, false);
+
+    wire_limits.installAlwaysThinkingSetting(true);
+    var with = std_io.StringBuilder.init(testing.allocator);
+    defer with.deinit();
+    try writeRequestBody(with.writer(), testing.allocator, req, false);
+
+    // "Thinking is on by default, so true changes nothing."
+    try testing.expectEqualStrings(without.items(), with.items());
+}
+
+test "bench-r8: alwaysThinkingEnabled false stays off a model with no extended thinking" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+    wire_limits.installAlwaysThinkingSetting(false);
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-3-5-sonnet-latest",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.5,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    // 3.5 rejects `thinking` whichever `type` it carries, and a setting that
+    // turns a feature off must not be the thing that introduces the key.
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
 }
 

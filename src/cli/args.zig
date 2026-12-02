@@ -866,6 +866,66 @@ fn wantsPipedStdin(opts: *const CliOptions, stdin_is_tty: bool) bool {
     return true;
 }
 
+/// How long to wait for a writer to put the first byte into the pipe before
+/// concluding nothing was piped.
+///
+/// It is a grace period, not a read timeout: `cat build-error.txt | zcode -p
+/// ...` has `cat` writing within microseconds of the exec, but the two
+/// processes start concurrently, so a strictly zero-timeout poll could lose
+/// the race and silently drop the piped file. A quarter second is orders of
+/// magnitude more than a local writer needs and is paid only by a run whose
+/// stdin is an idle pipe.
+pub const stdin_first_byte_grace_ms: i32 = 250;
+
+/// How long to wait for the NEXT chunk once bytes have started arriving.
+///
+/// Longer than the initial grace because by now a writer is known to exist and
+/// to be producing; a pipeline whose producer pauses to compute between writes
+/// must not be truncated mid-input. Still bounded: a producer that writes a
+/// prefix and then holds the pipe open forever (a `tail -f`, a supervisor that
+/// keeps its end open) gets what it sent rather than wedging the run.
+pub const stdin_next_chunk_idle_ms: i32 = 2000;
+
+/// Is there anything to read from `file`, or will a read return EOF at once?
+///
+/// This is the term `wantsPipedStdin` could not express, and the reason the
+/// merge used to hang forever: being a non-TTY says the descriptor is not a
+/// terminal, NOT that a writer ever intends to write. A child of a CI runner,
+/// a process supervisor or another agent inherits an open pipe nobody writes
+/// to, and the unconditional `reader.read(&chunk)` below blocked on it before
+/// the first model request -- no output, no HTTP request, no diagnostic.
+///
+///   * a regular file (`zcode -p ... < build.log`) is decided by its size:
+///     a read returns immediately either way, and asking the size costs one
+///     `fstat` instead of a syscall that can block on an unseekable handle;
+///   * everything else (pipe, FIFO, socket, `/dev/null` and the other
+///     character devices) is decided by `poll`. `POLLHUP` counts as ready:
+///     a pipe whose writers have all closed is at EOF, and a read of it
+///     returns 0 at once rather than blocking.
+///
+/// Fails OPEN (`true`) when the kind cannot be determined or `poll` itself
+/// errors: an undiagnosable stdin keeps the pre-existing behaviour rather than
+/// silently dropping input the user did pipe in.
+pub fn stdinHasInput(file: std.Io.File, timeout_ms: i32) bool {
+    if (std.Io.File.stat(file, rt.io)) |st| {
+        switch (st.kind) {
+            .file => return st.size > 0,
+            .directory => return false,
+            else => {},
+        }
+    } else |_| {}
+
+    var fds = [_]std.posix.pollfd{.{
+        .fd = file.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = std.posix.poll(&fds, timeout_ms) catch return true;
+    if (ready == 0) return false;
+    const interesting = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL;
+    return (fds[0].revents & interesting) != 0;
+}
+
 /// Join a CLI prompt and piped stdin into the single prompt the turn runs on.
 /// Caller owns the result.
 ///
@@ -900,14 +960,37 @@ pub fn joinPromptAndStdin(
 /// Returns the allocated prompt when it replaced `opts.prompt` (caller owns
 /// it; `opts.prompt` points into it), or null when nothing changed.
 pub fn mergePipedStdinIntoPrompt(allocator: std.mem.Allocator, opts: *CliOptions) !?[]u8 {
-    const stdin_is_tty = std.c.isatty(std.Io.File.stdin().handle) != 0;
+    const stdin = std.Io.File.stdin();
+    const stdin_is_tty = std.c.isatty(stdin.handle) != 0;
     if (!wantsPipedStdin(opts, stdin_is_tty)) return null;
+
+    // Readiness, not just "not a terminal". See `stdinHasInput`: without this
+    // the read below blocks forever on an inherited open pipe nobody writes
+    // to, which is the normal shape of stdin for a child of a CI runner, a
+    // supervisor or another agent -- and it blocks BEFORE the first model
+    // request, so the run produces nothing at all.
+    if (!stdinHasInput(stdin, stdin_first_byte_grace_ms)) {
+        // The old failure had no diagnostic either, which is what made it look
+        // like a hung model call. Say what was skipped and why, on stderr so
+        // `--output-format json` / `stream-json` stdout stays machine-readable.
+        const stderr = std_io.stderrWriter();
+        stderr.print(
+            "zcode: stdin is open but nothing was piped within {d}ms; continuing with the prompt as given.\n",
+            .{stdin_first_byte_grace_ms},
+        ) catch {};
+        return null;
+    }
 
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
     var chunk: [16 * 1024]u8 = undefined;
     const reader = std_io.stdinReader();
     while (buf.items().len < max_piped_stdin_bytes) {
+        // Every iteration is gated, not just the first: the initial poll only
+        // proves that a writer produced something, and a producer that sends a
+        // prefix and then keeps its end open forever would otherwise wedge the
+        // run exactly as before, just later.
+        if (!stdinHasInput(stdin, stdin_next_chunk_idle_ms)) break;
         const n = reader.read(&chunk) catch break;
         if (n == 0) break;
         try buf.appendSlice(chunk[0..n]);
@@ -3364,6 +3447,55 @@ test "bench-r1 headless-contract: stdin is only consumed when it is safe to" {
     // The `run`/`exec` one-shots are documented print-equivalent entry points.
     var exec = CliOptions{ .command = .exec };
     try testing.expect(wantsPipedStdin(&exec, false));
+}
+
+/// libc `pipe(2)`. 0.17's std has no wrapper, and the readiness predicate has
+/// to be tested against a real pipe -- the whole bug it fixes is that a pipe's
+/// descriptor looks identical to a pipe with data in it.
+extern "c" fn pipe(fds: *[2]c_int) c_int;
+
+test "bench-r8: an open pipe with no writer activity is not ready, so the merge cannot block on it" {
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), pipe(&fds));
+    const read_end = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const write_end = std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer read_end.close(rt.io);
+
+    // The reproduced hang: an inherited pipe whose writer end is still open
+    // and silent. A read of this blocks forever, which is why the gate cannot
+    // be "stdin is not a terminal".
+    try testing.expect(!stdinHasInput(read_end, 10));
+
+    // A writer that actually wrote: ready, so the documented
+    // `cat build-error.txt | zcode -p '...'` case still merges.
+    try write_end.writeStreamingAll(rt.io, "ERROR in module alpha\n");
+    try testing.expect(stdinHasInput(read_end, 10));
+
+    // Drain it, then close the writer: EOF is immediately readable, so an
+    // exhausted pipe is "ready" and the read loop ends on the 0-byte read
+    // rather than being skipped as unready.
+    var buf: [64]u8 = undefined;
+    _ = try read_end.readStreaming(rt.io, &.{&buf});
+    write_end.close(rt.io);
+    try testing.expect(stdinHasInput(read_end, 10));
+}
+
+test "bench-r8: a redirected regular file is decided by its size, not by a blocking read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "log.txt", .data = "ERROR in module alpha\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "empty.txt", .data = "" });
+
+    const full = try tmp.dir.openFile(rt.io, "log.txt", .{});
+    defer full.close(rt.io);
+    try testing.expect(stdinHasInput(full, 0));
+
+    // `zcode -p '...' < /dev/null`-shaped: nothing to merge, and no reason to
+    // spend the grace period finding that out.
+    const empty = try tmp.dir.openFile(rt.io, "empty.txt", .{});
+    defer empty.close(rt.io);
+    try testing.expect(!stdinHasInput(empty, 0));
 }
 
 test "parse run command" {

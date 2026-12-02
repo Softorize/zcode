@@ -571,7 +571,11 @@ fn applySettingsJsonBridge(
             }
         }
 
-        // config-layout-17: "alwaysThinkingEnabled" (bool) -> always_thinking_enabled.
+        // "alwaysThinkingEnabled" (bool) -> always_thinking_enabled, which is
+        // `?bool`: the key's documented meaning lives in its `false` arm, so
+        // "absent" must stay distinguishable from "written as false". The
+        // field is read by `wire_limits.resolveThinkingParam` via the install
+        // in `main.zig`.
         if (settings_sources.getBool(parsed.value, "alwaysThinkingEnabled")) |v| {
             cfg.always_thinking_enabled = v;
         }
@@ -4023,9 +4027,47 @@ test "config-layout-17: .claude/settings.json alwaysThinkingEnabled/autoCompactW
     var loaded = try load(allocator, root, &opts);
     defer loaded.deinit(allocator);
 
-    try testing.expect(loaded.config.always_thinking_enabled);
+    try testing.expectEqual(@as(?bool, true), loaded.config.always_thinking_enabled);
     try testing.expectEqual(@as(u32, 500_000), loaded.config.auto_compact_window);
     try testing.expect(!loaded.config.include_co_authored_by);
+}
+
+test "bench-r8: alwaysThinkingEnabled false survives the bridge as false, not as the absent default" {
+    // The whole documented meaning of the key is its `false` arm ("Turn
+    // extended thinking off for every session by setting this to false"), so a
+    // bool field defaulting to false would make the honoured case
+    // indistinguishable from every run that never wrote the key. Absent stays
+    // null; `false` arrives as `false`.
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+
+    const cases = [_]struct { json: ?[]const u8, expect: ?bool }{
+        .{ .json = null, .expect = null },
+        .{ .json = "{\"alwaysThinkingEnabled\":false}", .expect = false },
+        .{ .json = "{\"alwaysThinkingEnabled\":true}", .expect = true },
+    };
+
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(root);
+
+        defer env_mod.clearOverrides();
+        env_mod.clearOverrides();
+        try env_mod.setOverride("HOME", root);
+
+        if (case.json) |json| {
+            try tmp.dir.createDirPath(rt.io, ".claude");
+            try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = json });
+        }
+
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, root, &opts);
+        defer loaded.deinit(allocator);
+
+        try testing.expectEqual(case.expect, loaded.config.always_thinking_enabled);
+    }
 }
 
 test "bench-r7: permissions.denyInsteadOfPrompting is a user/managed key a repository cannot set" {

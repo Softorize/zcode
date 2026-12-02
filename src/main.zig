@@ -1675,6 +1675,14 @@ pub fn main(init: std.process.Init) !void {
     // load so every later reader (provider routing, custom headers, the
     // credential helper, feature switches) sees the merged value.
     applySettingsEnvToProcess(&loaded_cfg.config);
+    // settings.json `alwaysThinkingEnabled` is a parameter of the Messages
+    // body, so it is handed to `core/wire_limits.zig` alongside the three
+    // environment knobs that decide the same parameter rather than being read
+    // from `Config` at one request site. Installed here, right after the load,
+    // because every request the run emits -- main-loop turns, subagent turns,
+    // the compaction summary -- must honour "off for every session", and those
+    // bodies are built from `ModelRequest` literals in a dozen places.
+    @import("core/wire_limits.zig").installAlwaysThinkingSetting(loaded_cfg.config.always_thinking_enabled);
     loaded_cfg.config.validate() catch |err| {
         const stderr = std_io.stderrWriter();
         // Surface per-error hints that name the valid set. Before this,
