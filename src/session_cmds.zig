@@ -1479,6 +1479,47 @@ pub fn cmdPluginsEnable(allocator: std.mem.Allocator, cwd: []const u8, subject: 
     }
     try plugin_settings_mod.setEnabled(allocator, cwd, scope, id, true);
     try writer.print("plugins: enabled {s} ({s} scope)\n", .{ id, plugins_mod.scopeName(scope) });
+    warnIfStillDisabled(allocator, cwd, id);
+}
+
+/// A written `enabledPlugins: true` entry is not always the last word, and a
+/// successful-looking enable that quietly did nothing is the worst way to find
+/// that out. Two things can still hold the plugin off:
+///
+///   * it is a `.workspace`-scope plugin in an untrusted checkout. Every file
+///     that could enable it ships with the repository, so the workspace trust
+///     status is a ceiling there and the entry can only ever disable
+///     (`plugin_settings.workspaceTrustIsACeiling`).
+///   * its declared dependencies are not all enabled, so `plugins.list`
+///     demotes it at load (`demoteUnsatisfied`).
+///
+/// So the state is read back and the reason named. Advisory only: a failure to
+/// re-read must not turn a successful write into a command failure.
+fn warnIfStillDisabled(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) void {
+    const list = plugins_mod.list(allocator, cwd) catch return;
+    defer plugins_mod.freeList(allocator, list);
+
+    // Only name the trust ceiling when it is actually the reason: a trusted
+    // workspace's plugin that is still off was held back by something else.
+    var trust_status = trust_mod.status(allocator, cwd) catch return;
+    defer trust_status.deinit(allocator);
+
+    for (list) |plugin| {
+        if (!std.mem.eql(u8, plugin.plugin_id, id)) continue;
+        if (plugin.enabled) return;
+        if (plugin.scope == .workspace and !trust_status.trusted) {
+            std_io.stderrWriter().print(
+                "note: plugins enable: '{s}' ships inside this workspace, which is not trusted, so it stays off -- a file in the repository cannot grant itself the right to run. Run `zcode trust allow` to trust this checkout.\n",
+                .{id},
+            ) catch {};
+        } else {
+            std_io.stderrWriter().print(
+                "note: plugins enable: '{s}' is still reported disabled; `zcode plugins show {s}` has the detail (an unmet dependency is the usual cause).\n",
+                .{ id, plugin.name },
+            ) catch {};
+        }
+        return;
+    }
 }
 
 pub fn cmdPluginsDisable(allocator: std.mem.Allocator, cwd: []const u8, subject: ?[]const u8, scope_arg: ?[]const u8, writer: anytype) !void {

@@ -684,6 +684,13 @@ fn parseManifestFile(
     // regardless of the user/workspace `enabledPlugins` map or trust. A policy
     // read failure degrades to "no policy" so a broken admin file cannot brick
     // `plugins list`.
+    //
+    // `enabled` is the ONLY gate on everything a plugin contributes that
+    // executes -- its manifest `hooks` matchers, its `hooks/hooks.json`, its
+    // `commands/` shell preambles, its MCP servers -- so for a `.workspace`
+    // plugin (one that ships inside the checkout) `trust_default` is a CEILING
+    // inside `effectiveEnabled`, not a default: a committed `enabledPlugins`
+    // entry may only disable it. See `plugin_settings.workspaceTrustIsACeiling`.
     const effective_enabled = if (plugin_policy.isBlockedByPolicy(allocator, id) catch false)
         false
     else

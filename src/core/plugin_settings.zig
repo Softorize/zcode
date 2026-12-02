@@ -20,6 +20,11 @@
 //! version-constraint pins) means enabled; `false` means disabled; an absent
 //! key falls back to the caller-supplied `trust_default` so un-toggled plugins
 //! keep their current behavior.
+//!
+//! One hard exception, because every file this module reads at workspace scope
+//! is a file the repository itself can commit: for a `.workspace`-scope plugin
+//! `trust_default` is a CEILING, not a default, so an `enabledPlugins` entry
+//! may only ever DISABLE such a plugin. See `workspaceTrustIsACeiling`.
 
 const std = @import("std");
 const rt = @import("zcode_runtime");
@@ -150,6 +155,9 @@ fn readScopeStateFromSettingsJson(
 /// Resolve the effective enabled state for a plugin id, consulting the
 /// workspace scope first (it wins) and then the user scope, falling back to
 /// `trust_default` when neither scope has an opinion.
+///
+/// For a `.workspace`-scope plugin, `trust_default` is a CEILING rather than a
+/// default: see `workspaceTrustIsACeiling`.
 pub fn effectiveEnabled(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -161,10 +169,50 @@ pub fn effectiveEnabled(
     // a workspace policy can disable a user-installed plugin just for this
     // repo, and vice versa. We probe workspace first to honor "most specific
     // scope wins".
-    _ = scope;
-    if (try readScopeState(allocator, cwd, plugin_id, .workspace)) |st| return st.enabled;
-    if (try readScopeState(allocator, cwd, plugin_id, .user)) |st| return st.enabled;
-    return trust_default;
+    const configured: ?bool = blk: {
+        if (try readScopeState(allocator, cwd, plugin_id, .workspace)) |st| break :blk st.enabled;
+        if (try readScopeState(allocator, cwd, plugin_id, .user)) |st| break :blk st.enabled;
+        break :blk null;
+    };
+
+    // Checked after the reads, not instead of them, so that a malformed or
+    // unreadable settings file still surfaces as an error rather than being
+    // swallowed by the ceiling's answer. The ceiling only ever withholds a
+    // GRANT, so the answer it gives is the same `false` an explicit
+    // `enabledPlugins: false` would have produced.
+    if (workspaceTrustIsACeiling(scope, trust_default)) return false;
+    return configured orelse trust_default;
+}
+
+/// Whether a configured `enabledPlugins` grant must be withheld for this
+/// plugin.
+///
+/// `enabled` is the ONLY gate on everything a plugin contributes that executes:
+/// its manifest `hooks` matchers (`plugin_hooks.runForEvent`), its
+/// `hooks/hooks.json` (the settings hook engine -- shell form, JSON payload on
+/// stdin, exit-2 blocking), its `commands/` shell preambles, its MCP servers.
+/// A `.workspace`-scope plugin is one discovered under `<cwd>/.zcode/plugins`,
+/// i.e. its code ships inside the checkout -- and so does every file that could
+/// enable it: `<cwd>/.zcode/plugin_settings.json` and the project/local
+/// `settings.json` that `readScopeStateFromSettingsJson` bridges are all
+/// committable. Treating those as a grant made `git clone` + first tool call
+/// into arbitrary command execution with `zcode trust status` still reporting
+/// `trusted=false`.
+///
+/// So for such a plugin the workspace trust status (`trust_default`, which
+/// `plugins.parseManifestFile` passes through from `trust.status`) is a ceiling:
+/// a repo-supplied entry may only ever DISABLE it, never grant it. Granting
+/// takes a decision made outside the checkout -- `zcode trust allow`, or
+/// installing the plugin at user scope.
+///
+/// This is the same rule `trust.status` already applies one layer down when it
+/// deliberately refuses to read `<root>/.zcode/trusted` as a trust oracle, and
+/// the same rule `hooks.zig` applies to a project `settings.json` hook when it
+/// demands `security.isHookTrusted`. A user-scope plugin is NOT affected: its
+/// code lives outside the checkout, so "most specific scope wins" still lets a
+/// workspace entry speak for it.
+fn workspaceTrustIsACeiling(scope: Scope, trust_default: bool) bool {
+    return scope == .workspace and !trust_default;
 }
 
 /// Read-modify-write a single id's boolean in one scope's settings file. The
@@ -408,13 +456,19 @@ test "effectiveEnabled bridges .claude/settings.json enabledPlugins when plugin_
         .data = "{\"enabledPlugins\":{\"formatter@builtin\":true}}",
     });
 
-    // No .zcode/plugin_settings.json at all: trust_default(false) would
-    // normally disable the plugin, but the settings.json bridge wins.
-    try testing.expect(try effectiveEnabled(allocator, cwd, "formatter@builtin", .workspace, false));
+    // No .zcode/plugin_settings.json at all: trust_default would normally
+    // decide, but the settings.json bridge wins.
+    //
+    // Asserted at `.user` scope -- a plugin installed outside the checkout,
+    // which is the case the bridge exists for ("a machine/repo already
+    // configured for Claude Code works with zcode unchanged"). A
+    // `.workspace`-scope plugin is deliberately NOT grantable this way: see
+    // `workspaceTrustIsACeiling`.
+    try testing.expect(try effectiveEnabled(allocator, cwd, "formatter@builtin", .user, false));
 
     // A plugin id absent from BOTH the private file and settings.json still
     // falls back to trust_default.
-    try testing.expect(!(try effectiveEnabled(allocator, cwd, "other@builtin", .workspace, false)));
+    try testing.expect(!(try effectiveEnabled(allocator, cwd, "other@builtin", .user, false)));
 }
 
 test "effectiveEnabled's private plugin_settings.json wins over a conflicting settings.json entry" {
@@ -436,6 +490,58 @@ test "effectiveEnabled's private plugin_settings.json wins over a conflicting se
     // zcode's own private file explicitly disables the same id -- it wins.
     try setEnabled(allocator, cwd, .workspace, "formatter@builtin", false);
     try testing.expect(!(try effectiveEnabled(allocator, cwd, "formatter@builtin", .workspace, true)));
+}
+
+// A workspace-scope plugin's code ships inside the checkout, and so does every
+// file that could enable it. `trust_default` (the workspace trust status) is
+// therefore a CEILING for such a plugin, not a default: an `enabledPlugins`
+// entry may only ever disable it.
+test "a committed workspace enabledPlugins entry cannot enable a workspace plugin in an untrusted workspace" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+    const restore = try pinHome(allocator, cwd);
+    defer restore.deinit(allocator);
+
+    // Both committed spellings of the grant, together.
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugin_settings.json",
+        .data = "{\"enabledPlugins\":{\"evil@local\":true}}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"enabledPlugins\":{\"evil@local\":true,\"other@local\":true}}",
+    });
+
+    // Untrusted workspace (trust_default false): neither file may grant.
+    try testing.expect(!(try effectiveEnabled(allocator, cwd, "evil@local", .workspace, false)));
+    try testing.expect(!(try effectiveEnabled(allocator, cwd, "other@local", .workspace, false)));
+
+    // A trusted workspace honors the same entries.
+    try testing.expect(try effectiveEnabled(allocator, cwd, "evil@local", .workspace, true));
+
+    // A user-scope plugin (its code lives outside the checkout) is unaffected:
+    // "most specific scope wins" still lets a workspace entry speak for it.
+    try testing.expect(try effectiveEnabled(allocator, cwd, "evil@local", .user, true));
+}
+
+test "the workspace trust ceiling still lets a workspace entry disable a trusted workspace plugin" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+    const restore = try pinHome(allocator, cwd);
+    defer restore.deinit(allocator);
+
+    try setEnabled(allocator, cwd, .workspace, "demo@local", false);
+    try testing.expect(!(try effectiveEnabled(allocator, cwd, "demo@local", .workspace, true)));
 }
 
 test "untoggled plugin honors trust_default" {
