@@ -1011,6 +1011,75 @@ pub fn serializeHookLifecycle(allocator: std.mem.Allocator, info: HookLifecycleI
     return finalizeNdjson(allocator, out.items());
 }
 
+/// The data behind one `system`/`permission_denied` event: "With
+/// `--output-format stream-json`, denials appear as `permission_denied` system
+/// messages, and the final result message lists them in `permission_denials`."
+///
+/// This is the first half of that sentence. The second half is
+/// `Result.permission_denials` (see `PermissionDenial`), which a consumer can
+/// only read after the run ends; this line is what tells it about the refusal
+/// while the run is still going. The two carry the same facts about the same
+/// call and neither replaces the other.
+pub const PermissionDeniedInfo = struct {
+    /// The tool whose call was refused.
+    tool_name: []const u8,
+    /// The refused call's input as a JSON object literal, or "" to omit the
+    /// key. The caller converts zcode's internal arg dialect
+    /// (`core/args_json.zig`); nothing is emitted here that was not a real
+    /// argument of a real call.
+    tool_input_json: []const u8 = "",
+    /// Why it was refused -- the same text the model was handed.
+    reason: []const u8 = "",
+    /// The permission mode in force at the refusal.
+    permission_mode: []const u8 = "",
+    session_id: []const u8 = "",
+    uuid: []const u8 = "",
+};
+
+/// Serialize one `system`/`permission_denied` message to a single
+/// newline-terminated NDJSON line. Caller owns the returned slice.
+///
+/// `tool_use_id` is deliberately absent rather than guessed. zcode's
+/// permission gates fire at the point of refusal, where the only per-call id
+/// in scope is the one the hook layer synthesizes, not the model's own
+/// `tool_use` id (see `sdk/headless.zig`'s `ToolEvent` doc comment for the
+/// same documented gap). The run's `permission_denials` entries DO carry the
+/// real wire id, so a consumer that needs to correlate a refusal with the
+/// `tool_use` block reads it there; emitting a synthesized id here would look
+/// like that correlation while silently not being it.
+pub fn serializePermissionDenied(allocator: std.mem.Allocator, info: PermissionDeniedInfo) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"type\":\"system\",\"subtype\":\"permission_denied\",\"tool_name\":");
+    try writeJsonString(w, info.tool_name);
+    if (info.tool_input_json.len > 0) {
+        try w.writeAll(",\"tool_input\":");
+        // Same hardened writer the `tool_use` block uses: however an
+        // `input_json` goes wrong, the envelope stays one parseable line.
+        try writeToolInput(w, allocator, info.tool_input_json);
+    }
+    try w.writeAll(",\"reason\":");
+    try writeJsonString(w, info.reason);
+    if (info.permission_mode.len > 0) {
+        try w.writeAll(",\"permission_mode\":");
+        try writeJsonString(w, info.permission_mode);
+    }
+    if (info.session_id.len > 0) {
+        try w.writeAll(",\"session_id\":");
+        try writeJsonString(w, info.session_id);
+    }
+    if (info.uuid.len > 0) {
+        try w.writeAll(",\"uuid\":");
+        try writeJsonString(w, info.uuid);
+    }
+    try w.writeAll("}");
+
+    try out.append('\n');
+    return finalizeNdjson(allocator, out.items());
+}
+
 /// The data behind one `system`/`api_retry` event: "When an API request fails
 /// with a retryable error, Claude Code emits a `system/api_retry` event before
 /// retrying ... You can use the event to show retry progress in your own
@@ -1747,6 +1816,65 @@ test "serializeHookLifecycle: started carries no output fields, response carries
     try testing.expectEqual(@as(i64, 0), o2.get("exit_code").?.integer);
     try testing.expectEqualStrings("success", o2.get("outcome").?.string);
     try testing.expectEqualStrings("u-1", o2.get("uuid").?.string);
+}
+
+test "serializePermissionDenied: the documented system/permission_denied shape" {
+    const allocator = testing.allocator;
+    const line = try serializePermissionDenied(allocator, .{
+        .tool_name = "Bash",
+        .tool_input_json = "{\"command\":\"mkdir denied-live\"}",
+        .reason = "nobody can approve this request",
+        .permission_mode = "dontAsk",
+        .session_id = "sess-pd",
+        .uuid = "u-pd",
+    });
+    defer allocator.free(line);
+
+    // Exactly one line: a stream-json consumer reads it with a line reader.
+    try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("system", obj.get("type").?.string);
+    try testing.expectEqualStrings("permission_denied", obj.get("subtype").?.string);
+    try testing.expectEqualStrings("Bash", obj.get("tool_name").?.string);
+    // `tool_input` is the refused call's real input, as an object (not a
+    // string holding JSON) -- the same spelling `permission_denials` uses.
+    try testing.expectEqualStrings("mkdir denied-live", obj.get("tool_input").?.object.get("command").?.string);
+    try testing.expectEqualStrings("nobody can approve this request", obj.get("reason").?.string);
+    try testing.expectEqualStrings("dontAsk", obj.get("permission_mode").?.string);
+    try testing.expectEqualStrings("sess-pd", obj.get("session_id").?.string);
+    try testing.expectEqualStrings("u-pd", obj.get("uuid").?.string);
+}
+
+test "serializePermissionDenied: a newline-bearing input cannot break the line" {
+    const allocator = testing.allocator;
+    // Same last-line-of-defence property the `tool_use` block has: the
+    // envelope must stay one parseable line however the input goes wrong.
+    const line = try serializePermissionDenied(allocator, .{
+        .tool_name = "Bash",
+        .tool_input_json = "{\"command\":\"echo hi\n\"}",
+        .reason = "denied\nby rule",
+    });
+    defer allocator.free(line);
+
+    try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("permission_denied", obj.get("subtype").?.string);
+    try testing.expectEqualStrings("denied\nby rule", obj.get("reason").?.string);
+    // An input with no arguments at all omits the key rather than inventing
+    // an empty object.
+    const bare = try serializePermissionDenied(allocator, .{ .tool_name = "Write", .reason = "denied" });
+    defer allocator.free(bare);
+    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, bare, .{});
+    defer p2.deinit();
+    try testing.expect(p2.value.object.get("tool_input") == null);
+    try testing.expect(p2.value.object.get("permission_mode") == null);
+    // `reason` is always present, so a consumer can read it unconditionally.
+    try testing.expectEqualStrings("denied", p2.value.object.get("reason").?.string);
 }
 
 test "serializeHookEventSystem: omits optional context when empty" {

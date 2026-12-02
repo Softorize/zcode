@@ -25,8 +25,14 @@ pub const Output = struct {
     permission_decision_reason: ?[]const u8 = null,
     // updated_input / updated_mcp_tool_output are objects, so they are
     // re-serialized into `Result.owned` (the parsed value is freed when the
-    // caller is done, but these raw slices must outlive that). watch_paths is
-    // parsed but treated as a no-op for now (FileChanged watching is deferred).
+    // caller is done, but these raw slices must outlive that).
+    //
+    // `watch_paths` is parsed but not yet acted on. FileChanged watching
+    // itself is live -- `core/file_watcher.zig` watches every file a
+    // `matcher` names -- but the DYNAMIC half ("return `watchPaths` from a
+    // hook to update the watch list") has no feed from here to
+    // `file_watcher.Watcher.setDynamicPaths` yet, so a hook that returns it
+    // is still a no-op.
     updated_input: ?[]const u8 = null,
     updated_mcp_tool_output: ?[]const u8 = null,
     watch_paths: ?[]const u8 = null,
@@ -601,8 +607,9 @@ pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Resul
         out.retry = asBool(objGet(hso, "retry"));
         // updatedInput / updatedMCPToolOutput are objects; the parsed value is
         // freed before the consumer rewrites tool args, so re-serialize them
-        // into owned storage. watchPaths is captured raw but is a no-op here
-        // (FileChanged watching is deferred to a follow-up phase).
+        // into owned storage. watchPaths is captured raw; the dynamic watch
+        // list it feeds is not wired up yet (see the field's doc comment --
+        // matcher-named watching is live in `core/file_watcher.zig`).
         if (objGet(hso, "updatedInput")) |v| out.updated_input = captureRaw(&result, allocator, v);
         if (objGet(hso, "updatedMCPToolOutput")) |v| out.updated_mcp_tool_output = captureRaw(&result, allocator, v);
         if (objGet(hso, "watchPaths")) |v| out.watch_paths = captureRaw(&result, allocator, v);

@@ -17,6 +17,8 @@ const sandbox_mod = @import("core/sandbox.zig");
 const worktree_isolation = @import("core/worktree_isolation.zig");
 const plugins_mod = @import("core/plugins.zig");
 const hooks_mod = @import("core/hooks.zig");
+const file_watcher_mod = @import("core/file_watcher.zig");
+const permission_events = @import("core/permission_events.zig");
 const security_mod = @import("core/security.zig");
 const agents_mod = @import("core/agents.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
@@ -3573,6 +3575,23 @@ fn permissionRequestDenyTrace(
 /// object of its own, which is exactly the difference: the event that fires
 /// *before* the decision can make one, the event that fires *after* it cannot.
 fn firePermissionDeniedHook(ctx: ToolExecContext, tool_name: []const u8, tool_args: []const u8, reason: []const u8) void {
+    // Every refusal funnels through here, so this is also where the SDK
+    // output layer is told about it: "With `--output-format stream-json`,
+    // denials appear as `permission_denied` system messages, and the final
+    // result message lists them in `permission_denials`." The result
+    // envelope's half is built from the finished turn's traces; this is what
+    // puts the refusal on the wire while the run is still going.
+    //
+    // Deliberately before the hook, and independent of it: the denial already
+    // happened, and a consumer must hear about it whether or not anybody
+    // configured a `PermissionDenied` hook. Nothing is subscribed in a run
+    // with no stream-json consumer, so it costs a null check.
+    permission_events.instance.emit(.{
+        .tool_name = tool_name,
+        .tool_args = tool_args,
+        .reason = reason,
+        .permission_mode = effectiveApprovalMode(ctx),
+    });
     var result = hooks_mod.run(ctx.allocator, .{
         .event = .permission_denied,
         .cwd = ctx.cwd,
@@ -3694,6 +3713,18 @@ fn isFileMutatingTool(name: []const u8) bool {
 /// existing file). Best-effort and non-blocking by construction, like every
 /// other post-hoc observability event in this file.
 fn fireFileChangedHook(ctx: ToolExecContext, name: []const u8, args: []const u8) void {
+    // The documented detector is a filesystem watcher, explicitly "not ...
+    // inspecting tool calls", so wherever `core/file_watcher.zig` is live it
+    // owns this event outright and this path stays out of the way -- firing
+    // both would run the hook twice for one `Write`, and would report the
+    // tool's relative `file_path` where the watcher reports the documented
+    // absolute one.
+    //
+    // What is left here is the fallback for a call site that never starts a
+    // watcher (`executeToolCall` driven directly, outside a session). It
+    // cannot see a `Bash` rewrite or an outside process, which is exactly why
+    // the watcher exists.
+    if (file_watcher_mod.isWatching()) return;
     if (!isFileMutatingTool(name)) return;
     const file_path = arg_parse.getArg(args, "file_path") orelse
         arg_parse.getArg(args, "notebook_path") orelse

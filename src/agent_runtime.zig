@@ -67,6 +67,7 @@ const budget_control_mod = @import("core/budget_control.zig");
 const structured_output_mod = @import("tools/structured_output.zig");
 const model_usage_mod = @import("core/model_usage.zig");
 const hooks_mod = @import("core/hooks.zig");
+const file_watcher_mod = @import("core/file_watcher.zig");
 const hook_io_mod = @import("core/hook_io.zig");
 const hook_event_module = @import("core/hook_event.zig");
 const uuid_mod = @import("core/uuid.zig");
@@ -1361,6 +1362,16 @@ pub const AgentRuntime = struct {
     ///     fire if deinit is reached twice.
     session_start_fired: bool = false,
     session_end_fired: bool = false,
+    /// The session's `FileChanged` filesystem watcher, or null when this
+    /// session has no FileChanged hook naming a file to watch ("Claude Code
+    /// starts the watcher only when something names a file to watch"). Built
+    /// once, on the same first turn SessionStart fires on, and torn down in
+    /// `deinit` after the background agent threads are joined. Heap-allocated
+    /// so the address it publishes to its own poll thread stays stable.
+    file_watcher: ?*file_watcher_mod.Watcher = null,
+    /// Guards the once-only `file_watcher` construction, so a session whose
+    /// config names nothing does not re-scan the hook sources every turn.
+    file_watcher_checked: bool = false,
     /// hooks-permissions-03: true once InstructionsLoaded has fired at least
     /// once this session. The FIRST genuine instruction-discovery miss (see
     /// the `prompt_engine.build` call site) reports `load_reason:
@@ -1779,6 +1790,15 @@ pub const AgentRuntime = struct {
     }
 
     pub fn deinit(self: *AgentRuntime) void {
+        // The FileChanged watcher goes first, ahead of SessionEnd: its
+        // `stopAndJoin` runs one final poll, so a change made after the last
+        // regular poll still fires its hook -- and it fires while the session
+        // is still open, which is the order a consumer expects (FileChanged
+        // for the work, then SessionEnd for the session). A watched file that
+        // a background sub-agent writes during teardown itself, after this
+        // point, is not reported; those threads are joined below and nothing
+        // can poll for them.
+        self.stopFileWatcher();
         // Phase 5 (hooks-01): SessionEnd fires once at teardown, and any
         // still-pending background (async) hooks are flushed. Done first so they
         // run while history/session state is still intact (a SessionEnd hook may
@@ -2408,6 +2428,10 @@ pub const AgentRuntime = struct {
         // the last turn so their additionalContext lands before this prompt.
         if (self.depth == 0) {
             self.maybeFireSessionStart();
+            // The FileChanged watcher starts here, right after SessionStart:
+            // it is the documented detector for that event and has to be
+            // running before the first tool call can rewrite anything.
+            self.maybeStartFileWatcher();
             // `Setup` deliberately does NOT fire here. It "Fires only when you
             // launch Claude Code with --init-only, or with --init or
             // --maintenance in non-interactive mode" -- a flag-triggered,
@@ -8255,6 +8279,66 @@ pub const AgentRuntime = struct {
             .source = "startup",
         });
         if (outcome.reason) |r| self.allocator.free(r);
+    }
+
+    /// Start the session's `FileChanged` filesystem watcher, once, on the
+    /// first turn.
+    ///
+    /// `FileChanged` is documented to be detected "with a filesystem watcher,
+    /// not by inspecting tool calls, so it runs the hook no matter what
+    /// changed the file: an `Edit` or `Write` tool call, a script Claude runs
+    /// with `Bash`, or a process outside Claude Code entirely". This is the
+    /// place that makes that true for a zcode session: without it the event
+    /// could only ever report zcode's own file-writing tools, which is the one
+    /// implementation the docs rule out.
+    ///
+    /// The watch list is the set of literal filenames the configured
+    /// FileChanged matchers name (`hooks.fileChangedWatchNames`). When that is
+    /// empty nothing is allocated and no thread is spawned -- "Claude Code
+    /// starts the watcher only when something names a file to watch."
+    ///
+    /// Only the root runtime watches: a sub-agent shares its parent's session
+    /// and working directory, so a second watcher would just fire every hook
+    /// twice.
+    fn maybeStartFileWatcher(self: *AgentRuntime) void {
+        if (!hooksLiveEnabled()) return;
+        if (self.file_watcher_checked) return;
+        self.file_watcher_checked = true;
+
+        const names = hooks_mod.fileChangedWatchNames(self.allocator, self.cwd) catch return;
+        defer hooks_mod.freeNames(self.allocator, names);
+        if (names.len == 0) return;
+
+        const watcher = self.allocator.create(file_watcher_mod.Watcher) catch return;
+        watcher.* = file_watcher_mod.Watcher.init(self.allocator, .{
+            .cwd = self.cwd,
+            .session_id = self.session_id,
+            .transcript_path = self.transcript_path,
+            .permission_mode = self.effectiveLivePermissionModeString(),
+            .mcp_ctx = @ptrCast(self.mcp),
+        }) catch {
+            self.allocator.destroy(watcher);
+            return;
+        };
+        for (names) |name| watcher.addWatchName(name) catch {};
+        if (watcher.count() == 0) {
+            watcher.deinit();
+            self.allocator.destroy(watcher);
+            return;
+        }
+        watcher.start();
+        self.file_watcher = watcher;
+    }
+
+    /// Stop and free the FileChanged watcher. Called from `deinit` once every
+    /// background thread that could still be writing files has been joined, so
+    /// the watcher's final poll sees the session's last changes.
+    fn stopFileWatcher(self: *AgentRuntime) void {
+        if (self.file_watcher) |watcher| {
+            self.file_watcher = null;
+            watcher.deinit();
+            self.allocator.destroy(watcher);
+        }
     }
 
     /// Fire SessionEnd once at teardown. Reason "exit". Best-effort: a block has

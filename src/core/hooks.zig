@@ -289,7 +289,14 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         // matching this function's own `else => ""` below.
         .config_change => ctx.source,
         .instructions_loaded => ctx.load_reason,
-        .file_changed => ctx.file_path,
+        // FileChanged's matcher is matched against "the changed file's
+        // BASENAME", not the whole path -- the documented value `data.csv`
+        // has to select a change to `/Users/me/proj/data.csv`, and the
+        // documented payload `file_path` is an absolute path. Matching the
+        // full path meant every literal-filename matcher (the only kind this
+        // event's docs describe) selected nothing the moment the watcher
+        // started reporting real absolute paths.
+        .file_changed => std.fs.path.basename(ctx.file_path),
         // The matcher table's UserPromptExpansion row: "command name | your
         // skill or command names". Without this arm the event fell to
         // `else => ""`, so a `{"matcher": "deploy"}` hook -- the exact shape
@@ -658,6 +665,123 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]HookSpec {
     }
 
     return out.toOwnedSlice();
+}
+
+/// Every literal filename the session's configured `FileChanged` hook groups
+/// name in their `matcher`, for `core/file_watcher.zig` to build its watch
+/// list from.
+///
+/// The documented first role of that matcher: "Build the watch list: the
+/// value is split on `|` and each segment is registered as a literal filename
+/// in the working directory, so `\".envrc|.env\"` watches exactly those two
+/// files." This returns the segments as written; the watcher resolves each one
+/// against the working directory, because it is the thing that knows what
+/// "the working directory" means for the session.
+///
+/// A `*` segment is skipped: it is the match-everything spelling, and zcode's
+/// hook config cannot distinguish it from an omitted `matcher` (the key
+/// defaults to `"*"`), which the docs' own dynamic-path recipe relies on
+/// adding nothing to the watch list. See `file_watcher.Watcher.addWatchName`.
+///
+/// Naming a file to WATCH executes nothing -- the hook itself still goes
+/// through `run`, with every policy, trust and source gate re-applied at fire
+/// time -- but the same gates are applied here anyway, so a session that
+/// switched a hook source off does not even poll on its behalf.
+///
+/// Each returned string is owned; free the whole set with `freeNames`.
+pub fn fileChangedWatchNames(allocator: std.mem.Allocator, cwd: []const u8) ![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |n| allocator.free(n);
+        out.deinit(allocator);
+    }
+
+    const gate = hooks_snapshot.get(allocator, cwd);
+    if (gate.disable_all) return out.toOwnedSlice(allocator);
+
+    for (settings_sources.sourceOrder()) |source| {
+        const scope = scopeForSource(source);
+        if (gate.policy_scope_only and scope != .policy) continue;
+        if (!settings_sources.sourceEnabled(source)) continue;
+
+        var files = sourceFilePaths(allocator, cwd, source) catch continue;
+        defer files.deinit(allocator);
+
+        for (files.constSlice()) |path| {
+            if (scope == .project or scope == .local) {
+                const trusted = security.isHookTrusted(allocator, cwd, path, scopeName(scope)) catch false;
+                if (!trusted) continue;
+            }
+            const data = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(256 * 1024)) catch continue;
+            defer allocator.free(data);
+            var cfg = hook_config.parse(allocator, data) catch continue;
+            defer cfg.deinit();
+            try appendWatchNames(allocator, &out, cfg.defs);
+        }
+    }
+
+    // A plugin's `hooks/hooks.json` is "the same shape as the `hooks` object
+    // in `settings.json`", so its FileChanged groups name watch files too.
+    if (gate.plugin_hooks_allowed) {
+        if (plugins.list(allocator, cwd)) |plugin_list| {
+            defer plugins.freeList(allocator, plugin_list);
+            for (plugin_list) |plugin| {
+                if (!plugin.enabled) continue;
+                const hooks_path = std.fs.path.join(allocator, &.{ plugin.root_path, "hooks", "hooks.json" }) catch continue;
+                defer allocator.free(hooks_path);
+                const data = std.Io.Dir.cwd().readFileAlloc(rt.io, hooks_path, allocator, .limited(256 * 1024)) catch continue;
+                defer allocator.free(data);
+                var cfg = hook_config.parse(allocator, data) catch continue;
+                defer cfg.deinit();
+                try appendWatchNames(allocator, &out, cfg.defs);
+            }
+        } else |_| {}
+    }
+
+    // Session-scoped (skill / agent frontmatter) registrations, skipped
+    // wholesale under `policy_scope_only` for the same reason
+    // `runConfiguredFromSources` skips them.
+    if (!gate.policy_scope_only) {
+        try appendWatchNames(allocator, &out, session_hooks.instance.all());
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+/// Append the `FileChanged` matcher segments of `defs` to `out`, deduped.
+fn appendWatchNames(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList([]u8),
+    defs: []const hook_config.HookDef,
+) !void {
+    for (defs) |def| {
+        if (def.event != .file_changed) continue;
+        var it = std.mem.splitScalar(u8, def.matcher, '|');
+        while (it.next()) |seg| {
+            const name = std.mem.trim(u8, seg, " \t");
+            if (name.len == 0) continue;
+            if (std.mem.eql(u8, name, "*")) continue;
+            var seen = false;
+            for (out.items) |existing| {
+                if (std.mem.eql(u8, existing, name)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            const owned = try allocator.dupe(u8, name);
+            out.append(allocator, owned) catch |err| {
+                allocator.free(owned);
+                return err;
+            };
+        }
+    }
+}
+
+/// Free a `fileChangedWatchNames` result.
+pub fn freeNames(allocator: std.mem.Allocator, names: [][]u8) void {
+    for (names) |n| allocator.free(n);
+    allocator.free(names);
 }
 
 pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
@@ -4640,6 +4764,103 @@ test "hooks-permissions-03: FileChanged carries file_path/event and matches on f
     defer parsed.deinit();
     try testing.expectEqualStrings("src/a.zig", parsed.value.object.get("file_path").?.string);
     try testing.expectEqualStrings("add", parsed.value.object.get("event").?.string);
+}
+
+test "hooks: a FileChanged matcher selects on the changed file's BASENAME, not the whole path" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "basename-match.json" });
+    defer alloc.free(sentinel);
+    // The documented matcher shape for this event: a literal filename.
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"FileChanged":[{{"matcher":"watched.csv","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    // The watcher reports the documented ABSOLUTE path. Matching the whole
+    // path against the literal filename selected nothing, so the hook the
+    // docs' own example configures never ran.
+    const changed = try std.fs.path.join(alloc, &.{ cwd, "watched.csv" });
+    defer alloc.free(changed);
+    var result = try runEvent(alloc, .{
+        .event = .file_changed,
+        .cwd = cwd,
+        .file_path = changed,
+        .file_change_event = "change",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    // The payload still carries the absolute path -- only the MATCH is on the
+    // basename.
+    try testing.expectEqualStrings(changed, parsed.value.object.get("file_path").?.string);
+    try testing.expectEqualStrings("change", parsed.value.object.get("event").?.string);
+
+    // And a basename the matcher does not name still selects nothing.
+    const other = try std.fs.path.join(alloc, &.{ cwd, "untouched.csv" });
+    defer alloc.free(other);
+    try std.Io.Dir.cwd().deleteFile(rt.io, sentinel);
+    var miss = try runEvent(alloc, .{
+        .event = .file_changed,
+        .cwd = cwd,
+        .file_path = other,
+        .file_change_event = "change",
+    });
+    defer miss.deinit(alloc);
+    try testing.expect(!miss.ran);
+}
+
+test "hooks: fileChangedWatchNames splits each matcher on | into literal filenames" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Nothing configured: nothing to watch, so no watcher is started at all.
+    {
+        const none = try fileChangedWatchNames(alloc, cwd);
+        defer freeNames(alloc, none);
+        try testing.expectEqual(@as(usize, 0), none.len);
+    }
+
+    // The docs' own example value, plus a second group whose `*` matcher
+    // "matches every watched file and adds nothing to the watch list", plus a
+    // duplicate of a name already named.
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"FileChanged":[
+        \\  {"matcher":".envrc|.env","hooks":[{"type":"command","command":"true"}]},
+        \\  {"matcher":"*","hooks":[{"type":"command","command":"true"}]},
+        \\  {"matcher":".env","hooks":[{"type":"command","command":"true"}]}
+        \\],"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"true"}]}]}}
+    );
+
+    const names = try fileChangedWatchNames(alloc, cwd);
+    defer freeNames(alloc, names);
+    // Exactly the two literal filenames: the `*` group contributes nothing,
+    // the duplicate collapses, and a PreToolUse matcher is not a watch name.
+    try testing.expectEqual(@as(usize, 2), names.len);
+    try testing.expectEqualStrings(".envrc", names[0]);
+    try testing.expectEqualStrings(".env", names[1]);
 }
 
 test "hooks-permissions-03: WorktreeCreate carries name, WorktreeRemove carries worktree_path" {
