@@ -2936,9 +2936,10 @@ pub const AgentRuntime = struct {
                     // definitions against a percentage of the context window,
                     // so the window has to come from here -- `collectSchemas`
                     // has no config.
+                    const visibility = self.toolVisibility(read_only_tools);
                     const mcp_options = tool_registry.McpAdvertiseOptions{
                         .context_window_tokens = self.cfg.model_context_window,
-                        .mode = if (self.toolSearchReachable(read_only_tools)) null else .upfront,
+                        .mode = if (visibility.allows("ToolSearch")) null else .upfront,
                     };
                     const tool_set = try tool_registry.collectToolSet(
                         self.allocator,
@@ -2947,7 +2948,23 @@ pub const AgentRuntime = struct {
                         mcp_options,
                     );
                     if (owned_deferred_mcp_names) |names| tool_registry.freeToolNames(self.allocator, names);
-                    owned_deferred_mcp_names = tool_set.deferred_mcp_names;
+                    owned_deferred_mcp_names = null;
+                    // The deferred half of the set is NAMES, so none of the
+                    // schema filters below can reach it -- and it is the half
+                    // the documented default sends most MCP tools into. Run it
+                    // through the same name-based predicate here, or a tool
+                    // the operator removed is advertised by name anyway and
+                    // `ToolSearch` serves its schema. See
+                    // `agent_tools.ToolVisibility`.
+                    {
+                        errdefer tool_registry.freeSchemas(self.allocator, tool_set.advertised);
+                        defer tool_registry.freeToolNames(self.allocator, tool_set.deferred_mcp_names);
+                        owned_deferred_mcp_names = try agent_tools.filterToolNames(
+                            self.allocator,
+                            tool_set.deferred_mcp_names,
+                            visibility,
+                        );
+                    }
                     const all_schemas = tool_set.advertised;
                     var base = all_schemas;
                     if (read_only_tools) {
@@ -4437,7 +4454,22 @@ pub const AgentRuntime = struct {
 
                         if (approved.items.len > 0) {
                             emitProgressFmt(reporter, "running {d} read-only tools in parallel", .{approved.items.len});
-                            var batch = try concurrent.executeParallel(self.allocator, approved.items, self.shell_cwd, self.cfg.sandbox, self.mcp);
+                            // `ToolSearch` is read-only, so it is
+                            // parallel-eligible and this path dispatches it
+                            // too: it needs the same tool-set filter the
+                            // sequential path gives it, or emitting it beside
+                            // any second read-only call would disclose the
+                            // schema of a tool this session does not have.
+                            // Read-only on the workers; this frame owns it.
+                            const batch_visibility = self.toolVisibility(read_only_tools);
+                            var batch = try concurrent.executeParallel(
+                                self.allocator,
+                                approved.items,
+                                self.shell_cwd,
+                                self.cfg.sandbox,
+                                self.mcp,
+                                batch_visibility.dispatchFilter(),
+                            );
                             defer batch.deinit(self.allocator);
 
                             // Aggregate budget across the batch: the per-tool
@@ -6707,32 +6739,28 @@ pub const AgentRuntime = struct {
         return "";
     }
 
-    /// Will `ToolSearch` be in this round's advertised tool set?
+    /// This round's name-based tool filter, as one predicate (the read-only
+    /// set, the active agent's `tools:` list, `--tools`/`--disallowedTools`,
+    /// and the `permissions.deny` / `--restricted` / env removal set). Both
+    /// halves of the tool round are derived from it -- the advertised schemas
+    /// through the filter chain, the deferred MCP names through
+    /// `agent_tools.filterToolNames` -- so they cannot disagree about whether
+    /// a tool exists this round.
     ///
-    /// Documented: "If you deny `ToolSearch` or leave it out of `--tools`,
-    /// MCP tools load upfront instead." Deferring a tool behind a `ToolSearch`
-    /// the model was never given would put that tool out of reach entirely,
-    /// which is strictly worse than paying its schema -- so the deferral
-    /// policy has to know the answer BEFORE the tool set is built.
-    ///
-    /// Answered by running the name through the same name-based predicates
-    /// the real filter chain uses (`isReadOnlyTool`, the agent's own `tools`
-    /// list, `--tools`/`--disallowedTools`, and the `permissions.deny` /
-    /// `--restricted` / env removal set), so the two cannot disagree about
-    /// whether `ToolSearch` survives. The one filter left out is the
-    /// non-git-workspace one, which never touches `ToolSearch`.
-    fn toolSearchReachable(self: *AgentRuntime, read_only_tools: bool) bool {
-        const name = "ToolSearch";
-        if (read_only_tools and !agent_tools.isReadOnlyTool(name)) return false;
-        if (self.active_agent) |agent| {
-            if (agent.tools.len > 0 and !agents_mod.allowsAllTools(&agent) and
-                !agents_mod.allowsTool(&agent, name)) return false;
-        }
-        if (agent_tools.hasCliToolFilters(self.cfg) and
-            agent_tools.isToolBlockedByCliFlags(self.cfg, name)) return false;
-        const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
-        if (removal.any() and removal.removes(name)) return false;
-        return true;
+    /// `visibility.allows("ToolSearch")` is in particular what the deferral
+    /// policy asks before the tool set is built: documented, "if you deny
+    /// `ToolSearch` or leave it out of `--tools`, MCP tools load upfront
+    /// instead", because deferring a tool behind a `ToolSearch` the model was
+    /// never given would put that tool out of reach entirely -- strictly worse
+    /// than paying for its schema.
+    fn toolVisibility(self: *AgentRuntime, read_only_tools: bool) agent_tools.ToolVisibility {
+        return agent_tools.ToolVisibility.resolve(
+            self.cfg,
+            &self.permission_rules,
+            self.cwd,
+            self.active_agent,
+            read_only_tools,
+        );
     }
 
     /// The per-server `initialize` instructions this turn should carry, and
@@ -9422,9 +9450,10 @@ pub const AgentRuntime = struct {
 
         const effective_mode = agent_tools.effectiveMode(self.active_agent, .execution);
         const read_only_tools = effective_mode == .planning or effective_mode == .review;
+        const visibility = self.toolVisibility(read_only_tools);
         const mcp_options = tool_registry.McpAdvertiseOptions{
             .context_window_tokens = self.cfg.model_context_window,
-            .mode = if (self.toolSearchReachable(read_only_tools)) null else .upfront,
+            .mode = if (visibility.allows("ToolSearch")) null else .upfront,
         };
         var tool_schemas: []types.ToolSchema = blk: {
             const tool_set = try tool_registry.collectToolSet(
@@ -9433,7 +9462,18 @@ pub const AgentRuntime = struct {
                 self.browser,
                 mcp_options,
             );
-            owned_deferred_mcp_names = tool_set.deferred_mcp_names;
+            // Same name-based filter a real turn applies to the deferred half
+            // of its tool set (see `toolVisibility`), so the oracle does not
+            // report a tool the turn would not name.
+            {
+                errdefer tool_registry.freeSchemas(self.allocator, tool_set.advertised);
+                defer tool_registry.freeToolNames(self.allocator, tool_set.deferred_mcp_names);
+                owned_deferred_mcp_names = try agent_tools.filterToolNames(
+                    self.allocator,
+                    tool_set.deferred_mcp_names,
+                    visibility,
+                );
+            }
             const all_schemas = tool_set.advertised;
             if (read_only_tools) {
                 const filtered = try agent_tools.filterReadOnlySchemas(self.allocator, all_schemas);

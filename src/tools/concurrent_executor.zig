@@ -14,6 +14,13 @@ const ThreadContext = struct {
     cwd: []const u8,
     sandbox_profile: []const u8,
     mcp: ?*mcp_client.Client,
+    /// Which tool names `ToolSearch` may disclose (see
+    /// `tool_dispatch.ToolVisibilityFilter`). `ToolSearch` is read-only, so it
+    /// is parallel-eligible and reaches dispatch through this path too --
+    /// without the filter here, emitting it beside any second read-only call
+    /// was a way around the session's tool set. Read-only on the worker
+    /// threads; the main thread owns the value it points at.
+    tool_visibility: ?tool_dispatch.ToolVisibilityFilter = null,
     arena: std.heap.ArenaAllocator,
     // Results (written by thread, read after join)
     output: ?[]u8 = null,
@@ -64,6 +71,7 @@ pub fn executeParallel(
     cwd: []const u8,
     sandbox_profile: []const u8,
     mcp: ?*mcp_client.Client,
+    tool_visibility: ?tool_dispatch.ToolVisibilityFilter,
 ) !BatchResult {
     if (calls.len == 0) {
         return .{ .outputs = try allocator.alloc(BatchResult.ToolOutput, 0) };
@@ -83,6 +91,7 @@ pub fn executeParallel(
             .cwd = cwd,
             .sandbox_profile = sandbox_profile,
             .mcp = mcp,
+            .tool_visibility = tool_visibility,
             .arena = std.heap.ArenaAllocator.init(allocator),
         };
     }
@@ -155,6 +164,7 @@ fn executeToolThread(ctx: *ThreadContext) void {
         .args = ctx.args,
         .cwd = ctx.cwd,
         .sandbox_profile = ctx.sandbox_profile,
+        .tool_visibility = ctx.tool_visibility,
     };
 
     // The dispatch-adjacent execution gates (empty-workspace guard, shell
@@ -195,7 +205,7 @@ pub const ToolCall = struct {
 const testing = std.testing;
 
 test "executeParallel handles empty call list" {
-    var result = try executeParallel(testing.allocator, &.{}, ".", "danger-full-access", null);
+    var result = try executeParallel(testing.allocator, &.{}, ".", "danger-full-access", null, null);
     defer result.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), result.outputs.len);
 }
@@ -219,7 +229,7 @@ test "executeParallel applies the dispatch-adjacent execution gates" {
         .{ .name = "Read", .args = "path=nothing.txt" },
         .{ .name = "Grep", .args = "pattern=x" },
     };
-    var result = try executeParallel(alloc, &calls, cwd, "danger-full-access", null);
+    var result = try executeParallel(alloc, &calls, cwd, "danger-full-access", null, null);
     defer result.deinit(alloc);
 
     try testing.expectEqual(@as(usize, 2), result.outputs.len);
@@ -227,4 +237,45 @@ test "executeParallel applies the dispatch-adjacent execution gates" {
         try testing.expect(!o.executed);
         try testing.expect(std.mem.indexOf(u8, o.output, "[BLOCKED]") != null);
     }
+}
+
+test "bench-r9: a batched ToolSearch honours the session's tool set" {
+    // `ToolSearch` is read-only, so it is parallel-eligible: emitted beside a
+    // second read-only call it runs HERE, not through the sequential gate. The
+    // visibility filter has to travel with it, or that is a way around the
+    // tool set -- the schema of a tool `--disallowedTools`/`permissions.deny`
+    // removed comes back from the batch.
+    const test_helpers = @import("../core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const Hidden = struct {
+        fn allows(_: *const anyopaque, name: []const u8) bool {
+            return !std.mem.eql(u8, name, "WebFetch");
+        }
+    };
+    const anchor: u8 = 0;
+    const filter = tool_dispatch.ToolVisibilityFilter{
+        .ctx = @ptrCast(&anchor),
+        .allows_fn = Hidden.allows,
+    };
+
+    const calls = [_]ToolCall{
+        .{ .name = "ToolSearch", .args = "\"query\":\"select:WebFetch,Grep\"" },
+        .{ .name = "ToolSearch", .args = "\"query\":\"WebFetch\"" },
+    };
+    var result = try executeParallel(alloc, &calls, cwd, "danger-full-access", null, filter);
+    defer result.deinit(alloc);
+
+    try testing.expectEqual(@as(usize, 2), result.outputs.len);
+    for (result.outputs) |o| {
+        try testing.expect(std.mem.indexOf(u8, o.output, "\"name\":\"WebFetch\"") == null);
+    }
+    // The tools the session DOES have still come back, so the filter is not
+    // just emptying the pool.
+    try testing.expect(std.mem.indexOf(u8, result.outputs[0].output, "\"name\":\"Grep\"") != null);
 }

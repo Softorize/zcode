@@ -3740,6 +3740,10 @@ comptime {
     _ = @import("tools/tool_schemas.zig");
     _ = @import("tools/tool_dispatch.zig");
     _ = @import("tools/tool_search_score.zig");
+    // Imported from a function body in `agent_runtime`, which is not enough
+    // for the test binary to collect its tests -- so the parallel read-only
+    // batch's own tests never ran until it was named here.
+    _ = @import("tools/concurrent_executor.zig");
     _ = @import("tools/config_tool.zig");
     _ = @import("tools/structured_output.zig");
     _ = @import("tools/arg_parse.zig");

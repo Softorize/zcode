@@ -6,6 +6,7 @@ const shell_tool = @import("shell.zig");
 const bash_security = @import("bash_security.zig");
 
 pub const ToolExecutionRequest = tool_dispatch.ToolExecutionRequest;
+pub const ToolVisibilityFilter = tool_dispatch.ToolVisibilityFilter;
 
 /// Pure dispatch entry point. The single tool gate
 /// (`agent_tools.executeToolCall`) calls this after every gate passes.

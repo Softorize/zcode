@@ -85,6 +85,25 @@ fn missingArg(allocator: std.mem.Allocator, field: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "error: missing required field '{s}'", .{field});
 }
 
+/// "Is this tool name part of the session's tool set at all?", asked by
+/// `ToolSearch` before it discloses a schema.
+///
+/// The answer lives in the tool gate (`agent_tools.ToolVisibility`), which
+/// knows the agent's `tools:` list, the `--tools`/`--disallowedTools` flags
+/// and the `permissions.deny`/`--restricted` removal set. That module is the
+/// layer above this one, so the decision arrives as an erased callback rather
+/// than as config this file would have to re-interpret -- and a caller that
+/// leaves it null (the API server, a direct `dispatch` in a test) gets the
+/// unfiltered registry, exactly as before.
+pub const ToolVisibilityFilter = struct {
+    ctx: *const anyopaque,
+    allows_fn: *const fn (*const anyopaque, []const u8) bool,
+
+    pub fn allows(self: ToolVisibilityFilter, tool_name: []const u8) bool {
+        return self.allows_fn(self.ctx, tool_name);
+    }
+};
+
 pub const ToolExecutionRequest = struct {
     name: []const u8,
     args: []const u8,
@@ -135,6 +154,10 @@ pub const ToolExecutionRequest = struct {
     /// parallel read-only batch, the API server, a future caller) keeps the
     /// floor it has today.
     path_safety_approved: bool = false,
+    /// Which tool names `ToolSearch` may answer with a schema. Null means
+    /// "every tool in the registry", which is what a caller outside the tool
+    /// gate gets. See `ToolVisibilityFilter`.
+    tool_visibility: ?ToolVisibilityFilter = null,
 };
 
 const HandlerFn = *const fn (std.mem.Allocator, ?*mcp_client.Client, ToolExecutionRequest) anyerror![]u8;
@@ -1919,6 +1942,26 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
         &.{};
     defer if (mcp_pool.len > 0) tool_schemas.freeSchemas(allocator, mcp_pool);
 
+    // The searchable pool: the builtins, then this session's MCP tools, minus
+    // every tool this session does not have. ToolSearch answers a NAME with a
+    // full SCHEMA, so without the filter it was a way around the tool set --
+    // `select:mcp__bench__echo` returned the schema of a tool the operator had
+    // removed with `--disallowedTools`/`permissions.deny`/`--restricted`, or
+    // one outside the active agent's `tools:` list, and the model then spent a
+    // round calling a tool dispatch refuses. Entries are borrowed from
+    // `builtin_schemas` and `mcp_pool`.
+    var pool: std.ArrayList(types.ToolSchema) = .empty;
+    defer pool.deinit(allocator);
+    try pool.ensureTotalCapacity(allocator, tool_schemas.builtin_schemas.len + mcp_pool.len);
+    for (tool_schemas.builtin_schemas) |schema| {
+        if (!toolSearchDiscloses(req, schema.name)) continue;
+        pool.appendAssumeCapacity(schema);
+    }
+    for (mcp_pool) |schema| {
+        if (!toolSearchDiscloses(req, schema.name)) continue;
+        pool.appendAssumeCapacity(schema);
+    }
+
     // "select:Read,Edit,Grep" -- exact name lookup
     if (std.mem.startsWith(u8, query, "select:")) {
         const names_csv = query["select:".len..];
@@ -1931,7 +1974,7 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
         while (it.next()) |raw_name| {
             const name = std.mem.trim(u8, raw_name, " \t");
             if (name.len == 0) continue;
-            if (findSearchableSchema(mcp_pool, name)) |schema| {
+            if (findSearchableSchema(pool.items, name)) |schema| {
                 try writeFunctionEntry(w, schema);
                 found += 1;
             }
@@ -1949,17 +1992,22 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
     // exact-name fast path, mcp__ prefix fast path, then a +required-aware
     // scored ranking over name parts / search_hint / description. Replaces the
     // old plain containsIgnoreCase substring match.
-    return scoredKeywordSearch(allocator, query, max_results, mcp_pool);
+    return scoredKeywordSearch(allocator, query, max_results, pool.items);
 }
 
-/// The one tool named `name`, case-insensitively, from the builtins plus this
-/// session's MCP tools. Builtins win a tie, which they cannot actually have:
-/// an MCP name always carries the `mcp__` prefix.
-fn findSearchableSchema(mcp_pool: []const types.ToolSchema, name: []const u8) ?types.ToolSchema {
-    for (tool_schemas.builtin_schemas) |schema| {
-        if (std.ascii.eqlIgnoreCase(schema.name, name)) return schema;
-    }
-    for (mcp_pool) |schema| {
+/// May `ToolSearch` disclose the schema of the tool named `tool_name`?
+/// Null filter (every caller outside the tool gate) means yes, as before.
+fn toolSearchDiscloses(req: ToolExecutionRequest, tool_name: []const u8) bool {
+    const filter = req.tool_visibility orelse return true;
+    return filter.allows(tool_name);
+}
+
+/// The one tool named `name`, case-insensitively, from the searchable pool
+/// (the builtins first, then this session's MCP tools). Builtins win a tie,
+/// which they cannot actually have: an MCP name always carries the `mcp__`
+/// prefix.
+fn findSearchableSchema(pool: []const types.ToolSchema, name: []const u8) ?types.ToolSchema {
+    for (pool) |schema| {
         if (std.ascii.eqlIgnoreCase(schema.name, name)) return schema;
     }
     return null;
@@ -1986,7 +2034,7 @@ fn scoredKeywordSearch(
     allocator: std.mem.Allocator,
     query: []const u8,
     max_results: usize,
-    mcp_pool: []const types.ToolSchema,
+    pool: []const types.ToolSchema,
 ) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -1994,18 +2042,15 @@ fn scoredKeywordSearch(
 
     const query_lower = try parse_helpers_toLower(arena, std.mem.trim(u8, query, " \t\r\n"));
 
-    // The searchable pool: the builtins plus this session's MCP tools. One
-    // slice so the fast paths and the scored ranking all see the same set --
-    // the `mcp__` prefix fast path below used to search `builtin_schemas`,
-    // where no `mcp__` name has ever existed, so it could never match.
-    var pool: std.ArrayList(types.ToolSchema) = .empty;
-    defer pool.deinit(arena);
-    try pool.appendSlice(arena, &tool_schemas.builtin_schemas);
-    try pool.appendSlice(arena, mcp_pool);
+    // `pool` is the one searchable set the caller assembled -- the builtins
+    // plus this session's MCP tools, minus whatever the session does not have
+    // -- so the fast paths and the scored ranking all see the same tools. The
+    // `mcp__` prefix fast path below used to search `builtin_schemas`, where
+    // no `mcp__` name has ever existed, so it could never match.
 
     // Fast path: query equals a tool name exactly (case-insensitive). Handles
     // models that pass a bare tool name instead of the select: prefix.
-    for (pool.items) |schema| {
+    for (pool) |schema| {
         if (parse_helpers.eqlIgnoreCase(schema.name, query_lower)) {
             var single = [_]types.ToolSchema{schema};
             return renderSchemas(allocator, single[0..]);
@@ -2016,7 +2061,7 @@ fn scoredKeywordSearch(
     if (std.mem.startsWith(u8, query_lower, "mcp__") and query_lower.len > 5) {
         var prefix_hits: std.ArrayList(types.ToolSchema) = .empty;
         defer prefix_hits.deinit(arena);
-        for (pool.items) |schema| {
+        for (pool) |schema| {
             if (prefix_hits.items.len >= max_results) break;
             if (parse_helpers.startsWithIgnoreCase(schema.name, query_lower)) {
                 try prefix_hits.append(arena, schema);
@@ -2034,7 +2079,7 @@ fn scoredKeywordSearch(
     var scored: std.ArrayList(Scored) = .empty;
     defer scored.deinit(arena);
 
-    for (pool.items) |schema| {
+    for (pool) |schema| {
         const parsed = try tool_search_score.parseToolName(arena, schema.name);
         const desc_lower = try parse_helpers_toLower(arena, schema.description);
         const hint_lower = try parse_helpers_toLower(arena, schema.search_hint);
@@ -2538,6 +2583,60 @@ test "bench-r9: every ToolSearch function entry is parseable JSON" {
         rest = after[close..];
     }
     try testing.expectEqual(@as(usize, 5), entries);
+}
+
+test "bench-r9: ToolSearch does not disclose a tool the session does not have" {
+    // ToolSearch answers a NAME with a full SCHEMA, so a tool the operator
+    // removed (`--disallowedTools`, `permissions.deny`, `--restricted`) or one
+    // outside a subagent's `tools:` list must not come back from it -- by name
+    // or by keyword. The tool gate resolves the predicate
+    // (`agent_tools.ToolVisibility`); this stands in for it.
+    const Hidden = struct {
+        fn allows(_: *const anyopaque, name: []const u8) bool {
+            return !std.mem.eql(u8, name, "WebFetch");
+        }
+    };
+    const dummy: u8 = 0;
+    const filter = ToolVisibilityFilter{ .ctx = @ptrCast(&dummy), .allows_fn = Hidden.allows };
+
+    {
+        const out = try dispatch(testing.allocator, null, .{
+            .name = "ToolSearch",
+            .args = "\"query\":\"select:WebFetch,Read\"",
+            .cwd = "",
+            .browser = null,
+            .tool_visibility = filter,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"WebFetch\"") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"Read\"") != null);
+    }
+
+    // The keyword path shares the pool, including the bare-name fast path that
+    // bypasses scoring entirely.
+    {
+        const out = try dispatch(testing.allocator, null, .{
+            .name = "ToolSearch",
+            .args = "\"query\":\"WebFetch\"",
+            .cwd = "",
+            .browser = null,
+            .tool_visibility = filter,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"WebFetch\"") == null);
+    }
+
+    // Without a filter (the API server, a direct dispatch) nothing changes.
+    {
+        const out = try dispatch(testing.allocator, null, .{
+            .name = "ToolSearch",
+            .args = "\"query\":\"select:WebFetch\"",
+            .cwd = "",
+            .browser = null,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"WebFetch\"") != null);
+    }
 }
 
 test "ToolSearch no match returns plain message" {
