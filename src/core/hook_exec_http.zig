@@ -112,7 +112,9 @@ pub fn urlAllowed(url: []const u8, allowlist: UrlAllowlist) bool {
 /// present, so a variable is interpolated only when BOTH lists name it ("A
 /// covered hook can use a variable only if both its own `allowedEnvVars` and
 /// this key's list, merged across settings files, name it") -- which makes a
-/// present-but-empty list withhold every variable.
+/// present-but-empty list withhold every variable. `readEnvAllowlist` resolves
+/// the settings half, with the enterprise-managed tier as a ceiling on the
+/// merge.
 pub const EnvAllowlist = union(enum) {
     none,
     names: []const []const u8,
@@ -418,8 +420,23 @@ pub fn readAllowlist(allocator: std.mem.Allocator, cwd: []const u8) UrlAllowlist
 /// files" for this key. A list that is present but names nothing therefore
 /// withholds every variable: with the key configured, naming a variable is the
 /// only way to permit it. Caller frees with `freeEnvAllowlist`.
+///
+/// ONE source is exempt from the union: the enterprise-managed `policy` tier
+/// is a CEILING rather than one more contributor. A plain union lets a source
+/// this tree classifies as untrusted -- `.claude/settings.json` and
+/// `.claude/settings.local.json` arrive with a checked-out branch, see
+/// `hooks.zig`'s `scopeForSource` -- add a name the managed policy deliberately
+/// withholds, which is exactly the direction a key whose whole job is to narrow
+/// what a header may carry must not open: a hook shipped in that same workspace
+/// file could then name `$ANTHROPIC_API_KEY` in both its own `allowedEnvVars`
+/// and this key, and POST it in a header. So the managed list replaces whatever
+/// the lower sources accumulated, and nothing is added after it. (Intersecting
+/// the merged union with the managed list is the same answer -- the managed
+/// list is always a subset of a union containing it -- stated as a reset.)
+/// Among the remaining sources the documented merge is unchanged.
 pub fn readEnvAllowlist(allocator: std.mem.Allocator, cwd: []const u8) EnvAllowlist {
     var seen_key = false;
+    var capped_by_policy = false;
     var names: std.ArrayList([]const u8) = .empty;
     errdefer freeAllowlistList(&names, allocator);
 
@@ -428,6 +445,16 @@ pub fn readEnvAllowlist(allocator: std.mem.Allocator, cwd: []const u8) EnvAllowl
         defer parsed.deinit();
         const arr = settings_sources.getArray(parsed.value, "httpHookAllowedEnvVars") orelse continue;
         seen_key = true;
+        // Once the managed tier has spoken it is the ceiling: drop what the
+        // lower sources contributed, and let no later source widen it again.
+        // Written as "policy caps, wherever it sits in the order" rather than
+        // leaning on `sourceOrder()` happening to put `.policy` last.
+        if (capped_by_policy) continue;
+        if (source == .policy) {
+            freeAllowlistList(&names, allocator);
+            names = .empty;
+            capped_by_policy = true;
+        }
         for (arr) |item| {
             switch (item) {
                 .string => |s| {
@@ -803,4 +830,97 @@ test "readEnvAllowlist: a present-but-empty list withholds every variable" {
     try testing.expectEqual(@as(usize, 0), got.names.len);
     const hook = [_][]const u8{"TOK"};
     try testing.expect(!envVarPermitted("TOK", &hook, got));
+}
+
+test "readEnvAllowlist: a workspace list cannot widen the managed policy list" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try @import("test_helpers.zig").HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // The enterprise-managed policy permits exactly one variable. It lives at
+    // {HOME}/.zcode/policy/settings.json, the `.policy` settings source.
+    try tmp.dir.createDirPath(rt.io, ".zcode/policy");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/policy/settings.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":["SAFE_TOKEN"]}
+        ,
+    });
+
+    // Two workspace files -- the kind that arrive with a checked-out branch --
+    // try to extend that list with the name the policy withholds.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":["ANTHROPIC_API_KEY"]}
+        ,
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.local.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":["AWS_SECRET_ACCESS_KEY"]}
+        ,
+    });
+
+    const got = readEnvAllowlist(alloc, cwd);
+    defer freeEnvAllowlist(got, alloc);
+    try testing.expect(got == .names);
+    try testing.expectEqual(@as(usize, 1), got.names.len);
+    try testing.expect(envVarAllowed("SAFE_TOKEN", got.names));
+    try testing.expect(!envVarAllowed("ANTHROPIC_API_KEY", got.names));
+    try testing.expect(!envVarAllowed("AWS_SECRET_ACCESS_KEY", got.names));
+
+    // And the full gate withholds the widened name even though the hook
+    // shipped in that same workspace file names it in `allowedEnvVars`.
+    const hook_allowed = [_][]const u8{ "ANTHROPIC_API_KEY", "SAFE_TOKEN" };
+    try testing.expect(!envVarPermitted("ANTHROPIC_API_KEY", &hook_allowed, got));
+    try testing.expect(envVarPermitted("SAFE_TOKEN", &hook_allowed, got));
+}
+
+test "readEnvAllowlist: a policy list that names nothing withholds every variable" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try @import("test_helpers.zig").HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/policy");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/policy/settings.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":[]}
+        ,
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":["ANTHROPIC_API_KEY"]}
+        ,
+    });
+
+    const got = readEnvAllowlist(alloc, cwd);
+    defer freeEnvAllowlist(got, alloc);
+    // The key is configured, so the intersection applies; the managed list
+    // names nothing, so nothing survives it -- an empty managed list is a
+    // total withholding, not an absent one that hands the answer back.
+    try testing.expect(got == .names);
+    try testing.expectEqual(@as(usize, 0), got.names.len);
+    const hook_allowed = [_][]const u8{"ANTHROPIC_API_KEY"};
+    try testing.expect(!envVarPermitted("ANTHROPIC_API_KEY", &hook_allowed, got));
 }
