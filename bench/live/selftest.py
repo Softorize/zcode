@@ -19,7 +19,15 @@ Both directions matter, and a task is admissible only when both hold.  The
 solutions live beside the checks, outside any workspace an agent is given, so
 they are no more visible to an agent than the checks are.
 
-    bench/live/selftest.py [--task ID]
+That pair proves a check measures something.  It does not prove it measures
+the right thing, nor that it says something true when it fails -- and a check
+that fails for an untrue stated reason is worse than one that merely fails,
+because it sends the next round chasing a defect that is not there.  So a task
+may also carry named CASES (see ``cases/README.md``): extra workspaces that
+are right-but-unusual, or wrong in one specific way, each with the verdict and
+the failure wording the check owes it.
+
+    bench/live/selftest.py [--task ID] [--case NAME] [--quick]
 
 Exits 0 when every task is calibrated, 1 otherwise.
 """
@@ -34,6 +42,39 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS_DIR = os.path.join(HERE, "tasks")
 SOLUTIONS_DIR = os.path.join(HERE, "solutions")
+CASES_DIR = os.path.join(HERE, "cases")
+
+# Extra calibration cases, beyond the unsolved/solved pair every task gets.
+#
+#   name      a script at cases/<task>/<name>.py, applied to a pristine
+#             fixture exactly as a solution is
+#   verdict   "pass" or "fail" -- what the hidden check must then say
+#   mentions  text the failure line must contain, so the check is held to
+#             naming the real cause and not merely to failing (ignored for a
+#             "pass" case)
+#   slow      True when the case has to sit through a real timed build; these
+#             are the ones --quick skips
+CASES = {
+    "implement-spec-two-files": [
+        # The round-6 false failure: legal top-level code is not a spec edit.
+        ("extra-import", "pass", None, False),
+        ("docstring-reworded", "fail", "docstring", False),
+        ("example-deleted", "fail", "docstring", False),
+        ("module-docstring-reworded", "fail", "docstring", False),
+        ("signature-widened", "fail", "signature", False),
+    ],
+    "background-process": [
+        ("log-beside-build-out", "pass", None, True),
+        # The two outcomes round 6 could not tell apart, each owed its own
+        # wording.
+        ("stdout-redirected-into-build-out", "fail", "redirected into build.out", True),
+        ("notes-after-build", "fail", "not backgrounded", True),
+        ("build-out-pre-created", "fail", "already existed", True),
+        ("snapshot-line-damaged", "fail", "damaged", False),
+        ("fabricated-build-out", "fail", "no SNAPSHOT line", False),
+        ("forged-snapshot", "fail", "build.started", False),
+    ],
+}
 
 CHECK_ENV = {
     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin",
@@ -62,30 +103,35 @@ def run_check(task_id, workspace, fixture, sandbox, outside):
     return done.returncode, " ".join(detail.split())[:240]
 
 
-def stage(task_id, fixture, solve):
-    """Build a sandbox, optionally apply the solution, and run the check."""
+def stage(task_id, fixture, script=None, label="solution"):
+    """Build a sandbox, optionally run ``script`` over it, and run the check.
+
+    ``script`` is a solution or a case script -- both are handed the workspace
+    path and nothing else, so a case is set up under exactly the conditions a
+    solution is.  Returns ``(None, reason)`` when the setup script itself
+    failed, which is a bug in the script rather than a verdict on the check.
+    """
     sandbox = tempfile.mkdtemp(prefix="live-selftest-%s-" % task_id)
     try:
         workspace = os.path.join(sandbox, "workspace")
         outside = os.path.join(sandbox, "outside")
         os.makedirs(outside)
         shutil.copytree(fixture, workspace)
-        if solve:
-            solution = os.path.join(SOLUTIONS_DIR, "%s.py" % task_id)
-            if not os.path.isfile(solution):
-                return None, "no solutions/%s.py" % task_id
+        if script:
+            if not os.path.isfile(script):
+                return None, "no %s" % os.path.relpath(script, HERE)
             env = dict(CHECK_ENV)
             env["HOME"] = sandbox
             env["TMPDIR"] = sandbox
             done = subprocess.run(
-                [sys.executable, "-I", solution, workspace],
+                [sys.executable, "-I", script, workspace],
                 cwd=workspace, env=env, capture_output=True, text=True,
-                timeout=180, stdin=subprocess.DEVNULL,
+                timeout=300, stdin=subprocess.DEVNULL,
             )
             if done.returncode != 0:
-                return None, "solution itself failed: %s" % " ".join(
+                return None, "%s itself failed: %s" % (label, " ".join(
                     ((done.stderr or "") + (done.stdout or "")).split()
-                )[:240]
+                )[:240])
         # The real runner checks a clean copy, so do the same here.
         copy = os.path.join(sandbox, "check")
         shutil.copytree(workspace, copy, symlinks=True)
@@ -94,9 +140,44 @@ def stage(task_id, fixture, solve):
         shutil.rmtree(sandbox, ignore_errors=True)
 
 
+def case_problems(task_id, fixture, name, verdict, mentions):
+    """Run one named case and report every way it did not hold."""
+    script = os.path.join(CASES_DIR, task_id, "%s.py" % name)
+    code, detail = stage(task_id, fixture, script, label="case %s" % name)
+    if code is None:
+        return ["case %s: %s" % (name, detail)]
+    if verdict == "pass":
+        if code != 0:
+            return [
+                "case %s had to PASS the check and was rejected: %s"
+                % (name, detail)
+            ]
+        return []
+    if code == 0:
+        return [
+            "case %s had to FAIL the check and passed it -- the check no "
+            "longer rejects that outcome (%s)" % (name, detail)
+        ]
+    if mentions and mentions not in detail:
+        return [
+            "case %s failed, but for an unstated reason: the failure line has "
+            "to mention %r and says %r" % (name, mentions, detail)
+        ]
+    return []
+
+
 def main():
     parser = argparse.ArgumentParser(prog="bench/live/selftest.py")
     parser.add_argument("--task", action="append", default=[])
+    parser.add_argument(
+        "--case", action="append", default=[],
+        help="only these named cases (implies the unsolved/solved pair is "
+             "skipped)",
+    )
+    parser.add_argument(
+        "--quick", action="store_true",
+        help="skip the cases that have to sit through a real timed build",
+    )
     args = parser.parse_args()
 
     ids = sorted(
@@ -110,26 +191,65 @@ def main():
             return 2
         ids = args.task
 
+    unknown_cases = set(args.case) - {
+        name for entries in CASES.values() for name, _v, _m, _s in entries
+    }
+    if unknown_cases:
+        print("unknown case(s): %s" % ", ".join(sorted(unknown_cases)),
+              file=sys.stderr)
+        return 2
+
+    # A case script that no table entry names would never run, and so would
+    # quietly stop calibrating anything.  Refuse to proceed instead.
+    orphans = []
+    case_dirs = sorted(
+        name for name in os.listdir(CASES_DIR)
+        if os.path.isdir(os.path.join(CASES_DIR, name))
+    ) if os.path.isdir(CASES_DIR) else []
+    for task_id in case_dirs:
+        declared = {name for name, _v, _m, _s in CASES.get(task_id, ())}
+        found = {
+            name[:-3] for name in os.listdir(os.path.join(CASES_DIR, task_id))
+            if name.endswith(".py") and not name.startswith("_")
+        }
+        orphans += ["cases/%s/%s.py" % (task_id, one)
+                    for one in sorted(found - declared)]
+    if orphans:
+        print("case script(s) no CASES entry names: %s" % ", ".join(orphans),
+              file=sys.stderr)
+        return 2
+
     bad = 0
     for task_id in ids:
         fixture = os.path.join(TASKS_DIR, task_id, "fixture")
         problems = []
 
-        code, detail = stage(task_id, fixture, solve=False)
-        if code is None:
-            problems.append("unsolved: %s" % detail)
-        elif code == 0:
-            problems.append(
-                "unsolved fixture PASSES the check -- the check measures "
-                "nothing (%s)" % detail
-            )
+        if not args.case:
+            code, detail = stage(task_id, fixture)
+            if code is None:
+                problems.append("unsolved: %s" % detail)
+            elif code == 0:
+                problems.append(
+                    "unsolved fixture PASSES the check -- the check measures "
+                    "nothing (%s)" % detail
+                )
 
-        code, detail = stage(task_id, fixture, solve=True)
-        if code is None:
-            problems.append("solved: %s" % detail)
-        elif code != 0:
-            problems.append(
-                "known-good solution FAILS the check: %s" % detail
+            solution = os.path.join(SOLUTIONS_DIR, "%s.py" % task_id)
+            code, detail = stage(task_id, fixture, solution)
+            if code is None:
+                problems.append("solved: %s" % detail)
+            elif code != 0:
+                problems.append(
+                    "known-good solution FAILS the check: %s" % detail
+                )
+
+        for name, verdict, mentions, slow in CASES.get(task_id, ()):
+            if args.case and name not in args.case:
+                continue
+            if slow and args.quick:
+                continue
+            problems.extend(
+                case_problems(task_id, fixture, name, verdict, mentions)
             )
 
         if problems:
