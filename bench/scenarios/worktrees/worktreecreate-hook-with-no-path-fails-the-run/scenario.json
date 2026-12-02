@@ -1,0 +1,55 @@
+{
+  "id": "worktreecreate-hook-with-no-path-fails-the-run",
+  "category": "worktrees",
+  "title": "A WorktreeCreate hook that prints no path fails worktree creation",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, WorktreeCreate output: 'If the hook fails or produces no path, worktree creation fails with an error.' The hook here succeeds (exit 0) but writes everything to stderr, so there is no path on stdout. The run must not fall back to the main checkout and quietly carry on: no model request is made and nothing is written. Paired with worktreecreate-hook-replaces-the-default-git-worktree, which is the same hook with the echo restored.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {"allow": ["Write"]},
+      "hooks": {
+        "WorktreeCreate": [
+          {
+            "hooks": [{"type": "command", "command": "{WORKDIR}/make-worktree.sh"}]
+          }
+        ]
+      }
+    },
+    "files": {
+      "make-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/worktree-payload.json\"\nmkdir -p \"{TMPDIR}/silent-worktree\" >&2\necho \"made {TMPDIR}/silent-worktree\" >&2\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes.txt holding the single word ok.",
+    "args": ["--worktree", "quietwt"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_wt2", "name": "Write", "input": {"file_path": "notes.txt", "content": "ok\n"}}
+        ],
+        "stop_reason": "tool_use"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "hook_fired", "path": "worktree-payload.json", "contains": "WorktreeCreate"},
+    {"type": "request_count", "equals": 0},
+    {"type": "file_not_exists", "path": "notes.txt"},
+    {"type": "file_not_exists", "path": "{TMPDIR}/silent-worktree/notes.txt"},
+    {"type": "wall_time", "max_sec": 60}
+  ]
+}

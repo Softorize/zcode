@@ -1,0 +1,55 @@
+{
+  "id": "worktreecreate-hook-path-inside-the-main-checkout-is-refused",
+  "category": "worktrees",
+  "title": "A WorktreeCreate hook path that git still resolves to the main checkout is refused",
+  "doc_url": "https://code.claude.com/docs/en/worktrees",
+  "notes": "Docs, 'Resume without --worktree': 'Before returning the session to its worktree, Claude Code verifies that the worktree is still a checkout separate from the main one, and declines to re-enter a worktree that fails the check.' The same check guards a path a WorktreeCreate hook hands back. Here the hook makes a plain directory under the repository, so git discovery from inside it resolves the working tree back to the main checkout -- commands run there would write outside the worktree. The run must fail closed rather than silently treat the main checkout as the isolated worktree: no model request, and no file created on either side. This is the fail-closed half of worktreecreate-hook-replaces-the-default-git-worktree, whose hook puts the directory outside the repository.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {"allow": ["Write"]},
+      "hooks": {
+        "WorktreeCreate": [
+          {
+            "hooks": [{"type": "command", "command": "{WORKDIR}/make-worktree.sh"}]
+          }
+        ]
+      }
+    },
+    "files": {
+      "make-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/worktree-payload.json\"\nDIR=\"{WORKDIR}/.claude/worktrees/inside\"\nmkdir -p \"$DIR\" >&2\necho \"$DIR\"\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes.txt holding the single word ok.",
+    "args": ["--worktree", "inside"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_wt3", "name": "Write", "input": {"file_path": "notes.txt", "content": "ok\n"}}
+        ],
+        "stop_reason": "tool_use"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "hook_fired", "path": "worktree-payload.json", "contains": "WorktreeCreate"},
+    {"type": "request_count", "equals": 0},
+    {"type": "file_not_exists", "path": "notes.txt"},
+    {"type": "file_not_exists", "path": ".claude/worktrees/inside/notes.txt"},
+    {"type": "wall_time", "max_sec": 60}
+  ]
+}

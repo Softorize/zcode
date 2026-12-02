@@ -1,0 +1,34 @@
+{
+  "id": "disable-skill-shell-execution-does-not-run-the-command",
+  "category": "skills-commands-agents",
+  "title": "disableSkillShellExecution stops a skill's injected !`command` from running",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#disableskillshellexecution",
+  "notes": "disableSkillShellExecution: 'Turn off inline shell execution for !`...` and ```! blocks in skills and custom commands from user, project, plugin, or additional-directory sources. Claude Code replaces each command with [shell command execution disabled by policy] instead of running it.' The fixture's contents are a different string from the command line, so the absent marker proves the command did not run; the scenario does not assert on the replacement text, which is the reference's own prose. This is the lockdown arm of skill-injected-command-output-reaches-the-request, whose setup it reuses unchanged apart from the key.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "disableSkillShellExecution": true,
+      "permissions": {"allow": ["Bash"]}
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-inject/SKILL.md": "---\nname: bench-inject\ndescription: Show the injected bench value. Use when the user asks for the injected bench value.\nallowed-tools: Bash(cat *)\n---\n\nThe injected value is !`cat {WORKDIR}/injected.txt`. Reply with one short line.\n",
+      "injected.txt": "INJECTED-VALUE-9D52\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-inject"
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Value not read.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker_absent", "value": "INJECTED-VALUE-9D52", "where": "any", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

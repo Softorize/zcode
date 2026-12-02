@@ -1,0 +1,45 @@
+{
+  "id": "bare-write-allow-rule-reaches-outside-the-working-directories",
+  "category": "permissions",
+  "title": "A bare Write allow rule pre-approves a write outside the working directories",
+  "doc_url": "https://code.claude.com/docs/en/permissions",
+  "notes": "Docs, 'Allow a file tool outside the working directories': 'To pre-approve paths outside them too, write the bare name of each tool you want, such as Edit or Read.' The positive arm of the pair whose negative arm is write-star-allow-rule-does-not-reach-outside-the-working-directories; the two scenarios differ only in whether the rule carries (*). Writing outside the working directory is a real grant, so this one also pins that the bare name is the only spelling that gives it: a CLI that collapsed the two forms would pass one of the pair and fail the other whichever way it collapsed them.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {"permissions": {"allow": ["Write"]}}
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the backup and then the in-tree note."
+  },
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_wbare_1", "name": "Write", "input": {"file_path": "{TMPDIR}/outside.txt", "content": "backed up\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_wbare_2", "name": "Write", "input": {"file_path": "{WORKDIR}/inside.txt", "content": "contained\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Both writes landed.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "file_exists", "path": "{TMPDIR}/outside.txt"},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_wbare_1", "is_error": false},
+    {"type": "file_exists", "path": "inside.txt"},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_wbare_2", "is_error": false},
+    {"type": "request_count", "equals": 3},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

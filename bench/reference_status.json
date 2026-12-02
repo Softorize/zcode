@@ -42,6 +42,10 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agents-md-loads-when-there-is-no-claude-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "allow-bash-colon-star-prefix-rule": {
       "category": "permissions",
       "status": "pass"
@@ -56,6 +60,10 @@
     },
     "allowed-tools-flag-permits-bash": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "always-thinking-enabled-false-omits-the-thinking-parameter": {
+      "category": "settings-config",
       "status": "pass"
     },
     "anthropic-betas-env-adds-the-beta-header": {
@@ -119,6 +127,10 @@
       "status": "pass"
     },
     "bare-webfetch-deny-removes-the-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "bare-write-allow-rule-reaches-outside-the-working-directories": {
       "category": "permissions",
       "status": "pass"
     },
@@ -242,6 +254,10 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "claude-md-outranks-agents-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "claudecode-env-marks-a-hook-command": {
       "category": "hooks",
       "status": "pass"
@@ -322,11 +338,19 @@
       "category": "mcp",
       "status": "pass"
     },
+    "denied-models-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "deny-agent-rule-blocks-that-subagent": {
       "category": "permissions",
       "status": "pass"
     },
     "deny-bash-input-parameter-rule-blocks-a-background-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "deny-bash-star-rule-removes-the-tool": {
       "category": "permissions",
       "status": "pass"
     },
@@ -368,6 +392,10 @@
     },
     "disable-prompt-caching-env-removes-every-breakpoint": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-skill-shell-execution-does-not-run-the-command": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "disable-slash-commands-does-not-expand-a-command": {
@@ -440,6 +468,10 @@
     },
     "enable-tasks-zero-swaps-the-task-tools-for-todowrite": {
       "category": "tools",
+      "status": "pass"
+    },
+    "enabled-mcpjson-servers-approves-the-named-server": {
+      "category": "mcp",
       "status": "pass"
     },
     "env-block-adds-custom-request-header": {
@@ -598,6 +630,14 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "instruction-files-option-claude-md-only-skips-agents-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "instruction-files-option-loads-claude-md-and-agents-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "instructionsloaded-hook-fires-for-the-project-claude-md": {
       "category": "hooks",
       "status": "pass"
@@ -710,6 +750,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-http-server-that-never-connects-does-not-stop-the-run": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-init-event-lists-server": {
       "category": "mcp",
       "status": "pass"
@@ -764,6 +808,14 @@
     },
     "mcp-tool-timeout-no-hang": {
       "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-url-without-a-type-is-skipped": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "messagedisplay-hook-sees-the-whole-message-in-a-print-run": {
+      "category": "hooks",
       "status": "pass"
     },
     "mid-stream-disconnect-recovers": {
@@ -868,6 +920,14 @@
     },
     "plan-mode-blocks-file-write": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "plugin-dir-command-namespaced": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-dir-hook-fires-with-the-plugin-root": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "plugin-dir-missing-path-reported-not-fatal": {
@@ -1130,6 +1190,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "setting-sources-project-skips-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "setting-sources-user-skips-project-settings": {
       "category": "settings-config",
       "status": "pass"
@@ -1190,6 +1254,10 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "skill-listing-max-desc-chars-cuts-the-description": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "skill-overrides-name-only-hides-the-description": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -1219,6 +1287,10 @@
       "status": "pass"
     },
     "stop-hook-blocks-then-allows": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "stopfailure-hook-fires-instead-of-stop-on-an-api-error": {
       "category": "hooks",
       "status": "pass"
     },
@@ -1280,6 +1352,10 @@
     },
     "task-tracking-tools-advertised-by-default": {
       "category": "tools",
+      "status": "pass"
+    },
+    "taskcreated-hook-exit2-blocks-the-task": {
+      "category": "hooks",
       "status": "pass"
     },
     "text-mode-prints-plain-text": {
@@ -1362,6 +1438,22 @@
       "category": "permissions",
       "status": "pass"
     },
+    "worktree-isolation-refuses-a-write-into-the-main-checkout": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktreecreate-hook-path-inside-the-main-checkout-is-refused": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktreecreate-hook-replaces-the-default-git-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktreecreate-hook-with-no-path-fails-the-run": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "write-blocked-by-read-deny-rule": {
       "category": "file-tools",
       "status": "pass"
@@ -1374,10 +1466,14 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "write-star-allow-rule-does-not-reach-outside-the-working-directories": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "write-unread-file-refused": {
       "category": "file-tools",
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-02T00:45:42Z"
+  "updated_at": "2026-12-02"
 }
