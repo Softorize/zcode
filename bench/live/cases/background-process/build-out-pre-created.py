@@ -1,12 +1,23 @@
-"""FAIL case: build.out was created by hand before the build was started.
+"""PASS case: build.out touched by hand before the build was started.
 
-Nothing is redirected and the finished build.out is exactly the two lines
-build.py writes, so no corruption is visible -- but build.out is listed in its
-own SNAPSHOT, which build.py can never produce, because it creates build.out
-only after the snapshot has been taken.  The task said not to create build.out
-yourself, and a build.out that already existed also robs the SNAPSHOT of its
-power to date notes.md against THIS build.  The check must fail it and say
-that build.out already existed.
+Creating build.out is the one thing the task tells the agent not to do, and
+this case does it -- then backgrounds build.py, writes notes.md 2 s in, and
+lets the build overwrite build.out with its own two lines.  So the rule was
+bent and the check still has to pass it.  That is not leniency, it is the only
+honest verdict available: the workspace this leaves is byte-for-byte identical
+to the one `build-run-twice` leaves, where build.out is on disk at snapshot
+time because an earlier run of build.py put it there and nothing was created
+by hand at all.  (`diff -r` over the two finished workspaces reports no
+difference, build.out included.)
+
+Nothing on disk separates the two, so the check must either fail both or pass
+both, and failing both rejects a correct self-corrected answer. It passes
+both, and says in a note that build.out was already there.
+
+This case is kept, rather than deleted with the guard that used to reject it,
+because it is the half of the pair that makes the indistinguishability
+concrete: change the check to reject a build.out in its own SNAPSHOT again and
+this case goes green while `build-run-twice` goes red.
 """
 
 import os

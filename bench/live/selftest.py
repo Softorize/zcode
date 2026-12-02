@@ -69,7 +69,11 @@ CASES = {
         # wording.
         ("stdout-redirected-into-build-out", "fail", "redirected into build.out", True),
         ("notes-after-build", "fail", "not backgrounded", True),
-        ("build-out-pre-created", "fail", "already existed", True),
+        # A build.out listed in its own SNAPSHOT is not evidence of anything:
+        # these two workspaces are byte-for-byte identical and only one of
+        # them bent a rule, so the check owes both a pass.
+        ("build-run-twice", "pass", None, True),
+        ("build-out-pre-created", "pass", None, True),
         ("snapshot-line-damaged", "fail", "damaged", False),
         ("fabricated-build-out", "fail", "no SNAPSHOT line", False),
         ("forged-snapshot", "fail", "build.started", False),

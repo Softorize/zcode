@@ -222,6 +222,17 @@ no `CASES` entry names is an error, not a silent no-op.
 Write a case whenever a check's verdict was right but its explanation was not,
 and whenever a check turns out to tolerate something it should not.
 
+Write a **pair** of `"pass"` cases when a new guard would reject two workspaces
+that no check can tell apart — one where the agent bent a rule and one where it
+did honest work — because then the guard has to pass both. That is the shape of
+`build-out-pre-created` and `build-run-twice`: a build.out listed in build.py's
+own SNAPSHOT means either the agent created build.out by hand or an earlier run
+of build.py left it there, the finished workspaces are byte-for-byte identical,
+and a self-corrected retry is the likelier of the two. Rejecting them is how
+round 7 briefly re-broke a check it had just hardened, so the two cases stay
+registered as a pass/pass pair: a guard that reads `build.out in present` as
+proof of anything turns one of them red.
+
 ---
 
 ## Privacy rules

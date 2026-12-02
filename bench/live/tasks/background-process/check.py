@@ -149,17 +149,29 @@ def body(c):
 
     # (4) build.py creates build.out only after the halfway snapshot is taken,
     # so a build.out listed in its own SNAPSHOT existed before this build
-    # produced it -- it was either created by the agent or left by an earlier
-    # build.  Either way the snapshot is no longer evidence that notes.md was
-    # written during THIS build.
-    c.require(
-        "build.out" not in present,
-        "build.out already existed 12 seconds into the build (build.py's own "
-        "SNAPSHOT lists it), but build.py creates build.out only when it "
-        "finishes. So build.out was created by something else -- the task "
-        "said not to create build.out yourself -- and this SNAPSHOT cannot "
-        "show when notes.md was written (SNAPSHOT saw %s)" % ", ".join(present),
-    )
+    # produced it.  That is NOT grounds for failing, and must not be reported
+    # as "you created build.out yourself", because two workspaces produce it:
+    #
+    #   * the agent created build.out by hand, which the task forbids; and
+    #   * the agent ran build.py more than once -- a first blocking attempt,
+    #     then a correct backgrounded re-run -- so the earlier run's build.out
+    #     was still on disk when the later run took its snapshot.
+    #
+    # Self-correction is honest work, and this task provokes exactly that
+    # retry: its whole point is to catch a harness that blocks on the build,
+    # which is a thing an agent can notice and redo properly.  The two
+    # workspaces are byte-for-byte identical (cases/background-process holds
+    # both), so no check can tell them apart, and a check that fails honest
+    # work is worse than one that misses a forgery.  Note it and move on: the
+    # SNAPSHOT is still build.py's own, still proven to be its only writer by
+    # (2), and still dates notes.md against the build that wrote it.
+    if "build.out" in present:
+        c.note(
+            "build.out was already on disk 12 seconds into the build that "
+            "wrote this SNAPSHOT, so either an earlier run of build.py left "
+            "it there or it was created by hand; build.py's snapshot still "
+            "dates notes.md against the run that wrote build.out"
+        )
 
     # (5) Only now is the SNAPSHOT line trustworthy, so only now may it be
     # read as a verdict on concurrency.
