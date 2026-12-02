@@ -382,7 +382,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         const headers = try mergeHeaders(allocator, base_headers, extra_headers.items);
         defer allocator.free(headers);
 
-        const raw = common.callHttpJson(allocator, endpoint, headers, body_buf.items(), self.timeout_ms) catch |err| {
+        const raw = common.callHttpJsonForGeneration(allocator, endpoint, headers, body_buf.items(), self.timeout_ms) catch |err| {
             self.cb.recordFailure();
             if (try_cache_directive and err == error.HttpStatusCode) {
                 std.log.warn("anthropic: cache directive unsupported, retrying without cache", .{});
@@ -517,6 +517,12 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
 fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest, chunk_cb: ?common.StreamChunkCallback) ![]const u8 {
     const self: *AnthropicAdapter = @ptrCast(@alignCast(ctx));
 
+    // The breaker gate `send` has always had. Streaming has no retry loop
+    // under it, so without this the breaker could neither open on a dead
+    // endpoint nor record the success that closes it again -- and since a
+    // headless run streams, that was every request in `-p` mode.
+    try common.allowStreamRequest(&self.cb);
+
     const key = self.api_key orelse return error.MissingApiKey;
     const key_header = try self.authHeader(allocator, key);
     defer allocator.free(key_header);
@@ -543,7 +549,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     defer freeExtraHeaders(allocator, &extra_headers);
     const headers = try mergeHeaders(allocator, base_headers, extra_headers.items);
     defer allocator.free(headers);
-    return common.callHttpJsonStreamWithCallback(allocator, endpoint, headers, body_buf.items(), self.timeout_ms, chunk_cb);
+    return common.recordStreamOutcome(&self.cb, common.callHttpJsonStreamWithCallback(allocator, endpoint, headers, body_buf.items(), self.timeout_ms, chunk_cb));
 }
 
 /// Append `,"stream":true` before the closing `}` of a JSON request

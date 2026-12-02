@@ -99,46 +99,56 @@ fn listModels(ctx: *anyopaque, allocator: std.mem.Allocator) ![]types.ModelInfo 
     return staticModels(allocator);
 }
 
-fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) !types.ModelResponse {
-    const self: *LocalAdapter = @ptrCast(@alignCast(ctx));
-
-    const endpoint = try std.fmt.allocPrint(allocator, "{s}/api/chat", .{self.base_url});
-    defer allocator.free(endpoint);
-
-    var body_buf = std_io.StringBuilder.init(allocator);
-    defer body_buf.deinit();
-
-    // Detect if this is a follow-up round (the conversation already carries a
-    // tool result). On the first round we send native Ollama function-calling
-    // tools; on later rounds the prompt engine embeds tool results as text, so
-    // we fall back to text-based tool descriptions the model can see.
-    //
-    // Detection reads the STRUCTURED history (a turn with role .tool), not a
-    // substring scan of the flat prompt. The previous scan matched "output="
-    // inside the "[BUDGET] ... reserved_output=" line that EVERY prompt carries,
-    // so has_tool_results was always true and native tools were NEVER sent --
-    // even on the first round. That forced the model into a free-form JSON
-    // "contract" it handles poorly and was a major driver of the multi-round
-    // retry loop on small local models. A narrowed text check for the "[tool]"
-    // marker stays as a defensive fallback for callers that don't thread
-    // structured history.
-    var has_tool_results = std.mem.indexOf(u8, request.prompt, "[tool]") != null;
-    if (!has_tool_results) {
-        for (request.history) |turn| {
-            if (turn.role == .tool) {
-                has_tool_results = true;
-                break;
-            }
-        }
+/// Whether this round may use Ollama's native function calling.
+///
+/// On the first round we send native tools; on later rounds the prompt engine
+/// embeds tool results as text, so we fall back to text-based tool
+/// descriptions the model can see.
+///
+/// Detection reads the STRUCTURED history (a turn with role .tool), not a
+/// substring scan of the flat prompt. The previous scan matched "output="
+/// inside the "[BUDGET] ... reserved_output=" line that EVERY prompt carries,
+/// so has_tool_results was always true and native tools were NEVER sent --
+/// even on the first round. That forced the model into a free-form JSON
+/// "contract" it handles poorly and was a major driver of the multi-round
+/// retry loop on small local models. A narrowed text check for the "[tool]"
+/// marker stays as a defensive fallback for callers that don't thread
+/// structured history.
+fn useNativeTools(request: types.ModelRequest) bool {
+    if (request.tool_schemas.len == 0) return false;
+    if (std.mem.indexOf(u8, request.prompt, "[tool]") != null) return false;
+    for (request.history) |turn| {
+        if (turn.role == .tool) return false;
     }
-    const use_native_tools = !has_tool_results and request.tool_schemas.len > 0;
+    return true;
+}
 
-    const system = if (use_native_tools)
+/// Write the `/api/chat` request body. `streaming` is the ONLY thing that
+/// differs between `send` and `streamLive`.
+///
+/// It is one function because it was two, and they had drifted: the streaming
+/// one unconditionally inlined every tool schema into the system prompt as
+/// prose and never sent a `tools` array, a `tool_choice` or a
+/// `response_format`. That cost was acceptable while streaming was a
+/// nice-to-have on an interactive session; once a headless `-p` run streams by
+/// default it silently removed native function calling, forced tool choice and
+/// structured output from every local turn -- the text contract this adapter's
+/// own comments call "a major driver of the multi-round retry loop on small
+/// local models".
+fn writeChatBody(
+    allocator: std.mem.Allocator,
+    body_buf: *std_io.StringBuilder,
+    request: types.ModelRequest,
+    streaming: bool,
+) !void {
+    const use_native = useNativeTools(request);
+
+    const system = if (use_native)
         request.system_prompt
     else blk: {
         break :blk buildSystemPromptWithTools(allocator, request.system_prompt, request.tool_schemas) catch request.system_prompt;
     };
-    const free_system = !use_native_tools and system.ptr != request.system_prompt.ptr;
+    const free_system = !use_native and system.ptr != request.system_prompt.ptr;
     defer if (free_system) allocator.free(system);
 
     // Build multi-turn messages from structured history when available.
@@ -152,20 +162,32 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
     var local_request = request;
     local_request.system_prompt = system;
     try common.writeMultiTurnMessages(w, &local_request);
-    try w.writeAll(",\"stream\":false,\"think\":false");
+    try w.writeAll(if (streaming) ",\"stream\":true,\"think\":false" else ",\"stream\":false,\"think\":false");
     try w.print(",\"options\":{{\"temperature\":{d:.3},\"num_predict\":{d}{s}}}", .{ request.temperature, clampNumPredict(request.max_output_tokens, request.context_window), numCtxFragment(request.context_window) });
     try w.writeAll("}");
 
     // Inject native tools for first-round calls only.
-    if (use_native_tools) {
-        common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);
-        common.appendResponseSchemaToBody(&body_buf, request.response_schema, request.response_schema_name);
+    if (use_native) {
+        common.appendToolsAndChoiceToBody(body_buf, request.tool_schemas, request.tool_choice);
+        common.appendResponseSchemaToBody(body_buf, request.response_schema, request.response_schema_name);
     }
+}
+
+fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) !types.ModelResponse {
+    const self: *LocalAdapter = @ptrCast(@alignCast(ctx));
+
+    const endpoint = try std.fmt.allocPrint(allocator, "{s}/api/chat", .{self.base_url});
+    defer allocator.free(endpoint);
+
+    var body_buf = std_io.StringBuilder.init(allocator);
+    defer body_buf.deinit();
+
+    try writeChatBody(allocator, &body_buf, request, false);
 
     var retries: u8 = 0;
     while (true) {
         if (retries > 0) try common.checkCancelled();
-        const raw = common.callHttpJsonWithPolicy(allocator, endpoint, &.{}, body_buf.items(), self.timeout_ms, local_provider_egress_policy) catch |err| {
+        const raw = common.callHttpJsonForGenerationWithPolicy(allocator, endpoint, &.{}, body_buf.items(), self.timeout_ms, local_provider_egress_policy) catch |err| {
             if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
             // Exponential backoff with jitter: 1s, 2s, 4s + random 0-500ms
             const base_delay_ms: u64 = @as(u64, 1000) << @intCast(@min(retries, 4));
@@ -222,21 +244,9 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     var body_buf = std_io.StringBuilder.init(allocator);
     defer body_buf.deinit();
 
-    const system_with_tools = try buildSystemPromptWithTools(allocator, request.system_prompt, request.tool_schemas);
-    defer allocator.free(system_with_tools);
+    try writeChatBody(allocator, &body_buf, request, true);
 
-    var local_request = request;
-    local_request.system_prompt = system_with_tools;
-    const w = body_buf.writer();
-    try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
-    try w.writeAll(",\"messages\":");
-    try common.writeMultiTurnMessages(w, &local_request);
-    try w.writeAll(",\"stream\":true,\"think\":false");
-    try w.print(",\"options\":{{\"temperature\":{d:.3},\"num_predict\":{d}{s}}}", .{ request.temperature, clampNumPredict(request.max_output_tokens, request.context_window), numCtxFragment(request.context_window) });
-    try w.writeAll("}");
-
-    const raw = try common.callHttpJsonWithPolicy(allocator, endpoint, &.{}, body_buf.items(), self.timeout_ms, local_provider_egress_policy);
+    const raw = try common.callHttpJsonForGenerationWithPolicy(allocator, endpoint, &.{}, body_buf.items(), self.timeout_ms, local_provider_egress_policy);
     defer allocator.free(raw);
 
     return parseOllamaStreamChunks(allocator, raw);
@@ -251,24 +261,14 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     var body_buf = std_io.StringBuilder.init(allocator);
     defer body_buf.deinit();
 
-    const system_with_tools = try buildSystemPromptWithTools(allocator, request.system_prompt, request.tool_schemas);
-    defer allocator.free(system_with_tools);
+    try writeChatBody(allocator, &body_buf, request, true);
 
-    var local_request = request;
-    local_request.system_prompt = system_with_tools;
-    const w = body_buf.writer();
-    try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
-    try w.writeAll(",\"messages\":");
-    try common.writeMultiTurnMessages(w, &local_request);
-    try w.writeAll(",\"stream\":true,\"think\":false");
-    try w.print(",\"options\":{{\"temperature\":{d:.3},\"num_predict\":{d}{s}}}", .{ request.temperature, clampNumPredict(request.max_output_tokens, request.context_window), numCtxFragment(request.context_window) });
-    try w.writeAll("}");
-
-    // For local providers, we use the streaming HTTP path which handles
-    // both OpenAI-style SSE and Ollama JSONL formats via callHttpStreaming.
-    // The chunk_cb fires for SSE data: lines. For Ollama JSONL, we'd need
-    // separate parsing, but callHttpStreaming handles SSE by default.
+    // The streaming HTTP transport handles both OpenAI-style SSE and Ollama
+    // JSONL: the chunk callback fires on SSE `data:` lines, and the verbatim
+    // body is stashed for the frame parsers either way. Native tool calls in
+    // Ollama's JSONL shape are recovered from that stash by
+    // `extractors.parseSseToolCalls`, which is why the body above is allowed
+    // to ask for them.
     const raw = try common.callHttpStreamingWithPolicy(allocator, endpoint, &.{}, body_buf.items(), self.timeout_ms, chunk_cb, local_provider_egress_policy);
     defer allocator.free(raw);
 
@@ -525,4 +525,86 @@ test "buildSystemPromptWithTools returns system prompt unchanged when no tools" 
     defer testing.allocator.free(result);
 
     try testing.expectEqualStrings("You are helpful.", result);
+}
+
+test "the streamed request body carries native tools, not tool prose" {
+    // Regression: `streamLive` built its own body, and that body never sent a
+    // `tools` array, a `tool_choice` or a `response_format` -- it inlined
+    // every schema into the system prompt as text instead. Harmless while
+    // only an interactive session streamed; once a headless run does, it
+    // silently removed native function calling from every local turn.
+    const schemas = [_]types.ToolSchema{.{
+        .name = "Bash",
+        .description = "Run a shell command",
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}",
+    }};
+    const request = types.ModelRequest{
+        .model = "qwen2.5-coder",
+        .system_prompt = "You are helpful.",
+        .prompt = "list the files",
+        .max_output_tokens = 256,
+        .temperature = 0.0,
+        .tool_schemas = schemas[0..],
+        .tool_choice = "any",
+        .response_schema = "{\"type\":\"object\"}",
+        .response_schema_name = "answer",
+    };
+
+    for ([_]bool{ false, true }) |streaming| {
+        var body = std_io.StringBuilder.init(testing.allocator);
+        defer body.deinit();
+        try writeChatBody(testing.allocator, &body, request, streaming);
+        const json = body.items();
+
+        // The transport shape is the ONLY difference between the two.
+        try testing.expect(std.mem.indexOf(u8, json, if (streaming)
+            "\"stream\":true"
+        else
+            "\"stream\":false") != null);
+
+        // Native function calling, forced tool choice and structured output
+        // all reach the server on both.
+        try testing.expect(std.mem.indexOf(u8, json, "\"tools\":[") != null);
+        try testing.expect(std.mem.indexOf(u8, json, "\"name\":\"Bash\"") != null);
+        try testing.expect(std.mem.indexOf(u8, json, "\"tool_choice\":\"required\"") != null);
+        try testing.expect(std.mem.indexOf(u8, json, "\"format\":") != null or
+            std.mem.indexOf(u8, json, "\"response_format\":") != null);
+
+        // And the system prompt is NOT carrying the schemas as prose, which
+        // is what the text contract did.
+        try testing.expect(std.mem.indexOf(u8, json, "## Bash") == null);
+    }
+}
+
+test "a follow-up round falls back to the text contract on both transports" {
+    // The fallback itself is deliberate -- once the conversation carries a
+    // tool result, Ollama's native path needs multi-turn tool messages this
+    // adapter does not build -- so it has to hold for streaming too, or the
+    // two transports would disagree in the other direction.
+    const schemas = [_]types.ToolSchema{.{
+        .name = "Bash",
+        .description = "Run a shell command",
+        .json_schema = "{\"type\":\"object\"}",
+    }};
+    const history = [_]types.HistoryTurn{.{ .role = .tool, .content = "ok", .timestamp = 0 }};
+    const request = types.ModelRequest{
+        .model = "qwen2.5-coder",
+        .system_prompt = "You are helpful.",
+        .prompt = "continue",
+        .max_output_tokens = 256,
+        .temperature = 0.0,
+        .tool_schemas = schemas[0..],
+        .history = history[0..],
+    };
+
+    try testing.expect(!useNativeTools(request));
+
+    for ([_]bool{ false, true }) |streaming| {
+        var body = std_io.StringBuilder.init(testing.allocator);
+        defer body.deinit();
+        try writeChatBody(testing.allocator, &body, request, streaming);
+        const json = body.items();
+        try testing.expect(std.mem.indexOf(u8, json, "\"tools\":[") == null);
+        try testing.expect(std.mem.indexOf(u8, json, "## Bash") != null);
+    }
 }

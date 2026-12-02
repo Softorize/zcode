@@ -3663,7 +3663,7 @@ pub fn printUsage(writer: anytype) !void {
         \\      --no-fullscreen
         \\      --no-spinner
         \\      --no-thinking-summary
-        \\      --no-stream                 Collect each provider reply in one request instead of streaming it. For a provider or proxy that cannot do server-sent events; costs the per-token output, the salvageable partial on a dropped connection, and the time-to-first-byte timeout (provider_timeout_ms then caps the whole transfer)
+        \\      --no-stream                 Collect each provider reply in one request instead of streaming it. For a provider or proxy that cannot do server-sent events; costs the per-token output and the salvageable partial on a dropped connection, and spends provider_timeout_ms waiting for the first byte, which on this path is the whole generation
         \\      --preprocessor | --no-preprocessor
         \\      --preprocessor-provider <name>
         \\      --preprocessor-model <id|provider/id>

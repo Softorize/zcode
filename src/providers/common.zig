@@ -322,18 +322,23 @@ pub fn lastStreamStalled() bool {
     return last_stream_stalled;
 }
 
-/// The three curl time budgets a provider request runs under, derived from the
-/// single documented knob (`provider_timeout_ms` in config.toml, reachable per
-/// request as `AdapterOverrides.timeout_ms`).
+/// The three curl time budgets one HTTP request runs under, derived from the
+/// timeout its caller asked for (for a model call, the documented
+/// `provider_timeout_ms` knob in config.toml, reachable per request as
+/// `AdapterOverrides.timeout_ms`).
 ///
-/// The split is the whole point. `provider_timeout_ms` is an **idle** budget --
-/// "how long may this connection make no progress before we call it dead" --
-/// NOT a total-transfer budget. Both HTTP paths used to disagree about that:
-/// the streaming one already split idle from ceiling, while the non-streaming
-/// one passed the knob straight to `--max-time` and so killed any model turn
-/// that simply took longer than 60s to generate, then re-sent the entire
-/// request from scratch. A long but perfectly healthy generation is not a
-/// timeout, and a retry of one is pure duplicated work.
+/// For a MODEL GENERATION the split is the whole point. `provider_timeout_ms`
+/// is an **idle** budget -- "how long may this connection make no progress
+/// before we call it dead" -- NOT a total-transfer budget. Both HTTP paths
+/// used to disagree about that: the streaming one already split idle from
+/// ceiling, while the non-streaming one passed the knob straight to
+/// `--max-time` and so killed any model turn that simply took longer than 60s
+/// to generate, then re-sent the entire request from scratch. A long but
+/// perfectly healthy generation is not a timeout, and a retry of one is pure
+/// duplicated work.
+///
+/// For every OTHER caller that number means the opposite, which is why
+/// `TransferProfile` exists. See it before changing anything here.
 ///
 /// Pure and public so the policy is pinned by unit tests instead of by reading
 /// two argv builders side by side.
@@ -345,11 +350,42 @@ pub const TransferBudget = struct {
     idle_secs: u32,
     /// `--max-time`: the absolute wall, so a peer that dribbles one byte a
     /// second forever cannot pin a curl (and its pipe reader) for the life of
-    /// the process. Deliberately generous relative to `idle_secs`.
+    /// the process.
     ceiling_secs: u32,
     /// `--connect-timeout`: establishing the connection is not generation, so
     /// it keeps the short budget it always had.
     connect_secs: u32,
+};
+
+/// What the caller's timeout MEANS, and therefore how much room `--max-time`
+/// gets over `--speed-time`.
+///
+/// This is not a tuning knob, it is the difference between two incompatible
+/// contracts that both reach `callHttpWithHeadersAndOptions`:
+///
+///   * A model generation is allowed to take as long as it takes. The number
+///     the operator set is "how long may the provider be SILENT", and spending
+///     it on `--max-time` instead is the bug this split was introduced to fix.
+///
+///   * Everything else on this transport -- the best-effort audit POST
+///     (`core/control_plane.zig`, 2s), the startup control-plane GETs and the
+///     JWKS fetch (5s), an HTTP hook blocking a tool call with the user's own
+///     `timeout:` value (`core/hook_exec_http.zig`), an MCP or OAuth
+///     round-trip -- passes a short timeout precisely to bound the WALL TIME
+///     it is prepared to block for. Handing those a half-hour ceiling, as a
+///     single shared `transferBudget` did, means a peer that trickles one byte
+///     a second can hold a 2-second audit POST for thirty minutes. They keep
+///     the total cap they asked for.
+///
+/// Default `.bounded`, so a new caller of the chokepoint inherits its own
+/// timeout as a hard bound and only the model paths opt into the generous one.
+pub const TransferProfile = enum {
+    /// The caller's timeout bounds the whole transfer, as it did before the
+    /// idle/ceiling split existed.
+    bounded,
+    /// A provider completion: the timeout is an idle budget, with a ceiling
+    /// generous enough that no healthy turn can hit it.
+    generation,
 };
 
 /// Cap on the idle budget. Provider HTTP calls go quiet for seconds, not
@@ -360,12 +396,24 @@ pub const TransferBudget = struct {
 const MAX_IDLE_MS: u32 = 60 * 60 * 1000;
 
 pub fn transferBudget(timeout_ms: u32) TransferBudget {
+    return transferBudgetFor(timeout_ms, .bounded);
+}
+
+pub fn transferBudgetFor(timeout_ms: u32, profile: TransferProfile) TransferBudget {
     const safe_timeout_ms: u32 = @min(timeout_ms, MAX_IDLE_MS);
     const idle_secs = @max(@as(u32, 1), (safe_timeout_ms + 999) / 1000);
-    // 10x the idle budget, never under 30 minutes and never over 6 hours.
-    // Saturating multiply -- `idle_secs` is already capped at one hour, but
-    // keep the arithmetic total so no future cap change can overflow it.
-    const ceiling_secs: u32 = @min(@max(idle_secs *| 10, 30 * 60), 6 * 60 * 60);
+    const ceiling_secs: u32 = switch (profile) {
+        // The caller asked for a wall-clock bound; give it to them. Idle and
+        // ceiling coincide, which is exactly the single `--max-time` this path
+        // used to pass, so a short-timeout caller is bounded by its own number
+        // again instead of by a half-hour floor it never asked for.
+        .bounded => idle_secs,
+        // 10x the idle budget, never under 30 minutes and never over 6 hours.
+        // Saturating multiply -- `idle_secs` is already capped at one hour,
+        // but keep the arithmetic total so no future cap change can overflow
+        // it.
+        .generation => @min(@max(idle_secs *| 10, 30 * 60), 6 * 60 * 60),
+    };
     return .{
         .idle_secs = idle_secs,
         .ceiling_secs = ceiling_secs,
@@ -405,18 +453,18 @@ pub const TransferBudgetStrings = struct {
     ceiling: []const u8 = "",
     connect: []const u8 = "",
 
-    pub fn init(self: *TransferBudgetStrings, timeout_ms: u32) void {
-        const budget = transferBudget(timeout_ms);
+    pub fn init(self: *TransferBudgetStrings, timeout_ms: u32, profile: TransferProfile) void {
+        const budget = transferBudgetFor(timeout_ms, profile);
         self.idle = std.fmt.bufPrint(&self.buf[0], "{d}", .{budget.idle_secs}) catch "60";
         self.ceiling = std.fmt.bufPrint(&self.buf[1], "{d}", .{budget.ceiling_secs}) catch "1800";
         self.connect = std.fmt.bufPrint(&self.buf[2], "{d}", .{budget.connect_secs}) catch "10";
     }
 };
 
-test "transferBudget: the knob is an idle budget with a generous ceiling over it" {
+test "transferBudget: a generation gets a generous ceiling over the idle budget" {
     // The default. 60s of silence is the give-up point; a 30-minute ceiling
     // sits over it so a turn that generates for five minutes is not killed.
-    const default_budget = transferBudget(60_000);
+    const default_budget = transferBudgetFor(60_000, .generation);
     try std.testing.expectEqual(@as(u32, 60), default_budget.idle_secs);
     try std.testing.expectEqual(@as(u32, 30 * 60), default_budget.ceiling_secs);
     try std.testing.expectEqual(@as(u32, 10), default_budget.connect_secs);
@@ -424,7 +472,7 @@ test "transferBudget: the knob is an idle budget with a generous ceiling over it
     // The ceiling must always leave room over the idle budget, or it would be
     // the total-transfer cap this split exists to remove.
     for ([_]u32{ 1, 500, 5_000, 60_000, 120_000, 600_000, 3_600_000 }) |ms| {
-        const b = transferBudget(ms);
+        const b = transferBudgetFor(ms, .generation);
         try std.testing.expect(b.ceiling_secs > b.idle_secs);
         try std.testing.expect(b.connect_secs >= 1);
         try std.testing.expect(b.connect_secs <= 10);
@@ -436,9 +484,36 @@ test "transferBudget: the knob is an idle budget with a generous ceiling over it
 
     // A hostile/typo'd u32::max must not wrap the `+ 999` into a 1-second
     // timeout: it clamps to the one-hour cap and the ceiling to six hours.
-    const hostile = transferBudget(std.math.maxInt(u32));
+    const hostile = transferBudgetFor(std.math.maxInt(u32), .generation);
     try std.testing.expectEqual(@as(u32, 60 * 60), hostile.idle_secs);
     try std.testing.expectEqual(@as(u32, 6 * 60 * 60), hostile.ceiling_secs);
+}
+
+test "transferBudget: a short-timeout caller keeps its timeout as a total cap" {
+    // The regression. `transferBudget` is the only budget source for every
+    // non-provider caller of the HTTP chokepoint, and they all pass a short
+    // timeout to bound how long they will BLOCK -- a best-effort audit POST
+    // (2s), the startup control-plane GETs and the JWKS fetch (5s), an HTTP
+    // hook holding up a tool call with the user's own `timeout:` value. A
+    // single flat 30-minute floor on the ceiling handed every one of them a
+    // half-hour wall against a peer that trickles one byte a second, silently
+    // removing the only bound they had.
+    for ([_]u32{ 2_000, 5_000, 15_000, 60_000 }) |ms| {
+        const b = transferBudget(ms);
+        try std.testing.expectEqual(b.idle_secs, b.ceiling_secs);
+        try std.testing.expect(b.ceiling_secs <= (ms + 999) / 1000);
+    }
+
+    // Named explicitly, because these are the exact numbers in the tree.
+    try std.testing.expectEqual(@as(u32, 2), transferBudget(2_000).ceiling_secs);
+    try std.testing.expectEqual(@as(u32, 5), transferBudget(5_000).ceiling_secs);
+
+    // And the default must be the bounded one: a caller that does not say it
+    // is streaming a generation does not get the generous ceiling by accident.
+    try std.testing.expectEqual(
+        transferBudgetFor(5_000, .bounded).ceiling_secs,
+        transferBudget(5_000).ceiling_secs,
+    );
 }
 
 /// Test-only seam: pretend the stash came from a stalled stream, so the
@@ -978,9 +1053,24 @@ fn callHttpWithPolicyAndClientCert(
     policy: egress.Policy,
     client_cert: ClientCert,
 ) ![]u8 {
+    return callHttpBodyOnly(allocator, method, url, headers, body, timeout_ms, .{
+        .policy = policy,
+        .client_cert = client_cert,
+    });
+}
+
+fn callHttpBodyOnly(
+    allocator: std.mem.Allocator,
+    method: HttpMethod,
+    url: []const u8,
+    headers: []const []const u8,
+    body: ?[]const u8,
+    timeout_ms: u32,
+    options: TransportOptions,
+) ![]u8 {
     // Thin wrapper for the many callers that only want the body. Drop the
     // status code and any parsed headers.
-    var result = try callHttpWithHeadersAndPolicy(allocator, method, url, headers, body, timeout_ms, policy, client_cert);
+    var result = try callHttpWithHeadersAndOptions(allocator, method, url, headers, body, timeout_ms, options);
     extractors.freeHeaderDump(allocator, result.headers);
     result.headers = &.{};
     return result.body;
@@ -1000,6 +1090,21 @@ pub fn callHttpWithHeaders(
     return callHttpWithHeadersAndPolicy(allocator, method, url, headers, body, timeout_ms, .{}, .present);
 }
 
+/// `callHttpWithHeaders` for a caller that is carrying a model completion and
+/// so means `timeout_ms` as an idle budget; see `TransferProfile`.
+pub fn callHttpWithHeadersForGeneration(
+    allocator: std.mem.Allocator,
+    method: HttpMethod,
+    url: []const u8,
+    headers: []const []const u8,
+    body: ?[]const u8,
+    timeout_ms: u32,
+) !HttpResult {
+    return callHttpWithHeadersAndOptions(allocator, method, url, headers, body, timeout_ms, .{
+        .profile = .generation,
+    });
+}
+
 pub fn callHttpWithHeadersAndPolicy(
     allocator: std.mem.Allocator,
     method: HttpMethod,
@@ -1010,6 +1115,97 @@ pub fn callHttpWithHeadersAndPolicy(
     policy: egress.Policy,
     client_cert: ClientCert,
 ) !HttpResult {
+    return callHttpWithHeadersAndOptions(allocator, method, url, headers, body, timeout_ms, .{
+        .policy = policy,
+        .client_cert = client_cert,
+    });
+}
+
+/// Everything the one non-streaming HTTP chokepoint needs beyond the request
+/// itself. A struct with defaults rather than three more positional arguments,
+/// so adding the next cross-cutting decision does not touch every caller --
+/// and so a caller that says nothing gets the conservative value of each.
+pub const TransportOptions = struct {
+    policy: egress.Policy = .{},
+    client_cert: ClientCert = .present,
+    /// What `timeout_ms` means. `.bounded` (the default) is the contract every
+    /// caller but a provider completion wants; see `TransferProfile`.
+    profile: TransferProfile = .bounded,
+};
+
+/// `std.process.run`, optionally with the child's pid registered for
+/// cancellation.
+///
+/// Same shape as the std helper (spawn, drain both pipes concurrently through
+/// one `MultiReader` so neither can deadlock on a full pipe, wait, hand over
+/// the two owned slices), plus `trackChildPid` / `clearChildPid` so
+/// `killActiveChild` can reach this curl. The streaming transport has always
+/// spawned its own child for exactly this reason; the non-streaming one could
+/// not, because `std.process.run` never exposes the pid.
+///
+/// `track` is false for everything but a model generation, and deliberately:
+/// `active_child_pid` holds ONE pid, so registering every short utility
+/// request (an audit POST, a JWKS fetch, an MCP round-trip) would let one of
+/// them overwrite -- and then, on return, zero -- the pid of the model request
+/// an ESC is meant to interrupt. Only a request that can legitimately run for
+/// minutes needs to be interruptible, and only those claim the slot.
+fn runCurlCancelable(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    output_limit: usize,
+    track: bool,
+) !std.process.RunResult {
+    var child = try std.process.spawn(rt.io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    // Idempotent and a no-op once `wait` has returned, so it is safe under the
+    // success path as well as on an early error.
+    defer child.kill(rt.io);
+
+    if (track) trackChildPid(child);
+    defer if (track) clearChildPid();
+
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(allocator, rt.io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+
+    const stdout_reader = multi_reader.reader(0);
+    const stderr_reader = multi_reader.reader(1);
+
+    while (multi_reader.fill(64, .none)) |_| {
+        if (stdout_reader.buffered().len > output_limit) return error.StreamTooLong;
+        if (stderr_reader.buffered().len > output_limit) return error.StreamTooLong;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+
+    try multi_reader.checkAnyError();
+
+    const term = try child.wait(rt.io);
+
+    const stdout_slice = try multi_reader.toOwnedSlice(0);
+    errdefer allocator.free(stdout_slice);
+    const stderr_slice = try multi_reader.toOwnedSlice(1);
+
+    return .{ .stdout = stdout_slice, .stderr = stderr_slice, .term = term };
+}
+
+pub fn callHttpWithHeadersAndOptions(
+    allocator: std.mem.Allocator,
+    method: HttpMethod,
+    url: []const u8,
+    headers: []const []const u8,
+    body: ?[]const u8,
+    timeout_ms: u32,
+    options: TransportOptions,
+) !HttpResult {
+    const policy = options.policy;
+    const client_cert = options.client_cert;
     // Route through the central egress chokepoint before we write
     // any temp files or spawn curl. Refuses plaintext http:// to
     // non-loopback hosts (which would leak Authorization headers
@@ -1036,15 +1232,19 @@ pub fn callHttpWithHeadersAndPolicy(
     // A unique marker appended by curl's --write-out so we can parse status code.
     const status_marker = http_status_marker;
 
-    // Idle budget + absolute ceiling, never a single total-transfer cap. See
-    // `transferBudget`: `timeout_ms` comes from `provider_timeout_ms`, which
+    // On `.generation`: idle budget + absolute ceiling, never a single
+    // total-transfer cap. `timeout_ms` is then `provider_timeout_ms`, which
     // means "how long may this connection be silent", and a non-streaming
     // request is silent for the whole generation. Handing that number to
     // `--max-time` alone killed every model turn that took longer than the
     // knob and re-sent the entire request, which is how a 36s reference turn
     // became a 109s zcode turn.
+    //
+    // On `.bounded` (the default, and every non-provider caller of this
+    // function): the two coincide and the caller's timeout is the wall-clock
+    // bound it asked for. See `TransferProfile`.
     var budget: TransferBudgetStrings = .{};
-    budget.init(timeout_ms);
+    budget.init(timeout_ms, options.profile);
 
     // Write the request body and per-request curl config to private tempfiles.
     // This keeps secrets (API keys in Authorization headers, prompt content,
@@ -1074,16 +1274,17 @@ pub fn callHttpWithHeadersAndPolicy(
         budget.ceiling,
     );
 
-    // Non-streaming path: one-shot std.process.run with a generous cap.
-    // The streaming variant (callHttpStreaming below) is where chunked
-    // delivery and mid-flight cancel matter; this path collects the
-    // full response before returning.
+    // Non-streaming path: collect the whole response, but through a child this
+    // process can kill when the request is a model generation. It used to be a
+    // one-shot `std.process.run`, justified by "this path collects the full
+    // response before returning" -- true, and irrelevant: nothing bounds how
+    // long that takes except the budget above, and on `.generation` that is up
+    // to six hours. An untracked child is one `killActiveChild` (ESC / Ctrl-C /
+    // a submit-interrupt) cannot reach, so the cancel appeared to do nothing
+    // until curl finished on its own. A `.bounded` request stays untracked on
+    // purpose; see `runCurlCancelable`.
     const max_output = 16 * 1024 * 1024;
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &argv_storage,
-        .stdout_limit = .limited(max_output),
-        .stderr_limit = .limited(max_output),
-    }) catch |err| switch (err) {
+    const result = runCurlCancelable(allocator, &argv_storage, max_output, options.profile == .generation) catch |err| switch (err) {
         error.FileNotFound => return error.HttpTransport,
         else => return error.HttpTransport,
     };
@@ -1252,8 +1453,13 @@ pub fn callHttpStreamingWithPolicy(
     // which is what the operator means by "timeout" here. Shared with the
     // non-streaming path: see `transferBudget` for the arithmetic and the
     // overflow guard on a hostile `provider_timeout_ms`.
+    //
+    // `.generation` unconditionally: this transport exists only to carry a
+    // provider completion back token by token. Every caller is a provider
+    // adapter's `stream` / `streamLive`, which is why the profile is not a
+    // parameter here the way it is on the non-streaming chokepoint.
     var budget: TransferBudgetStrings = .{};
-    budget.init(timeout_ms);
+    budget.init(timeout_ms, .generation);
 
     // Use curl for streaming since std.http.Client.fetch() buffers everything.
     // The tools/http.zig module already uses curl as a pattern.
@@ -1805,6 +2011,67 @@ pub fn shouldRetryApiError(err: anyerror, headers: []const HeaderPair) bool {
 }
 
 const circuit_breaker_mod = @import("circuit_breaker.zig");
+
+/// Gate a STREAMING request on the provider's circuit breaker.
+///
+/// Every adapter's `send` opens with this check; no adapter's `streamLive`
+/// did, because streaming was an interactive-only path and the breaker was
+/// written for the retry loop that lives in `send`. Once a headless run
+/// streams too, that gap is the difference between one failed request and a
+/// run that keeps hammering an endpoint already known to be dead -- and the
+/// breaker never records a thing, so it can neither open nor recover.
+///
+/// Paired with `recordStreamOutcome`. Two calls rather than one wrapper
+/// because the gate has to run BEFORE the request is built; a helper handed an
+/// already-evaluated result would have spent it.
+pub fn allowStreamRequest(cb: *circuit_breaker_mod.CircuitBreaker) error{CircuitBreakerOpen}!void {
+    if (!cb.allowRequest()) return error.CircuitBreakerOpen;
+}
+
+/// Record a streaming request's outcome on the breaker and pass the result
+/// through unchanged. See `allowStreamRequest`.
+pub fn recordStreamOutcome(
+    cb: *circuit_breaker_mod.CircuitBreaker,
+    result: anyerror![]const u8,
+) anyerror![]const u8 {
+    const body = result catch |err| {
+        cb.recordFailure();
+        return err;
+    };
+    cb.recordSuccess();
+    return body;
+}
+
+test "a streaming request opens, and closes, the provider's circuit breaker" {
+    var cb = circuit_breaker_mod.CircuitBreaker.init(2, 30);
+
+    // Two transport failures on the streaming path must open the breaker --
+    // before this helper existed, streamLive recorded nothing at all, so a
+    // headless run could hammer a dead endpoint for the whole session.
+    try allowStreamRequest(&cb);
+    try std.testing.expectError(
+        error.HttpTransport,
+        recordStreamOutcome(&cb, @as(anyerror![]const u8, error.HttpTransport)),
+    );
+    try allowStreamRequest(&cb);
+    try std.testing.expectError(
+        error.HttpTransport,
+        recordStreamOutcome(&cb, @as(anyerror![]const u8, error.HttpTransport)),
+    );
+    try std.testing.expectError(error.CircuitBreakerOpen, allowStreamRequest(&cb));
+
+    // And once the cooldown has passed, successful streams close it again --
+    // the body passing through untouched, since this wraps the transport's
+    // own return value.
+    cb.last_failure_ts = 0;
+    var probes: usize = 0;
+    while (probes < 2) : (probes += 1) {
+        try allowStreamRequest(&cb);
+        const body = try recordStreamOutcome(&cb, @as(anyerror![]const u8, "frames"));
+        try std.testing.expectEqualStrings("frames", body);
+    }
+    try std.testing.expectEqual(circuit_breaker_mod.CircuitBreaker.State.closed, cb.state);
+}
 
 /// Resilient HTTP call with circuit breaker and exponential backoff.
 /// Use this instead of manual retry loops in provider adapters.
@@ -2398,6 +2665,34 @@ pub fn callHttpJsonWithPolicy(
     return callHttpWithPolicy(allocator, .POST, url, headers, body, timeout_ms, policy);
 }
 
+/// `callHttpJson` for a provider adapter POSTing a completion request: the one
+/// kind of caller whose `timeout_ms` is an IDLE budget rather than a cap on
+/// the whole transfer. Every adapter's non-streaming `send` uses this; nothing
+/// else may. See `TransferProfile`.
+pub fn callHttpJsonForGeneration(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    body: []const u8,
+    timeout_ms: u32,
+) ![]u8 {
+    return callHttpJsonForGenerationWithPolicy(allocator, url, headers, body, timeout_ms, .{});
+}
+
+pub fn callHttpJsonForGenerationWithPolicy(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    body: []const u8,
+    timeout_ms: u32,
+    policy: egress.Policy,
+) ![]u8 {
+    return callHttpBodyOnly(allocator, .POST, url, headers, body, timeout_ms, .{
+        .policy = policy,
+        .profile = .generation,
+    });
+}
+
 pub fn callHttpJsonStream(
     allocator: std.mem.Allocator,
     url: []const u8,
@@ -2416,7 +2711,9 @@ pub fn callHttpJsonStreamWithPolicy(
     timeout_ms: u32,
     policy: egress.Policy,
 ) ![]u8 {
-    const raw = try callHttpJsonWithPolicy(allocator, url, headers, body, timeout_ms, policy);
+    // `.generation`, like the live streaming transport: this is a provider
+    // completion collected in one go, so `timeout_ms` is an idle budget.
+    const raw = try callHttpJsonForGenerationWithPolicy(allocator, url, headers, body, timeout_ms, policy);
     defer allocator.free(raw);
 
     // Stash the frames for the same reason callHttpStreamingWithPolicy does:

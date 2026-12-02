@@ -169,7 +169,11 @@ test "transport: a slow but producing peer outlives the old total-transfer cap (
     defer alloc.free(url);
 
     const started_ms = clock.nowMillis();
-    const result = try common.callHttpWithHeaders(alloc, .POST, url, &.{}, "{\"m\":1}", idle_budget_ms);
+    // The `.generation` entry point, because that is what a provider
+    // adapter's non-streaming `send` uses and this is its budget under test.
+    // The default (`.bounded`) one deliberately still caps the whole
+    // transfer -- see the test below.
+    const result = try common.callHttpWithHeadersForGeneration(alloc, .POST, url, &.{}, "{\"m\":1}", idle_budget_ms);
     defer result.deinit(alloc);
     const elapsed_ms = clock.nowMillis() - started_ms;
 
@@ -189,7 +193,7 @@ test "transport: a peer that goes quiet times out on the idle budget (non-stream
     defer alloc.free(url);
 
     const started_ms = clock.nowMillis();
-    const result = common.callHttpWithHeaders(alloc, .POST, url, &.{}, "{\"m\":1}", idle_budget_ms);
+    const result = common.callHttpWithHeadersForGeneration(alloc, .POST, url, &.{}, "{\"m\":1}", idle_budget_ms);
     const elapsed_ms = clock.nowMillis() - started_ms;
 
     // A named transport error, not a hang and not a bare HttpTransport: both
@@ -200,6 +204,49 @@ test "transport: a peer that goes quiet times out on the idle budget (non-stream
     // ceiling -- or the server hanging up -- ended the call instead.
     try testing.expect(elapsed_ms < quiet_peer_ceiling_ms);
     try testing.expect(elapsed_ms < stand_in.hold_ms);
+}
+
+test "transport: a non-generation caller keeps its timeout as a total cap" {
+    // The other half of the split, and the regression it has to not cause.
+    // `callHttpWithHeaders` and friends are the chokepoint for every caller
+    // that is NOT carrying a model completion: the best-effort audit POST (2s),
+    // the startup control-plane GETs and the JWKS fetch (5s), an HTTP hook
+    // blocking a tool call with the user's own `timeout:`. Those numbers are
+    // the wall time the caller is prepared to block for, and a peer that
+    // trickles one byte a second must not be able to hold them past it. When
+    // the generous ceiling was applied to every caller alike, this exact
+    // request succeeded after seconds instead of being abandoned at the
+    // one-second mark.
+    const alloc = testing.allocator;
+
+    var stand_in: TransferStandIn = .{
+        .mode = .trickle,
+        .body = "{\"ok\":true}",
+        .slice_bytes = 4,
+        .copies = 6,
+        .gap_ms = 250,
+    };
+    try stand_in.start();
+    defer stand_in.stop();
+
+    // The peer must outlast the caller's budget several times over, or a
+    // total cap and a generous ceiling would be indistinguishable here.
+    try testing.expect(stand_in.trickleMillis() > idle_budget_ms * 3);
+
+    const url = try stand_in.url(alloc, "/v1/audit");
+    defer alloc.free(url);
+
+    const started_ms = clock.nowMillis();
+    const result = common.callHttpWithHeaders(alloc, .POST, url, &.{}, "{\"m\":1}", idle_budget_ms);
+    const elapsed_ms = clock.nowMillis() - started_ms;
+    if (result) |ok| {
+        ok.deinit(alloc);
+        return error.TotalCapNotEnforced;
+    } else |err| try testing.expectEqual(error.ConnectionTimeout, err);
+
+    // Abandoned on the caller's own budget, not after the whole trickle (and
+    // nowhere near the half-hour ceiling the generation profile grants).
+    try testing.expect(elapsed_ms < stand_in.trickleMillis());
 }
 
 test "transport: a slow but producing peer outlives the old cap (streaming, anthropic-shaped)" {

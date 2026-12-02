@@ -1359,6 +1359,31 @@ fn callWithAdapterOnce(
     const raw_stream = common.lastStreamRaw();
     const frames = if (raw_stream.len > 0) raw_stream else stream_text;
 
+    // An HTTP 200 carrying an error envelope instead of a completion. Some
+    // openai-compatible endpoints (kimi/moonshot is the known one) answer an
+    // overloaded upstream engine with
+    //   {"error":{"message":"The engine is currently overloaded, ..."}}
+    // and a 200 status, so nothing in the transport or the status mapping can
+    // see it. Every adapter's `send` classifies the body for exactly this
+    // reason; `streamLive` has no such step, and the body is not SSE at all,
+    // so the whole envelope came back as the assistant's reply -- appended to
+    // history and printed as the answer. That was invisible while streaming
+    // was interactive-only; it is now the default shape of every turn.
+    //
+    // Raised as ServerOverloaded so this turn lands in `callWithAdapter`'s
+    // transient-error arm, which is the layer that owns retry and backoff on
+    // the streaming shape (`send`'s own loop is not under it). Only the
+    // `.retryable` class is intercepted: a terminal envelope (bad key, unknown
+    // model) is left to surface as text exactly as it does from `send`.
+    if (common.classifyErrorBody(allocator, frames) == .retryable) {
+        std.log.warn(
+            "{s}: streamed a retryable error envelope under HTTP 200; treating the turn as an overload rather than an answer",
+            .{adapter.name},
+        );
+        allocator.free(stream_text);
+        return error.ServerOverloaded;
+    }
+
     // Detect truncation from TWO signals so auto-continue kicks in:
     //   1. An explicit `"finish_reason":"length"` in the raw SSE body
     //      (some providers emit it, most don't)
@@ -3355,6 +3380,58 @@ test "provider-3: a stalled stream does not dispatch the tool calls it carried" 
     // then reaches the truncation-continuation branch and asks the model to
     // finish the turn, which is where the tool call comes back from.
     try testing.expectEqualStrings("", response.tool_calls_json);
+}
+
+test "callWithAdapterOnce: a streamed HTTP-200 error envelope is not an answer" {
+    // Regression: `send` classifies the body for exactly this case (see
+    // providers/openai.zig's retry on `classifyErrorBody`), and `streamLive`
+    // has no such step. While streaming was interactive-only this gap was
+    // invisible; now that every turn streams, an overloaded kimi/moonshot
+    // engine's 200 response was handed back as the assistant's reply and
+    // written to history.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = true;
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+
+    var fake = StreamingTestAdapter{
+        .sse = "{\"error\":{\"message\":\"The engine is currently overloaded, please try again later\"}}",
+    };
+    var adapter = fake.make();
+
+    const result = callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
+    // ServerOverloaded, so `callWithAdapter` -- the only retry layer under the
+    // streaming shape -- rides it out instead of the user reading the envelope.
+    try testing.expectError(error.ServerOverloaded, result);
+}
+
+test "callWithAdapterOnce: a streamed TERMINAL error envelope still surfaces as text" {
+    // The other side of the line above: a permanent failure must not be
+    // retried, and `send` does not convert one either -- it extracts and
+    // returns it. Keeping the two branches in step is the point; only the
+    // retryable class is intercepted.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = true;
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+
+    var fake = StreamingTestAdapter{
+        .sse = "{\"error\":{\"message\":\"invalid api key\",\"code\":\"invalid_api_key\"}}",
+    };
+    var adapter = fake.make();
+
+    const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+        alloc.free(response.tool_calls_json);
+        response.freeReasoning(alloc);
+    }
+    try testing.expect(std.mem.indexOf(u8, response.raw, "invalid api key") != null);
 }
 
 test "callWithAdapterOnce: a non-streaming turn ignores a stale stream stash" {
