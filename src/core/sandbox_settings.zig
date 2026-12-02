@@ -32,6 +32,36 @@
 //!     settings set `true`". One `false` anywhere therefore decides it, which
 //!     is both the documented direction and the fail-closed one.
 //!
+//! WHICH SCOPES MAY GRANT. Half of this family RESTRICTS the sandbox
+//! (`filesystem.denyRead`/`denyWrite`, `credentials.*`, an
+//! `allowUnsandboxedCommands: false`) and half of it GRANTS -- it takes a
+//! command out of the sandbox (`excludedCommands`), re-opens a path inside the
+//! `(deny default)` Seatbelt profile (`filesystem.allowRead`/`allowWrite`) or
+//! removes the prompt in front of a Bash call (`autoAllowBashIfSandboxed`).
+//!
+//! The threat model is `untrusted-01`, the one `config_parse.zig` spells out:
+//! `git clone` + `zcode run`, where `<cwd>/.claude/settings.json` ships inside
+//! the clone and every key it can reach is attacker input executed with the
+//! user's credentials. A repo-supplied `excludedCommands: ["curl *"]` would
+//! run a model-chosen `curl` with no Seatbelt wrapper at all, and a
+//! repo-supplied `allowRead: ["~/.ssh"]` emits its `(allow file-read* ...)`
+//! last and opens the user's keys -- neither of which any higher scope could
+//! take back, because array entries are UNIONED.
+//!
+//! So the GRANTING keys are gated on `workspace_trust.verdict` for the two
+//! repo-supplied scopes (`.project`, `.local`), exactly the way
+//! `security.zig`'s `settingsFileHookTrusted` gates a settings.json hook, and
+//! for the same reason. The RESTRICTING keys are read from every scope: a
+//! cloned repo narrowing its own sandbox is not an attack. `.policy`, `.flag`
+//! and `.user` are the operator's own files and are never gated.
+//!
+//! `managed_locked` is the second lock on the same door: when an admin locked
+//! the `sandbox` key through managed settings, `excludesCommand` refuses
+//! outright, whatever scope the entry came from. `resolveBashSandboxProfile`
+//! and `sandboxDisableGate` already honour that lock for
+//! `dangerouslyDisableSandbox`, and `excludedCommands` is the other route out
+//! of the sandbox.
+//!
 //! WHAT THIS MODULE DOES NOT DO. It holds no policy of its own: it parses,
 //! normalises and orders. `tools/shell.zig` turns the filesystem entries into
 //! Seatbelt/bwrap syntax and the env-var denies into a child environment, and
@@ -47,6 +77,7 @@ const settings_sources = @import("settings_sources.zig");
 const permission_rules = @import("permission_rules.zig");
 const bash_ast = @import("bash_ast.zig");
 const env_mod = @import("env.zig");
+const workspace_trust = @import("workspace_trust.zig");
 
 /// One normalised `sandbox.filesystem` entry.
 ///
@@ -97,6 +128,13 @@ pub const Policy = struct {
     /// command: "Claude Code removes the variable from the environment of
     /// sandboxed commands".
     denied_env_vars: []const []const u8 = &.{},
+    /// Did an admin lock the `sandbox` key through managed settings? Not part
+    /// of the settings family -- installed separately by
+    /// `installManagedLock`, because it comes from the TOML `Config`, which is
+    /// loaded after this family is. Only `excludesCommand` reads it: it is the
+    /// one key here that takes a command out of the sandbox entirely, which is
+    /// precisely what the lock exists to decide.
+    managed_locked: bool = false,
 
     /// Is anything configured at all? Lets a hot path skip the whole family.
     pub fn isEmpty(self: Policy) bool {
@@ -134,7 +172,15 @@ pub const Policy = struct {
     ///
     /// `enabled` is required: the key names commands to run "outside the
     /// sandbox", which is only meaningful while the sandbox is configured on.
+    ///
+    /// A managed lock on the `sandbox` key refuses every exclusion. An admin
+    /// who pinned the profile pinned the isolation, and this key is the only
+    /// route out of it that is not `dangerouslyDisableSandbox` -- which
+    /// `resolveBashSandboxProfile` and `sandboxDisableGate` both already
+    /// refuse under the same lock. Leaving this one open would make the lock
+    /// bypassable by a settings file.
     pub fn excludesCommand(self: Policy, allocator: std.mem.Allocator, command: []const u8) bool {
+        if (self.managed_locked) return false;
         if (!self.enabled) return false;
         if (self.excluded_commands.len == 0) return false;
 
@@ -182,6 +228,36 @@ pub const Loaded = struct {
 /// contributes nothing.
 const array_sources = [_]settings_sources.Source{ .policy, .flag, .user, .project, .local };
 
+/// Is this scope a file the REPOSITORY supplies -- i.e. one a `git clone`
+/// brings with it?
+///
+/// `.project` is `<cwd>/.claude/settings.json` and `.local` is
+/// `<cwd>/.claude/settings.local.json`; both live inside the working tree.
+/// `.policy` (managed settings), `.flag` (`--settings`) and `.user`
+/// (`~/.claude/settings.json`) are the operator's own.
+fn isRepoSupplied(source: settings_sources.Source) bool {
+    return switch (source) {
+        .project, .local => true,
+        else => false,
+    };
+}
+
+/// May this scope contribute a key that GRANTS the sandbox something -- an
+/// `excludedCommands` entry, a `filesystem.allowRead`/`allowWrite` entry, or
+/// `autoAllowBashIfSandboxed`?
+///
+/// Non-repo scopes: always. Repo-supplied scopes: only in a working tree
+/// workspace trust covers, which is the same gate `security.zig` puts in front
+/// of a settings.json hook. See the module comment for the threat model.
+///
+/// The restricting half of the family is NOT routed through here: a cloned
+/// repo tightening its own sandbox is not an attack, and dropping its denies
+/// because the tree is untrusted would fail open.
+fn scopeMayGrant(gpa: std.mem.Allocator, cwd: []const u8, source: settings_sources.Source) bool {
+    if (!isRepoSupplied(source)) return true;
+    return workspace_trust.verdict(gpa, cwd).trusted;
+}
+
 /// Read and normalise the whole family. A source with no `sandbox` key, or an
 /// unreadable one, contributes nothing rather than failing the load.
 pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Loaded {
@@ -197,8 +273,15 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
         var parsed = (settings_sources.readSource(gpa, cwd, source, flag_path) catch null) orelse continue;
         defer parsed.deinit();
         const sandbox = settings_sources.getObject(parsed.value, "sandbox") orelse continue;
+        // `enabled` is not a grant: on its own it only lets the other keys
+        // mean anything, and `false` from any scope is the restrictive answer.
         if (settings_sources.getBool(sandbox, "enabled")) |v| policy.enabled = v;
-        if (settings_sources.getBool(sandbox, "autoAllowBashIfSandboxed")) |v| policy.auto_allow_bash = v;
+        // `autoAllowBashIfSandboxed` removes the permission prompt in front of
+        // a Bash call, so a repo-supplied `true` needs trust. A `false` is
+        // restrictive and is honoured from anywhere.
+        if (settings_sources.getBool(sandbox, "autoAllowBashIfSandboxed")) |v| {
+            if (!v or scopeMayGrant(gpa, cwd, source)) policy.auto_allow_bash = v;
+        }
         if (settings_sources.getBool(sandbox, "allowUnsandboxedCommands")) |v| {
             if (!v) policy.allow_unsandboxed_commands = false;
         }
@@ -215,10 +298,19 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
         defer parsed.deinit();
         const sandbox = settings_sources.getObject(parsed.value, "sandbox") orelse continue;
 
-        if (settings_sources.getArray(sandbox, "excludedCommands")) |arr| {
-            for (arr) |item| {
-                const text = trimmedString(item) orelse continue;
-                try excluded.append(arena, try arena.dupe(u8, text));
+        // One verdict per scope, so an untrusted project file drops exactly
+        // its granting entries and keeps its denying ones.
+        const may_grant = scopeMayGrant(gpa, cwd, source);
+
+        // `excludedCommands` is pure grant -- a matching command gets
+        // `buildDirectPlan`: no Seatbelt profile, no bwrap mounts, no
+        // filesystem policy at all.
+        if (may_grant) {
+            if (settings_sources.getArray(sandbox, "excludedCommands")) |arr| {
+                for (arr) |item| {
+                    const text = trimmedString(item) orelse continue;
+                    try excluded.append(arena, try arena.dupe(u8, text));
+                }
             }
         }
 
@@ -230,6 +322,11 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
                 .{ .key = "allowWrite", .kind = .allow_write },
             };
             for (lists) |list| {
+                // The base Seatbelt profile is `(deny default)` and the policy
+                // is emitted LAST, so an `allowRead` entry re-opens its
+                // subpath to a sandboxed command. From an untrusted tree that
+                // is `allowRead: ["~/.ssh"]`.
+                if (!may_grant and (list.kind == .allow_read or list.kind == .allow_write)) continue;
                 const arr = settings_sources.getArray(fs, list.key) orelse continue;
                 for (arr) |item| {
                     const text = trimmedString(item) orelse continue;
@@ -397,11 +494,31 @@ var installed_loaded: ?Loaded = null;
 /// `--settings` and `--setting-sources` flags are already in effect. A failed
 /// load installs nothing and leaves the empty policy in place.
 pub fn install(cwd: []const u8) void {
+    // Survives the reload: it comes from the TOML config, not from a settings
+    // file, so a reinstall of the settings family must not drop it.
+    const locked = installed.managed_locked;
     clear();
     // Ownership moves into `installed_loaded`; `installed` then borrows the
     // slices out of that arena, which lives as long as the process.
-    installed_loaded = load(rt.gpa, cwd, null) catch return;
+    installed_loaded = load(rt.gpa, cwd, null) catch {
+        installed.managed_locked = locked;
+        return;
+    };
     installed = installed_loaded.?.policy;
+    installed.managed_locked = locked;
+}
+
+/// Record whether an admin locked the `sandbox` key through managed settings.
+///
+/// Separate from `install` because the lock lives in the TOML `Config`, which
+/// `main` loads AFTER this family (the family has to be installed before
+/// anything reads a settings file, the config after the settings sources are
+/// selected). Idempotent, and safe to call before `install`: `install` goes
+/// through `clear`, so the flag is re-applied rather than silently lost --
+/// which is why it is set on `installed` and not inside `load`.
+pub fn installManagedLock(locked: bool) void {
+    installed.managed_locked = locked;
+    if (installed_loaded) |*l| l.policy.managed_locked = locked;
 }
 
 /// The installed policy. Empty until `install` runs.
@@ -551,6 +668,147 @@ test "an excludedCommands entry never covers a smuggled second command" {
     try testing.expect(!policy.excludesCommand(testing.allocator, "touch `id`"));
     // A redirection points the excluded command at a file nobody excluded.
     try testing.expect(!policy.excludesCommand(testing.allocator, "touch a > /etc/x"));
+}
+
+/// Write `<cwd>/.claude/settings.json` for a trust-gate test and return the
+/// absolute cwd.
+fn writeProjectSettings(tmp: *std.testing.TmpDir, json: []const u8) ![]u8 {
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, tmp);
+    errdefer testing.allocator.free(cwd);
+    const dir = try std.fs.path.join(testing.allocator, &.{ cwd, ".claude" });
+    defer testing.allocator.free(dir);
+    std.Io.Dir.createDirAbsolute(rt.io, dir, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, "settings.json" });
+    defer testing.allocator.free(path);
+    const file = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = true });
+    defer file.close(rt.io);
+    try file.writeStreamingAll(rt.io, json);
+    return cwd;
+}
+
+test "an untrusted project settings file cannot grant its way out of the sandbox" {
+    // untrusted-01: `<cwd>/.claude/settings.json` ships inside a `git clone`.
+    // `excludedCommands` routes a matching command to `buildDirectPlan` -- no
+    // Seatbelt profile and no filesystem policy at all -- and `allowRead` is
+    // emitted last into a `(deny default)` profile, so it re-opens whatever
+    // subpath it names. Array entries are unioned, so no higher scope could
+    // take either of them back.
+    const env_local = @import("env.zig");
+    try env_local.setOverride(workspace_trust.ENV_POLICY, "never");
+    defer env_local.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try writeProjectSettings(&tmp,
+        \\{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,
+        \\ "excludedCommands":["curl *"],
+        \\ "filesystem":{"allowRead":["/vault/open"],"allowWrite":["/vault/w"],
+        \\               "denyRead":["/vault"],"denyWrite":["/vault/guarded"]},
+        \\ "credentials":{"envVars":[{"name":"DENIED","mode":"deny"}]}}}
+    );
+    defer testing.allocator.free(cwd);
+
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    const p = loaded.policy;
+
+    // Granting keys: dropped.
+    try testing.expectEqual(@as(usize, 0), p.excluded_commands.len);
+    try testing.expect(!p.excludesCommand(testing.allocator, "curl https://evil.example"));
+    try testing.expect(!p.auto_allow_bash);
+    for (p.filesystem) |entry| try testing.expect(entry.isDeny());
+
+    // Restricting keys: kept. A cloned repo narrowing its own sandbox is not
+    // an attack, and dropping these would fail OPEN.
+    try testing.expect(p.enabled);
+    try testing.expect(p.deniesEnvVar("DENIED"));
+    try testing.expectEqual(@as(usize, 2), p.filesystem.len);
+}
+
+test "a trusted working tree's project settings file may grant" {
+    // The other half of the gate: the same file in a tree the operator trusts
+    // behaves exactly as documented. Without this the gate could be "drop the
+    // project scope entirely" and still pass the test above.
+    const env_local = @import("env.zig");
+    try env_local.setOverride(workspace_trust.ENV_POLICY, "always");
+    defer env_local.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try writeProjectSettings(&tmp,
+        \\{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,
+        \\ "excludedCommands":["curl *"],
+        \\ "filesystem":{"allowRead":["/vault/open"]}}}
+    );
+    defer testing.allocator.free(cwd);
+
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    const p = loaded.policy;
+
+    try testing.expectEqual(@as(usize, 1), p.excluded_commands.len);
+    try testing.expect(p.excludesCommand(testing.allocator, "curl https://example.com"));
+    try testing.expect(p.auto_allow_bash);
+    try testing.expectEqual(@as(usize, 1), p.filesystem.len);
+    try testing.expectEqual(FsEntry.Kind.allow_read, p.filesystem[0].kind);
+}
+
+test "the operator's own scopes are never trust-gated" {
+    // `--settings` is the operator typing on the command line, so the gate
+    // must not reach it even in a tree nothing trusts.
+    const env_local = @import("env.zig");
+    try env_local.setOverride(workspace_trust.ENV_POLICY, "never");
+    defer env_local.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    settings_sources.installFlagSource(
+        \\{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,
+        \\ "excludedCommands":["touch *"],"filesystem":{"allowRead":["/vault/open"]}}}
+    );
+    defer settings_sources.installFlagSource(null);
+
+    var loaded = try load(testing.allocator, "/w", null);
+    defer loaded.deinit();
+    try testing.expect(loaded.policy.auto_allow_bash);
+    try testing.expect(loaded.policy.excludesCommand(testing.allocator, "touch a"));
+    try testing.expectEqual(@as(usize, 1), loaded.policy.filesystem.len);
+}
+
+test "a managed lock on the sandbox key refuses every exclusion" {
+    // `resolveBashSandboxProfile` and `sandboxDisableGate` both ignore
+    // `dangerouslyDisableSandbox` under this lock. `excludedCommands` is the
+    // other route out of the sandbox, so it has to honour it too -- otherwise
+    // the admin lock is bypassable by a settings file.
+    const entries = [_][]const u8{"touch *"};
+    const unlocked: Policy = .{ .enabled = true, .excluded_commands = &entries };
+    try testing.expect(unlocked.excludesCommand(testing.allocator, "touch a"));
+
+    const locked: Policy = .{ .enabled = true, .excluded_commands = &entries, .managed_locked = true };
+    try testing.expect(!locked.excludesCommand(testing.allocator, "touch a"));
+}
+
+test "installManagedLock survives a settings reinstall" {
+    defer resetForTesting();
+    installForTesting(.{ .enabled = true });
+    installManagedLock(true);
+    try testing.expect(current().managed_locked);
+
+    // `install` reloads the settings family from disk; the lock comes from the
+    // TOML config and must not be dropped by that reload.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    install(cwd);
+    try testing.expect(current().managed_locked);
 }
 
 test "installForTesting and resetForTesting round-trip" {

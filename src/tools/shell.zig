@@ -1764,13 +1764,20 @@ fn buildMacosSeatbeltPlan(
     errdefer if (env_map) |*map| map.deinit();
 
     // Only the WRITABLE scratch dir is profile-conditional. The env map is
-    // built for every enforced profile, read-only included: it is what strips
-    // the provider keys, cloud credentials and CI tokens from the child, and
-    // skipping it meant the child inherited the full parent environment.
+    // built for every enforced profile, read-only included: skipping it meant
+    // the child inherited the full parent environment, provider keys and all.
+    // WHICH map it is does depend on the profile -- `sandboxEnvIsAllowlisted`
+    // gives the two hardened ones the allowlist and no credential at all --
+    // but every enforced profile gets one.
     if (kind.wantsScratchDir() and !std.mem.eql(u8, sandbox_profile, "read-only")) {
         temp_dir = try createScopedTempDir(allocator);
     }
-    env_map = try buildSandboxedEnvMap(allocator, temp_dir, sandboxHonoursScrubException(sandbox_profile));
+    env_map = try buildSandboxedEnvMap(
+        allocator,
+        temp_dir,
+        sandboxHonoursScrubException(sandbox_profile),
+        sandboxEnvIsAllowlisted(sandbox_profile),
+    );
 
     const policy = sandbox_settings.current();
     const profile_text = try buildMacosProfile(allocator, cwd, resolved_cwd, sandbox_profile, temp_dir, policy);
@@ -1808,13 +1815,20 @@ fn buildLinuxBwrapPlan(
     errdefer if (env_map) |*map| map.deinit();
 
     // Only the WRITABLE scratch dir is profile-conditional. The env map is
-    // built for every enforced profile, read-only included: it is what strips
-    // the provider keys, cloud credentials and CI tokens from the child, and
-    // skipping it meant the child inherited the full parent environment.
+    // built for every enforced profile, read-only included: skipping it meant
+    // the child inherited the full parent environment, provider keys and all.
+    // WHICH map it is does depend on the profile -- `sandboxEnvIsAllowlisted`
+    // gives the two hardened ones the allowlist and no credential at all --
+    // but every enforced profile gets one.
     if (kind.wantsScratchDir() and !std.mem.eql(u8, sandbox_profile, "read-only")) {
         temp_dir = try createScopedTempDir(allocator);
     }
-    env_map = try buildSandboxedEnvMap(allocator, temp_dir, sandboxHonoursScrubException(sandbox_profile));
+    env_map = try buildSandboxedEnvMap(
+        allocator,
+        temp_dir,
+        sandboxHonoursScrubException(sandbox_profile),
+        sandboxEnvIsAllowlisted(sandbox_profile),
+    );
 
     var argv = std.array_list.Managed([]const u8).init(allocator);
     defer {
@@ -2365,15 +2379,28 @@ fn sbplQuote(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 /// here -- see `sandboxHonoursScrubException` for which profile gets it and
 /// why. It adds the documented `GITHUB_TOKEN` exception and nothing else.
 ///
-/// -------------------------------------------------------------------------
-/// SCRUB-AND-DENY, not an allowlist, and the reasoning is the whole of this
-/// comment because it is the one place a credential can reach a sandboxed
-/// child.
+/// `allowlist_only` is decided by `sandboxEnvIsAllowlisted`: true for the two
+/// HARDENED profiles, which keep the old posture of an 18-name allowlist and
+/// therefore no credential at all.
 ///
-/// This used to copy 18 named variables and nothing else. That looked like
-/// the strictest possible posture, and in one narrow sense it was, but it also
-/// meant NO operator- or session-supplied variable reached a Bash child at
-/// all -- so the two documented controls that exist precisely to decide which
+/// -------------------------------------------------------------------------
+/// TWO POSTURES, AND WHICH PROFILE GETS WHICH. This is the one place a
+/// credential can reach a sandboxed child, so the reasoning is the whole of
+/// this comment.
+///
+/// `read-only` and `no-network` -- ALLOWLIST. `copyAllowlistedParentEnv`
+/// copies 18 named variables plus the locale split-outs, and nothing else
+/// reaches the child. These are the profiles an operator selects to hand an
+/// untrusted command the narrowest environment zcode can build, so "no
+/// credential at all, whatever any setting says" is the posture they are
+/// chosen FOR. An earlier pass of this lane replaced the allowlist for every
+/// profile, which silently gave both of them the developer's whole shell;
+/// that is the regression this split exists to undo.
+///
+/// `workspace-write` -- PARENT ENVIRONMENT MINUS FOUR LAYERS. The allowlist
+/// cannot be the posture of the DEFAULT profile, because under it NO
+/// operator- or session-supplied variable reached a Bash child at all -- so
+/// the two documented controls that exist precisely to decide which
 /// credentials a sandboxed command may see had nothing to decide:
 /// `sandbox.credentials.envVars` ("Claude Code removes the variable from the
 /// environment of sandboxed commands", with "no built-in credential deny
@@ -2385,43 +2412,82 @@ fn sbplQuote(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 /// for the same reason `buildScrubbedParentEnvMap`'s comment gives about the
 /// unsandboxed path.
 ///
-/// So the child inherits the parent environment, and three things are taken
-/// out of it, narrowest justification first:
+/// So under that one profile the child inherits the parent environment, and
+/// four things are taken out of it, narrowest justification first:
 ///
 ///   1. `sandbox_env_floor_prefixes` / `sandbox_env_floor_names`: zcode's own
 ///      control surface and model-provider credentials, plus the dynamic
-///      loader overrides. ALWAYS, with no setting to turn it off. These are
-///      not "the user's secrets that a command might want" -- they are the
-///      keys that authenticate zcode itself and the variables that would let a
-///      parent shell inject a library into the child, and the previous
-///      allowlist already withheld every one of them. Keeping them out is
-///      therefore not a new restriction; it is the part of the old posture
-///      that had a reason of its own.
-///   2. the credential heuristic, when the operator asked for it with
-///      `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` -- the same predicate, the same
-///      documented `GITHUB_TOKEN` exception, and the same gating the
-///      unsandboxed path already used, so the variable means one thing
-///      everywhere.
-///   3. every name `sandbox.credentials.envVars` withholds, which is the
-///      documented way to protect a variable the heuristic would never guess
-///      (`DATABASE_URL`, `REDIS_URL`, `SENTRY_DSN`).
+///      loader overrides. ALWAYS, with no setting and no exception that can
+///      reach them. These are not "the user's secrets that a command might
+///      want" -- they are the keys that authenticate zcode itself and the
+///      variables that would let a parent shell inject a library into the
+///      child.
+///   2. `sandbox_named_credential_floor`: NAMED, well-known third-party
+///      credential variables -- the GitHub/npm/PyPI tokens, the AWS and cloud
+///      keys, the database and error-reporting URLs. Also always on. This
+///      layer is what keeps the default posture a real one: the documented
+///      "no built-in credential deny list" sentence describes a product that
+///      is willing to hand a model-chosen command the developer's whole
+///      shell, and `workspace-write` permits network, so under that sentence
+///      alone a single command could read AND exfiltrate every credential on
+///      the box. Failing closed on an enumerated list of names that are
+///      credentials by definition costs no toolchain and no proxy, which is
+///      the whole objection to the allowlist. The ONE documented exception
+///      lands here and nowhere else: `GITHUB_TOKEN` survives when
+///      `sandboxHonoursScrubException` granted it, which is `workspace-write`
+///      plus the operator setting `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`.
+///   3. the broad credential HEURISTIC (`envKeyLooksSensitive`: any name
+///      containing `TOKEN`, `SECRET`, `AUTH`, ...), when the operator asked
+///      for it with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` -- the same predicate
+///      and the same gating the unsandboxed path uses, so the variable means
+///      one thing everywhere. Opt-in rather than always-on because it is a
+///      GUESS from the shape of a name: it catches `BENCH_KEPT_TOKEN` and
+///      `FOO_AUTH_MODE` as readily as a real secret, and an always-on guess
+///      would leave `sandbox.credentials.envVars` with nothing observable to
+///      remove, which is the hole layer 2 is enumerated to avoid.
+///   4. every name `sandbox.credentials.envVars` withholds, which is the
+///      documented way to protect a variable neither list knows about.
+///      Applied LAST, under both postures, so a name the operator listed is
+///      gone whatever else decided about it.
 fn buildSandboxedEnvMap(
     allocator: std.mem.Allocator,
     temp_dir: ?[]const u8,
     scrub_exception: bool,
+    allowlist_only: bool,
 ) !std.process.Environ.Map {
-    var env_map = try env_mod.parentEnvMap(allocator);
+    var env_map = if (allowlist_only) blk: {
+        // The hardened profiles. `Environ.Map.init` + allowlist, so the child
+        // gets PATH/HOME/LANG and nothing that carries a credential. The
+        // scrub pass over the result is belt-and-braces (no allowlisted name
+        // matches the heuristic today) and runs with the exception OFF, which
+        // is what stops `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` from being the
+        // thing that puts a token into `read-only`.
+        var map = std.process.Environ.Map.init(allocator);
+        errdefer map.deinit();
+        try copyAllowlistedParentEnv(&map);
+        scrubSecretEnvVars(&map, false);
+        break :blk map;
+    } else blk: {
+        var map = try env_mod.parentEnvMap(allocator);
+        errdefer map.deinit();
+
+        // (1) the floor: zcode's own credentials and the loader overrides.
+        removeEnvFloorNames(&map);
+
+        // (2) the named third-party credential floor, with the one documented
+        // exception applied on top of it rather than as a hole in it.
+        removeNamedCredentialEnvVars(&map, scrub_exception);
+
+        // (3) the documented heuristic scrub, only when the operator asked
+        // for it. `scrubSecretEnvVars` applies the `GITHUB_TOKEN` exception
+        // itself, so the name survives exactly when
+        // `sandboxHonoursScrubException` said it may.
+        if (subprocessEnvScrubEnabled()) scrubSecretEnvVars(&map, scrub_exception);
+        break :blk map;
+    };
     errdefer env_map.deinit();
 
-    // (1) the floor: zcode's own credentials and the loader overrides.
-    removeEnvFloorNames(&env_map);
-
-    // (2) the documented heuristic scrub, only when the operator asked for it.
-    // `scrubSecretEnvVars` applies the `GITHUB_TOKEN` exception itself, so the
-    // name survives exactly when `sandboxHonoursScrubException` said it may.
-    if (subprocessEnvScrubEnabled()) scrubSecretEnvVars(&env_map, scrub_exception);
-
-    // (3) the operator's own deny list.
+    // (4) the operator's own deny list, under either posture.
     removeDeniedCredentialEnvVars(&env_map);
 
     const dir = temp_dir orelse return env_map;
@@ -2457,9 +2523,9 @@ fn buildSandboxedEnvMap(
 ///     confidentiality one, so no "the user wants their toolchain" argument
 ///     reaches it.
 ///
-/// Every one of these was already withheld by the 18-name allowlist this
-/// replaced, so the floor is the part of that posture with its own reason --
-/// not a new restriction.
+/// Every one of these was already withheld by the 18-name allowlist that
+/// `workspace-write` no longer uses, so the floor is the part of that posture
+/// with its own reason -- not a new restriction.
 const sandbox_env_floor_prefixes = [_][]const u8{ "ZCODE_", "LD_", "DYLD_", "PYTHONPATH" };
 
 /// The model-provider credentials zcode itself authenticates with
@@ -2490,6 +2556,145 @@ fn sandboxEnvFloorBlocks(name: []const u8) bool {
 /// Remove every floor name from an already-built child environment.
 fn removeEnvFloorNames(env_map: *std.process.Environ.Map) void {
     removeMatching(env_map, sandboxEnvFloorBlocks);
+}
+
+/// Well-known THIRD-PARTY credential variables a sandboxed child never
+/// inherits either, unless the one documented exception spares the name.
+///
+/// Why an enumerated list and not the heuristic. `workspace-write` is the
+/// default profile and it permits network, so a command the MODEL chose can
+/// both read and exfiltrate anything in its environment. The documented "there
+/// is no built-in credential deny list" sentence therefore cannot be the whole
+/// default posture for zcode: it would mean `git clone` + one model-chosen
+/// `curl` walks off with the developer's GitHub token, npm token, AWS keys and
+/// `DATABASE_URL`. These names are credentials by definition -- there is no
+/// build, test, proxy or version-manager story that needs them, which is the
+/// entire objection to the 18-name allowlist and does not apply here.
+///
+/// Why not just run `envKeyLooksSensitive` unconditionally, which would cover
+/// all of these and more: that predicate is a GUESS from the shape of a name
+/// (`TOKEN`/`SECRET`/`AUTH` anywhere in it). Always-on it would also remove
+/// every unrelated `*_TOKEN` and `*_AUTH_*` name an operator set deliberately,
+/// and -- the reason it matters here -- it would leave
+/// `sandbox.credentials.envVars` with nothing observable to remove, because
+/// every name an operator is likely to deny is a name the guess already took.
+/// So the guess stays opt-in behind `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` and the
+/// names that need no guess are listed.
+///
+/// Exact names, never prefixes, so `AWS_REGION`, `AWS_PROFILE`,
+/// `GITHUB_REPOSITORY` and `NPM_CONFIG_REGISTRY` still reach a command that
+/// needs them.
+const sandbox_named_credential_floor = [_][]const u8{
+    // Source forges and package registries.
+    "GITHUB_TOKEN",                   "GITHUB_PAT",
+    "GH_TOKEN",                       "GH_ENTERPRISE_TOKEN",
+    "GITLAB_TOKEN",                   "CI_JOB_TOKEN",
+    "NPM_TOKEN",                      "NODE_AUTH_TOKEN",
+    "PYPI_TOKEN",                     "TWINE_PASSWORD",
+    "CARGO_REGISTRY_TOKEN",           "HF_TOKEN",
+    // Cloud providers.
+    "AWS_ACCESS_KEY_ID",              "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",              "AWS_SECURITY_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS", "GCLOUD_ACCESS_TOKEN",
+    "AZURE_CLIENT_SECRET",            "CLOUDFLARE_API_TOKEN",
+    "VAULT_TOKEN",
+    // Datastores and services. The names the old allowlist comment called out
+    // as the ones "no prefix/substring heuristic knows".
+                       "DATABASE_URL",
+    "DATABASE_URI",                   "REDIS_URL",
+    "MONGODB_URI",                    "MONGO_URL",
+    "PGPASSWORD",                     "POSTGRES_PASSWORD",
+    "MYSQL_PWD",                      "SENTRY_DSN",
+    "SENTRY_AUTH_TOKEN",              "DOCKER_PASSWORD",
+    "STRIPE_SECRET_KEY",              "SLACK_TOKEN",
+    "SLACK_BOT_TOKEN",                "OPENROUTER_KEY",
+    // A forwarded ssh-agent socket is not a string credential but it is use of
+    // the user's private keys, and every enforced profile withheld it before
+    // this seam existed. `envKeyLooksSensitive` also takes it, on `AUTH`.
+    "SSH_AUTH_SOCK",
+};
+
+/// True when the named third-party credential floor withholds `name`.
+///
+/// `scrub_exception` is the ONE documented hole, and it is a hole in this
+/// layer alone: `GITHUB_TOKEN` is "left in place so that `gh` and scripts that
+/// call the GitHub API keep working", and `sandboxHonoursScrubException`
+/// decides which profile may pass `true` at all (`workspace-write`, and only
+/// when the operator set `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`). With the
+/// variable unset the exception is never granted, so zcode's default stays the
+/// stricter posture: no token reaches the child.
+fn sandboxNamedCredentialBlocks(name: []const u8, scrub_exception: bool) bool {
+    if (keptBySubprocessEnvScrub(name, scrub_exception)) return false;
+    for (sandbox_named_credential_floor) |blocked| {
+        if (std.mem.eql(u8, name, blocked)) return true;
+    }
+    return false;
+}
+
+fn removeNamedCredentialEnvVars(env_map: *std.process.Environ.Map, scrub_exception: bool) void {
+    var victims = std.array_list.Managed([]const u8).init(env_map.allocator);
+    defer victims.deinit();
+    var it = env_map.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (sandboxNamedCredentialBlocks(key, scrub_exception)) victims.append(key) catch continue;
+    }
+    for (victims.items) |key| _ = env_map.swapRemove(key);
+}
+
+/// Parent-environment names a child under one of the two HARDENED profiles
+/// (`read-only`, `no-network`) may inherit -- and the only ones it does.
+///
+/// Everything a `cc`/`git`/`npm`/`pytest` invocation needs to find its tools
+/// and render output correctly, and nothing that carries credentials. `HOME`
+/// is here for the `read-only` profile, which has no scratch directory to
+/// redirect it into; `no-network` overwrites it.
+const sandbox_env_allowlist = [_][]const u8{
+    "PATH",     "HOME",    "SHELL",     "USER",
+    "LOGNAME",  "TERM",    "TERMINFO",  "LANG",
+    "LANGUAGE", "TZ",      "COLORTERM", "NO_COLOR",
+    "CLICOLOR", "PWD",     "SHLVL",     "HOSTNAME",
+    "LINES",    "COLUMNS",
+    // Locale split-outs (LC_ALL, LC_CTYPE, ...) are matched by prefix below.
+};
+
+/// True when `name` is allowlisted for a hardened profile's child: an exact
+/// match in `sandbox_env_allowlist` or an `LC_` locale variable.
+///
+/// A pure function of the name, with no exception parameter, so no environment
+/// variable and no setting can widen what a hardened profile hands its child.
+fn sandboxEnvAllowed(name: []const u8) bool {
+    if (name.len > 3 and std.mem.startsWith(u8, name, "LC_")) return true;
+    for (sandbox_env_allowlist) |allowed| {
+        if (std.mem.eql(u8, name, allowed)) return true;
+    }
+    return false;
+}
+
+/// Copy the allowlisted subset of the parent environment into `env_map`.
+fn copyAllowlistedParentEnv(env_map: *std.process.Environ.Map) !void {
+    var parent = try env_mod.parentEnvMap(env_map.allocator);
+    defer parent.deinit();
+    var it = parent.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!sandboxEnvAllowed(key)) continue;
+        try env_map.put(key, entry.value_ptr.*);
+    }
+}
+
+/// Which of the two child-environment postures this enforced profile gets.
+///
+/// `read-only` and `no-network` are the HARDENED profiles -- an operator picks
+/// one to run something they do not trust -- so they keep the allowlist and
+/// receive no credential at all. `workspace-write` is the default working
+/// profile the documented `sandbox.credentials.*` and
+/// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` sentences are about, and it is the only
+/// profile where a variable the operator set can reach the child. See
+/// `buildSandboxedEnvMap` for the four layers that still come off it.
+fn sandboxEnvIsAllowlisted(sandbox_profile: []const u8) bool {
+    return std.mem.eql(u8, sandbox_profile, "read-only") or
+        std.mem.eql(u8, sandbox_profile, "no-network");
 }
 
 /// Remove every name `sandbox.credentials.envVars` withholds.
@@ -2538,12 +2743,14 @@ fn removeMatching(env_map: *std.process.Environ.Map, comptime predicate: fn ([]c
 /// `envKeyLooksSensitive` catching fewer names would let every unrelated
 /// `*_TOKEN` through as collateral.
 ///
-/// One consumer: `envScrubRemoves`, the scrub predicate, on both the
-/// sandboxed and the unsandboxed path. `sandboxHonoursScrubException` decides
-/// which sandbox profile may pass `scrub_exception = true` at all, which is
-/// what stops the exception from quietly widening `read-only` and
-/// `no-network`, and `sandbox_env_floor_names` is checked separately so no
-/// exception can reach the floor.
+/// Two consumers: `envScrubRemoves`, the broad scrub predicate, on both the
+/// sandboxed and the unsandboxed path; and `sandboxNamedCredentialBlocks`, the
+/// always-on named-credential floor, which is the layer that would otherwise
+/// withhold `GITHUB_TOKEN` even with the scrub on.
+/// `sandboxHonoursScrubException` decides which sandbox profile may pass
+/// `scrub_exception = true` at all, which is what stops the exception from
+/// quietly widening `read-only` and `no-network`, and `sandbox_env_floor_names`
+/// is checked separately so no exception can reach the hard floor.
 const subprocess_env_scrub_keep = [_][]const u8{"GITHUB_TOKEN"};
 
 /// True when `name` is the documented scrub exception. Callers pass
@@ -2577,9 +2784,9 @@ fn keptBySubprocessEnvScrub(name: []const u8, scrub_exception: bool) bool {
 ///     buys that profile nothing and only adds a credential to a child whose
 ///     one remaining capability is writing files.
 ///   * `read-only` is the profile whose whole purpose is handing an untrusted
-///     command the narrowest environment zcode can build. Under that profile
-///     the scrub keeps nothing back, so the GitHub token goes with every other
-///     credential-looking name.
+///     command the narrowest environment zcode can build. It takes the
+///     ALLOWLIST posture (`sandboxEnvIsAllowlisted`), so it got NO credential
+///     before this seam existed and it gets none now.
 ///
 /// So the flag can relax the default working profile to exactly what the
 /// documentation describes, and cannot touch the two hardened ones.
@@ -2618,10 +2825,10 @@ fn envScrubRemoves(name: []const u8, scrub_exception: bool) bool {
 /// corporate proxy stops working), VIRTUAL_ENV, NVM_DIR, CARGO_HOME, GOPATH,
 /// JAVA_HOME, GPG_TTY and every XDG_*/GIT_* name an operator has set.
 ///
-/// An allowlist is the right posture where the isolation justifies it -- an
-/// enforced sandbox profile, whose child is untrusted by construction and
-/// whose comment in `buildSandboxedEnvMap` explains why minus-denylist fails
-/// open there. For a command that is otherwise running unconfined with the
+/// An allowlist is the right posture where the isolation justifies it -- one
+/// of the two HARDENED sandbox profiles, whose child is untrusted by
+/// construction and which `buildSandboxedEnvMap` still builds that way. For a
+/// command that is otherwise running unconfined with the
 /// user's full filesystem and network, the allowlist buys nothing an attacker
 /// could not get anyway, and costs the operator a working toolchain.
 ///
@@ -4393,7 +4600,7 @@ test "buildSandboxedEnvMap inherits the parent env and holds the floor" {
     const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(dir);
 
-    var env_map = try buildSandboxedEnvMap(testing.allocator, dir, false);
+    var env_map = try buildSandboxedEnvMap(testing.allocator, dir, false, false);
     defer env_map.deinit();
 
     // Inherited: the sandboxed shell needs a real PATH to find any binary.
@@ -4406,12 +4613,17 @@ test "buildSandboxedEnvMap inherits the parent env and holds the floor" {
 
 test "the sandboxed child inherits an operator variable the deny list does not name" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    // The documented posture: "there is no built-in credential deny list, so
-    // only the files and variables you list are restricted". This is what
-    // makes `sandbox.credentials.envVars` and
+    // The documented posture for the DEFAULT profile: "there is no built-in
+    // credential deny list, so only the files and variables you list are
+    // restricted". This is what makes `sandbox.credentials.envVars` and
     // `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` controls with something to control --
-    // the 18-name allowlist this replaced removed both names below, so
-    // neither setting could be observed at all.
+    // under the 18-name allowlist both names below were removed, so neither
+    // setting could be observed at all.
+    //
+    // Neither name is on `sandbox_named_credential_floor`, which is the point:
+    // that floor is an enumerated list of names that ARE credentials, not a
+    // guess at the shape of one, so a variable the operator set deliberately
+    // still reaches the child and the deny list still has work to do.
     _ = setenv("ZBENCH_PASSTHROUGH_TOKEN", "kept-2f84", 1);
     defer _ = unsetenv("ZBENCH_PASSTHROUGH_TOKEN");
     _ = setenv("ZBENCH_DENIED_TOKEN", "denied-5c19", 1);
@@ -4426,15 +4638,100 @@ test "the sandboxed child inherits an operator variable the deny list does not n
     const dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(dir);
 
-    // Both shapes: with a scratch dir (workspace-write / no-network) and
-    // without one (read-only).
+    // Both shapes of the default profile's map: with a scratch dir, and
+    // without one (which is what `read-only` would pass).
     for ([_]?[]const u8{ dir, null }) |maybe_dir| {
-        var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir, false);
+        var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir, false, false);
         defer env_map.deinit();
 
         try testing.expectEqualStrings("kept-2f84", env_map.get("ZBENCH_PASSTHROUGH_TOKEN").?);
         try testing.expect(env_map.get("ZBENCH_DENIED_TOKEN") == null);
     }
+
+    // The hardened posture does NOT inherit it, and the deny list still bites
+    // there: an operator who picked `read-only` gets the allowlist, so neither
+    // name is in the child at all.
+    {
+        var env_map = try buildSandboxedEnvMap(testing.allocator, null, false, true);
+        defer env_map.deinit();
+        try testing.expect(env_map.get("ZBENCH_PASSTHROUGH_TOKEN") == null);
+        try testing.expect(env_map.get("ZBENCH_DENIED_TOKEN") == null);
+        try testing.expect(env_map.get("PATH") != null);
+    }
+}
+
+test "the named credential floor withholds third-party credentials by default" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The invariant the parent-env change must not cost: a Bash command the
+    // MODEL chose, under the DEFAULT profile, with no setting configured and
+    // `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` unset, never sees the developer's
+    // forge, registry, cloud or database credentials. `workspace-write`
+    // permits network, so a leak here is also an exfiltration.
+    const planted = [_][2][:0]const u8{
+        .{ "GITHUB_TOKEN", "gh-bench" },
+        .{ "GH_TOKEN", "gh-cli-bench" },
+        .{ "NPM_TOKEN", "npm-bench" },
+        .{ "AWS_ACCESS_KEY_ID", "AKIABENCH" },
+        .{ "AWS_SECRET_ACCESS_KEY", "aws-secret-bench" },
+        .{ "AWS_SESSION_TOKEN", "aws-session-bench" },
+        .{ "DATABASE_URL", "postgres://bench" },
+        .{ "SENTRY_DSN", "https://bench@sentry.invalid/1" },
+        .{ "SSH_AUTH_SOCK", "/bench/agent.sock" },
+    };
+    for (planted) |pair| _ = setenv(pair[0].ptr, pair[1].ptr, 1);
+    defer for (planted) |pair| {
+        _ = unsetenv(pair[0].ptr);
+    };
+
+    // The toolchain names next to them must survive -- that is the whole
+    // reason the floor is enumerated instead of being a prefix sweep.
+    _ = setenv("AWS_REGION", "us-west-2", 1);
+    defer _ = unsetenv("AWS_REGION");
+    _ = setenv("HTTPS_PROXY", "http://proxy.bench:3128", 1);
+    defer _ = unsetenv("HTTPS_PROXY");
+
+    {
+        var env_map = try buildSandboxedEnvMap(testing.allocator, null, false, false);
+        defer env_map.deinit();
+        for (planted) |pair| try testing.expect(env_map.get(pair[0]) == null);
+        try testing.expectEqualStrings("us-west-2", env_map.get("AWS_REGION").?);
+        try testing.expectEqualStrings("http://proxy.bench:3128", env_map.get("HTTPS_PROXY").?);
+        try testing.expect(env_map.get("PATH") != null);
+    }
+
+    // And the two hardened profiles get no credential at all, by a mechanism
+    // (the allowlist) that no setting can widen.
+    {
+        var env_map = try buildSandboxedEnvMap(testing.allocator, null, false, true);
+        defer env_map.deinit();
+        for (planted) |pair| try testing.expect(env_map.get(pair[0]) == null);
+        try testing.expect(env_map.get("AWS_REGION") == null);
+        try testing.expect(env_map.get("HTTPS_PROXY") == null);
+        try testing.expect(env_map.get("PATH") != null);
+    }
+
+    // The documented exception is the ONE hole, and it is a hole in this layer
+    // only -- granted by `sandboxHonoursScrubException`, i.e. the default
+    // profile plus the operator setting the variable.
+    try testing.expect(sandboxNamedCredentialBlocks("GITHUB_TOKEN", false));
+    try testing.expect(!sandboxNamedCredentialBlocks("GITHUB_TOKEN", true));
+    // Every other name stays blocked even with the exception granted.
+    try testing.expect(sandboxNamedCredentialBlocks("GH_TOKEN", true));
+    try testing.expect(sandboxNamedCredentialBlocks("AWS_SECRET_ACCESS_KEY", true));
+    try testing.expect(sandboxNamedCredentialBlocks("DATABASE_URL", true));
+    // Not credentials: never blocked by this layer.
+    try testing.expect(!sandboxNamedCredentialBlocks("AWS_REGION", false));
+    try testing.expect(!sandboxNamedCredentialBlocks("GITHUB_REPOSITORY", false));
+    try testing.expect(!sandboxNamedCredentialBlocks("NPM_CONFIG_REGISTRY", false));
+    try testing.expect(!sandboxNamedCredentialBlocks("PATH", false));
+}
+
+test "only the hardened profiles take the allowlist posture" {
+    try testing.expect(sandboxEnvIsAllowlisted("read-only"));
+    try testing.expect(sandboxEnvIsAllowlisted("no-network"));
+    try testing.expect(!sandboxEnvIsAllowlisted("workspace-write"));
+    // Not an enforced profile at all: never reaches `buildSandboxedEnvMap`.
+    try testing.expect(!sandboxEnvIsAllowlisted("danger-full-access"));
 }
 
 test "the always-on env floor withholds zcode's own keys and the loader overrides" {
@@ -4449,13 +4746,18 @@ test "the always-on env floor withholds zcode's own keys and the loader override
     try testing.expect(sandboxEnvFloorBlocks("DYLD_INSERT_LIBRARIES"));
     try testing.expect(sandboxEnvFloorBlocks("PYTHONPATH"));
 
-    // Deliberately NOT on the floor: the toolchain names a command needs, and
-    // the names the two documented settings are there to decide about.
+    // Deliberately NOT on THIS floor: the toolchain names a command needs.
     try testing.expect(!sandboxEnvFloorBlocks("PATH"));
     try testing.expect(!sandboxEnvFloorBlocks("HOME"));
     try testing.expect(!sandboxEnvFloorBlocks("HTTPS_PROXY"));
+    // Third-party credentials are withheld by the SECOND floor
+    // (`sandboxNamedCredentialBlocks`), not this one, because that is the one
+    // layer the documented `GITHUB_TOKEN` exception may reach. They are still
+    // withheld by default -- see the named-credential-floor test.
     try testing.expect(!sandboxEnvFloorBlocks("GITHUB_TOKEN"));
     try testing.expect(!sandboxEnvFloorBlocks("DATABASE_URL"));
+    try testing.expect(sandboxNamedCredentialBlocks("GITHUB_TOKEN", false));
+    try testing.expect(sandboxNamedCredentialBlocks("DATABASE_URL", false));
     // Prefix-adjacent names must not be caught by a startsWith match on a
     // name that merely begins the same way.
     try testing.expect(!sandboxEnvFloorBlocks("OPENAI_BASE_URL"));
@@ -4465,11 +4767,12 @@ test "the always-on env floor withholds zcode's own keys and the loader override
 test "a floor name is withheld even from the read-only profile's env map" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // read-only has no writable scratch dir, hence the null, and it is the
-    // profile whose child must get the least.
+    // profile whose child must get the least: the allowlist posture, so the
+    // name is gone twice over.
     _ = setenv("ZCODE_SHELL_ENV_FAKE_TOKEN", "s3cret", 1);
     defer _ = unsetenv("ZCODE_SHELL_ENV_FAKE_TOKEN");
 
-    var env_map = try buildSandboxedEnvMap(testing.allocator, null, false);
+    var env_map = try buildSandboxedEnvMap(testing.allocator, null, false, true);
     defer env_map.deinit();
 
     try testing.expect(env_map.get("ZCODE_SHELL_ENV_FAKE_TOKEN") == null);
@@ -5042,7 +5345,7 @@ test "the scrub exception reaches the default profile only, never a hardened one
     defer testing.allocator.free(dir);
 
     for ([_]?[]const u8{ dir, null }) |maybe_dir| {
-        var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir, false);
+        var env_map = try buildSandboxedEnvMap(testing.allocator, maybe_dir, false, true);
         defer env_map.deinit();
         try testing.expect(env_map.get("GITHUB_TOKEN") == null);
         try testing.expect(env_map.get("GH_TOKEN") == null);
@@ -5051,7 +5354,7 @@ test "the scrub exception reaches the default profile only, never a hardened one
 
     // The exception, where it does apply: the one documented name, and the
     // undocumented second spelling still does not ride along.
-    var allowed = try buildSandboxedEnvMap(testing.allocator, dir, true);
+    var allowed = try buildSandboxedEnvMap(testing.allocator, dir, true, false);
     defer allowed.deinit();
     try testing.expectEqualStrings("gh-bench", allowed.get("GITHUB_TOKEN").?);
     try testing.expect(allowed.get("GH_TOKEN") == null);
@@ -5159,35 +5462,50 @@ test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB keeps the GitHub token but removes the re
     _ = setenv("GITHUB_TOKEN", "gh-bench", 1);
     defer _ = unsetenv("GITHUB_TOKEN");
 
-    // With the variable OFF, the documented default applies: "there is no
-    // built-in credential deny list, so only the files and variables you list
-    // are restricted". So a credential-looking name the operator did not list
-    // reaches the sandboxed child -- which is what makes both this variable
-    // and `sandbox.credentials.envVars` controls with something to control.
-    // The ALWAYS-ON floor is the exception, and `ANTHROPIC_API_KEY` is on it:
-    // handing a command the model chose the key that authenticates zcode
-    // itself needs no setting to be wrong.
+    // With the variable OFF, all three are still gone from a sandboxed child.
+    // The documented sentence -- "there is no built-in credential deny list,
+    // so only the files and variables you list are restricted" -- describes a
+    // posture zcode deliberately does not take for NAMED credentials: a
+    // `workspace-write` child has network, so leaving the forge and registry
+    // tokens in it means one model-chosen command can read them AND send them
+    // on. `ANTHROPIC_API_KEY` goes on the hard floor, the other two on
+    // `sandbox_named_credential_floor`. What the documented sentence does
+    // still get is every name that is NOT on either list -- see "the
+    // sandboxed child inherits an operator variable the deny list does not
+    // name", which is what keeps both settings observable.
     {
-        var env_map = try buildSandboxedEnvMap(testing.allocator, null, false);
-        defer env_map.deinit();
-        try testing.expect(env_map.get("ANTHROPIC_API_KEY") == null);
-        try testing.expectEqualStrings("npm-bench", env_map.get("NPM_TOKEN").?);
-        try testing.expectEqualStrings("gh-bench", env_map.get("GITHUB_TOKEN").?);
-        try testing.expect(env_map.get("PATH") != null);
-    }
-
-    // With the variable ON and the exception NOT granted -- which is every
-    // enforced profile but the default one, see `sandboxHonoursScrubException`
-    // -- all three go.
-    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
-    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
-    {
-        var env_map = try buildSandboxedEnvMap(testing.allocator, null, false);
+        var env_map = try buildSandboxedEnvMap(testing.allocator, null, false, false);
         defer env_map.deinit();
         try testing.expect(env_map.get("ANTHROPIC_API_KEY") == null);
         try testing.expect(env_map.get("NPM_TOKEN") == null);
         try testing.expect(env_map.get("GITHUB_TOKEN") == null);
         try testing.expect(env_map.get("PATH") != null);
+    }
+
+    // With the variable ON and the exception NOT granted -- which is every
+    // enforced profile but the default one, see `sandboxHonoursScrubException`
+    // -- all three go, and under a hardened profile the allowlist takes them
+    // whatever the variable says.
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+    for ([_]bool{ false, true }) |allowlist_only| {
+        var env_map = try buildSandboxedEnvMap(testing.allocator, null, false, allowlist_only);
+        defer env_map.deinit();
+        try testing.expect(env_map.get("ANTHROPIC_API_KEY") == null);
+        try testing.expect(env_map.get("NPM_TOKEN") == null);
+        try testing.expect(env_map.get("GITHUB_TOKEN") == null);
+        try testing.expect(env_map.get("PATH") != null);
+    }
+
+    // The exception, granted: the default profile plus the operator's
+    // variable, which is the only combination that puts a credential into a
+    // sandboxed child.
+    {
+        var env_map = try buildSandboxedEnvMap(testing.allocator, null, true, false);
+        defer env_map.deinit();
+        try testing.expect(env_map.get("ANTHROPIC_API_KEY") == null);
+        try testing.expect(env_map.get("NPM_TOKEN") == null);
+        try testing.expectEqualStrings("gh-bench", env_map.get("GITHUB_TOKEN").?);
     }
 
     // The documented table lives on the scrub path, which is what the variable

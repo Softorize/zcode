@@ -2390,21 +2390,25 @@ fn segmentedBashPermission(
             // ask RULE the documented sentence is about, so none may be
             // skipped. `onlyBareAskRulesCoverCommand` then holds the other
             // half of the sentence: a content-scoped rule keeps its prompt.
-            if (std.mem.eql(u8, verdict.reason, bash_segment_permission.REASON_PER_SEGMENT_ASK) and
+            const sandbox_auto_allows = std.mem.eql(u8, verdict.reason, bash_segment_permission.REASON_PER_SEGMENT_ASK) and
                 sandboxAutoAllowsBash(ctx, name, args) and
-                onlyBareAskRulesCoverCommand(ctx.allocator, rules, ctx.cwd, name, command))
-            {
-                return try runApprovedToolTrace(ctx, name, args, risk, .auto_approved, start, pre_hook_done, tool_use_id, null);
-            }
+                onlyBareAskRulesCoverCommand(ctx.allocator, rules, ctx.cwd, name, command);
+
             const message = try buildSegmentedAskMessage(ctx.allocator, name, args, risk, verdict.reason, verdict.suggestions);
             defer ctx.allocator.free(message);
 
+            // Fired BEFORE the auto-allow is honoured: the sandbox stands in
+            // for the interactive prompt, never for the operator's
+            // programmatic approver.
             var permreq = firePermissionRequestHook(ctx, name, args, message);
             defer if (permreq) |*r| r.deinit(ctx.allocator);
             switch (try permissionRequestVerdict(ctx, permreq, name, null, args)) {
                 .allow => |override| return try runApprovedToolTrace(ctx, name, args, risk, .user_approved, start, pre_hook_done, tool_use_id, override),
                 .deny => |reason| return try permissionRequestDenyTrace(ctx, name, args, risk, start, reason),
                 .proceed => {},
+            }
+            if (sandbox_auto_allows) {
+                return try runApprovedToolTrace(ctx, name, args, risk, .auto_approved, start, pre_hook_done, tool_use_id, null);
             }
 
             var stdin_prompt_token: u8 = 0;
@@ -2882,10 +2886,25 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // the path-safety and worktree floors, a PreToolUse hook's `deny`/`ask`,
     // `modeVetoesCall`, the `requiresUserInteraction` gate, the segmented-Bash
     // evaluator and `permissionRuleGate` -- so a deny rule, a content-scoped
-    // ask rule and a hook all still decide this call. What it skips is the
-    // generic tail alone: `PermissionRequest` (no decision is pending once the
-    // sandbox has approved) and the interactive prompt it would reach for.
+    // ask rule and a hook all still decide this call.
+    //
+    // `PermissionRequest` / `--permission-prompt-tool` STILL FIRES, exactly as
+    // it does in the answer-channel arm above and for the same reason: an
+    // operator wires up a programmatic approver precisely so an unattended run
+    // has one, and skipping it because the sandbox would have answered inverts
+    // its purpose. The sandbox boundary stands in for the INTERACTIVE prompt,
+    // which is the one thing this skips -- it is not a reason to take the
+    // external approver's ability to refuse a specific command away.
     if (sandboxAutoAllowsBash(ctx, effective_name, args)) {
+        var sbx_desc_buf: [4096]u8 = undefined;
+        const sbx_reason = buildApprovalDescription(ctx.allocator, &sbx_desc_buf, effective_name, args, risk);
+        var permreq = firePermissionRequestHook(ctx, effective_name, args, sbx_reason);
+        defer if (permreq) |*r| r.deinit(ctx.allocator);
+        switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
+            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
+            .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
+            .proceed => {},
+        }
         return runApprovedToolTrace(ctx, effective_name, args, risk, .auto_approved, start, &pre_hook, tool_use_id, null);
     }
 
@@ -3185,18 +3204,19 @@ fn permissionRuleGate(
             // `sandbox.autoAllowBashIfSandboxed`: "a bare `Bash` ask rule is
             // skipped for sandboxed commands". A rule with content
             // (`Bash(mkdir:*)`) is NOT bare, so it keeps its prompt -- which
-            // in an unattended run is a refusal. Placed inside the `.ask` arm
+            // in an unattended run is a refusal. Decided inside the `.ask` arm
             // on purpose: the `.deny` arm above has already returned, so a
             // deny rule can never reach this and the key cannot weaken one.
-            if (matched_rule.rule.args_contains.len == 0 and
-                sandboxAutoAllowsBash(ctx, effective_name, args))
-            {
-                return .{ .authorized = .{ .state = .auto_approved } };
-            }
+            const sandbox_auto_allows = matched_rule.rule.args_contains.len == 0 and
+                sandboxAutoAllowsBash(ctx, effective_name, args);
             {
                 const req_reason = try formatPermissionRuleReason(ctx.allocator, "permission rule requires approval", matched_rule);
                 defer ctx.allocator.free(req_reason);
 
+                // Fired BEFORE the auto-allow is honoured, not skipped by it:
+                // the sandbox stands in for the interactive prompt, not for
+                // the operator's programmatic approver, which exists precisely
+                // to decide calls in an unattended run.
                 var permreq = firePermissionRequestHook(ctx, effective_name, args, req_reason);
                 defer if (permreq) |*r| r.deinit(ctx.allocator);
                 switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
@@ -3210,6 +3230,9 @@ fn permissionRuleGate(
                     .deny => |reason| return .{ .refused = try permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason) },
                     .proceed => {},
                 }
+            }
+            if (sandbox_auto_allows) {
+                return .{ .authorized = .{ .state = .auto_approved } };
             }
             const approval = try promptForPermissionRule(ctx, matched_rule, effective_name, args, risk);
             if (approval.state == .session_approved) {
@@ -9576,6 +9599,108 @@ test "hooks-permissions-14: a PermissionRequest hook's deny refuses the call wit
     try testing.expect(std.mem.indexOf(u8, trace.output, "policy forbids this") != null);
     try testing.expectEqual(@as(usize, 0), approver.asked);
     try expectFileInCwd(alloc, cwd, "denied.txt", false);
+}
+
+test "a PermissionRequest hook can refuse a sandbox auto-allowed Bash call" {
+    // `sandbox.autoAllowBashIfSandboxed` skips the INTERACTIVE prompt, because
+    // the sandbox boundary stands in for it. It must not also skip
+    // `PermissionRequest` / `--permission-prompt-tool`: an operator wires that
+    // up precisely so an unattended run has a programmatic approver, and the
+    // approver may still want to refuse this particular command.
+    const alloc = testing.allocator;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    sandbox_settings.installForTesting(.{ .enabled = true, .auto_allow_bash = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"approver refused this command\"}}}",
+        .tool_args = "command=touch sandbox-auto.txt",
+        .sandbox = "workspace-write",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "approver refused this command") != null);
+    try expectFileInCwd(alloc, cwd, "sandbox-auto.txt", false);
+}
+
+test "a PermissionRequest hook can refuse a Bash call the sandbox skips a bare ask rule for" {
+    // The same seam one layer up: `permissionRuleGate`'s `.ask` arm, where a
+    // bare `Bash` ask rule is "skipped for sandboxed commands". Skipping the
+    // rule's PROMPT is the documented behaviour; skipping the operator's
+    // approver is not.
+    const alloc = testing.allocator;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    sandbox_settings.installForTesting(.{ .enabled = true, .auto_allow_bash = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addSettingsFileRuleString(.ask, .global, "Bash", "/w/.claude/settings.json", "user settings");
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"approver refused the ask\"}}}",
+        .tool_args = "command=touch sandbox-ask.txt",
+        .sandbox = "workspace-write",
+        .rules = &rules,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "approver refused the ask") != null);
+    try expectFileInCwd(alloc, cwd, "sandbox-ask.txt", false);
+}
+
+test "with no approver wired up the sandbox auto-allow still runs the call" {
+    // The counterweight: firing the event must not turn the auto-allow into a
+    // refusal in the unattended run the key exists for. No hook, nobody to
+    // prompt -- the call runs, recorded as the sandbox's own approval.
+    const alloc = testing.allocator;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    sandbox_settings.installForTesting(.{ .enabled = true, .auto_allow_bash = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .tool_args = "command=touch sandbox-ran.txt",
+        .sandbox = "workspace-write",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.executed);
+    try testing.expectEqual(types.ApprovalState.auto_approved, trace.approval_state);
+    try expectFileInCwd(alloc, cwd, "sandbox-ran.txt", true);
 }
 
 test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot defeat a deny rule" {
