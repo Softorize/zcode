@@ -84,7 +84,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 320 / 320 = 100%** (zcode 0.12.81, reference `claude` 2.1.333).
+**Current score: 342 / 344 = 99%** (zcode 0.12.82, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -242,6 +242,46 @@ directory, because `store.active_cwd` was set only on the `--resume` /
 `--continue` paths; and the structured-output budget counted retries on top of
 a first try rather than attempts, so every `--json-schema` run paid for one
 more round of tokens than was asked for. See the 0.12.81 section of
+`CHANGELOG.md`.
+
+A sixth completeness pass then added 24 more scenarios, all of which the
+reference passes and 10 of which failed on zcode, taking the suite to 344 and
+the score to 334/344. They cluster in five places:
+
+- **Hook events on the paths nothing watched.** `UserPromptExpansion` — the one
+  event that sees a command the *user* typed, which `PreToolUse` structurally
+  never does — had no call site at all, so neither its audit arm nor its
+  `decision: block` arm worked; `CwdChanged` never found a project hook after a
+  `cd`; and a hook's `additionalContext` was forwarded whole instead of being
+  capped at 10,000 characters.
+- **Skill frontmatter and settings meant to take capability away.**
+  `disallowed-tools` in a skill's frontmatter did not refuse the call, and a
+  `name-only` `skillOverrides` entry still shipped the skill's description.
+- **Unattended-run lockdown.** `permissions.denyInsteadOfPrompting` had no
+  reader, so the key an operator sets for a scheduled job left a
+  `--permission-prompt-tool` host in charge anyway.
+- **Fleet-wide environment arms of flags that already work.**
+  `CLAUDE_CODE_PLUGIN_DIRS` loaded no plugin and
+  `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` put no `ttl` on a subagent request.
+- **The concurrent subagent limit.** `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=1`
+  still let a second parallel `Agent` spawn through.
+
+Round 7 of the parity loop closed 8 of those 10 across six lanes, taking the
+score to **342/344 = 99%**. The ratchet went from 334 to 342 ids and nothing was
+removed. The two still open are the skill-frontmatter pair
+(`skill-disallowed-tools-refuses-the-call`,
+`skill-overrides-name-only-hides-the-description`), whose lane did not land in
+this round. Two findings outlived their lanes. The Linux shell sandbox mounted
+the read-only host root *over* its own fresh `/dev`, so every `>/dev/null`
+failed with `EACCES` and — because `.` is a POSIX special built-in whose failure
+aborts a non-interactive shell regardless of `|| true` — every `Bash` call on
+Linux died before running; that is why the Ubuntu leg of this job had been red
+while macOS was green, and it also means a mount-order contract now has an
+argv-order test that runs on every OS rather than skipping wherever `bwrap` is
+absent. And `--restricted`, documented as the evaluation-harness lockdown, was a
+tool filter: a project `.mcp.json` server was spawned under
+`--restricted --print`, and `bypassPermissions` was refused only at startup
+while four in-session routes still switched into it. See the 0.12.82 section of
 `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way

@@ -73,6 +73,7 @@
     "continue-short-flag-behaves-like-the-long-one",
     "continue-with-no-prior-session-starts-a-fresh-one",
     "custom-headers-forwarded",
+    "cwdchanged-hook-fires-when-a-bash-command-changes-the-directory",
     "dangerously-skip-permissions-flag-runs-bash",
     "debug-file-flag-writes-the-log-and-keeps-stdout-machine-readable",
     "debug-flag-keeps-stdout-machine-readable",
@@ -138,6 +139,7 @@
     "grep-respects-gitignore",
     "haiku-alias-resolves-to-pinned-model-env",
     "help-flag-exits-zero-without-an-api-call",
+    "hook-additional-context-over-the-cap-becomes-a-preview",
     "hook-command-receives-claude-project-dir",
     "hook-continue-false-stops-the-run",
     "hook-stdin-payload-fields",
@@ -162,6 +164,7 @@
     "malformed-permission-rule-skips-only-that-entry",
     "malformed-tool-input-error-result",
     "max-budget-usd-stops-the-run",
+    "max-concurrent-subagents-env-refuses-the-second-spawn",
     "max-output-tokens-env-sets-the-request-max-tokens",
     "max-retries-env-bounds-the-retry-count",
     "max-structured-output-retries-env-bounds-the-attempts",
@@ -306,6 +309,7 @@
     "stream-json-result-event-last",
     "stream-json-tool-events",
     "subagent-model-env-sets-the-subagent-model",
+    "subagent-prompt-cache-ttl-env-asks-for-the-one-hour-cache",
     "subagent-spawn-depth-one-refuses-nesting",
     "subagentstart-additional-context-reaches-the-subagent",
     "subagentstart-hook-fires-when-a-subagent-starts",
@@ -328,6 +332,8 @@
     "unknown-tool-name-error-result",
     "user-claude-md-loads",
     "user-rules-load",
+    "userpromptexpansion-block-stops-the-command-from-expanding",
+    "userpromptexpansion-hook-fires-for-a-slash-command",
     "userpromptsubmit-adds-context",
     "userpromptsubmit-exit2-blocks",
     "version-flag-exits-zero-without-an-api-call",
@@ -338,5 +344,5 @@
     "write-overwrites-whole-file",
     "write-unread-file-refused"
   ],
-  "updated_at": "2026-12-02T00:45:42Z"
+  "updated_at": "2026-12-02T03:55:26Z"
 }

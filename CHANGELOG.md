@@ -4,6 +4,344 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 7 (0.12.82)
+
+Round 7 of the parity loop, six lanes. A sixth completeness pass had taken the
+scripted suite to 344 scenarios and the score to 334/344; this round closes 8 of
+those 10 gaps, reaching **342/344 = 99%**. The ratchet in `bench/baseline.json`
+went from 334 to 342 ids and nothing was removed. The two still open are the
+skill-frontmatter pair, whose lane did not land in this round. Every item below
+is a zcode behaviour change unless its bullet names a benchmark, CI or
+documentation file.
+
+#### The hook engine: expansion, cwd and the output cap
+
+- `UserPromptExpansion` now actually fires. The event was declared, named and
+  listed among the plain-stdout-as-context events but had no call site anywhere,
+  so a directly typed `/command` expanded with nothing observing it and nothing
+  able to refuse it -- the one path `PreToolUse` structurally cannot cover, since
+  a command the user types never becomes a tool call. It fires at both expansion
+  seams (headless `--print` and the REPL's custom-command fallthrough for
+  `slash_command`; MCP server prompts for `mcp_prompt`), carries the documented
+  `expansion_type`/`command_name`/`command_args`/`prompt`, matches on the command
+  name, and honours `decision: "block"` and exit 2 by ending the turn before any
+  model request.
+- A `cd` no longer hides your project's own hooks. Hook dispatch resolves every
+  source from the context cwd, and project scope is the single non-walking
+  `{cwd}/.claude/settings.json`; `CwdChanged` was dispatched with that cwd set to
+  the directory just moved INTO, so the project's settings file was off the
+  lookup path and the hook configured in it was never found -- indistinguishable
+  from the event not existing. The settings-discovery root and the directory an
+  event reports are now separate, and the payload carries the moved-into
+  directory in both `cwd` and `new_cwd`.
+- A hook's `additionalContext`, `systemMessage`, `reason` and plain stdout are
+  capped at 10,000 characters, as documented. Over the limit the full text is
+  written to a file in the session directory and replaced by that path plus a
+  preview of up to the first 2,000 characters; `PreCompact` stdout takes the
+  documented carve-out and is cut at the cap with a marker instead, since it is
+  compaction instructions rather than context. Previously a 12,000-character
+  `additionalContext` was forwarded whole, so one runaway hook silently flooded
+  every request for the rest of the session.
+- Fixed: the hook-output spill file is written at `0o600` instead of the std
+  default `0o666 & ~umask` (`0o644` on umask-022 hosts), so verbatim hook
+  stdout/stderr -- the content most likely to carry tokens, env dumps or
+  conversation text -- is not world-readable in the session directory.
+- Fixed: the spill file is created with `.exclusive`, since permissions are only
+  applied on actual creation; reusing an existing path would inherit its wider
+  mode and follow it if it were a symlink.
+- test(hooks): regression test asserting the spill file's stat'ed mode has no
+  group/other bits and is exactly `0o600` (fails at `0o644` on the previous
+  code).
+
+#### Documented permission and plugin config with no reader
+
+- Added: `permissions.denyInsteadOfPrompting` is now read. The documented switch
+  for a session nobody is watching had zero readers in the tree -- the settings
+  loader read the other `permissions.*` keys and silently dropped this one -- so
+  an unattended run that also named a `--permission-prompt-tool` still asked that
+  tool and still trusted its answer. With the key on, anything that would have
+  waited on a prompt is refused and recorded in `permission_denials` instead: the
+  SDK `can_use_tool` host relay, `--permission-prompt-tool`, the local stdin
+  gate, the approval-rewrite channel, the `requiresUserInteraction` MCP gate and
+  `AskUserQuestion`. A `PermissionRequest` hook still fires first and can still
+  allow the call, which is the documented way to approve from code. The key is
+  honoured from the user, managed and `--settings` scopes only ("A repository
+  can't set it for you") and only in the `true` direction ("`false`: the same as
+  unset"), so it can make a call unreachable and never reachable.
+  `Config.noApprovalSurface` is the single predicate, shared with
+  `--permission-prompts none`, which the docs name as the single-run way to get
+  the same effect.
+- Added: neither headless transport now builds the permission host it is
+  documented not to ask. `--permission-prompt-tool`'s MCP-backed authorizer and
+  the stream-json `can_use_tool` relay are both skipped outright when the session
+  has no approval surface, so the round trip does not exist rather than merely
+  going unread.
+- Added: `CLAUDE_CODE_PLUGIN_DIRS` is now read -- the documented way for a
+  devcontainer or CI image to ship a plugin to every invocation without owning
+  the command line. It had no reader at all, so the plugin was never discovered
+  and its namespaced command resolved to nothing. Each path loads "the way a
+  `--plugin-dir` flag loads it": same trust, same session-scoped enablement, name
+  still taken from the plugin's manifest rather than its folder. The documented
+  path rules apply -- `:`-separated on Unix and `;` on Windows, absolute or
+  `~`-prefixed only, relative paths skipped -- and `--plugin-dir` entries still
+  come first, so a plugin named on the command line outranks one inherited from
+  the environment.
+- src/agent_runtime.zig: added private `AgentRuntime.noApprovalSurface()` reading
+  `self.cfg.noApprovalSurface()` -- the runtime's view of the same predicate
+  behind `--permission-prompts none` and `permissions.denyInsteadOfPrompting`.
+- src/agent_runtime.zig: `promptSkillPermission` now computes
+  `can_prompt = self.interactive and !self.noApprovalSurface()` and uses it for
+  the prompt ctx, the prompt callback and the `interactive` argument to
+  `approval_mod.evaluate`, so a no-approval-surface session returns
+  `skillBlockedTrace` instead of prompting.
+- src/agent_runtime.zig: new `SkillApprovalSpy` test helper (counts prompt calls,
+  always approves) and test "bench-r7: no-approval-surface denies a
+  model-invoked skill without ever asking the handler", driving the production
+  seam `tryExecuteSkillRun` with an `ask` rule on `Skill(needs-ok)`.
+- Benchmark: `bench/baseline.json` gains
+  `deny-instead-of-prompting-does-not-consult-the-permission-prompt-tool` and
+  `plugin-dirs-env-loads-the-plugin`.
+
+#### Subagent-scoped operator knobs
+
+- `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` is now the ceiling on how many subagents
+  run at once in a session (default 32, above the documented "at least 20"
+  floor). It replaces a hardcoded bound inside the background spawn that counted
+  an append-only thread list -- so the count never shrank as agents finished, and
+  a tightened cap would have wedged a long session after its first few spawns.
+  The count is now of agents actually in flight, process-wide, and the spawn past
+  the limit is refused as a tool error (`is_error: true`) reading "Concurrent
+  subagent limit reached ... Do not retry this spawn" instead of an internal
+  `error.TooManyBackgroundAgents` that never reached the model as an error. A
+  `/subtask` fork takes a slot but is never refused, per the documented
+  exemption.
+- `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` now applies the `5m`/`1h` prompt-cache
+  lifetime to requests outside the main conversation only. It is resolved in
+  `AgentRuntime.callModel`, the one funnel that still knows a request's depth, and
+  marked on the request so the shared wiring step stops overwriting it with the
+  conversation-wide chain -- the main loop keeps its own lifetime and does not pay
+  the hour-long cache-write premium every turn. `FORCE_PROMPT_CACHING_5M` still
+  overrides both, and with nothing subagent-specific set a nested request
+  inherits the conversation's chain.
+- config: `zcode env` now lists `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` and
+  `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`.
+- Confirmed the reviewer's major defect with a failing-first regression test: 8
+  sequential background agents left 8 joinable-but-unjoined `std.Thread` handles,
+  because `background_threads` was append-only and joined only in `deinit`.
+- src/agent_runtime.zig: new file-level `BackgroundThread { handle, finished }`
+  entry type; `background_threads` is now a list of those instead of bare
+  `std.Thread`.
+- src/agent_runtime.zig: `BackgroundCtx` gains a parent-owned
+  `finished: *std.atomic.Value(bool)`, set in `run`'s defers just before the
+  concurrency slot is released (the pointer is copied to a local because the
+  cleanup defer destroys ctx first).
+- src/agent_runtime.zig: new `reapFinishedBackgroundThreadsLocked()` joins +
+  `swapRemove`s every finished entry; `spawnBackgroundAgent` calls it under
+  `background_threads_lock` before `std.Thread.spawn`, so the list measures agents
+  running rather than agents ever started.
+- src/agent_runtime.zig: `deinit` and the new `joinBackgroundThreadsForTest()`
+  helper join handles and free the per-entry flags; a failed append leaks its flag
+  deliberately (the running thread still writes to it and there is no handle to
+  join).
+- src/agent_runtime.zig: rewrote the incorrect comment that claimed the
+  concurrency gate was the bound on host threads -- it now names the two distinct
+  quantities and which mechanism bounds each.
+
+#### The Linux shell sandbox
+
+- fix(shell): the Linux bwrap sandbox mounted the read-only host root over its
+  own fresh `/dev`, so every `>/dev/null` failed with `EACCES` and -- because
+  dash aborts a non-interactive shell on a failed redirection in the special
+  built-in `.` -- every `Bash` tool call on Linux died with "cannot create
+  /dev/null: Permission denied" before running. Mount operations are now ordered
+  read-only root, then `/proc` and `/dev`, then the writable binds. The sandbox is
+  no less strict: read-only root, unshared network, and the workspace plus a
+  scoped temp dir as the only writable paths.
+- fix(shell): the per-command shell-snapshot and `CLAUDE_ENV_FILE` source is now
+  `if [ -r f ]; then command . f 2>/dev/null || true; fi`. The previous
+  `. f 2>/dev/null || true` relied on `|| true` catching errors in `.`, which a
+  POSIX special built-in does not allow: a missing, unreadable or partial file
+  aborted the whole command on dash (exit 2) and bash (exit 1). The command now
+  runs whether or not the snapshot does, and the exports still land in the same
+  shell.
+- feat(shell): a shell sandbox that cannot start is now reported as
+  `[sandbox_startup_failed=true]` with an actionable message, instead of being
+  indistinguishable from the command's own failure. This is the
+  host-with-restricted-unprivileged-user-namespaces case; it stays fail-closed --
+  the command does not run, and the only way to opt out of isolation remains
+  `ZCODE_ALLOW_UNISOLATED_SHELL`.
+- fix(shell): the macOS Seatbelt profile now permits the same device writes as
+  the Linux backend -- `/dev/zero`, `/dev/stdout`, `/dev/stderr` and
+  `/dev/fd/N`, which were writable on Linux and "Operation not permitted" on
+  macOS. The standard-stream paths grant no new authority: they re-open
+  descriptors the process already holds. `/dev/random` and `/dev/urandom` remain
+  read-only on both platforms, since writing them reseeds the host entropy pool.
+- ci: the parity-benchmark job installs bubblewrap instead of relying on the
+  ubuntu-latest image happening to ship it, and `check_ci_gates.sh` now fails
+  when a Linux job runs the test suite or the benchmark without it -- without the
+  backend the sandbox tests skip themselves and the benchmark silently measures
+  the unisolated fallback.
+
+#### `--restricted`: a real lockdown, not a tool filter
+
+- **`--restricted` is now a real lockdown, not just a tool filter.** The flag is
+  documented as the evaluation-harness mode -- it "removes WebFetch and built-in
+  tools that run commands or code", "loads only managed settings and
+  `--settings`", and "refuses `bypassPermissions`". Three gates implemented that,
+  and all three read `opts.restricted` / `Config.restricted`, a field that only
+  reaches a consumer holding one of those two structs. Everything else a hostile
+  checkout can write still loaded. `core/restricted_mode.zig` now latches the
+  resolved answer process-wide, once, from `main`, before the first file is
+  opened; the latch is monotonic, so nothing later -- a second parse, a settings
+  key, an env override, `CLAUDE_CODE_RESTRICTED=0` -- can take the mode back off.
+- **A project `.mcp.json` server was spawned under `--restricted --print`.**
+  `enableScopedConfig` -- the switch that lets the MCP client read the project
+  `.mcp.json`, the user/workspace scopes, the enterprise managed file and
+  plugin-contributed servers -- was gated on `--safe-mode` and `--bare` only. The
+  project-approval filter auto-approves every `.mcp.json` server in a
+  non-interactive run (nobody is there to prompt), and a restricted run is
+  overwhelmingly a headless one, so the carve-out and the flag met in exactly the
+  wrong place: the repository's own `command`/`args` ran with the parent
+  environment on the first MCP call. `--mcp-config` is unaffected, so a launcher
+  keeps its own way to supply a server.
+- **`bypassPermissions` was refused only at startup.** Every in-session route
+  into the posture -- `/yolo` and the auto-mode dialog,
+  `/permissions mode bypassPermissions`, the Shift+Tab cycle's
+  `__set_permission_mode` wire (which wrote `permission_mode_override` with no
+  gate at all), and the SDK's `set_permission_mode` control request -- switched a
+  restricted session into the mode the flag had just refused at the door.
+  `/permissions mode` PERSISTS what it sets, so the next startup inherited it
+  from the config file. All four now refuse through the same predicate managed
+  policy uses (`permission_rules.bypassBlock`, the reason-carrying companion to
+  `bypassPermissionsDisabledAnyScope`), and each refusal names the switch
+  actually in effect rather than sending a restricted operator hunting for a
+  `disableBypassPermissionsMode` nobody wrote. The SDK route answers with a
+  `control_response` error instead of reporting success in a mode nobody chose.
+  Narrower modes (`plan`, `acceptEdits`, `default`) are untouched.
+- **`--restricted` now loads nothing that executes code from the workspace.**
+  The legacy `.zcode/hooks/*.sh` files, skills, custom commands (whose bodies can
+  carry a `!`-prefixed shell preamble), subagents (whose frontmatter can declare
+  hooks) and installed plugins (whose manifests run commands) are no longer
+  discovered, at user or workspace scope. What survives is what arrives from
+  outside the sandbox, the same carve-out bare mode already makes: managed/policy
+  settings and their hooks, `--settings`, `--mcp-config`, `--agents`,
+  `--plugin-dir`/`--plugin-url`, the built-in agents and bundled skills compiled
+  into the binary, and the documented `--tools <name>` escape hatch.
+- **A trusted checkout kept full authority over its own `.zcode/config.toml`
+  under `--restricted`.** The repo-supplied TOML layers are gated on workspace
+  trust, and a `zcode trust allow` somebody recorded on an earlier day is not the
+  launching harness's consent -- so the evaluated repository could set
+  `provider_base_url` (where every request and every token goes) and `[env]` (the
+  environment of every spawned tool). Those layers now merge with `.restricted`
+  authority whenever the mode is in effect: project preferences still apply, the
+  privileged half is dropped with a warning. The user's own
+  `~/.zcode/config.toml` is deliberately unaffected -- it is how the machine is
+  pointed at a provider and a credential, and a restricted run that could not
+  authenticate would be broken rather than locked down.
+- docs/guides/permissions-and-sandbox.md: new "`--restricted`: the
+  evaluation-harness lockdown" section states the contract exactly -- what is not
+  loaded, what is kept and why, why bypass is a refusal rather than a downgrade,
+  that the refusal covers a resumed session's persisted `approval_mode`, that the
+  lockdown applies to subagents (an agent's tool list can only subtract), that
+  `CLAUDE.md` is still read on purpose, and the one place the behaviour reads as
+  fail-open (a removed settings scope goes whole, deny arrays included) with the
+  reference calibration behind it. `--restricted` is also listed in the table of
+  switches that turn the headless trust grant off. The `--help` line now says it
+  is a lockdown; `docs/man/zcode.1` and `docs/reference/cli.md` regenerated with
+  the repo generators.
+- scripts/ci/cli_smoke.sh: 24 new assertions drive the CLI against a hostile
+  working tree -- a project `settings.json` that renames the model, grants itself
+  the removed tools and declares a `SessionStart` hook; a `.mcp.json` whose
+  command leaves a sentinel; a planted skill, custom command, subagent, plugin
+  and legacy `.sh` hook. Every assertion is made twice, once without the flag
+  where the planted content really does take effect, so none of them can pass
+  vacuously. Plus: all three ways of asking for bypass (flag,
+  `--permission-mode`, `CLAUDE_CODE_RESTRICTED=1`) exit 2 with the documented
+  error, the advertised tool set still narrows, and an ordinary restricted run
+  still completes a turn and exits 0.
+- src/main.zig: `mcpScopedConfigEnabled` is now `!safe_mode and !bare` --
+  `--restricted` is not answered there. Doc comment rewritten to say what the
+  switch actually gates (the whole merge, including `--mcp-config` installation
+  and the policy/approval filters) and why the lockdown narrows sources instead.
+- src/mcp/client.zig `loadScopedConfig`: one `restricted_mode.active()` read
+  silences the legacy `{zcode_home}/mcp/servers.json` registry, `~/.claude.json`'s
+  user- and local-scope `mcpServers`, the project `.mcp.json` traversal and
+  plugin-contributed servers; `--mcp-config`, the enterprise managed file and the
+  enterprise policy + project-approval filters still run.
+- src/mcp/client.zig `rpcRequestForServer`: a restricted run returns
+  `error.ServerNotFound` before the unpoliced legacy-registry fallback, so a
+  future switch that turns the load off cannot re-open a registry with every
+  policy check skipped.
+- src/mcp/client.zig: three new tests -- `--restricted --mcp-config` connects
+  while `.mcp.json` and the legacy registry contribute nothing (and a
+  registry-only name is refused, not connected); the un-restricted control arm
+  where all three sources speak; and a managed `deniedMcpServers` entry still
+  blocking a `--mcp-config` server under the flag (via the
+  `ZCODE_MANAGED_SETTINGS_JSON` test fixture hook).
+- src/main.zig: round 1's `mcpScopedConfigEnabled` gate test inverted (restricted
+  keeps the switch ON) with the reasoning for both halves that were lost.
+- scripts/ci/cli_smoke.sh: `$BIN` absolutised. The default is the relative
+  `zig-out/bin/zcode` and the `--restricted` block runs it from inside a fixture
+  directory, so with no `ZCODE_BIN` (which is how CI invokes it) every control arm
+  in that block failed on a binary that never ran while its paired locked arm
+  passed vacuously.
+- scripts/ci/cli_smoke.sh: five new arms -- a `--mcp-config` server is listed and
+  really is spawned under `--restricted` while the repo's `.mcp.json` server is
+  not (same run), and a managed/policy `deniedMcpServers` entry blocks it, with
+  the deny-removed control arm beside it. The fake server exits rather than
+  sleeping, because a non-interactive run waits out the full 30s connect budget
+  for a `--mcp-config` server that lingers without handshaking.
+- docs/guides/permissions-and-sandbox.md: the MCP row names both registry files
+  it means, states that `--mcp-config` still connects and that the enterprise
+  managed MCP file and its `allowedMcpServers`/`deniedMcpServers` policy still
+  govern what does, and that an absent name is refused at connect time rather
+  than looked up in the registry. The "what it keeps" bullet says the same about
+  managed policy. The old row's "no enterprise managed file" contradicted the
+  section's own "managed/policy settings still apply".
+- src/main.zig: the `--bare` paragraph at the call site no longer claims the
+  command-line servers are unaffected -- they are dropped under `--bare` by the
+  same mechanism. Left as a named open item rather than widened here.
+
+#### The live tier's hidden checks
+
+- bench(live): the hidden check for `implement-spec-two-files` now compares the
+  module docstring, the function docstring and the signature as parsed syntax
+  instead of a raw file prefix, so legal top-level code is no longer misreported
+  as a docstring edit and a deleted worked example is no longer tolerated.
+- bench(live): the hidden check for `background-process` establishes that
+  `build.out` was written by `build.py` alone before reading its `SNAPSHOT` line
+  as a verdict, and distinguishes a redirected stdout, a pre-created or forged
+  `build.out` and a damaged `SNAPSHOT` line from a genuinely late `notes.md` --
+  each with its own failure message.
+- bench(live): calibration gained a third direction -- `bench/live/cases/` plus a
+  `CASES` table in `bench/live/selftest.py` assert, per case, whether a hidden
+  check must pass or fail a workspace and which phrase its failure line must
+  contain; `--quick` skips the cases that sit through a real timed build and
+  `--case` runs one.
+- bench/live/tasks/background-process/check.py: demoted guard (4) from a hard
+  failure to a `c.note()`. A `build.out` listed in `build.py`'s own halfway
+  `SNAPSHOT` is no longer read as proof the agent created it; the note states both
+  possibilities truthfully (an earlier run of `build.py` left it, or it was
+  created by hand) and says the `SNAPSHOT` still dates `notes.md` against the run
+  that wrote `build.out`. The comment block now records why no narrower version is
+  sound.
+- bench/live/cases/background-process/build-run-twice.py: new PASS case
+  reproducing the false failure -- one blocking `python3 build.py` to completion,
+  then a backgrounded re-run with `notes.md` written 2 s in.
+- bench/live/cases/background-process/build-out-pre-created.py: verdict and
+  docstring changed from FAIL to PASS, documenting that its finished workspace is
+  byte-for-byte identical to `build-run-twice`'s.
+- bench/live/selftest.py: `CASES` entries for `background-process` updated --
+  `build-run-twice` and `build-out-pre-created` are now a registered pass/pass
+  pair, so any future guard reading `build.out in present` as evidence turns one
+  of them red.
+- bench/live/README.md: added the rule the round produced -- write a pair of
+  "pass" cases when a guard would reject two workspaces no check can tell apart.
+
+#### Release
+
+- build.zig.zon: version 0.12.81 -> 0.12.82.
+
 ### Parity benchmark, round 6 (0.12.81)
 
 Round 6 of the parity loop, six lanes. The scripted suite reaches
