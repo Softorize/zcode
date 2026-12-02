@@ -5324,10 +5324,22 @@ pub const AgentRuntime = struct {
         return self.promptSkillPermission(spec, name, args, skill_key);
     }
 
+    /// bench-r7: has this session no approver at all, so that anything which
+    /// would otherwise prompt is auto-denied without ever asking? The runtime's
+    /// view of the same predicate `agent_tools.noApprovalSurface` applies to
+    /// every tool seam -- `--permission-prompts none` for one headless run,
+    /// `permissions.denyInsteadOfPrompting` for every session kind, including
+    /// an interactive one. Like the tool-side predicate it can only ever REMOVE
+    /// an approver, never add one.
+    fn noApprovalSurface(self: *const AgentRuntime) bool {
+        return self.cfg.noApprovalSurface();
+    }
+
     /// Prompt the user to approve running a model-invoked skill, persisting a
     /// session-approve on "always". Returns null when the run is approved (the
     /// caller proceeds) or a denied/blocked trace otherwise. Non-interactive
-    /// runs cannot prompt, so the skill is denied by default.
+    /// runs cannot prompt, so the skill is denied by default -- and so is a
+    /// session with no approval surface at all (bench-r7), interactive or not.
     fn promptSkillPermission(self: *AgentRuntime, spec: *const skills_types.SkillSpec, name: []const u8, args: []const u8, skill_key: []const u8) !?ToolTrace {
         const message = try std.fmt.allocPrint(
             self.allocator,
@@ -5336,14 +5348,23 @@ pub const AgentRuntime = struct {
         );
         defer self.allocator.free(message);
 
-        const prompt_ctx: ?*anyopaque = if (self.interactive) if (self.approval_handler) |h| h.ctx else null else null;
-        const prompt_cb: ?ApprovalPromptFn = if (self.interactive) if (self.approval_handler) |h| h.prompt else null else null;
+        // bench-r7: this is the one prompt seam that lives in the runtime
+        // rather than in `agent_tools`, so it needs the predicate threaded in
+        // by hand. "No approval surface" wins over the installed
+        // `approval_handler` AND over `self.interactive`: nobody answers, so
+        // the gate must auto-deny instead of showing a prompt that would hang
+        // an unattended session. Mirrors `agent_tools.effectiveApproval` /
+        // `effectiveInteractive`, which already drop the approver and force
+        // the gate's interactivity to false for the same two switches.
+        const can_prompt = self.interactive and !self.noApprovalSurface();
+        const prompt_ctx: ?*anyopaque = if (can_prompt) if (self.approval_handler) |h| h.ctx else null else null;
+        const prompt_cb: ?ApprovalPromptFn = if (can_prompt) if (self.approval_handler) |h| h.prompt else null else null;
 
         const decision = try approval_mod.evaluate(
             "manual",
             .LOW,
             false,
-            self.interactive,
+            can_prompt,
             false,
             self.yolo_mode,
             prompt_ctx,
@@ -10368,6 +10389,127 @@ test "bundled-skills-03/17: an active skill's allowed-tools/disallowed-tools res
         var write_trace = try h.runtime.executeToolCallDispatch("Write", "file_path=note.txt;content=now ok");
         defer write_trace.deinit(alloc);
         try testing.expect(write_trace.executed);
+    }
+}
+
+/// An `approval_handler` that records every time it is asked and always says
+/// yes. "Never asked" is the assertion the bench-r7 test below needs, and a
+/// handler that approves is what makes a leaked prompt observable as a skill
+/// that actually ran.
+const SkillApprovalSpy = struct {
+    calls: usize = 0,
+
+    fn prompt(ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse {
+        _ = message;
+        const self: *SkillApprovalSpy = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        return .approve;
+    }
+};
+
+// bench-r7: the documented "no approval surface" switches
+// (`permissions.denyInsteadOfPrompting`, "keep a session running when nobody is
+// there to answer a permission prompt", and its single-run sibling
+// `--permission-prompts none`) have to reach EVERY seam that could prompt. All
+// but one live in `agent_tools` and route through `noApprovalSurface(ctx)`; the
+// skills-02 gate for a MODEL-invoked skill lives in the runtime instead and
+// read `self.interactive` / `self.approval_handler` directly, so an interactive
+// session with the key set still showed a prompt -- and still ran the skill if
+// somebody answered it.
+test "bench-r7: no-approval-surface denies a model-invoked skill without ever asking the handler" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/needs-ok/SKILL.md",
+        \\---
+        \\name: needs-ok
+        \\description: must be approved before it runs
+        \\---
+        \\Skill body the model must not see unless the run was approved.
+        \\
+    );
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // An `ask` rule on this skill is what routes the run into
+    // `promptSkillPermission` -- the seam under test.
+    try h.runtime.permission_rules.addRule(.ask, .global, "Skill", "needs-ok", "test", 1, "test");
+
+    var spy = SkillApprovalSpy{};
+    h.runtime.interactive = true;
+    h.runtime.approval_handler = .{ .ctx = @ptrCast(&spy), .prompt = SkillApprovalSpy.prompt };
+
+    const run_args = "{\"action\":\"run\",\"name\":\"needs-ok\"}";
+
+    // Control: with neither switch set the handler IS consulted and its
+    // approval runs the skill, so the refusals below cannot pass vacuously.
+    // `.approve` (not `.approve_always`) leaves no session grant behind, so
+    // each later attempt reaches the gate again.
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", run_args)).?;
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        try testing.expectEqual(@as(usize, 1), spy.calls);
+    }
+
+    // (a) `permissions.denyInsteadOfPrompting`: the call that would prompt is
+    // denied, the turn continues, and the handler is never reached.
+    h.cfg.deny_instead_of_prompting = true;
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", run_args)).?;
+        defer trace.deinit(alloc);
+        try testing.expect(!trace.executed);
+        try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "requires approval") != null);
+        // The skill body never reached the model.
+        try testing.expect(std.mem.indexOf(u8, trace.output, "Skill body") == null);
+        try testing.expectEqual(@as(usize, 1), spy.calls);
+    }
+
+    // (b) `--permission-prompts none` reaches the same seam through the same
+    // predicate, so the headless switch cannot drift from the settings key.
+    h.cfg.deny_instead_of_prompting = false;
+    try h.cfg.setOwnedString(alloc, &h.cfg.permission_prompts, "none");
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", run_args)).?;
+        defer trace.deinit(alloc);
+        try testing.expect(!trace.executed);
+        try testing.expectEqual(@as(usize, 1), spy.calls);
+    }
+
+    // And the predicate only ever REMOVES an approver: back to `host` with the
+    // key unset, the handler is asked again exactly as before.
+    try h.cfg.setOwnedString(alloc, &h.cfg.permission_prompts, "host");
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", run_args)).?;
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        try testing.expectEqual(@as(usize, 2), spy.calls);
     }
 }
 
