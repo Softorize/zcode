@@ -213,26 +213,42 @@ pub const StopFailureError = enum {
     }
 };
 
+/// The HTTP-status evidence a failed model call leaves behind. Two fields,
+/// because they answer different questions, and passing the wrong one is
+/// exactly how a mislabel gets onto an operator's pager:
+///
+///   - `attempt` -- the status of the LAST transport attempt
+///     (`providers/common.lastAttemptErrorStatus()`). `beginAttempt()` resets
+///     it to 0 at the top of both production transport paths, and only a
+///     >= 400 response sets it. **0 means that attempt got no HTTP response at
+///     all.**
+///   - `request` -- the whole-request latch
+///     (`providers/common.lastErrorStatus()`). Cleared by `beginNewRequest()`,
+///     whose only production call site runs once per turn and only at
+///     `depth == 0`: never per round, and never for a sub-agent. So it is
+///     sticky across every round of a turn and survives a round that
+///     recovered.
+pub const HttpStatusEvidence = struct {
+    attempt: u16 = 0,
+    request: u16 = 0,
+};
+
 /// Classify a failed model call as one of `StopFailureError`'s documented
-/// tokens. `http_status` is the provider's status when one was seen
-/// (`providers/common.lastErrorStatus()`), or 0 when the call never got a
-/// response.
+/// tokens.
 ///
 /// The error class is authoritative wherever zcode has a specific one,
 /// because it already folded in body-text evidence the status alone does not
 /// carry (a 400 whose body says "prompt is too long" is `RequestTooLarge`,
 /// not a bare 400).
 ///
-/// `http_status` is read ONLY for the three classes that are deliberately
-/// unspecific about an answer the provider definitely gave --
-/// `HttpStatusCode` ("some 4xx we did not recognise"), `HttpTransport` (a 5xx
-/// or a socket-level failure) and `CircuitBreakerOpen` (the retry stack gave
-/// up, and the stashed status is from the failures that opened the breaker).
-/// Every other error returns without looking at it, because
-/// `lastErrorStatus()` is a process-wide latch: an error raised BEFORE any
-/// request went out -- a local allowlist refusal, a missing key, a blocked
-/// base URL -- would otherwise inherit a stale code from some earlier turn
-/// and report, say, `rate_limit` for a config mistake.
+/// A status is read ONLY for the three classes that are deliberately
+/// unspecific -- `HttpStatusCode` ("some 4xx we did not recognise"),
+/// `HttpTransport` (a 5xx, or any failure that got no response) and
+/// `CircuitBreakerOpen` (the retry stack gave up before trying). Every other
+/// error returns without looking at either field, because an error raised
+/// BEFORE any request went out -- a local allowlist refusal, a missing key, a
+/// blocked base URL -- would otherwise inherit a stale code and report, say,
+/// `rate_limit` for a config mistake.
 ///
 /// Three documented tokens are NOT produced, because zcode has nothing that
 /// means them and a guess here would be a lie an operator's matcher acts on:
@@ -247,7 +263,7 @@ pub const StopFailureError = enum {
 /// Transport failures (connection refused, DNS, TLS, egress policy) map to
 /// `unknown`: the fixed list has no network category at all, and `unknown`
 /// is its documented catch-all.
-pub fn stopFailureErrorFor(err: anyerror, http_status: u16) StopFailureError {
+pub fn stopFailureErrorFor(err: anyerror, status: HttpStatusEvidence) StopFailureError {
     return switch (err) {
         error.RateLimited => .rate_limit,
         // A key the provider rejected and a key that was never configured are
@@ -270,11 +286,27 @@ pub fn stopFailureErrorFor(err: anyerror, http_status: u16) StopFailureError {
         // The docs are explicit: "For an HTTP `529` overloaded response, the
         // value is `server_error`." zcode raises this for 529 and 503 alike.
         error.ServerOverloaded => .server_error,
-        // The only classes whose meaning really is "whatever the status said".
+        // The two classes whose meaning really is "whatever the status said",
+        // so the status has to be THIS attempt's and not the turn's.
+        //
+        // `HttpTransport` is both "a 5xx response" (`mapHttpStatusError`'s
+        // `status_code >= 500` arm) and "there was no response at all": a curl
+        // that failed to spawn, was killed by a signal, produced unparseable
+        // output, or exited with a code `classifyCurlExit` does not recognise
+        // all raise it with no status in hand. The whole-request latch is
+        // sticky across rounds, so reading it here reported a turn whose round
+        // 1 got a 429 and recovered, then died in curl in round 3, as
+        // `rate_limit` -- a quota page for a network outage, and the exact
+        // mislabel the fixed-token list exists to prevent. The per-attempt
+        // value is 0 in that case, which degrades to the documented `unknown`.
         error.HttpStatusCode,
         error.HttpTransport,
-        error.CircuitBreakerOpen,
-        => statusToStopFailureError(http_status),
+        => statusToStopFailureError(status.attempt),
+        // The breaker refuses at the top of the retry loop, BEFORE
+        // `beginAttempt()` runs, so there is no attempt of its own to read.
+        // The whole-request latch holds the statuses that opened the breaker,
+        // which is the only evidence there is.
+        error.CircuitBreakerOpen => statusToStopFailureError(status.request),
         else => .unknown,
     };
 }
@@ -341,36 +373,44 @@ test "StopFailure error tokens are the documented fixed-list spellings" {
     try testing.expectEqualStrings("unknown", StopFailureError.unknown.token());
 }
 
+/// A real >= 400 response sets BOTH stashes in the same breath
+/// (`providers/common.zig`'s `setLastErrorStatus` / `last_attempt_error_status`
+/// pair on each transport path), so this is what the mapper actually sees when
+/// the provider answered.
+fn answered(status: u16) HttpStatusEvidence {
+    return .{ .attempt = status, .request = status };
+}
+
 test "stopFailureErrorFor maps every provider error class zcode raises" {
     // A 429 is `rate_limit`. This is the exact case the parity scenario
     // pins: the hook payload must say `rate_limit`, not `RateLimited`.
-    try testing.expectEqualStrings("rate_limit", stopFailureErrorFor(error.RateLimited, 429).token());
-    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.AuthenticationFailed, 401));
-    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.MissingApiKey, 0));
-    try testing.expectEqual(StopFailureError.billing_error, stopFailureErrorFor(error.InsufficientBalance, 402));
-    try testing.expectEqual(StopFailureError.model_not_found, stopFailureErrorFor(error.ModelNotFound, 404));
-    try testing.expectEqual(StopFailureError.max_output_tokens, stopFailureErrorFor(error.MaxTokensOverflow, 400));
-    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.RequestTooLarge, 413));
+    try testing.expectEqualStrings("rate_limit", stopFailureErrorFor(error.RateLimited, answered(429)).token());
+    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.AuthenticationFailed, answered(401)));
+    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.MissingApiKey, .{}));
+    try testing.expectEqual(StopFailureError.billing_error, stopFailureErrorFor(error.InsufficientBalance, answered(402)));
+    try testing.expectEqual(StopFailureError.model_not_found, stopFailureErrorFor(error.ModelNotFound, answered(404)));
+    try testing.expectEqual(StopFailureError.max_output_tokens, stopFailureErrorFor(error.MaxTokensOverflow, answered(400)));
+    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.RequestTooLarge, answered(413)));
     // "For an HTTP 529 overloaded response, the value is server_error."
-    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.ServerOverloaded, 529));
-    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.ServerOverloaded, 503));
+    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.ServerOverloaded, answered(529)));
+    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.ServerOverloaded, answered(503)));
 }
 
 test "stopFailureErrorFor falls back to the HTTP status for zcode's unspecific error classes" {
     // `HttpStatusCode` is "some 4xx we did not recognise" and `HttpTransport`
-    // covers 5xx plus socket-level failures, so the status is the only
+    // covers 5xx plus any failure with no response, so the status is the only
     // evidence left.
-    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.HttpStatusCode, 400));
-    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.HttpStatusCode, 422));
-    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.HttpStatusCode, 403));
-    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.HttpTransport, 500));
-    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.CircuitBreakerOpen, 502));
+    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.HttpStatusCode, answered(400)));
+    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.HttpStatusCode, answered(422)));
+    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.HttpStatusCode, answered(403)));
+    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.HttpTransport, answered(500)));
+    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.CircuitBreakerOpen, answered(502)));
     // No status and no recognised class: the documented catch-all, not a guess.
-    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.HttpStatusCode, 0));
-    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.ConnectionRefused, 0));
-    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.DnsResolutionFailed, 0));
-    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.SslError, 0));
-    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.UrlPolicyDenied, 0));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.HttpStatusCode, .{}));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.ConnectionRefused, .{}));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.DnsResolutionFailed, .{}));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.SslError, .{}));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.UrlPolicyDenied, .{}));
 }
 
 test "an error raised before any request went out ignores the stale HTTP status latch" {
@@ -380,11 +420,46 @@ test "an error raised before any request went out ignores the stale HTTP status 
     // mistake as `rate_limit` on any session that had previously been
     // throttled -- the worst kind of wrong, because an operator's pager rule
     // would fire on it.
-    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.ModelNotAllowed, 429));
-    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.ModelNotAllowed, 0));
-    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.MissingApiKey, 429));
-    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.UrlPolicyDenied, 429));
-    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.ConnectionRefused, 500));
+    const stale = HttpStatusEvidence{ .attempt = 429, .request = 429 };
+    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.ModelNotAllowed, stale));
+    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.ModelNotAllowed, .{}));
+    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.MissingApiKey, stale));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.UrlPolicyDenied, stale));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.ConnectionRefused, answered(500)));
+}
+
+test "a transport failure with no response ignores an earlier round's status in the same turn" {
+    // The mislabel this pins. ONE turn, three rounds: round 1 got a 429, the
+    // retry stack recovered, round 3's curl died before any response arrived
+    // (failed spawn / killed by signal / unparseable output / an exit code
+    // `classifyCurlExit` does not recognise -- every one of those raises
+    // `error.HttpTransport` with nothing in hand). The whole-request latch
+    // still reads 429, because `beginNewRequest` clears it once per turn at
+    // `depth == 0` -- never per round, and never at all for a sub-agent. So
+    // the request latch must NOT decide this: paging someone for a quota
+    // problem during a network outage is worse than saying `unknown`, which
+    // is the token the docs reserve for exactly this.
+    const stale_429_latch = HttpStatusEvidence{ .attempt = 0, .request = 429 };
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.HttpTransport, stale_429_latch));
+    // Same for the other unspecific response-dependent class, and for any
+    // stale code an operator has a matcher for.
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.HttpStatusCode, stale_429_latch));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.HttpTransport, .{ .attempt = 0, .request = 401 }));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.HttpTransport, .{ .attempt = 0, .request = 402 }));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.HttpTransport, .{ .attempt = 0, .request = 500 }));
+
+    // And the inverse: this attempt's own status still decides, even when an
+    // earlier round of the turn latched something else. A round that really
+    // got throttled is still `rate_limit`.
+    try testing.expectEqual(StopFailureError.rate_limit, stopFailureErrorFor(error.HttpTransport, .{ .attempt = 429, .request = 500 }));
+    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.HttpTransport, .{ .attempt = 503, .request = 429 }));
+
+    // `CircuitBreakerOpen` is the one exception: the breaker refuses at the
+    // top of the retry loop, before `beginAttempt()` runs, so it has no
+    // attempt of its own and the request latch -- the failures that opened the
+    // breaker -- is all there is.
+    try testing.expectEqual(StopFailureError.rate_limit, stopFailureErrorFor(error.CircuitBreakerOpen, .{ .attempt = 0, .request = 429 }));
+    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.CircuitBreakerOpen, .{ .attempt = 0, .request = 503 }));
 }
 
 test "every StopFailure matcher token survives the event's narrowed matcher grammar" {

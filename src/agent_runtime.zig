@@ -325,6 +325,34 @@ pub const TurnResult = struct {
     }
 };
 
+/// Gather the HTTP-status evidence for a `StopFailure` payload's `error`
+/// token. One function, not two reads at the fire site, because the two
+/// stashes `providers/common` keeps are both `u16` and mean different things,
+/// and feeding the wrong one is a silent mislabel on the single field an
+/// operator's matcher branches on:
+///
+///   - `lastAttemptErrorStatus()` is per transport attempt -- `beginAttempt()`
+///     zeroes it at the top of both transport paths, so **0 means that attempt
+///     got no HTTP response at all**. That is the honest evidence for the
+///     error classes that may have had no response: `error.HttpTransport` is
+///     what a curl that failed to spawn, died on a signal, produced
+///     unparseable output, or exited with an unrecognised code all raise.
+///   - `lastErrorStatus()` is turn-scoped. Its only reset is
+///     `beginNewRequest()` from `handlePrompt*` under `if (self.depth == 0)`:
+///     never between the rounds of a turn, and never for a sub-agent. So a
+///     turn whose round 1 was throttled and recovered still reads 429 when
+///     round 3 dies in the socket -- which is how a network outage came out as
+///     `"error":"rate_limit"`.
+///
+/// `stopFailureErrorFor` picks per error class; this just hands it both,
+/// labelled.
+fn stopFailureStatusEvidence() hook_event_module.HttpStatusEvidence {
+    return .{
+        .attempt = common.lastAttemptErrorStatus(),
+        .request = common.lastErrorStatus(),
+    };
+}
+
 /// Build a no-progress signature for one model round: the trimmed assistant
 /// text, then each tool call's name and args, unit-separated (0x1f). Two
 /// consecutive rounds with an identical, non-empty signature mean the model
@@ -3293,7 +3321,11 @@ pub const AgentRuntime = struct {
                     // (`RateLimited`) -- see `hook_event.StopFailureError`.
                     // The human prose stays in `error_details`, which is
                     // where a hook that wants to print something reads from.
-                    stop_failure_error = hook_event_module.stopFailureErrorFor(err, common.lastErrorStatus()).token();
+                    //
+                    // Both status stashes go in -- see
+                    // `stopFailureStatusEvidence` for why passing only the
+                    // turn-scoped one mislabelled a network outage.
+                    stop_failure_error = hook_event_module.stopFailureErrorFor(err, stopFailureStatusEvidence()).token();
                     stop_failure_details = description;
                     stop_failure_last_assistant = blk: {
                         const turns = self.history.view();
@@ -12022,4 +12054,45 @@ test "clearSessionApprovedTools drops allowed-tools grants too" {
     try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") == null);
     // The user's durable rule is untouched.
     try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "rm -rf /") != null);
+}
+
+test "StopFailure's status evidence reads the per-attempt stash, not just the turn latch" {
+    // The regression this pins is a WIRING one, which is why it reads the real
+    // `providers/common` globals instead of hand-built struct literals: the
+    // mapper was correct, the fire site handed it `lastErrorStatus()` alone.
+    //
+    // The state reproduced here is mid-turn round 3: an earlier round of the
+    // SAME turn latched a 429 (it was retried and recovered, so the turn ran
+    // on), and this round's curl died before any response -- `beginAttempt()`
+    // left the per-attempt status at 0 and nothing set it again.
+    // `beginNewRequest` does not run between rounds, so the 429 is still
+    // there. Reporting `rate_limit` for a socket failure is the one token an
+    // operator pages on.
+    defer common.beginNewRequest();
+    common.setLastErrorStatusForTest(429);
+    common.setLastAttemptErrorStatusForTest(0);
+
+    const ev = stopFailureStatusEvidence();
+    try testing.expectEqual(@as(u16, 0), ev.attempt);
+    try testing.expectEqual(@as(u16, 429), ev.request);
+    try testing.expectEqual(
+        hook_event_module.StopFailureError.unknown,
+        hook_event_module.stopFailureErrorFor(error.HttpTransport, ev),
+    );
+
+    // A round that really was throttled still reads `rate_limit`: the fix
+    // narrows the evidence, it does not drop it.
+    common.setLastAttemptErrorStatusForTest(429);
+    try testing.expectEqual(
+        hook_event_module.StopFailureError.rate_limit,
+        hook_event_module.stopFailureErrorFor(error.HttpTransport, stopFailureStatusEvidence()),
+    );
+
+    // And a breaker that refused before any attempt still reads the turn
+    // latch, because it has no attempt of its own.
+    common.setLastAttemptErrorStatusForTest(0);
+    try testing.expectEqual(
+        hook_event_module.StopFailureError.rate_limit,
+        hook_event_module.stopFailureErrorFor(error.CircuitBreakerOpen, stopFailureStatusEvidence()),
+    );
 }

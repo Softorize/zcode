@@ -159,6 +159,13 @@ rendered error text. zcode has nothing that means
 those cases arrive as `authentication_failed` or `unknown` rather than as a
 guess.
 
+The token always describes the failure that actually ended the turn. A turn
+whose first round was throttled and recovered, and whose last round then died
+in the socket (connection refused, DNS, TLS, a timeout, a killed curl), reads
+`unknown` - the documented catch-all for a failure with no HTTP response - and
+not the earlier round's `rate_limit`. So a matcher on `rate_limit` really does
+mean "this turn ended on a quota problem".
+
 ### `MessageDisplay` fires once per assistant message
 
 `MessageDisplay` fires after each assistant message completes, with `index` 0,
