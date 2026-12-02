@@ -228,6 +228,17 @@ jobs:
         with:
           version: 0.17.1
 
+      # The Linux shell sandbox backend. Every Bash-dependent scenario runs
+      # the real sandbox, so without bwrap the enforced profiles have no
+      # backend and the whole Bash leg measures the fallback instead of the
+      # thing we ship. ubuntu-latest has happened to carry bwrap, which is
+      # why this job scored at all -- installing it explicitly means the
+      # benchmark stops depending on a runner-image accident.
+      - name: Install the Linux sandbox backend
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap
+          bwrap --version
+
       - name: Build the binary under test
         run: zig build -Doptimize=ReleaseSafe
 

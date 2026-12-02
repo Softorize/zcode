@@ -643,6 +643,31 @@ pub fn runWithSnapshotAndEnv(
         }
     }
 
+    // The sandbox could not START, as opposed to the command failing inside
+    // it. Without this the failure is indistinguishable from the command's
+    // own: bwrap prints one cryptic line and exits, so a host with
+    // unprivileged user namespaces restricted (a hardened kernel,
+    // `kernel.unprivileged_userns_clone=0`, or an AppArmor profile) looked
+    // like "your command is broken" on every single command.
+    //
+    // This is a diagnosis, not a fallback: the command did NOT run, nothing
+    // ran unsandboxed, and the only way to opt out of isolation remains the
+    // documented ZCODE_ALLOW_UNISOLATED_SHELL (see
+    // docs/guides/permissions-and-sandbox.md).
+    if (sandboxStartupFailure(stderr.items)) {
+        try out.writer().writeAll(
+            "\n[sandbox_startup_failed=true]\n" ++
+                "The sandbox could not start, so the command did NOT run. This is the shell " ++
+                "isolation backend failing to initialise, not a failure of your command. " ++
+                "On Linux this is almost always unprivileged user namespaces being " ++
+                "restricted on this host; bwrap needs them. Nothing was executed outside " ++
+                "the sandbox. Re-running the command will not help: fix the host (allow " ++
+                "unprivileged user namespaces, or install/repair bubblewrap), choose the " ++
+                "danger-full-access profile deliberately, or set " ++
+                "ZCODE_ALLOW_UNISOLATED_SHELL=1 to accept an unisolated shell.\n",
+        );
+    }
+
     if (timed_out) {
         try out.writer().print("\n[timeout={d}s]\n", .{effective_timeout_seconds});
         if (moved_to_background) {
@@ -1379,23 +1404,49 @@ fn buildExecutionPlan(
     };
 }
 
-/// Prefix `command` with a `. '<file>' 2>/dev/null || true;` source for each
-/// file the child shell should run first: the shell-environment snapshot
-/// (bash-shell-02), then the operator's `CLAUDE_ENV_FILE`. Returns an owned
-/// copy of `command` unchanged when there is neither.
+/// Prefix `command` with a guarded source for each file the child shell should
+/// run first: the shell-environment snapshot (bash-shell-02), then the
+/// operator's `CLAUDE_ENV_FILE`. Returns an owned copy of `command` unchanged
+/// when there is neither.
 ///
 /// Both run in the SAME shell process as the command, which is the whole
 /// point of CLAUDE_ENV_FILE: an `export` in a sourced file is visible to the
 /// command, where an export made *by* one command never reaches the next one.
 /// Because this runs per command rather than once per session, that visibility
-/// does not depend on command order.
+/// does not depend on command order. This is why the guard below must never
+/// become a subshell -- `( . 'f' )` cannot abort the parent, but it also
+/// discards every export, which is the entire feature.
 ///
 /// Order: snapshot first, env file second, so an operator who sets both gets
-/// the env file's exports winning over whatever the captured shell had. Each
-/// source is `2>/dev/null || true` so a stale, unreadable or partial file
-/// never makes an otherwise-fine command fail; the command runs regardless.
-/// The paths come from our own session state and the operator's environment
-/// respectively, never from the model, but both are still single-quoted.
+/// the env file's exports winning over whatever the captured shell had.
+///
+/// The emitted form is
+///     if [ -r '<f>' ]; then command . '<f>' 2>/dev/null || true; fi;
+/// and every piece of it is load-bearing, because `.` is a POSIX SPECIAL
+/// built-in: an error in one aborts a non-interactive shell, and `|| true`
+/// does NOT stop that. The previous form was
+///     . '<f>' 2>/dev/null || true;
+/// whose docstring claimed "a stale, unreadable or partial file never makes
+/// an otherwise-fine command fail". Measured against both shells, it did:
+///
+///   form                          dash (Ubuntu /bin/sh)   bash (macOS /bin/sh)
+///   . 'missing' 2>/dev/null||true  aborts, exit 2          aborts, exit 1
+///   . 'ok' 2>'unwritable'   ||true  aborts, exit 2          survives
+///   guarded form (above)           survives                survives
+///
+///   * `[ -r '<f>' ]` keeps us out of the "cannot open" abort, which is the
+///     case BASH aborts on (exit 1) -- `command` alone does not save it.
+///   * `command` strips the special-built-in property, so a redirection
+///     failure (an unwritable /dev/null, exactly the bwrap bug above) or a
+///     file that disappears between the test and the source degrades to an
+///     ordinary non-zero status instead of killing the shell. This is the
+///     case DASH aborts on (exit 2).
+///   * `|| true` then absorbs that ordinary status.
+///
+/// So the command runs even when the snapshot does not, which is the
+/// documented intent. The paths come from our own session state and the
+/// operator's environment respectively, never from the model, but both are
+/// still single-quoted.
 fn wrapWithSourcedFiles(
     allocator: std.mem.Allocator,
     command: []const u8,
@@ -1411,7 +1462,7 @@ fn wrapWithSourcedFiles(
         if (path.len == 0) continue;
         const quoted = try tool_helpers.shellQuoteAlloc(allocator, path);
         defer allocator.free(quoted);
-        try out.writer().print(". {s} 2>/dev/null || true; ", .{quoted});
+        try out.writer().print("if [ -r {s} ]; then command . {s} 2>/dev/null || true; fi; ", .{ quoted, quoted });
         any = true;
     }
     if (!any) return allocator.dupe(u8, command);
@@ -1628,39 +1679,15 @@ fn buildLinuxBwrapPlan(
         argv.deinit();
     }
 
-    try appendOwnedArg(&argv, allocator, linuxBwrapPath() orelse return error.SandboxBackendUnavailable);
-    try appendOwnedArg(&argv, allocator, "--die-with-parent");
-    try appendOwnedArg(&argv, allocator, "--new-session");
-    try appendOwnedArg(&argv, allocator, "--proc");
-    try appendOwnedArg(&argv, allocator, "/proc");
-    try appendOwnedArg(&argv, allocator, "--dev");
-    try appendOwnedArg(&argv, allocator, "/dev");
-    try appendOwnedArg(&argv, allocator, "--ro-bind");
-    try appendOwnedArg(&argv, allocator, "/");
-    try appendOwnedArg(&argv, allocator, "/");
-    try appendOwnedArg(&argv, allocator, "--unshare-net");
-
-    if (std.mem.eql(u8, sandbox_profile, "read-only")) {
-        try appendOwnedArg(&argv, allocator, "--ro-bind");
-        try appendOwnedArg(&argv, allocator, resolved_cwd);
-        try appendOwnedArg(&argv, allocator, resolved_cwd);
-    } else {
-        try appendOwnedArg(&argv, allocator, "--bind");
-        try appendOwnedArg(&argv, allocator, resolved_cwd);
-        try appendOwnedArg(&argv, allocator, resolved_cwd);
-        if (temp_dir) |dir| {
-            try appendOwnedArg(&argv, allocator, "--bind");
-            try appendOwnedArg(&argv, allocator, dir);
-            try appendOwnedArg(&argv, allocator, dir);
-        }
-    }
-
-    try appendOwnedArg(&argv, allocator, "--chdir");
-    try appendOwnedArg(&argv, allocator, resolved_cwd);
-    try appendOwnedArg(&argv, allocator, "--");
-    try appendOwnedArg(&argv, allocator, "/bin/sh");
-    try appendOwnedArg(&argv, allocator, "-c");
-    try appendOwnedArg(&argv, allocator, command);
+    try appendLinuxBwrapArgv(
+        &argv,
+        allocator,
+        linuxBwrapPath() orelse return error.SandboxBackendUnavailable,
+        resolved_cwd,
+        sandbox_profile,
+        temp_dir,
+        command,
+    );
 
     const owned_argv = try argv.toOwnedSlice();
     argv = .init(allocator);
@@ -1674,6 +1701,127 @@ fn buildLinuxBwrapPlan(
     errdefer plan.deinit(allocator);
     try applySessionEnvToPlan(allocator, &plan, child_env);
     return plan;
+}
+
+/// True when `stderr` carries a sandbox BACKEND startup failure -- the
+/// isolation wrapper itself could not initialise, so the command never ran.
+///
+/// Deliberately narrow. The `bwrap:` prefix alone is not enough: a command is
+/// free to print that string itself, and misreporting an ordinary command
+/// failure as a sandbox failure would send the reader off fixing their kernel.
+/// So both halves have to match -- bwrap's own prefix AND one of the setup
+/// failures it exits on. Everything it can say here is a hard stop; none of
+/// them is something a retry fixes.
+fn sandboxStartupFailure(stderr: []const u8) bool {
+    if (std.mem.indexOf(u8, stderr, "bwrap: ") == null) return false;
+    for ([_][]const u8{
+        // Unprivileged user namespaces unavailable or restricted. This is
+        // the case that matters: a hardened kernel, sysctl
+        // kernel.unprivileged_userns_clone=0, or an AppArmor restriction.
+        "No permissions to creating new namespace",
+        "Creating new namespace failed",
+        "user namespaces",
+        "setting up uid map",
+        // The mount phase failing: a broken /proc, a missing bind source,
+        // or a kernel that refuses the devtmpfs.
+        "Can't mount",
+        "Can't create file at",
+        "Unable to create sync pipe",
+    }) |needle| {
+        if (std.mem.indexOf(u8, stderr, needle) != null) return true;
+    }
+    return false;
+}
+
+/// Build the full bwrap command line for one sandboxed shell command.
+///
+/// Split out of `buildLinuxBwrapPlan` so the argv -- and above all its ORDER
+/// -- is testable on every OS. `buildLinuxBwrapPlan` can only run where a
+/// bwrap binary exists, which is never on the macOS dev machines and CI leg
+/// where most of this suite runs, so the ordering contract below had no test
+/// at all and silently inverted. `bwrap_path` is passed in rather than
+/// resolved here for the same reason.
+///
+/// ---------------------------------------------------------------------
+/// MOUNT ORDER IS LOAD-BEARING. bwrap(1) on the filesystem options: they
+/// "are applied in the order they are given as arguments." An operation
+/// whose target CONTAINS an earlier operation's target covers it.
+///
+/// This argv used to be built as
+///     --proc /proc --dev /dev --ro-bind / /
+/// which created a fresh procfs and a fresh devtmpfs and then mounted the
+/// host's read-only root straight over the top of both, because `/` contains
+/// `/proc` and `/dev`. The child therefore saw the HOST /dev, read-only, so
+/// every `>/dev/null` and `2>/dev/null` failed with EACCES.
+///
+/// On Ubuntu that was not cosmetic but total: /bin/sh is dash, `.` is a POSIX
+/// special built-in, and a failed redirection on one aborts a non-interactive
+/// shell. Since every command is prefixed with a snapshot source, EVERY Bash
+/// tool call died as
+///     /bin/sh: 1: cannot create /dev/null: Permission denied
+/// with exit 2, before reaching the real command. macOS was unaffected: a
+/// different backend, and bash does not abort on that case.
+///
+/// Correct order, broadest target first:
+///   1. `--ro-bind / /`  the read-only host tree the child may read
+///   2. `--proc /proc`   fresh procfs, no longer covered by (1)
+///      `--dev /dev`     fresh devtmpfs -- null, zero, full, random, urandom,
+///                       tty, plus stdin/stdout/stderr/fd symlinks
+///   3. the writable binds, so nothing can cover THEM either
+///
+/// This is strictly a reordering: the root is still read-only, the network is
+/// still unshared, and the only writable paths are still the workspace and
+/// (outside `read-only`) the scoped temp dir.
+fn appendLinuxBwrapArgv(
+    argv: *std.array_list.Managed([]const u8),
+    allocator: std.mem.Allocator,
+    bwrap_path: []const u8,
+    resolved_cwd: []const u8,
+    sandbox_profile: []const u8,
+    temp_dir: ?[]const u8,
+    command: []const u8,
+) !void {
+    try appendOwnedArg(argv, allocator, bwrap_path);
+    try appendOwnedArg(argv, allocator, "--die-with-parent");
+    try appendOwnedArg(argv, allocator, "--new-session");
+    // Namespace flags are position-independent: bwrap parses the whole argv,
+    // then unshares, then builds the new root. Mount operations are not.
+    try appendOwnedArg(argv, allocator, "--unshare-net");
+
+    // (1) the read-only host tree. MUST precede --proc/--dev and the
+    // writable binds -- see the contract above.
+    try appendOwnedArg(argv, allocator, "--ro-bind");
+    try appendOwnedArg(argv, allocator, "/");
+    try appendOwnedArg(argv, allocator, "/");
+
+    // (2) fresh procfs and devtmpfs, now safe from being covered.
+    try appendOwnedArg(argv, allocator, "--proc");
+    try appendOwnedArg(argv, allocator, "/proc");
+    try appendOwnedArg(argv, allocator, "--dev");
+    try appendOwnedArg(argv, allocator, "/dev");
+
+    // (3) the workspace, last, so the read-only root cannot cover it.
+    if (std.mem.eql(u8, sandbox_profile, "read-only")) {
+        try appendOwnedArg(argv, allocator, "--ro-bind");
+        try appendOwnedArg(argv, allocator, resolved_cwd);
+        try appendOwnedArg(argv, allocator, resolved_cwd);
+    } else {
+        try appendOwnedArg(argv, allocator, "--bind");
+        try appendOwnedArg(argv, allocator, resolved_cwd);
+        try appendOwnedArg(argv, allocator, resolved_cwd);
+        if (temp_dir) |dir| {
+            try appendOwnedArg(argv, allocator, "--bind");
+            try appendOwnedArg(argv, allocator, dir);
+            try appendOwnedArg(argv, allocator, dir);
+        }
+    }
+
+    try appendOwnedArg(argv, allocator, "--chdir");
+    try appendOwnedArg(argv, allocator, resolved_cwd);
+    try appendOwnedArg(argv, allocator, "--");
+    try appendOwnedArg(argv, allocator, "/bin/sh");
+    try appendOwnedArg(argv, allocator, "-c");
+    try appendOwnedArg(argv, allocator, command);
 }
 
 fn buildMacosProfile(
@@ -1771,8 +1919,48 @@ fn buildMacosProfile(
             "(allow file-read* (literal \"/dev/random\"))\n" ++
             "(allow file-read* (literal \"/dev/zero\"))\n" ++
             "(allow file-read* (literal \"/dev/tty\"))\n" ++
+            // The standard-stream aliases and the fd directory they point
+            // at. `/dev/stdout` and `/dev/stderr` are symlinks to `fd/1`
+            // and `fd/2`, so the subpath rule is what actually grants them
+            // -- the literals are there so a profile reader can see the
+            // intent, and so a platform that makes them real nodes is
+            // covered too.
+            //
+            // These exist for cross-platform PARITY with the Linux backend.
+            // bwrap's `--dev` populates the child /dev from a fixed list
+            // (bubblewrap.c: `devnodes[] = { "null", "zero", "full",
+            // "random", "urandom", "tty" }`) plus symlinks `stdin`/
+            // `stdout`/`stderr` -> /proc/self/fd/N and `fd` ->
+            // /proc/self/fd, all writable. Seatbelt allowed writes to
+            // /dev/null and /dev/tty only, so `echo x >/dev/stdout`,
+            // `>/dev/fd/1` and `>/dev/zero` were "Operation not permitted"
+            // on macOS and fine on Linux: the same command, two verdicts,
+            // decided by host OS rather than by policy.
+            //
+            // None of these is a new capability. /dev/zero discards writes,
+            // and /dev/stdout, /dev/stderr and /dev/fd/N only re-open file
+            // descriptors the process already holds -- a command that can
+            // `echo x` can already write to its own stdout.
+            //
+            // /dev/full is deliberately absent: it does not exist on macOS,
+            // so there is nothing to allow.
+            //
+            // One asymmetry is deliberate and stays: /dev/random and
+            // /dev/urandom are readable but NOT writable here, while
+            // bwrap's devtmpfs binds them read-write. Writing them reseeds
+            // the HOST entropy pool, which is a side effect outside the
+            // workspace and not something any command needs; closing the
+            // parity gap in the permissive direction is not worth it.
+            "(allow file-read* (literal \"/dev/stdin\"))\n" ++
+            "(allow file-read* (literal \"/dev/stdout\"))\n" ++
+            "(allow file-read* (literal \"/dev/stderr\"))\n" ++
+            "(allow file-read* (subpath \"/dev/fd\"))\n" ++
             "(allow file-write-data (literal \"/dev/null\"))\n" ++
-            "(allow file-write-data (literal \"/dev/tty\"))\n",
+            "(allow file-write-data (literal \"/dev/tty\"))\n" ++
+            "(allow file-write-data (literal \"/dev/zero\"))\n" ++
+            "(allow file-write-data (literal \"/dev/stdout\"))\n" ++
+            "(allow file-write-data (literal \"/dev/stderr\"))\n" ++
+            "(allow file-write-data (subpath \"/dev/fd\"))\n",
     );
 
     try appendReadAccess(&out, allocator, original_cwd);
@@ -2859,6 +3047,205 @@ test "workspace-write macos shell sandbox blocks writes outside workspace" {
     try testing.expect(std.Io.Dir.accessAbsolute(rt.io, outside, .{}) == error.FileNotFound);
 }
 
+/// Index of the first occurrence of `flag` in a built argv, or null.
+fn argvIndexOf(argv: []const []const u8, flag: []const u8) ?usize {
+    for (argv, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, flag)) return i;
+    }
+    return null;
+}
+
+/// Index of the first `flag` whose next two arguments are both `target`,
+/// i.e. a `--<bind-kind> <target> <target>` triple. Needed because
+/// `--ro-bind` appears more than once in a read-only plan.
+fn argvIndexOfBind(argv: []const []const u8, flag: []const u8, target: []const u8) ?usize {
+    var i: usize = 0;
+    while (i + 2 < argv.len) : (i += 1) {
+        if (std.mem.eql(u8, argv[i], flag) and
+            std.mem.eql(u8, argv[i + 1], target) and
+            std.mem.eql(u8, argv[i + 2], target)) return i;
+    }
+    return null;
+}
+
+test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the workspace" {
+    // Runs on EVERY OS on purpose. This is the test the Linux-wide Bash
+    // outage got past: the only bwrap coverage in the tree went through
+    // `buildLinuxBwrapPlan`, which needs a real bwrap binary and so skipped
+    // itself everywhere the suite actually runs. `appendLinuxBwrapArgv`
+    // takes the bwrap path as an argument precisely so the ORDER can be
+    // asserted with no bwrap installed.
+    //
+    // bwrap applies filesystem operations in argv order, and a later
+    // operation whose target contains an earlier one's target covers it.
+    // The argv used to end with `--ro-bind / /`, which buried the fresh
+    // /dev under the host's read-only one -- so `2>/dev/null` was EACCES
+    // and, under dash, aborted the shell before the real command ran.
+    for ([_][]const u8{ "workspace-write", "no-network", "read-only" }) |profile| {
+        var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer {
+            for (argv.items) |arg| testing.allocator.free(arg);
+            argv.deinit();
+        }
+
+        const read_only = std.mem.eql(u8, profile, "read-only");
+        try appendLinuxBwrapArgv(
+            &argv,
+            testing.allocator,
+            "/usr/bin/bwrap",
+            "/workspace",
+            profile,
+            if (read_only) null else "/tmp/zcode-scratch",
+            "echo hi",
+        );
+        const items = argv.items;
+
+        const ro_root = argvIndexOfBind(items, "--ro-bind", "/") orelse
+            return error.MissingReadOnlyRootBind;
+        const proc = argvIndexOf(items, "--proc") orelse return error.MissingProc;
+        const dev = argvIndexOf(items, "--dev") orelse return error.MissingDev;
+
+        // THE contract: the read-only root comes first, so nothing it
+        // contains gets covered by it.
+        try testing.expect(ro_root < proc);
+        try testing.expect(ro_root < dev);
+
+        // The workspace bind is last of the mounts, so the read-only root
+        // cannot cover it either.
+        const ws_flag = if (read_only) "--ro-bind" else "--bind";
+        const workspace = argvIndexOfBind(items, ws_flag, "/workspace") orelse
+            return error.MissingWorkspaceBind;
+        try testing.expect(ro_root < workspace);
+        try testing.expect(proc < workspace);
+        try testing.expect(dev < workspace);
+
+        // ...and so is the writable scratch dir, when there is one.
+        if (!read_only) {
+            const scratch = argvIndexOfBind(items, "--bind", "/tmp/zcode-scratch") orelse
+                return error.MissingScratchBind;
+            try testing.expect(ro_root < scratch);
+            try testing.expect(dev < scratch);
+        }
+
+        // Reordering must not have dropped any of the confinement. These
+        // are the properties that make the sandbox a sandbox, and a future
+        // reorder that loses one has to fail here.
+        try testing.expect(argvIndexOf(items, "--unshare-net") != null);
+        try testing.expect(argvIndexOf(items, "--die-with-parent") != null);
+        try testing.expect(argvIndexOf(items, "--new-session") != null);
+        // The root is bound READ-ONLY, never writably.
+        try testing.expect(argvIndexOfBind(items, "--bind", "/") == null);
+        // read-only means the workspace itself is not writable.
+        if (read_only) {
+            try testing.expect(argvIndexOfBind(items, "--bind", "/workspace") == null);
+        }
+
+        // The command is the last argument, behind `-- /bin/sh -c`.
+        try testing.expectEqualStrings("echo hi", items[items.len - 1]);
+        try testing.expectEqualStrings("-c", items[items.len - 2]);
+        try testing.expectEqualStrings("/bin/sh", items[items.len - 3]);
+        try testing.expectEqualStrings("--", items[items.len - 4]);
+        // ...and the child starts in the workspace.
+        const chdir = argvIndexOf(items, "--chdir") orelse return error.MissingChdir;
+        try testing.expectEqualStrings("/workspace", items[chdir + 1]);
+        try testing.expectEqualStrings("/usr/bin/bwrap", items[0]);
+    }
+}
+
+test "a sandbox that cannot start is reported as such, not as a command failure" {
+    // Runs on every OS: the classifier is pure string work, and the hosts
+    // where bwrap genuinely cannot start a namespace are exactly the hosts
+    // this suite cannot be run on.
+    //
+    // The real messages bwrap exits with. Each of these means the command
+    // never ran, so reporting it as the command's own failure sends the
+    // reader to debug the wrong thing.
+    for ([_][]const u8{
+        "bwrap: No permissions to creating new namespace, likely because the kernel does not allow non-privileged user namespaces.",
+        "bwrap: Creating new namespace failed, likely because the kernel does not support user namespaces.",
+        "bwrap: setting up uid map: Permission denied",
+        "bwrap: Can't mount proc on /newroot/proc: Operation not permitted",
+        "bwrap: Unable to create sync pipe",
+    }) |msg| {
+        if (!sandboxStartupFailure(msg)) {
+            std.debug.print("not classified as a sandbox startup failure: {s}\n", .{msg});
+            return error.SandboxStartupFailureNotDetected;
+        }
+    }
+
+    // ...and the false positives it must NOT claim. An ordinary command
+    // failure, including the /dev/null regression itself: that one IS the
+    // shell talking, the sandbox started fine, and calling it a sandbox
+    // startup failure would have hidden the real bug behind a kernel
+    // red herring.
+    for ([_][]const u8{
+        "",
+        "/bin/sh: 1: cannot create /dev/null: Permission denied",
+        "cat: nope.txt: No such file or directory",
+        // A command printing the prefix itself is not bwrap failing.
+        "bwrap: this is just something my script echoed",
+        "grep: user namespaces: No such file or directory",
+    }) |msg| {
+        if (sandboxStartupFailure(msg)) {
+            std.debug.print("wrongly classified as a sandbox startup failure: {s}\n", .{msg});
+            return error.SandboxStartupFailureFalsePositive;
+        }
+    }
+}
+
+test "a sandboxed Bash command can write to /dev/null on this platform" {
+    // The end-to-end counterpart to the argv-order test above: it proves the
+    // sandboxed shell can actually perform the device write that was
+    // failing, rather than just that the flags are in the right order.
+    //
+    // Gated on the backend being present, so it runs for real on the ubuntu
+    // CI leg (ci.yml installs bubblewrap) and on macOS, and skips with a
+    // visible reason anywhere the backend is missing. On Linux this is the
+    // ONLY test that would have caught the inverted mount order; on macOS it
+    // guards the equivalent Seatbelt /dev allowance.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) {
+        std.debug.print(
+            "SKIP: no enforced shell sandbox backend on this host " ++
+                "(need sandbox-exec on macOS, bwrap on Linux)\n",
+            .{},
+        );
+        return error.SkipZigTest;
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // The exact shape from the CI failure: a redirection to /dev/null
+    // followed by a command whose output proves the shell survived it. The
+    // broken sandbox produced "cannot create /dev/null: Permission denied"
+    // and exit 2, and never reached the `echo`.
+    const result = try run(testing.allocator, cwd, "echo hi >/dev/null && echo zdevok", 20, "workspace-write");
+    defer testing.allocator.free(result);
+
+    // Assert on the EXIT CODE, not on the marker alone: `run` echoes the
+    // command back as its first line ("$ echo hi >/dev/null && echo
+    // zdevok"), so searching for the marker would match that echo even on
+    // the failure this test exists to catch. The broken sandbox produced
+    // exit 2 before the `echo` ever ran.
+    if (std.mem.indexOf(u8, result, "[exit_code=0]") == null) {
+        std.debug.print("sandboxed /dev/null write failed; shell said:\n{s}\n", .{result});
+        return error.SandboxedDevNullWriteFailed;
+    }
+    // And the marker really was produced, on its own line, so the `&&`
+    // right-hand side actually ran rather than the shell exiting 0 early.
+    try testing.expect(std.mem.indexOf(u8, result, "\nzdevok\n") != null);
+    // The specific regression strings must be gone.
+    try testing.expect(std.mem.indexOf(u8, result, "cannot create /dev/null") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "Permission denied") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "[sandbox_startup_failed=true]") == null);
+    // The sandbox really was enforced -- a passing result from an
+    // unsandboxed fallback would prove nothing about the sandbox.
+    try testing.expect(std.mem.indexOf(u8, result, "\"sandbox_status\":\"enforced\"") != null);
+}
+
 test "macos sandbox profile allows /bin, /usr, and the select symlink root" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
 
@@ -2914,6 +3301,70 @@ test "macos sandbox can actually run sleep, which previously failed" {
     // Must NOT contain the previous-failure stderr message.
     try testing.expect(std.mem.indexOf(u8, result, "sleep: command not found") == null);
     try testing.expect(std.mem.indexOf(u8, result, "Error opening /private/var/select/sh") == null);
+}
+
+test "the Seatbelt /dev allowances match what bwrap's --dev gives the child" {
+    // Cross-platform parity. bwrap `--dev` populates the child /dev from a
+    // fixed list (bubblewrap.c: devnodes[] = { "null", "zero", "full",
+    // "random", "urandom", "tty" }) plus stdin/stdout/stderr -> /proc/self/
+    // fd/N and fd -> /proc/self/fd, all writable. Seatbelt permitted writes
+    // to /dev/null and /dev/tty only, so `echo x >/dev/stdout`, `>/dev/fd/1`
+    // and `>/dev/zero` were "Operation not permitted" on macOS and fine on
+    // Linux: one command, two verdicts, decided by host OS and not by policy.
+    //
+    // Asserted against the generated profile text so it runs on every OS --
+    // the end-to-end proof is the `/dev/null` test above, which does run
+    // under real sandbox-exec on macOS.
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "workspace-write",
+        null,
+    );
+    defer testing.allocator.free(profile);
+
+    // Writable: the sinks and the process's own already-open descriptors.
+    for ([_][]const u8{
+        "(allow file-write-data (literal \"/dev/null\"))",
+        "(allow file-write-data (literal \"/dev/tty\"))",
+        "(allow file-write-data (literal \"/dev/zero\"))",
+        "(allow file-write-data (literal \"/dev/stdout\"))",
+        "(allow file-write-data (literal \"/dev/stderr\"))",
+        "(allow file-write-data (subpath \"/dev/fd\"))",
+    }) |rule| {
+        if (std.mem.indexOf(u8, profile, rule) == null) {
+            std.debug.print("Seatbelt profile is missing: {s}\n", .{rule});
+            return error.MissingDevWriteAllowance;
+        }
+    }
+
+    // Readable: /dev/stdin and the fd directory, so `read < /dev/stdin` and
+    // `cat /dev/fd/3` behave the same on both platforms.
+    for ([_][]const u8{
+        "(allow file-read* (literal \"/dev/stdin\"))",
+        "(allow file-read* (subpath \"/dev/fd\"))",
+    }) |rule| {
+        try testing.expect(std.mem.indexOf(u8, profile, rule) != null);
+    }
+
+    // The deliberate asymmetry, pinned so it stays deliberate: /dev/random
+    // and /dev/urandom are READ-only here even though bwrap's devtmpfs binds
+    // them read-write, because writing them reseeds the HOST entropy pool --
+    // a side effect outside the workspace that no command needs. Parity is
+    // not a reason to widen a sandbox.
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-read* (literal \"/dev/urandom\"))") != null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-write-data (literal \"/dev/urandom\"))") == null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-write-data (literal \"/dev/random\"))") == null);
+
+    // And the profile is still default-deny with no blanket write anywhere:
+    // the new allowances must not have been bolted onto a widened base.
+    try testing.expect(std.mem.indexOf(u8, profile, "(deny default)") != null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-write-data (subpath \"/\"))") == null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-write* (subpath \"/\"))") == null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-write-data (subpath \"/dev\"))") == null);
+    // The workspace is the only thing granted a blanket write.
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-write* (subpath \"/workspace\"))") != null);
 }
 
 fn collectWithTimeout(
@@ -3295,29 +3746,80 @@ test "CLAUDE_ENV_FILE and the shell snapshot are both sourced before the command
     {
         const out = try wrapWithSourcedFiles(testing.allocator, "echo hi", "/tmp/snap.sh", null);
         defer testing.allocator.free(out);
-        try testing.expectEqualStrings(". '/tmp/snap.sh' 2>/dev/null || true; echo hi", out);
+        try testing.expectEqualStrings(
+            "if [ -r '/tmp/snap.sh' ]; then command . '/tmp/snap.sh' 2>/dev/null || true; fi; echo hi",
+            out,
+        );
     }
     // CLAUDE_ENV_FILE alone, which is the case the env-file seam adds.
     {
         const out = try wrapWithSourcedFiles(testing.allocator, "echo hi", null, "/tmp/envfile.sh");
         defer testing.allocator.free(out);
-        try testing.expectEqualStrings(". '/tmp/envfile.sh' 2>/dev/null || true; echo hi", out);
+        try testing.expectEqualStrings(
+            "if [ -r '/tmp/envfile.sh' ]; then command . '/tmp/envfile.sh' 2>/dev/null || true; fi; echo hi",
+            out,
+        );
     }
     // Both: snapshot first, env file second, so the operator's exports win.
     {
         const out = try wrapWithSourcedFiles(testing.allocator, "echo hi", "/tmp/snap.sh", "/tmp/envfile.sh");
         defer testing.allocator.free(out);
         try testing.expectEqualStrings(
-            ". '/tmp/snap.sh' 2>/dev/null || true; . '/tmp/envfile.sh' 2>/dev/null || true; echo hi",
+            "if [ -r '/tmp/snap.sh' ]; then command . '/tmp/snap.sh' 2>/dev/null || true; fi; " ++
+                "if [ -r '/tmp/envfile.sh' ]; then command . '/tmp/envfile.sh' 2>/dev/null || true; fi; echo hi",
             out,
         );
     }
     // A path with a quote in it is quoted, not concatenated into the script.
+    // Both occurrences (the test and the source) have to be quoted -- the
+    // guard doubled the number of places a path is interpolated.
     {
         const out = try wrapWithSourcedFiles(testing.allocator, "echo hi", null, "/tmp/a'b.sh");
         defer testing.allocator.free(out);
-        try testing.expectEqualStrings(". '/tmp/a'\"'\"'b.sh' 2>/dev/null || true; echo hi", out);
+        try testing.expectEqualStrings(
+            "if [ -r '/tmp/a'\"'\"'b.sh' ]; then command . '/tmp/a'\"'\"'b.sh' 2>/dev/null || true; fi; echo hi",
+            out,
+        );
     }
+}
+
+test "the sourcing wrapper cannot abort a non-interactive shell" {
+    // The regression this pins is the Linux-wide Bash outage: with the old
+    // `. 'f' 2>/dev/null || true;` form, `.` is a POSIX SPECIAL built-in, so
+    // an error in it aborts a non-interactive shell and `|| true` does not
+    // stop that. Two independent triggers existed:
+    //
+    //   * a FAILED REDIRECTION, which is what the broken bwrap mount order
+    //     produced -- /dev/null came from the host's read-only tree, so
+    //     `2>/dev/null` was EACCES and dash exited 2 before reaching the
+    //     real command. Every Bash tool call on Ubuntu returned
+    //     "/bin/sh: 1: cannot create /dev/null: Permission denied".
+    //   * a MISSING OR UNREADABLE FILE, which aborts even with a healthy
+    //     /dev/null. That one was latent on macOS too.
+    //
+    // Asserted on the generated string rather than by running a shell,
+    // because the abort is a property of /bin/sh and the two shells that
+    // matter (dash on Ubuntu, bash on macOS) abort on different subsets of
+    // these cases -- only the emitted form is testable on every OS.
+    const out = try wrapWithSourcedFiles(testing.allocator, "echo hi", "/tmp/snap.sh", null);
+    defer testing.allocator.free(out);
+
+    // `command` is what strips the special-built-in property. Without it a
+    // redirection failure kills the shell.
+    try testing.expect(std.mem.indexOf(u8, out, "command . '/tmp/snap.sh'") != null);
+    // A bare `. '<path>'` must not survive anywhere in the emitted script:
+    // that is precisely the form that aborts.
+    try testing.expect(std.mem.indexOf(u8, out, "; . '") == null);
+    try testing.expect(!std.mem.startsWith(u8, out, ". '"));
+    // The readability test is what keeps bash out of its "cannot open" abort,
+    // which `command` alone does not prevent.
+    try testing.expect(std.mem.indexOf(u8, out, "if [ -r '/tmp/snap.sh' ]; then") != null);
+    // Still in the SAME shell: a subshell would be abort-proof too, but it
+    // would discard the exports that are the whole point of the snapshot and
+    // of CLAUDE_ENV_FILE.
+    try testing.expect(std.mem.indexOf(u8, out, "( . ") == null);
+    // The command itself is still there, and still last.
+    try testing.expect(std.mem.endsWith(u8, out, "; echo hi"));
 }
 
 test "CLAUDE_ENV_FILE is sourced before EACH command, not once per session" {
@@ -3398,7 +3900,7 @@ test "CLAUDE_CODE_SHELL_PREFIX wraps the sourced command line, not just the raw 
     // runs: the snapshot source has to be INSIDE the quoted argument.
     const exec_str = plan.argv[plan.argv.len - 1];
     try testing.expectEqualStrings(
-        "/opt/audit/logger.sh '. '\"'\"'/tmp/snap.sh'\"'\"' 2>/dev/null || true; echo hi'",
+        "/opt/audit/logger.sh 'if [ -r '\"'\"'/tmp/snap.sh'\"'\"' ]; then command . '\"'\"'/tmp/snap.sh'\"'\"' 2>/dev/null || true; fi; echo hi'",
         exec_str,
     );
 }

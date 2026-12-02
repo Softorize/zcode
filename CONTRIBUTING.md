@@ -63,8 +63,12 @@ checking: `scripts/ci/gen_man.sh` (after any `--help` change) and
 `src/cli/repl_help.zig`).
 
 `scripts/ci/check_ci_gates.sh` is the meta-gate: it fails if a documented gate
-script is missing, if no workflow runs it, if a workflow skips tests per OS, or
-if a `setup-zig` pin drifts from `minimum_zig_version` in `build.zig.zon`.
+script is missing, if no workflow runs it, if a workflow skips tests per OS, if
+a `setup-zig` pin drifts from `minimum_zig_version` in `build.zig.zon`, or if a
+Linux job runs the test suite or the parity benchmark without installing
+bubblewrap (`bwrap` is the only enforced shell-sandbox backend on Linux, and
+without it the sandbox tests skip themselves and the benchmark silently
+measures the unisolated fallback).
 
 ## Change scope
 

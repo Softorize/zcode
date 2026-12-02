@@ -416,6 +416,8 @@ jobs:
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
+      - name: Install system dependencies
+        run: sudo apt-get install -yq ripgrep bubblewrap
       - name: Run CLI smoke suite
         run: bash scripts/ci/cli_smoke.sh
       - name: Run tests
@@ -503,6 +505,48 @@ cat >> "$gate_comment/.github/workflows/ci.yml" <<'YML'
           zig build fuzz-core
 YML
 check "ci gate meta-check ignores a zig test spelled inside a comment" gate_passes "$gate_comment"
+
+# (6) A Linux job that runs the tests without installing the sandbox backend.
+# bwrap is the only enforced shell-sandbox backend on Linux, so its absence
+# makes the sandboxed-shell tests skip themselves and the benchmark's
+# Bash-dependent scenarios measure the unsandboxed fallback -- both silent.
+gate_nobwrap="$(make_gate_fixture linux-tests-without-bwrap)"
+sed 's|^\( *\)run: sudo apt-get install -yq ripgrep bubblewrap|\1run: sudo apt-get install -yq ripgrep|' \
+  "$gate_nobwrap/.github/workflows/ci.yml" > "$tmp/gate-nobwrap-ci.yml"
+mv "$tmp/gate-nobwrap-ci.yml" "$gate_nobwrap/.github/workflows/ci.yml"
+check "ci gate meta-check catches a Linux test job with no bubblewrap" gate_fails "$gate_nobwrap"
+
+# ... and the same regression spelled as a commented-out install, which is
+# how a "temporarily disable this" edit actually looks.
+gate_bwrap_comment="$(make_gate_fixture bwrap-commented-out)"
+sed 's|^\( *\)run: sudo apt-get install -yq ripgrep bubblewrap|\1# run: sudo apt-get install -yq ripgrep bubblewrap|' \
+  "$gate_bwrap_comment/.github/workflows/ci.yml" > "$tmp/gate-bwrapc-ci.yml"
+mv "$tmp/gate-bwrapc-ci.yml" "$gate_bwrap_comment/.github/workflows/ci.yml"
+check "ci gate meta-check catches a commented-out bubblewrap install" gate_fails "$gate_bwrap_comment"
+
+# A job that runs the parity benchmark is covered by rule 6 too: the
+# benchmark's Bash leg exercises the sandbox exactly like the test suite.
+gate_bench="$(make_gate_fixture bench-without-bwrap)"
+cat >> "$gate_bench/.github/workflows/ci.yml" <<'YML'
+  parity-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the parity baseline
+        run: bench/run.sh --check-baseline --jobs 4
+YML
+check "ci gate meta-check catches a benchmark job with no bubblewrap" gate_fails "$gate_bench"
+
+# A macOS-only job needs no bwrap: rule 6 must not fire on it, or it becomes
+# a demand to apt-get on a platform that has no apt.
+gate_macos_only="$(make_gate_fixture macos-only-job)"
+cat >> "$gate_macos_only/.github/workflows/ci.yml" <<'YML'
+  notarize:
+    runs-on: macos-latest
+    steps:
+      - name: Run tests
+        run: zig build test
+YML
+check "ci gate meta-check leaves a macOS-only test job alone" gate_passes "$gate_macos_only"
 
 # --- 4. exit codes ---------------------------------------------------
 check "unknown flag exits 2" exit_code_is 2 "$BIN" --this-flag-does-not-exist

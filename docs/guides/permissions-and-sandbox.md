@@ -138,6 +138,41 @@ warning for as long as it is set.
 On Linux, install bubblewrap (`apt-get install bubblewrap`). On macOS,
 `sandbox-exec` ships with the OS.
 
+#### When bwrap is installed but cannot start
+
+Having the binary is not the same as being able to use it. `bwrap` needs
+**unprivileged user namespaces**, and some hosts restrict them — a hardened
+kernel, `kernel.unprivileged_userns_clone=0`, a container without the right
+capabilities, or an AppArmor profile. The backend check only sees that the
+binary exists, so the refusal above does not fire; `bwrap` is executed and
+fails while setting the sandbox up.
+
+That case also fails closed, and says so explicitly rather than looking like
+the command's own failure:
+
+```
+[sandbox_startup_failed=true]
+The sandbox could not start, so the command did NOT run. ...
+```
+
+The command is not executed, and nothing is executed outside the sandbox.
+Retrying will not help. The ways forward are to fix the host (allow
+unprivileged user namespaces, or install/repair bubblewrap), to choose
+`danger-full-access` deliberately, or to set `ZCODE_ALLOW_UNISOLATED_SHELL=1`
+and accept an unisolated shell.
+
+### Device access is the same on both platforms
+
+Both backends let a sandboxed command write to the device files commands
+actually use — `/dev/null`, `/dev/tty`, `/dev/zero`, `/dev/stdout`,
+`/dev/stderr` and `/dev/fd/N` — so a redirection behaves the same on macOS
+and Linux. The standard-stream paths are not extra authority: they re-open
+file descriptors the command already holds.
+
+`/dev/random` and `/dev/urandom` are readable but **not** writable on either
+platform. Writing them reseeds the host entropy pool, which is a side effect
+outside the workspace.
+
 ## What else is in the way
 
 Beyond rules, modes and profiles, every tool call also passes:
