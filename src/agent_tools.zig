@@ -14,6 +14,7 @@ const approval_mod = @import("core/approval.zig");
 const permission_decision = @import("core/permission_decision.zig");
 const bash_mode_allow = @import("core/bash_mode_allow.zig");
 const sandbox_mod = @import("core/sandbox.zig");
+const worktree_isolation = @import("core/worktree_isolation.zig");
 const plugins_mod = @import("core/plugins.zig");
 const hooks_mod = @import("core/hooks.zig");
 const security_mod = @import("core/security.zig");
@@ -1278,6 +1279,13 @@ pub const ToolExecContext = struct {
     /// inside `cwd`. The slice is borrowed -- the runtime owns its lifetime
     /// for the session. Defaults empty so non-main call sites are unaffected.
     additional_directories: []const []const u8 = &.{},
+    /// `permissions.blockWritesOutsideWorkingDirectories`, resolved once at
+    /// session start (it is a settings read, not something to repeat per tool
+    /// call). While it is on, a bare `Write`/`Edit`/`NotebookEdit` allow rule
+    /// does NOT widen the in-bounds path set -- the key's whole purpose is to
+    /// take that grant back. Defaults false so non-main call sites behave as
+    /// they did.
+    block_writes_outside_working_dirs: bool = false,
     /// Live Claude Code permission mode for this session, threaded from the REPL
     /// (Shift+Tab cycling, Task 3). When set, the gate prefers its reference
     /// spelling over `cfg.approval_mode` so the reference modes
@@ -1567,6 +1575,63 @@ fn resolveBashSandboxProfile(
 fn sandboxProfileGrantsFullAccess(profile: []const u8) bool {
     return std.mem.eql(u8, profile, "danger-full-access") or
         std.mem.eql(u8, profile, "none");
+}
+
+/// The in-bounds path set for ONE call, assembled from the three documented
+/// rules that move it. One builder, used by both seams that judge a tool's
+/// paths (`executeToolCall`'s gate and `rewrittenArgsRefusal`'s re-check), so
+/// a rewrite cannot be measured against a wider boundary than the model's own
+/// arguments were.
+///
+/// `oob_storage` backs the out-of-bounds slice; it must outlive the returned
+/// `Bounds` (every caller declares it on the same stack frame).
+fn toolBounds(ctx: ToolExecContext, tool_name: []const u8, oob_storage: *[1][]const u8) sandbox_mod.Bounds {
+    return .{
+        .extra_dirs = ctx.additional_directories,
+        .out_of_bounds_dirs = worktree_isolation.outOfBoundsDirs(oob_storage),
+        .tool_unbounded_by_allow_rule = bareAllowRuleWidensTool(ctx, tool_name),
+    };
+}
+
+/// Does a BARE allow rule pre-approve `tool_name` outside the working
+/// directories for this session?
+///
+/// Docs (permissions, "Allow a file tool outside the working directories"):
+/// "To pre-approve paths outside them too, write the bare name of each tool
+/// you want, such as `Edit` or `Read`." Writing outside the working
+/// directories is a real grant, so three things must all hold:
+///
+///   * the call is one of the file-EDIT tools. zcode deliberately stops
+///     short of extending the same reading to the read-side tools (`Read`,
+///     `Grep`, `Glob`): their containment refusal is the only thing keeping
+///     an auto-approved read inside the workspace, and widening it has not
+///     been exercised the way the write side has;
+///   * an allow rule names that tool bare, not `Tool(*)` --
+///     `Store.hasBareAllow` is what distinguishes the two spellings; and
+///   * `permissions.blockWritesOutsideWorkingDirectories` is off. The key
+///     exists precisely to take this grant back, "in every permission mode",
+///     and the docs point at it as the reliable way to keep a file tool
+///     inside the working directories.
+fn bareAllowRuleWidensTool(ctx: ToolExecContext, tool_name: []const u8) bool {
+    if (!sandbox_mod.isolationProtectedTool(tool_name)) return false;
+    if (ctx.block_writes_outside_working_dirs) return false;
+    const rules = ctx.permission_rules orelse return false;
+    return rules.hasBareAllow(ctx.cwd, tool_name);
+}
+
+/// The documented worktree-isolation refusal: "Claude sees each refusal as a
+/// tool error that names the worktree and says how to proceed", and "To
+/// change a file in the main checkout, edit it yourself or start an
+/// interactive session there."
+fn worktreeIsolationRefusal(allocator: std.mem.Allocator, worktree: []const u8, tool_name: []const u8) ![]u8 {
+    const main_checkout = worktree_isolation.protectedCheckout() orelse "the main checkout";
+    return std.fmt.allocPrint(
+        allocator,
+        "{s} is blocked by the worktree isolation checks: this session is isolated in the worktree {s}, " ++
+            "and the path targets the main checkout {s}. Write the file inside the worktree instead; to change it " ++
+            "in the main checkout, the user must edit it themselves or start a session there.",
+        .{ tool_name, worktree, main_checkout },
+    );
 }
 
 /// Bypass-immune gate for a bash call that asks to turn off its own sandbox.
@@ -2309,12 +2374,23 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         return trace;
     }
 
-    const sandbox_decision = sandbox_mod.authorizeToolYoloDirs(ctx.cfg.sandbox, ctx.cwd, ctx.additional_directories, effective_name, args, ctx.yolo_mode);
+    var oob_storage: [1][]const u8 = undefined;
+    const sandbox_decision = sandbox_mod.authorizeToolBounds(
+        ctx.cfg.sandbox,
+        ctx.cwd,
+        toolBounds(ctx, effective_name, &oob_storage),
+        effective_name,
+        args,
+        ctx.yolo_mode,
+    );
     if (!sandbox_decision.allowed) {
         // Surface a transient prompt-line footer hint by bumping the recent
         // violation counter the REPL reads each frame (ui-render-12).
         sandbox_mod.recordViolation();
-        const output = try ctx.allocator.dupe(u8, sandbox_decision.reason);
+        const output = if (sandbox_decision.worktree_isolation)
+            try worktreeIsolationRefusal(ctx.allocator, ctx.cwd, effective_name)
+        else
+            try ctx.allocator.dupe(u8, sandbox_decision.reason);
         const trace = try buildToolTrace(ctx.allocator, effective_name, args, .BLOCKED, .blocked, false, 0, output);
         logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
         return trace;
@@ -3112,15 +3188,19 @@ fn rewrittenArgsRefusal(
     // Containment first, in the order `executeToolCall` runs these, so a
     // rewrite that leaves the workspace is reported as such rather than as
     // whatever a rule happens to say about it.
-    const sandbox_decision = sandbox_mod.authorizeToolYoloDirs(
+    var oob_storage: [1][]const u8 = undefined;
+    const sandbox_decision = sandbox_mod.authorizeToolBounds(
         ctx.cfg.sandbox,
         ctx.cwd,
-        ctx.additional_directories,
+        toolBounds(ctx, tool_name, &oob_storage),
         tool_name,
         rewritten,
         ctx.yolo_mode,
     );
     if (!sandbox_decision.allowed) {
+        if (sandbox_decision.worktree_isolation) {
+            return "the approved updatedInput targets the main checkout, which this worktree-isolated session may not edit";
+        }
         return "the approved updatedInput is refused by the sandbox";
     }
 

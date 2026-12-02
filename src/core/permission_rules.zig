@@ -195,6 +195,20 @@ pub const Rule = struct {
     /// process. `stripDangerous`'s comment makes the same point about why its
     /// own in-memory edits are not saved.
     ephemeral: bool = false,
+    /// True when this rule was written as the BARE tool name -- `Write`, not
+    /// `Write(*)` and not `Write(docs/**)`.
+    ///
+    /// Matching ignores it (`args_contains` is empty for both tool-wide
+    /// spellings, and both match every call). It exists for the one
+    /// documented power the bare spelling has and the parenthesised one does
+    /// not: pre-approving a file tool OUTSIDE the working directories. See
+    /// `Store.hasBareAllow`.
+    ///
+    /// False for a rule that did not come through the settings.json rule-string
+    /// grammar (a `rules.tsv` row, `/permissions add <tool> <content>`), since
+    /// those carry a tool/content pair with no spelling to read -- which fails
+    /// closed: no widening.
+    bare_name: bool = false,
 
     pub fn deinit(self: *Rule, allocator: std.mem.Allocator) void {
         self.scope.deinit(allocator);
@@ -418,7 +432,7 @@ pub const Store = struct {
         // tool id has no `Tool(content)` shape, so it bypasses the grammar.
         if (std.mem.startsWith(u8, trimmed, "mcp__")) {
             noteDeadRule(action, trimmed, "", trimmed, source_label);
-            try self.addRuleFlagged(action, scope, trimmed, "", source_path, 0, source_label, ephemeral);
+            try self.addRuleFlagged(action, scope, trimmed, "", source_path, 0, source_label, ephemeral, false);
             return;
         }
 
@@ -441,6 +455,7 @@ pub const Store = struct {
             0,
             source_label,
             ephemeral,
+            value.bare_name,
         );
     }
 
@@ -630,7 +645,7 @@ pub const Store = struct {
         source_line: usize,
         source_label: []const u8,
     ) !void {
-        return self.addRuleFlagged(action, scope, tool, args_contains, source_path, source_line, source_label, false);
+        return self.addRuleFlagged(action, scope, tool, args_contains, source_path, source_line, source_label, false, false);
     }
 
     fn addRuleFlagged(
@@ -643,6 +658,7 @@ pub const Store = struct {
         source_line: usize,
         source_label: []const u8,
         ephemeral: bool,
+        bare_name: bool,
     ) !void {
         try validateField("tool", tool, false);
         try validateField("args_contains", args_contains, true);
@@ -686,6 +702,7 @@ pub const Store = struct {
             .source_line = source_line,
             .source_label = try self.allocator.dupe(u8, source_label),
             .ephemeral = ephemeral,
+            .bare_name = bare_name,
         };
         errdefer rule.deinit(self.allocator);
         try self.rules.append(rule);
@@ -877,6 +894,43 @@ pub const Store = struct {
             }
         }
         return null;
+    }
+
+    /// True when an ALLOW rule in scope for `cwd` names `tool` BARE -- the
+    /// tool name with no parenthesised content at all.
+    ///
+    /// Docs (permissions, "Allow a file tool outside the working
+    /// directories"): "With an `Edit(*)`, `Write(*)`, or `NotebookEdit(*)`
+    /// allow rule, you pre-approve the tool only in the working directories.
+    /// To pre-approve paths outside them too, write the bare name of each
+    /// tool you want, such as `Edit` or `Read`." So the two spellings are NOT
+    /// interchangeable, and this is the predicate that tells them apart --
+    /// via `Rule.bare_name`, because `args_contains` cannot: the rule-string
+    /// grammar collapses an empty and a `*` content to the same tool-wide
+    /// rule (`permission_rule_string.parse`), which is right for matching and
+    /// loses exactly the distinction this grant turns on.
+    ///
+    /// Deliberately NOT `decide`: `decide` answers "is this call permitted",
+    /// which both spellings answer yes to. This answers the narrower "did the
+    /// operator write the form that carries the outside-the-workspace grant",
+    /// which is a question about the rule's TEXT.
+    ///
+    /// "the bare name of each tool you want" is per tool, so the match is on
+    /// the canonical tool name only -- no family substitution (a bare `Edit`
+    /// does not widen `Write`; `ruleToolCovers` already restricts that
+    /// substitution to rules that carry content) and no glob, so a blanket
+    /// `allow: ["*"]` cannot grant it either.
+    pub fn hasBareAllow(self: *const Store, cwd: []const u8, tool: []const u8) bool {
+        const call_tool = tool_name_map.canonicalCallName(tool);
+        for (self.rules.items) |*rule| {
+            if (rule.action != .allow) continue;
+            if (!rule.bare_name) continue;
+            if (rule.args_contains.len != 0) continue;
+            if (!std.mem.eql(u8, rule.tool, call_tool)) continue;
+            if (!scopeMatches(rule.scope, cwd)) continue;
+            return true;
+        }
+        return false;
     }
 
     /// Skill-tool permission decision (skills-02). Mirrors `decide`'s
@@ -1187,6 +1241,41 @@ fn disableBypassValue(doc: std.json.Value) bool {
         .bool => |b| b,
         else => false,
     };
+}
+
+/// `permissions.blockWritesOutsideWorkingDirectories` from ANY settings
+/// scope: managed policy, `--settings`, user, project or local.
+///
+/// Documented (permissions, "Block file-tool reads and writes outside the
+/// working directories"): with the key `true`, "the `Write`, `Edit`, and
+/// `NotebookEdit` tools refuse writes there" -- "in every permission mode,
+/// including `bypassPermissions`". It is the key that takes the bare-name
+/// allow grant back, which is exactly what the docs' own warning beside that
+/// grant says to use: "Don't rely on a file-tool `(*)` allow rule to keep the
+/// tool in the working directories ... Instead, block file-tool reads and
+/// writes outside the working directories."
+///
+/// Union across scopes, not last-wins: the key only ever RESTRICTS, so a
+/// scope that sets it cannot be undone by a scope that leaves it out. A
+/// malformed or unreadable source contributes nothing rather than failing the
+/// read.
+pub fn blockWritesOutsideWorkingDirectories(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    flag_path: ?[]const u8,
+) bool {
+    for (settings_sources.sourceOrder()) |source| {
+        var parsed = (settings_sources.readSource(allocator, cwd, source, flag_path) catch null) orelse continue;
+        defer parsed.deinit();
+        const perms = settings_sources.getObject(parsed.value, "permissions") orelse continue;
+        const value = perms.object.get("blockWritesOutsideWorkingDirectories") orelse continue;
+        switch (value) {
+            .bool => |b| if (b) return true,
+            .string => |s| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, s, " \t"), "true")) return true,
+            else => {},
+        }
+    }
+    return false;
 }
 
 /// config-layout-13: read `permissions.additionalDirectories` across every
@@ -4662,4 +4751,80 @@ test "bench-r2: disableBypassPermissionsMode is honoured from the ordinary setti
         .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}",
     });
     try testing.expect(bypassPermissionsDisabledInSettings(alloc, cwd, null));
+}
+
+test "hasBareAllow tells the bare tool name apart from Tool(*)" {
+    const allocator = testing.allocator;
+
+    {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        try store.addRuleString(.allow, .global, "Write", "", "user");
+        // Both spellings mean "every call" to the matcher...
+        try testing.expectEqual(Action.allow, store.decide("/repo", "Write", "file_path=/x").?.action);
+        // ...but only the bare one carries the outside-the-workspace grant.
+        try testing.expect(store.hasBareAllow("/repo", "Write"));
+    }
+
+    {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        try store.addRuleString(.allow, .global, "Write(*)", "", "user");
+        try testing.expectEqual(Action.allow, store.decide("/repo", "Write", "file_path=/x").?.action);
+        try testing.expect(!store.hasBareAllow("/repo", "Write"));
+    }
+
+    {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        try store.addRuleString(.allow, .global, "Write(docs/**)", "", "user");
+        try testing.expect(!store.hasBareAllow("/repo", "Write"));
+    }
+}
+
+test "hasBareAllow is per tool, and a blanket or non-allow rule does not grant it" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    // "write the bare name of each tool you want" -- no family substitution.
+    try store.addRuleString(.allow, .global, "Edit", "", "user");
+    try testing.expect(store.hasBareAllow("/repo", "Edit"));
+    try testing.expect(!store.hasBareAllow("/repo", "Write"));
+    try testing.expect(!store.hasBareAllow("/repo", "NotebookEdit"));
+
+    // A blanket tool glob is not the bare name of a tool. (It may be
+    // rejected outright as a dead allow rule, which is also fine here.)
+    store.addRuleString(.allow, .global, "*", "", "user") catch {};
+    try testing.expect(!store.hasBareAllow("/repo", "Write"));
+
+    // Only `allow` grants it.
+    try store.addRuleString(.deny, .global, "NotebookEdit", "", "user");
+    try store.addRuleString(.ask, .global, "MultiEdit", "", "user");
+    try testing.expect(!store.hasBareAllow("/repo", "NotebookEdit"));
+    try testing.expect(!store.hasBareAllow("/repo", "MultiEdit"));
+}
+
+test "hasBareAllow honours the rule's workspace scope" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    try store.addRuleString(.allow, .{ .workspace = "/repo-a" }, "Write", "", "project");
+    try testing.expect(store.hasBareAllow("/repo-a", "Write"));
+    try testing.expect(!store.hasBareAllow("/repo-b", "Write"));
+}
+
+test "a rule added as a tool/content pair is not read as the bare spelling" {
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    // `rules.tsv` rows and `/permissions add <tool> <content>` carry no
+    // spelling to read, so they fail closed: no widening. (A `Write(*)` rule
+    // flushed to rules.tsv and reloaded must not come back as the wider
+    // bare form.)
+    try store.addRule(.allow, .global, "Write", "", "", 0, "user");
+    try testing.expectEqual(Action.allow, store.decide("/repo", "Write", "file_path=/x").?.action);
+    try testing.expect(!store.hasBareAllow("/repo", "Write"));
 }

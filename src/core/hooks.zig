@@ -469,6 +469,19 @@ pub const HookRunResult = struct {
     permission: HookPermission = .none,
     permission_reason: ?[]u8 = null,
     retry: bool = false,
+    /// True when at least one hook that ran for this event FAILED -- a
+    /// non-zero exit that is not the event's blocking `2`, a timeout, a
+    /// spawn/transport error, a prompt-model error.
+    ///
+    /// Distinct from `blocked`, which is a verdict the hook deliberately
+    /// returned. Under the default `onFailure: "proceed"` a failure is
+    /// non-blocking, so `blocked` stays false and the only trace of it used to
+    /// be that `output` silently became the hook's STDERR. A caller that reads
+    /// `output` as data therefore could not tell a hook's answer from its
+    /// death rattle -- which matters for WorktreeCreate, whose documented
+    /// contract is that "any non-zero exit code makes worktree creation fail,
+    /// whatever your JSON says" and whose stdout IS the worktree path.
+    failed: bool = false,
 
     pub fn deinit(self: *HookRunResult, allocator: std.mem.Allocator) void {
         allocator.free(self.output);
@@ -1193,6 +1206,7 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
     const policy_scope_only = gate.policy_scope_only;
 
     var ran = false;
+    var failed = false;
     var last_output = try allocator.dupe(u8, "");
     errdefer allocator.free(last_output);
 
@@ -1267,7 +1281,7 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
             for (cfg.defs) |def| {
                 // `path` lets a disk-source `once:true` hook self-remove from its
                 // settings.json after running. Session hooks (below) pass null.
-                if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
+                if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output, &failed)) |early| {
                     return early;
                 }
             }
@@ -1293,13 +1307,13 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
     // blanket exemption.
     if (!policy_scope_only) {
         for (session_hooks.instance.all()) |def| {
-            if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
+            if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output, &failed)) |early| {
                 return early;
             }
         }
     }
 
-    return .{ .ran = ran, .blocked = false, .output = last_output };
+    return .{ .ran = ran, .blocked = false, .output = last_output, .failed = failed };
 }
 
 /// hooks-permissions-06: `hook_exec_mcp_tool.Invoker` adapter onto the real,
@@ -1352,6 +1366,7 @@ fn processDef(
     dedup: *std.StringHashMap(void),
     ran: *bool,
     last_output: *[]u8,
+    failed: *bool,
 ) !?HookRunResult {
     const engine_event = ctx.event;
     const tool_event = isToolEvent(engine_event);
@@ -1424,13 +1439,13 @@ fn processDef(
                 hook_exec_prompt.runAgentHook(allocator, def, payload)
             else
                 hook_exec_prompt.runPromptHook(allocator, def, payload)) catch
-                return failureResult(allocator, ctx, def, last_output, "could not run");
+                return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer outcome.deinit(allocator);
 
             // A model/parse failure is a FAILURE, not a verdict: `onFailure`
             // decides whether it proceeds or becomes the exit-2 outcome.
             if (outcome.error_message) |msg| {
-                if (try failureResult(allocator, ctx, def, last_output, msg)) |blocked_result| {
+                if (try failureResult(allocator, ctx, def, last_output, failed, msg)) |blocked_result| {
                     return blocked_result;
                 }
             }
@@ -1477,10 +1492,10 @@ fn processDef(
             const mcp_timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);
             const invoker: ?hook_exec_mcp_tool.Invoker = if (ctx.mcp_ctx != null) mcpToolInvoker else null;
             var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, &fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch
-                return failureResult(allocator, ctx, def, last_output, "could not run");
+                return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer outcome.deinit(allocator);
             if (outcome.error_message) |msg| {
-                if (try failureResult(allocator, ctx, def, last_output, msg)) |blocked_result| {
+                if (try failureResult(allocator, ctx, def, last_output, failed, msg)) |blocked_result| {
                     return blocked_result;
                 }
             }
@@ -1517,13 +1532,13 @@ fn processDef(
             const allowlist = hook_exec_http.readAllowlist(allocator, ctx.cwd);
             defer hook_exec_http.freeAllowlist(allowlist, allocator);
             var outcome = hook_exec_http.runHttpHook(allocator, def, payload, allowlist) catch
-                return failureResult(allocator, ctx, def, last_output, "could not run");
+                return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer outcome.deinit(allocator);
 
             // A transport error, an SSRF/allowlist refusal or a non-2xx status
             // is a failure; `onFailure` decides what it costs.
             if (outcome.error_message) |msg| {
-                if (try failureResult(allocator, ctx, def, last_output, msg)) |blocked_result| {
+                if (try failureResult(allocator, ctx, def, last_output, failed, msg)) |blocked_result| {
                     return blocked_result;
                 }
             }
@@ -1610,7 +1625,7 @@ fn processDef(
         if (def.hook_type == .script and def.script_inline) {
             const p = writeInlineScriptTempFile(allocator, zcode_home, def.body) catch |err| {
                 log_hooks.debug("failed to materialize inline script hook: {s}", .{@errorName(err)});
-                return failureResult(allocator, ctx, def, last_output, "could not start");
+                return failureResult(allocator, ctx, def, last_output, failed, "could not start");
             };
             inline_script_path = p;
             break :blk p;
@@ -1618,14 +1633,14 @@ fn processDef(
         break :blk def.body;
     };
     const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms) catch
-        return failureResult(allocator, ctx, def, last_output, "could not start");
+        return failureResult(allocator, ctx, def, last_output, failed, "could not start");
     defer allocator.free(run_res.stdout);
     defer allocator.free(run_res.stderr);
     if (run_res.timed_out) {
         // Task 16: a timed-out hook reports a `cancelled` response (reference
         // outcome 'cancelled'), so a consumer sees the run end rather than hang.
         hook_events.instance.emitResponse(engine_event, hook_id, def.body, "", "", null, .cancelled);
-        return failureResult(allocator, ctx, def, last_output, "timed out");
+        return failureResult(allocator, ctx, def, last_output, failed, "timed out");
     }
 
     var parsed = hook_io.parseOutput(allocator, run_res.stdout);
@@ -1738,7 +1753,7 @@ fn processDef(
     // closed when its interpreter is missing or its script has a syntax
     // error. Skipped when the hook already blocked on its own terms.
     if (!blocked and disp == .user_error) {
-        if (try failureResult(allocator, ctx, def, last_output, "exited non-zero")) |failed| return failed;
+        if (try failureResult(allocator, ctx, def, last_output, failed, "exited non-zero")) |failed_result| return failed_result;
     }
 
     // A blocking hook short-circuits; a non-blocking hook that carried
@@ -1770,6 +1785,7 @@ fn processDef(
             .permission = mapPermission(parsed.output.permission_decision),
             .permission_reason = try dupeOpt(allocator, parsed.output.permission_decision_reason orelse parsed.output.reason),
             .retry = parsed.output.retry orelse false,
+            .failed = failed.*,
         };
     }
 
@@ -1842,8 +1858,14 @@ fn failureResult(
     ctx: HookContext,
     def: hook_config.HookDef,
     last_output: *[]u8,
+    failed: *bool,
     what: []const u8,
 ) !?HookRunResult {
+    // Record the failure for every `onFailure` disposition, including the
+    // default `proceed` that returns null below: a caller that must fail
+    // closed on a dead hook (WorktreeCreate) needs to know it died even when
+    // the hook engine itself carries on. See `HookRunResult.failed`.
+    failed.* = true;
     const outcome = failureOutcomeFor(def, ctx.event);
     if (outcome == .proceed) return null;
 
@@ -1863,6 +1885,7 @@ fn failureResult(
         .stop_reason = try dupeOpt(allocator, reason),
         .permission = if (outcome == .deny) .deny else .none,
         .permission_reason = if (outcome == .deny) try dupeOpt(allocator, reason) else null,
+        .failed = true,
     };
 }
 

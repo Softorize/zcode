@@ -529,9 +529,11 @@ pub const CliOptions = struct {
     /// session only.
     plugin_urls: []const []const u8 = &.{},
     _owned_plugin_urls: bool = false,
-    /// `-w, --worktree[=name]`: create (or reuse) a git worktree for this
-    /// session before it starts. `worktree_name` is null for a bare
-    /// `--worktree`/`-w` (auto-generated name).
+    /// `-w, --worktree [name]` / `--worktree=name`: create (or reuse) an
+    /// isolated worktree for this session before it starts. `worktree_name`
+    /// is null for a bare `--worktree`/`-w` (auto-generated name); the
+    /// space-separated form is the documented spelling and is read by
+    /// `worktreeNameArg`.
     worktree_requested: bool = false,
     worktree_name: ?[]const u8 = null,
     /// `--tmux[=classic]`: gated on `--worktree`. null = flag absent;
@@ -1583,6 +1585,19 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 if (std.mem.indexOfScalar(u8, arg, '=')) |eq_idx| {
                     const raw = arg[eq_idx + 1 ..];
                     if (raw.len == 0) return error.MissingFlagValue;
+                    try rejectControlChars("--worktree", raw);
+                    options.worktree_name = raw;
+                } else if (worktreeNameArg(argv, i + 1)) |raw| {
+                    // cli-flags-08: the documented spelling is
+                    // `claude --worktree <name>` with a SPACE, and the name
+                    // is optional ("If you omit the name, Claude generates
+                    // one"). Only `--worktree=name` was accepted here, so
+                    // `--worktree feature-x` silently created an
+                    // auto-generated worktree and left `feature-x` to be
+                    // parsed as a prompt word -- and a `WorktreeCreate` hook
+                    // reading `name` from its payload got the generated slug
+                    // rather than the one the user asked for.
+                    i += 1;
                     try rejectControlChars("--worktree", raw);
                     options.worktree_name = raw;
                 }
@@ -3056,6 +3071,44 @@ fn isValidUuid(s: []const u8) bool {
     return true;
 }
 
+/// The subcommand words `parse` resolves from the first positional.
+///
+/// Needed only by `worktreeNameArg`: `--worktree` takes an OPTIONAL value, so
+/// deciding whether `argv[i+1]` is the worktree name or the start of the
+/// command means knowing which words are commands. Keep this list in step
+/// with the `head` comparisons at the end of `parse` -- a command missing
+/// from here is merely eaten by a `--worktree` that precedes it, never
+/// mis-run.
+const subcommand_heads = [_][]const u8{
+    "run",      "version",     "exec",     "completion", "models",
+    "provider", "providers",   "login",    "session",    "agents",
+    "daemon",   "kairos",      "ps",       "kill",       "stop",
+    "rm",       "attach",      "logs",     "import",     "hooks",
+    "config",   "marketplace", "plugins",  "plugin",     "commands",
+    "skills",   "skill",       "trust",    "doctor",     "prompt",
+    "auth",     "mcp",         "policy",   "benchmark",  "api",
+    "review",   "update",      "upgrade",  "install",    "respawn",
+    "project",  "audit",       "keychain", "help",
+};
+
+/// The value of a space-separated `--worktree <name>`, or null when the flag
+/// was given bare (so the name is auto-generated).
+///
+/// A following token is the name only when it is plainly one: present, not
+/// empty, not an option, not the `--` end-of-options marker, and not a
+/// subcommand word. Everything else leaves the flag bare, which is the
+/// documented default rather than an error.
+fn worktreeNameArg(argv: []const []const u8, next: usize) ?[]const u8 {
+    if (next >= argv.len) return null;
+    const raw = argv[next];
+    if (raw.len == 0) return null;
+    if (raw[0] == '-') return null;
+    for (subcommand_heads) |head| {
+        if (std.mem.eql(u8, raw, head)) return null;
+    }
+    return raw;
+}
+
 fn parseFlagValue(argv: []const []const u8, index: *usize, arg: []const u8, flag_name: []const u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, arg, '=')) |eq_idx| {
         const val = arg[eq_idx + 1 ..];
@@ -3217,7 +3270,8 @@ pub fn printUsage(writer: anytype) !void {
         \\      --allow-dangerously-skip-permissions  Permit (but do not itself enable) bypassing permission checks
         \\      --sandbox <profile>         read-only | workspace-write | no-network | danger-full-access
         \\      --cwd <path>
-        \\  -w, --worktree[=name]           Create (or reuse) a git worktree for this session
+        \\  -w, --worktree [name]           Create (or reuse) an isolated worktree for this session
+        \\                                  (a WorktreeCreate hook replaces the default git logic)
         \\      --tmux[=classic]            Spawn a detached tmux session rooted at the worktree (needs --worktree)
         \\      --add-dir <dir>             Additional directory to allow tool access to (repeatable)
         \\      --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
@@ -4925,6 +4979,48 @@ test "cli-flags-08: -w sets worktree_requested with no name; --worktree=name set
         defer opts.deinit(allocator);
         try testing.expect(opts.worktree_requested);
         try testing.expectEqualStrings("feature-x", opts.worktree_name.?);
+    }
+}
+
+test "cli-flags-08: --worktree <name> takes the name from the next argument" {
+    const allocator = testing.allocator;
+    {
+        // The documented spelling: `claude --worktree feature-auth`. The name
+        // has to survive, because a `WorktreeCreate` hook reads it from the
+        // payload and places the worktree by it.
+        const argv = [_][]const u8{ "--print", "--worktree", "feature-auth", "--", "do the thing" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expectEqualStrings("feature-auth", opts.worktree_name.?);
+        try testing.expectEqualStrings("do the thing", opts.prompt.?);
+    }
+    {
+        // A following flag is not a name: the flag stays bare.
+        const argv = [_][]const u8{ "--worktree", "--tmux", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqualStrings("", opts.tmux_mode.?);
+    }
+    {
+        // Nor is a subcommand word, or `--worktree run "x"` would lose the
+        // subcommand to the optional value.
+        const argv = [_][]const u8{ "--worktree", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqual(CommandKind.run, opts.command);
+    }
+    {
+        // Nothing after the flag at all.
+        const argv = [_][]const u8{"--worktree"};
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
     }
 }
 

@@ -1097,6 +1097,12 @@ pub const AgentRuntime = struct {
     /// exec context borrows the slice. Threaded into the sandbox so file ops
     /// on paths inside these roots pass authorization (permissions-05).
     additional_directories: [][]u8,
+    /// `permissions.blockWritesOutsideWorkingDirectories`, resolved once at
+    /// session start. Threaded into `ToolExecContext` so the containment gate
+    /// knows whether a bare `Write`/`Edit`/`NotebookEdit` allow rule may
+    /// widen the in-bounds path set -- see
+    /// `agent_tools.bareAllowRuleWidensTool`.
+    block_writes_outside_working_dirs: bool,
     original_auto_approve_high: bool,
     depth: u8 = 0,
     /// The session-level system prompt this runtime contributes, when it is
@@ -1515,6 +1521,15 @@ pub const AgentRuntime = struct {
             additional_directories = unionCliAdditionalDirectories(allocator, from_settings, cfg.additional_directories) catch from_settings;
         }
 
+        // Resolved here, beside the directory list it belongs with, because
+        // it is a settings read: repeating it per tool call would re-read
+        // every scope's settings.json for every Write. Same `is_test` guard
+        // as the list above so unit tests do not read the user's real files.
+        const block_writes_outside_working_dirs = if (@import("builtin").is_test)
+            false
+        else
+            permission_rules_mod.blockWritesOutsideWorkingDirectories(allocator, cwd, null);
+
         // bash-shell-02: source the user's rc once at session start and
         // capture aliases/functions/options into a snapshot the Bash tool
         // sources before every command. Best-effort: a null snapshot just
@@ -1620,6 +1635,7 @@ pub const AgentRuntime = struct {
             .permission_rules_path = permission_rules_path,
             .denial_tracking = denial_tracking_mod.State.init(),
             .additional_directories = additional_directories,
+            .block_writes_outside_working_dirs = block_writes_outside_working_dirs,
             .original_auto_approve_high = auto_approve_high,
             .token_status = .{},
             .token_status_lock = .init,
@@ -7410,6 +7426,7 @@ pub const AgentRuntime = struct {
             .control_plane_token = self.cfg.control_plane_token,
             .is_git_repo = isGitRepo(self.shell_cwd),
             .additional_directories = self.additional_directories,
+            .block_writes_outside_working_dirs = self.block_writes_outside_working_dirs,
             .permission_mode_override = self.permission_mode_override,
             .shell_snapshot_path = self.shell_snapshot_path,
             .web_fetch_ctx = self.buildWebFetchContext(),

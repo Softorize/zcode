@@ -7,6 +7,47 @@ const arg_parse = @import("../tools/arg_parse.zig");
 pub const Decision = struct {
     allowed: bool,
     reason: []const u8,
+    /// True when the refusal came from the worktree-isolation boundary rather
+    /// than from workspace containment or a profile rule. The caller turns it
+    /// into the documented tool error that "names the worktree and says how
+    /// to proceed", which needs both paths and therefore an allocator this
+    /// module does not have.
+    worktree_isolation: bool = false,
+};
+
+/// What counts as in-bounds for one tool call, beyond `cwd` itself.
+///
+/// Three documented rules move this boundary, and keeping them in one struct
+/// is what stops them being applied in two different orders at the two call
+/// sites that judge a tool's paths (`agent_tools.executeToolCall`'s gate and
+/// its `rewrittenArgsRefusal` re-check).
+pub const Bounds = struct {
+    /// Extra workspace roots (`--add-dir` / `/add-dir` /
+    /// `permissions.additionalDirectories`). Paths inside any of them are
+    /// in-bounds exactly like paths inside `cwd`.
+    extra_dirs: []const []const u8 = &.{},
+    /// Roots that are OUT of bounds for the file-edit tools however the rest
+    /// of the boundary reads -- the main checkout of a session isolated in a
+    /// worktree. Docs (worktrees, "How Claude Code enforces isolation"):
+    /// "Claude Code blocks an `Edit`, `Write`, or `NotebookEdit` that targets
+    /// a path in the main checkout."
+    out_of_bounds_dirs: []const []const u8 = &.{},
+    /// True when THIS call's tool carries a BARE allow rule that widens the
+    /// in-bounds set to the whole filesystem for it.
+    ///
+    /// Docs (permissions, "Allow a file tool outside the working
+    /// directories"): "With an `Edit(*)`, `Write(*)`, or `NotebookEdit(*)`
+    /// allow rule, you pre-approve the tool only in the working directories.
+    /// To pre-approve paths outside them too, write the bare name of each
+    /// tool you want, such as `Edit` or `Read`." The caller decides -- it is
+    /// the side that holds the rule store and the settings keys that take the
+    /// grant back (`permissions.blockWritesOutsideWorkingDirectories`).
+    ///
+    /// It widens containment only. The path-safety floor, the policy
+    /// `blocked_tools` list and the deny/ask rules all run elsewhere and are
+    /// untouched, which is what keeps "Some calls still aren't pre-approved,
+    /// such as writes to protected paths" true.
+    tool_unbounded_by_allow_rule: bool = false,
 };
 
 /// Lightweight recent-sandbox-violation counter that backs the prompt-line
@@ -86,6 +127,39 @@ pub fn authorizeToolYoloDirs(
     args: []const u8,
     yolo_mode: bool,
 ) Decision {
+    return authorizeToolBounds(profile, cwd, .{ .extra_dirs = extra_dirs }, tool_name, args, yolo_mode);
+}
+
+/// The full-boundary variant: every documented rule that moves the in-bounds
+/// path set for one call travels in `bounds`. `authorizeToolYoloDirs`
+/// delegates here with only `extra_dirs` set, so every existing call site and
+/// test keeps its exact behaviour.
+pub fn authorizeToolBounds(
+    profile: []const u8,
+    cwd: []const u8,
+    bounds: Bounds,
+    tool_name: []const u8,
+    args: []const u8,
+    yolo_mode: bool,
+) Decision {
+    // Worktree isolation is checked FIRST, above the yolo and
+    // `danger-full-access` bypasses, because it is not a permission: the docs
+    // describe it as enforcement a session carries ("You can't turn this
+    // check off" for the command-shape check in the same list), and a session
+    // that asked for `--worktree` asked for its main checkout to stay
+    // untouched whatever mode it later runs in. It only ever applies when a
+    // caller actually handed over an out-of-bounds root.
+    if (bounds.out_of_bounds_dirs.len > 0 and
+        isolationProtectedTool(tool_name) and
+        pathsReachInto(cwd, bounds, args))
+    {
+        return .{
+            .allowed = false,
+            .reason = "worktree isolation blocks an edit in the main checkout",
+            .worktree_isolation = true,
+        };
+    }
+
     if (yolo_mode) {
         return .{ .allowed = true, .reason = "" };
     }
@@ -94,7 +168,10 @@ pub fn authorizeToolYoloDirs(
         return .{ .allowed = true, .reason = "" };
     }
 
-    if (workspacePathRequired(tool_name) and !validateWorkspacePaths(cwd, extra_dirs, args)) {
+    if (workspacePathRequired(tool_name) and
+        !bounds.tool_unbounded_by_allow_rule and
+        !validateWorkspacePaths(cwd, bounds.extra_dirs, args))
+    {
         return .{ .allowed = false, .reason = "sandbox blocks paths outside workspace" };
     }
 
@@ -308,6 +385,80 @@ pub const path_arg_keys = [_][]const u8{
 /// drifts out of sync with `path_arg_keys`.
 pub fn pathArg(args: []const u8, key: []const u8) ?[]const u8 {
     return extractArg(args, key);
+}
+
+/// The tools a worktree-isolated session's file-edit check covers.
+///
+/// Docs (worktrees, "How Claude Code enforces isolation"): "**File edits**:
+/// Claude Code blocks an `Edit`, `Write`, or `NotebookEdit` that targets a
+/// path in the main checkout." The three other checks in that list are about
+/// a Bash/PowerShell/Monitor command's working directory and its git
+/// redirects, which are judged from command TEXT rather than from a path
+/// argument -- a different gate, not this one, so they are deliberately
+/// absent here rather than approximated.
+///
+/// `MultiEdit` is included because it is the legacy spelling of `Edit`
+/// (`permission_rules.EDIT_FAMILY_CALLS` treats the two as one family), and
+/// every dispatch synonym is listed because `matchesToolName` is exact.
+pub fn isolationProtectedTool(tool_name: []const u8) bool {
+    return matchesToolName(tool_name, &.{
+        "Write",        "write",         "file_write",
+        "Edit",         "edit",          "file_edit",
+        "MultiEdit",    "multi_edit",    "file_multi_edit",
+        "NotebookEdit", "notebook_edit",
+    });
+}
+
+/// True when any path argument of the call reaches into one of
+/// `bounds.out_of_bounds_dirs` from OUTSIDE the session's own directories.
+///
+/// The mirror image of `validateWorkspacePaths`: that asks "is every path
+/// inside the workspace", this asks "does any path reach into a root that is
+/// off limits". A relative path is resolved against `cwd` exactly as
+/// containment resolves it, so `Write(file_path="../main/x")` from inside the
+/// worktree is seen for what it is.
+///
+/// The workspace wins over the protected root, and it has to: the DEFAULT
+/// worktree location is a directory under the repository root, so the
+/// worktree is itself "a path in the main checkout" by prefix. Reading the
+/// check the other way round would refuse every edit an isolated session
+/// makes, including the ones it exists to allow.
+fn pathsReachInto(cwd: []const u8, bounds: Bounds, args: []const u8) bool {
+    for (path_arg_keys) |key| {
+        const value = extractArg(args, key) orelse continue;
+        // Inside the worktree (or an explicitly added directory) -> in bounds.
+        if (pathWithinWorkspace(cwd, bounds.extra_dirs, value)) continue;
+        if (pathWithinAnyRoot(cwd, bounds.out_of_bounds_dirs, value)) return true;
+    }
+    return false;
+}
+
+fn pathWithinAnyRoot(cwd: []const u8, roots: []const []const u8, raw_path: []const u8) bool {
+    if (roots.len == 0) return false;
+    const path = std.mem.trim(u8, raw_path, " \t\"'");
+    if (path.len == 0) return false;
+
+    var tilde_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const expanded = switch (expandTildePrefix(&tilde_buf, path)) {
+        .not_tilde => path,
+        .expanded => |abs| abs,
+        // Fail closed in the direction this predicate means: a `~` we cannot
+        // resolve is not something we can prove stays OUT of the protected
+        // checkout either, so treat it as reaching in.
+        .unresolvable => return true,
+    };
+
+    var norm_buf: [std.fs.max_path_bytes * 4]u8 = undefined;
+    var norm_fba = std.heap.FixedBufferAllocator.init(&norm_buf);
+    const canonical = if (std.fs.path.isAbsolute(expanded))
+        std.fs.path.resolve(norm_fba.allocator(), &.{expanded}) catch return true
+    else
+        std.fs.path.resolve(norm_fba.allocator(), &.{ cwd, expanded }) catch return true;
+
+    for (roots) |root| {
+        if (absolutePathWithinRoot(root, canonical)) return true;
+    }
+    return false;
 }
 
 fn validateWorkspacePaths(cwd: []const u8, extra_dirs: []const []const u8, args: []const u8) bool {
@@ -1191,4 +1342,139 @@ test "containment sees a path whose value forced the length-prefixed form" {
     // refused by containment rather than sailing through unseen.
     try testing.expect(!validateWorkspacePaths("/workspace", &.{}, prefixed));
     try testing.expect(validateWorkspacePaths("/workspace", &.{}, "path#18=/workspace/a,b.txt"));
+}
+
+// ── Worktree isolation and the bare-allow widening ────────────────────────
+
+test "worktree isolation refuses an edit into the main checkout and allows one inside the worktree" {
+    const worktree = "/repo/.claude/worktrees/feature";
+    const main_checkout = "/repo";
+    const oob = [_][]const u8{main_checkout};
+    const bounds: Bounds = .{ .out_of_bounds_dirs = &oob };
+
+    // The documented first check: "Claude Code blocks an Edit, Write, or
+    // NotebookEdit that targets a path in the main checkout."
+    const refused = authorizeToolBounds("workspace-write", worktree, bounds, "Write", "file_path=/repo/main.txt", false);
+    try testing.expect(!refused.allowed);
+    try testing.expect(refused.worktree_isolation);
+
+    // The default worktree location is itself under the repository root, so
+    // the workspace has to win over the protected root or an isolated
+    // session could not edit anything at all.
+    const allowed = authorizeToolBounds(
+        "workspace-write",
+        worktree,
+        bounds,
+        "Write",
+        "file_path=/repo/.claude/worktrees/feature/inside.txt",
+        false,
+    );
+    try testing.expect(allowed.allowed);
+}
+
+test "worktree isolation sees a relative path and a traversal out of the worktree" {
+    const worktree = "/repo/.claude/worktrees/feature";
+    const oob = [_][]const u8{"/repo"};
+    const bounds: Bounds = .{ .out_of_bounds_dirs = &oob };
+
+    const traversal = authorizeToolBounds(
+        "workspace-write",
+        worktree,
+        bounds,
+        "Edit",
+        "file_path=../../../main.txt",
+        false,
+    );
+    try testing.expect(!traversal.allowed);
+    try testing.expect(traversal.worktree_isolation);
+
+    const relative_inside = authorizeToolBounds("workspace-write", worktree, bounds, "Edit", "file_path=inside.txt", false);
+    try testing.expect(relative_inside.allowed);
+}
+
+test "worktree isolation outranks yolo and danger-full-access" {
+    const oob = [_][]const u8{"/repo"};
+    const bounds: Bounds = .{ .out_of_bounds_dirs = &oob };
+
+    // Isolation is enforcement a `--worktree` session carries, not a
+    // permission tier a bypass mode can step over.
+    const yolo = authorizeToolBounds("workspace-write", "/wt", bounds, "Write", "file_path=/repo/x", true);
+    try testing.expect(!yolo.allowed);
+    try testing.expect(yolo.worktree_isolation);
+
+    const full = authorizeToolBounds("danger-full-access", "/wt", bounds, "Write", "file_path=/repo/x", false);
+    try testing.expect(!full.allowed);
+}
+
+test "worktree isolation covers only the file-edit tools" {
+    const oob = [_][]const u8{"/repo"};
+    const bounds: Bounds = .{ .out_of_bounds_dirs = &oob };
+
+    for ([_][]const u8{ "Write", "write", "file_write", "Edit", "MultiEdit", "NotebookEdit", "notebook_edit" }) |name| {
+        try testing.expect(isolationProtectedTool(name));
+    }
+    // The command-shaped checks (working directory, git redirects, command
+    // shape) are judged from command TEXT by a different gate.
+    for ([_][]const u8{ "Bash", "shell", "Read", "Grep", "Glob", "ListDir" }) |name| {
+        try testing.expect(!isolationProtectedTool(name));
+    }
+
+    // A Read of the main checkout is not one of the four isolation checks.
+    // Ordinary workspace containment still has its say (it refuses the path
+    // for being outside the worktree), but the refusal must not be the
+    // isolation boundary's.
+    const read = authorizeToolBounds("workspace-write", "/repo/.claude/worktrees/f", bounds, "Read", "file_path=/repo/main.txt", false);
+    try testing.expect(!read.worktree_isolation);
+
+    // And with a bare `Read` allow rule widening containment, the same read
+    // goes through: isolation does not stand in its way.
+    const widened = authorizeToolBounds(
+        "workspace-write",
+        "/repo/.claude/worktrees/f",
+        .{ .out_of_bounds_dirs = &oob, .tool_unbounded_by_allow_rule = true },
+        "Read",
+        "file_path=/repo/main.txt",
+        false,
+    );
+    try testing.expect(widened.allowed);
+}
+
+test "an empty out-of-bounds set leaves every decision exactly as it was" {
+    const with_empty = authorizeToolBounds("workspace-write", "/repo", .{}, "Write", "file_path=/repo/x", false);
+    const legacy = authorizeToolYoloDirs("workspace-write", "/repo", &.{}, "Write", "file_path=/repo/x", false);
+    try testing.expectEqual(legacy.allowed, with_empty.allowed);
+    try testing.expect(!with_empty.worktree_isolation);
+}
+
+test "only a bare allow rule widens containment past the working directories" {
+    // `Write(*)`: containment still refuses the outside path.
+    const narrow = authorizeToolBounds("workspace-write", "/repo", .{}, "Write", "file_path=/elsewhere/outside.txt", false);
+    try testing.expect(!narrow.allowed);
+    try testing.expectEqualStrings("sandbox blocks paths outside workspace", narrow.reason);
+
+    // Bare `Write`: "To pre-approve paths outside them too, write the bare
+    // name of each tool you want."
+    const wide = authorizeToolBounds(
+        "workspace-write",
+        "/repo",
+        .{ .tool_unbounded_by_allow_rule = true },
+        "Write",
+        "file_path=/elsewhere/outside.txt",
+        false,
+    );
+    try testing.expect(wide.allowed);
+}
+
+test "the bare-allow widening does not reach past the worktree isolation boundary" {
+    const oob = [_][]const u8{"/repo"};
+    const decision = authorizeToolBounds(
+        "workspace-write",
+        "/wt",
+        .{ .out_of_bounds_dirs = &oob, .tool_unbounded_by_allow_rule = true },
+        "Write",
+        "file_path=/repo/main.txt",
+        false,
+    );
+    try testing.expect(!decision.allowed);
+    try testing.expect(decision.worktree_isolation);
 }
