@@ -259,7 +259,7 @@ cannot switch it off.
 | **Tools that execute** | `Bash`/`shell`, `Monitor`, `REPL`, `RunTests`, `TaskRun` and `Task{"action":"run"}` are gone from the tool set *and* refused at dispatch, so a name the model was never shown — or one replayed from resumed history — does not reach a process either. `WebFetch` is gone too. `Task`'s tracking actions still work. |
 | **Settings files** | No user, project or local `settings.json`. Managed/policy settings and the `--settings` a launcher passes are the only settings sources, so their `permissions`, `env`, `hooks` and helper keys all still apply. |
 | **Hooks** | Nothing from a scope that is not loaded — which is every scope except policy and `--settings`. The legacy `.zcode/hooks/*.sh` files are not discovered either, user or workspace. |
-| **MCP servers** | No project `.mcp.json`, no user/workspace scoped registry, no enterprise managed file, no plugin-contributed server. `--mcp-config` still connects. |
+| **MCP servers** | No project `.mcp.json`, no user/workspace scoped registry (neither `{zcode_home}/mcp/servers.json`, the file `zcode mcp add` writes, nor `~/.claude.json`), no plugin-contributed server. `--mcp-config` still connects, and the enterprise managed MCP file and its `allowedMcpServers` / `deniedMcpServers` policy still apply to what does — a restricted session is narrowed, not ungoverned. A server name that is not in the narrowed set is refused at connect time, never looked up in the registry instead. |
 | **Plugins** | None of the three installed roots, `<cwd>/.zcode/plugins` included. `--plugin-dir` / `--plugin-url` still load. |
 | **Commands, subagents, skills** | No disk scan: not `.claude/commands`, not `.claude/agents`, not `.claude/skills`, nor their `~/.claude` and `~/.zcode` counterparts. The built-in agents and bundled skills (compiled into the binary) and `--agents` still load. |
 | **Repo-supplied zcode config** | `<cwd>/.zcode/config.toml` and `.zcode/settings.local.toml` merge with **restricted authority** even in a directory the trust store approves: project preferences apply, the privileged half (`provider_base_url`, credentials, `[env]`, policy and permission keys) is dropped with a warning. |
@@ -294,7 +294,9 @@ Everything above is a decision about content from **inside** the sandbox. The
 launcher's own voice is untouched, because narrowing it would make the mode
 unusable rather than safe:
 
-- managed/policy settings, including policy-configured hooks;
+- managed/policy settings, including policy-configured hooks and the
+  enterprise MCP allow/deny policy — the lockdown removes the repository's
+  tooling, it does not remove the administrator's say over the rest;
 - `--settings`, `--mcp-config`, `--agents`, `--plugin-dir`/`--plugin-url`;
 - `~/.zcode/config.toml`, which is how the machine is pointed at a provider
   and a credential;

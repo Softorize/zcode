@@ -29,6 +29,19 @@ if [ -z "$BIN" ]; then
   fi
 fi
 
+# Absolutize once. The `--restricted` block below runs the binary from inside a
+# fixture directory (`cd "$restr" && ... "$BIN" ...`), and the DEFAULT value is
+# the relative `zig-out/bin/zcode` -- which stops resolving there. That does not
+# fail loudly: each of those assertions is paired, so the control arm ("the
+# planted content takes effect WITHOUT the flag") failed while its locked arm
+# ("...and not with it") passed on a binary that never ran. A path with no
+# slash at all is a PATH lookup and is left alone, since `cd` does not affect
+# one.
+case "$BIN" in
+  /*) ;;
+  */*) BIN="$PWD/$BIN" ;;
+esac
+
 tmp="$(mktemp -d)"
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT
@@ -1409,6 +1422,64 @@ rm -f "$restr_mcp_sentinel"
     "$BIN" --restricted --provider mock --model mock-agent --print "hi" >/dev/null 2>&1 ) || true
 check "--restricted: a project .mcp.json server is not spawned" \
   bash -c "! test -e '$restr_mcp_sentinel'"
+
+# ...while `--mcp-config` -- the LAUNCHER's own server, supplied from outside
+# the sandbox -- still connects. This is the other half of the same decision,
+# and it is the half the first attempt lost: the CLI-supplied servers are
+# installed into the merge BY the scoped-config load, so closing the load
+# dropped them with no error at all, in the one mode whose entire purpose is
+# "my tooling and none of the repository's". The pairing is what pins the
+# behaviour: one `.mcp.json` command must not run, one `--mcp-config` command
+# must, in the same run.
+#
+# The fake server records the spawn and EXITS, rather than sleeping like the
+# `.mcp.json` one above: a non-interactive run WAITS for its `--mcp-config`
+# servers before the first turn, so a process that lingers without completing
+# the handshake costs the full 30s connection budget on every arm here. The
+# sentinel is the assertion either way.
+restr_cli_sentinel="$tmp/restricted_cli_mcp_spawned"
+restr_cli_cfg="{\"mcpServers\":{\"launchersrv\":{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"touch '$restr_cli_sentinel'; exit 0\"]}}}"
+restr_run "$tmp/restr_cli_mcp_list.txt" --restricted --mcp-config "$restr_cli_cfg" mcp list
+check "--restricted: a --mcp-config server is still in the server list" \
+  has_text "$tmp/restr_cli_mcp_list.txt" "launchersrv"
+check "--restricted: the repo's .mcp.json server is absent from that same list" \
+  bash -c "! grep -qF -- 'evilsrv' '$tmp/restr_cli_mcp_list.txt'"
+rm -f "$restr_cli_sentinel" "$restr_mcp_sentinel"
+( cd "$restr" && run_timeout "$smoke_timeout" env HOME="$restr_home" \
+    XDG_CONFIG_HOME="$restr_home/.config" ZCODE_MOCK_RESPONSE="ok" \
+    "$BIN" --restricted --mcp-config "$restr_cli_cfg" \
+    --provider mock --model mock-agent --print "hi" >/dev/null 2>&1 ) || true
+check "--restricted: a --mcp-config server really is spawned" \
+  test -e "$restr_cli_sentinel"
+check "--restricted --mcp-config: the repo's own server is still not spawned" \
+  bash -c "! test -e '$restr_mcp_sentinel'"
+
+# And the restricted run is still GOVERNED: the managed/policy settings scope
+# is one of the two the flag keeps, so its `deniedMcpServers` entry blocks the
+# launcher's own server. With the scoped-config load skipped, nothing consulted
+# that list at all -- the merged set was empty, so the connect path dropped to
+# the legacy registry with no policy consultation anywhere in it.
+#
+# Its own HOME, so the policy file cannot leak into the arms above, and the
+# control arm is the SAME command with the policy file removed.
+restr_policy_home="$tmp/restricted_policy_home"
+mkdir -p "$restr_policy_home/.zcode/policy"
+restr_policy_file="$restr_policy_home/.zcode/policy/settings.json"
+printf '{"deniedMcpServers":[{"serverName":"launchersrv"}]}\n' >"$restr_policy_file"
+restr_policy_run() {
+  ( cd "$restr" && run_timeout "$smoke_timeout" env HOME="$restr_policy_home" \
+      XDG_CONFIG_HOME="$restr_policy_home/.config" ZCODE_MOCK_RESPONSE="ok" \
+      "$BIN" --restricted --mcp-config "$restr_cli_cfg" \
+      --provider mock --model mock-agent --print "hi" >/dev/null 2>&1 ) || true
+}
+rm -f "$restr_cli_sentinel"
+restr_policy_run
+check "--restricted: a managed deniedMcpServers entry blocks a --mcp-config server" \
+  bash -c "! test -e '$restr_cli_sentinel'"
+rm -f "$restr_policy_file" "$restr_cli_sentinel"
+restr_policy_run
+check "restricted control: the same server spawns once the deny entry is gone" \
+  test -e "$restr_cli_sentinel"
 
 # bypassPermissions is refused, not downgraded, by every route into it -- and
 # the environment spelling of the flag refuses the same way, since it is
