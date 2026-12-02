@@ -108,47 +108,70 @@ pub fn resolve(
         else => return err,
     }
 
-    // 2. Skills. `findByName` returns null when absent. A skill that exists but
-    //    is not user-invocable returns a message rather than falling through to
-    //    "unknown command" -- it tells the user why their `/name` did nothing.
-    if (try skills_mod.findByName(allocator, cwd, inv.name)) |found| {
-        var skill = found;
-        defer skill.deinit(allocator);
-        if (!skill.user_invocable) {
-            return .{ .message = try std.fmt.allocPrint(
-                allocator,
-                "skill '{s}' is not user-invocable",
-                .{inv.name},
-            ) };
-        }
-        // settings.json `skillOverrides: off` -- "Invoking a hidden skill by
-        // its full name returns the `skillOverrides` error instead of running
-        // it." Reported rather than falling through to "unknown command", so
-        // the user learns the skill exists and which setting is hiding it.
-        if (!skill.listing_visibility.listedToUser()) {
-            return .{ .message = try std.fmt.allocPrint(
-                allocator,
-                "skill '{s}' is turned off by the skillOverrides setting",
-                .{skill.name},
-            ) };
-        }
-        const prompt = try skills_mod.renderRun(allocator, cwd, inv.name, inv.args, session_id);
-        errdefer allocator.free(prompt);
-        const allowed = try dupeStrList(allocator, skill.allowed_tools);
-        errdefer skill_types.freeStrList(allocator, allowed);
-        const disallowed = try dupeStrList(allocator, skill.disallowed_tools);
-        errdefer skill_types.freeStrList(allocator, disallowed);
-        const name = try allocator.dupe(u8, skill.name);
-        skill_usage_mod.recordSkill(allocator, inv.name);
-        return .{ .expanded = .{
-            .prompt = prompt,
-            .allowed_tools = allowed,
-            .disallowed_tools = disallowed,
-            .name = name,
-        } };
-    }
+    // 2. Skills.
+    return resolveSkill(allocator, cwd, inv.name, inv.args, session_id);
+}
 
-    return .none;
+/// Resolve a SKILL invocation by name, with no custom-command step.
+///
+/// Both user-facing spellings of "run this skill" land here: `/name` (above,
+/// once the command registry has missed) and the built-in `/skill <name>
+/// <args>`, which names a skill and nothing else. They share this function
+/// rather than each calling `skills.renderRun`, because every gate and every
+/// piece of frontmatter the invoking turn has to act on is decided here --
+/// a second spelling with its own copy of the render call is a second spelling
+/// that silently skips whichever gate is added next. (That is exactly what
+/// happened: `/skill <name> <args>` reached `renderRun` directly and so honoured
+/// neither `skillOverrides` nor the skill's own `disallowed-tools`, while
+/// `/name` honoured both -- and the `/` typeahead emits the `/skill <name>`
+/// form.)
+///
+/// `findByName` returns null when absent, which becomes `.none` so the caller
+/// can fall through to its own unknown-command handling. A skill that exists
+/// but may not be invoked returns a `.message` instead, so the user learns why
+/// their invocation did nothing.
+pub fn resolveSkill(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+    session_id: []const u8,
+) !Outcome {
+    var skill = (try skills_mod.findByName(allocator, cwd, name)) orelse return .none;
+    defer skill.deinit(allocator);
+
+    if (!skill.user_invocable) {
+        return .{ .message = try std.fmt.allocPrint(
+            allocator,
+            "skill '{s}' is not user-invocable",
+            .{name},
+        ) };
+    }
+    // settings.json `skillOverrides: off` -- "Invoking a hidden skill by
+    // its full name returns the `skillOverrides` error instead of running
+    // it." Reported rather than falling through to "unknown command", so
+    // the user learns the skill exists and which setting is hiding it.
+    if (!skill.listing_visibility.listedToUser()) {
+        return .{ .message = try std.fmt.allocPrint(
+            allocator,
+            "skill '{s}' is turned off by the skillOverrides setting",
+            .{skill.name},
+        ) };
+    }
+    const prompt = try skills_mod.renderRun(allocator, cwd, name, args, session_id);
+    errdefer allocator.free(prompt);
+    const allowed = try dupeStrList(allocator, skill.allowed_tools);
+    errdefer skill_types.freeStrList(allocator, allowed);
+    const disallowed = try dupeStrList(allocator, skill.disallowed_tools);
+    errdefer skill_types.freeStrList(allocator, disallowed);
+    const owned_name = try allocator.dupe(u8, skill.name);
+    skill_usage_mod.recordSkill(allocator, name);
+    return .{ .expanded = .{
+        .prompt = prompt,
+        .allowed_tools = allowed,
+        .disallowed_tools = disallowed,
+        .name = owned_name,
+    } };
 }
 
 fn dupeStrList(allocator: std.mem.Allocator, items: []const []const u8) ![][]u8 {
@@ -326,6 +349,59 @@ test "resolve leaves disallowed_tools empty for a custom slash command" {
     };
     switch (outcome) {
         .expanded => |e| try testing.expectEqual(@as(usize, 0), e.disallowed_tools.len),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolve refuses a /name whose skill skillOverrides turned off" {
+    // The gate the `/skill <name> <args>` spelling used to walk straight past.
+    // Both spellings now share `resolveSkill`, so one test covers the rule and
+    // the REPL dispatch test covers the second spelling's wiring.
+    const allocator = testing.allocator;
+    const rt = @import("zcode_runtime");
+    const skill_settings = @import("skill_settings.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/hidden");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/hidden/SKILL.md",
+        .data = "---\nname: hidden\ndescription: Turned off from settings\n---\nHIDDEN-BODY is the body.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    var hidden_name = "hidden".*;
+    var entries = [_]skill_settings.Overrides.Entry{.{ .name = &hidden_name, .state = .off }};
+    skill_settings.test_entries = &entries;
+    defer skill_settings.test_entries = &.{};
+
+    var outcome = try resolve(allocator, cwd, "/hidden", "");
+    defer switch (outcome) {
+        .none => {},
+        .message => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .message => |m| {
+            try testing.expect(std.mem.indexOf(u8, m, "skillOverrides") != null);
+            try testing.expect(std.mem.indexOf(u8, m, "HIDDEN-BODY") == null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Without the override the same invocation runs, so the test is pinning the
+    // setting and not a broken skill fixture.
+    skill_settings.test_entries = &.{};
+    var open_outcome = try resolve(allocator, cwd, "/hidden", "");
+    defer switch (open_outcome) {
+        .none => {},
+        .message => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (open_outcome) {
+        .expanded => |e| try testing.expect(std.mem.indexOf(u8, e.prompt, "HIDDEN-BODY") != null),
         else => return error.TestUnexpectedResult,
     }
 }

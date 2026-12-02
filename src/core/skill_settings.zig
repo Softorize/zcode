@@ -51,18 +51,30 @@ pub const Overrides = struct {
     }
 };
 
+/// Test-only seam: the `skillOverrides` table `loadOverrides` reports in a test
+/// build. Empty by default, which is what keeps a developer's real
+/// `~/.claude/settings.json` out of the dozens of unit tests that call
+/// `skills.list` (see `loadOverrides`). A test that needs a skill to arrive
+/// through `list`/`findByName` already carrying a non-default state sets this
+/// and resets it to `&.{}` in a `defer`.
+///
+/// BORROWED: the entries (and their names) stay owned by the test;
+/// `loadOverrides` copies them into the owned table it returns, so the caller's
+/// usual `deinit` is still correct.
+pub var test_entries: []const Overrides.Entry = &.{};
+
 /// Load `skillOverrides` from every enabled settings source. A malformed or
 /// unreadable source is skipped; an entry whose value is not one of the four
 /// documented states is skipped too, so the skill keeps its default `.on`
 /// rather than being hidden by a typo. Never fails: an allocation failure
 /// yields the empty table, i.e. no overrides.
 ///
-/// Returns the empty table in a test build: `skills.list` is called from dozens
-/// of unit tests, and a developer's real `~/.claude/settings.json` must not be
-/// able to hide a skill out from under one of them. Tests that exercise the
-/// override logic build a table and call `skills.applyOverrides` directly.
+/// Reads `test_entries` instead of the settings sources in a test build:
+/// `skills.list` is called from dozens of unit tests, and a developer's real
+/// `~/.claude/settings.json` must not be able to hide a skill out from under
+/// one of them.
 pub fn loadOverrides(allocator: std.mem.Allocator, cwd: []const u8) Overrides {
-    if (@import("builtin").is_test) return .{};
+    if (@import("builtin").is_test) return copyEntries(allocator, test_entries);
     var list = std.array_list.Managed(Overrides.Entry).init(allocator);
     defer list.deinit();
     var ok = false;
@@ -103,6 +115,28 @@ pub fn loadOverrides(allocator: std.mem.Allocator, cwd: []const u8) Overrides {
     const owned = list.toOwnedSlice() catch return .{};
     ok = true;
     return .{ .entries = owned };
+}
+
+/// Deep-copy a borrowed entry list into an owned `Overrides`. Used only by the
+/// test seam above; an allocation failure yields the empty table, matching
+/// `loadOverrides`'s never-fails contract.
+fn copyEntries(allocator: std.mem.Allocator, entries: []const Overrides.Entry) Overrides {
+    if (entries.len == 0) return .{};
+    const out = allocator.alloc(Overrides.Entry, entries.len) catch return .{};
+    var filled: usize = 0;
+    for (entries, 0..) |e, i| {
+        out[i] = .{
+            .name = allocator.dupe(u8, e.name) catch break,
+            .state = e.state,
+        };
+        filled += 1;
+    }
+    if (filled != entries.len) {
+        for (out[0..filled]) |e| allocator.free(e.name);
+        allocator.free(out);
+        return .{};
+    }
+    return .{ .entries = out };
 }
 
 /// True when `disableSkillShellExecution` is set in any settings source (last

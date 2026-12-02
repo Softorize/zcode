@@ -96,6 +96,7 @@
     "disable-interleaved-thinking-env-drops-the-beta-value",
     "disable-model-invocation-keeps-the-skill-out-of-the-listing",
     "disable-prompt-caching-env-removes-every-breakpoint",
+    "disable-skill-shell-execution-does-not-run-the-command",
     "disable-slash-commands-does-not-expand-a-command",
     "disable-thinking-env-omits-the-thinking-parameter",
     "disable-web-fetch-env-removes-the-tool",
@@ -304,7 +305,11 @@
     "skill-arguments-with-no-placeholder-are-appended",
     "skill-body-not-preloaded",
     "skill-description-listed",
+    "skill-disallowed-tools-refuses-the-call",
     "skill-injected-command-output-reaches-the-request",
+    "skill-listing-max-desc-chars-cuts-the-description",
+    "skill-overrides-hidden-skill-refuses-a-model-invoked-run",
+    "skill-overrides-name-only-hides-the-description",
     "skill-slash-invocation-loads-body",
     "skill-tool-loads-body",
     "skip-prompt-history-env-writes-no-transcript",
@@ -353,5 +358,5 @@
     "write-star-allow-rule-does-not-reach-outside-the-working-directories",
     "write-unread-file-refused"
   ],
-  "updated_at": "2026-12-02T08:05:30Z"
+  "updated_at": "2026-12-02"
 }

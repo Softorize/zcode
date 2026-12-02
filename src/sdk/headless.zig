@@ -1186,11 +1186,14 @@ fn runTurn(
     // the docs say it "does not restrict which tools are available: every tool
     // remains callable" -- so only a non-empty `disallowed-tools` arms it.
     // Enforced at tool dispatch by `AgentRuntime.blockedBySkillRestriction`.
-    var skill_restricted = false;
-    defer if (skill_restricted) {
-        const cleared = skill_types.restrictionView(&.{}, &.{}, &.{});
-        runtime.setActiveSkillRestriction(&cleared);
-    };
+    //
+    // It lands in the runtime's TURN-scoped slot: the model's slot is "last
+    // inline skill wins", so a restriction the USER's turn runs under would
+    // otherwise be lifted by the model running any skill that declares no tool
+    // frontmatter -- and releasing it would blank a restriction an earlier
+    // model-invoked skill installed instead of restoring it.
+    var skill_mark = AgentRuntime.TurnSkillRestrictionMark{};
+    defer runtime.restoreTurnSkillRestriction(&skill_mark);
 
     // UserPromptExpansion: "When a user-typed command expands into a prompt,
     // before it reaches Claude. Can block the expansion." It fires only on a
@@ -1218,8 +1221,7 @@ fn runTurn(
             tools_grant = runtime.grantTurnAllowedTools(e.allowed_tools);
             if (e.disallowed_tools.len > 0) {
                 const view = skill_types.restrictionView(e.name, &.{}, e.disallowed_tools);
-                runtime.setActiveSkillRestriction(&view);
-                skill_restricted = true;
+                skill_mark = try runtime.setTurnSkillRestriction(&view);
             }
             break :blk e.prompt;
         },
