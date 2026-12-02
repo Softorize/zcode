@@ -1535,12 +1535,18 @@ pub fn main(init: std.process.Init) !void {
                     "error: --worktree: refusing to use the path the WorktreeCreate hook returned as an isolation worktree.\n  - git resolves its working tree to the main checkout, so commands there would act on {s}.\n  - Have the hook create its directories outside any git repository.\n",
                     .{base_cwd},
                 ),
+                // The parser rejects this spelling already; this is the floor
+                // for any other caller of `createWorktree`.
+                error.InvalidWorktreeName => try stderr.print(
+                    "error: --worktree: that name cannot be used as a worktree name.\n  - The worktree is created at <repo>/.zcode-worktrees/<name>, so the name must be a relative path below it: no leading '-', no absolute path, no '.'/'..' component, no whitespace.\n",
+                    .{},
+                ),
                 else => try stderr.print(
                     "error: --worktree: could not create/reuse a git worktree in {s} ({s}).\n  - --worktree requires the current directory to be inside a git repository, or a WorktreeCreate hook.\n",
                     .{ base_cwd, @errorName(err) },
                 ),
             }
-            std.process.exit(if (err == error.NotAGitRepo or err == error.GitCommandFailed) 2 else 1);
+            std.process.exit(if (err == error.NotAGitRepo or err == error.GitCommandFailed or err == error.InvalidWorktreeName) 2 else 1);
         };
         // `main_checkout` is consumed by `worktree_isolation.install` (which
         // copies into its own fixed storage) and never needed again.

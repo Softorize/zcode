@@ -1607,7 +1607,9 @@ fn toolBounds(ctx: ToolExecContext, tool_name: []const u8, oob_storage: *[1][]co
 ///     an auto-approved read inside the workspace, and widening it has not
 ///     been exercised the way the write side has;
 ///   * an allow rule names that tool bare, not `Tool(*)` --
-///     `Store.hasBareAllow` is what distinguishes the two spellings; and
+///     `Store.widensToolOutsideWorkspace` is what distinguishes the two
+///     spellings, and only a settings `permissions.allow` entry carries the
+///     grant at all (`permission_rules.RuleOrigin`); and
 ///   * `permissions.blockWritesOutsideWorkingDirectories` is off. The key
 ///     exists precisely to take this grant back, "in every permission mode",
 ///     and the docs point at it as the reliable way to keep a file tool
@@ -1616,7 +1618,7 @@ fn bareAllowRuleWidensTool(ctx: ToolExecContext, tool_name: []const u8) bool {
     if (!sandbox_mod.isolationProtectedTool(tool_name)) return false;
     if (ctx.block_writes_outside_working_dirs) return false;
     const rules = ctx.permission_rules orelse return false;
-    return rules.hasBareAllow(ctx.cwd, tool_name);
+    return rules.widensToolOutsideWorkspace(ctx.cwd, tool_name);
 }
 
 /// The documented worktree-isolation refusal: "Claude sees each refusal as a

@@ -117,6 +117,36 @@ unknown-profile branch and every tool call is refused. Use
 `--cwd <path>` sets the workspace root and `--add-dir <dir>` (repeatable) adds
 further directories tools may reach.
 
+### Letting a file tool out of the working directories
+
+An `Edit(*)`, `Write(*)` or `NotebookEdit(*)` allow rule pre-approves that
+tool **only inside** the working directories. To pre-approve paths outside
+them as well, write the tool's **bare name**:
+
+```json
+{ "permissions": { "allow": ["Write"] } }
+```
+
+This is the one place the two spellings differ, and it only applies to a
+`permissions.allow` array in a settings source (user, project, local, policy,
+`--settings`). Deliberately *not* carried by:
+
+- `--allowedTools Write` and `--disallowedTools` — these pre-approve the call
+  for the run and nothing more. A headless `zcode -p --allowedTools Write,Edit`
+  keeps containment, because containment is the only guard such a run has
+  left;
+- `allowed-tools:` frontmatter in a slash command or skill — a per-turn grant
+  from a file the model's own context can name;
+- a `~/.zcode/permissions/rules.tsv` row or `/permissions add Write ''`, which
+  store a tool/content pair with no spelling to read.
+
+`permissions.blockWritesOutsideWorkingDirectories: true` takes the grant back
+in every permission mode, and is the reliable way to keep a file tool inside
+the working directories whatever rules a settings source carries. A smaller
+set of paths is refused even with the grant (shell startup files, credential
+and persistence directories, zcode's own config) — see "Always-refused paths"
+below.
+
 ### Shell isolation fails closed
 
 `read-only`, `workspace-write` and `no-network` require a real isolation
@@ -191,6 +221,43 @@ Beyond rules, modes and profiles, every tool call also passes:
 
 `docs/security/SANDBOXING.md` documents these layers and the known gaps
 (no seccomp-bpf or Landlock filtering on Linux yet).
+
+### Always-refused paths
+
+One set of paths an auto-edit never touches, whatever the mode, the rules or
+the sandbox profile say — including `--yolo`, `bypassPermissions` and a bare
+`Write` allow rule. The check runs *before* the bypass short-circuit, so the
+call is refused non-interactively and prompted interactively, never silently
+approved:
+
+- **shell startup/shutdown files**, as a complete family: `.bashrc`,
+  `.bash_profile`, `.bash_login`, `.bash_logout`, `.zshrc`, `.zprofile`,
+  `.zlogin`, `.zlogout`, `.zshenv`, `.profile`, `.pam_environment`;
+- **credential material** by name wherever it sits (`authorized_keys`,
+  `id_rsa`, `id_ed25519`, `id_ecdsa`, `.netrc`, `crontab`) and by directory
+  (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.gcloud`);
+- **persistence directories** (`LaunchAgents`, `LaunchDaemons`, `cron.d`) and
+  `~/.local/bin`, which is on `$PATH`;
+- **absolute `$PATH` and system-login roots**: `/bin/`, `/sbin/`, `/usr/bin/`,
+  `/usr/sbin/`, `/usr/local/bin/`, `/usr/local/sbin/`, `/opt/homebrew/bin/`,
+  `/opt/homebrew/sbin/`, `/etc/profile.d/`, `/etc/paths.d/`, `/etc/pam.d/`,
+  `/etc/sudoers.d/`, and the files `/etc/profile`, `/etc/paths`,
+  `/etc/bashrc`, `/etc/bash.bashrc`, `/etc/zshrc`, `/etc/zshenv`,
+  `/etc/zprofile`, `/etc/environment`, `/etc/sudoers`. These match only as an
+  **absolute** path, so a packaging tree's `debian/tmp/usr/local/bin/app` or
+  `pkg/etc/profile.d/app.sh` stays editable;
+- **agent and VCS config**: `.git`, `.claude`, `.zcode`, `.vscode`, `.idea`,
+  `.gitconfig`, `.gitmodules`, `.mcp.json`, `.claude.json`, `.claude.toml`,
+  `.ripgreprc`, and zcode's XDG homes (`~/.config/zcode`, `~/.cache/zcode`,
+  `~/.local/state/zcode`, `~/.local/share/zcode`).
+
+Names that carry real repository content are deliberately absent — `.env`,
+`credentials`, `.npmrc` and a vendored `systemd/` or `.docker/` stay editable,
+since refusing them would block ordinary work; the directory entries above
+already cover the home-directory copies. This list is a floor, not a
+substitute for workspace containment: it names the paths that are dangerous
+*everywhere*, while containment is what keeps a tool call inside the working
+directories in the first place.
 
 ## Policy file
 

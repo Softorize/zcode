@@ -40,7 +40,54 @@ pub const WorktreeError = error{
     /// that contains the protected checkout, or a directory git still
     /// resolves to a working tree that is not itself.
     HookPathRefused,
+    /// The worktree name cannot be used as a path below
+    /// `<repo_root>/.zcode-worktrees/`: it traverses out of it, is absolute,
+    /// hides a component, or carries bytes git's ref-format rules reject.
+    InvalidWorktreeName,
 };
+
+/// Longest accepted `--worktree <name>`. A worktree name is a branch name and
+/// a directory name; nothing legitimate is longer, and the bound keeps a
+/// pasted paragraph from being read as one.
+pub const worktree_name_max = 128;
+
+/// Is `name` usable as the relative path in
+/// `<repo_root>/.zcode-worktrees/<name>`?
+///
+/// The name arrives from `--worktree`, goes into a `WorktreeCreate` hook's
+/// payload, is passed to `git worktree add -b <name>`, and is joined under
+/// the worktree root. So it has to be a relative path that stays strictly
+/// below that root, and it has to be a legal git ref.
+///
+/// `/` is allowed as an interior separator, because `feature/login` is an
+/// ordinary branch name and `.zcode-worktrees/feature/login` is still inside
+/// the root. What is refused is everything that could leave it or hide:
+///
+///   * an empty name, or one over `worktree_name_max` bytes;
+///   * an absolute name, a trailing `/`, or an empty component (`a//b`);
+///   * any `.`-leading component -- that covers `.`, `..` and `a/../../b`,
+///     and also keeps the name out of dot-directories;
+///   * a `-`-leading name, which `git worktree add -b` would read as a flag;
+///   * whitespace, control bytes and `\`, none of which git accepts in a ref
+///     and all of which make a free-form prompt look like a name.
+///
+/// This doubles as the CLI's "is the token after a bare `--worktree` a name
+/// at all?" test (`cli/args.zig`): the documented name is optional, so a
+/// token that cannot be a name is left where it was, as a positional.
+pub fn nameIsSafe(name: []const u8) bool {
+    if (name.len == 0 or name.len > worktree_name_max) return false;
+    if (name[0] == '-') return false;
+    for (name) |c| {
+        if (c == '\\') return false;
+        if (c <= 0x20 or c == 0x7f) return false;
+    }
+    var it = std.mem.splitScalar(u8, name, '/');
+    while (it.next()) |component| {
+        if (component.len == 0) return false;
+        if (component[0] == '.') return false;
+    }
+    return true;
+}
 
 /// Where the session's isolated working copy came from, and what the
 /// isolation checks must protect from it.
@@ -120,6 +167,10 @@ pub fn resolveWorktreePath(allocator: std.mem.Allocator, cwd: []const u8, name: 
 
     var name_buf: [64]u8 = undefined;
     const branch = name orelse generateName(&name_buf);
+    // The floor under the CLI's own check, because the join below is what
+    // makes an unvalidated name dangerous: `../..` here would put the
+    // session's supposedly isolated checkout outside the repository.
+    if (!nameIsSafe(branch)) return error.InvalidWorktreeName;
 
     const path = try std.fs.path.join(allocator, &.{ root, ".zcode-worktrees", branch });
     errdefer allocator.free(path);
@@ -171,6 +222,10 @@ pub fn resolveWorktreePath(allocator: std.mem.Allocator, cwd: []const u8, name: 
 pub fn createWorktree(allocator: std.mem.Allocator, cwd: []const u8, name: ?[]const u8) !Worktree {
     var name_buf: [64]u8 = undefined;
     const wt_name = name orelse generateName(&name_buf);
+    // Checked before the hook too, not just before the join: the name is in
+    // the `WorktreeCreate` payload, and a hook that places its directory by
+    // that name would inherit the traversal.
+    if (!nameIsSafe(wt_name)) return error.InvalidWorktreeName;
 
     // Resolved BEFORE anything is created and independently of which path
     // creates it: with a hook configured, `--worktree` is legal outside a
@@ -795,4 +850,59 @@ test "pathWithin is a whole-component prefix test" {
     try testing.expect(!pathWithin("/repo-two/sub", "/repo"));
     try testing.expect(!pathWithin("/other", "/repo"));
     try testing.expect(!pathWithin("/repo", ""));
+}
+
+test "nameIsSafe accepts a branch-shaped name and refuses anything that leaves the worktree root" {
+    // The name is joined as `<repo_root>/.zcode-worktrees/<name>`, so it has
+    // to stay strictly below that directory.
+    try testing.expect(nameIsSafe("feature-x"));
+    try testing.expect(nameIsSafe("feature/login"));
+    try testing.expect(nameIsSafe("zcode-1764000000-aabbcc"));
+    try testing.expect(nameIsSafe("a_b.c-d"));
+
+    try testing.expect(!nameIsSafe(""));
+    try testing.expect(!nameIsSafe(".."));
+    try testing.expect(!nameIsSafe("../escape"));
+    try testing.expect(!nameIsSafe("a/../../b"));
+    try testing.expect(!nameIsSafe("a/./b"));
+    try testing.expect(!nameIsSafe("/absolute"));
+    try testing.expect(!nameIsSafe(".hidden"));
+    try testing.expect(!nameIsSafe("sub/.hidden"));
+    try testing.expect(!nameIsSafe("-b"));
+    try testing.expect(!nameIsSafe("my feature"));
+    try testing.expect(!nameIsSafe("trailing/"));
+    try testing.expect(!nameIsSafe("a//b"));
+    try testing.expect(!nameIsSafe("back\\slash"));
+    try testing.expect(!nameIsSafe("nul\x00byte"));
+    try testing.expect(!nameIsSafe("line\nbreak"));
+    const long: [worktree_name_max + 1]u8 = @splat('x');
+    try testing.expect(!nameIsSafe(&long));
+}
+
+test "resolveWorktreePath refuses a traversing name instead of joining it" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+
+    // The floor, independent of the CLI parser: a caller that hands over a
+    // traversing name gets an error, not a checkout outside the repository.
+    try testing.expectError(error.InvalidWorktreeName, resolveWorktreePath(alloc, root, "../escape"));
+    try testing.expectError(error.InvalidWorktreeName, resolveWorktreePath(alloc, root, "/tmp/elsewhere"));
+    try testing.expectError(error.InvalidWorktreeName, resolveWorktreePath(alloc, root, "my feature"));
+}
+
+test "createWorktree refuses a traversing name before it reaches a hook or git" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+
+    try testing.expectError(error.InvalidWorktreeName, createWorktree(alloc, root, "../escape"));
 }

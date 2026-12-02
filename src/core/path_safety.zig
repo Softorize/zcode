@@ -87,16 +87,70 @@ const dangerous_dir_sequences = [_]DangerousSequence{
     .{ .segments = &.{ ".local", "bin" }, .name = ".local/bin" },
 };
 
+/// System roots nothing an agent auto-writes belongs in, matched as an
+/// ABSOLUTE path prefix rather than by segment.
+///
+/// These are the two persistence vectors the segment lists cannot reach: a
+/// directory on `$PATH` (drop an executable there and it runs on the next
+/// command of that name) and the system-wide shell/login configuration (the
+/// `/etc` counterparts of the `.bashrc` family above). Neither can be a bare
+/// segment match -- `bin`, `sbin` and `etc` are far too common inside a
+/// repository -- and neither can be a relative SEQUENCE match either, because
+/// a packaging tree legitimately carries `debian/tmp/usr/local/bin/foo` and
+/// `pkg/etc/profile.d/app.sh` as ordinary source files.
+///
+/// Anchoring at `/` is what makes the entry exact: an absolute path under
+/// `/usr/local/bin/` is never repository content, whatever the repository
+/// looks like. Case-sensitive, because these roots are.
+const dangerous_abs_prefixes = [_][]const u8{
+    // $PATH directories.
+    "/bin/",
+    "/sbin/",
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/usr/local/bin/",
+    "/usr/local/sbin/",
+    "/opt/homebrew/bin/",
+    "/opt/homebrew/sbin/",
+    // System-wide shell/login configuration and PATH assembly.
+    "/etc/profile.d/",
+    "/etc/paths.d/",
+    "/etc/pam.d/",
+    "/etc/sudoers.d/",
+};
+
+/// Absolute system files with no directory of their own to match.
+const dangerous_abs_files = [_][]const u8{
+    "/etc/profile",
+    "/etc/paths",
+    "/etc/bashrc",
+    "/etc/bash.bashrc",
+    "/etc/zshrc",
+    "/etc/zshenv",
+    "/etc/zprofile",
+    "/etc/environment",
+    "/etc/sudoers",
+};
+
 /// Dangerous files that must not be auto-edited. Matched
 /// case-insensitively against the final path segment.
 /// `.claude.toml` is added for zcode's TOML config variant.
 const dangerous_files = [_][]const u8{
     ".gitconfig",
     ".gitmodules",
+    // Shell startup/shutdown files, as a COMPLETE family. Writing any one of
+    // them is the same persistence vector, and a partial list is worse than
+    // none: `.bash_profile` was listed while `.bash_login` -- the file bash
+    // reads when `.bash_profile` is absent -- was not, and `.zprofile` was
+    // listed while `.zlogin` was not.
     ".bashrc",
     ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
     ".zshrc",
     ".zprofile",
+    ".zlogin",
+    ".zlogout",
     ".profile",
     ".ripgreprc",
     ".mcp.json",
@@ -201,6 +255,17 @@ pub fn check(path: []const u8) Verdict {
     if (path.len == 0) return .safe;
 
     if (hasSuspiciousPattern(path)) return .suspicious_pattern;
+
+    // Absolute system roots first: `/usr/local/bin/x` has no dangerous
+    // SEGMENT, so the walk below would call it safe.
+    if (path[0] == '/') {
+        for (dangerous_abs_prefixes) |prefix| {
+            if (std.mem.startsWith(u8, path, prefix)) return .{ .dangerous_dir = prefix };
+        }
+        for (dangerous_abs_files) |f| {
+            if (std.mem.eql(u8, path, f)) return .{ .dangerous_file = f };
+        }
+    }
 
     // Walk every segment, case-insensitive, against dangerous_dirs.
     // Apply the .claude/worktrees/ structural exception: a `.claude`
@@ -508,9 +573,53 @@ test "check flags credential and persistence files wherever they live" {
     try testing.expect(check("/etc/cron.d/zz") == .dangerous_dir);
     try testing.expect(check("/home/u/.gcloud/credentials.db") == .dangerous_dir);
 
+    // Every login/logout file in the same family as the ones above. A
+    // settings `allow: ["Write"]` entry pre-approves writes outside the
+    // working directories, and this floor is then the only thing between the
+    // model and a shell-startup file -- so the family has to be complete.
+    // `.bashrc`/`.bash_profile` were listed and `.bash_login` was not, which
+    // is the file bash actually reads when `.bash_profile` is absent.
+    try testing.expect(check("/home/u/.bash_login") == .dangerous_file);
+    try testing.expect(check("/home/u/.bash_logout") == .dangerous_file);
+    try testing.expect(check("/home/u/.zlogin") == .dangerous_file);
+    try testing.expect(check("/home/u/.zlogout") == .dangerous_file);
+
     // Names that ARE ordinary repo content stay editable.
     try testing.expect(check(".env") == .safe);
     try testing.expect(check("config/credentials") == .safe);
     try testing.expect(check(".npmrc") == .safe);
     try testing.expect(check("deploy/systemd/app.service") == .safe);
+}
+
+test "check flags the absolute PATH and system-login roots, and only the absolute form" {
+    // A bare `Write` allow rule in a settings file pre-approves writes
+    // outside the working directories; this floor is then what is left. None
+    // of these has a dangerous SEGMENT, so the segment walk called them all
+    // safe: dropping an executable on $PATH or a script in /etc/profile.d
+    // runs on the next shell or the next command of that name.
+    try testing.expect(check("/usr/local/bin/git") == .dangerous_dir);
+    try testing.expect(check("/usr/bin/python3") == .dangerous_dir);
+    try testing.expect(check("/opt/homebrew/bin/zcode") == .dangerous_dir);
+    try testing.expect(check("/sbin/mount") == .dangerous_dir);
+    try testing.expect(check("/etc/profile.d/zz-evil.sh") == .dangerous_dir);
+    try testing.expect(check("/etc/paths.d/zz") == .dangerous_dir);
+    try testing.expect(check("/etc/sudoers.d/zz") == .dangerous_dir);
+    try testing.expect(check("/etc/pam.d/sudo") == .dangerous_dir);
+
+    // Absolute files with no directory of their own.
+    try testing.expect(check("/etc/profile") == .dangerous_file);
+    try testing.expect(check("/etc/zprofile") == .dangerous_file);
+    try testing.expect(check("/etc/environment") == .dangerous_file);
+    try testing.expect(check("/etc/sudoers") == .dangerous_file);
+
+    // Anchored at `/` on purpose: a packaging tree carries these as ordinary
+    // source files, and `bin`/`sbin`/`etc` are far too common inside a
+    // repository to match as segments.
+    try testing.expect(check("debian/tmp/usr/local/bin/app") == .safe);
+    try testing.expect(check("pkg/etc/profile.d/app.sh") == .safe);
+    try testing.expect(check("bin/build.sh") == .safe);
+    try testing.expect(check("etc/profile") == .safe);
+    try testing.expect(check("src/usr/bin/fixture.txt") == .safe);
+    // `/etc/...` is not blanket-refused -- only the roots named above.
+    try testing.expect(check("/etc/hosts") == .safe);
 }
