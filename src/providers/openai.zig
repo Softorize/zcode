@@ -323,7 +323,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     if (tuning.disable_thinking) {
         try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
     }
-    try w.writeAll(",\"stream\":true}");
+    try w.writeAll(common.openai_stream_body_tail);
 
     try appendReasoningEffortIfNeeded(&body_buf, request);
     common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);
@@ -356,7 +356,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     if (tuning.disable_thinking) {
         try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
     }
-    try w.writeAll(",\"stream\":true}");
+    try w.writeAll(common.openai_stream_body_tail);
 
     try appendReasoningEffortIfNeeded(&body_buf, request);
     common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);

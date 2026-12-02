@@ -12,6 +12,14 @@ const azure = @import("azure.zig");
 const mock = @import("mock.zig");
 const credential_helper = @import("../core/credential_helper.zig");
 
+// Test-only. The transport time-budget regression tests spawn a loopback HTTP
+// stand-in and a real curl, so they live in their own file rather than inside
+// `common.zig`; this reference is what pulls them into `zig build test`, which
+// collects tests by import graph from `src/main.zig`.
+test {
+    _ = @import("transport_timeout_tests.zig");
+}
+
 pub const AdapterOverrides = struct {
     api_key: ?[]const u8 = null,
     base_url: ?[]const u8 = null,

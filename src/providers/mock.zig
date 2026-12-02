@@ -2,6 +2,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const types = @import("../core/types.zig");
 const common = @import("common.zig");
+const std_io = @import("../core/std_io.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 
 const MockAdapter = struct {
@@ -159,7 +160,36 @@ fn streamLive(
     request: types.ModelRequest,
     chunk_cb: ?common.StreamChunkCallback,
 ) ![]const u8 {
-    const text = try stream(ctx, allocator, request);
+    const response = try send(ctx, allocator, request);
+    defer allocator.free(response.raw);
+    defer response.freeReasoning(allocator);
+
+    // A streaming turn's reasoning does not travel in the return value -- the
+    // vtable hands back `[]const u8` and nothing else -- so the agent loop
+    // reads it back out of the raw frames the transport stashed
+    // (`common.lastStreamRaw`, run through the same thinking extractors a
+    // live Anthropic stream goes through). A `send`-only mock therefore made
+    // `ZCODE_MOCK_THINKING` invisible on this path, and since a headless run
+    // now streams like an interactive one, that meant no mock-driven test
+    // could observe reasoning at all. Stash the frames a real provider would
+    // have sent instead.
+    //
+    // Only when there IS reasoning: with no thinking to carry, an empty stash
+    // is what tells the agent loop "this adapter never reached the curl
+    // transport", and the canned reply is then read as plain text exactly as
+    // before.
+    if (response.reasoning_text.len > 0) {
+        var frames = std_io.StringBuilder.init(allocator);
+        defer frames.deinit();
+        const w = frames.writer();
+        try w.writeAll("data: {\"type\":\"content_block_delta\",\"index\":0," ++
+            "\"delta\":{\"type\":\"thinking_delta\",\"thinking\":");
+        try w.print("{f}", .{std.json.fmt(response.reasoning_text, .{})});
+        try w.writeAll("}}\n\n");
+        common.setLastStreamRawForTest(frames.items());
+    }
+
+    const text = response.text;
     if (chunk_cb) |cb| {
         if (text.len > 0) {
             const split = text.len / 2;

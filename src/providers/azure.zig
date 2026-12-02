@@ -173,7 +173,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
     try w.print(",\"temperature\":{d:.3}", .{request.temperature});
-    try w.writeAll(",\"stream\":true}");
+    try w.writeAll(common.openai_stream_body_tail);
 
     common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);
     common.appendResponseSchemaToBody(&body_buf, request.response_schema, request.response_schema_name);
@@ -201,7 +201,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
     try w.print(",\"temperature\":{d:.3}", .{request.temperature});
-    try w.writeAll(",\"stream\":true}");
+    try w.writeAll(common.openai_stream_body_tail);
 
     common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);
     common.appendResponseSchemaToBody(&body_buf, request.response_schema, request.response_schema_name);

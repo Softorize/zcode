@@ -681,6 +681,14 @@ fn callWithAdapter(
     reactive_applied_out: ?*bool,
 ) !types.ModelResponse {
     _ = active_provider;
+    // Not consulted, same as `active_provider` above. Whether a turn streams
+    // used to be decided here, and deciding it from `interactive` is exactly
+    // what pinned headless runs to the whole-response transport and turned
+    // the operator's timeout into a total-transfer cap. It is now one
+    // transport decision for both modes -- see `streamingBranchSelected` --
+    // and the flag stays in the signature only because every caller has it to
+    // hand and the next person to read this function will look for it.
+    _ = interactive;
 
     // This loop's retry budgets, per error class. Unpinned, each layer gets
     // `cfg.provider_retry_count` (and the overload class its escalated
@@ -695,7 +703,7 @@ fn callWithAdapter(
     // `interactive` / `cfg` / `current_reporter` -- all fixed for this turn,
     // so the shape is decided once here from the same predicate it uses.
     const call_shape: env_budgets.CallShape =
-        if (streamingBranchSelected(interactive, cfg, current_reporter)) .streaming else .nested;
+        if (streamingBranchSelected(cfg, current_reporter)) .streaming else .nested;
     const turn_budget = env_budgets.turnBudget(cfg.provider_retry_count, call_shape);
 
     var attempt: u8 = 0;
@@ -752,7 +760,7 @@ fn callWithAdapter(
     var persistent_attempt: u32 = 0;
 
     while (true) {
-        const response = callWithAdapterOnce(allocator, cfg, interactive, current_reporter, adapter, current_request) catch |err| {
+        const response = callWithAdapterOnce(allocator, cfg, current_reporter, adapter, current_request) catch |err| {
             // If the user pressed ESC during the call, curl is killed
             // and callWithAdapterOnce returns HttpTransport. Without
             // this check the retry loop would immediately spawn a new
@@ -911,7 +919,8 @@ fn callWithAdapter(
             // retriable, so without this a response that explicitly said "do
             // not retry this one" still spent the whole retry budget.
             const retry_header = common.retryHeaderVerdict(common.lastResponseHeaders());
-            const retriable = retry_header orelse isRetriableProviderError(err);
+            const retriable = retry_header orelse
+                (isRetriableProviderError(err) or rateLimitIsThisLoops(call_shape, err));
             if (!retriable) return err;
 
             // Overload (529 / 503) retries are this loop's alone on the
@@ -1224,10 +1233,25 @@ fn debugLlmLog(allocator: std.mem.Allocator, provider: []const u8, request: type
 /// (`stream_chunks_requested`); without honoring it the flag could never emit a
 /// single real `stream_event`, because a non-interactive turn always took
 /// `adapter.send`. Keyed on the explicit request, NOT on the mere presence of
-/// `emit_stream_chunk`, so an interactive session that turned
-/// `interactive_streaming` off still gets the non-streaming path.
+/// `emit_stream_chunk`, so a session that turned streaming off still gets the
+/// non-streaming path.
+///
+/// Why `interactive` is no longer part of the answer: a headless (`-p`) turn
+/// used to be forced onto `adapter.send`, which collects the whole response in
+/// one curl before returning. That made the operator's timeout a
+/// TOTAL-TRANSFER cap on the request -- a non-streaming provider sends nothing
+/// until generation ends, so a turn that simply took longer than
+/// `provider_timeout_ms` was killed and the entire prompt re-sent from
+/// scratch, turning one 36s turn into 109s of duplicated work. Streaming is
+/// what makes the budget a time-to-first-byte/idle budget instead (see
+/// `providers/common.transferBudget`), and it is also the only path that can
+/// salvage a half-finished answer rather than throw it away. So headless runs
+/// now stream exactly like interactive ones, from the same knob.
+///
+/// Non-streaming stays one flag away for a provider or proxy that cannot do
+/// SSE: `interactive_streaming = false` in config.toml, or `--no-stream` on the
+/// command line, which sets it.
 fn streamingBranchSelected(
-    interactive: bool,
     cfg: *const config_mod.Config,
     current_reporter: ?repl.ProgressReporter,
 ) bool {
@@ -1235,13 +1259,12 @@ fn streamingBranchSelected(
         r.stream_chunks_requested and r.emit_stream_chunk != null
     else
         false;
-    return (interactive and cfg.interactive_streaming) or chunks_requested;
+    return cfg.interactive_streaming or chunks_requested;
 }
 
 fn callWithAdapterOnce(
     allocator: std.mem.Allocator,
     cfg: *const config_mod.Config,
-    interactive: bool,
     current_reporter: ?repl.ProgressReporter,
     adapter: *types.ProviderAdapter,
     request: types.ModelRequest,
@@ -1260,7 +1283,7 @@ fn callWithAdapterOnce(
     }
     defer if (current_reporter != null) common.setGlobalRetryStatusCallback(null);
 
-    if (!streamingBranchSelected(interactive, cfg, current_reporter)) {
+    if (!streamingBranchSelected(cfg, current_reporter)) {
         const response = try adapter.send(allocator, request);
         debugLlmLog(allocator, adapter.name, request, &response);
         return response;
@@ -1431,6 +1454,27 @@ fn callWithAdapterOnce(
 /// without importing backoff directly. PRD #534, Phase 7.4.
 pub fn maxConsecutiveOverloads() u32 {
     return backoff.MAX_CONSECUTIVE_529;
+}
+
+/// Whether the 429 (`RateLimited`) class belongs to `callWithAdapter`'s own
+/// retry loop on this turn.
+///
+/// `isRetriableProviderError` leaves RateLimited out on purpose: on the NESTED
+/// shape the adapter's own `send` loop already retries it against
+/// `shouldRetryApiError`, honouring `retry-after` /
+/// `anthropic-ratelimit-unified-reset`, and this layer letting it through
+/// afterwards is what arms provider fallback instead of waiting twice over.
+///
+/// The STREAMING shape has no such layer under it -- `streamLive` has no retry
+/// loop at all -- so with RateLimited non-retriable here a 429 ended the turn
+/// on the first response and the documented "retried no sooner than
+/// `Retry-After` says" behaviour simply did not exist on that branch. That was
+/// invisible while only `--include-partial-messages` reached it; once every
+/// headless run streams it is the difference between riding out a rate limit
+/// and failing the run. So the class moves down to whichever layer is actually
+/// present, and the two shapes behave the same.
+fn rateLimitIsThisLoops(shape: env_budgets.CallShape, err: anyerror) bool {
+    return shape == .streaming and err == error.RateLimited;
 }
 
 pub fn isRetriableProviderError(err: anyerror) bool {
@@ -2751,7 +2795,8 @@ test "parseElicitationCompleteId extracts elicitationId" {
 // A scripted fake adapter whose send() returns a pre-set list of errors (one
 // per call) and a success after the script is exhausted. Used to drive
 // callWithAdapter through the consecutive-529 -> fallback path without a live
-// provider. A plain non-interactive turn takes adapter.send, so most tests here
+// provider. These tests opt out of streaming (`interactive_streaming = false`)
+// so the turn takes adapter.send, so most tests here
 // exercise no streaming machinery; `streamLive` is scripted from the same list
 // so a test that supplies a `stream_chunks_requested` reporter can drive the
 // streaming branch with identical failures.
@@ -2839,8 +2884,9 @@ const RetryEventRecorder = struct {
 };
 
 /// A reporter shaped like the headless `--include-partial-messages` one: its
-/// only job is to set `stream_chunks_requested`, which is what makes a
-/// NON-interactive turn take the streaming provider branch.
+/// only job is to set `stream_chunks_requested`, which is what forces the
+/// streaming provider branch even through the `interactive_streaming = false`
+/// opt-out.
 const chunk_requesting_reporter = struct {
     var ctx_slot: u8 = 0;
 
@@ -2857,8 +2903,8 @@ const chunk_requesting_reporter = struct {
     }
 
     /// The same reporter WITHOUT the chunk request: a plain headless progress
-    /// sink, which must not pull a non-interactive turn onto the streaming
-    /// branch.
+    /// sink, which must not override the `interactive_streaming = false`
+    /// opt-out the way the chunk-requesting one does.
     fn getWithoutChunks() repl.ProgressReporter {
         return .{ .ctx = @ptrCast(&ctx_slot), .update = update };
     }
@@ -3073,13 +3119,13 @@ test "callWithAdapter: fallback identical to active model does not swap" {
 // stream_live stashes the raw SSE frames where the curl transport stashes them
 // (common.setLastStreamRaw, via its test seam) and returns the
 // parseSseText-extracted text, which is all the vtable can carry. Its send()
-// deliberately fails so a regression that routes an interactive turn back to
-// the non-streaming path is loud instead of silently passing.
+// deliberately fails so a regression that routes a streaming turn back to the
+// non-streaming path is loud instead of silently passing.
 //
 // Every other callWithAdapter test in this file sets `interactive_streaming =
 // false`, which is precisely why the dropped-tool-call bug survived: the
-// default interactive path (runInteractive passes interactive = true and
-// `interactive_streaming` defaults to true) was never exercised.
+// default path (`interactive_streaming` defaults to true, and now carries
+// headless runs as well as interactive ones) was never exercised.
 const StreamingTestAdapter = struct {
     sse: []const u8,
     /// Mirror the transport's `.partial` salvage branch: stash the frames AND
@@ -3162,7 +3208,7 @@ test "callWithAdapterOnce: an interactive streaming turn keeps its native tool c
     var fake = StreamingTestAdapter{ .sse = sse };
     var adapter = fake.make();
 
-    const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+    const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
     defer {
         alloc.free(response.raw);
         alloc.free(response.text);
@@ -3216,7 +3262,7 @@ test "callWithAdapterOnce: a salvaged stalled stream is flagged truncated" {
     {
         var complete = StreamingTestAdapter{ .sse = stalled_sse };
         var adapter = complete.make();
-        const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+        const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
         defer {
             alloc.free(response.raw);
             alloc.free(response.text);
@@ -3233,7 +3279,7 @@ test "callWithAdapterOnce: a salvaged stalled stream is flagged truncated" {
     var fake = StreamingTestAdapter{ .sse = stalled_sse, .stalled = true };
     var adapter = fake.make();
 
-    const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+    const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
     defer {
         alloc.free(response.raw);
         alloc.free(response.text);
@@ -3278,7 +3324,7 @@ test "provider-3: a stalled stream does not dispatch the tool calls it carried" 
     {
         var complete = StreamingTestAdapter{ .sse = sse };
         var adapter = complete.make();
-        const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+        const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
         defer {
             alloc.free(response.raw);
             alloc.free(response.text);
@@ -3293,7 +3339,7 @@ test "provider-3: a stalled stream does not dispatch the tool calls it carried" 
 
     var fake = StreamingTestAdapter{ .sse = sse, .stalled = true };
     var adapter = fake.make();
-    const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+    const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
     defer {
         alloc.free(response.raw);
         alloc.free(response.text);
@@ -3311,9 +3357,11 @@ test "provider-3: a stalled stream does not dispatch the tool calls it carried" 
     try testing.expectEqualStrings("", response.tool_calls_json);
 }
 
-test "callWithAdapterOnce: a non-interactive turn ignores a stale stream stash" {
+test "callWithAdapterOnce: a non-streaming turn ignores a stale stream stash" {
     // The stash is process-global, so a non-streaming turn must not inherit
-    // tool calls from whatever streamed last.
+    // tool calls from whatever streamed last. Reached through the documented
+    // opt-out (`interactive_streaming = false` / `--no-stream`), which is now
+    // the only way to this branch -- a headless turn streams like any other.
     const alloc = testing.allocator;
     var cfg = try config_mod.Config.init(alloc);
     defer cfg.deinit(alloc);
@@ -3326,7 +3374,7 @@ test "callWithAdapterOnce: a non-interactive turn ignores a stale stream stash" 
     var fake = FallbackTestAdapter{ .script = &.{} };
     var adapter = fake.make();
 
-    const response = try callWithAdapterOnce(alloc, &cfg, false, null, &adapter, fallbackTestRequest());
+    const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
     defer {
         alloc.free(response.raw);
         alloc.free(response.text);
@@ -4160,19 +4208,26 @@ test "streamingBranchSelected agrees with the branch callWithAdapterOnce takes" 
     var cfg = try config_mod.Config.init(alloc);
     defer cfg.deinit(alloc);
 
-    // A headless turn with no reporter never streams, whatever the config says.
+    // Streaming is on by default, and a headless turn with NO reporter at all
+    // takes the same branch an interactive one does. This is the regression
+    // that mattered: while `-p` was pinned to `adapter.send`, the operator's
+    // timeout acted as a total-transfer cap, so any generation longer than
+    // `provider_timeout_ms` was killed and the whole prompt re-sent.
     cfg.interactive_streaming = true;
-    try testing.expect(!streamingBranchSelected(false, &cfg, null));
-    // An interactive turn streams unless the session opted out.
-    try testing.expect(streamingBranchSelected(true, &cfg, null));
+    try testing.expect(streamingBranchSelected(&cfg, null));
+    try testing.expect(streamingBranchSelected(&cfg, chunk_requesting_reporter.getWithoutChunks()));
+
+    // The documented opt-out (`interactive_streaming = false`, which
+    // `--no-stream` sets) still reaches the non-streaming transport, for a
+    // provider or proxy that cannot do SSE.
     cfg.interactive_streaming = false;
-    try testing.expect(!streamingBranchSelected(true, &cfg, null));
-    // `--include-partial-messages` forces the streaming branch on a headless
-    // turn even with `interactive_streaming` off -- the case that makes the
-    // turn-level loop the only retry layer.
-    try testing.expect(streamingBranchSelected(false, &cfg, chunk_requesting_reporter.get()));
-    // A reporter that did NOT ask for chunks does not force it.
-    try testing.expect(!streamingBranchSelected(false, &cfg, chunk_requesting_reporter.getWithoutChunks()));
+    try testing.expect(!streamingBranchSelected(&cfg, null));
+    try testing.expect(!streamingBranchSelected(&cfg, chunk_requesting_reporter.getWithoutChunks()));
+
+    // `--include-partial-messages` forces the streaming branch even through
+    // that opt-out -- the case that makes the turn-level loop the only retry
+    // layer -- because the flag's whole contract is per-chunk deltas.
+    try testing.expect(streamingBranchSelected(&cfg, chunk_requesting_reporter.get()));
 }
 
 test "callWithAdapter: a cancel between chunks breaks the persistent retry loop" {
