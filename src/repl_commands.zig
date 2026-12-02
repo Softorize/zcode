@@ -137,6 +137,27 @@ pub const BYPASS_DISABLED_BY_SETTINGS =
     "permission bypass is disabled by permissions.disableBypassPermissionsMode " ++
     "in this machine's settings. Approvals stay on.";
 
+/// The same refusal when the cause is `--restricted` rather than a settings
+/// key. Worded so it names the switch that is actually in effect: the
+/// settings-key message would send a restricted run's operator looking for a
+/// `disableBypassPermissionsMode` nobody wrote, and the startup refusal in
+/// `main.zig` already uses this wording ("bypassPermissions not supported in
+/// restricted mode") for the same contradiction reached on the command line.
+pub const BYPASS_DISABLED_BY_RESTRICTED =
+    "bypassPermissions not supported in restricted mode. " ++
+    "--restricted (or CLAUDE_CODE_RESTRICTED) is in effect for this session and " ++
+    "cannot be switched off from inside it. Approvals stay on.";
+
+/// The message for a refusal reason. One mapping, so every in-session route
+/// (`/yolo`, the auto-mode dialog, `/permissions mode`, the Shift+Tab cycle)
+/// names the same cause with the same words.
+pub fn bypassRefusalText(reason: permission_rules_mod.BypassBlock) []const u8 {
+    return switch (reason) {
+        .restricted_mode => BYPASS_DISABLED_BY_RESTRICTED,
+        .settings_key => BYPASS_DISABLED_BY_SETTINGS,
+    };
+}
+
 /// True when `arg` looks like a request for help: `help`, `-h`,
 /// `--help`. Ported from COMMON_HELP_ARGS in
 /// claude-code-main/src/constants/xml.ts. Used by the
@@ -266,10 +287,15 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // undo would not be a lockout at all. Gating the chokepoint rather
         // than each caller means a new UI affordance cannot reintroduce the
         // hole.
-        if (permission_rules_mod.bypassPermissionsDisabledAnyScope(allocator, runtime.shell_cwd)) {
+        //
+        // `--restricted` is the second reason the same predicate now answers
+        // yes to, and it reaches the chokepoint for the same argument: the
+        // flag "refuses bypassPermissions", and `/yolo` is a route into that
+        // posture that startup cannot see.
+        if (permission_rules_mod.bypassBlock(allocator, runtime.shell_cwd)) |reason| {
             runtime.yolo_mode = false;
             runtime.auto_approve_high = runtime.original_auto_approve_high;
-            return @as(?[]u8, try allocator.dupe(u8, BYPASS_DISABLED_BY_SETTINGS));
+            return @as(?[]u8, try allocator.dupe(u8, bypassRefusalText(reason)));
         }
         runtime.yolo_mode = true;
         runtime.auto_approve_high = true;
@@ -294,6 +320,18 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // dangerous Bash allow rules and leaving plan restores them.
     if (std.mem.startsWith(u8, command, "__set_permission_mode ")) {
         const name = std.mem.trim(u8, command["__set_permission_mode ".len..], " \t");
+        // The Shift+Tab cycle lands on `bypassPermissions` whenever bypass is
+        // "available" (`core/permission_mode_cycle.zig`), and this wire wrote
+        // `permission_mode_override` with no gate at all -- so the one route
+        // that needs no typing was the one route the bypass kill switch did
+        // not cover. Refused here rather than inside
+        // `applyPermissionModeCycle`, which is a pure function with no cwd to
+        // resolve settings against.
+        if (permission_rules_mod.isBypassModeName(name)) {
+            if (permission_rules_mod.bypassBlock(allocator, runtime.shell_cwd)) |reason| {
+                return @as(?[]u8, try allocator.dupe(u8, bypassRefusalText(reason)));
+            }
+        }
         try applyPermissionModeCycle(
             runtime.allocator,
             &runtime.permission_mode_override,
@@ -3463,14 +3501,17 @@ fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_a
     // when the ordinary settings chain does; without this, a session could
     // simply switch into it afterwards -- and `/permissions mode` PERSISTS the
     // mode, so the next startup would inherit it.
-    if (permission_rules_mod.isBypassModeName(requested) and
-        permission_rules_mod.bypassPermissionsDisabledAnyScope(allocator, runtime.shell_cwd))
-    {
-        return allocator.dupe(
-            u8,
-            "permission bypass is disabled by permissions.disableBypassPermissionsMode " ++
-                "in this machine's settings. The permission mode is unchanged.",
-        );
+    //
+    // `--restricted` answers the same predicate (`bypassBlock`), so a
+    // restricted session cannot persist the mode its own startup refused.
+    if (permission_rules_mod.isBypassModeName(requested)) {
+        if (permission_rules_mod.bypassBlock(allocator, runtime.shell_cwd)) |reason| {
+            return std.fmt.allocPrint(
+                allocator,
+                "{s} The permission mode is unchanged.",
+                .{bypassRefusalText(reason)},
+            );
+        }
     }
 
     // Canonicalize to lowercase to match the config_parse normalization for
@@ -10089,6 +10130,94 @@ test "permissions-settings-006: __yolo_on is refused when managed settings disab
     try testing.expect(std.mem.indexOf(u8, refusal.?, "disableBypassPermissionsMode") != null);
     try testing.expect(!runtime.yolo_mode);
     try testing.expect(!runtime.auto_approve_high);
+}
+
+test "bench-r7 restricted: every in-session route into bypass is refused under --restricted" {
+    // Requirement (2) of the lockdown contract, the mid-session half.
+    // `main.zig` refused `bypassPermissions` at STARTUP only, on
+    // `opts.restricted`, so a restricted session could type its way into the
+    // posture the flag had just refused at the door -- and `/permissions mode`
+    // PERSISTS what it sets, so the next startup would have inherited it from
+    // the config file.
+    //
+    // All three routes are asserted together because they are three different
+    // dispatch arms with three different writers of the mode, and only one of
+    // them had any gate at all before:
+    //
+    //   - `__yolo_on`      -- `/yolo`, the auto-mode dialog, the palette entry
+    //   - `/permissions mode bypassPermissions`
+    //   - `__set_permission_mode bypassPermissions` -- the Shift+Tab cycle's
+    //     wire, which wrote `permission_mode_override` with NO gate
+    //
+    // Each refusal has to name `--restricted`, not the settings key: a
+    // restricted operator sent hunting for a `disableBypassPermissionsMode`
+    // nobody wrote has been told the wrong thing.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const restricted_mode_mod = @import("core/restricted_mode.zig");
+    defer restricted_mode_mod.resetForTest();
+    defer env_mod.clearOverrides();
+    // No managed settings on this machine, so the only thing that can refuse
+    // below is the flag.
+    try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", "/nonexistent/no-managed-settings.json");
+
+    // Control: with nothing restricted, each route does what it says.
+    if (permission_rules_mod.bypassBlock(allocator, runtime.shell_cwd) == null) {
+        try testing.expect((try replCommandCallback(runtime, allocator, "__yolo_on")) == null);
+        try testing.expect(runtime.yolo_mode);
+        try testing.expect((try replCommandCallback(runtime, allocator, "__yolo_off")) == null);
+
+        try testing.expect((try replCommandCallback(runtime, allocator, "__set_permission_mode bypassPermissions")) == null);
+        try testing.expectEqual(
+            permission_decision_mod.Mode.bypassPermissions,
+            runtime.permission_mode_override.?,
+        );
+        runtime.permission_mode_override = null;
+    }
+
+    restricted_mode_mod.install(true);
+
+    {
+        const refusal = try replCommandCallback(runtime, allocator, "__yolo_on");
+        try testing.expect(refusal != null);
+        defer allocator.free(refusal.?);
+        try testing.expect(std.mem.indexOf(u8, refusal.?, "restricted mode") != null);
+        try testing.expect(!runtime.yolo_mode);
+        try testing.expect(!runtime.auto_approve_high);
+    }
+
+    {
+        const refusal = try replCommandCallback(runtime, allocator, "/permissions mode bypassPermissions");
+        try testing.expect(refusal != null);
+        defer allocator.free(refusal.?);
+        try testing.expect(std.mem.indexOf(u8, refusal.?, "restricted mode") != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.?, "unchanged") != null);
+        // Nothing was persisted, so the posture cannot outlive the session.
+        try testing.expect(!permission_rules_mod.isBypassModeName(runtime.cfg.approval_mode));
+    }
+
+    {
+        const refusal = try replCommandCallback(runtime, allocator, "__set_permission_mode bypassPermissions");
+        try testing.expect(refusal != null);
+        defer allocator.free(refusal.?);
+        try testing.expect(std.mem.indexOf(u8, refusal.?, "restricted mode") != null);
+        try testing.expect(runtime.permission_mode_override == null or
+            runtime.permission_mode_override.? != .bypassPermissions);
+    }
+
+    // The narrower modes the same wire carries are untouched: the lockdown
+    // refuses bypass, it does not freeze the permission mode.
+    try testing.expect((try replCommandCallback(runtime, allocator, "__set_permission_mode plan")) == null);
+    try testing.expectEqual(permission_decision_mod.Mode.plan, runtime.permission_mode_override.?);
 }
 
 test "/status raw preserves the original snake_case key=value dump for scripting" {

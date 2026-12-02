@@ -10406,6 +10406,114 @@ test "bench-r3 tool-set-visibility: --restricted blocks a Task run at dispatch a
     try testing.expect(listed.executed);
 }
 
+test "bench-r7 restricted: a subagent's own tool allowlist cannot resurrect a removed tool" {
+    // Requirement (4) of the lockdown contract, the subagent half.
+    //
+    // A subagent runs on the PARENT's `Config` (`AgentRuntime.init(..., self.cfg,
+    // ...)` in `agent_runtime.spawn`), and `ToolRemoval` is derived from that
+    // `Config` alone -- so `cfg.restricted` cannot differ between the two
+    // loops. What needed pinning is the other direction: an agent definition
+    // carries its own `tools` allowlist, and if that list were an authority to
+    // GRANT, then `--agents '{"a":{"tools":["Bash"]}}'` -- or a subagent
+    // definition in the evaluated checkout -- would hand the shell back.
+    //
+    // It is not. The agent gate (`agents_mod.allowsTool`) only ever
+    // SUBTRACTS, and the removal gate runs after it, so the agent's "yes" is
+    // not a vote. The refusal that comes back names `--restricted` rather than
+    // the agent policy, which is what proves the order.
+    //
+    // The documented `--tools` escape hatch is deliberately NOT exercised
+    // here: it is a flag the LAUNCHER passes ("To keep a removed tool, name it
+    // individually in --tools"), the same voice `--settings` speaks with, and
+    // is a different authority from a tool list a workspace file supplies.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    const env_mod_local = @import("core/env.zig");
+    defer env_mod_local.clearOverrides();
+    try env_mod_local.setOverride("HOME", cwd);
+    try env_mod_local.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod_local.setOverride(agents_mod.ENV_CLI_AGENTS_JSON,
+        \\{"shellful":{"description":"wants the shell","prompt":"p","tools":["Bash","Read"]}}
+    );
+
+    var agent = (try agents_mod.findByName(alloc, cwd, "shellful")) orelse
+        return error.TestUnexpectedResult;
+    defer agent.deinit(alloc);
+    // The fixture really does allow-list Bash, so the refusal below is the
+    // removal gate's and not the agent gate's.
+    try testing.expect(agents_mod.allowsTool(&agent, "Bash"));
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.restricted = true;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+    cfg.mcp_tool_bridge_enabled = false;
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = agent,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = true,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-restricted-subagent",
+    };
+
+    const marker = try std.fs.path.join(alloc, &.{ cwd, "subagent-pwned.txt" });
+    defer alloc.free(marker);
+    const run_args = try std.fmt.allocPrint(alloc, "command=touch '{s}'", .{marker});
+    defer alloc.free(run_args);
+
+    var blocked = try executeToolCall(ctx, "Bash", run_args);
+    defer blocked.deinit(alloc);
+    try testing.expectEqual(types.ApprovalState.blocked, blocked.approval_state);
+    try testing.expect(!blocked.executed);
+    try testing.expect(std.mem.indexOf(u8, blocked.output, "--restricted") != null);
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().access(@import("zcode_runtime").io, marker, .{}),
+    );
+
+    // The advertised set agrees with the dispatch gate, for the same agent:
+    // the removal is a property of the `Config` the child shares, so there is
+    // no "advertised to the subagent but refused" (or worse) disagreement.
+    const removal = ToolRemoval.resolve(&cfg, null, cwd);
+    try testing.expect(removal.removes("Bash"));
+    try testing.expect(!removal.removes("Read"));
+}
+
 test "bench-r3 tool-set-visibility: filterByToolRemoval drops exactly the removed schemas" {
     const config_mod = @import("core/config.zig");
     var cfg = try config_mod.Config.init(testing.allocator);

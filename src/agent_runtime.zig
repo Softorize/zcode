@@ -2003,7 +2003,22 @@ pub const AgentRuntime = struct {
     /// spellings: default / acceptEdits / plan / bypassPermissions / dontAsk).
     /// Reuses the same strip/restore transition the REPL `/policy` wire runs so
     /// entering `plan` removes broad allow rules and leaving it restores them.
+    /// A bypass posture asked for mid-session that the run forbids. Reaches
+    /// the SDK caller as a `control_response` error (`sdk/control.zig`'s
+    /// `errorResponseFromErr`), which is the clear refusal the operator needs
+    /// -- previously `set_permission_mode {"mode":"bypassPermissions"}` was
+    /// the one route into the posture that neither `--restricted` nor
+    /// `permissions.disableBypassPermissionsMode` was consulted on, so a
+    /// locked-down headless session could switch itself wide open over its own
+    /// control channel.
+    pub const BypassModeRefused = error{PermissionBypassDisabled};
+
     pub fn setApprovalMode(self: *AgentRuntime, name: []const u8) !void {
+        if (permission_rules_mod.isBypassModeName(name) and
+            permission_rules_mod.bypassBlock(self.allocator, self.cwd) != null)
+        {
+            return BypassModeRefused.PermissionBypassDisabled;
+        }
         const new_mode = permission_decision_mod.modeFromString(name);
         const old_mode = self.permission_mode_override orelse .default;
         self.permission_mode_override = new_mode;
@@ -9681,6 +9696,86 @@ test "sdk-headless-06: live-control mutators change runtime state through the di
         // clearInterrupt resets it (turn-start behavior).
         rt.clearInterrupt();
         try testing.expect(!rt.isInterruptRequested());
+    }
+}
+
+test "bench-r7 restricted: set_permission_mode bypassPermissions is refused over the control channel" {
+    // Requirement (2) of the lockdown contract, for the one route a headless
+    // session has: the SDK's `set_permission_mode` control request. It wrote
+    // `permission_mode_override` through `setApprovalMode` with no bypass gate
+    // at all, so a `--restricted --print` session -- which is what an
+    // evaluation harness runs -- could switch itself into the posture startup
+    // had just refused, over its own stdin.
+    //
+    // The refusal arrives as a `control_response` error rather than a crash or
+    // a silent no-op, because a host that asked for a mode and got "success"
+    // while running in another one has been lied to.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const restricted_mode = @import("core/restricted_mode.zig");
+    defer restricted_mode.resetForTest();
+    restricted_mode.resetForTest();
+
+    // Control: un-restricted, the same request lands the mode. (Guarded like
+    // the other bypass tests: a machine whose real policy sets
+    // `disableBypassPermissionsMode` answers the same refusal, and the point
+    // of that key is that a test cannot talk it out of applying.)
+    if (permission_rules_mod.bypassBlock(alloc, runtime.cwd) == null) {
+        try runtime.setApprovalMode("bypassPermissions");
+        try testing.expectEqual(
+            permission_decision_mod.Mode.bypassPermissions,
+            runtime.permission_mode_override.?,
+        );
+        runtime.permission_mode_override = null;
+    }
+
+    restricted_mode.install(true);
+
+    try testing.expectError(
+        error.PermissionBypassDisabled,
+        runtime.setApprovalMode("bypassPermissions"),
+    );
+    try testing.expect(runtime.permission_mode_override == null or
+        runtime.permission_mode_override.? != .bypassPermissions);
+
+    // End to end through the dispatcher: an error response, not a success.
+    {
+        var decoded = try sdk_control.decodeRequest(
+            alloc,
+            "{\"type\":\"control_request\",\"request_id\":\"rb1\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"bypassPermissions\"}}",
+        );
+        defer decoded.deinit();
+        const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, runtime.liveControlMutator());
+        defer alloc.free(resp);
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, resp, "\n"), .{});
+        defer p.deinit();
+        try testing.expectEqualStrings(
+            "error",
+            p.value.object.get("response").?.object.get("subtype").?.string,
+        );
+    }
+
+    // The narrower modes the same channel carries still work: the lockdown
+    // refuses bypass, it does not freeze the permission mode.
+    {
+        var decoded = try sdk_control.decodeRequest(
+            alloc,
+            "{\"type\":\"control_request\",\"request_id\":\"rb2\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"plan\"}}",
+        );
+        defer decoded.deinit();
+        const resp = try sdk_control.dispatchLiveControl(alloc, decoded.request, runtime.liveControlMutator());
+        defer alloc.free(resp);
+        try testing.expectEqual(permission_decision_mod.Mode.plan, runtime.permission_mode_override.?);
     }
 }
 

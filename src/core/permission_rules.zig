@@ -11,6 +11,7 @@ const tool_name_map = @import("tool_name_map.zig");
 const ssrf_guard = @import("ssrf_guard.zig");
 const bash_ast = @import("bash_ast.zig");
 const command_prefix = @import("command_prefix.zig");
+const restricted_mode = @import("restricted_mode.zig");
 // The permission gate matches a rule against the SERIALIZED tool args, which
 // the native envelope encodes as kv text (`command=git status`); `getArg` is
 // the one decoder for that format, and the gate must read an argument exactly
@@ -1125,8 +1126,51 @@ pub fn bypassPermissionsDisabledInSettings(
 /// downgrade the requested mode); once a session is running, both answers are
 /// the same refusal.
 pub fn bypassPermissionsDisabledAnyScope(allocator: std.mem.Allocator, cwd: []const u8) bool {
-    return bypassPermissionsDisabled(allocator, cwd) or
-        bypassPermissionsDisabledInSettings(allocator, cwd, null);
+    return bypassBlock(allocator, cwd) != null;
+}
+
+/// WHY an in-session request for a bypass posture is refused. `null` means it
+/// may proceed.
+///
+/// `bypassPermissionsDisabledAnyScope` answers the yes/no; this answers the
+/// "which message", because the two reasons send the operator to different
+/// places and a wrong one wastes their afternoon. Telling someone to "remove
+/// the key from your settings.json" when the real cause is `--restricted` sends
+/// them hunting for a key that does not exist -- the same mistake
+/// `BYPASS_DISABLED_BY_SETTINGS` was already rewritten once to avoid, when it
+/// used to blame "managed settings" for a user-scope lockout.
+pub const BypassBlock = enum {
+    /// `--restricted` / `CLAUDE_CODE_RESTRICTED` is in effect.
+    restricted_mode,
+    /// `permissions.disableBypassPermissionsMode` in managed policy or in the
+    /// ordinary settings chain.
+    settings_key,
+};
+
+/// The reason a bypass posture is refused in this session, or null.
+///
+/// Restricted mode is checked FIRST and reaches this predicate rather than
+/// getting a gate of its own, which is the whole point: `--restricted`
+/// "refuses bypassPermissions" (permission-modes, "Restricted mode refuses
+/// bypassPermissions"), and `main.zig` enforced that only at STARTUP, on
+/// `opts.restricted`. Every in-session route into the posture -- `/yolo`, the
+/// auto-mode dialog, `/permissions mode bypassPermissions`, the Shift+Tab
+/// cycle's `__set_permission_mode` wire, and the SDK's `set_permission_mode`
+/// control request -- already funnels through the
+/// `disableBypassPermissionsMode` predicate, and all of them were open: a
+/// restricted session could simply type its way into the mode the flag refused
+/// at the door, and `/permissions mode` PERSISTS what it sets, so the next
+/// startup would inherit it from the config file.
+///
+/// Reusing managed policy's own path is also what makes the refusal
+/// un-undoable. The key cannot be written back off by anything a session can
+/// reach, and neither can the latch (`restricted_mode.install` is monotonic),
+/// so there is no scope left that could re-grant the posture.
+pub fn bypassBlock(allocator: std.mem.Allocator, cwd: []const u8) ?BypassBlock {
+    if (restricted_mode.active()) return .restricted_mode;
+    if (bypassPermissionsDisabled(allocator, cwd)) return .settings_key;
+    if (bypassPermissionsDisabledInSettings(allocator, cwd, null)) return .settings_key;
+    return null;
 }
 
 /// Is `permissions.disableBypassPermissionsMode` set to a disabling value in
@@ -3400,6 +3444,75 @@ test "bench-r5 restricted: a switched-off scope contributes no rules at all, den
     try testing.expect(store.decide(cwd, "Read", "{}") == null);
     try testing.expect(store.decideRawCommand(cwd, "Bash", "rm -rf /") == null);
     try testing.expect(store.decide(cwd, "WebFetch", "{\"url\":\"https://example.com\"}") == null);
+}
+
+test "bench-r7 restricted: the bypass kill switch answers for --restricted, with its own reason" {
+    // Requirement (2) of the lockdown contract: a restricted session refuses
+    // `bypassPermissions` "through the same path managed policy uses", so the
+    // in-session predicate every route funnels through has to say yes -- and
+    // say WHY, because the settings-key message would send the operator
+    // looking for a key nobody wrote.
+    //
+    // The cwd and the settings tree are irrelevant here on purpose: the latch
+    // is enough, so this cannot pass by accident on a machine that happens to
+    // deploy the key, and it cannot fail on one that does not.
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    var home_ov = try TestHomeOverride.install(root);
+    defer home_ov.deinit();
+
+    defer restricted_mode.resetForTest();
+    restricted_mode.resetForTest();
+
+    // Control: nothing restricted, no key on disk -> bypass may proceed.
+    // (Guarded the same way the `__yolo_on` test guards: a machine whose real
+    // policy sets the key would answer `.settings_key` here, and the point of
+    // the key is that a test cannot talk it out of applying.)
+    if (bypassBlock(testing.allocator, root) == null) {
+        try testing.expect(!bypassPermissionsDisabledAnyScope(testing.allocator, root));
+    }
+
+    restricted_mode.install(true);
+    try testing.expectEqual(BypassBlock.restricted_mode, bypassBlock(testing.allocator, root).?);
+    try testing.expect(bypassPermissionsDisabledAnyScope(testing.allocator, root));
+
+    // And it survives the one thing that could un-say it: the latch is
+    // monotonic, so a later `install(false)` leaves the refusal standing.
+    restricted_mode.install(false);
+    try testing.expectEqual(BypassBlock.restricted_mode, bypassBlock(testing.allocator, root).?);
+}
+
+test "bench-r7 restricted: the settings-key reason is still reported as the settings key" {
+    // The other arm: restricted mode must not swallow the reason that was
+    // already there. A run that is NOT restricted and does carry
+    // `disableBypassPermissionsMode` in the ordinary chain still reports
+    // `.settings_key`, so the message that names the key keeps naming it.
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    var home_ov = try TestHomeOverride.install(root);
+    defer home_ov.deinit();
+
+    defer restricted_mode.resetForTest();
+    restricted_mode.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.json",
+        .data = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}",
+    });
+    const cwd = try test_helpers.tmpDirPath(testing.allocator, &tmp, "proj");
+    defer testing.allocator.free(cwd);
+
+    settings_sources.installEnabledSources(null);
+    try testing.expectEqual(BypassBlock.settings_key, bypassBlock(testing.allocator, cwd).?);
 }
 
 test "loadFromSettingsJson MCP rule string loads as a single tool with empty args" {

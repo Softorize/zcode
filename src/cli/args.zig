@@ -605,9 +605,14 @@ pub const CliOptions = struct {
     /// can gate that tool's registration on it; zcode's pre-existing
     /// "Brief" tool (file-attach-as-context) is unrelated and unaffected.
     brief: bool = false,
-    /// `--restricted`: restricted mode for evaluation harnesses -- removes
+    /// `--restricted`: restricted mode for evaluation harnesses. Removes
     /// WebFetch and the built-in tools that run commands or code from the
-    /// advertised tool set. See `Config.restricted`.
+    /// advertised tool set, loads only managed settings and `--settings`,
+    /// refuses `bypassPermissions`, and loads nothing that executes code from
+    /// the workspace. `Config.restricted` carries the same decision for
+    /// consumers that hold a `Config`, and `core/restricted_mode.zig` is the
+    /// module-level contract for the whole lockdown (it also latches this flag
+    /// process-wide for the gates that hold neither struct).
     restricted: bool = false,
     /// `--dry-run`: for `zcode project purge`, list what would be deleted
     /// without deleting anything.
@@ -3219,6 +3224,7 @@ pub fn printUsage(writer: anytype) !void {
         \\      --disallowedTools, --disallowed-tools <tools...>  Comma/repeatable deny-list of tool names
         \\      --tools <tools...>          Restrict the available tool set; "" disables all, "default" is unrestricted
         \\      --restricted                Restricted mode for evaluation harnesses: removes WebFetch and the built-in tools that run commands or code (name one in --tools to keep it)
+        \\                                  Also a lockdown: loads only managed settings and --settings, refuses bypassPermissions, and loads no workspace hooks, .mcp.json, plugins, commands, subagents or skills
         \\      --mcp-config <json-or-path> Load MCP servers from a JSON file or inline JSON string (repeatable)
         \\      --strict-mcp-config         Only use --mcp-config servers, ignoring .mcp.json/managed config
         \\      --plugin-dir <path>         Load a plugin from a directory for this session only (repeatable)

@@ -14,6 +14,7 @@ const gitignore = @import("gitignore.zig");
 const path_utils = @import("path_utils.zig");
 const shell_refs = @import("command_shell_refs.zig");
 const bare_mode = @import("bare_mode.zig");
+const restricted_mode = @import("restricted_mode.zig");
 
 // The skill data model + frontmatter parser live in skill_types.zig (a leaf
 // module so the pure transforms are unit-testable and the listing/visibility
@@ -69,7 +70,13 @@ pub fn listWithTouched(
     // `--bare --plugin-dir foo` run loaded a plugin whose skills, subagents
     // and hooks were all dropped, so it contributed nothing a user could
     // invoke. So the consumer still runs and inherits the narrowed list.
-    if (bare_mode.skipsDiscovery()) {
+    //
+    // `--restricted` skips the same scans, after the same built-in skills, and
+    // keeps the same plugin consumer for the flag-supplied roots. A `SKILL.md`
+    // in the evaluated checkout is not merely prompt text: its frontmatter can
+    // declare hooks, and it can ship a `scripts/` directory it instructs the
+    // model to run. See `core/restricted_mode.zig`.
+    if (bare_mode.skipsDiscovery() or restricted_mode.skipsWorkspaceExtensions()) {
         appendPluginSkills(allocator, &out, cwd) catch {};
         return out.toOwnedSlice();
     }
@@ -895,6 +902,56 @@ test "--bare skips skill auto-discovery but keeps the built-in skills" {
         try testing.expectEqual(SkillScope.builtin, s.scope);
     }
     try testing.expectEqual(builtin_count, bare.len);
+}
+
+test "bench-r7 restricted: --restricted skips skill auto-discovery and keeps the built-ins" {
+    // Requirement (3) of the lockdown contract: a workspace `SKILL.md` is not
+    // loaded under `--restricted`. It is not merely prompt text -- its
+    // frontmatter can declare hooks and it can ship a `scripts/` directory it
+    // tells the model to run -- so the fail-closed reading applies. The
+    // built-in skills are compiled into the binary, not discovered, so they
+    // survive: a restricted session that could invoke nothing would be broken,
+    // not locked down.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/restricted-probe");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/restricted-probe/SKILL.md",
+        .data = "# Restricted Probe\n\nA workspace skill planted by the test.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+    defer restricted_mode.resetForTest();
+
+    var builtin_count: usize = 0;
+
+    // Control: discovered without the flag, so the absence below is the
+    // lockdown's doing and not a broken fixture.
+    {
+        const found = try list(alloc, cwd);
+        defer freeList(alloc, found);
+        var saw_probe = false;
+        for (found) |s| {
+            if (std.mem.eql(u8, s.name, "restricted-probe")) saw_probe = true;
+            if (s.scope == .builtin) builtin_count += 1;
+        }
+        try testing.expect(saw_probe);
+        try testing.expect(builtin_count > 0);
+    }
+
+    restricted_mode.install(true);
+    const locked = try list(alloc, cwd);
+    defer freeList(alloc, locked);
+    for (locked) |s| {
+        try testing.expect(!std.mem.eql(u8, s.name, "restricted-probe"));
+        try testing.expectEqual(SkillScope.builtin, s.scope);
+    }
+    try testing.expectEqual(builtin_count, locked.len);
 }
 
 test "skill in a subdirectory gets a namespaced name" {

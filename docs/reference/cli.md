@@ -100,6 +100,7 @@ Flags:
       --disallowedTools, --disallowed-tools <tools...>  Comma/repeatable deny-list of tool names
       --tools <tools...>          Restrict the available tool set; "" disables all, "default" is unrestricted
       --restricted                Restricted mode for evaluation harnesses: removes WebFetch and the built-in tools that run commands or code (name one in --tools to keep it)
+                                  Also a lockdown: loads only managed settings and --settings, refuses bypassPermissions, and loads no workspace hooks, .mcp.json, plugins, commands, subagents or skills
       --mcp-config <json-or-path> Load MCP servers from a JSON file or inline JSON string (repeatable)
       --strict-mcp-config         Only use --mcp-config servers, ignoring .mcp.json/managed config
       --plugin-dir <path>         Load a plugin from a directory for this session only (repeatable)

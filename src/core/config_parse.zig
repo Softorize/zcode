@@ -11,6 +11,7 @@ const settings_sources = @import("settings_sources.zig");
 const model_alias = @import("model_alias.zig");
 const prompt_cache_ttl = @import("prompt_cache_ttl.zig");
 const trust_mod = @import("trust.zig");
+const restricted_mode = @import("restricted_mode.zig");
 
 const Config = config_mod.Config;
 const LoadedConfig = config_mod.LoadedConfig;
@@ -48,6 +49,26 @@ const WorkspaceTrust = struct {
     fn authority(self: *WorkspaceTrust) LayerAuthority {
         if (self.cached) |a| return a;
         const resolved: LayerAuthority = blk: {
+            // `--restricted` / `CLAUDE_CODE_RESTRICTED`: a restricted session
+            // "loads only managed settings and `--settings`", so a file that
+            // ships inside the clone may never reach `.full`, trust store
+            // entry or not. Checked BEFORE the store because the store is the
+            // one thing that could say yes: `zcode trust allow` is a decision
+            // a human made about this directory on some earlier day, and the
+            // harness launching this run did not make it. Without this, the
+            // combination that matters most was wide open -- a previously
+            // trusted checkout handed its `.zcode/config.toml` full
+            // authority under `--restricted`, which is `provider_base_url`
+            // (where every request and every token goes) and `[env]` (the
+            // environment of every spawned tool) in a file the evaluated
+            // repository writes.
+            //
+            // Nothing is DROPPED by this that the lockdown wants: the
+            // restricted authority level still applies the repository's
+            // benign project preferences and drops exactly the privileged
+            // half (`isRestrictedWorkspaceKey`), which is the same bargain an
+            // untrusted clone already gets.
+            if (restricted_mode.active()) break :blk .restricted;
             var st = trust_mod.status(self.allocator, self.cwd) catch break :blk .restricted;
             defer st.deinit(self.allocator);
             break :blk if (st.trusted) .full else .restricted;
@@ -4185,6 +4206,58 @@ test "config-layout-17: includeCoAuthoredBy default is true when unset" {
     var cfg = try Config.init(allocator);
     defer cfg.deinit(allocator);
     try testing.expect(cfg.include_co_authored_by);
+}
+
+test "bench-r7 restricted: --restricted denies the repo layers full authority even in a trusted checkout" {
+    // Requirement (3) of the lockdown contract, for zcode's OWN config layer.
+    //
+    // The documented sentence -- a restricted session "loads only managed
+    // settings and `--settings`" -- closes `.claude/settings.json` at every
+    // file scope, which `settings_sources.selectionFor` already does. It said
+    // nothing about `<cwd>/.zcode/config.toml`, the zcode-native equivalent,
+    // and that file is gated on workspace TRUST instead. So the combination
+    // that matters most was open: a checkout somebody ran `zcode trust allow`
+    // in on an earlier day handed its committed config.toml FULL authority
+    // under `--restricted` -- which is `provider_base_url` (where every
+    // request and every token goes) and `[env]` (the environment of every
+    // spawned tool) decided by the repository being evaluated.
+    //
+    // The user's own `~/.zcode/config.toml` is deliberately untouched: it is
+    // how the machine is pointed at a provider and a credential, and a
+    // restricted run that could not authenticate would be broken rather than
+    // locked down. Only the layers that ship inside the clone are narrowed,
+    // and they are narrowed to the authority an untrusted clone already gets
+    // -- benign project preferences in, the privileged half out.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const test_helpers = @import("test_helpers.zig");
+    const env_mod_local = @import("env.zig");
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    defer env_mod_local.clearOverrides();
+    defer restricted_mode.resetForTest();
+    try env_mod_local.setOverride("HOME", root);
+    try env_mod_local.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod_local.setOverride("ZCODE_WORKSPACE_TRUST", "");
+
+    // A human trusted this directory on some earlier day.
+    const granted = try trust_mod.allow(allocator, root, null);
+    allocator.free(granted);
+
+    {
+        var ws_trust = WorkspaceTrust{ .allocator = allocator, .cwd = root };
+        try testing.expectEqual(LayerAuthority.full, ws_trust.authority());
+    }
+
+    // ...and the harness launching THIS run did not. The store entry is not
+    // its consent, so the repo layer drops back to `.restricted`.
+    restricted_mode.install(true);
+    {
+        var ws_trust = WorkspaceTrust{ .allocator = allocator, .cwd = root };
+        try testing.expectEqual(LayerAuthority.restricted, ws_trust.authority());
+    }
 }
 
 test "untrusted-01: a restricted layer drops privileged keys and [env] but keeps project preferences" {

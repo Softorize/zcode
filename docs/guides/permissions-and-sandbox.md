@@ -212,6 +212,7 @@ Five ways to switch the headless grant off, from blunt to surgical:
 | `"workspaceTrust": "never"` or `"store"` in user, `--settings` or managed settings | Same, as policy. A managed value cannot be lifted by the env var |
 | `--bare` | Reads no project hooks, skills, commands, subagents, plugins or `.mcp.json` |
 | `--setting-sources user` | Reads neither the project's settings files nor its `.mcp.json` |
+| `--restricted` | The full lockdown — see below |
 | `zcode trust hook-revoke <file>` | Blocks that one hook-declaring file, under any policy and in any run |
 
 `ZCODE_WORKSPACE_TRUST=always` goes the other way, for an automation host that
@@ -232,3 +233,95 @@ repository content run, zcode prints one line to stderr naming the directory,
 the file and the way to withdraw it. That covers both the headless grant and a
 `zcode trust allow` recorded by an earlier zcode, which did not authorise a
 project `settings.json` hook at the time it was written.
+
+## `--restricted`: the evaluation-harness lockdown
+
+```bash
+zcode --restricted --print "..."            # the flag
+CLAUDE_CODE_RESTRICTED=1 zcode --print "..." # the same thing from the environment
+```
+
+`--restricted` is for running zcode over code nobody has read yet: an
+evaluation harness, a CI image that grades submissions, a bot that opens a
+pull request from a fork. It is not a preference. It is a promise to whoever
+launched the process, and the rest of this section is that promise stated
+exactly.
+
+The variable is read **only** from the environment the process was launched
+with. A `CLAUDE_CODE_RESTRICTED` in a settings file's `env` block is ignored,
+in both directions: a repository cannot switch the mode on for you, and it
+cannot switch it off.
+
+### What a restricted session does not do
+
+| | |
+| --- | --- |
+| **Tools that execute** | `Bash`/`shell`, `Monitor`, `REPL`, `RunTests`, `TaskRun` and `Task{"action":"run"}` are gone from the tool set *and* refused at dispatch, so a name the model was never shown — or one replayed from resumed history — does not reach a process either. `WebFetch` is gone too. `Task`'s tracking actions still work. |
+| **Settings files** | No user, project or local `settings.json`. Managed/policy settings and the `--settings` a launcher passes are the only settings sources, so their `permissions`, `env`, `hooks` and helper keys all still apply. |
+| **Hooks** | Nothing from a scope that is not loaded — which is every scope except policy and `--settings`. The legacy `.zcode/hooks/*.sh` files are not discovered either, user or workspace. |
+| **MCP servers** | No project `.mcp.json`, no user/workspace scoped registry, no enterprise managed file, no plugin-contributed server. `--mcp-config` still connects. |
+| **Plugins** | None of the three installed roots, `<cwd>/.zcode/plugins` included. `--plugin-dir` / `--plugin-url` still load. |
+| **Commands, subagents, skills** | No disk scan: not `.claude/commands`, not `.claude/agents`, not `.claude/skills`, nor their `~/.claude` and `~/.zcode` counterparts. The built-in agents and bundled skills (compiled into the binary) and `--agents` still load. |
+| **Repo-supplied zcode config** | `<cwd>/.zcode/config.toml` and `.zcode/settings.local.toml` merge with **restricted authority** even in a directory the trust store approves: project preferences apply, the privileged half (`provider_base_url`, credentials, `[env]`, policy and permission keys) is dropped with a warning. |
+| **`bypassPermissions`** | Refused, never downgraded. |
+
+### Why `bypassPermissions` is a refusal
+
+`--restricted` and a request to skip every permission check are a
+contradiction, and a lockdown that resolved it by picking one would be worse
+than one that stops. So the session does not start:
+
+```
+Error: bypassPermissions not supported in restricted mode
+```
+
+That covers every way of asking, because they all reach one predicate: `-y`,
+`--yolo`, `--dangerously-skip-permissions`, `--permission-mode
+bypassPermissions`, and an `approval_mode` a previous `/permissions mode`
+persisted into the config file — which is what makes a **resumed** session
+refuse too.
+
+Mid-session routes are refused the same way, through the same code
+`permissions.disableBypassPermissionsMode` uses: `/yolo` and the auto-mode
+dialog, `/permissions mode bypassPermissions`, the Shift+Tab permission-mode
+cycle, and the SDK's `set_permission_mode` control request (which answers with
+a `control_response` error). Narrower modes — `plan`, `acceptEdits`,
+`default` — keep working.
+
+### What it keeps, and why
+
+Everything above is a decision about content from **inside** the sandbox. The
+launcher's own voice is untouched, because narrowing it would make the mode
+unusable rather than safe:
+
+- managed/policy settings, including policy-configured hooks;
+- `--settings`, `--mcp-config`, `--agents`, `--plugin-dir`/`--plugin-url`;
+- `~/.zcode/config.toml`, which is how the machine is pointed at a provider
+  and a credential;
+- `--tools <name>`, the documented escape hatch: naming a removed tool there
+  keeps it (`--restricted --tools Bash` has a shell, on purpose).
+
+`CLAUDE.md` is also still read, deliberately. It is the one piece of
+workspace-supplied content that cannot reach a process — it is instructions,
+and a restricted session has no tool that would carry them out — and dropping
+it would change what the flag means rather than what it protects. Treat the
+instructions in an untrusted checkout as untrusted text, the same as its
+source code. `--bare` and `--safe-mode` are the switches that skip
+`CLAUDE.md`, and either composes with `--restricted`.
+
+### Fail-closed, and one-way
+
+The mode can only ever be **added**. `--restricted --setting-sources user`
+does not re-open the user scope; a second parse, a settings key, an env
+override installed later and `CLAUDE_CODE_RESTRICTED=0` all leave a latched
+run restricted. A subagent runs on its parent's configuration, so every gate
+above applies to it as well — a subagent definition that allow-lists `Bash`
+does not get one, because an agent's tool list can only subtract.
+
+One thing deliberately reads as fail-open and is not: a settings scope the flag
+removes is removed **whole**, so its `deny` and `ask` arrays go with its
+`allow` array. A file that is not read has no half that still applies; this is
+calibrated against the reference, and it is safe in the direction that matters
+because nothing in that file auto-approves either, leaving every call to face
+the permission gate — which refuses by default in the unattended runs this
+flag is for.
