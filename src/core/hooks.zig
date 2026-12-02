@@ -9,6 +9,7 @@ const hook_config = @import("hook_config.zig");
 const hook_matcher = @import("hook_matcher.zig");
 const hook_io = @import("hook_io.zig");
 const hook_event = @import("hook_event.zig");
+const hook_output_cap = @import("hook_output_cap.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const settings_sources = @import("settings_sources.zig");
 const session_env = @import("session_env.zig");
@@ -151,11 +152,39 @@ pub const HookContext = struct {
     // InstructionsLoaded only.
     memory_type: []const u8 = "",
     load_reason: []const u8 = "",
-    // CwdChanged: the cwd BEFORE the change. The "new" cwd is `ctx.cwd`
-    // itself (every event's payload already carries the current cwd there).
+    // CwdChanged: the cwd BEFORE the change.
     old_cwd: []const u8 = "",
+    /// The directory the event moved INTO, when an event reports a cwd that is
+    /// NOT the one its hooks are discovered from.
+    ///
+    /// `ctx.cwd` is the hook-SETTINGS-DISCOVERY root: `runDispatch` resolves
+    /// every hook source from it (`list(allocator, ctx.cwd)`, the
+    /// `hooks_snapshot` policy gate, `security.isHookTrusted`, and -- the one
+    /// that bites -- `settings_sources.sourcePath`, where project scope is the
+    /// single non-walking path `{cwd}/.claude/settings.json`). CwdChanged used
+    /// to dispatch with `.cwd` set to the directory the shell had just cd'd
+    /// into, so the moment a `cd sub/dir` happened the project's own
+    /// `.claude/settings.json` was no longer on the lookup path and the
+    /// CwdChanged hook configured in it was never found -- the event fired
+    /// into an empty hook set, which is indistinguishable from not firing at
+    /// all. Callers therefore keep `.cwd` at the project root and put the moved
+    /// directory here.
+    ///
+    /// It is also what the payload's top-level `cwd` reports (see
+    /// `buildEventPayload`), matching the reference's CwdChanged example, where
+    /// `cwd` and `new_cwd` are both the directory just moved into.
+    new_cwd: []const u8 = "",
     // FileChanged only: "change" | "add" | "unlink".
     file_change_event: []const u8 = "",
+    /// UserPromptExpansion only: `"slash_command"` for a skill or custom
+    /// command, `"mcp_prompt"` for an MCP server prompt. `command_name` is the
+    /// name the user typed (the documented matcher target -- "command name |
+    /// your skill or command names"); `command_args` is everything after the
+    /// first space. The raw `/name args` line travels in `prompt`, the same
+    /// carrier UserPromptSubmit uses, because it is the same JSON key.
+    expansion_type: []const u8 = "",
+    command_name: []const u8 = "",
+    command_args: []const u8 = "",
     // TeammateIdle only.
     teammate_name: []const u8 = "",
     team_name: []const u8 = "",
@@ -247,6 +276,11 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         .config_change => ctx.source,
         .instructions_loaded => ctx.load_reason,
         .file_changed => ctx.file_path,
+        // The matcher table's UserPromptExpansion row: "command name | your
+        // skill or command names". Without this arm the event fell to
+        // `else => ""`, so a `{"matcher": "deploy"}` hook -- the exact shape
+        // the docs' own example uses to gate `/deploy` -- could never select.
+        .user_prompt_expansion => ctx.command_name,
         // hooks-permissions-02 (corrected): StopFailure matches `error`.
         .stop_failure => ctx.error_message,
         // Both subagent lifecycle events match the agent TYPE: the
@@ -282,12 +316,19 @@ fn baseFieldsFor(ctx: HookContext) hook_io.HookBaseFields {
 /// discriminating field(s).
 fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
     const name = hook_event.canonicalName(ctx.event);
+    // The payload's top-level `cwd`. `ctx.cwd` is the hook-settings-discovery
+    // root (see `HookContext.new_cwd`), which for every event but CwdChanged is
+    // also the directory to report. When a caller supplies `new_cwd` it is
+    // reporting a directory the session has moved into, and that is what the
+    // payload's `cwd` says -- the reference's CwdChanged example carries the
+    // moved-into directory in both `cwd` and `new_cwd`.
+    const payload_cwd = if (ctx.new_cwd.len > 0) ctx.new_cwd else ctx.cwd;
     // hooks-permissions-04: PostToolBatch has neither a single tool_name/
     // tool_input pair (it is NOT `isToolEvent`, matched like Setup/
     // StopFailure on an empty discriminator) nor a lifecycle-style single
     // field -- its own `tool_calls` array shape, built separately.
     if (ctx.event == .post_tool_batch) {
-        return hook_io.buildPostToolBatchPayload(allocator, ctx.cwd, ctx.tool_calls_json, baseFieldsFor(ctx));
+        return hook_io.buildPostToolBatchPayload(allocator, payload_cwd, ctx.tool_calls_json, baseFieldsFor(ctx));
     }
     if (isToolEvent(ctx.event)) {
         // PostToolUse / PostToolUseFailure carry the tool's response on stdin so
@@ -310,7 +351,7 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
             name,
             ctx.tool_name,
             ctx.tool_args,
-            ctx.cwd,
+            payload_cwd,
             response,
             ctx.tool_success,
             baseFieldsFor(ctx),
@@ -358,10 +399,19 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
         },
         .cwd_changed => {
             fields.old_cwd = nonEmptyOrNull(ctx.old_cwd);
-            // The "new" cwd is the event's own top-level `cwd` (ctx.cwd),
-            // which the reference also names `new_cwd` -- see
-            // buildLifecycleEventPayload's CwdChanged handling.
-            fields.new_cwd = nonEmptyOrNull(ctx.cwd);
+            // `new_cwd` and the payload's own top-level `cwd` are the same
+            // directory (the reference's example carries it in both), so this
+            // reads the same `payload_cwd` the envelope does rather than
+            // `ctx.cwd`, which is the settings-discovery root.
+            fields.new_cwd = nonEmptyOrNull(payload_cwd);
+        },
+        // The typed-command expansion seam. `prompt` is the raw `/name args`
+        // line, under the same JSON key UserPromptSubmit uses.
+        .user_prompt_expansion => {
+            fields.expansion_type = nonEmptyOrNull(ctx.expansion_type);
+            fields.command_name = nonEmptyOrNull(ctx.command_name);
+            fields.command_args = nonEmptyOrNull(ctx.command_args);
+            fields.prompt = nonEmptyOrNull(ctx.prompt);
         },
         .file_changed => {
             fields.file_path = nonEmptyOrNull(ctx.file_path);
@@ -378,11 +428,23 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
         },
         else => {},
     }
-    return hook_io.buildLifecycleEventPayload(allocator, name, ctx.cwd, fields, baseFieldsFor(ctx));
+    return hook_io.buildLifecycleEventPayload(allocator, name, payload_cwd, fields, baseFieldsFor(ctx));
 }
 
 fn nonEmptyOrNull(s: []const u8) ?[]const u8 {
     return if (s.len == 0) null else s;
+}
+
+/// Name one over-cap hook string for `hook_output_cap`: which directory its
+/// spill file goes in, and the event/carrier pair the filename is built from.
+/// A null `dir` means "no session directory was resolvable", which caps the
+/// string without writing a file rather than failing the hook.
+fn capSite(dir: ?[]const u8, event: HookEvent, label: []const u8) hook_output_cap.Site {
+    return .{
+        .dir = dir orelse "",
+        .event_name = hook_event.canonicalName(event),
+        .label = label,
+    };
 }
 
 /// Permission outcome surfaced from a hook's `hookSpecificOutput.permissionDecision`
@@ -1560,6 +1622,42 @@ fn processDef(
     defer parsed.deinit();
     foldPermissionRequestDecision(engine_event, &parsed.output);
 
+    // ── The documented 10,000-character ceiling ───────────────────────────
+    // "A hook's `additionalContext`, `systemMessage`, and `initialUserMessage`
+    // strings, and its plain stdout, are capped at 10,000 characters ...
+    // Claude Code measures each string on its own ... Over the limit: except
+    // for PreCompact stdout, Claude Code saves the output to a file in the
+    // session directory. It replaces the output with the file path and a
+    // preview of up to the first 2,000 characters."
+    //
+    // Applied HERE, immediately after the parse and before anything reads the
+    // strings, because this is the one place all of them exist side by side:
+    // `additional_context`, `system_message`, `reason`, the plain stdout that
+    // becomes context for the four events `addsPlainStdoutAsContext` names,
+    // and the stderr that becomes a block reason. Capping downstream instead
+    // would mean capping in each consumer, and the consumer that was forgotten
+    // would be the one that floods the request. `initialUserMessage` is the one
+    // documented carrier with nothing to cap: zcode does not parse it yet (see
+    // `hook_io.Output`), and the cap is written per carrier at this seam, so it
+    // gets its `hook_output_cap.apply` call when the field itself lands.
+    //
+    // Every string is measured on its own, so two over-cap carriers from one
+    // hook produce two spill files -- which is what "measures each string on
+    // its own" means, and what lets the operator see which carrier ran away.
+    var capped_store: hook_output_cap.Store = .{};
+    defer capped_store.deinit(allocator);
+    const spill_dir: ?[]u8 = hook_output_cap.sessionDirAlloc(allocator, ctx.transcript_path, zcode_home);
+    defer if (spill_dir) |d| allocator.free(d);
+    if (parsed.output.additional_context) |v| {
+        parsed.output.additional_context = hook_output_cap.apply(allocator, &capped_store, capSite(spill_dir, engine_event, "additionalContext"), v);
+    }
+    if (parsed.output.system_message) |v| {
+        parsed.output.system_message = hook_output_cap.apply(allocator, &capped_store, capSite(spill_dir, engine_event, "systemMessage"), v);
+    }
+    if (parsed.output.reason) |v| {
+        parsed.output.reason = hook_output_cap.apply(allocator, &capped_store, capSite(spill_dir, engine_event, "reason"), v);
+    }
+
     // What the hook SAID, in the precedence the docs give: an explicit
     // `additionalContext`, then a JSON `reason`, then plain stdout -- and, for a
     // hook that exited non-zero with nothing on stdout, its stderr, which the
@@ -1567,8 +1665,22 @@ fn processDef(
     // "shows stderr to Claude" for PostToolUse). stderr is the last resort
     // rather than appended, so a chatty hook that writes progress to stderr and
     // its verdict to stdout still speaks through stdout.
-    const stdout_text = std.mem.trim(u8, run_res.stdout, " \t\r\n");
-    const stderr_text = std.mem.trim(u8, run_res.stderr, " \t\r\n");
+    //
+    // PreCompact's stdout is the one carve-out the docs name: it is compaction
+    // INSTRUCTIONS, not context, so handing the summariser a file path instead
+    // of them would silently drop them. "Claude Code cuts longer output at the
+    // cap and appends a marker" instead.
+    const raw_stdout_text = std.mem.trim(u8, run_res.stdout, " \t\r\n");
+    const stdout_text = if (engine_event == .pre_compact)
+        hook_output_cap.applyTruncating(allocator, &capped_store, raw_stdout_text)
+    else
+        hook_output_cap.apply(allocator, &capped_store, capSite(spill_dir, engine_event, "stdout"), raw_stdout_text);
+    const stderr_text = hook_output_cap.apply(
+        allocator,
+        &capped_store,
+        capSite(spill_dir, engine_event, "stderr"),
+        std.mem.trim(u8, run_res.stderr, " \t\r\n"),
+    );
     const text = parsed.output.additional_context orelse
         parsed.output.reason orelse
         (if (stdout_text.len > 0 or run_res.exit_code == 0) stdout_text else stderr_text);
@@ -3904,6 +4016,276 @@ test "hooks-permissions-03: CwdChanged carries old_cwd and the current cwd as ne
     defer parsed.deinit();
     try testing.expectEqualStrings("/repo", parsed.value.object.get("old_cwd").?.string);
     try testing.expectEqualStrings(cwd, parsed.value.object.get("new_cwd").?.string);
+}
+
+test "CwdChanged still finds the project's own hook after the shell moves into a subdirectory" {
+    // The regression this locks: project scope is the single non-walking path
+    // `{ctx.cwd}/.claude/settings.json`, and CwdChanged used to dispatch with
+    // `ctx.cwd` set to the directory just cd'd INTO. So `cd sub` moved the
+    // lookup off the project's settings file and the configured hook was never
+    // found -- the event fired into an empty hook set, which from the outside
+    // is indistinguishable from the event not existing. `ctx.cwd` is now the
+    // discovery root and `ctx.new_cwd` is what gets reported.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/sub");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+    const sub = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj/sub");
+    defer alloc.free(sub);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "cwd_moved.json" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"CwdChanged":[{{"matcher":"*","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, "proj/.claude/settings.json", settings);
+
+    const settings_path = try std.fs.path.join(alloc, &.{ cwd, ".claude", "settings.json" });
+    defer alloc.free(settings_path);
+    const msg = try security.allowHook(alloc, cwd, settings_path);
+    alloc.free(msg);
+
+    var result = try runEvent(alloc, .{
+        .event = .cwd_changed,
+        .cwd = cwd,
+        .new_cwd = sub,
+        .old_cwd = cwd,
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(cwd, parsed.value.object.get("old_cwd").?.string);
+    try testing.expectEqualStrings(sub, parsed.value.object.get("new_cwd").?.string);
+    // The reference's own example carries the moved-into directory in BOTH
+    // `cwd` and `new_cwd`, even though only `cwd` is used to find the hook.
+    try testing.expectEqualStrings(sub, parsed.value.object.get("cwd").?.string);
+
+    // The negative control: the pre-fix dispatch shape (discovery root = the
+    // moved-into directory) finds nothing, which is the bug itself.
+    std.Io.Dir.cwd().deleteFile(rt.io, sentinel) catch {};
+    var moved = try runEvent(alloc, .{ .event = .cwd_changed, .cwd = sub, .old_cwd = cwd });
+    defer moved.deinit(alloc);
+    try testing.expect(!moved.ran);
+}
+
+test "UserPromptExpansion carries expansion_type/command_name/command_args and matches on the command name" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "expansion.json" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"UserPromptExpansion":[{{"matcher":"deploy","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    var result = try runEvent(alloc, .{
+        .event = .user_prompt_expansion,
+        .cwd = cwd,
+        .expansion_type = "slash_command",
+        .command_name = "deploy",
+        .command_args = "staging now",
+        .prompt = "/deploy staging now",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("UserPromptExpansion", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("slash_command", parsed.value.object.get("expansion_type").?.string);
+    try testing.expectEqualStrings("deploy", parsed.value.object.get("command_name").?.string);
+    try testing.expectEqualStrings("staging now", parsed.value.object.get("command_args").?.string);
+    try testing.expectEqualStrings("/deploy staging now", parsed.value.object.get("prompt").?.string);
+
+    // The documented matcher target is the command name, so a different
+    // command does not select this hook.
+    var miss = try runEvent(alloc, .{
+        .event = .user_prompt_expansion,
+        .cwd = cwd,
+        .expansion_type = "slash_command",
+        .command_name = "status",
+    });
+    defer miss.deinit(alloc);
+    try testing.expect(!miss.ran);
+}
+
+test "UserPromptExpansion blocks on decision:block and on exit 2" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const settings =
+        \\{"hooks":{"UserPromptExpansion":[{"hooks":[{"type":"command","command":"printf '{\"decision\":\"block\",\"reason\":\"not approved\"}'"}]}]}}
+    ;
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    var blocked = try runEvent(alloc, .{
+        .event = .user_prompt_expansion,
+        .cwd = cwd,
+        .expansion_type = "slash_command",
+        .command_name = "deploy",
+    });
+    defer blocked.deinit(alloc);
+    try testing.expect(blocked.ran);
+    try testing.expect(blocked.blocked);
+    try testing.expect(std.mem.indexOf(u8, blocked.output, "not approved") != null);
+
+    // The exit-code table's UserPromptExpansion row is "Yes | Blocks the
+    // expansion", so the cheapest possible gate -- a bare `exit 2` -- has to
+    // block too.
+    const exit2 =
+        \\{"hooks":{"UserPromptExpansion":[{"hooks":[{"type":"command","command":"echo refused >&2; exit 2"}]}]}}
+    ;
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", exit2);
+    var by_code = try runEvent(alloc, .{
+        .event = .user_prompt_expansion,
+        .cwd = cwd,
+        .expansion_type = "slash_command",
+        .command_name = "deploy",
+    });
+    defer by_code.deinit(alloc);
+    try testing.expect(by_code.blocked);
+}
+
+test "an over-cap additionalContext is replaced by a session-directory path plus a preview" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // A hook whose additionalContext is 12,000-odd characters, with a marker at
+    // each end so the assertions can tell the head from the tail.
+    try writeFileMakingDirs(tmp.dir, "bigctx.sh",
+        \\#!/bin/sh
+        \\FILL=$(awk 'BEGIN{s="";while(length(s)<12000)s=s "0123456789";print substr(s,1,12000)}')
+        \\printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"CAPHEAD-A1 %s CAPTAIL-B2"}}\n' "$FILL"
+        \\
+    );
+    const script = try std.fs.path.join(alloc, &.{ root, "bigctx.sh" });
+    defer alloc.free(script);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"SessionStart":[{{"matcher":"*","hooks":[{{"type":"command","command":"sh '{s}'"}}]}}]}}}}
+    , .{script});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    const transcript = try std.fs.path.join(alloc, &.{ root, "sessions", "sess-cap.jsonl" });
+    defer alloc.free(transcript);
+
+    var result = try runEvent(alloc, .{
+        .event = .session_start,
+        .cwd = cwd,
+        .source = "startup",
+        .transcript_path = transcript,
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const ac = result.additional_context.?;
+    try testing.expect(ac.len < hook_output_cap.max_chars);
+    try testing.expect(std.mem.indexOf(u8, ac, "CAPHEAD-A1") != null);
+    try testing.expect(std.mem.indexOf(u8, ac, "CAPTAIL-B2") == null);
+
+    // The replacement names a real file in the session directory, and THAT
+    // holds the whole output -- "Claude can read the file, but Claude Code
+    // doesn't ask it to."
+    const marker = "saved at ";
+    const start = std.mem.indexOf(u8, ac, marker).? + marker.len;
+    const end = std.mem.indexOfPos(u8, ac, start, ".txt").? + ".txt".len;
+    const spilled = ac[start..end];
+    try testing.expect(std.mem.startsWith(u8, spilled, root));
+    const full = try std.Io.Dir.cwd().readFileAlloc(rt.io, spilled, alloc, .limited(64 * 1024));
+    defer alloc.free(full);
+    try testing.expect(std.mem.indexOf(u8, full, "CAPHEAD-A1") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "CAPTAIL-B2") != null);
+}
+
+test "an over-cap plain stdout on a context-adding event is capped the same way" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Plain (non-JSON) stdout: the form the docs lead with, and the one
+    // UserPromptSubmit/UserPromptExpansion/SessionStart/PostModelSwitch add as
+    // context. "plain stdout is measured whole."
+    try writeFileMakingDirs(tmp.dir, "bigout.sh",
+        \\#!/bin/sh
+        \\printf 'OUTHEAD-C3 '
+        \\awk 'BEGIN{s="";while(length(s)<12000)s=s "0123456789";print substr(s,1,12000)}'
+        \\printf ' OUTTAIL-D4\n'
+        \\
+    );
+    const script = try std.fs.path.join(alloc, &.{ root, "bigout.sh" });
+    defer alloc.free(script);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"UserPromptSubmit":[{{"hooks":[{{"type":"command","command":"sh '{s}'"}}]}}]}}}}
+    , .{script});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    const transcript = try std.fs.path.join(alloc, &.{ root, "sessions", "sess-out.jsonl" });
+    defer alloc.free(transcript);
+
+    var result = try runEvent(alloc, .{
+        .event = .user_prompt_submit,
+        .cwd = cwd,
+        .prompt = "hi",
+        .transcript_path = transcript,
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const ac = result.additional_context.?;
+    try testing.expect(ac.len < hook_output_cap.max_chars);
+    try testing.expect(std.mem.indexOf(u8, ac, "OUTHEAD-C3") != null);
+    try testing.expect(std.mem.indexOf(u8, ac, "OUTTAIL-D4") == null);
+    // The user-facing `output` carrier is the same string, so a runaway hook
+    // cannot flood the transcript either.
+    try testing.expect(result.output.len < hook_output_cap.max_chars);
 }
 
 test "hooks-permissions-03: FileChanged carries file_path/event and matches on file_path" {

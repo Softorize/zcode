@@ -1177,15 +1177,51 @@ fn runTurn(
     // behaviour across both front ends.
     var tools_grant = AgentRuntime.AllowedToolsGrant{};
     defer runtime.revokeTurnAllowedTools(&tools_grant);
+
+    // UserPromptExpansion: "When a user-typed command expands into a prompt,
+    // before it reaches Claude. Can block the expansion." It fires only on a
+    // command that actually resolved, so a prompt that merely starts with a
+    // slash never reports an expansion that did not happen -- and it fires
+    // BEFORE the tool grant below, because `allowed-tools` is part of what the
+    // expansion buys and a blocked expansion must buy nothing.
+    var expansion_blocked: ?[]u8 = null;
+    defer if (expansion_blocked) |r| allocator.free(r);
     const effective_prompt: []const u8 = switch (expansion) {
         .expanded => |e| blk: {
+            const inv = slash_expansion.parse(prompt);
+            const hook_outcome = runtime.fireUserPromptExpansionHook(
+                "slash_command",
+                if (inv) |i| i.name else e.name,
+                if (inv) |i| i.args else "",
+                prompt,
+            );
+            if (hook_outcome.blocked) {
+                expansion_blocked = hook_outcome.reason orelse
+                    try allocator.dupe(u8, "Command expansion blocked by a UserPromptExpansion hook.");
+                break :blk prompt;
+            }
+            if (hook_outcome.reason) |r| allocator.free(r);
             tools_grant = runtime.grantTurnAllowedTools(e.allowed_tools);
             break :blk e.prompt;
         },
         else => prompt,
     };
 
-    var result = try runtime.handlePromptDetailedWithReporter(effective_prompt, reporter);
+    // A blocked expansion ends the turn without a single model request: the
+    // whole point of `decision: "block"` is that the command body never
+    // reaches Claude, so synthesizing the turn result here (rather than
+    // sending anything) is what makes the block real. This mirrors the
+    // UserPromptSubmit block inside `AgentRuntime.handlePrompt*`, down to the
+    // default `.completed` terminal reason -- a hook refusing a command is a
+    // normal outcome, not a run failure.
+    var result = if (expansion_blocked) |reason| agent_runtime.TurnResult{
+        .final_text = try allocator.dupe(u8, reason),
+        .tool_traces = try allocator.alloc(agent_runtime.ToolTrace, 0),
+        .rounds = 0,
+        .compaction_applied = false,
+        .strict_violation = false,
+        .preprocessor_summary = try allocator.dupe(u8, ""),
+    } else try runtime.handlePromptDetailedWithReporter(effective_prompt, reporter);
     defer result.deinit(allocator);
 
     // headless-sdk-07/missed-182: map the completed tool traces BEFORE

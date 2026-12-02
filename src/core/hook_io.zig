@@ -239,6 +239,17 @@ pub const LifecycleFields = struct {
     // CwdChanged: `old_cwd`/`new_cwd`.
     old_cwd: ?[]const u8 = null,
     new_cwd: ?[]const u8 = null,
+    // UserPromptExpansion: "hooks receive `expansion_type`, `command_name`,
+    // `command_args`, `command_source`, and the `prompt` string. The
+    // `expansion_type` field is `slash_command` for skill and custom
+    // commands, or `mcp_prompt` for MCP server prompts." `prompt` reuses the
+    // shared carrier above (it is the same JSON key UserPromptSubmit emits);
+    // `command_source` is deliberately absent rather than guessed -- zcode's
+    // resolver does not report which registry a `/name` came from, and a
+    // fabricated value is worse than an omitted optional field.
+    expansion_type: ?[]const u8 = null,
+    command_name: ?[]const u8 = null,
+    command_args: ?[]const u8 = null,
     // FileChanged: `event` (change/add/unlink). Named `change_event` on the
     // Zig side since `event` collides with nothing but reads oddly as a bare
     // field name next to the struct's own semantics; emitted under the
@@ -311,6 +322,9 @@ pub fn buildLifecycleEventPayload(
     if (fields.load_reason) |v| try w.print(",\"load_reason\":{f}", .{std.json.fmt(v, .{})});
     if (fields.old_cwd) |v| try w.print(",\"old_cwd\":{f}", .{std.json.fmt(v, .{})});
     if (fields.new_cwd) |v| try w.print(",\"new_cwd\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.expansion_type) |v| try w.print(",\"expansion_type\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.command_name) |v| try w.print(",\"command_name\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.command_args) |v| try w.print(",\"command_args\":{f}", .{std.json.fmt(v, .{})});
     if (fields.change_event) |v| try w.print(",\"event\":{f}", .{std.json.fmt(v, .{})});
     if (fields.teammate_name) |v| try w.print(",\"teammate_name\":{f}", .{std.json.fmt(v, .{})});
     if (fields.team_name) |v| try w.print(",\"team_name\":{f}", .{std.json.fmt(v, .{})});
