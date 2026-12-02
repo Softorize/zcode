@@ -67,6 +67,8 @@ const structured_output_mod = @import("tools/structured_output.zig");
 const model_usage_mod = @import("core/model_usage.zig");
 const hooks_mod = @import("core/hooks.zig");
 const hook_io_mod = @import("core/hook_io.zig");
+const hook_event_module = @import("core/hook_event.zig");
+const uuid_mod = @import("core/uuid.zig");
 const plugins_mod = @import("core/plugins.zig");
 const async_hook_registry = @import("core/async_hook_registry.zig");
 const agent_registry_mod = @import("core/agent_registry.zig");
@@ -3280,11 +3282,18 @@ pub const AgentRuntime = struct {
                     // fields BEFORE this error becomes the newest history
                     // turn, so `last_assistant_message` still reflects what
                     // the assistant said before the API error (null on the
-                    // very first turn). Both `@errorName(err)` and
-                    // `description` are static strings (comptime literals in
-                    // `describeProviderError`'s switch), so no allocation is
-                    // needed to keep them alive past this catch block.
-                    stop_failure_error = @errorName(err);
+                    // very first turn). Both the mapped token and
+                    // `description` are static strings (a `@tagName` and a
+                    // comptime literal in `describeProviderError`'s switch),
+                    // so no allocation is needed to keep them alive past this
+                    // catch block.
+                    //
+                    // The `error` field is a DOCUMENTED FIXED LIST, so it is
+                    // the mapped token (`rate_limit`), not `@errorName(err)`
+                    // (`RateLimited`) -- see `hook_event.StopFailureError`.
+                    // The human prose stays in `error_details`, which is
+                    // where a hook that wants to print something reads from.
+                    stop_failure_error = hook_event_module.stopFailureErrorFor(err, common.lastErrorStatus()).token();
                     stop_failure_details = description;
                     stop_failure_last_assistant = blk: {
                         const turns = self.history.view();
@@ -3484,6 +3493,16 @@ pub const AgentRuntime = struct {
                     if (call.id.len == 0) continue;
                     try wire_conv.addToolUse(call.id, call.name, call.raw_input);
                 }
+
+                // This round's assistant MESSAGE is now complete and settled:
+                // the response is parsed, the turn was not cancelled, and the
+                // text is the text that gets displayed. One MessageDisplay
+                // per message from here -- see `fireMessageDisplayHook` for
+                // why one batch, and why a text-free tool-call round fires
+                // nothing. Placed before the local synthesis fallbacks below
+                // so the hook sees what the MODEL said, not a command zcode
+                // promoted out of a fenced block afterwards.
+                self.fireMessageDisplayHook(parsed.assistant_text);
 
                 // Synthesis: when the model emits ONLY a first-person
                 // promise plus a fenced shell block (no tool_calls
@@ -8062,6 +8081,68 @@ pub const AgentRuntime = struct {
             .error_message = error_msg,
             .error_details = error_details,
             .last_assistant_message = last_assistant_message orelse "",
+            .session_id = self.session_id,
+            .transcript_path = self.transcript_path,
+            .prompt_id = self.promptId(),
+            .agent_id = self.agentId(),
+            .mcp_ctx = @ptrCast(self.mcp),
+            .permission_mode = self.effectiveLivePermissionModeString(),
+        }) catch return;
+        result.deinit(self.allocator);
+    }
+
+    /// Fire `MessageDisplay` once for a completed assistant message.
+    ///
+    /// The event had an enum entry and a canonical name but NO call site
+    /// anywhere in the tree, so every `MessageDisplay` hook an operator
+    /// configured was parsed, matched, and then never run -- the quiet kind of
+    /// gap where the settings file looks right and nothing happens.
+    ///
+    /// zcode emits exactly ONE batch per message: `index` 0, `final` true,
+    /// and the whole message text in `delta`. That is the documented
+    /// non-interactive contract verbatim -- "In non-interactive runs,
+    /// including Agent SDK queries and `claude -p`, MessageDisplay runs once
+    /// per assistant message instead of once per batch of lines. The single
+    /// call arrives after the message completes and carries the full message
+    /// text: `index` is `0`, `final` is `true`, and `delta` holds the entire
+    /// message." It is also a correct (if coarse) interactive run: the
+    /// interactive contract's own invariant is "each message has exactly one
+    /// final batch", and the docs state a collecting hook "receives the same
+    /// total text in both modes". Splitting an interactive run into per-line
+    /// batches would need a streaming display seam zcode does not have, and
+    /// inventing intermediate `final: false` batches that do not correspond
+    /// to anything actually painted would be worse than one honest batch.
+    ///
+    /// Called once per model response, from the point the round's assistant
+    /// text is settled -- NOT per streamed line and not per turn, so a turn
+    /// with three tool rounds fires three times (three messages) and a
+    /// tool-call-only round with no text fires not at all, because nothing
+    /// was displayed.
+    ///
+    /// Fire-and-forget, like `fireNotificationHook`/`fireStopFailureHook`:
+    /// MessageDisplay is not blocking-capable
+    /// (`hook_event.isBlockingCapable(.message_display) == false`) and its
+    /// exit code is documented as ignored ("The original text is displayed").
+    /// The `displayContent` output field, which would substitute the text on
+    /// screen only, is deliberately not honoured yet: it changes nothing the
+    /// model or the transcript sees, and zcode has no display-substitution
+    /// seam to apply it at.
+    fn fireMessageDisplayHook(self: *AgentRuntime, message_text: []const u8) void {
+        if (!hooksLiveEnabled()) return;
+        if (message_text.len == 0) return;
+        // Minted here, after the enabled check, so a run with no hooks never
+        // touches the RNG. One id per message, which is all the documented
+        // "stable across every batch of the same message" needs when there is
+        // exactly one batch.
+        var msg_id: [36]u8 = undefined;
+        uuid_mod.v4Hex(&msg_id);
+        var result = hooks_mod.runEvent(self.allocator, .{
+            .event = .message_display,
+            .cwd = self.cwd,
+            .message_id = &msg_id,
+            .message_index = 0,
+            .message_final = true,
+            .message_delta = message_text,
             .session_id = self.session_id,
             .transcript_path = self.transcript_path,
             .prompt_id = self.promptId(),

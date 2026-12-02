@@ -201,6 +201,18 @@ pub const HookContext = struct {
     error_message: []const u8 = "",
     error_details: []const u8 = "",
     last_assistant_message: []const u8 = "",
+    // MessageDisplay only: the batch's `index`/`final`/`delta` plus the
+    // message's own `message_id`. See `hook_io.LifecycleFields` for the
+    // documented meaning of each, and `agent_runtime.fireMessageDisplayHook`
+    // for why zcode emits exactly one batch per message.
+    //
+    // `message_final` is an optional bool rather than a plain `bool` so a
+    // caller that never touches it emits no `final` key at all, instead of a
+    // misleading `"final":false` on every other event's payload.
+    message_id: []const u8 = "",
+    message_index: ?u32 = null,
+    message_final: ?bool = null,
+    message_delta: []const u8 = "",
     /// hooks-permissions-06: an opaque handle to the live, already-connected
     /// MCP client registry (`mcp.Client`), threaded through so an `mcp_tool`
     /// hook can actually invoke the configured server/tool instead of always
@@ -426,6 +438,21 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
             fields.@"error" = nonEmptyOrNull(ctx.error_message);
             fields.error_details = nonEmptyOrNull(ctx.error_details);
             fields.last_assistant_message = nonEmptyOrNull(ctx.last_assistant_message);
+        },
+        // MessageDisplay: the batch triple plus the message's id. `delta`
+        // deliberately does NOT go through `nonEmptyOrNull` -- an empty delta
+        // is meaningful ("the final batch's delta is empty when the message
+        // ends on a newline"), so the key is emitted whenever the caller
+        // supplied the batch at all, rather than dropped for being empty. It
+        // is keyed off `index`/`final` so no OTHER event's payload grows a
+        // stray `"delta":""`.
+        .message_display => {
+            fields.message_id = nonEmptyOrNull(ctx.message_id);
+            fields.message_index = ctx.message_index;
+            fields.message_final = ctx.message_final;
+            if (ctx.message_index != null or ctx.message_final != null) {
+                fields.message_delta = ctx.message_delta;
+            }
         },
         else => {},
     }
@@ -4484,7 +4511,7 @@ test "hooks-permissions-02 (corrected): StopFailure carries error/error_details/
     const sentinel = try std.fs.path.join(alloc, &.{ root, "stop_failure.json" });
     defer alloc.free(sentinel);
     const settings = try std.fmt.allocPrint(alloc,
-        \\{{"hooks":{{"StopFailure":[{{"matcher":"RateLimited","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+        \\{{"hooks":{{"StopFailure":[{{"matcher":"rate_limit","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
     , .{sentinel});
     defer alloc.free(settings);
     try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
@@ -4492,7 +4519,9 @@ test "hooks-permissions-02 (corrected): StopFailure carries error/error_details/
     var result = try runEvent(alloc, .{
         .event = .stop_failure,
         .cwd = cwd,
-        .error_message = "RateLimited",
+        // The documented fixed-list token, which is also what the matcher
+        // above selects on -- see `hook_event.StopFailureError`.
+        .error_message = "rate_limit",
         .error_details = "Rate limited by the API provider.",
         .last_assistant_message = "Working on it...",
     });
@@ -4507,9 +4536,71 @@ test "hooks-permissions-02 (corrected): StopFailure carries error/error_details/
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("StopFailure", parsed.value.object.get("hook_event_name").?.string);
-    try testing.expectEqualStrings("RateLimited", parsed.value.object.get("error").?.string);
+    try testing.expectEqualStrings("rate_limit", parsed.value.object.get("error").?.string);
     try testing.expectEqualStrings("Rate limited by the API provider.", parsed.value.object.get("error_details").?.string);
     try testing.expectEqualStrings("Working on it...", parsed.value.object.get("last_assistant_message").?.string);
+}
+
+test "MessageDisplay carries one final batch with the whole message in delta" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "message_display.json" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"MessageDisplay":[{{"hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    var result = try runEvent(alloc, .{
+        .event = .message_display,
+        .cwd = cwd,
+        .message_id = "5b2a9c8e-1f63-4d8a-b7c4-9e0d2a6f1c3b",
+        .message_index = 0,
+        .message_final = true,
+        .message_delta = "Here is the plan:\nstep one\n",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    // Display-only: "Output and exit code are ignored" -- `cat`'s exit 0
+    // never decides anything, matching isBlockingCapable(.message_display).
+    try testing.expect(!result.blocked);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("MessageDisplay", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("5b2a9c8e-1f63-4d8a-b7c4-9e0d2a6f1c3b", parsed.value.object.get("message_id").?.string);
+    // `index` is a JSON number and `final` a JSON boolean, not strings: the
+    // documented end-of-message test is `if .final`, which a string "true"
+    // would satisfy even when it said "false".
+    try testing.expectEqual(@as(i64, 0), parsed.value.object.get("index").?.integer);
+    try testing.expectEqual(true, parsed.value.object.get("final").?.bool);
+    try testing.expectEqualStrings("Here is the plan:\nstep one\n", parsed.value.object.get("delta").?.string);
+}
+
+test "a non-MessageDisplay event emits no index/final/delta keys" {
+    // The batch triple is optional-typed so it is absent, not `"final":false`,
+    // on every other event's payload -- a MessageDisplay hook's `if .final`
+    // must not be satisfiable by a Stop payload.
+    const p = try hook_io.buildLifecycleEventPayload(testing.allocator, "Stop", "/repo", .{}, .{});
+    defer testing.allocator.free(p);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value.object.get("index") == null);
+    try testing.expect(parsed.value.object.get("final") == null);
+    try testing.expect(parsed.value.object.get("delta") == null);
+    try testing.expect(parsed.value.object.get("message_id") == null);
 }
 
 test "hooks-permissions-06: an mcp_tool hook actually invokes the configured server/tool through a real MCP client" {

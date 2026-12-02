@@ -141,7 +141,10 @@ const HandlerFn = *const fn (std.mem.Allocator, ?*mcp_client.Client, ToolExecuti
 
 const DispatchEntry = struct {
     names: []const []const u8,
-    handler: HandlerFn,
+    /// The handler, in its text-only form: the common case, where the tool's
+    /// whole result is its output text. Null exactly when `outcome_handler`
+    /// is set instead.
+    handler: ?HandlerFn = null,
     /// True when this handler treats one of `core/sandbox.zig`'s
     /// `path_arg_keys` values as a filesystem path -- it reads, writes,
     /// searches, creates or removes what the argument names.
@@ -167,6 +170,15 @@ const DispatchEntry = struct {
     /// `PostToolUseFailure` event keys on; `exit_code` is what its `error`
     /// string's documented `Exit code N` first line is built from.
     run_status: ?*const fn (std.mem.Allocator, []const u8) shell_tool.RunStatus = null,
+    /// The handler, in its full-`DispatchOutcome` form, for a tool that has to
+    /// be able to mark its result as the model-facing ERROR -- a refusal, not
+    /// output. A `![]u8` handler cannot say that: everything it returns is a
+    /// success string.
+    ///
+    /// Exactly one of `handler` / `outcome_handler` is set on every entry; the
+    /// `comptime` block under `dispatch_table` turns "neither" or "both" into
+    /// a compile error rather than a null-handler panic at dispatch time.
+    outcome_handler: ?*const fn (std.mem.Allocator, ?*mcp_client.Client, ToolExecutionRequest) anyerror!DispatchOutcome = null,
 };
 
 const dispatch_table = [_]DispatchEntry{
@@ -182,8 +194,11 @@ const dispatch_table = [_]DispatchEntry{
     .{ .names = &.{ "WebFetch", "web_fetch" }, .handler = handleWebFetch },
     .{ .names = &.{ "WebSearch", "web_search" }, .handler = handleWebSearch },
     .{ .names = &.{ "NotebookEdit", "notebook_edit" }, .handler = handleNotebookEdit, .reads_path = true },
-    .{ .names = &.{ "Task", "task" }, .handler = handleTask },
-    .{ .names = &.{ "TaskCreate", "task_create" }, .handler = handleTaskCreate },
+    // Both creation entry points use the outcome form: a blocking
+    // `TaskCreated` hook's refusal is documented to come back as the tool's
+    // ERROR, which a text-only handler cannot express.
+    .{ .names = &.{ "Task", "task" }, .outcome_handler = handleTask },
+    .{ .names = &.{ "TaskCreate", "task_create" }, .outcome_handler = handleTaskCreate },
     // "task_poll" is a legacy dispatch-only alias (never advertised): its
     // old separate handler was byte-identical to taskGet, so it now routes
     // straight to TaskGet instead of a separate name/handler.
@@ -269,6 +284,18 @@ const dispatch_table = [_]DispatchEntry{
     .{ .names = &.{ "StructuredOutput", "structured_output" }, .handler = handleStructuredOutput },
 };
 
+// Every entry sets exactly one of `handler` / `outcome_handler`, so
+// `dispatchDetailed` can unwrap whichever it finds without a null check that
+// could panic on a table typo.
+comptime {
+    for (dispatch_table) |entry| {
+        if ((entry.handler == null) == (entry.outcome_handler == null)) {
+            @compileError("dispatch table entry '" ++ entry.names[0] ++
+                "' must set exactly one of handler / outcome_handler");
+        }
+    }
+}
+
 /// One dispatched call's output, plus whether the tool itself reported
 /// failure. Only a tool that HAS a failure channel of its own can set the
 /// flag -- today that is an MCP server marking a result `isError: true`.
@@ -309,7 +336,16 @@ pub fn dispatchDetailed(
 ) !DispatchOutcome {
     for (dispatch_table) |entry| {
         if (matchesName(req.name, entry.names)) {
-            const text = try entry.handler(allocator, mcp, req);
+            if (entry.outcome_handler) |run| {
+                var outcome = try run(allocator, mcp, req);
+                if (entry.run_status) |read| {
+                    const status = read(allocator, outcome.text);
+                    outcome.run_failed = outcome.run_failed or status.failed;
+                    outcome.exit_code = status.exit_code;
+                }
+                return outcome;
+            }
+            const text = try entry.handler.?(allocator, mcp, req);
             const status = if (entry.run_status) |read| read(allocator, text) else shell_tool.RunStatus{};
             return .{ .text = text, .run_failed = status.failed, .exit_code = status.exit_code };
         }
@@ -831,20 +867,29 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
 
 // --- Task handlers ---
 
-fn handleTask(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
+fn handleTask(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) !DispatchOutcome {
     const action = getArg(req.args, "action") orelse "list";
     if (std.mem.eql(u8, action, "create")) return taskCreate(allocator, req);
-    if (std.mem.eql(u8, action, "get")) return taskGet(allocator, req);
-    if (std.mem.eql(u8, action, "update")) return taskUpdate(allocator, req);
-    if (std.mem.eql(u8, action, "stop")) return taskStop(allocator, req);
-    if (std.mem.eql(u8, action, "output")) return taskOutput(allocator, req);
-    if (std.mem.eql(u8, action, "run")) return taskRun(allocator, req);
-    if (std.mem.eql(u8, action, "poll")) return taskPoll(allocator, req);
-    if (std.mem.eql(u8, action, "claim")) return taskClaim(allocator, req);
-    return ext_tool.taskList(allocator, req.cwd, getArg(req.args, "status"));
+    const text = if (std.mem.eql(u8, action, "get"))
+        try taskGet(allocator, req)
+    else if (std.mem.eql(u8, action, "update"))
+        try taskUpdate(allocator, req)
+    else if (std.mem.eql(u8, action, "stop"))
+        try taskStop(allocator, req)
+    else if (std.mem.eql(u8, action, "output"))
+        try taskOutput(allocator, req)
+    else if (std.mem.eql(u8, action, "run"))
+        try taskRun(allocator, req)
+    else if (std.mem.eql(u8, action, "poll"))
+        try taskPoll(allocator, req)
+    else if (std.mem.eql(u8, action, "claim"))
+        try taskClaim(allocator, req)
+    else
+        try ext_tool.taskList(allocator, req.cwd, getArg(req.args, "status"));
+    return .{ .text = text };
 }
 
-fn handleTaskCreate(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
+fn handleTaskCreate(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) !DispatchOutcome {
     return taskCreate(allocator, req);
 }
 
@@ -876,11 +921,15 @@ fn handleTaskClaim(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: To
     return taskClaim(allocator, req);
 }
 
-fn taskCreate(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
+fn taskCreate(allocator: std.mem.Allocator, req: ToolExecutionRequest) !DispatchOutcome {
     // tools-24: `subject`/`description` are the reference-exact field names
     // (cc_system_prompt_2.1.261.md: "TaskCreate (subject, description,
     // activeForm, metadata)"); `title`/`summary` stay accepted synonyms.
-    const title = getArg(req.args, "subject") orelse getArg(req.args, "title") orelse return missingArg(allocator, "subject");
+    // A missing `subject` keeps the plain-text refusal it has always had:
+    // only the TaskCreated-hook block is documented to be the tool's *error*,
+    // and relabelling argument validation here is a separate question.
+    const title = getArg(req.args, "subject") orelse getArg(req.args, "title") orelse
+        return .{ .text = try missingArg(allocator, "subject") };
     const summary = getArg(req.args, "description") orelse getArg(req.args, "summary") orelse "";
     const owner = getArg(req.args, "owner") orelse "";
     const priority = getArg(req.args, "priority") orelse "normal";
@@ -891,10 +940,15 @@ fn taskCreate(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
     // unchanged for the record to validate + store opaquely (swarm-tasks-03/04).
     const active_form = getArg(req.args, "activeForm") orelse getArg(req.args, "active_form") orelse "";
     const metadata = getArg(req.args, "metadata") orelse "";
-    return ext_tool.taskCreateWithOptions(allocator, req.cwd, title, summary, owner, priority, deps, command, active_form, metadata) catch |err| switch (err) {
-        error.InvalidTaskMetadata => allocator.dupe(u8, "task create failed: metadata must be a JSON object"),
-        else => err,
+    const created = ext_tool.taskCreateWithOptionsDetailed(allocator, req.cwd, title, summary, owner, priority, deps, command, active_form, metadata) catch |err| switch (err) {
+        error.InvalidTaskMetadata => return .{ .text = try allocator.dupe(u8, "task create failed: metadata must be a JSON object") },
+        else => return err,
     };
+    // The documented TaskCreated contract: "Claude Code deletes the task and
+    // returns your message to Claude as the tool's error." `created.blocked`
+    // is set only on that path, so the refusal arrives in the `tool_result`
+    // with `is_error: true` instead of reading like a created task.
+    return .{ .text = created.text, .is_error = created.blocked };
 }
 
 fn taskGet(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
@@ -3422,6 +3476,100 @@ test "Grep rejects an unknown output_mode instead of silently using content" {
         try testing.expect(std.mem.indexOf(u8, ok, "unknown output_mode") == null);
     }
 }
+
+// A blocking TaskCreated hook's refusal is documented to reach the model as
+// the tool's ERROR ("Claude Code deletes the task and returns your message to
+// Claude as the tool's error"). The seam that carries that is
+// `DispatchOutcome.is_error`, which the text-only handler signature could not
+// set -- so the refusal arrived as an ordinary success string and read, to the
+// model, like a task it had just created.
+//
+// HOME points into the tmp tree so the user/policy hook sources resolve
+// hermetically; the hook itself is a PROJECT-scope settings.json, which is
+// untrusted until `security.allowHook` allows it.
+fn writeTrustedTaskCreatedHookForTest(allocator: std.mem.Allocator, tmp: *testing.TmpDir, cwd: []const u8, body: []const u8) !void {
+    const security = @import("../core/security.zig");
+    const settings = try std.fmt.allocPrint(
+        allocator,
+        "{{\"hooks\":{{\"TaskCreated\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]}}}}",
+        .{body},
+    );
+    defer allocator.free(settings);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "proj/.claude/settings.json", .data = settings });
+
+    const settings_path = try std.fs.path.join(allocator, &.{ cwd, ".claude", "settings.json" });
+    defer allocator.free(settings_path);
+    const msg = try security.allowHook(allocator, cwd, settings_path);
+    allocator.free(msg);
+}
+
+test "a TaskCreate blocked by its hook dispatches with is_error set" {
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+    const env = @import("../core/env.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const prev_home = if (env.getOwned(allocator, "HOME")) |v| v else |_| null;
+    defer if (prev_home) |h| allocator.free(h);
+    const prev_xdg = if (env.getOwned(allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
+    defer if (prev_xdg) |x| allocator.free(x);
+    {
+        const root_z = try allocator.dupeSentinel(u8, root, 0);
+        defer allocator.free(root_z);
+        _ = setenv("HOME", root_z, 1);
+        _ = unsetenv("XDG_CONFIG_HOME");
+    }
+    defer {
+        if (prev_home) |h| {
+            const z = allocator.dupeSentinel(u8, h, 0) catch unreachable;
+            defer allocator.free(z);
+            _ = setenv("HOME", z, 1);
+        } else _ = unsetenv("HOME");
+        if (prev_xdg) |x| {
+            const z = allocator.dupeSentinel(u8, x, 0) catch unreachable;
+            defer allocator.free(z);
+            _ = setenv("XDG_CONFIG_HOME", z, 1);
+        } else _ = unsetenv("XDG_CONFIG_HOME");
+    }
+    const zcode_home = try std.fs.path.join(allocator, &.{ root, ".zcode" });
+    defer allocator.free(zcode_home);
+    try @import("../core/paths.zig").ensureDir(zcode_home);
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    try writeTrustedTaskCreatedHookForTest(allocator, &tmp, cwd, "echo TICKET-REQUIRED >&2; exit 2");
+    const blocked = try dispatchDetailed(allocator, null, .{
+        .name = "TaskCreate",
+        .args = "subject=Refactor the parser",
+        .cwd = cwd,
+    });
+    defer allocator.free(blocked.text);
+    try testing.expect(blocked.is_error);
+    try testing.expect(std.mem.indexOf(u8, blocked.text, "blocked by TaskCreated hook") != null);
+    // "Claude Code returns the stderr text as the message": the hook's own
+    // words have to survive to the model, or it cannot know what to fix.
+    try testing.expect(std.mem.indexOf(u8, blocked.text, "TICKET-REQUIRED") != null);
+
+    // The happy path is still an ordinary, non-error result -- the rewiring
+    // must not relabel every created task as a failure.
+    try writeTrustedTaskCreatedHookForTest(allocator, &tmp, cwd, "exit 0");
+    const created = try dispatchDetailed(allocator, null, .{
+        .name = "TaskCreate",
+        .args = "subject=Split the lexer out",
+        .cwd = cwd,
+    });
+    defer allocator.free(created.text);
+    try testing.expect(!created.is_error);
+    try testing.expect(std.mem.indexOf(u8, created.text, "task created") != null);
+}
+
 test "every path-bearing dispatch handler is workspace-contained" {
     // The root cause behind security-01/security-03: workspace containment is
     // keyed by dispatch NAME, so a path-bearing handler that is absent from

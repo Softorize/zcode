@@ -1327,7 +1327,12 @@ test "hooks-permissions-02 (corrected): StopFailure fires instead of Stop when t
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("StopFailure", parsed.value.object.get("hook_event_name").?.string);
-    try testing.expectEqualStrings("ModelNotAllowed", parsed.value.object.get("error").?.string);
+    // `error` is a documented FIXED-LIST token, not `@errorName(err)`: a
+    // pre-flight refusal of the requested model is a request-level problem,
+    // so it reads `invalid_request` (see `hook_event.stopFailureErrorFor`).
+    // The `ModelNotAllowed` prose stays in `error_details` / the turn text,
+    // which is what the two assertions above already check.
+    try testing.expectEqualStrings("invalid_request", parsed.value.object.get("error").?.string);
     try testing.expect(parsed.value.object.get("error_details") != null);
 
     // The death-spiral guard skipped Stop entirely -- it never ran.

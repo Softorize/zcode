@@ -179,6 +179,121 @@ pub fn addsPlainStdoutAsContext(e: Event) bool {
     };
 }
 
+/// `StopFailure`'s `error` field is a FIXED TOKEN LIST, not free text. The
+/// documented values are exactly these eleven, and the same list is what a
+/// `StopFailure` matcher selects on -- which is also why the matcher grammar
+/// for this one event is narrowed to letters, digits, `_` and `|`
+/// (`hooks.pipeOnlyMatchEvent`).
+///
+/// This matters because it is the only thing an operator can branch on. A
+/// hook that reads `.error` and compares it against `rate_limit` is the
+/// documented way to, say, page someone only on a quota problem and stay
+/// quiet on a transient 500. Emitting zcode's internal `@errorName` there
+/// (`"RateLimited"`) produces a payload that validates as "a string" and
+/// matches nothing anybody could have written: the hook looks like it ran and
+/// did nothing, every single time.
+///
+/// `@tagName` IS the wire token -- the enum's field names are spelled to be
+/// the documented strings, so there is no second table to drift out of sync.
+pub const StopFailureError = enum {
+    rate_limit,
+    authentication_failed,
+    oauth_org_not_allowed,
+    account_on_hold,
+    billing_error,
+    invalid_request,
+    model_not_found,
+    server_error,
+    max_output_tokens,
+    cloud_credential_error,
+    unknown,
+
+    pub fn token(self: StopFailureError) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// Classify a failed model call as one of `StopFailureError`'s documented
+/// tokens. `http_status` is the provider's status when one was seen
+/// (`providers/common.lastErrorStatus()`), or 0 when the call never got a
+/// response.
+///
+/// The error class is authoritative wherever zcode has a specific one,
+/// because it already folded in body-text evidence the status alone does not
+/// carry (a 400 whose body says "prompt is too long" is `RequestTooLarge`,
+/// not a bare 400).
+///
+/// `http_status` is read ONLY for the three classes that are deliberately
+/// unspecific about an answer the provider definitely gave --
+/// `HttpStatusCode` ("some 4xx we did not recognise"), `HttpTransport` (a 5xx
+/// or a socket-level failure) and `CircuitBreakerOpen` (the retry stack gave
+/// up, and the stashed status is from the failures that opened the breaker).
+/// Every other error returns without looking at it, because
+/// `lastErrorStatus()` is a process-wide latch: an error raised BEFORE any
+/// request went out -- a local allowlist refusal, a missing key, a blocked
+/// base URL -- would otherwise inherit a stale code from some earlier turn
+/// and report, say, `rate_limit` for a config mistake.
+///
+/// Three documented tokens are NOT produced, because zcode has nothing that
+/// means them and a guess here would be a lie an operator's matcher acts on:
+/// `oauth_org_not_allowed` and `account_on_hold` are Anthropic-account
+/// states zcode never distinguishes from a plain 401/403, and
+/// `cloud_credential_error` is a Bedrock/Vertex credential-chain failure with
+/// no zcode counterpart. They reach a hook as `authentication_failed` or
+/// `unknown` -- the same degradation the docs describe for a reference older
+/// than v2.1.267, which "report[s] those failures as `server_error` or
+/// `unknown`".
+///
+/// Transport failures (connection refused, DNS, TLS, egress policy) map to
+/// `unknown`: the fixed list has no network category at all, and `unknown`
+/// is its documented catch-all.
+pub fn stopFailureErrorFor(err: anyerror, http_status: u16) StopFailureError {
+    return switch (err) {
+        error.RateLimited => .rate_limit,
+        // A key the provider rejected and a key that was never configured are
+        // the same thing to a hook deciding whether to alert on credentials.
+        error.AuthenticationFailed, error.MissingApiKey => .authentication_failed,
+        // zcode's own name for "insufficient balance / quota exceeded",
+        // which is what the docs' `billing_error` covers.
+        error.InsufficientBalance => .billing_error,
+        error.ModelNotFound => .model_not_found,
+        // "input plus max_tokens exceed the context limit" -- the one error
+        // whose subject is the output-token budget.
+        error.MaxTokensOverflow => .max_output_tokens,
+        // A 413 / "prompt is too long" is the request being malformed for
+        // this model, not an output-budget problem. `ModelNotAllowed` is
+        // zcode's own pre-flight refusal when the requested model is not on
+        // the configured allowlist: no request was made, and the request as
+        // asked for cannot be made -- the same class, and a far more
+        // actionable token for an operator than `unknown`.
+        error.RequestTooLarge, error.ModelNotAllowed => .invalid_request,
+        // The docs are explicit: "For an HTTP `529` overloaded response, the
+        // value is `server_error`." zcode raises this for 529 and 503 alike.
+        error.ServerOverloaded => .server_error,
+        // The only classes whose meaning really is "whatever the status said".
+        error.HttpStatusCode,
+        error.HttpTransport,
+        error.CircuitBreakerOpen,
+        => statusToStopFailureError(http_status),
+        else => .unknown,
+    };
+}
+
+/// The status-only fallback for `stopFailureErrorFor`'s unspecific error
+/// classes. Mirrors `providers/common.mapHttpStatusError`'s own status rules
+/// so the two never disagree about what a given code means.
+fn statusToStopFailureError(http_status: u16) StopFailureError {
+    return switch (http_status) {
+        401, 403 => .authentication_failed,
+        402 => .billing_error,
+        404 => .model_not_found,
+        429 => .rate_limit,
+        400, 422 => .invalid_request,
+        500...599 => .server_error,
+        else => .unknown,
+    };
+}
+
 pub const Disposition = enum { ok, block, user_error };
 
 /// Interpret a hook process exit code for an event. 0 -> ok; 2 -> block (only
@@ -207,6 +322,81 @@ test "canonical names match the reference spelling" {
 
 test "fromName rejects unknown" {
     try testing.expect(fromName("NotAnEvent") == null);
+}
+
+test "StopFailure error tokens are the documented fixed-list spellings" {
+    // The regression: the fire site used to emit `@errorName(err)`, so a 429
+    // reached a hook as `"RateLimited"` -- a value no documented matcher can
+    // ever equal.
+    try testing.expectEqualStrings("rate_limit", StopFailureError.rate_limit.token());
+    try testing.expectEqualStrings("authentication_failed", StopFailureError.authentication_failed.token());
+    try testing.expectEqualStrings("oauth_org_not_allowed", StopFailureError.oauth_org_not_allowed.token());
+    try testing.expectEqualStrings("account_on_hold", StopFailureError.account_on_hold.token());
+    try testing.expectEqualStrings("billing_error", StopFailureError.billing_error.token());
+    try testing.expectEqualStrings("invalid_request", StopFailureError.invalid_request.token());
+    try testing.expectEqualStrings("model_not_found", StopFailureError.model_not_found.token());
+    try testing.expectEqualStrings("server_error", StopFailureError.server_error.token());
+    try testing.expectEqualStrings("max_output_tokens", StopFailureError.max_output_tokens.token());
+    try testing.expectEqualStrings("cloud_credential_error", StopFailureError.cloud_credential_error.token());
+    try testing.expectEqualStrings("unknown", StopFailureError.unknown.token());
+}
+
+test "stopFailureErrorFor maps every provider error class zcode raises" {
+    // A 429 is `rate_limit`. This is the exact case the parity scenario
+    // pins: the hook payload must say `rate_limit`, not `RateLimited`.
+    try testing.expectEqualStrings("rate_limit", stopFailureErrorFor(error.RateLimited, 429).token());
+    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.AuthenticationFailed, 401));
+    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.MissingApiKey, 0));
+    try testing.expectEqual(StopFailureError.billing_error, stopFailureErrorFor(error.InsufficientBalance, 402));
+    try testing.expectEqual(StopFailureError.model_not_found, stopFailureErrorFor(error.ModelNotFound, 404));
+    try testing.expectEqual(StopFailureError.max_output_tokens, stopFailureErrorFor(error.MaxTokensOverflow, 400));
+    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.RequestTooLarge, 413));
+    // "For an HTTP 529 overloaded response, the value is server_error."
+    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.ServerOverloaded, 529));
+    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.ServerOverloaded, 503));
+}
+
+test "stopFailureErrorFor falls back to the HTTP status for zcode's unspecific error classes" {
+    // `HttpStatusCode` is "some 4xx we did not recognise" and `HttpTransport`
+    // covers 5xx plus socket-level failures, so the status is the only
+    // evidence left.
+    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.HttpStatusCode, 400));
+    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.HttpStatusCode, 422));
+    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.HttpStatusCode, 403));
+    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.HttpTransport, 500));
+    try testing.expectEqual(StopFailureError.server_error, stopFailureErrorFor(error.CircuitBreakerOpen, 502));
+    // No status and no recognised class: the documented catch-all, not a guess.
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.HttpStatusCode, 0));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.ConnectionRefused, 0));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.DnsResolutionFailed, 0));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.SslError, 0));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.UrlPolicyDenied, 0));
+}
+
+test "an error raised before any request went out ignores the stale HTTP status latch" {
+    // `providers/common.lastErrorStatus()` is a process-wide latch, so a turn
+    // that failed BEFORE sending anything still sees whatever code the last
+    // real failure left behind. Reading it there would report a config
+    // mistake as `rate_limit` on any session that had previously been
+    // throttled -- the worst kind of wrong, because an operator's pager rule
+    // would fire on it.
+    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.ModelNotAllowed, 429));
+    try testing.expectEqual(StopFailureError.invalid_request, stopFailureErrorFor(error.ModelNotAllowed, 0));
+    try testing.expectEqual(StopFailureError.authentication_failed, stopFailureErrorFor(error.MissingApiKey, 429));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.UrlPolicyDenied, 429));
+    try testing.expectEqual(StopFailureError.unknown, stopFailureErrorFor(error.ConnectionRefused, 500));
+}
+
+test "every StopFailure matcher token survives the event's narrowed matcher grammar" {
+    // `hooks.pipeOnlyMatchEvent` narrows StopFailure matchers to letters,
+    // digits, `_` and `|`. A token outside that alphabet would be
+    // unmatchable, so the two contracts have to agree.
+    inline for (@typeInfo(StopFailureError).@"enum".field_values) |v| {
+        const e: StopFailureError = @fromBackingInt(@intCast(v));
+        for (e.token()) |c| {
+            try testing.expect(std.ascii.isAlphanumeric(c) or c == '_');
+        }
+    }
 }
 
 test "exit-code disposition honors blocking capability" {

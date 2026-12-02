@@ -142,6 +142,38 @@ the request.
 live in-process teammate run loop, which does not exist in production code
 today.
 
+### `StopFailure`'s `error` is a fixed token list
+
+`StopFailure` fires instead of `Stop` when the turn ended on an API error. Its
+`error` field - which is also what a `StopFailure` matcher selects on - is one
+of these tokens, never a free-text message:
+
+`rate_limit`, `authentication_failed`, `oauth_org_not_allowed`,
+`account_on_hold`, `billing_error`, `invalid_request`, `model_not_found`,
+`server_error`, `max_output_tokens`, `cloud_credential_error`, `unknown`.
+
+So a 429 reads `"error": "rate_limit"`, and an HTTP 529 reads `"server_error"`.
+The human-readable prose is in `error_details`; `last_assistant_message` is the
+rendered error text. zcode has nothing that means
+`oauth_org_not_allowed`, `account_on_hold` or `cloud_credential_error`, so
+those cases arrive as `authentication_failed` or `unknown` rather than as a
+guess.
+
+### `MessageDisplay` fires once per assistant message
+
+`MessageDisplay` fires after each assistant message completes, with `index` 0,
+`final` `true`, and the whole message text in `delta` - one batch per message,
+in both interactive and `zcode -p` runs. A round that only called tools, with
+no text to display, fires nothing. `index` is a JSON number and `final` a JSON
+boolean, so the documented `if .final` end-of-message test works; `final`, not
+a non-empty `delta`, is the signal. Output and exit code are ignored.
+
+### A blocking `TaskCreated` hook returns the tool's *error*
+
+`TaskCreated` exiting 2 deletes the just-created task and returns the hook's
+stderr to the model as the `TaskCreate` tool's **error** result, not as
+ordinary output - so the model can tell a refusal from a task it just opened.
+
 ## 2. File hooks (tool events only)
 
 Three events also have a plain-file form, which is often the quickest thing to
