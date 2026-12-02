@@ -250,6 +250,11 @@ fn isToolEvent(event: HookEvent) bool {
 /// The two non-tool events whose matched field is a filesystem path or a
 /// free-text error message. Their matcher lists split on `|` only, so a comma
 /// or a space inside the value is matched literally.
+///
+/// `processDef` reaches this only for `StopFailure`: FileChanged is split out
+/// ahead of it into `matchesFileChanged`, which needs to pick the compared
+/// field per segment. It stays listed here because the property is true of
+/// both and the predicate is about the matcher GRAMMAR, not the dispatch.
 fn pipeOnlyMatchEvent(event: HookEvent) bool {
     return switch (event) {
         .file_changed, .stop_failure => true,
@@ -296,6 +301,11 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         // full path meant every literal-filename matcher (the only kind this
         // event's docs describe) selected nothing the moment the watcher
         // started reporting real absolute paths.
+        //
+        // This is the value for a matcher segment that is a bare FILENAME.
+        // A segment carrying a directory component is matched against the
+        // cwd-relative path instead -- see `matchesFileChanged`, which is the
+        // only caller for this event and picks between the two per segment.
         .file_changed => std.fs.path.basename(ctx.file_path),
         // The matcher table's UserPromptExpansion row: "command name | your
         // skill or command names". Without this arm the event fell to
@@ -316,6 +326,72 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         .subagent_start, .subagent_stop => ctx.agent_type,
         else => "",
     };
+}
+
+/// Does a `FileChanged` matcher select this change?
+///
+/// The event's `matcher` "serves two roles" -- it builds the watch list AND it
+/// filters which hook groups run -- so the two halves have to agree about what
+/// one segment MEANS. This function is where that agreement lives.
+///
+///   * A segment with no path separator is a filename, so it is compared to
+///     the changed file's basename: the documented `data.csv` has to select a
+///     change to `/Users/me/proj/data.csv`, because the payload's `file_path`
+///     is absolute.
+///   * A segment that carries a directory component is, on the watch-list
+///     side, resolved against the working directory -- `src/config.ts`
+///     registers a watch on `<cwd>/src/config.ts`. So here it is compared to
+///     the changed file's path RELATIVE to the working directory. Matching
+///     such a segment against the basename made it watch exactly the right
+///     file and then never select the change it had asked for: `config.ts`
+///     vs `src/config.ts` is a miss, so the hook could not run.
+///   * An absolute segment is compared to the absolute path.
+///
+/// Each segment is still globbed (`hook_matcher.matchesFieldPipeOnly`), so a
+/// `*.zig` filter and a `src/**/*.ts` filter both work -- they just contribute
+/// nothing to the watch list, which is `fileChangedWatchNames`' half of the
+/// same rule.
+fn matchesFileChanged(matcher: []const u8, ctx: HookContext) bool {
+    const m = std.mem.trim(u8, matcher, " \t");
+    // An omitted matcher is no filter, exactly as `matchesFieldPipeOnly`
+    // reads it.
+    if (m.len == 0) return true;
+    var it = std.mem.splitScalar(u8, m, '|');
+    while (it.next()) |seg| {
+        const s = std.mem.trim(u8, seg, " \t");
+        if (s.len == 0) continue;
+        if (std.mem.eql(u8, s, "*")) return true;
+        const value = if (std.fs.path.isAbsolute(s))
+            ctx.file_path
+        else if (std.mem.indexOfAny(u8, s, "/\\") != null)
+            relativeToCwd(ctx.cwd, ctx.file_path)
+        else
+            matchFieldFor(ctx);
+        if (hook_matcher.matchesFieldPipeOnly(s, value)) return true;
+    }
+    return false;
+}
+
+/// `path` with a leading `cwd` prefix removed, so a `/`-bearing FileChanged
+/// matcher is compared to the same cwd-relative spelling the watch list
+/// resolved it from. A path that is not under `cwd` (or is already relative)
+/// comes back unchanged -- there is no relative spelling to compare, and
+/// mangling it into one would be worse than letting the segment miss.
+fn relativeToCwd(cwd: []const u8, path: []const u8) []const u8 {
+    if (cwd.len == 0) return path;
+    if (!std.mem.startsWith(u8, path, cwd)) return path;
+    var rest = path[cwd.len..];
+    if (rest.len == 0) return path;
+    // The prefix has to end on a segment boundary, or this is a sibling whose
+    // name merely starts with `cwd` -- `/a/bc` is not under `/a/b`. The
+    // boundary separator can belong to either side.
+    if (rest[0] == '/' or rest[0] == '\\') {
+        rest = rest[1..];
+    } else if (cwd[cwd.len - 1] != '/' and cwd[cwd.len - 1] != '\\') {
+        return path;
+    }
+    if (rest.len == 0) return path;
+    return rest;
 }
 
 /// hooks-permissions-09: assemble `ctx`'s always-present base fields into the
@@ -678,10 +754,15 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]HookSpec {
 /// against the working directory, because it is the thing that knows what
 /// "the working directory" means for the session.
 ///
-/// A `*` segment is skipped: it is the match-everything spelling, and zcode's
-/// hook config cannot distinguish it from an omitted `matcher` (the key
-/// defaults to `"*"`), which the docs' own dynamic-path recipe relies on
-/// adding nothing to the watch list. See `file_watcher.Watcher.addWatchName`.
+/// A segment carrying a glob metacharacter is skipped, `*` included: it is a
+/// pattern, and a pattern is not "a literal filename". `*` is also the
+/// match-everything spelling that zcode's hook config cannot distinguish from
+/// an omitted `matcher` (the key defaults to `"*"`), which the docs' own
+/// dynamic-path recipe relies on adding nothing to the watch list. Such a
+/// group still SELECTS at fire time -- it is a filter over whatever the
+/// watcher and the tool-call fallback report. See
+/// `file_watcher.Watcher.addWatchName`, which applies the same rule to a name
+/// handed to it directly.
 ///
 /// Naming a file to WATCH executes nothing -- the hook itself still goes
 /// through `run`, with every policy, trust and source gate re-applied at fire
@@ -760,7 +841,18 @@ fn appendWatchNames(
         while (it.next()) |seg| {
             const name = std.mem.trim(u8, seg, " \t");
             if (name.len == 0) continue;
-            if (std.mem.eql(u8, name, "*")) continue;
+            // A segment with a glob metacharacter is a FILTER, not a name:
+            // "each segment is registered as a literal filename in the
+            // working directory", and `*.zig` is not a filename. Registering
+            // it as one made the watcher stat `<cwd>/*.zig` forever -- a path
+            // that cannot exist -- while still counting as a watch entry, so
+            // the poll thread started, the process-wide "a watcher is live"
+            // flag went up, and the tool-call fallback that had been firing
+            // these hooks on every Edit/Write stood down for the whole
+            // session. A glob matcher lost its event outright. It keeps
+            // selecting at fire time (`matchesFileChanged`); it just names
+            // nothing to watch, exactly like `*`.
+            if (hook_matcher.isGlobPattern(name)) continue;
             var seen = false;
             for (out.items) |existing| {
                 if (std.mem.eql(u8, existing, name)) {
@@ -1765,9 +1857,13 @@ fn processDef(
     // lifecycle events match on their single discriminating field.
     if (tool_event) {
         if (!hook_matcher.matchesTool(def.matcher, ctx.tool_name, ctx.tool_args)) return null;
+    } else if (engine_event == .file_changed) {
+        // FileChanged's matcher is the watch list as well as the filter, so
+        // which field a segment is compared against depends on the segment.
+        if (!matchesFileChanged(def.matcher, ctx)) return null;
     } else if (pipeOnlyMatchEvent(engine_event)) {
-        // FileChanged / StopFailure match a path or free-text error, so a
-        // comma or a space is a literal, not a list separator.
+        // StopFailure matches a free-text error, so a comma or a space is a
+        // literal, not a list separator.
         if (!hook_matcher.matchesFieldPipeOnly(def.matcher, matchFieldFor(ctx))) return null;
     } else {
         if (!hook_matcher.matchesField(def.matcher, matchFieldFor(ctx))) return null;
@@ -4861,6 +4957,136 @@ test "hooks: fileChangedWatchNames splits each matcher on | into literal filenam
     try testing.expectEqual(@as(usize, 2), names.len);
     try testing.expectEqualStrings(".envrc", names[0]);
     try testing.expectEqualStrings(".env", names[1]);
+}
+
+test "hooks: a FileChanged matcher with a directory component selects the change it watches" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "dir-match.json" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"FileChanged":[{{"matcher":"src/config.ts","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    // The watch-list half of this matcher resolves the segment against the
+    // working directory, so it watches `<cwd>/src/config.ts` and the watcher
+    // correctly detects the write. Matching the same segment against the
+    // BASENAME then made it a guaranteed miss -- `config.ts` vs
+    // `src/config.ts` -- so the hook watched the right file and could never
+    // run for it.
+    {
+        const names = try fileChangedWatchNames(alloc, cwd);
+        defer freeNames(alloc, names);
+        try testing.expectEqual(@as(usize, 1), names.len);
+        try testing.expectEqualStrings("src/config.ts", names[0]);
+    }
+
+    const changed = try std.fs.path.join(alloc, &.{ cwd, "src", "config.ts" });
+    defer alloc.free(changed);
+    var result = try runEvent(alloc, .{
+        .event = .file_changed,
+        .cwd = cwd,
+        .file_path = changed,
+        .file_change_event = "change",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(4096));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(changed, parsed.value.object.get("file_path").?.string);
+
+    // The directory component still narrows: a same-basename file elsewhere
+    // is NOT what this matcher asked to watch.
+    try std.Io.Dir.cwd().deleteFile(rt.io, sentinel);
+    const other = try std.fs.path.join(alloc, &.{ cwd, "vendor", "config.ts" });
+    defer alloc.free(other);
+    var miss = try runEvent(alloc, .{
+        .event = .file_changed,
+        .cwd = cwd,
+        .file_path = other,
+        .file_change_event = "change",
+    });
+    defer miss.deinit(alloc);
+    try testing.expect(!miss.ran);
+}
+
+test "hooks: a glob FileChanged matcher still selects but names nothing to watch" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "glob-match.json" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"FileChanged":[{{"matcher":"*.zig|src/**/*.ts","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    // A pattern is not "a literal filename", so it contributes no watch entry.
+    // That is what keeps the session from starting a watcher that stats
+    // `<cwd>/*.zig` forever while suppressing the tool-call fallback that was
+    // the only thing firing these hooks.
+    {
+        const names = try fileChangedWatchNames(alloc, cwd);
+        defer freeNames(alloc, names);
+        try testing.expectEqual(@as(usize, 0), names.len);
+    }
+
+    // It still SELECTS, on the basename for the bare-filename segment...
+    var hit = try runEvent(alloc, .{
+        .event = .file_changed,
+        .cwd = cwd,
+        .file_path = "src/a.zig",
+        .file_change_event = "change",
+    });
+    defer hit.deinit(alloc);
+    try testing.expect(hit.ran);
+
+    // ...and on the cwd-relative path for the segment that carries one.
+    try std.Io.Dir.cwd().deleteFile(rt.io, sentinel);
+    const ts = try std.fs.path.join(alloc, &.{ cwd, "src", "web", "app.ts" });
+    defer alloc.free(ts);
+    var hit_ts = try runEvent(alloc, .{
+        .event = .file_changed,
+        .cwd = cwd,
+        .file_path = ts,
+        .file_change_event = "change",
+    });
+    defer hit_ts.deinit(alloc);
+    try testing.expect(hit_ts.ran);
+
+    // And a file neither segment describes selects nothing.
+    try std.Io.Dir.cwd().deleteFile(rt.io, sentinel);
+    var miss = try runEvent(alloc, .{
+        .event = .file_changed,
+        .cwd = cwd,
+        .file_path = "notes.md",
+        .file_change_event = "change",
+    });
+    defer miss.deinit(alloc);
+    try testing.expect(!miss.ran);
 }
 
 test "hooks-permissions-03: WorktreeCreate carries name, WorktreeRemove carries worktree_path" {

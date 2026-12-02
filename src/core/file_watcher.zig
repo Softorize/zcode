@@ -17,12 +17,21 @@
 //! The watch list comes from the event's `matcher`, which "serves two roles":
 //!   * **Build the watch list**: "the value is split on `|` and each segment
 //!     is registered as a literal filename in the working directory, so
-//!     `\".envrc|.env\"` watches exactly those two files."
+//!     `\".envrc|.env\"` watches exactly those two files." A segment that is a
+//!     glob pattern is not a filename, so it adds nothing -- see
+//!     `addWatchName`.
 //!   * **Filter which hooks run**: the same value is matched against the
-//!     changed file's basename when the watcher reports a change. That half
-//!     lives in `hooks.zig` (`matchFieldFor` / `matchesFieldPipeOnly`), not
-//!     here: this module decides WHAT to watch, the hook engine decides which
-//!     groups run.
+//!     changed file when the watcher reports a change. That half lives in
+//!     `hooks.zig` (`matchesFileChanged`), not here: this module decides WHAT
+//!     to watch, the hook engine decides which groups run.
+//!
+//! The two halves have to agree about what a segment means, and they are
+//! written to: a bare filename is compared to the changed file's basename, a
+//! segment with a directory component is resolved against the working
+//! directory on this side and compared to the cwd-relative path on that one,
+//! and a glob is a filter on that side and nothing on this one. A session
+//! whose only matcher is a glob therefore starts no watcher at all, which is
+//! what keeps `agent_tools`' tool-call fallback alive for it.
 //!
 //! "Claude Code starts the watcher only when something names a file to
 //! watch", so a session with no FileChanged matcher naming a file never
@@ -40,7 +49,10 @@
 //! Honest, documented scope limit: a change is noticed on the next poll, so
 //! `event` reports what the file looks like when the poll runs rather than
 //! every intermediate state -- two writes inside one interval are one
-//! `change`. `stopAndJoin` runs a final poll before the thread is joined
+//! `change`. The hook's own runtime counts as part of that interval: the
+//! entry is re-snapshotted once the hook returns, so a hook that rewrites the
+//! file it watches (normalize an `.env`, sort a CSV) is not an unbounded
+//! subprocess loop. `stopAndJoin` runs a final poll before the thread is joined
 //! (the same final-flush discipline `otel_export.PushLoop` uses), so a change
 //! made right before the session ends still fires its hook instead of being
 //! dropped.
@@ -56,6 +68,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const clock = @import("clock.zig");
 const hooks = @import("hooks.zig");
+const hook_matcher = @import("hook_matcher.zig");
 
 /// How often the poll loop stats the watch list.
 pub const DEFAULT_POLL_MS: u64 = 150;
@@ -86,16 +99,124 @@ pub const Sink = struct {
     onChange: *const fn (?*anyopaque, []const u8, ChangeKind) void,
 };
 
-/// How many watchers are running in this process. `agent_tools` reads it to
-/// know that the documented detector is live, so its legacy tool-call trigger
-/// must stay out of the way (firing both would run the hook twice for one
-/// `Write`). Atomic because the poll thread is what clears it.
+/// How many watchers are running in this process. Atomic because the poll
+/// thread is what clears it, and read without the registry lock as a fast
+/// "nothing is watching at all" answer.
 var g_active = std.atomic.Value(u32).init(0);
 
-/// True while at least one watcher is running. The question a would-be
-/// second source of `FileChanged` has to ask before firing.
+/// How many live watchers `isWatchedPath` can see at once. One root runtime
+/// watches per session, so this is slack, not a budget; a watcher that does
+/// not fit simply is not consulted, which makes the tool-call fallback fire
+/// as well (a duplicated hook run, never a missing one).
+const MAX_LIVE_WATCHERS = 16;
+
+var g_live_lock: std.Io.Mutex = .init;
+var g_live: [MAX_LIVE_WATCHERS]?*Watcher = @splat(null);
+
+/// True while at least one watcher is running.
+///
+/// This is NOT the question a second source of `FileChanged` should ask --
+/// use `isWatchedPath`. "Some watcher is live" says nothing about whether the
+/// file that just changed is one of the files it watches, and gating on it
+/// meant a single literal matcher could silence the tool-call fallback for
+/// every other path in the session.
 pub fn isWatching() bool {
     return g_active.load(.acquire) > 0;
+}
+
+/// Does a live watcher in this process watch `path` (resolved against `cwd`
+/// when relative)?
+///
+/// This is the gate for a second source of the event. The documented detector
+/// is the filesystem watcher, so for a path the watcher covers it owns the
+/// event outright and the tool-call fallback must stand down -- firing both
+/// would run the hook twice for one `Write`, and would report the tool's
+/// relative `file_path` where the watcher reports the documented absolute one.
+/// For every path it does NOT cover -- which is every path when the only
+/// configured matchers are globs, and every non-matching path otherwise --
+/// the fallback is all there is, so it has to stay alive.
+pub fn isWatchedPath(cwd: []const u8, path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (g_active.load(.acquire) == 0) return false;
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs = normalizeInto(&buf, cwd, path) orelse return false;
+
+    g_live_lock.lock(rt.io) catch {};
+    defer g_live_lock.unlock(rt.io);
+    for (g_live) |maybe| {
+        const w = maybe orelse continue;
+        if (w.watches(abs)) return true;
+    }
+    return false;
+}
+
+/// Add `self` to the set `isWatchedPath` consults. Called once the poll loop
+/// is actually running, so the set means "watchers that will report".
+fn registerLive(self: *Watcher) void {
+    g_live_lock.lock(rt.io) catch {};
+    defer g_live_lock.unlock(rt.io);
+    for (&g_live) |*slot| {
+        if (slot.* == null) {
+            slot.* = self;
+            return;
+        }
+    }
+}
+
+fn unregisterLive(self: *Watcher) void {
+    g_live_lock.lock(rt.io) catch {};
+    defer g_live_lock.unlock(rt.io);
+    for (&g_live) |*slot| {
+        if (slot.* == self) slot.* = null;
+    }
+}
+
+/// Resolve `path` against `cwd` (when relative) into `buf`, collapsing `.`
+/// and `..` segments and duplicated separators. Null when `buf` is too small
+/// or neither path gives an absolute root.
+///
+/// Non-allocating on purpose: it runs on the tool-dispatch path for every
+/// file-mutating call, and both sides of the comparison -- the stored watch
+/// entry and the tool call's `file_path` -- have to be canonicalised the same
+/// way or a `./notes.txt` spelling would miss the watch on `<cwd>/notes.txt`
+/// and fire the hook twice. Purely lexical: it never touches the filesystem,
+/// so it does not resolve symlinks.
+fn normalizeInto(buf: []u8, cwd: []const u8, path: []const u8) ?[]const u8 {
+    var n: usize = 0;
+    var rest = path;
+    if (std.fs.path.isAbsolute(path)) {
+        if (buf.len < 1) return null;
+        buf[0] = '/';
+        n = 1;
+        rest = path[1..];
+    } else {
+        if (!std.fs.path.isAbsolute(cwd)) return null;
+        if (cwd.len > buf.len) return null;
+        @memcpy(buf[0..cwd.len], cwd);
+        n = cwd.len;
+        while (n > 1 and buf[n - 1] == '/') n -= 1;
+    }
+
+    var it = std.mem.splitScalar(u8, rest, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            // Up one segment. The root is its own parent, as every path
+            // library has it.
+            while (n > 1 and buf[n - 1] != '/') n -= 1;
+            while (n > 1 and buf[n - 1] == '/') n -= 1;
+            continue;
+        }
+        if (n + 1 + seg.len > buf.len) return null;
+        if (n == 0 or buf[n - 1] != '/') {
+            buf[n] = '/';
+            n += 1;
+        }
+        @memcpy(buf[n..][0..seg.len], seg);
+        n += seg.len;
+    }
+    return buf[0..n];
 }
 
 /// One watched absolute path plus the last state the poll loop saw.
@@ -177,22 +298,45 @@ pub const Watcher = struct {
     }
 
     /// Register one `matcher` segment as "a literal filename in the working
-    /// directory". A segment that is empty, or that is the match-everything
-    /// `*`, adds nothing: the docs' own recipe for a dynamic-path hook group
-    /// is a matcher that "matches every watched file and adds nothing to the
-    /// watch list", and zcode's hook config cannot tell an omitted matcher
-    /// from a literal `"*"` (it defaults the key to `"*"`), so treating `*`
-    /// as the match-everything spelling is the only reading that keeps that
-    /// recipe working. A watch on a file literally named `*` is the cost.
+    /// directory". A segment that is empty, or that is a glob PATTERN rather
+    /// than a name, adds nothing.
+    ///
+    /// Dropping patterns is the point: a pattern cannot be a filename, so
+    /// `*.zig` resolved to `<cwd>/*.zig`, a path no `statFile` will ever find
+    /// -- and the entry still counted, so the poll thread spawned, the
+    /// process-wide "a watcher is live" flag went up, and the tool-call
+    /// fallback in `agent_tools` stood down for the rest of the session. A
+    /// session whose only FileChanged matcher was a glob lost the event
+    /// entirely. `hook_matcher.isGlobPattern` is the shared decision, so the
+    /// two halves of the matcher's "two roles" agree on which segments are
+    /// names.
+    ///
+    /// `*` falls out of the same rule, which is also what the docs' own
+    /// dynamic-path recipe needs -- a matcher that "matches every watched file
+    /// and adds nothing to the watch list" -- and zcode's hook config cannot
+    /// tell an omitted matcher from a literal `"*"` (it defaults the key to
+    /// `"*"`). A watch on a file literally named `*` is the cost.
+    ///
+    /// The name is resolved to a NORMALIZED absolute path, so the spelling an
+    /// entry is stored under is the one `isWatchedPath` reconstructs from a
+    /// tool call's `file_path`.
     pub fn addWatchName(self: *Watcher, name: []const u8) !void {
         const trimmed = std.mem.trim(u8, name, " \t");
         if (trimmed.len == 0) return;
-        if (std.mem.eql(u8, trimmed, "*")) return;
-        const abs = if (std.fs.path.isAbsolute(trimmed))
-            try self.allocator.dupe(u8, trimmed)
-        else
-            try std.fs.path.join(self.allocator, &.{ self.cwd, trimmed });
-        errdefer self.allocator.free(abs);
+        if (hook_matcher.isGlobPattern(trimmed)) return;
+        // Ownership of `abs` passes to `addAbsolute`, which frees it on every
+        // path that does not keep it (duplicate, or a failed append). An
+        // `errdefer` here would free it a second time on OOM.
+        const abs = blk: {
+            var norm_buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (normalizeInto(&norm_buf, self.cwd, trimmed)) |norm| {
+                break :blk try self.allocator.dupe(u8, norm);
+            }
+            break :blk if (std.fs.path.isAbsolute(trimmed))
+                try self.allocator.dupe(u8, trimmed)
+            else
+                try std.fs.path.join(self.allocator, &.{ self.cwd, trimmed });
+        };
         try self.addAbsolute(abs, false);
     }
 
@@ -215,8 +359,10 @@ pub const Watcher = struct {
         }
         for (abs_paths) |p| {
             if (p.len == 0) continue;
+            // As in `addWatchName`: `addAbsolute` owns `owned` from here on
+            // and frees it itself on every failure path, so an `errdefer`
+            // would be a double free on OOM.
             const owned = try self.allocator.dupe(u8, p);
-            errdefer self.allocator.free(owned);
             try self.addAbsolute(owned, true);
         }
     }
@@ -224,6 +370,13 @@ pub const Watcher = struct {
     /// Take ownership of `abs` and add it, snapshotting its current state so
     /// a file that already exists is not reported as a change. A duplicate
     /// path is dropped (and freed) rather than watched twice.
+    ///
+    /// Ownership is unconditional: this function frees `abs` on every path
+    /// that does not store it, including the error path, so a CALLER must not
+    /// also free it. Both callers used to install an `errdefer` doing exactly
+    /// that, which was a double free the moment `entries.append` hit OOM --
+    /// and `agent_runtime` swallows the error, so the corruption would have
+    /// surfaced somewhere else entirely.
     fn addAbsolute(self: *Watcher, abs: []u8, dynamic: bool) !void {
         self.lock.lock(rt.io) catch {};
         defer self.lock.unlock(rt.io);
@@ -248,6 +401,17 @@ pub const Watcher = struct {
         };
     }
 
+    /// Is `abs` -- an already-normalized absolute path -- in this watcher's
+    /// watch list? The per-path half of `isWatchedPath`.
+    fn watches(self: *Watcher, abs: []const u8) bool {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.path, abs)) return true;
+        }
+        return false;
+    }
+
     /// How many paths are watched. Zero means `start` will not spawn a
     /// thread ("Claude Code starts the watcher only when something names a
     /// file to watch").
@@ -265,7 +429,10 @@ pub const Watcher = struct {
         if (self.count() == 0) return;
         self.stop_flag.store(false, .release);
         self.thread = std.Thread.spawn(.{}, loopMain, .{self}) catch null;
-        if (self.thread != null) _ = g_active.fetchAdd(1, .acq_rel);
+        if (self.thread != null) {
+            _ = g_active.fetchAdd(1, .acq_rel);
+            registerLive(self);
+        }
     }
 
     /// Signal the loop, run one final poll so a change made just before
@@ -276,6 +443,7 @@ pub const Watcher = struct {
         if (self.thread) |t| {
             t.join();
             self.thread = null;
+            unregisterLive(self);
             _ = g_active.fetchSub(1, .acq_rel);
             // The loop exits as soon as the flag is set, which can be in the
             // middle of its sleep -- so the last interval's changes have not
@@ -359,9 +527,38 @@ pub const Watcher = struct {
             }
 
             if (fire_len > 0) {
-                self.report(fire_path_buf[0..fire_len], fire_kind);
+                const fired = fire_path_buf[0..fire_len];
+                self.report(fired, fire_kind);
                 reported += 1;
+                // Absorb whatever the hook itself did to the file it was told
+                // about. Rewrite-the-watched-file is the common shape for
+                // this event -- normalize an `.env`, sort a CSV, reformat an
+                // `.envrc` -- and `report` runs synchronously on this thread
+                // AFTER the entry's new state was committed, so the hook's own
+                // write looked like a brand new `change` on the very next
+                // poll, which fired the hook again, every DEFAULT_POLL_MS,
+                // for the rest of the session (and `stopAndJoin`'s final poll
+                // fired one more at teardown). Re-snapshotting here is the
+                // same coalescing this module already documents -- "two
+                // writes inside one interval are one `change`" -- extended
+                // over the hook's own runtime, during which no poll could
+                // have run anyway.
+                self.resnapshot(fired);
             }
+        }
+    }
+
+    /// Re-read the on-disk state of the entry for `path`, discarding whatever
+    /// changed since it was last snapshotted. Looked up by path rather than by
+    /// index because `setDynamicPaths` can have reordered `entries` while the
+    /// lock was released for the hook.
+    fn resnapshot(self: *Watcher, path: []const u8) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        for (self.entries.items) |*e| {
+            if (!std.mem.eql(u8, e.path, path)) continue;
+            snapshot(e);
+            return;
         }
     }
 
@@ -444,6 +641,27 @@ const Recorder = struct {
     }
 
     fn sink(self: *Recorder) Sink {
+        return .{ .ctx = @ptrCast(self), .onChange = onChange };
+    }
+};
+
+/// A sink standing in for the common FileChanged hook shape: one that rewrites
+/// the very file it was told about (normalize an `.env`, sort a CSV, reformat
+/// an `.envrc`). Used to pin that such a hook is not a subprocess loop.
+const Reformatter = struct {
+    runs: usize = 0,
+
+    fn onChange(ctx: ?*anyopaque, path: []const u8, kind: ChangeKind) void {
+        const self: *Reformatter = @ptrCast(@alignCast(ctx.?));
+        self.runs += 1;
+        if (kind == .unlink) return;
+        std.Io.Dir.cwd().writeFile(rt.io, .{
+            .sub_path = path,
+            .data = "A=1\nB=2\n",
+        }) catch {};
+    }
+
+    fn sink(self: *Reformatter) Sink {
         return .{ .ctx = @ptrCast(self), .onChange = onChange };
     }
 };
@@ -607,6 +825,149 @@ test "file_watcher: the background loop reports a change and the final poll catc
     // Idempotent: stopping twice must not double-decrement the live count.
     w.stopAndJoin();
     try testing.expect(!isWatching());
+}
+
+test "file_watcher: a glob matcher segment is a filter, not a watch name" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var w = try Watcher.init(alloc, .{ .cwd = root });
+    defer w.deinit();
+
+    // A pattern is not "a literal filename in the working directory".
+    // Registering one watched `<cwd>/*.zig`, a path that can never exist --
+    // and because the entry still COUNTED, `start` spawned the poll thread
+    // and the process-wide live flag went up, which stood the tool-call
+    // fallback down for the whole session. A session whose only FileChanged
+    // matcher was a glob lost the event outright.
+    for ([_][]const u8{ "*.zig", "*.env", "**/*.ts", "?.txt", "src/*.zig" }) |pattern| {
+        try w.addWatchName(pattern);
+        try testing.expectEqual(@as(usize, 0), w.count());
+    }
+
+    // `[` is NOT a metacharacter: zcode's glob implements only `*` and `?`,
+    // so the filtering half compares those bytes literally and the watch half
+    // has to agree.
+    try w.addWatchName("[abc].txt");
+    try testing.expectEqual(@as(usize, 1), w.count());
+
+    // A literal name -- including one with a directory component -- still
+    // registers.
+    try w.addWatchName("data.csv");
+    try w.addWatchName("src/config.ts");
+    try testing.expectEqual(@as(usize, 3), w.count());
+
+    // And nothing named means no thread, so `agent_tools`' fallback is the
+    // only source of the event and must stay unblocked.
+    var glob_only = try Watcher.init(alloc, .{ .cwd = root });
+    defer glob_only.deinit();
+    try glob_only.addWatchName("*.zig");
+    glob_only.start();
+    try testing.expect(glob_only.thread == null);
+}
+
+test "file_watcher: the tool-call fallback stands down only for a path this watcher covers" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var rec = Recorder{ .allocator = alloc };
+    defer rec.deinit();
+
+    var w = try Watcher.init(alloc, .{ .cwd = root });
+    defer w.deinit();
+    w.sink = rec.sink();
+    w.poll_ms = 10;
+    try w.addWatchName(".env");
+    w.start();
+    try testing.expect(w.thread != null);
+
+    const watched_abs = try std.fs.path.join(alloc, &.{ root, ".env" });
+    defer alloc.free(watched_abs);
+
+    // The watcher reports this one, so the fallback must not fire it too.
+    try testing.expect(isWatchedPath(root, ".env"));
+    try testing.expect(isWatchedPath(root, watched_abs));
+    // Spellings that resolve to the same file are the same file.
+    try testing.expect(isWatchedPath(root, "./.env"));
+    try testing.expect(isWatchedPath(root, "sub/../.env"));
+
+    // Nothing watches these, so the fallback is the ONLY source of the event
+    // for them and has to stay alive -- the bug this replaces suppressed it
+    // process-wide the moment any watcher started.
+    try testing.expect(!isWatchedPath(root, "src/a.zig"));
+    try testing.expect(!isWatchedPath(root, ".envrc"));
+    try testing.expect(!isWatchedPath(root, "sub/.env"));
+
+    w.stopAndJoin();
+    // Once the watcher is gone it covers nothing again.
+    try testing.expect(!isWatchedPath(root, ".env"));
+}
+
+test "file_watcher: a hook that rewrites the watched file does not re-trigger itself" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".env", .data = "B=2\nA=1\n" });
+
+    var reformatter = Reformatter{};
+    var w = try Watcher.init(alloc, .{ .cwd = root });
+    defer w.deinit();
+    w.sink = reformatter.sink();
+    try w.addWatchName(".env");
+    try testing.expectEqual(@as(usize, 0), w.pollOnce());
+
+    // Something outside zcode rewrites the file.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".env", .data = "B=2\nA=1\nC=3\nD=4\n" });
+    try testing.expectEqual(@as(usize, 1), w.pollOnce());
+    try testing.expectEqual(@as(usize, 1), reformatter.runs);
+
+    // The hook normalized the file it was told about -- the common shape for
+    // this event. Its own write must NOT look like a fresh change, or the
+    // hook fires again every poll interval for the rest of the session.
+    try testing.expectEqual(@as(usize, 0), w.pollOnce());
+    try testing.expectEqual(@as(usize, 1), reformatter.runs);
+    try testing.expectEqual(@as(usize, 0), w.pollOnce());
+    try testing.expectEqual(@as(usize, 1), reformatter.runs);
+
+    // A genuine later change is still reported.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".env", .data = "A=1\nB=2\nC=3\nE=5\nF=6\n" });
+    try testing.expectEqual(@as(usize, 1), w.pollOnce());
+    try testing.expectEqual(@as(usize, 2), reformatter.runs);
+}
+
+test "file_watcher: an allocation failure adding a watch path frees it exactly once" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const dyn = try std.fs.path.join(alloc, &.{ root, "dyn.txt" });
+    defer alloc.free(dyn);
+
+    // Both add paths used to free the path buffer in an `errdefer` AND hand
+    // it to `addAbsolute`, which frees it itself before propagating an
+    // `entries.append` failure. Walking the failure index over both of them
+    // hits that append, and the testing allocator catches the second free.
+    var fail_index: usize = 0;
+    while (fail_index < 24) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const fa = failing.allocator();
+        var w = Watcher.init(fa, .{ .cwd = root }) catch continue;
+        defer w.deinit();
+        w.addWatchName("a.txt") catch {};
+        w.addWatchName("b.txt") catch {};
+        w.setDynamicPaths(&.{dyn}) catch {};
+    }
 }
 
 test "file_watcher: setDynamicPaths replaces only the watchPaths half" {

@@ -3713,22 +3713,28 @@ fn isFileMutatingTool(name: []const u8) bool {
 /// existing file). Best-effort and non-blocking by construction, like every
 /// other post-hoc observability event in this file.
 fn fireFileChangedHook(ctx: ToolExecContext, name: []const u8, args: []const u8) void {
-    // The documented detector is a filesystem watcher, explicitly "not ...
-    // inspecting tool calls", so wherever `core/file_watcher.zig` is live it
-    // owns this event outright and this path stays out of the way -- firing
-    // both would run the hook twice for one `Write`, and would report the
-    // tool's relative `file_path` where the watcher reports the documented
-    // absolute one.
-    //
-    // What is left here is the fallback for a call site that never starts a
-    // watcher (`executeToolCall` driven directly, outside a session). It
-    // cannot see a `Bash` rewrite or an outside process, which is exactly why
-    // the watcher exists.
-    if (file_watcher_mod.isWatching()) return;
     if (!isFileMutatingTool(name)) return;
     const file_path = arg_parse.getArg(args, "file_path") orelse
         arg_parse.getArg(args, "notebook_path") orelse
         arg_parse.getArg(args, "path") orelse return;
+    // The documented detector is a filesystem watcher, explicitly "not ...
+    // inspecting tool calls", so for a path `core/file_watcher.zig` actually
+    // watches it owns this event outright and this path stays out of the way
+    // -- firing both would run the hook twice for one `Write`, and would
+    // report the tool's relative `file_path` where the watcher reports the
+    // documented absolute one.
+    //
+    // The question is per-PATH, not "is any watcher live". Gating on the
+    // latter meant one literal matcher silenced this fallback for every other
+    // path in the session, and a config whose only matcher was a glob
+    // (`*.zig`) silenced it while watching nothing at all -- so the event was
+    // lost rather than duplicated.
+    //
+    // What is left here covers the paths no watcher watches, and the call
+    // sites that never start one (`executeToolCall` driven directly, outside
+    // a session). It cannot see a `Bash` rewrite or an outside process, which
+    // is exactly why the watcher exists.
+    if (file_watcher_mod.isWatchedPath(ctx.cwd, file_path)) return;
     const change_event = if (std.mem.eql(u8, name, "Write")) "add" else "change";
     var result = hooks_mod.runEvent(ctx.allocator, .{
         .event = .file_changed,
