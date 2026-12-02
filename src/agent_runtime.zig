@@ -8,6 +8,7 @@ const config_mod = @import("core/config.zig");
 const paths_mod = @import("core/paths.zig");
 const logger_mod = @import("core/logger.zig");
 const prompt_engine = @import("core/prompt_engine.zig");
+const git_instructions = @import("core/git_instructions.zig");
 const prompt_helpers = @import("core/prompt_helpers.zig");
 const prompt_sections = @import("core/prompt_sections.zig");
 const prompt_analysis = @import("core/prompt_analysis.zig");
@@ -3011,6 +3012,22 @@ pub const AgentRuntime = struct {
                         }
                     }
 
+                    // bench-r9: `includeGitInstructions` / its env override
+                    // also removes the OTHER half of the pair the docs name --
+                    // "its built-in instructions for how to write commits and
+                    // pull requests, in the Bash tool's description". That is
+                    // a rewrite of one description rather than a removal of a
+                    // tool, so it is its own pass; `filterWorkflowInstructions`
+                    // returns null (and allocates nothing) when no advertised
+                    // description carries the section.
+                    if (!prompt_engine.gitInstructionGate(self.allocator, self.cwd, self.cfg, !self.interactive).include_workflow_instructions) {
+                        if (try git_instructions.filterWorkflowInstructions(self.allocator, tool_schemas)) |filtered| {
+                            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
+                            owned_tool_schemas = filtered;
+                            tool_schemas = filtered;
+                        }
+                    }
+
                     // A run with an active response schema (`--json-schema`)
                     // REQUIRES one StructuredOutput call, so the tool is
                     // advertised eagerly instead of sitting in the deferred
@@ -3034,7 +3051,20 @@ pub const AgentRuntime = struct {
                 const skip_preprocessor = self.history.len() > 2 and agent_history.isShortFollowUp(prompt);
                 if (rounds == 0 and self.preprocessor_enabled and !skip_preprocessor) {
                     emitProgress(reporter, "running context preprocessor");
-                    const context_candidates = try context.gather(self.allocator, self.cwd, prompt, &self.snapshot, &self.git_capture_cache, &self.permission_rules);
+                    // bench-r9: the same `includeGitInstructions` gate the
+                    // main turn resolves. The preprocessor issues its OWN
+                    // model request from these candidates, so a gate applied
+                    // only in `prompt_engine.build` would still have shipped
+                    // the git-status snapshot from here.
+                    const context_candidates = try context.gather(
+                        self.allocator,
+                        self.cwd,
+                        prompt,
+                        &self.snapshot,
+                        &self.git_capture_cache,
+                        &self.permission_rules,
+                        prompt_engine.gitInstructionGate(self.allocator, self.cwd, self.cfg, !self.interactive),
+                    );
                     defer context.freeBlocks(self.allocator, context_candidates);
                     preprocessor_result = preprocessor.preprocessWithSettings(
                         self.allocator,
@@ -9406,6 +9436,16 @@ pub const AgentRuntime = struct {
             const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
             if (removal.any()) {
                 const filtered = try agent_tools.filterByToolRemoval(self.allocator, tool_schemas, removal);
+                if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
+                owned_tool_schemas = filtered;
+                tool_schemas = filtered;
+            }
+        }
+
+        // bench-r9: and the description rewrite the same gate applies, so the
+        // oracle reports the Bash description a turn would actually advertise.
+        if (!prompt_engine.gitInstructionGate(self.allocator, self.cwd, self.cfg, !self.interactive).include_workflow_instructions) {
+            if (try git_instructions.filterWorkflowInstructions(self.allocator, tool_schemas)) |filtered| {
                 if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
                 owned_tool_schemas = filtered;
                 tool_schemas = filtered;
