@@ -13,7 +13,17 @@
 //!     parameter from the API requests ... a compatibility option for proxies
 //!     and gateways that reject the parameter."
 //!
-//! All three are named for what reaches the wire ("the request's max_tokens",
+//! One settings.json key decides the same `thinking` parameter from the other
+//! side:
+//!
+//!   - `alwaysThinkingEnabled` -- "Turn extended thinking off for every session
+//!     by setting this to `false`. Thinking is on by default, so `true` changes
+//!     nothing." It sends the Messages API's documented off position,
+//!     `thinking.type = "disabled"` with no budget -- NOT the same wire shape
+//!     as `CLAUDE_CODE_DISABLE_THINKING`, which removes the key entirely. See
+//!     `ThinkingParam`.
+//!
+//! All of them are named for what reaches the wire ("the request's max_tokens",
 //! "omit the parameter"), so they are applied where the request body is
 //! written rather than folded into `Config` at load time. That placement also
 //! means every request gets them -- main-loop turns, subagent turns and the
@@ -165,6 +175,67 @@ pub fn thinkingDisabled() bool {
     return env.isEnvTruthy(DISABLE_THINKING_ENV);
 }
 
+/// settings.json `alwaysThinkingEnabled`, as a tri-state: null when the key is
+/// absent (the documented default, "thinking is on by default"), false when an
+/// operator wrote `false`, true when they wrote the no-op `true`.
+///
+/// Process-wide rather than a `ModelRequest` field for the same reason the
+/// three environment knobs above are: the setting is documented as "turn
+/// extended thinking off for every session", so it has to reach EVERY request
+/// the run emits -- main-loop turns, subagent turns and the compaction summary
+/// -- and those bodies are built from a dozen different `ModelRequest`
+/// literals scattered across `agent_runtime.zig`. One install at startup
+/// covers all of them; a field would have to be remembered at each site, and a
+/// site that forgot it would silently send thinking back on.
+///
+/// Installed from `main.zig` once the settings layers have been folded into
+/// `Config`. Tests install and clear it directly.
+var always_thinking_setting: ?bool = null;
+
+/// Install (or clear, with null) the run's `alwaysThinkingEnabled` value.
+pub fn installAlwaysThinkingSetting(value: ?bool) void {
+    always_thinking_setting = value;
+}
+
+/// The installed `alwaysThinkingEnabled` value, or null when the key is absent.
+pub fn alwaysThinkingSetting() ?bool {
+    return always_thinking_setting;
+}
+
+/// What a request's `thinking` parameter is, as three distinct wire outcomes.
+///
+/// The distinction between the first two is the whole point of the type: they
+/// used to be one `null` and the two switches that produce them are NOT the
+/// same on the wire.
+///
+///   `omit`     -- no `thinking` key at all. What
+///                 `CLAUDE_CODE_DISABLE_THINKING` asks for, documented as
+///                 "omit the `thinking` parameter from the API requests ... a
+///                 compatibility option for proxies and gateways that reject
+///                 the parameter". A gateway that 400s on an unknown key must
+///                 not see the key in any form, so "off" cannot be spelled as
+///                 an object here.
+///   `disabled` -- `"thinking":{"type":"disabled"}`, the Messages API's own
+///                 documented off position, with no `budget_tokens`. What
+///                 settings.json's `alwaysThinkingEnabled: false` asks for:
+///                 that operator wants thinking off, not the parameter gone.
+///   `enabled`  -- `"thinking":{"type":"enabled","budget_tokens":N}`.
+pub const ThinkingParam = union(enum) {
+    omit,
+    disabled,
+    enabled: u32,
+
+    /// The budget when thinking is actually on, else null. Used by everything
+    /// that only cares whether reasoning is running (the temperature=1.0
+    /// clamp, the interleaved-thinking beta token).
+    pub fn budget(self: ThinkingParam) ?u32 {
+        return switch (self) {
+            .enabled => |n| n,
+            .omit, .disabled => null,
+        };
+    }
+};
+
 /// The operator's fixed thinking budget, or null when `MAX_THINKING_TOKENS` is
 /// unset or unparseable. `0` is a meaningful value here (the documented
 /// "disable thinking" switch), so it is returned as 0 rather than folded into
@@ -213,7 +284,86 @@ pub fn resolveThinkingBudget(
     return effort_budget;
 }
 
+/// The whole `thinking` parameter decision for one request. Pure: every input
+/// is passed in, so the precedence between the two "off" switches is testable
+/// without a process environment.
+///
+///   `env_disabled`    -- `CLAUDE_CODE_DISABLE_THINKING` is truthy.
+///   `always_thinking` -- settings.json `alwaysThinkingEnabled`, null when the
+///                        key is absent.
+///   the rest          -- exactly `resolveThinkingBudget`'s inputs.
+///
+/// Precedence, and why:
+///   - `env_disabled` wins over everything, including the settings key: it is
+///     the knob for a gateway that cannot parse the parameter at all, and
+///     answering it with an object would defeat the only escape hatch such an
+///     operator has.
+///   - `alwaysThinkingEnabled: false` then wins over `MAX_THINKING_TOKENS` and
+///     over the `/effort` band. "Turn extended thinking off for every session"
+///     is unconditional; a budget is a size for thinking that is on.
+///   - `true` is documented as changing nothing ("Thinking is on by default, so
+///     `true` changes nothing"), so it is NOT a floor that forces the parameter
+///     on at `.auto` effort -- it falls through to the budget resolution
+///     untouched.
+pub fn resolveThinkingParam(
+    env_disabled: bool,
+    always_thinking: ?bool,
+    env_budget: ?u32,
+    effort_budget: u32,
+    max_output: u32,
+) ThinkingParam {
+    if (env_disabled) return .omit;
+    if (always_thinking) |on| {
+        if (!on) return .disabled;
+    }
+    const resolved = resolveThinkingBudget(false, env_budget, effort_budget, max_output);
+    return if (resolved) |n| .{ .enabled = n } else .omit;
+}
+
 const testing = std.testing;
+
+test "resolveThinkingParam: the env switch omits the parameter, the settings key disables it" {
+    // The two switches are not the same on the wire. A gateway that rejects
+    // the key must not see it in any form; an operator who turned thinking off
+    // in settings.json gets the API's own off position.
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(true, null, 4096, 0, 16000));
+    try testing.expectEqual(ThinkingParam.disabled, resolveThinkingParam(false, false, null, 0, 16000));
+}
+
+test "resolveThinkingParam: the env switch outranks the settings key" {
+    // Both off at once: the compatibility knob wins, because an object is
+    // still the parameter the gateway cannot parse.
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(true, false, null, 16000, 32000));
+}
+
+test "resolveThinkingParam: alwaysThinkingEnabled false outranks a budget and a band" {
+    try testing.expectEqual(ThinkingParam.disabled, resolveThinkingParam(false, false, 4096, 16000, 32000));
+}
+
+test "resolveThinkingParam: an absent key leaves the budget resolution alone" {
+    try testing.expectEqual(ThinkingParam{ .enabled = 4096 }, resolveThinkingParam(false, null, 4096, 0, 16000));
+    try testing.expectEqual(ThinkingParam{ .enabled = 16000 }, resolveThinkingParam(false, null, null, 16000, 32000));
+    // Nothing asking for thinking at all: no parameter, as before.
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, null, null, 0, 32000));
+    // MAX_THINKING_TOKENS=0 is the documented "disable thinking" value and
+    // keeps omitting the parameter -- it is an env knob, not this setting.
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, null, 0, 16000, 32000));
+}
+
+test "resolveThinkingParam: alwaysThinkingEnabled true changes nothing" {
+    // Documented: "Thinking is on by default, so true changes nothing."
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, true, null, 0, 32000));
+    try testing.expectEqual(ThinkingParam{ .enabled = 8192 }, resolveThinkingParam(false, true, null, 8192, 32000));
+}
+
+test "installAlwaysThinkingSetting round-trips and clears" {
+    defer installAlwaysThinkingSetting(null);
+    try testing.expectEqual(@as(?bool, null), alwaysThinkingSetting());
+    installAlwaysThinkingSetting(false);
+    try testing.expectEqual(@as(?bool, false), alwaysThinkingSetting());
+    installAlwaysThinkingSetting(null);
+    try testing.expectEqual(@as(?bool, null), alwaysThinkingSetting());
+}
 
 test "parseTokenCount reads plain digits" {
     try testing.expectEqual(@as(?u32, 9000), parseTokenCount("9000"));

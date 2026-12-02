@@ -191,15 +191,6 @@ pub const Config = struct {
     /// Gap (minutes) since the last assistant turn before the time-based
     /// microcompaction fires. 60 matches the server's 1h cache TTL.
     time_based_mc_gap_minutes: usize = 60,
-    /// config-layout-17: settings.json `alwaysThinkingEnabled` -- forces
-    /// extended thinking on for every turn regardless of the model's default
-    /// reasoning-effort heuristic (reference: "reserved reasoning budget
-    /// on"). Round-trippable via `/config` and the settings.json bridge
-    /// (`applySettingsJsonBridge`); not yet threaded into the request-
-    /// building pipeline that would actually force thinking on for a live
-    /// turn (a separate, larger wiring through prompt_engine.zig/
-    /// agent_history.zig).
-    always_thinking_enabled: bool = false,
     /// settings.json `skillListingMaxDescChars` -- "Cap each skill's
     /// description length in the skill listing". The per-turn awareness listing
     /// shows each skill's `description`/`when_to_use` text; this caps how many
@@ -214,6 +205,25 @@ pub const Config = struct {
     /// character budget (`SLASH_COMMAND_TOOL_CHAR_BUDGET`), which still gets
     /// the last word on how much of the capped listing fits.
     skill_listing_max_desc_chars: u32 = 0,
+    /// settings.json `alwaysThinkingEnabled`: "Turn extended thinking off for
+    /// every session by setting this to `false`. Thinking is on by default, so
+    /// `true` changes nothing."
+    ///
+    /// Tri-state, and it has to be: the documented meaning of the key is
+    /// carried entirely by the `false` arm, so "absent" and "false" are
+    /// different wire outcomes. With a plain `bool` defaulting to false the
+    /// two were indistinguishable, which is why the key could only ever be
+    /// parsed and dropped -- honouring it would have turned thinking off for
+    /// every run that never wrote it.
+    ///
+    /// Reaches the wire through `wire_limits.installAlwaysThinkingSetting`
+    /// (installed from `main.zig` once the settings layers are folded in) and
+    /// `wire_limits.resolveThinkingParam`: `false` sends the Messages API's
+    /// `thinking.type = "disabled"` with no budget, which is NOT the same
+    /// shape as `CLAUDE_CODE_DISABLE_THINKING`'s "omit the parameter". The
+    /// install is process-wide so subagent turns and the compaction summary
+    /// honour it too, not just the main loop.
+    always_thinking_enabled: ?bool = null,
     /// config-layout-17: settings.json `autoCompactWindow` -- an explicit
     /// token-count auto-compaction target ("auto", or a raw/shorthand count
     /// like "500k" / 200000), overriding the percentage-based default
