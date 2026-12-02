@@ -366,6 +366,24 @@ Linux-only break on the same path.
   wrong reason -- nothing ran, so nothing was planted either -- and the report
   shows seven collateral failures instead of the one cause. The check names the
   arm, lists what is left and prints that arm's own output.
+- fix(shell): a backgrounded `Bash` command no longer carries bwrap's
+  `--die-with-parent`. That switch is right for a foreground command -- when
+  zcode dies nobody is left to read the output, so a surviving sandbox would be
+  a leak -- and wrong for a background one, whose documented contract is that
+  the task "keeps running" and that a `-p` run "stays open after its result
+  until that command exits". The background spawn goes through a wrapper shell
+  that returns as soon as it has started the sandbox, so bwrap's parent died
+  almost immediately and the command was SIGKILLed a few milliseconds in: it
+  wrote its first line and never its last, and zcode then saw a finished task
+  and exited without waiting. macOS's Seatbelt has no equivalent switch, so the
+  same tool call completed there -- one call, two outcomes, decided by host OS.
+  Nothing else about the sandbox changes: `--new-session`, the unshared network,
+  the read-only root and the workspace-only writes are unconditional, and an
+  argv test asserts each of them on the background path so a future "background
+  commands do not need the sandbox" shortcut cannot pass. The foreground/
+  background split is now one `PlanKind` enum rather than a flag per difference,
+  since both differences follow from the same fact: a background plan is
+  rendered into a command string and never executed.
 
 #### Release
 
