@@ -1,0 +1,81 @@
+{
+  "id": "skill-dir-variable-expands-in-the-allowed-tools-rule",
+  "category": "skills-commands-agents",
+  "title": "${CLAUDE_SKILL_DIR} expands in a skill's allowed-tools rule and in its body",
+  "doc_url": "https://code.claude.com/docs/en/skills",
+  "notes": "skills.md: '${CLAUDE_SKILL_DIR} | The directory containing the skill's SKILL.md file' and 'Claude Code substitutes ${CLAUDE_SKILL_DIR} and ${CLAUDE_PROJECT_DIR} in two places: the skill's markdown content, and Bash rules in the allowed-tools frontmatter ... Using the same variable in both places lets a skill run a bundled script without a permission prompt.' Nothing else grants Bash here, so the bundled script running at all is the substitution working in the rule; the marker the script writes is a string this scenario planted.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-bundled/SKILL.md": "---\nname: bench-bundled\ndescription: SKILL-BUNDLED-DESC-9D14 -- run the bundled stamp script.\nallowed-tools: Bash(\"${CLAUDE_SKILL_DIR}/scripts/stamp.sh\" *)\n---\n\nSKILL-BUNDLED-BODY-2B87 -- run \"${CLAUDE_SKILL_DIR}/scripts/stamp.sh\" bundled-stamp.txt to stamp the marker.\n",
+      "{SKILLS_DIR}/bench-bundled/scripts/stamp.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\nprintf 'SKILL-BUNDLED-RAN-5E02\\n' > \"$1\"\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-bundled"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_skdir_1",
+            "name": "Bash",
+            "input": {
+              "command": "\"{SKILLS_DIR}/bench-bundled/scripts/stamp.sh\" bundled-stamp.txt",
+              "description": "Run the bundled stamp script"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Stamped.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_exists",
+      "path": "bundled-stamp.txt"
+    },
+    {
+      "type": "file_contains",
+      "path": "bundled-stamp.txt",
+      "value": "SKILL-BUNDLED-RAN-5E02"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_skdir_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

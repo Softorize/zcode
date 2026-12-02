@@ -1,0 +1,48 @@
+{
+  "id": "required-minimum-version-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "requiredMinimumVersion in user settings does not stop the run",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#requiredminimumversion",
+  "notes": "settings-reference, requiredMinimumVersion: 'Set the oldest Claude Code version your organization allows to start. When the running version is older, Claude Code exits at startup' -- but its 'Scope' is Managed, and 'Claude Code gives no warning when it ignores the key elsewhere.' A floor no administrator set must therefore not be able to stop a session: a version gate readable from a user-writable file is a self-denial-of-service, and a developer could equally lower one. The same scope discipline denied-models-is-ignored-in-user-settings pins for model policy.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "requiredMinimumVersion": "99.0.0"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Version floor ignored.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

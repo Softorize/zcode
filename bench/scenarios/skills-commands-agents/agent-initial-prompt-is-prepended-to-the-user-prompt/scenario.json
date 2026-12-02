@@ -1,0 +1,60 @@
+{
+  "id": "agent-initial-prompt-is-prepended-to-the-user-prompt",
+  "category": "skills-commands-agents",
+  "title": "An agent's initialPrompt is prepended to the prompt the user passed",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents",
+  "notes": "sub-agents.md frontmatter reference, initialPrompt: 'Auto-submitted as the first user turn when this agent runs as the main session agent (via --agent or the agent setting) ... Prepended to any user-provided prompt.' Both markers are strings this scenario planted, so the assertion is only that the agent's own first turn arrived alongside the user's prompt.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-greeter.md": "---\nname: bench-greeter\ndescription: AGENT-GREET-DESC-8F40 -- the bench greeter agent.\ninitialPrompt: AGENT-INITIAL-PROMPT-7C58 start by noting the bench context.\n---\n\nAGENT-GREET-SYSTEM-1A92 You are the bench greeter. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "USER-PROMPT-MARKER-3E64 reply with one short line.",
+    "args": [
+      "--agent",
+      "bench-greeter"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Greeter replied.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_marker",
+      "value": "AGENT-INITIAL-PROMPT-7C58",
+      "where": "messages",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "USER-PROMPT-MARKER-3E64",
+      "where": "messages",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

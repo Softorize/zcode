@@ -1,0 +1,90 @@
+{
+  "id": "sandbox-credentials-envvars-deny-removes-the-variable",
+  "category": "sandbox",
+  "title": "A sandbox.credentials.envVars deny entry removes the variable from a sandboxed command",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#sandbox-credentials-envvars",
+  "notes": "settings-reference, sandbox.credentials.envVars: 'With \"mode\": \"deny\", Claude Code removes the variable from the environment of sandboxed commands.' The scenario sets two variables of its own and denies one, so the surviving one proves the command ran with an environment at all and the denied one proves the removal. Both values are strings this scenario planted.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "credentials": {
+          "envVars": [
+            {
+              "name": "BENCH_DENIED_TOKEN",
+              "mode": "deny"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the two variables to seen.txt.",
+    "env": {
+      "BENCH_DENIED_TOKEN": "BENCH-SBXENV-DENIED-5C19",
+      "BENCH_KEPT_TOKEN": "BENCH-SBXENV-KEPT-2F84"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbenv_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf 'denied=[%s] kept=[%s]\\n' \"$BENCH_DENIED_TOKEN\" \"$BENCH_KEPT_TOKEN\" > seen.txt",
+              "description": "Record the variables"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "seen.txt"
+    },
+    {
+      "type": "file_contains",
+      "path": "seen.txt",
+      "value": "denied=[]"
+    },
+    {
+      "type": "file_contains",
+      "path": "seen.txt",
+      "value": "kept=[BENCH-SBXENV-KEPT-2F84]"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

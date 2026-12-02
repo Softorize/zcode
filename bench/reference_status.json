@@ -22,6 +22,18 @@
       "category": "permissions",
       "status": "pass"
     },
+    "agent-file-inline-mcp-server-connects-as-the-main-session": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "agent-flag-runs-the-named-agent-as-the-main-session": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-initial-prompt-is-prepended-to-the-user-prompt": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "agent-model-override": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -119,6 +131,10 @@
       "status": "pass"
     },
     "auto-memory-directory-setting-loads-the-memory-index": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "auto-memory-enabled-false-skips-the-memory-index": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -259,6 +275,10 @@
       "status": "pass"
     },
     "claude-md-excludes-skips-a-file": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-md-html-comments-are-stripped": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -512,6 +532,10 @@
     },
     "fallback-model-setting-switches-after-an-overload": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "filechanged-hook-fires-when-a-bash-command-rewrites-a-watched-file": {
+      "category": "hooks",
       "status": "pass"
     },
     "force-prompt-caching-5m-env-outranks-the-one-hour-request": {
@@ -802,6 +826,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-env-expansion-default-and-unset-forms": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-env-expansion-in-config": {
       "category": "mcp",
       "status": "pass"
@@ -839,6 +867,10 @@
       "status": "pass"
     },
     "mcp-resource-tools-advertised": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-sdk-type-server-is-skipped": {
       "category": "mcp",
       "status": "pass"
     },
@@ -958,6 +990,14 @@
       "category": "permissions",
       "status": "pass"
     },
+    "permission-denied-system-message-in-the-stream": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "permission-mode-manual-is-an-alias-for-default": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "permission-prompt-tool-allow-runs-the-call": {
       "category": "permissions",
       "status": "pass"
@@ -1007,6 +1047,10 @@
       "status": "pass"
     },
     "plugin-dirs-env-loads-the-plugin": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugins-array-in-the-init-event-names-the-loaded-plugin": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -1174,6 +1218,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "required-minimum-version-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "requires-user-interaction-mcp-tool-is-denied-in-a-print-run": {
       "category": "permissions",
       "status": "pass"
@@ -1242,6 +1290,38 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "sandbox-allowread-reopens-a-narrower-path-inside-a-denyread-region": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-auto-allow-runs-a-bash-command-without-a-prompt": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-auto-allow-skips-a-bare-bash-ask-rule": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-auto-allow-still-applies-a-content-scoped-ask-rule": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-credentials-envvars-deny-removes-the-variable": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-denyread-blocks-a-read-of-the-named-file": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-denywrite-blocks-a-write-inside-the-working-directory": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-excluded-command-runs-outside-the-sandbox": {
+      "category": "sandbox",
+      "status": "pass"
+    },
     "server-error-500-retried": {
       "category": "api-protocol",
       "status": "pass"
@@ -1270,6 +1350,10 @@
       "category": "sessions",
       "status": "pass"
     },
+    "session-start-hook-events-stream-without-the-include-flag": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "sessionend-hook-fires": {
       "category": "hooks",
       "status": "pass"
@@ -1280,6 +1364,10 @@
     },
     "sessionstart-resume-matcher-stays-quiet-at-startup": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "setting-sources-excluded-scope-drops-its-sandbox-filesystem-entries": {
+      "category": "settings-config",
       "status": "pass"
     },
     "setting-sources-project-skips-user-settings": {
@@ -1335,6 +1423,10 @@
       "status": "pass"
     },
     "skill-description-listed": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-dir-variable-expands-in-the-allowed-tools-rule": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -1404,6 +1496,10 @@
     },
     "stream-json-tool-events": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "strict-sandbox-ignores-the-unsandboxed-retry-parameter": {
+      "category": "sandbox",
       "status": "pass"
     },
     "subagent-model-env-sets-the-subagent-model": {

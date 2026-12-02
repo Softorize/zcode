@@ -1,0 +1,87 @@
+{
+  "id": "setting-sources-excluded-scope-drops-its-sandbox-filesystem-entries",
+  "category": "settings-config",
+  "title": "A scope left out of --setting-sources contributes no sandbox.filesystem entries",
+  "doc_url": "https://code.claude.com/docs/en/sandboxing#configure-sandboxing",
+  "notes": "sandboxing.md: 'If you exclude a source with --setting-sources on the CLI ... Claude Code ignores its sandbox.filesystem entries, its Edit permission rules, and its Read deny rules when building the sandbox configuration.' The sandbox is turned on from project settings, which is the scope that is loaded, and the denyWrite entry sits in user settings, which is not: the write that sandbox-denywrite-blocks-a-write-inside-the-working-directory shows being blocked therefore has to succeed here. Bash comes from the flag so no settings scope decides permission. ZCODE NOTE at the time of writing: zcode reads no sandbox.* key, so this scenario passes on zcode vacuously -- the write succeeds because the denyWrite entry was never enforced in any scope. The sandbox-denywrite sibling is what pins the loaded-scope half.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "sandbox": {
+        "enabled": true
+      }
+    },
+    "user_settings": {
+      "sandbox": {
+        "filesystem": {
+          "denyWrite": [
+            "{WORKDIR}/guarded"
+          ]
+        }
+      }
+    },
+    "files": {
+      "guarded/keep.txt": "keep\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create guarded/new.txt.",
+    "args": [
+      "--setting-sources",
+      "project",
+      "--allowedTools",
+      "Bash"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ssbx_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch guarded/new.txt",
+              "description": "Create a file"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "guarded/new.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_ssbx_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}
