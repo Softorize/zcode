@@ -208,6 +208,7 @@ comptime {
     _ = @import("core/hooks_runtime_wire_test.zig");
     _ = @import("core/audit_session_events_test.zig");
     _ = @import("core/settings_sources.zig");
+    _ = @import("core/sandbox_settings.zig");
     _ = @import("core/status_line.zig");
     _ = @import("core/config_migrations.zig");
     _ = @import("core/mcp_name.zig");
@@ -1665,6 +1666,23 @@ pub fn main(init: std.process.Init) !void {
         if (opts.print or opts.headless) .print else .gated,
     );
 
+    // The documented `sandbox.*` settings.json family, read once for the
+    // process.
+    //
+    // Deliberately AFTER `installFlagSource` and `installEnabledSources`
+    // above: both decide which scopes it may read, and `--setting-sources`
+    // excluding a scope is documented to drop that scope's
+    // `sandbox.filesystem` entries from the sandbox configuration, which only
+    // happens if the selection is already installed when the family is loaded.
+    //
+    // And AFTER `installRunKind`, for the reason that call's own comment
+    // gives: the GRANTING half of this family (`excludedCommands`,
+    // `filesystem.allowRead`/`allowWrite`, `autoAllowBashIfSandboxed`) is
+    // gated on `workspace_trust.verdict` for the two repo-supplied scopes, and
+    // the verdict depends on the run kind. Loading first would have read
+    // `<cwd>/.claude/settings.json` with the run kind still `.unknown`.
+    @import("core/sandbox_settings.zig").install(cwd);
+
     var loaded_cfg = config_mod.load(allocator, cwd, &opts) catch |err| {
         // FileTooBig / StreamTooLong (0.16's readFileAlloc(.limited(N))
         // error for an over-limit read): config_parse already emitted a
@@ -1730,6 +1748,13 @@ pub fn main(init: std.process.Init) !void {
     // the compaction summary -- must honour "off for every session", and those
     // bodies are built from `ModelRequest` literals in a dozen places.
     @import("core/wire_limits.zig").installAlwaysThinkingSetting(loaded_cfg.config.always_thinking_enabled);
+    // An admin lock on the `sandbox` key has to reach `excludedCommands` too:
+    // that key is the one other route a settings file has out of the OS
+    // sandbox, and `resolveBashSandboxProfile` / `sandboxDisableGate` already
+    // refuse `dangerouslyDisableSandbox` under the same lock. Installed here
+    // rather than inside `sandbox_settings.install` because the lock comes
+    // from the TOML config, which is only loaded now.
+    @import("core/sandbox_settings.zig").installManagedLock(loaded_cfg.config.isManagedLocked("sandbox"));
     loaded_cfg.config.validate() catch |err| {
         const stderr = std_io.stderrWriter();
         // Surface per-error hints that name the valid set. Before this,

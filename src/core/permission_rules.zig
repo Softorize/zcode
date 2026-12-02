@@ -1686,6 +1686,25 @@ pub fn readAdditionalDirectoriesFromSettings(allocator: std.mem.Allocator, cwd: 
     return out.toOwnedSlice(allocator);
 }
 
+/// Does `command` match `content` the way an ALLOW rule's content matches it?
+///
+/// The public seam for a setting that borrows the `Bash(...)` rule-body
+/// grammar without living in the rule store -- `sandbox.excludedCommands`,
+/// whose documented syntax is "the same syntax as a `Bash(...)` permission
+/// rule, where a pattern with no wildcard is an exact match".
+///
+/// `.allow` is the right action to borrow, and not an arbitrary choice: an
+/// `excludedCommands` entry GRANTS something (it takes the call out of the
+/// sandbox), so it must inherit both of the allow side's fail-closed rules --
+/// a command carrying a substitution, separator or redirection matches
+/// nothing (`hasCommandInjection`), and the deny-side wrapper normalisation
+/// that would let `sudo docker ...` match `docker *` is not applied.
+pub fn allowRuleContentMatchesCommand(command: []const u8, content: []const u8) bool {
+    const trimmed_content = std.mem.trim(u8, content, " \t\r\n");
+    if (trimmed_content.len == 0) return false;
+    return commandMatchesContent(.allow, std.mem.trim(u8, command, " \t\r\n"), trimmed_content);
+}
+
 /// Shared predicate: does `rule` apply to `tool`/`args` in `cwd`?
 /// `args_contains.len == 0` is the tool-wide form (matches any args), mirroring
 /// the reference's `ruleContent === undefined`.

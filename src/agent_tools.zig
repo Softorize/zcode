@@ -14,6 +14,8 @@ const approval_mod = @import("core/approval.zig");
 const permission_decision = @import("core/permission_decision.zig");
 const bash_mode_allow = @import("core/bash_mode_allow.zig");
 const sandbox_mod = @import("core/sandbox.zig");
+const sandbox_settings = @import("core/sandbox_settings.zig");
+const bash_ast = @import("core/bash_ast.zig");
 const worktree_isolation = @import("core/worktree_isolation.zig");
 const plugins_mod = @import("core/plugins.zig");
 const hooks_mod = @import("core/hooks.zig");
@@ -1633,6 +1635,14 @@ pub const SandboxProfileResolution = struct {
     /// so the base profile stands. Surfaced as a note for the same reason as
     /// `ignored_by_policy`: the model must not assume it ran unsandboxed.
     ignored_without_approval: bool = false,
+    /// True when `sandbox.allowUnsandboxedCommands: false` turned the
+    /// parameter off for the whole session: "Claude Code ignores that
+    /// parameter, so while the sandbox is running, commands Claude runs are
+    /// sandboxed unless they match an `excludedCommands` entry". Surfaced as
+    /// its own note so the model is told the right thing to do instead --
+    /// there is no approval that would have helped, and the one remaining
+    /// route out of the sandbox is an operator's `excludedCommands` entry.
+    ignored_by_strict_sandbox: bool = false,
 };
 
 /// Resolve the effective sandbox profile for a bash tool call.
@@ -1642,6 +1652,11 @@ pub const SandboxProfileResolution = struct {
 /// invocation -- UNLESS the admin has locked the sandbox via managed settings
 /// (`policy_locks_sandbox`), in which case the flag is ignored and the base
 /// profile stands. A model-supplied flag must never override an admin lockdown.
+///
+/// `allow_unsandboxed_commands` is the documented
+/// `sandbox.allowUnsandboxedCommands` key (false = "Claude Code ignores that
+/// parameter"). Passed in rather than read from the installed policy so this
+/// stays a pure decision a test can drive directly.
 ///
 /// Pure decision (no IO). Non-bash tools and a missing/false flag pass the base
 /// profile through unchanged.
@@ -1664,6 +1679,7 @@ fn resolveBashSandboxProfile(
     base_profile: []const u8,
     policy_locks_sandbox: bool,
     human_approved_override: bool,
+    allow_unsandboxed_commands: bool,
 ) SandboxProfileResolution {
     if (!matchesToolName(effective_name, &.{ "shell", "Bash", "bash" })) {
         return .{ .profile = base_profile };
@@ -1677,14 +1693,102 @@ fn resolveBashSandboxProfile(
         // The session is already unsandboxed (the USER opted in with
         // `--sandbox danger-full-access` / `--sandbox none`), so the override
         // changes nothing. No note either: "ignored" would be noise about a
-        // request that asked for exactly what it already had.
+        // request that asked for exactly what it already had. This is also why
+        // it is decided ahead of `allow_unsandboxed_commands`: that key is
+        // about what happens "while the sandbox is running", and here it is
+        // not.
         return .{ .profile = base_profile };
+    }
+    // `sandbox.allowUnsandboxedCommands: false`: the parameter is ignored
+    // outright, so this is decided BEFORE the "did a human approve" question
+    // below. Answering that one first would let an interactive approval
+    // re-open an escape hatch the operator closed for the whole session.
+    if (!allow_unsandboxed_commands) {
+        return .{ .profile = base_profile, .ignored_by_strict_sandbox = true };
     }
     if (!human_approved_override) {
         // Fail CLOSED: nobody proved a human saw this specific request.
         return .{ .profile = base_profile, .ignored_without_approval = true };
     }
     return .{ .profile = "danger-full-access" };
+}
+
+/// Does the sandbox boundary itself approve this Bash call?
+///
+/// `sandbox.autoAllowBashIfSandboxed`: "true: Claude Code runs sandboxed Bash
+/// commands without a permission prompt". The grant is the OS boundary, so
+/// every condition below is about whether this specific call will really run
+/// behind it -- an auto-allow for a command that then runs unconfined would be
+/// the one failure mode that matters:
+///
+///   * both keys are set. `enabled` is required because `autoAllow...IfSandboxed`
+///     only means something "while the sandbox is running";
+///   * the call is a Bash variant;
+///   * the session profile is one zcode actually enforces, so
+///     `danger-full-access` and `none` are out;
+///   * a backend exists for it. Where none does, `ZCODE_ALLOW_UNISOLATED_SHELL`
+///     can still let the command run DIRECTLY -- unsandboxed -- and
+///     auto-allowing that is exactly the hole this list exists to prevent;
+///   * no `sandbox.excludedCommands` entry covers the command, because such a
+///     command runs "outside the sandbox", "which means no filesystem
+///     restrictions and no network proxy". It still goes through the ordinary
+///     permission flow, which is what the documented sentence says;
+///   * the call is not about to be run unsandboxed by an approved
+///     `dangerouslyDisableSandbox` override.
+///
+/// What it does NOT decide: deny rules, content-scoped ask rules, the
+/// permission MODE's veto, a PreToolUse hook's `deny` or `ask`, and the path /
+/// worktree floors. Every one of those is evaluated at a seam above or beside
+/// the two places this predicate is consulted -- "deny rules and
+/// content-scoped ask rules such as `Bash(git push *)` still apply, but a bare
+/// `Bash` ask rule is skipped for sandboxed commands". A hook `ask` is
+/// deliberately not treated as an ask RULE: it is a per-call decision an
+/// operator's own code just made about this command, which a settings key
+/// about prompting cannot answer for.
+fn sandboxAutoAllowsBash(ctx: ToolExecContext, name: []const u8, args: []const u8) bool {
+    const policy = sandbox_settings.current();
+    if (!policy.enabled or !policy.auto_allow_bash) return false;
+    if (!matchesToolName(name, &.{ "shell", "Bash", "bash" })) return false;
+    if (!sandbox_mod.requiresEnforcedShellSandbox(ctx.cfg.sandbox)) return false;
+    if (!sandbox_mod.hasShellSandboxBackend(ctx.cfg.sandbox)) return false;
+    if (arg_parse.sandboxDisableRequested(args) and ctx.sandbox_override_approved) return false;
+    const command = arg_parse.getArg(args, "command") orelse return false;
+    if (policy.excludesCommand(ctx.allocator, command)) return false;
+    return true;
+}
+
+/// True when every segment of `command` that an `ask` verdict could have come
+/// from is covered by a BARE rule or by no rule at all -- i.e. no segment is
+/// covered by a CONTENT-SCOPED ask rule.
+///
+/// The second half of the documented sentence, for the compound-command path:
+/// a bare `Bash` ask rule is skipped, `Bash(mkdir:*)` is not. The segmented
+/// evaluator reports one aggregate verdict for the whole command, so this
+/// re-asks the store per segment to find out which kind of rule produced it.
+/// Fail-closed throughout: an unparseable command answers false.
+fn onlyBareAskRulesCoverCommand(
+    allocator: std.mem.Allocator,
+    rules: *const permission_rules_mod.Store,
+    cwd: []const u8,
+    tool: []const u8,
+    command: []const u8,
+) bool {
+    var analysis = bash_ast.analyze(allocator, command) catch return false;
+    defer analysis.deinit(allocator);
+    if (analysis.parse_aborted) return false;
+
+    for (analysis.structure.segments) |segment| {
+        const trimmed = std.mem.trim(u8, segment, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        const decided = rules.decideRawCommand(cwd, tool, trimmed) orelse continue;
+        if (decided.action == .allow) continue;
+        // A deny never reaches here (the segmented evaluator returns `.deny`
+        // first), but answering false for one costs nothing and keeps the
+        // predicate honest on its own.
+        if (decided.match.rule.args_contains.len > 0) return false;
+        if (decided.action == .deny) return false;
+    }
+    return true;
 }
 
 /// True when a session sandbox profile already imposes no isolation, so a
@@ -1778,6 +1882,12 @@ fn sandboxDisableGate(ctx: *ToolExecContext, name: []const u8, args: []const u8,
     if (!matchesToolName(name, &.{ "shell", "Bash", "bash" })) return null;
     if (!arg_parse.sandboxDisableRequested(args)) return null;
     if (ctx.cfg.isManagedLocked("sandbox")) return null;
+    // `sandbox.allowUnsandboxedCommands: false` ignores the parameter, so
+    // there is nothing to authorize and nobody should be asked: prompting here
+    // would offer the user a choice `resolveBashSandboxProfile` has already
+    // taken away, and an approval would be recorded for an override that never
+    // takes effect.
+    if (!sandbox_settings.current().allow_unsandboxed_commands) return null;
     if (sandboxProfileGrantsFullAccess(ctx.cfg.sandbox)) return null;
 
     var stdin_prompt_token: u8 = 0;
@@ -2270,15 +2380,35 @@ fn segmentedBashPermission(
             if (ctx.session_approved_tools.contains(name)) {
                 return try runApprovedToolTrace(ctx, name, args, risk, .session_approved, start, pre_hook_done, tool_use_id, null);
             }
+            // `sandbox.autoAllowBashIfSandboxed`, for a compound command.
+            //
+            // Narrowly scoped to the ONE reason that means "a segment had a
+            // bare ask rule or no rule at all". The evaluator's other `ask`
+            // reasons are zcode's own safety guards -- an unsafe compound, two
+            // `cd`s, `cd` plus `git`, an unparseable structure, a `Read`/`Edit`
+            // rule over a file the command touches -- and none of them is an
+            // ask RULE the documented sentence is about, so none may be
+            // skipped. `onlyBareAskRulesCoverCommand` then holds the other
+            // half of the sentence: a content-scoped rule keeps its prompt.
+            const sandbox_auto_allows = std.mem.eql(u8, verdict.reason, bash_segment_permission.REASON_PER_SEGMENT_ASK) and
+                sandboxAutoAllowsBash(ctx, name, args) and
+                onlyBareAskRulesCoverCommand(ctx.allocator, rules, ctx.cwd, name, command);
+
             const message = try buildSegmentedAskMessage(ctx.allocator, name, args, risk, verdict.reason, verdict.suggestions);
             defer ctx.allocator.free(message);
 
+            // Fired BEFORE the auto-allow is honoured: the sandbox stands in
+            // for the interactive prompt, never for the operator's
+            // programmatic approver.
             var permreq = firePermissionRequestHook(ctx, name, args, message);
             defer if (permreq) |*r| r.deinit(ctx.allocator);
             switch (try permissionRequestVerdict(ctx, permreq, name, null, args)) {
                 .allow => |override| return try runApprovedToolTrace(ctx, name, args, risk, .user_approved, start, pre_hook_done, tool_use_id, override),
                 .deny => |reason| return try permissionRequestDenyTrace(ctx, name, args, risk, start, reason),
                 .proceed => {},
+            }
+            if (sandbox_auto_allows) {
+                return try runApprovedToolTrace(ctx, name, args, risk, .auto_approved, start, pre_hook_done, tool_use_id, null);
             }
 
             var stdin_prompt_token: u8 = 0;
@@ -2745,6 +2875,39 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         return runApprovedToolTrace(ctx, effective_name, args, risk, .session_approved, start, &pre_hook, tool_use_id, null);
     }
 
+    // `sandbox.autoAllowBashIfSandboxed`, for the call nothing above
+    // pre-approved. "Claude Code runs sandboxed Bash commands without a
+    // permission prompt": the sandbox boundary stands in for the prompt, which
+    // is the whole point of the key in an unattended run -- `approval.evaluate`
+    // below has nobody to ask and would refuse.
+    //
+    // Placed HERE, which is the lowest point it can go and still skip the
+    // prompt, and BELOW everything that may refuse: the hard tool-set gates,
+    // the path-safety and worktree floors, a PreToolUse hook's `deny`/`ask`,
+    // `modeVetoesCall`, the `requiresUserInteraction` gate, the segmented-Bash
+    // evaluator and `permissionRuleGate` -- so a deny rule, a content-scoped
+    // ask rule and a hook all still decide this call.
+    //
+    // `PermissionRequest` / `--permission-prompt-tool` STILL FIRES, exactly as
+    // it does in the answer-channel arm above and for the same reason: an
+    // operator wires up a programmatic approver precisely so an unattended run
+    // has one, and skipping it because the sandbox would have answered inverts
+    // its purpose. The sandbox boundary stands in for the INTERACTIVE prompt,
+    // which is the one thing this skips -- it is not a reason to take the
+    // external approver's ability to refuse a specific command away.
+    if (sandboxAutoAllowsBash(ctx, effective_name, args)) {
+        var sbx_desc_buf: [4096]u8 = undefined;
+        const sbx_reason = buildApprovalDescription(ctx.allocator, &sbx_desc_buf, effective_name, args, risk);
+        var permreq = firePermissionRequestHook(ctx, effective_name, args, sbx_reason);
+        defer if (permreq) |*r| r.deinit(ctx.allocator);
+        switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
+            .allow => |override| return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, override),
+            .deny => |reason| return permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason),
+            .proceed => {},
+        }
+        return runApprovedToolTrace(ctx, effective_name, args, risk, .auto_approved, start, &pre_hook, tool_use_id, null);
+    }
+
     // Build descriptive approval message. mcp-ide-02: for an `mcp_invoke`
     // wrapper the prompt names the MCP tool actually being reached, not the
     // generic wrapper -- an approval nobody can read is not an approval.
@@ -3038,10 +3201,22 @@ fn permissionRuleGate(
             if (ctx.session_approved_tools.contains(effective_name)) {
                 return .{ .authorized = .{ .state = .session_approved } };
             }
+            // `sandbox.autoAllowBashIfSandboxed`: "a bare `Bash` ask rule is
+            // skipped for sandboxed commands". A rule with content
+            // (`Bash(mkdir:*)`) is NOT bare, so it keeps its prompt -- which
+            // in an unattended run is a refusal. Decided inside the `.ask` arm
+            // on purpose: the `.deny` arm above has already returned, so a
+            // deny rule can never reach this and the key cannot weaken one.
+            const sandbox_auto_allows = matched_rule.rule.args_contains.len == 0 and
+                sandboxAutoAllowsBash(ctx, effective_name, args);
             {
                 const req_reason = try formatPermissionRuleReason(ctx.allocator, "permission rule requires approval", matched_rule);
                 defer ctx.allocator.free(req_reason);
 
+                // Fired BEFORE the auto-allow is honoured, not skipped by it:
+                // the sandbox stands in for the interactive prompt, not for
+                // the operator's programmatic approver, which exists precisely
+                // to decide calls in an unattended run.
                 var permreq = firePermissionRequestHook(ctx, effective_name, args, req_reason);
                 defer if (permreq) |*r| r.deinit(ctx.allocator);
                 switch (try permissionRequestVerdict(ctx, permreq, effective_name, mcp_target, args)) {
@@ -3055,6 +3230,9 @@ fn permissionRuleGate(
                     .deny => |reason| return .{ .refused = try permissionRequestDenyTrace(ctx, effective_name, args, risk, start, reason) },
                     .proceed => {},
                 }
+            }
+            if (sandbox_auto_allows) {
+                return .{ .authorized = .{ .state = .auto_approved } };
             }
             const approval = try promptForPermissionRule(ctx, matched_rule, effective_name, args, risk);
             if (approval.state == .session_approved) {
@@ -3828,6 +4006,7 @@ fn runApprovedToolTrace(
         ctx.cfg.sandbox,
         ctx.cfg.isManagedLocked("sandbox"),
         ctx.sandbox_override_approved,
+        sandbox_settings.current().allow_unsandboxed_commands,
     );
 
     // bench-r9 mcp-tool-advertisement: `ToolSearch` turns a tool NAME into a
@@ -4047,6 +4226,14 @@ fn runApprovedToolTrace(
         // tools-13: tell the model its full-access request was overridden by an
         // admin sandbox lock so it does not assume it ran with full access.
         const next = try std.fmt.allocPrint(ctx.allocator, "{s}\n\n[dangerouslyDisableSandbox ignored: enterprise policy locks the sandbox]", .{output});
+        ctx.allocator.free(output);
+        output = next;
+    }
+    if (sandbox_resolution.ignored_by_strict_sandbox) {
+        // `sandbox.allowUnsandboxedCommands: false`. No approval would have
+        // helped, so the note says what actually would: an operator's
+        // `sandbox.excludedCommands` entry is the one route left.
+        const next = try std.fmt.allocPrint(ctx.allocator, "{s}\n\n[dangerouslyDisableSandbox ignored: sandbox.allowUnsandboxedCommands is false, so the parameter is ignored for this whole session -- the command ran under the '{s}' sandbox profile. Only a sandbox.excludedCommands entry runs a command outside the sandbox.]", .{ output, ctx.cfg.sandbox });
         ctx.allocator.free(output);
         output = next;
     }
@@ -6719,6 +6906,7 @@ test "dangerouslyDisableSandbox true maps to danger-full-access" {
         "workspace-write",
         false, // policy does not lock the sandbox
         true, // a human approved this call's override
+        true, // sandbox.allowUnsandboxedCommands is not false
     );
     try testing.expectEqualStrings("danger-full-access", res.profile);
     try testing.expect(!res.ignored_by_policy);
@@ -6738,6 +6926,7 @@ test "dangerouslyDisableSandbox is refused without a human approval for this cal
         "workspace-write",
         false, // policy does not lock the sandbox
         false, // nobody approved it
+        true, // sandbox.allowUnsandboxedCommands is not false
     );
     try testing.expectEqualStrings("workspace-write", res.profile);
     try testing.expect(res.ignored_without_approval);
@@ -6747,7 +6936,7 @@ test "dangerouslyDisableSandbox is refused without a human approval for this cal
     // in with --sandbox danger-full-access / none, so the override is a no-op
     // and must not produce a misleading "ignored" note.
     for ([_][]const u8{ "danger-full-access", "none" }) |base| {
-        const noop = resolveBashSandboxProfile("Bash", "command=ls,dangerouslyDisableSandbox=true", base, false, false);
+        const noop = resolveBashSandboxProfile("Bash", "command=ls,dangerouslyDisableSandbox=true", base, false, false, true);
         try testing.expectEqualStrings(base, noop.profile);
         try testing.expect(!noop.ignored_without_approval);
         try testing.expect(!noop.ignored_by_policy);
@@ -6755,7 +6944,7 @@ test "dangerouslyDisableSandbox is refused without a human approval for this cal
 }
 
 test "dangerouslyDisableSandbox absent or false leaves base profile" {
-    const absent = resolveBashSandboxProfile("Bash", "command=ls", "workspace-write", false, false);
+    const absent = resolveBashSandboxProfile("Bash", "command=ls", "workspace-write", false, false, true);
     try testing.expectEqualStrings("workspace-write", absent.profile);
     try testing.expect(!absent.ignored_by_policy);
     // No request means nothing was ignored -- the note must not appear.
@@ -6767,6 +6956,7 @@ test "dangerouslyDisableSandbox absent or false leaves base profile" {
         "read-only",
         false,
         false,
+        true,
     );
     try testing.expectEqualStrings("read-only", explicit_false.profile);
     try testing.expect(!explicit_false.ignored_without_approval);
@@ -6779,6 +6969,7 @@ test "dangerouslyDisableSandbox ignored when policy locks the sandbox" {
         "workspace-write",
         true, // admin locked the sandbox key
         false,
+        true,
     );
     try testing.expectEqualStrings("workspace-write", res.profile);
     try testing.expect(res.ignored_by_policy);
@@ -6791,9 +6982,195 @@ test "dangerouslyDisableSandbox ignored when policy locks the sandbox" {
         "workspace-write",
         true,
         true,
+        true,
     );
     try testing.expectEqualStrings("workspace-write", approved.profile);
     try testing.expect(approved.ignored_by_policy);
+}
+
+/// A minimal `ToolExecContext` for the predicates that only read a handful of
+/// its fields. The caller owns everything it borrows.
+fn testExecContext(
+    alloc: std.mem.Allocator,
+    cwd: []const u8,
+    cfg: *const @import("core/config.zig").Config,
+    policy: *@import("policy/policy.zig").Policy,
+    audit: *@import("core/logger.zig").AuditLogger,
+    session_tools: *std.StringHashMap(void),
+    rules: *permission_rules_mod.Store,
+) ToolExecContext {
+    return .{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = cfg,
+        .policy = policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = session_tools,
+        .permission_rules = rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-sandbox-settings",
+    };
+}
+
+test "autoAllowBashIfSandboxed approves only a call that really runs sandboxed" {
+    const alloc = testing.allocator;
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    var ctx = testExecContext(alloc, cwd, &cfg, &policy, &audit, &session_tools, &rules);
+    const args = "command=\"mkdir made-in-sandbox\"";
+
+    // Nothing installed: the key is absent, so the sandbox approves nothing.
+    sandbox_settings.resetForTesting();
+    try testing.expect(!sandboxAutoAllowsBash(ctx, "Bash", args));
+
+    // `enabled` alone is not the grant either.
+    sandbox_settings.installForTesting(.{ .enabled = true });
+    try testing.expect(!sandboxAutoAllowsBash(ctx, "Bash", args));
+
+    // ...nor is `autoAllowBashIfSandboxed` without `enabled`: the key only
+    // means something while the sandbox is running.
+    sandbox_settings.installForTesting(.{ .auto_allow_bash = true });
+    try testing.expect(!sandboxAutoAllowsBash(ctx, "Bash", args));
+
+    sandbox_settings.installForTesting(.{ .enabled = true, .auto_allow_bash = true });
+    defer sandbox_settings.resetForTesting();
+
+    const enforced = sandbox_mod.hasShellSandboxBackend("workspace-write");
+    try testing.expectEqual(enforced, sandboxAutoAllowsBash(ctx, "Bash", args));
+    // A host with no sandbox backend must get no auto-allow at all: there
+    // `ZCODE_ALLOW_UNISOLATED_SHELL` can still run the command directly, and
+    // auto-allowing an unconfined command is the one outcome the key must
+    // never produce.
+    if (!enforced) return;
+
+    // Both other spellings of the same tool.
+    try testing.expect(sandboxAutoAllowsBash(ctx, "bash", args));
+    try testing.expect(sandboxAutoAllowsBash(ctx, "shell", args));
+    // And nothing else.
+    try testing.expect(!sandboxAutoAllowsBash(ctx, "Write", args));
+
+    // A session profile zcode does not enforce is not a sandbox to lean on.
+    for ([_][]const u8{ "danger-full-access", "none" }) |profile| {
+        alloc.free(cfg.sandbox);
+        cfg.sandbox = try alloc.dupe(u8, profile);
+        try testing.expect(!sandboxAutoAllowsBash(ctx, "Bash", args));
+    }
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "workspace-write");
+    try testing.expect(sandboxAutoAllowsBash(ctx, "Bash", args));
+
+    // An approved `dangerouslyDisableSandbox` means this call runs OUTSIDE the
+    // sandbox, so the boundary cannot stand in for the prompt.
+    ctx.sandbox_override_approved = true;
+    try testing.expect(!sandboxAutoAllowsBash(ctx, "Bash", "command=\"mkdir d\",dangerouslyDisableSandbox=true"));
+    // The flag without an approval is dropped, so the call IS sandboxed.
+    try testing.expect(sandboxAutoAllowsBash(ctx, "Bash", args));
+    ctx.sandbox_override_approved = false;
+
+    // An excluded command runs "outside the sandbox", so it keeps the ordinary
+    // permission flow.
+    const excluded = [_][]const u8{"mkdir *"};
+    sandbox_settings.installForTesting(.{
+        .enabled = true,
+        .auto_allow_bash = true,
+        .excluded_commands = &excluded,
+    });
+    try testing.expect(!sandboxAutoAllowsBash(ctx, "Bash", args));
+}
+
+test "auto-allow skips a bare Bash ask rule and keeps a content-scoped one" {
+    const alloc = testing.allocator;
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    const cwd = "/w";
+
+    // A BARE ask rule: skipped for a sandboxed command.
+    try rules.addSettingsFileRuleString(.ask, .global, "Bash", "/w/.claude/settings.json", "user settings");
+    {
+        const decided = rules.decideRawCommand(cwd, "Bash", "mkdir d").?;
+        try testing.expectEqual(permission_rules_mod.Action.ask, decided.action);
+        try testing.expectEqual(@as(usize, 0), decided.match.rule.args_contains.len);
+    }
+    try testing.expect(onlyBareAskRulesCoverCommand(alloc, &rules, cwd, "Bash", "mkdir d && mkdir e"));
+
+    // A CONTENT-SCOPED ask rule is not skipped, in either the single or the
+    // compound shape: "deny rules and content-scoped ask rules such as
+    // `Bash(git push *)` still apply".
+    var scoped = permission_rules_mod.Store.init(alloc);
+    defer scoped.deinit();
+    try scoped.addSettingsFileRuleString(.ask, .global, "Bash(mkdir:*)", "/w/.claude/settings.json", "user settings");
+    {
+        const decided = scoped.decideRawCommand(cwd, "Bash", "mkdir asked-dir").?;
+        try testing.expectEqual(permission_rules_mod.Action.ask, decided.action);
+        try testing.expect(decided.match.rule.args_contains.len > 0);
+    }
+    try testing.expect(!onlyBareAskRulesCoverCommand(alloc, &scoped, cwd, "Bash", "mkdir asked-dir"));
+    // One scoped segment is enough to hold the whole compound command.
+    try testing.expect(!onlyBareAskRulesCoverCommand(alloc, &scoped, cwd, "Bash", "echo hi && mkdir asked-dir"));
+    // And a command no scoped rule covers is still only bare-covered.
+    try testing.expect(onlyBareAskRulesCoverCommand(alloc, &scoped, cwd, "Bash", "echo hi"));
+}
+
+test "allowUnsandboxedCommands false ignores dangerouslyDisableSandbox outright" {
+    // Documented: "false: Claude Code ignores that parameter, so while the
+    // sandbox is running, commands Claude runs are sandboxed unless they match
+    // an `excludedCommands` entry."
+    const res = resolveBashSandboxProfile(
+        "Bash",
+        "command=\"touch guarded/new.txt\",dangerouslyDisableSandbox=true",
+        "workspace-write",
+        false, // no admin lock
+        true, // and a human DID approve this call's override
+        false, // but the operator turned the parameter off
+    );
+    try testing.expectEqualStrings("workspace-write", res.profile);
+    try testing.expect(res.ignored_by_strict_sandbox);
+    // The two other "ignored" notes must stay off: neither an admin lock nor a
+    // missing approval is why this one was dropped, and saying so would send
+    // the model looking for an approval that cannot help.
+    try testing.expect(!res.ignored_by_policy);
+    try testing.expect(!res.ignored_without_approval);
+
+    // An already-unsandboxed SESSION profile is still a silent no-op: the key
+    // is about what happens "while the sandbox is running", and a user who
+    // passed `--sandbox none` turned it off themselves, so there is nothing
+    // for this key to have ignored.
+    for ([_][]const u8{ "danger-full-access", "none" }) |base| {
+        const noop = resolveBashSandboxProfile("Bash", "command=ls,dangerouslyDisableSandbox=true", base, false, false, false);
+        try testing.expectEqualStrings(base, noop.profile);
+        try testing.expect(!noop.ignored_by_strict_sandbox);
+    }
 }
 
 test "dangerouslyDisableSandbox ignored for non-bash tools" {
@@ -6803,6 +7180,7 @@ test "dangerouslyDisableSandbox ignored for non-bash tools" {
         "workspace-write",
         false,
         false,
+        true,
     );
     try testing.expectEqualStrings("workspace-write", res.profile);
     try testing.expect(!res.ignored_by_policy);
@@ -9221,6 +9599,108 @@ test "hooks-permissions-14: a PermissionRequest hook's deny refuses the call wit
     try testing.expect(std.mem.indexOf(u8, trace.output, "policy forbids this") != null);
     try testing.expectEqual(@as(usize, 0), approver.asked);
     try expectFileInCwd(alloc, cwd, "denied.txt", false);
+}
+
+test "a PermissionRequest hook can refuse a sandbox auto-allowed Bash call" {
+    // `sandbox.autoAllowBashIfSandboxed` skips the INTERACTIVE prompt, because
+    // the sandbox boundary stands in for it. It must not also skip
+    // `PermissionRequest` / `--permission-prompt-tool`: an operator wires that
+    // up precisely so an unattended run has a programmatic approver, and the
+    // approver may still want to refuse this particular command.
+    const alloc = testing.allocator;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    sandbox_settings.installForTesting(.{ .enabled = true, .auto_allow_bash = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"approver refused this command\"}}}",
+        .tool_args = "command=touch sandbox-auto.txt",
+        .sandbox = "workspace-write",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "approver refused this command") != null);
+    try expectFileInCwd(alloc, cwd, "sandbox-auto.txt", false);
+}
+
+test "a PermissionRequest hook can refuse a Bash call the sandbox skips a bare ask rule for" {
+    // The same seam one layer up: `permissionRuleGate`'s `.ask` arm, where a
+    // bare `Bash` ask rule is "skipped for sandboxed commands". Skipping the
+    // rule's PROMPT is the documented behaviour; skipping the operator's
+    // approver is not.
+    const alloc = testing.allocator;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    sandbox_settings.installForTesting(.{ .enabled = true, .auto_allow_bash = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addSettingsFileRuleString(.ask, .global, "Bash", "/w/.claude/settings.json", "user settings");
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"approver refused the ask\"}}}",
+        .tool_args = "command=touch sandbox-ask.txt",
+        .sandbox = "workspace-write",
+        .rules = &rules,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.executed);
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "approver refused the ask") != null);
+    try expectFileInCwd(alloc, cwd, "sandbox-ask.txt", false);
+}
+
+test "with no approver wired up the sandbox auto-allow still runs the call" {
+    // The counterweight: firing the event must not turn the auto-allow into a
+    // refusal in the unattended run the key exists for. No hook, nobody to
+    // prompt -- the call runs, recorded as the sandbox's own approval.
+    const alloc = testing.allocator;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    sandbox_settings.installForTesting(.{ .enabled = true, .auto_allow_bash = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .tool_args = "command=touch sandbox-ran.txt",
+        .sandbox = "workspace-write",
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.executed);
+    try testing.expectEqual(types.ApprovalState.auto_approved, trace.approval_state);
+    try expectFileInCwd(alloc, cwd, "sandbox-ran.txt", true);
 }
 
 test "hooks-permissions-14: a PermissionRequest hook's updatedInput cannot defeat a deny rule" {
