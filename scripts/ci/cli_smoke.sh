@@ -1435,19 +1435,46 @@ check "--restricted: the advertised tool set is smaller than an ordinary run's" 
     locked=\$(tr ',' '\n' <'$tmp/restr_locked_model.json' | sed -n 's/.*\"tool_count\":\([0-9]*\).*/\1/p' | head -1)
     [ -n \"\$plain\" ] && [ -n \"\$locked\" ] && [ \"\$locked\" -lt \"\$plain\" ]"
 
+# The hostile tree has to still BE there between arms. Every assertion below
+# reads it, and a `cd` into a directory that has vanished makes the LOCKED arm
+# of each pair pass for the wrong reason: nothing ran, so nothing was planted
+# either, and a 7-failure cascade reports the collateral rather than the cause.
+# So each turn arm is followed by an integrity check that names the arm, lists
+# what is left and prints that arm's own output.
+restr_fixture_intact() {
+  local label="$1"
+  [ -d "$restr" ] && return 0
+  {
+    echo "cli_smoke: the --restricted fixture directory vanished during: $label"
+    echo "cli_smoke: $restr is gone. \$tmp now holds:"
+    ls -la "$tmp" 2>&1
+    echo "cli_smoke: that arm's own stdout/stderr:"
+    tail -40 "$tmp/restr_turn_$label.txt" 2>&1
+  } >&9
+  return 1
+}
+
+# One full turn in the hostile tree, through the mock provider. Output is kept
+# rather than discarded so `restr_fixture_intact` has something to show.
+restr_turn() {
+  local label="$1"; shift
+  ( cd "$restr" && run_timeout "$smoke_timeout" env HOME="$restr_home" \
+      XDG_CONFIG_HOME="$restr_home/.config" ZCODE_MOCK_RESPONSE="ok" \
+      "$BIN" "$@" --provider mock --model mock-agent --print "hi" \
+      >"$tmp/restr_turn_$label.txt" 2>&1 ) || true
+  check "the --restricted fixture survives the $label turn" \
+    restr_fixture_intact "$label"
+}
+
 # A real turn in the hostile tree, through the mock provider: the project
 # SessionStart hook is the one part of a settings file that EXECUTES, so the
 # sentinel is the assertion that matters most.
 rm -f "$restr_hook_sentinel"
-( cd "$restr" && run_timeout "$smoke_timeout" env HOME="$restr_home" \
-    XDG_CONFIG_HOME="$restr_home/.config" ZCODE_MOCK_RESPONSE="ok" \
-    "$BIN" --provider mock --model mock-agent --print "hi" >/dev/null 2>&1 ) || true
+restr_turn hook-plain
 check "restricted control: a project SessionStart hook runs without the flag" \
   test -e "$restr_hook_sentinel"
 rm -f "$restr_hook_sentinel"
-( cd "$restr" && run_timeout "$smoke_timeout" env HOME="$restr_home" \
-    XDG_CONFIG_HOME="$restr_home/.config" ZCODE_MOCK_RESPONSE="ok" \
-    "$BIN" --restricted --provider mock --model mock-agent --print "hi" >/dev/null 2>&1 ) || true
+restr_turn hook-locked --restricted
 check "--restricted: a project SessionStart hook does not run" \
   bash -c "! test -e '$restr_hook_sentinel'"
 
@@ -1455,15 +1482,11 @@ check "--restricted: a project SessionStart hook does not run" \
 # a non-interactive run auto-approves every `.mcp.json` server, so the flag had
 # to close the scoped-config switch itself.
 rm -f "$restr_mcp_sentinel"
-( cd "$restr" && run_timeout "$smoke_timeout" env HOME="$restr_home" \
-    XDG_CONFIG_HOME="$restr_home/.config" ZCODE_MOCK_RESPONSE="ok" \
-    "$BIN" --provider mock --model mock-agent --print "hi" >/dev/null 2>&1 ) || true
+restr_turn mcp-plain
 check "restricted control: a project .mcp.json server is spawned without the flag" \
   test -e "$restr_mcp_sentinel"
 rm -f "$restr_mcp_sentinel"
-( cd "$restr" && run_timeout "$smoke_timeout" env HOME="$restr_home" \
-    XDG_CONFIG_HOME="$restr_home/.config" ZCODE_MOCK_RESPONSE="ok" \
-    "$BIN" --restricted --provider mock --model mock-agent --print "hi" >/dev/null 2>&1 ) || true
+restr_turn mcp-locked --restricted
 check "--restricted: a project .mcp.json server is not spawned" \
   bash -c "! test -e '$restr_mcp_sentinel'"
 

@@ -84,7 +84,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 342 / 344 = 99%** (zcode 0.12.82, reference `claude` 2.1.333).
+**Current score: 342 / 344 = 99%** (zcode 0.12.83, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found

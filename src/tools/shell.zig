@@ -410,6 +410,28 @@ const ShellBackend = enum {
     linux_bwrap,
 };
 
+/// Whether a plan may create the sandbox's writable scratch directory.
+///
+/// `.scoped_temp_dir` is the ordinary case: the plan owns a fresh 0700
+/// directory, the sandbox grants write access to exactly that path,
+/// `buildSandboxedEnvMap` points the child's `TMPDIR` at it, and
+/// `ExecutionPlan.deinit` removes it once the command has finished.
+///
+/// `.none` is for the BACKGROUND path, which never executes its plan: it
+/// renders the argv into a command STRING, drops the plan -- and `deinit`
+/// deletes the scratch directory with it -- and spawns the string afterwards.
+/// A grant for a directory that no longer exists is not a smaller sandbox: on
+/// Linux `bwrap --bind <missing>` refuses to start, so EVERY backgrounded Bash
+/// command died before running a byte, while macOS's Seatbelt profile
+/// tolerated the dead `subpath` and ran the command -- one tool, two verdicts,
+/// decided by host OS. Nothing is lost by leaving it out, because the env map
+/// is what tells a child about `TMPDIR` and the env map does not travel into a
+/// command string either (see `buildBackgroundCommandStringWithSnapshot`): the
+/// scratch dir was writable and unreachable. The workspace bind, the read-only
+/// root and the unshared network are untouched, so the backgrounded command is
+/// confined exactly as the foreground one is.
+const ScratchPolicy = enum { scoped_temp_dir, none };
+
 const ExecutionPlan = struct {
     argv: []const []const u8,
     child_cwd: []u8,
@@ -528,7 +550,7 @@ pub fn runWithSnapshotAndEnv(
     // below is a separate threshold and is unaffected.
     const max_output_bytes = maxOutputLength(limits.max_chars);
 
-    var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, child_env);
+    var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, child_env, .scoped_temp_dir);
     defer plan.deinit(allocator);
 
     // reliability-06: the interrupt path, restored. This used to be a single
@@ -1204,7 +1226,13 @@ pub fn buildBackgroundCommandStringWithSnapshot(
     // reproducing an allowlist in string form means writing every value into
     // the task script on disk. That is pre-existing and tracked separately;
     // the scrub prefix below at least strips the credentials from it.
-    var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, .{});
+    //
+    // `.none` because this plan is rendered and then DROPPED: the `defer`
+    // below deletes everything the plan owns, including the sandbox scratch
+    // directory, long before `task.taskRun` spawns the string. Asking for the
+    // directory here produced a `--bind` for a path that no longer existed,
+    // which bwrap refuses to start on -- see `ScratchPolicy`.
+    var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, .{}, .none);
     defer plan.deinit(allocator);
 
     var cmd_buf = std_io.StringBuilder.init(allocator);
@@ -1367,6 +1395,7 @@ fn buildExecutionPlan(
     sandbox_profile: []const u8,
     snapshot_path: ?[]const u8,
     child_env: ChildEnv,
+    scratch: ScratchPolicy,
 ) !ExecutionPlan {
     // bash-shell-02: when a shell environment snapshot is available, prefix
     // the command with `. '<snapshot>';` so it runs with the user's captured
@@ -1399,8 +1428,8 @@ fn buildExecutionPlan(
 
     return switch (activeShellBackend()) {
         .direct => buildDirectPlan(allocator, cwd, exec_command, child_env),
-        .macos_seatbelt => buildMacosSeatbeltPlan(allocator, cwd, exec_command, sandbox_profile, child_env),
-        .linux_bwrap => buildLinuxBwrapPlan(allocator, cwd, exec_command, sandbox_profile, child_env),
+        .macos_seatbelt => buildMacosSeatbeltPlan(allocator, cwd, exec_command, sandbox_profile, child_env, scratch),
+        .linux_bwrap => buildLinuxBwrapPlan(allocator, cwd, exec_command, sandbox_profile, child_env, scratch),
     };
 }
 
@@ -1609,6 +1638,7 @@ fn buildMacosSeatbeltPlan(
     command: []const u8,
     sandbox_profile: []const u8,
     child_env: ChildEnv,
+    scratch: ScratchPolicy,
 ) !ExecutionPlan {
     const resolved_cwd = try resolvedWorkspacePath(allocator, cwd);
     errdefer allocator.free(resolved_cwd);
@@ -1626,7 +1656,7 @@ fn buildMacosSeatbeltPlan(
     // built for every enforced profile, read-only included: it is what strips
     // the provider keys, cloud credentials and CI tokens from the child, and
     // skipping it meant the child inherited the full parent environment.
-    if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
+    if (scratch == .scoped_temp_dir and !std.mem.eql(u8, sandbox_profile, "read-only")) {
         temp_dir = try createScopedTempDir(allocator);
     }
     env_map = try buildSandboxedEnvMap(allocator, temp_dir, sandboxHonoursScrubException(sandbox_profile));
@@ -1651,6 +1681,7 @@ fn buildLinuxBwrapPlan(
     command: []const u8,
     sandbox_profile: []const u8,
     child_env: ChildEnv,
+    scratch: ScratchPolicy,
 ) !ExecutionPlan {
     const resolved_cwd = try resolvedWorkspacePath(allocator, cwd);
     errdefer allocator.free(resolved_cwd);
@@ -1668,7 +1699,7 @@ fn buildLinuxBwrapPlan(
     // built for every enforced profile, read-only included: it is what strips
     // the provider keys, cloud credentials and CI tokens from the child, and
     // skipping it meant the child inherited the full parent environment.
-    if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
+    if (scratch == .scoped_temp_dir and !std.mem.eql(u8, sandbox_profile, "read-only")) {
         temp_dir = try createScopedTempDir(allocator);
     }
     env_map = try buildSandboxedEnvMap(allocator, temp_dir, sandboxHonoursScrubException(sandbox_profile));
@@ -3152,6 +3183,67 @@ test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the worksp
     }
 }
 
+test "a backgrounded sandboxed command grants no scratch dir the plan has already deleted" {
+    // The Linux-only half of the Bash outage that the mount-order fix did not
+    // reach. `buildBackgroundCommandString` RENDERS a plan into a command
+    // string and then drops it, and `ExecutionPlan.deinit` deletes the
+    // sandbox scratch directory the plan owns -- so the string named a
+    // writable path that no longer existed by the time `task.taskRun` spawned
+    // it. `bwrap --bind <missing>` refuses to start, so every `Bash` call with
+    // `run_in_background: true`, and every foreground command MOVED to the
+    // background at its timeout, died before running a byte; macOS's Seatbelt
+    // profile tolerated the dead `subpath` and ran, which is why this only
+    // ever showed up on the Ubuntu leg.
+    //
+    // Asserted on the string rather than the argv so it holds for both
+    // backends: neither the bwrap `--bind` nor the Seatbelt `subpath` may
+    // mention a `zcode-shell-` directory.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    for ([_][]const u8{ "workspace-write", "no-network", "read-only" }) |profile| {
+        const cmd = try buildBackgroundCommandString(testing.allocator, cwd, "echo hi", profile);
+        defer testing.allocator.free(cmd);
+        try testing.expect(std.mem.indexOf(u8, cmd, "zcode-shell-") == null);
+        // The confinement itself still travels into the string: this is the
+        // half a "just drop the sandbox for background commands" fix would
+        // lose, and it must keep failing if anyone tries that.
+        try testing.expect(std.mem.indexOf(u8, cmd, cwd) != null);
+    }
+}
+
+test "the scratch policy decides whether a plan owns a directory, and deinit removes it" {
+    // Both directions of `ScratchPolicy`, including the ownership contract the
+    // background path tripped over: a `.scoped_temp_dir` plan's directory
+    // exists while the plan is alive and is GONE once it is dropped, which is
+    // exactly why a rendered-then-dropped plan may not ask for one.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    {
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "echo hi", "workspace-write", null, .{}, .none);
+        defer plan.deinit(testing.allocator);
+        try testing.expect(plan.temp_dir == null);
+    }
+
+    var plan = try buildExecutionPlan(testing.allocator, cwd, "echo hi", "workspace-write", null, .{}, .scoped_temp_dir);
+    const owned = try testing.allocator.dupe(u8, plan.temp_dir orelse return error.MissingScratchDir);
+    defer testing.allocator.free(owned);
+    try std.Io.Dir.cwd().access(rt.io, owned, .{});
+    plan.deinit(testing.allocator);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, owned, .{}));
+}
+
 test "a sandbox that cannot start is reported as such, not as a command failure" {
     // Runs on every OS: the classifier is pure string work, and the hosts
     // where bwrap genuinely cannot start a namespace are exactly the hosts
@@ -3688,7 +3780,7 @@ test "an enforced-sandbox plan always carries an env map, read-only included" {
     defer testing.allocator.free(cwd);
 
     for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
-        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{});
+        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .scoped_temp_dir);
         defer plan.deinit(testing.allocator);
         // A null env_map means "inherit the parent environment wholesale",
         // which for an enforced profile hands the child every secret we hold.
@@ -3845,7 +3937,7 @@ test "CLAUDE_ENV_FILE is sourced before EACH command, not once per session" {
     // so each plan has to carry the source itself or the second command sees
     // nothing.
     for ([_][]const u8{ "first", "second" }) |_| {
-        var plan = try buildExecutionPlan(testing.allocator, dir, "echo hi", "none", null, .{});
+        var plan = try buildExecutionPlan(testing.allocator, dir, "echo hi", "none", null, .{}, .scoped_temp_dir);
         defer plan.deinit(testing.allocator);
         try testing.expect(std.mem.indexOf(u8, plan.argv[plan.argv.len - 1], env_file) != null);
     }
@@ -3893,7 +3985,7 @@ test "CLAUDE_CODE_SHELL_PREFIX wraps the sourced command line, not just the raw 
     _ = setenv("CLAUDE_CODE_SHELL_PREFIX", "/opt/audit/logger.sh", 1);
     defer _ = unsetenv("CLAUDE_CODE_SHELL_PREFIX");
 
-    var plan = try buildExecutionPlan(testing.allocator, ".", "echo hi", "none", "/tmp/snap.sh", .{});
+    var plan = try buildExecutionPlan(testing.allocator, ".", "echo hi", "none", "/tmp/snap.sh", .{}, .scoped_temp_dir);
     defer plan.deinit(testing.allocator);
 
     // The wrapper's job is `exec bash -c "$1"`, so anything outside `$1` never
@@ -3981,7 +4073,7 @@ test "the session id survives the sandbox allowlist without widening it" {
 
     var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", "workspace-write", .{
         .session_id = "sess-sandboxed",
-    });
+    }, .scoped_temp_dir);
     defer plan.deinit(testing.allocator);
 
     // The allowlist does NOT contain CLAUDE_CODE_SESSION_ID: it gets there by
@@ -4021,7 +4113,7 @@ test "CLAUDECODE=1 reaches a Bash child on every plan shape" {
     if (builtin.os.tag == .macos and sandbox_mod.hasShellSandboxBackend("workspace-write")) {
         try testing.expect(!sandboxEnvAllowed("CLAUDECODE"));
         for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
-            var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{});
+            var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .scoped_temp_dir);
             defer plan.deinit(testing.allocator);
             try testing.expectEqualStrings("1", plan.env_map.?.get("CLAUDECODE").?);
         }
@@ -4285,7 +4377,7 @@ test "a hardened sandbox profile's plan carries no credential even with the scru
     // assertion the old code could not make.
     for ([_][]const u8{ "read-only", "no-network" }) |profile| {
         if (!sandbox_mod.hasShellSandboxBackend(profile)) continue;
-        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{});
+        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .scoped_temp_dir);
         defer plan.deinit(testing.allocator);
         try testing.expect(plan.env_map.?.get("GITHUB_TOKEN") == null);
         try testing.expect(plan.env_map.?.get("PATH") != null);
@@ -4293,7 +4385,7 @@ test "a hardened sandbox profile's plan carries no credential even with the scru
 
     // The default profile does get it, which is the documented behaviour the
     // scenario exercises.
-    var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", "workspace-write", .{});
+    var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", "workspace-write", .{}, .scoped_temp_dir);
     defer plan.deinit(testing.allocator);
     try testing.expectEqualStrings("gh-bench", plan.env_map.?.get("GITHUB_TOKEN").?);
 }

@@ -338,9 +338,38 @@ documentation file.
 - bench/live/README.md: added the rule the round produced -- write a pair of
   "pass" cases when a guard would reject two workspaces no check can tell apart.
 
+#### Round 7 follow-up, found by the Ubuntu CI leg (0.12.83)
+
+The mount-order fix got `Bash` working on Linux -- the Ubuntu parity leg went
+from 68 failures to 5 -- and the three that remained were a second, independent
+Linux-only break on the same path.
+
+- fix(shell): a backgrounded `Bash` command no longer asks the sandbox for a
+  scratch directory that has already been deleted. The background path does not
+  execute its plan: it renders the argv into a command STRING, drops the plan --
+  and dropping it removes the scoped temp dir the plan owns -- and spawns the
+  string afterwards, so the sandbox was handed a writable path that no longer
+  existed. `bwrap --bind <missing>` refuses to start, so every
+  `run_in_background: true` call and every foreground command *moved* to the
+  background at its timeout died before running a byte, while macOS's Seatbelt
+  profile tolerated the dead `subpath` and ran the command: one tool, two
+  verdicts, decided by host OS. The grant is simply not made now, which takes
+  nothing away -- the env map is what points a child at `TMPDIR`, and the env
+  map does not travel into a command string either, so the directory was
+  writable and unreachable. The workspace bind, the read-only root and the
+  unshared network are untouched, so a backgrounded command is confined exactly
+  as a foreground one is. New `ScratchPolicy` names the two cases at the plan
+  seam; two regression tests pin it, one of which fails on the previous code.
+- test(ci): `scripts/ci/cli_smoke.sh`'s `--restricted` block now checks after
+  every full turn that the hostile fixture tree is still there. Without it, a
+  tree that disappears mid-block makes the LOCKED arm of each pair pass for the
+  wrong reason -- nothing ran, so nothing was planted either -- and the report
+  shows seven collateral failures instead of the one cause. The check names the
+  arm, lists what is left and prints that arm's own output.
+
 #### Release
 
-- build.zig.zon: version 0.12.81 -> 0.12.82.
+- build.zig.zon: version 0.12.81 -> 0.12.83.
 
 ### Parity benchmark, round 6 (0.12.81)
 
