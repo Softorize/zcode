@@ -27,6 +27,7 @@ const permission_rules = @import("permission_rules.zig");
 const session_hooks = @import("session_hooks.zig");
 const hook_events = @import("hook_events.zig");
 const plugin_hooks = @import("plugin_hooks.zig");
+const plugins = @import("plugins.zig");
 /// cli-flags-14: scoped so `-d, --debug hooks` (or `api,hooks`) can select
 /// hook-execution traces specifically -- see providers/common.zig's `log_api`
 /// for the matching `.api` half of the reference's own example filter.
@@ -1267,10 +1268,36 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
             for (cfg.defs) |def| {
                 // `path` lets a disk-source `once:true` hook self-remove from its
                 // settings.json after running. Session hooks (below) pass null.
-                if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
+                if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output, null)) |early| {
                     return early;
                 }
             }
+        }
+    }
+
+    // Each enabled plugin's `hooks/hooks.json`. The docs put it in the same
+    // shape as this very source -- "under a top-level `\"hooks\"` key, in the
+    // same shape as the `hooks` object in `settings.json`. That lets you copy
+    // an existing settings hook in unchanged" -- so it is dispatched through
+    // the same `hook_config.parse` + `processDef` pipeline rather than through
+    // `plugin_hooks` (the manifest `hooks` key's runner), which hands its
+    // child argv + env vars and no stdin. "Copy a settings hook in unchanged"
+    // means the JSON event payload on stdin, the shell form, the `matcher`/
+    // `if` grammar and the whole stdout contract, and that is one
+    // implementation: this one.
+    //
+    // Both sources load -- "Hooks in `hooks/hooks.json` and in the `hooks`
+    // manifest key both load" -- so this is additive and `plugin_hooks` is
+    // untouched.
+    //
+    // Gated on `gate.plugin_hooks_allowed`, not on `policy_scope_only`: see
+    // `hooks_snapshot.Gate` for why those two disagree, and the module header
+    // there for the documented sentence that names a flag-loaded plugin's
+    // `hooks/hooks.json` as one of the non-policy sources bare and safe mode
+    // switch off.
+    if (gate.plugin_hooks_allowed) {
+        if (try runPluginFileHooks(allocator, ctx, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
+            return early;
         }
     }
 
@@ -1293,13 +1320,210 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
     // blanket exemption.
     if (!policy_scope_only) {
         for (session_hooks.instance.all()) |def| {
-            if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output)) |early| {
+            if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output, null)) |early| {
                 return early;
             }
         }
     }
 
     return .{ .ran = ran, .blocked = false, .output = last_output };
+}
+
+/// Where a hook def came from, when that source is a plugin. Threaded down to
+/// the spawn so the child gets the two documented variables: "every hook
+/// process receives `CLAUDE_PLUGIN_ROOT` and `CLAUDE_PLUGIN_DATA` in its
+/// environment [...] so your script can read them from there". Both strings
+/// are borrowed for the duration of the dispatch.
+pub const PluginOrigin = struct {
+    root: []const u8,
+    data: []const u8,
+};
+
+/// A `HookDef` whose `${CLAUDE_PLUGIN_ROOT}` / `${CLAUDE_PLUGIN_DATA}`
+/// references have been substituted, plus the allocations that holds.
+const ExpandedDef = struct {
+    def: hook_config.HookDef,
+    owned: std.ArrayList([]u8) = .empty,
+    args: ?[][]const u8 = null,
+
+    fn deinit(self: *ExpandedDef, allocator: std.mem.Allocator) void {
+        for (self.owned.items) |s| allocator.free(s);
+        self.owned.deinit(allocator);
+        if (self.args) |a| allocator.free(a);
+    }
+};
+
+/// Substitute the plugin path variables in the one place the docs say they are
+/// substituted for a hook: its command. "`${CLAUDE_PLUGIN_ROOT}`: the plugin's
+/// install directory [...] substituted in skill, command, and agent content,
+/// in hook and monitor commands". Exporting the variables into the child env
+/// is not enough on its own -- the command STRING has to resolve before the
+/// shell is handed it, and in exec form (`args`) no shell ever sees it.
+///
+/// `$CLAUDE_PLUGIN_ROOT` (brace-less) is substituted too: in shell form the
+/// shell would expand it from the env anyway, so leaving it alone would make
+/// the two forms disagree for an exec-form hook.
+///
+/// Returns the def unchanged (with nothing owned) when no reference is
+/// present, which is the common case.
+fn expandPluginVars(
+    allocator: std.mem.Allocator,
+    def_in: hook_config.HookDef,
+    origin: PluginOrigin,
+) !ExpandedDef {
+    var out: ExpandedDef = .{ .def = def_in };
+    errdefer out.deinit(allocator);
+
+    if (try expandPluginVarsIn(allocator, def_in.body, origin)) |body| {
+        try out.owned.append(allocator, body);
+        out.def.body = body;
+    }
+
+    if (def_in.args.len > 0) {
+        var changed = false;
+        const args = try allocator.alloc([]const u8, def_in.args.len);
+        out.args = args;
+        for (def_in.args, 0..) |arg, i| {
+            if (try expandPluginVarsIn(allocator, arg, origin)) |expanded| {
+                try out.owned.append(allocator, expanded);
+                args[i] = expanded;
+                changed = true;
+            } else {
+                args[i] = arg;
+            }
+        }
+        if (changed) {
+            out.def.args = args;
+        } else {
+            allocator.free(args);
+            out.args = null;
+        }
+    }
+
+    return out;
+}
+
+/// `input` with both plugin path variables substituted, or null when neither
+/// appears (so the caller can keep borrowing the original).
+fn expandPluginVarsIn(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    origin: PluginOrigin,
+) !?[]u8 {
+    const vars = [_]struct { name: []const u8, value: []const u8 }{
+        .{ .name = "CLAUDE_PLUGIN_ROOT", .value = origin.root },
+        .{ .name = "CLAUDE_PLUGIN_DATA", .value = origin.data },
+    };
+
+    var present = false;
+    for (vars) |v| {
+        if (std.mem.indexOf(u8, input, v.name) != null) {
+            present = true;
+            break;
+        }
+    }
+    if (!present) return null;
+
+    var buf = std_io.StringBuilder.init(allocator);
+    errdefer buf.deinit();
+
+    var cursor: usize = 0;
+    outer: while (cursor < input.len) {
+        if (input[cursor] == '$') {
+            // `${NAME}` first, then the brace-less `$NAME`.
+            for (vars) |v| {
+                const braced_len = v.name.len + 3; // "${" + name + "}"
+                if (cursor + braced_len <= input.len and
+                    input[cursor + 1] == '{' and
+                    std.mem.eql(u8, input[cursor + 2 ..][0..v.name.len], v.name) and
+                    input[cursor + braced_len - 1] == '}')
+                {
+                    try buf.appendSlice(v.value);
+                    cursor += braced_len;
+                    continue :outer;
+                }
+                if (cursor + 1 + v.name.len <= input.len and
+                    std.mem.eql(u8, input[cursor + 1 ..][0..v.name.len], v.name) and
+                    // Not a longer identifier that merely starts with the name
+                    // (`$CLAUDE_PLUGIN_ROOT_EXTRA` is a different variable).
+                    !isIdentByte(if (cursor + 1 + v.name.len < input.len) input[cursor + 1 + v.name.len] else 0))
+                {
+                    try buf.appendSlice(v.value);
+                    cursor += 1 + v.name.len;
+                    continue :outer;
+                }
+            }
+        }
+        try buf.appendSlice(input[cursor .. cursor + 1]);
+        cursor += 1;
+    }
+
+    return try buf.toOwnedSlice();
+}
+
+fn isIdentByte(c: u8) bool {
+    return c == '_' or std.ascii.isAlphanumeric(c);
+}
+
+/// Dispatch every enabled plugin's `hooks/hooks.json` for the live event.
+///
+/// Trust: an untrusted workspace plugin is already `enabled == false` by the
+/// time `plugins.list` returns it (`appendPluginsFromRoot` passes the
+/// workspace trust status as the plugin's `trust_default`), so the
+/// `!plugin.enabled` skip below is the same gate `security.isHookTrusted`
+/// applies to a project-scope `settings.json` -- the plugin, rather than the
+/// one file, is the trust unit, which is how every other plugin component is
+/// already gated.
+///
+/// `path` is null, so a `once: true` entry does not self-remove: the rewrite
+/// matches a def by its literal command string and this source's commands have
+/// been expanded, so an exact-match removal could not find the entry it meant.
+/// Same contract as session-registered hooks.
+///
+/// A missing or malformed `hooks/hooks.json` is skipped, never fatal: a broken
+/// plugin must not take the event down.
+fn runPluginFileHooks(
+    allocator: std.mem.Allocator,
+    ctx: HookContext,
+    zcode_home: []const u8,
+    dedup: *std.StringHashMap(void),
+    ran: *bool,
+    last_output: *[]u8,
+) !?HookRunResult {
+    const plugin_list = plugins.list(allocator, ctx.cwd) catch return null;
+    defer plugins.freeList(allocator, plugin_list);
+
+    for (plugin_list) |plugin| {
+        if (!plugin.enabled) continue;
+
+        const hooks_path = std.fs.path.join(allocator, &.{ plugin.root_path, "hooks", "hooks.json" }) catch continue;
+        defer allocator.free(hooks_path);
+        const data = std.Io.Dir.cwd().readFileAlloc(rt.io, hooks_path, allocator, .limited(256 * 1024)) catch continue;
+        defer allocator.free(data);
+
+        var cfg = hook_config.parse(allocator, data) catch continue;
+        defer cfg.deinit();
+        if (cfg.defs.len == 0) continue;
+
+        // `${CLAUDE_PLUGIN_DATA}` "resolves to `~/.claude/plugins/data/<id>/`"
+        // for a marketplace install; zcode has no such cache layout, so it
+        // keeps the per-root `data/` directory `plugins.runSingle` and
+        // `plugin_hooks.runSingle` already export, so all three spawn paths
+        // agree on what the variable means.
+        const plugin_data = std.fs.path.join(allocator, &.{ plugin.root_path, "data" }) catch continue;
+        defer allocator.free(plugin_data);
+        const origin: PluginOrigin = .{ .root = plugin.root_path, .data = plugin_data };
+
+        for (cfg.defs) |def| {
+            var expanded = expandPluginVars(allocator, def, origin) catch continue;
+            defer expanded.deinit(allocator);
+            if (try processDef(allocator, ctx, expanded.def, null, zcode_home, dedup, ran, last_output, origin)) |early| {
+                return early;
+            }
+        }
+    }
+
+    return null;
 }
 
 /// hooks-permissions-06: `hook_exec_mcp_tool.Invoker` adapter onto the real,
@@ -1343,6 +1567,10 @@ fn mcpToolInvoker(
 ///
 /// `path` is the source settings.json path for disk-source hooks (used by
 /// `once`-removal) or null for session-registered hooks (no file to rewrite).
+///
+/// `plugin_origin` is non-null only for a def that came from a plugin's
+/// `hooks/hooks.json`; it carries the two plugin path variables down to the
+/// subprocess env. Null for every settings/session def.
 fn processDef(
     allocator: std.mem.Allocator,
     ctx: HookContext,
@@ -1352,6 +1580,7 @@ fn processDef(
     dedup: *std.StringHashMap(void),
     ran: *bool,
     last_output: *[]u8,
+    plugin_origin: ?PluginOrigin,
 ) !?HookRunResult {
     const engine_event = ctx.event;
     const tool_event = isToolEvent(engine_event);
@@ -1576,7 +1805,7 @@ fn processDef(
     // async_hook_registry.checkResponses. A spawn failure degrades to
     // "skip this hook" rather than crashing the turn.
     if (def.is_async or def.async_rewake) {
-        spawnAsyncCommand(allocator, def, ctx.cwd, zcode_home, payload, engine_event) catch {};
+        spawnAsyncCommand(allocator, def, ctx.cwd, zcode_home, payload, engine_event, plugin_origin) catch {};
         return null;
     }
 
@@ -1617,7 +1846,7 @@ fn processDef(
         }
         break :blk def.body;
     };
-    const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms) catch
+    const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms, plugin_origin) catch
         return failureResult(allocator, ctx, def, last_output, "could not start");
     defer allocator.free(run_res.stdout);
     defer allocator.free(run_res.stderr);
@@ -2046,7 +2275,7 @@ fn writeInlineScriptTempFile(allocator: std.mem.Allocator, home: []const u8, scr
 /// expiry `std.process.run` reaps the child internally (CLAUDE.md: do NOT
 /// `wait()` after a kill) and returns `error.Timeout`, which we surface as a
 /// `timed_out` result (a non-blocking outcome, not a block).
-fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: []const []const u8, direct: bool, cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent, timeout_ms: u64) !CommandResult {
+fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: []const []const u8, direct: bool, cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent, timeout_ms: u64, plugin_origin: ?PluginOrigin) !CommandResult {
     const nonce = clock.nowNanos();
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}/.hook-input-{x}.json", .{ home, nonce });
     defer allocator.free(tmp_path);
@@ -2091,6 +2320,17 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
     const project_dir = resolveProjectDir(allocator, cwd) catch try allocator.dupe(u8, cwd);
     defer allocator.free(project_dir);
     try env_map.put("CLAUDE_PROJECT_DIR", project_dir);
+
+    // "Environment: every hook process receives `CLAUDE_PLUGIN_ROOT` and
+    // `CLAUDE_PLUGIN_DATA` in its environment [...] so your script can read
+    // them from there." Only a plugin-sourced hook has a plugin root, so a
+    // settings/session hook sets neither rather than inheriting a stale one.
+    // (`CLAUDE_PLUGIN_OPTION_<KEY>` has no source: zcode's PluginSpec carries
+    // no `userConfig` values -- same omission as `plugins.runSingle`.)
+    if (plugin_origin) |origin| {
+        try env_map.put("CLAUDE_PLUGIN_ROOT", origin.root);
+        try env_map.put("CLAUDE_PLUGIN_DATA", origin.data);
+    }
 
     // CLAUDE_ENV_FILE export-injection (same contract as runSingle): hook
     // may write `KEY=value` exports; merge them into the session env after.
@@ -2163,7 +2403,7 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
 /// The registry owns the temp file and unlinks it when the entry is drained:
 /// the child may still be reading it long after this function returns, so it
 /// cannot be deleted here.
-fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent) !void {
+fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent, plugin_origin: ?PluginOrigin) !void {
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();
     try env_map.put("ZCODE_HOOK_EVENT", eventName(event));
@@ -2174,6 +2414,14 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
     const project_dir = resolveProjectDir(allocator, cwd) catch try allocator.dupe(u8, cwd);
     defer allocator.free(project_dir);
     try env_map.put("CLAUDE_PROJECT_DIR", project_dir);
+
+    // A backgrounded plugin hook is a plugin hook too: the documented
+    // CLAUDE_PLUGIN_ROOT/DATA pair does not get to depend on whether the hook
+    // happens to run on the fire-and-forget path.
+    if (plugin_origin) |origin| {
+        try env_map.put("CLAUDE_PLUGIN_ROOT", origin.root);
+        try env_map.put("CLAUDE_PLUGIN_DATA", origin.data);
+    }
 
     // Same temp-file shape as the sync path: hex-only basename so no shell
     // quoting of the name is needed, 0600 because the payload carries tool
@@ -5366,4 +5614,350 @@ test "flattenUpdatedInput passes a non-object through unchanged" {
     defer alloc.free(same);
     try testing.expectEqualStrings("not json at all", same);
     try testing.expect((try flattenUpdatedInput(alloc, null)) == null);
+}
+
+// ── bench-r8: a plugin's `hooks/hooks.json` ────────────────────────────────
+
+/// Write an enabled user-scope plugin under `{HOME}/.zcode/plugins/<dir>` with
+/// the documented `hooks/hooks.json` layout plus an executable
+/// `scripts/note.sh`. The manifest name is passed separately from the
+/// directory name so nothing can accidentally key on the folder.
+fn writeUserPluginHooksFile(
+    tmp: *std.testing.TmpDir,
+    dir: []const u8,
+    manifest_name: []const u8,
+    hooks_json: []const u8,
+    script: []const u8,
+) !void {
+    const alloc = testing.allocator;
+
+    const plugin_dir = try std.fmt.allocPrint(alloc, ".zcode/plugins/{s}", .{dir});
+    defer alloc.free(plugin_dir);
+
+    const manifest_path = try std.fmt.allocPrint(alloc, "{s}/plugin.json", .{plugin_dir});
+    defer alloc.free(manifest_path);
+    const manifest = try std.fmt.allocPrint(alloc, "{{\"name\":\"{s}\",\"version\":\"0.0.1\"}}", .{manifest_name});
+    defer alloc.free(manifest);
+    try writeFileMakingDirs(tmp.dir, manifest_path, manifest);
+
+    const hooks_path = try std.fmt.allocPrint(alloc, "{s}/hooks/hooks.json", .{plugin_dir});
+    defer alloc.free(hooks_path);
+    try writeFileMakingDirs(tmp.dir, hooks_path, hooks_json);
+
+    const script_path = try std.fmt.allocPrint(alloc, "{s}/scripts/note.sh", .{plugin_dir});
+    defer alloc.free(script_path);
+    if (std.fs.path.dirname(script_path)) |parent| tmp.dir.createDirPath(rt.io, parent) catch {};
+    const f = try tmp.dir.createFile(rt.io, script_path, .{
+        .truncate = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o755),
+    });
+    defer f.close(rt.io);
+    try f.writeStreamingAll(rt.io, script);
+}
+
+/// The documented `hooks/hooks.json` body, verbatim in shape: a top-level
+/// `"hooks"` key, a `PreToolUse` matcher on `Write`, and the command path in
+/// double quotes around `${CLAUDE_PLUGIN_ROOT}`.
+const bench_r8_plugin_hooks_json =
+    \\{
+    \\  "hooks": {
+    \\    "PreToolUse": [
+    \\      {
+    \\        "matcher": "Write",
+    \\        "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/note.sh\""}]
+    \\      }
+    \\    ]
+    \\  }
+    \\}
+;
+
+/// Writes the hook's stdin payload and the two plugin path variables into the
+/// hook's cwd (which is the session cwd), so the test can assert on both.
+const bench_r8_plugin_hook_script =
+    "#!/bin/sh\n" ++
+    "cat > ./plugin-hook-stdin.json\n" ++
+    "printf 'root=%s\\ndata=%s\\n' \"$CLAUDE_PLUGIN_ROOT\" \"$CLAUDE_PLUGIN_DATA\" > ./plugin-hook-env.txt\n" ++
+    "exit 0\n";
+
+test "bench-r8: a plugin's hooks/hooks.json hook fires with the documented payload and CLAUDE_PLUGIN_ROOT" {
+    // Public docs, "Add components to a plugin" -> Hooks: "Save the plugin's
+    // hooks in `hooks/hooks.json` at the plugin root, under a top-level
+    // `"hooks"` key, in the same shape as the `hooks` object in
+    // `settings.json`. That lets you copy an existing settings hook in
+    // unchanged." -- so the hook must get the same JSON event payload on
+    // stdin that a settings hook gets, which is what makes this a
+    // settings-engine source and not a `plugin_hooks` matcher.
+    //
+    // Plus, from the same page: "Environment: every hook process receives
+    // `CLAUDE_PLUGIN_ROOT` and `CLAUDE_PLUGIN_DATA` in its environment", and
+    // "Quoting: when `command` has no `args`, it runs through a shell, so wrap
+    // the `${CLAUDE_PLUGIN_ROOT}` path in double quotes [...] to keep the
+    // expanded path one shell word."
+    //
+    // Pins the parity-bench scenario
+    // `skills-commands-agents/plugin-dir-hook-fires-with-the-plugin-root`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try writeUserPluginHooksFile(
+        &tmp,
+        "plug",
+        "benchhooks",
+        bench_r8_plugin_hooks_json,
+        bench_r8_plugin_hook_script,
+    );
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    var result = try run(alloc, .{
+        .event = .pre_tool_use,
+        .cwd = cwd,
+        .tool_name = "Write",
+        .tool_args = "{\"file_path\":\"notes.txt\"}",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    // Exit 0 from a PreToolUse hook is not a block.
+    try testing.expect(!result.blocked);
+
+    // The hook ran through a shell (the quoted `${...}` path resolved) and got
+    // the documented JSON payload on stdin.
+    const stdin_json = try tmp.dir.readFileAlloc(rt.io, "proj/plugin-hook-stdin.json", alloc, .limited(64 * 1024));
+    defer alloc.free(stdin_json);
+    try testing.expect(std.mem.indexOf(u8, stdin_json, "\"hook_event_name\"") != null);
+    try testing.expect(std.mem.indexOf(u8, stdin_json, "PreToolUse") != null);
+    try testing.expect(std.mem.indexOf(u8, stdin_json, "notes.txt") != null);
+
+    // CLAUDE_PLUGIN_ROOT points at THIS plugin's directory, not the project.
+    const env_txt = try tmp.dir.readFileAlloc(rt.io, "proj/plugin-hook-env.txt", alloc, .limited(16 * 1024));
+    defer alloc.free(env_txt);
+    try testing.expect(std.mem.indexOf(u8, env_txt, ".zcode/plugins/plug") != null);
+    try testing.expect(std.mem.indexOf(u8, env_txt, "data=") != null);
+    // It must NOT have been pointed at the workspace.
+    const cwd_line = try std.fmt.allocPrint(alloc, "root={s}\n", .{cwd});
+    defer alloc.free(cwd_line);
+    try testing.expect(std.mem.indexOf(u8, env_txt, cwd_line) == null);
+}
+
+test "bench-r8: a plugin's hooks/hooks.json hook does not match a different tool" {
+    // The `matcher` is honoured for this source like any other: a `Write`
+    // matcher must not fire on a `Read`, or "To limit when a hook runs, narrow
+    // its `matcher`" would be an empty promise for plugin hooks.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try writeUserPluginHooksFile(
+        &tmp,
+        "plug",
+        "benchhooks",
+        bench_r8_plugin_hooks_json,
+        bench_r8_plugin_hook_script,
+    );
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(!result.ran);
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(rt.io, "proj/plugin-hook-stdin.json", .{}),
+    );
+}
+
+test "bench-r8: a plugin's hooks/hooks.json hook can block with exit 2" {
+    // "in the same shape as the `hooks` object in `settings.json`" includes
+    // the exit-code contract, so a PreToolUse plugin-file hook exiting 2 has
+    // to stop the tool call -- otherwise "blocking edits to protected files"
+    // could not be shipped as a plugin, which the docs recommend doing.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try writeUserPluginHooksFile(
+        &tmp,
+        "plug",
+        "blockplug",
+        bench_r8_plugin_hooks_json,
+        "#!/bin/sh\necho PLUGIN-FILE-DENY >&2\nexit 2\n",
+    );
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(result.blocked);
+    try testing.expect(std.mem.indexOf(u8, result.output, "PLUGIN-FILE-DENY") != null);
+}
+
+test "bench-r8: a disabled plugin's hooks/hooks.json does not run" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try writeUserPluginHooksFile(
+        &tmp,
+        "plug",
+        "offhooks",
+        bench_r8_plugin_hooks_json,
+        bench_r8_plugin_hook_script,
+    );
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Control: enabled by default it fires.
+    {
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write", .tool_args = "x" });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+        try tmp.dir.deleteFile(rt.io, "proj/plugin-hook-stdin.json");
+    }
+
+    try @import("plugin_settings.zig").setEnabled(alloc, cwd, .user, "offhooks@local", false);
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(!result.ran);
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(rt.io, "proj/plugin-hook-stdin.json", .{}),
+    );
+}
+
+test "bench-r8: --bare and --safe-mode leave a plugin's hooks/hooks.json unrun" {
+    // "Hooks still don't run in bare mode when you pass them with
+    // --settings, or in the hooks/hooks.json [...] of a plugin you load with a
+    // flag." Both flags degrade the run to policy scope only and clear
+    // `plugin_hooks_allowed` (see `hooks_snapshot.computeGate`), and this new
+    // source is behind that same flag -- so the gate the module header
+    // documents is actually enforced on the file it names.
+    const alloc = testing.allocator;
+
+    for ([_][]const u8{ "ZCODE_SIMPLE", "ZCODE_SAFE_MODE" }) |flag| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+        defer alloc.free(root);
+        var home_ov = try HomeOverride.install(alloc, root);
+        defer home_ov.deinit();
+
+        try writeUserPluginHooksFile(
+            &tmp,
+            "plug",
+            "flagplug",
+            bench_r8_plugin_hooks_json,
+            bench_r8_plugin_hook_script,
+        );
+
+        try tmp.dir.createDirPath(rt.io, "proj");
+        const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+        defer alloc.free(cwd);
+
+        // Control: with the flag unset the hook fires, so the assertion below
+        // is discriminating.
+        {
+            env_mod.clearOverrides();
+            hooks_snapshot.resetForTest();
+            var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write", .tool_args = "x" });
+            defer result.deinit(alloc);
+            try testing.expect(result.ran);
+            try tmp.dir.deleteFile(rt.io, "proj/plugin-hook-stdin.json");
+        }
+
+        env_mod.clearOverrides();
+        defer env_mod.clearOverrides();
+        try env_mod.setOverride(flag, "1");
+        hooks_snapshot.resetForTest();
+        defer hooks_snapshot.resetForTest();
+
+        var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write", .tool_args = "x" });
+        defer result.deinit(alloc);
+        try testing.expect(!result.ran);
+        try testing.expect(!result.blocked);
+        try testing.expectError(
+            error.FileNotFound,
+            tmp.dir.statFile(rt.io, "proj/plugin-hook-stdin.json", .{}),
+        );
+    }
+}
+
+test "bench-r8: expandPluginVarsIn substitutes both spellings and leaves everything else alone" {
+    const alloc = testing.allocator;
+    const origin: PluginOrigin = .{ .root = "/p/root", .data = "/p/root/data" };
+
+    // Nothing to do -> null, so the caller keeps borrowing the original.
+    try testing.expect(try expandPluginVarsIn(alloc, "./scripts/note.sh", origin) == null);
+
+    // The documented quoted-brace form.
+    {
+        const out = (try expandPluginVarsIn(alloc, "\"${CLAUDE_PLUGIN_ROOT}/scripts/note.sh\"", origin)).?;
+        defer alloc.free(out);
+        try testing.expectEqualStrings("\"/p/root/scripts/note.sh\"", out);
+    }
+
+    // Brace-less, and both variables in one command.
+    {
+        const out = (try expandPluginVarsIn(alloc, "cp $CLAUDE_PLUGIN_ROOT/x ${CLAUDE_PLUGIN_DATA}/x", origin)).?;
+        defer alloc.free(out);
+        try testing.expectEqualStrings("cp /p/root/x /p/root/data/x", out);
+    }
+
+    // A longer identifier that merely starts with the name is a DIFFERENT
+    // variable and must be left for the shell.
+    {
+        const out = (try expandPluginVarsIn(alloc, "$CLAUDE_PLUGIN_ROOT_EXTRA:${CLAUDE_PLUGIN_ROOT}", origin)).?;
+        defer alloc.free(out);
+        try testing.expectEqualStrings("$CLAUDE_PLUGIN_ROOT_EXTRA:/p/root", out);
+    }
+
+    // An unterminated brace form is not a reference; pass it through.
+    {
+        const out = (try expandPluginVarsIn(alloc, "${CLAUDE_PLUGIN_ROOT/x", origin)).?;
+        defer alloc.free(out);
+        try testing.expectEqualStrings("${CLAUDE_PLUGIN_ROOT/x", out);
+    }
 }

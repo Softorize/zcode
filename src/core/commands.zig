@@ -155,8 +155,21 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]CommandSpec {
     // (`core/command_shell_refs.zig`), so `<cwd>/.claude/commands/*.md` in an
     // evaluated checkout is executable content the lockdown must not load.
     // See `core/restricted_mode.zig`.
+    //
+    // `appendPluginCommands` is the one thing that still runs under both
+    // flags, and it is not a carve-out here: `plugins.list()` has its own
+    // bare/restricted gate, which drops the three *installed* roots and keeps
+    // only the `--plugin-dir`/`--plugin-url` ones, because the docs name a
+    // flag as the way to load a plugin in bare mode. Returning before this
+    // call would make that promise empty -- a `--bare --plugin-dir foo` run
+    // would load a plugin whose commands were dropped. Identical shape to
+    // `skills.listWithTouched`'s `appendPluginSkills` gate.
     if (bare_mode.skipsDiscovery() or
-        restricted_mode.skipsWorkspaceExtensions()) return out.toOwnedSlice();
+        restricted_mode.skipsWorkspaceExtensions())
+    {
+        appendPluginCommands(allocator, &out, cwd) catch {};
+        return out.toOwnedSlice();
+    }
 
     if (userCommandsRoot(allocator)) |root| {
         defer allocator.free(root);
@@ -183,7 +196,60 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]CommandSpec {
         try appendCommandsFromRoot(allocator, &out, claude_user_root, .user);
     } else |_| {}
 
+    // Plugin commands: each enabled plugin may ship a `commands/` dir under
+    // its root. Appended last, so a same-named project/user command still
+    // wins `findByName`'s first-match scan -- though a collision is unlikely,
+    // because every plugin command carries its plugin's name as a prefix.
+    appendPluginCommands(allocator, &out, cwd) catch {};
+
     return out.toOwnedSlice();
+}
+
+/// Public docs, "Add components to a plugin" -> Commands: "Save a command at
+/// `commands/<file>.md` and it becomes `/<plugin>:<file>`. A subdirectory adds
+/// a segment, so `commands/db/migrate.md` is `/my-plugin:db:migrate`."
+///
+/// So a plugin's `commands/` directory is the SAME namespaced walk the two
+/// project/user roots above already get, started one segment in: the plugin's
+/// manifest name is the initial prefix, and `appendCommandsFromDir` extends it
+/// per subdirectory exactly as it does for `.claude/commands/db/migrate.md`.
+/// That is why this reuses the walk rather than adding a second one -- the
+/// frontmatter parse, the `:`-joined naming, the depth cap and the
+/// oversize-file skip are all one implementation.
+///
+/// The name comes from the manifest, not the directory basename, matching
+/// `skills.appendPluginSkills` (a plugin in a folder called `plug` whose
+/// manifest says `benchcmds` contributes `/benchcmds:...`).
+///
+/// Scope is mapped straight through from the plugin's own scope rather than
+/// flattened to `.user`, because `renderSpec` derives the
+/// `command_shell_refs.Origin` from it: a plugin discovered under
+/// `<cwd>/.zcode/plugins` ships inside the repository, so a `!`-prefixed shell
+/// preamble in one of its command bodies must still pass the workspace trust
+/// gate. Flattening would have handed repo-supplied content the
+/// `.user_installed` origin, which skips that gate.
+///
+/// A disabled plugin contributes nothing. Per-plugin failures are swallowed so
+/// one unreadable plugin root cannot empty the whole command listing.
+fn appendPluginCommands(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed(CommandSpec),
+    cwd: []const u8,
+) !void {
+    const plugins_mod = @import("plugins.zig");
+    const plugin_list = try plugins_mod.list(allocator, cwd);
+    defer plugins_mod.freeList(allocator, plugin_list);
+
+    for (plugin_list) |plugin| {
+        if (!plugin.enabled) continue;
+        const commands_dir = std.fs.path.join(allocator, &.{ plugin.root_path, "commands" }) catch continue;
+        defer allocator.free(commands_dir);
+        const scope: CommandScope = switch (plugin.scope) {
+            .user => .user,
+            .workspace => .workspace,
+        };
+        appendCommandsFromDir(allocator, out, commands_dir, plugin.name, scope, 0) catch continue;
+    }
 }
 
 pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
@@ -1017,4 +1083,155 @@ test "renderRun resolves a namespaced command" {
     defer allocator.free(rendered);
 
     try testing.expect(std.mem.indexOf(u8, rendered, "Build target: prod") != null);
+}
+
+// ── bench-r8: a plugin's `commands/` directory ─────────────────────────────
+
+/// Write an enabled user-scope plugin into `{HOME}/.zcode/plugins/<dir>` whose
+/// manifest declares `manifest_name`, carrying one command file at
+/// `commands/<rel_path>`. The directory name and the manifest name are passed
+/// separately on purpose: the command namespace must come from the manifest.
+fn writeUserPluginCommand(
+    tmp: *std.testing.TmpDir,
+    dir: []const u8,
+    manifest_name: []const u8,
+    rel_path: []const u8,
+    body: []const u8,
+) !void {
+    const alloc = testing.allocator;
+
+    const plugin_dir = try std.fmt.allocPrint(alloc, ".zcode/plugins/{s}", .{dir});
+    defer alloc.free(plugin_dir);
+    try tmp.dir.createDirPath(rt.io, plugin_dir);
+
+    const manifest_path = try std.fmt.allocPrint(alloc, "{s}/plugin.json", .{plugin_dir});
+    defer alloc.free(manifest_path);
+    const manifest = try std.fmt.allocPrint(
+        alloc,
+        "{{\"name\":\"{s}\",\"version\":\"0.0.1\"}}",
+        .{manifest_name},
+    );
+    defer alloc.free(manifest);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = manifest_path, .data = manifest });
+
+    const command_path = try std.fmt.allocPrint(alloc, "{s}/commands/{s}", .{ plugin_dir, rel_path });
+    defer alloc.free(command_path);
+    if (std.fs.path.dirname(command_path)) |parent| try tmp.dir.createDirPath(rt.io, parent);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = command_path, .data = body });
+}
+
+test "bench-r8: a plugin's commands/db/migrate.md loads as /<plugin>:db:migrate with its body" {
+    // Public docs, "Add components to a plugin" -> Commands: "Save a command
+    // at `commands/<file>.md` and it becomes `/<plugin>:<file>`. A
+    // subdirectory adds a segment, so `commands/db/migrate.md` is
+    // `/my-plugin:db:migrate`."
+    //
+    // Both rules are under test at once, and the plugin directory is named
+    // `plug` while the manifest says `benchcmds`, so a loader that guessed the
+    // namespace from the path would fail. Pins the parity-bench scenario
+    // `skills-commands-agents/plugin-dir-command-namespaced`, whose assertion
+    // is that the command BODY reaches the request -- which is why this test
+    // checks `renderRun`'s output and not merely that a name was listed.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    try writeUserPluginCommand(
+        &tmp,
+        "plug",
+        "benchcmds",
+        "db/migrate.md",
+        "---\ndescription: Describe the bench migration\n---\n\nPLUGIN-COMMAND-BODY is the migration brief.\n",
+    );
+
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(home);
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    // cwd is a separate subdir so nothing here can come from a project root.
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const listed = try list(allocator, cwd);
+    defer freeList(allocator, listed);
+
+    const spec = findInList(listed, "benchcmds:db:migrate") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Describe the bench migration", spec.description);
+
+    // The folder name must NOT be the namespace.
+    try testing.expect(findInList(listed, "plug:db:migrate") == null);
+    // Nor may the plugin prefix be dropped: a bare `db:migrate` would shadow a
+    // project command of that name.
+    try testing.expect(findInList(listed, "db:migrate") == null);
+
+    // The body is what has to reach the request.
+    const rendered = try renderRun(allocator, cwd, "benchcmds:db:migrate", "");
+    defer allocator.free(rendered);
+    try testing.expect(std.mem.indexOf(u8, rendered, "PLUGIN-COMMAND-BODY is the migration brief.") != null);
+}
+
+test "bench-r8: a flat plugin command file is /<plugin>:<file>" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    try writeUserPluginCommand(&tmp, "plug", "flatplug", "about.md", "Summarize the repository.\n");
+
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(home);
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const listed = try list(allocator, cwd);
+    defer freeList(allocator, listed);
+    try testing.expect(findInList(listed, "flatplug:about") != null);
+}
+
+test "bench-r8: a disabled plugin contributes no commands" {
+    // The same gate every other plugin component honours. `enabledPlugins`
+    // set false at user scope must empty the plugin's `commands/` scan too,
+    // or disabling a plugin would leave its slash commands invocable.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    try writeUserPluginCommand(&tmp, "plug", "offplug", "about.md", "Summarize the repository.\n");
+
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(home);
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    // Control: enabled by default, the command is there -- so the assertion
+    // below cannot pass for the wrong reason.
+    {
+        const before = try list(allocator, cwd);
+        defer freeList(allocator, before);
+        try testing.expect(findInList(before, "offplug:about") != null);
+    }
+
+    try @import("plugin_settings.zig").setEnabled(allocator, cwd, .user, "offplug@local", false);
+
+    const after = try list(allocator, cwd);
+    defer freeList(allocator, after);
+    try testing.expect(findInList(after, "offplug:about") == null);
 }
