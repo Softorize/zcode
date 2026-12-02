@@ -540,6 +540,23 @@ pub const ModelRequest = struct {
     /// has to write what it is handed. Meaningless without `cache_hints`,
     /// since a request with no breakpoint has no lifetime to choose.
     prompt_cache_ttl: []const u8 = "",
+    /// Set when the caller has ALREADY resolved `prompt_cache_ttl` and the
+    /// shared wiring funnel in `agent_history.callModel` must leave it alone.
+    ///
+    /// That funnel applies the conversation-wide chain to every request that
+    /// passes through it, which is right for the main loop and for a subagent
+    /// the operator has no separate opinion about. It is wrong for the one
+    /// caller that does have a separate opinion:
+    /// `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` ("the prompt cache TTL for
+    /// requests outside the main conversation") is decided in
+    /// `AgentRuntime.callModel`, where `depth` distinguishes a nested request
+    /// from a main-loop one -- a distinction the funnel itself does not have.
+    ///
+    /// A bare "overwrite only when empty" rule cannot carry it: the empty
+    /// string is how the five-minute lifetime is spelled on the wire, so an
+    /// explicit subagent `5m` would be indistinguishable from "unset" and the
+    /// conversation's `1h` would overwrite it.
+    prompt_cache_ttl_decided: bool = false,
     /// The `modelOverrides` map: the provider-specific id to send in place of
     /// an Anthropic model id. Applied by the adapter to the `model` field only
     /// (see `core/model_overrides.zig`); `model` above keeps the Anthropic

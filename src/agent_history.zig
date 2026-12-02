@@ -630,17 +630,26 @@ pub fn callModel(
     // subagent request passes through with `cfg` still in scope -- a provider
     // adapter is built from the process environment alone
     // (`providers/mod.makeProviderConfig`), so a settings key has to arrive on
-    // the request or not at all. Both are set unconditionally rather than only
-    // when the caller left them empty: no caller sets them, and one that did
-    // would be contradicting the merged configuration.
+    // the request or not at all.
     //
     // Unlike the body knobs in `core/wire_limits.zig`, neither can be read
     // from the environment at the writer: `promptCacheTtl` is third in a
     // precedence chain whose other three arms ARE environment variables (see
     // `core/prompt_cache_ttl.zig`), and `modelOverrides` has no environment
     // form at all.
+    //
+    // `modelOverrides` is set unconditionally: no caller sets it, and one that
+    // did would be contradicting the merged configuration. The cache lifetime
+    // has exactly one caller that legitimately overrules the conversation-wide
+    // chain -- a nested request under `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`,
+    // which only `AgentRuntime.callModel` can recognise (this funnel has no
+    // signal that would distinguish a subagent request from a main-loop one).
+    // It announces itself with `prompt_cache_ttl_decided`; see the field's
+    // doc comment for why an "only when empty" rule cannot carry it.
     var wired = request;
-    wired.prompt_cache_ttl = prompt_cache_ttl.wireTtl(cfg.prompt_cache_ttl);
+    if (!request.prompt_cache_ttl_decided) {
+        wired.prompt_cache_ttl = prompt_cache_ttl.wireTtl(cfg.prompt_cache_ttl);
+    }
     wired.model_overrides = cfg.model_overrides.items;
 
     // Fallback swap is gated and announced, not silent (PRD #534, Phase 7.4).
