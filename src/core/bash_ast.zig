@@ -512,6 +512,146 @@ fn isWordSep(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
 }
 
+/// Length of the redirection operator that starts at `idx`, including any fd
+/// prefix, or null when nothing redirects there.
+///
+/// Recognises `<`, `<<`, `<<<`, `>`, `>>`, `>|`, `>&`, `<&`, `N<`, `N>`,
+/// `N>>`, `N>&`, `&>` and `&>>`. Only call it at a top-level, unquoted,
+/// unescaped WORD START: a `2` that belongs to a preceding word (`foo2>bar`)
+/// must not be read as an fd prefix, and the word walk in `PieceIterator`
+/// guarantees that by breaking before the `>`.
+fn redirectOperatorLen(input: []const u8, idx: usize) ?usize {
+    var j = idx;
+    if (input[j] == '&') {
+        // `&>` / `&>>` -- both streams to one file. A bare `&` is a control
+        // operator and is not ours.
+        if (j + 1 >= input.len or input[j + 1] != '>') return null;
+        j += 1;
+    } else {
+        while (j < input.len and std.ascii.isDigit(input[j])) j += 1;
+        if (j >= input.len) return null;
+        if (input[j] != '<' and input[j] != '>') return null;
+    }
+    const first = input[j];
+    j += 1;
+    if (j < input.len and input[j] == first) {
+        j += 1;
+        // `<<<` here-string, distinct from the `<<` heredoc.
+        if (first == '<' and j < input.len and input[j] == '<') j += 1;
+    } else if (j < input.len and (input[j] == '&' or input[j] == '|')) {
+        // `>&`/`<&` duplicate (or, with a non-fd word, redirect to a file);
+        // `>|` is a clobbering output redirect.
+        j += 1;
+    }
+    return j - idx;
+}
+
+/// One top-level lexical piece of a command: a word, a redirection operator,
+/// or a separator between two simple commands.
+///
+/// `hasUnquotedShellControl` and `structure` answer "is there a redirect, is
+/// there an operator". This answers "which words sit around them", which is
+/// what a permission check on a redirect TARGET or on a file command's
+/// operand needs. It runs on the same `Scanner`, so quoting, escaping,
+/// bracketed constructs and `#` comments are classified identically for every
+/// caller instead of in a private rescan per call site.
+pub const Piece = struct {
+    pub const Kind = enum {
+        /// A command word or operand, exactly as written -- quotes, escapes
+        /// and any bracketed construct included. The caller unquotes it.
+        word,
+        /// A redirection operator with its fd prefix (`<`, `2>`, `>>`, `&>`,
+        /// `>&`, `<<`, `<<<`, ...).
+        redirect,
+        /// A separator that ends one simple command: `;`, `&&`, `||`, `&`,
+        /// `|`, or a newline.
+        separator,
+    };
+    kind: Kind,
+    /// Slice into the command handed to `pieces`.
+    text: []const u8,
+};
+
+/// Forward iterator over a command's `Piece`s. Allocation-free.
+pub const PieceIterator = struct {
+    scanner: Scanner,
+
+    pub fn next(self: *PieceIterator) ?Piece {
+        const s = &self.scanner;
+        // A piece always starts at a top-level, unquoted, unescaped byte, so
+        // the whitespace and comment skip can read the bytes directly.
+        while (s.i < s.input.len) {
+            const c = s.input[s.i];
+            if (c == ' ' or c == '\t') {
+                s.i += 1;
+                continue;
+            }
+            // An unquoted `#` at a word boundary comments out the rest of the
+            // line. Without this, `# write to > out.txt` in a multi-line
+            // command would hand back a redirect target that never exists.
+            if (c == '#') {
+                while (s.i < s.input.len and s.input[s.i] != '\n') s.i += 1;
+                continue;
+            }
+            break;
+        }
+        if (s.i >= s.input.len) return null;
+
+        const start = s.i;
+        const c = s.input[start];
+        if (c == '\n' or c == '\r') {
+            s.i = start + 1;
+            return .{ .kind = .separator, .text = s.input[start..s.i] };
+        }
+        const op = operatorLen(s.input, start);
+        if (op > 0) {
+            s.i = start + op;
+            return .{ .kind = .separator, .text = s.input[start..s.i] };
+        }
+        if (redirectOperatorLen(s.input, start)) |len| {
+            s.i = start + len;
+            return .{ .kind = .redirect, .text = s.input[start..s.i] };
+        }
+
+        // A word runs to the next whitespace, separator or redirection at top
+        // level. Quotes, escapes and bracketed constructs are consumed whole,
+        // so `echo 'a > b'` is one word and `$(cat f)` stays inside its word.
+        while (s.i < s.input.len) {
+            if (s.stepQuoteState()) continue;
+            if (s.tryOpenBracket()) |_| continue;
+            if (s.tryCloseBracket()) continue;
+            if (s.depth == 0) {
+                const w = s.input[s.i];
+                if (isWordSep(w)) break;
+                if (w == ';' or w == '|' or w == '<' or w == '>') break;
+                if (w == '&') break;
+            }
+            s.i += 1;
+        }
+        return .{ .kind = .word, .text = s.input[start..s.i] };
+    }
+
+    /// Fail-closed sentinel, the same contract as `Analysis.parse_aborted`:
+    /// the scan ended in an unbalanced quote or bracket state, so the pieces
+    /// it produced are unreliable and the caller must not treat them as the
+    /// whole truth about the command. Meaningful once `next` has returned
+    /// null.
+    pub fn aborted(self: *const PieceIterator) bool {
+        return self.scanner.unbalanced();
+    }
+};
+
+/// Tokenize `command` into top-level `Piece`s. A command over
+/// `BASH_COMMAND_MAX_LENGTH` yields no pieces and reports `aborted`.
+pub fn pieces(command: []const u8) PieceIterator {
+    if (command.len > BASH_COMMAND_MAX_LENGTH) {
+        // `overflow` is the Scanner's own fail-closed bit, so `aborted`
+        // reports true without a second flag to keep in sync.
+        return .{ .scanner = .{ .input = "", .overflow = true } };
+    }
+    return .{ .scanner = Scanner.init(command) };
+}
+
 /// Full analysis. Allocates `Analysis`; caller must `deinit`.
 pub fn analyze(allocator: Allocator, command: []const u8) !Analysis {
     var analysis = Analysis{};
@@ -1012,5 +1152,70 @@ test "fuzz table: bash_security commands do not crash or leak" {
         _ = structure(cmd);
         _ = containsHeredoc(cmd);
         _ = hasStdinRedirect(cmd);
+        var it = pieces(cmd);
+        while (it.next()) |_| {}
+        _ = it.aborted();
     }
+}
+
+/// Render a command's pieces as `w:<word>`, `r:<redirect>` and `s:<sep>`, so
+/// a test can state a whole tokenization in one string.
+fn describePieces(allocator: Allocator, command: []const u8) ![]u8 {
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+    var it = pieces(command);
+    while (it.next()) |piece| {
+        try out.appendSlice(switch (piece.kind) {
+            .word => "w:",
+            .redirect => "r:",
+            .separator => "s:",
+        });
+        try out.appendSlice(piece.text);
+        try out.append(' ');
+    }
+    if (it.aborted()) try out.appendSlice("ABORTED");
+    return out.toOwnedSlice();
+}
+
+fn expectPieces(expected: []const u8, command: []const u8) !void {
+    const got = try describePieces(testing.allocator, command);
+    defer testing.allocator.free(got);
+    testing.expectEqualStrings(expected, got) catch |err| {
+        std.debug.print("command: {s}\n", .{command});
+        return err;
+    };
+}
+
+test "pieces: words, redirect operators and separators at top level" {
+    try expectPieces("w:ls w:-la ", "ls -la");
+    try expectPieces("w:echo w:hi r:> w:out.txt ", "echo hi > out.txt");
+    try expectPieces("w:make r:2> w:err.txt ", "make 2> err.txt");
+    try expectPieces("w:make r:>> w:log ", "make >> log");
+    try expectPieces("w:make r:&> w:both ", "make &> both");
+    try expectPieces("w:make r:2>& w:1 ", "make 2>&1");
+    try expectPieces("w:wc w:-c r:< w:in ", "wc -c < in");
+    try expectPieces("w:cat r:<< w:EOF ", "cat <<EOF");
+    try expectPieces("w:cat r:<<< w:hi ", "cat <<< hi");
+    try expectPieces("w:a s:&& w:b s:| w:c s:; w:d s:& w:e ", "a && b | c ; d & e");
+}
+
+test "pieces: an fd prefix glued to a word stays part of that word" {
+    // `foo2>bar` is the command `foo2` with a `>bar` redirect, not an fd 2.
+    try expectPieces("w:foo2 r:> w:bar ", "foo2>bar");
+}
+
+test "pieces: quoting, escaping and bracketed constructs stay inside one word" {
+    try expectPieces("w:echo w:'a > b' ", "echo 'a > b'");
+    try expectPieces("w:echo w:\"a | b\" ", "echo \"a | b\"");
+    try expectPieces("w:echo w:a\\ b ", "echo a\\ b");
+    try expectPieces("w:echo w:$(date) ", "echo $(date)");
+    try expectPieces("w:find w:. w:-exec w:rm w:{} w:\\; ", "find . -exec rm {} \\;");
+}
+
+test "pieces: a comment runs to end of line and a newline is a separator" {
+    try expectPieces("w:echo w:hi s:\n w:echo w:bye ", "echo hi # a > b\necho bye");
+}
+
+test "pieces: an unbalanced quote reports aborted" {
+    try expectPieces("w:echo w:'oops > out ABORTED", "echo 'oops > out");
 }

@@ -45,6 +45,10 @@ pub const Action = enum {
     }
 };
 
+/// Which half of the file rules a path is checked against in
+/// `Store.decideFileAccess`: `Read(...)` or `Edit(...)`.
+pub const FileAccess = enum { read, write };
+
 pub const ScopeSpec = union(enum) {
     global,
     workspace: []const u8,
@@ -251,6 +255,27 @@ pub const Rule = struct {
     ///
     /// Read only by `Store.widensToolOutsideWorkspace`.
     widens_outside_workspace: bool = false,
+    /// True when this entry is a gitignore `!` NEGATION rather than a rule of
+    /// its own: a file-pattern tool whose content starts with `!`.
+    ///
+    /// Documented (permissions, "Special characters and `!` negation"): "A
+    /// deny or ask pattern that starts with `!` is a gitignore negation. It
+    /// carves the paths it matches out of the `path` or `./path` rules listed
+    /// before it." So such an entry decides NOTHING on its own -- every
+    /// matcher skips it -- and instead removes paths from the entries above
+    /// it, which is `Store.negationCarvesOut`.
+    ///
+    /// `args_contains` keeps the `!`, so `/permissions` shows the operator
+    /// the line that is really in their settings file and `saveToFile`
+    /// round-trips it. The pattern to match is `args_contains[1..]`, read
+    /// through `negationPattern`.
+    ///
+    /// Set at `addRuleFlagged` -- the one place every rule enters the store --
+    /// so a settings.json entry, a `rules.tsv` row and `/permissions add` all
+    /// agree on what a leading `!` means. Only for a file-pattern tool: a
+    /// `Bash(!foo)` rule has no path to carve out of anything, so its `!`
+    /// stays the literal character the command text would have to contain.
+    negated: bool = false,
 
     pub fn deinit(self: *Rule, allocator: std.mem.Allocator) void {
         self.scope.deinit(allocator);
@@ -671,14 +696,165 @@ pub const Store = struct {
     /// against it. Deny rules only -- an `ask` rule has nobody to ask on this
     /// path, and an `allow` rule is not a reason to inject anything.
     pub fn readDeniesPath(self: *const Store, cwd: []const u8, path: []const u8) bool {
+        const decided = self.decideFileAccess(cwd, .read, path) orelse return false;
+        return decided.action == .deny;
+    }
+
+    /// The file rules' verdict on ONE path, named directly instead of mined
+    /// out of a tool call's arguments.
+    ///
+    /// `decide` answers "may this CALL run", which needs a tool name and an
+    /// args blob. Two surfaces have a path and no call: the prompt-context
+    /// assembler, which injects a file's bytes with no tool call at all
+    /// (`readDeniesPath`), and a Bash command's file operands -- a redirect
+    /// target, a `tee` destination, the argument of a recognised file command
+    /// (`core/bash_file_access.zig`). Documented (permissions, "What `Read`
+    /// and `Edit` rules cover"): "In a Bash command Claude Code can analyze,
+    /// they also apply to redirection targets and file commands it
+    /// recognizes", and "Redirections" splits the two halves -- an output
+    /// redirect or a `tee` target is checked against "your `Edit` allow and
+    /// deny rules", an input redirect against "your `Read` allow and deny
+    /// rules". That split is the `access` argument.
+    ///
+    /// Everything else is the same machinery `decide` uses, deliberately:
+    /// the same deny-then-ask-then-allow class precedence, the same
+    /// `ruleToolCovers` families (so a `Read` deny still blocks a write, and
+    /// an `Edit` rule still reaches `Write`), the same gitignore path
+    /// matching and the same `!` carve-out. A second copy of any of those
+    /// would be a second thing to drift.
+    ///
+    /// `path` may be relative: it is resolved against `cwd` and through
+    /// symlinks exactly as `pathContentMatches` resolves a tool's path
+    /// argument, so a `..` or a planted symlink cannot walk around a rule.
+    pub fn decideFileAccess(
+        self: *const Store,
+        cwd: []const u8,
+        access: FileAccess,
+        path: []const u8,
+    ) ?DecideResult {
+        const tool: []const u8 = switch (access) {
+            .read => "Read",
+            .write => "Edit",
+        };
+        var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const abs = resolveLexical(&abs_buf, cwd, path);
+        const canonical = if (abs) |a| canonicalizePath(&real_buf, a) else null;
+        const effective = canonical orelse abs;
+
+        const order = [_]Action{ .deny, .ask, .allow };
+        for (order) |want| {
+            for (self.rules.items, 0..) |*rule, index| {
+                if (rule.action != want) continue;
+                if (rule.negated) continue;
+                if (!scopeMatches(rule.scope, cwd)) continue;
+                if (!ruleToolCovers(rule, tool)) continue;
+                // A tool-wide rule (a bare `Read`, or a `*` content) covers
+                // every path this tool could touch.
+                if (rule.args_contains.len > 0 and
+                    !std.mem.eql(u8, rule.args_contains, "*") and
+                    !patternCoversPath(rule.args_contains, want, cwd, effective, abs, path)) continue;
+                if (rule.args_contains.len > 0) {
+                    if (effective orelse abs) |resolved| {
+                        if (self.negationCarvesOut(cwd, tool, index, resolved)) continue;
+                    }
+                }
+                return .{ .action = want, .match = .{ .index = index, .rule = rule } };
+            }
+        }
+        return null;
+    }
+
+    /// Does any entry in the store carry a `!` negation? A cheap guard so the
+    /// carve-out scan -- and the path resolution `decideForm` needs to run
+    /// it -- costs nothing in the overwhelmingly common case of a rule set
+    /// with no negation in it.
+    fn anyNegation(self: *const Store) bool {
         for (self.rules.items) |*rule| {
-            if (rule.action != .deny) continue;
-            if (!scopeMatches(rule.scope, cwd)) continue;
-            if (!(std.mem.eql(u8, rule.tool, "Read") or std.mem.eql(u8, rule.tool, "*"))) continue;
-            // A bare `Read` (or `*`) deny rule denies reading anything.
-            if (rule.args_contains.len == 0) return true;
-            if (std.mem.eql(u8, rule.args_contains, "*")) return true;
-            if (pathPatternMatches(rule.args_contains, cwd, path)) return true;
+            if (rule.negated) return true;
+        }
+        return false;
+    }
+
+    /// Does a `!` negation carve `path` out of the rule at `matched_index`?
+    ///
+    /// Documented (permissions, "Special characters and `!` negation"): "A
+    /// deny or ask pattern that starts with `!` is a gitignore negation. It
+    /// carves the paths it matches out of the `path` or `./path` rules listed
+    /// before it. In one settings file's `deny` list, `Read(*.env)` followed
+    /// by `Read(!sample.env)` blocks every file whose name ends in `.env` at
+    /// any depth, except files named `sample.env`. A `!` rule listed first
+    /// carves nothing out."
+    ///
+    /// Four conditions, each from that section:
+    ///   * listed AFTER the rule it carves out (`A ! rule listed first
+    ///     carves nothing out`);
+    ///   * from the same settings file ("The carve-out reaches only rules
+    ///     from the same source. A `Read(!.env)` in project settings [...]
+    ///     doesn't cancel a `Read(./.env)` deny from managed settings");
+    ///   * the carved rule is a `path` / `./path` pattern, not one anchored
+    ///     with `/`, `~/` or `//` (`patternIsCwdRelativeForm`);
+    ///   * no rule blocks a DIRECTORY above `path` as a whole ("A carve-out
+    ///     can't reopen a file inside a directory that a rule blocks as a
+    ///     whole. With `Read(secrets/**)` and `Read(!secrets/public/**)`,
+    ///     Claude Code still blocks `secrets/public` along with the rest of
+    ///     `secrets`") -- which is gitignore's own rule that a file cannot be
+    ///     re-included once a parent directory is excluded.
+    ///
+    /// Same action only: a negation in the `deny` list says nothing about the
+    /// `ask` list, and narrowing an `allow` list the same way is the
+    /// fail-closed direction.
+    fn negationCarvesOut(
+        self: *const Store,
+        cwd: []const u8,
+        tool: []const u8,
+        matched_index: usize,
+        path: []const u8,
+    ) bool {
+        const matched = &self.rules.items[matched_index];
+        if (!patternIsCwdRelativeForm(matched.args_contains)) return false;
+
+        var carved = false;
+        for (self.rules.items[matched_index + 1 ..]) |*negation| {
+            if (!negation.negated) continue;
+            if (negation.action != matched.action) continue;
+            if (!std.mem.eql(u8, negation.source_path, matched.source_path)) continue;
+            if (!std.mem.eql(u8, negation.source_label, matched.source_label)) continue;
+            if (!scopeMatches(negation.scope, cwd)) continue;
+            if (!std.mem.eql(u8, negation.tool, matched.tool)) continue;
+            const pattern = negationPattern(negation.args_contains);
+            if (pattern.len == 0) continue;
+            if (!pathPatternMatches(pattern, cwd, path)) continue;
+            carved = true;
+            break;
+        }
+        if (!carved) return false;
+        return !self.ancestorDirectoryMatched(cwd, tool, matched, path);
+    }
+
+    /// Does a non-negated rule from the same source match a DIRECTORY above
+    /// `path`? See `negationCarvesOut` for why a carve-out stops there.
+    fn ancestorDirectoryMatched(
+        self: *const Store,
+        cwd: []const u8,
+        tool: []const u8,
+        matched: *const Rule,
+        path: []const u8,
+    ) bool {
+        var dir = std.fs.path.dirname(path);
+        while (dir) |ancestor| : (dir = std.fs.path.dirname(ancestor)) {
+            if (ancestor.len == 0) break;
+            for (self.rules.items) |*rule| {
+                if (rule.negated) continue;
+                if (rule.action != matched.action) continue;
+                if (rule.args_contains.len == 0) continue;
+                if (!std.mem.eql(u8, rule.source_path, matched.source_path)) continue;
+                if (!std.mem.eql(u8, rule.source_label, matched.source_label)) continue;
+                if (!scopeMatches(rule.scope, cwd)) continue;
+                if (!ruleToolCovers(rule, tool)) continue;
+                if (pathPatternMatches(rule.args_contains, cwd, ancestor)) return true;
+            }
+            if (ancestor.len == 1 and isPathSep(ancestor[0])) break;
         }
         return false;
     }
@@ -776,9 +952,35 @@ pub const Store = struct {
             .source_label = try self.allocator.dupe(u8, source_label),
             .ephemeral = flags.ephemeral,
             .widens_outside_workspace = flags.widens_outside_workspace,
+            .negated = isNegationContent(canonical_tool, args_contains),
         };
         errdefer rule.deinit(self.allocator);
+        if (rule.negated) self.noteDeadNegation(&rule, source_label);
         try self.rules.append(rule);
+    }
+
+    /// Log a `!` negation that has nothing above it to carve out of, the way
+    /// `noteDeadRule` logs the other entries the grammar stores but the gate
+    /// cannot honour. The two documented ways to write one that does nothing
+    /// are listing it FIRST ("A `!` rule listed first carves nothing out")
+    /// and pointing it at an anchored rule in another settings file ("The
+    /// carve-out reaches only rules from the same source"). Either way the
+    /// operator wrote an exception that is not in force, and the only
+    /// evidence without this line is a file that stays blocked.
+    fn noteDeadNegation(self: *const Store, negation: *const Rule, source_label: []const u8) void {
+        for (self.rules.items) |*rule| {
+            if (rule.negated) continue;
+            if (rule.action != negation.action) continue;
+            if (!std.mem.eql(u8, rule.tool, negation.tool)) continue;
+            if (!std.mem.eql(u8, rule.source_path, negation.source_path)) continue;
+            if (!std.mem.eql(u8, rule.source_label, negation.source_label)) continue;
+            if (!patternIsCwdRelativeForm(rule.args_contains)) continue;
+            return;
+        }
+        std.log.debug(
+            "permission_rules: {s} negation '{s}({s})' ({s}) has no earlier relative-path rule in the same source to carve out of",
+            .{ negation.action.toString(), negation.tool, negation.args_contains, source_label },
+        );
     }
 
     pub fn removeAt(self: *Store, index: usize) !void {
@@ -901,11 +1103,24 @@ pub const Store = struct {
         // Same namespace fold as `decideForm`, or `/permissions explain` would
         // answer "no rule matches" for a call the gate actually denies.
         const call_tool = tool_name_map.canonicalCallName(tool);
+        // Same `!` carve-out as `decideForm`, for the same reason the
+        // namespace fold is shared: a rule the gate no longer honours must
+        // not be reported as the one that decided the call.
+        var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const call_path: ?[]const u8 = if (self.anyNegation())
+            callPath(&abs_buf, &real_buf, cwd, args, .blob)
+        else
+            null;
         var remaining = self.rules.items.len;
         while (remaining > 0) {
             remaining -= 1;
             const rule = &self.rules.items[remaining];
             if (!ruleMatches(rule, cwd, call_tool, args, .blob)) continue;
+            if (call_path) |path| {
+                if (rule.args_contains.len > 0 and
+                    self.negationCarvesOut(cwd, call_tool, remaining, path)) continue;
+            }
             return .{ .index = remaining, .rule = rule };
         }
         return null;
@@ -958,11 +1173,25 @@ pub const Store = struct {
         // `agent_tools.canonicalToolNameForArgs`), so folding it onto `Agent`
         // here would let an `Agent` allow rule cover task bookkeeping.
         const call_tool = tool_name_map.canonicalCallName(tool);
+        // The `!` carve-out needs the one path the call touches, which only
+        // exists for a file tool. Resolved at most once, and only when the
+        // store actually holds a negation.
+        var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const call_path: ?[]const u8 = if (self.anyNegation())
+            callPath(&abs_buf, &real_buf, cwd, args, form)
+        else
+            null;
+
         const order = [_]Action{ .deny, .ask, .allow };
         for (order) |want| {
             for (self.rules.items, 0..) |*rule, index| {
                 if (rule.action != want) continue;
                 if (!ruleMatches(rule, cwd, call_tool, args, form)) continue;
+                if (call_path) |path| {
+                    if (rule.args_contains.len > 0 and
+                        self.negationCarvesOut(cwd, call_tool, index, path)) continue;
+                }
                 return .{ .action = want, .match = .{ .index = index, .rule = rule } };
             }
         }
@@ -1110,6 +1339,42 @@ fn isFilePatternTool(tool: []const u8) bool {
         if (std.mem.eql(u8, t, tool)) return true;
     }
     return false;
+}
+
+/// Is `content` a gitignore `!` negation for `tool`? See `Rule.negated`.
+///
+/// A bare `!` is NOT one: it carries no pattern, so reading it as a negation
+/// would turn it into an entry that cancels everything. Left literal, it
+/// matches nothing, which is the fail-closed direction.
+fn isNegationContent(tool: []const u8, content: []const u8) bool {
+    return isFilePatternTool(tool) and content.len > 1 and content[0] == '!';
+}
+
+/// The path pattern a negation entry carries: its content past the `!`, with
+/// any `//`, `~/` or `/` anchor stripped.
+///
+/// Documented (permissions, "Special characters and `!` negation"): "Claude
+/// Code reads a `!` pattern relative to the current directory even when `/`,
+/// `~/`, or `//` follows the `!`, so the pattern can't reach a rule anchored
+/// with one of those prefixes." Stripping the anchor here is what makes the
+/// pattern cwd-relative; `patternIsCwdRelativeForm` is the other half, which
+/// keeps it from reaching an anchored rule.
+fn negationPattern(content: []const u8) []const u8 {
+    var pattern = content[1..];
+    if (std.mem.startsWith(u8, pattern, "~/")) pattern = pattern[2..];
+    while (pattern.len > 0 and isPathSep(pattern[0])) pattern = pattern[1..];
+    return pattern;
+}
+
+/// Is `pattern` one of the two forms a `!` negation can carve out of -- a
+/// `path` or `./path` relative pattern? A `/path`, `~/path` or `//path`
+/// pattern is anchored at a place the negation cannot name, so it is out of
+/// reach ("`Read(!~/notes/public/**)` carves nothing out of
+/// `Read(~/notes/**)`").
+fn patternIsCwdRelativeForm(pattern: []const u8) bool {
+    if (pattern.len == 0) return false;
+    if (pattern[0] == '~') return false;
+    return !isPathAbsolute(pattern);
 }
 
 /// Expand a leading `~`/`~/` in file-pattern-tool rule content to the real
@@ -1397,6 +1662,9 @@ fn ruleMatches(
     args: []const u8,
     form: ArgsForm,
 ) bool {
+    // A `!` negation decides nothing by itself; it only removes paths from
+    // the entries above it (`Store.negationCarvesOut`). See `Rule.negated`.
+    if (rule.negated) return false;
     if (!scopeMatches(rule.scope, cwd)) return false;
     if (!ruleToolCovers(rule, tool)) return false;
     if (rule.args_contains.len > 0 and
@@ -2173,6 +2441,58 @@ fn pathContentMatches(
     return argsMatch(content, args);
 }
 
+/// Does `pattern` cover a path, given the three forms it can be read as?
+///
+/// The same asymmetry `pathContentMatches` applies to a tool call's path
+/// argument, extracted so `Store.decideFileAccess` cannot drift from it.
+/// Documented (permissions, "How rules match a symlinked path"): "**Allow
+/// rules**: apply only when both the requested path and the file it resolves
+/// to match"; "**Deny rules**: apply when either the requested path or the
+/// file it resolves to matches." And, for the macOS case this caught, "on
+/// macOS, where `/etc` resolves to `/private/etc`, `Read(//etc/**)` blocks
+/// `/private/etc/hosts` too" -- which has to hold in the other direction as
+/// well: a deny written at the symlink (`Edit(//tmp/scratch.txt)`) still
+/// covers a request the canonicalizer rewrote to `/private/tmp/scratch.txt`.
+fn patternCoversPath(
+    pattern: []const u8,
+    action: Action,
+    cwd: []const u8,
+    effective: ?[]const u8,
+    abs: ?[]const u8,
+    raw: []const u8,
+) bool {
+    if (effective) |e| {
+        if (pathPatternMatches(pattern, cwd, e)) return true;
+    }
+    // Fail closed: an allow rule judges only the fully resolved path.
+    if (action == .allow) return false;
+    if (abs) |a| {
+        if (pathPatternMatches(pattern, cwd, a)) return true;
+    }
+    return pathPatternMatches(pattern, cwd, raw);
+}
+
+/// The single path a tool call touches, resolved the same way
+/// `pathContentMatches` resolves it (absolute, `..`-free, symlinks followed
+/// where they exist). Null when the call names no path, or names two
+/// different ones -- in which case there is no one path a `!` negation could
+/// carve out, and leaving the rule in place is the fail-closed answer.
+fn callPath(
+    abs_buf: []u8,
+    real_buf: []u8,
+    cwd: []const u8,
+    args: []const u8,
+    form: ArgsForm,
+) ?[]const u8 {
+    const path_arg = pathArg(args, form) orelse return null;
+    const raw = switch (path_arg) {
+        .resolved => |p| p,
+        .ambiguous => return null,
+    };
+    const abs = resolveLexical(abs_buf, cwd, raw) orelse return raw;
+    return canonicalizePath(real_buf, abs) orelse abs;
+}
+
 /// gitignore-flavored path pattern match: whole-path glob, directory
 /// containment (`Read(/etc)` and `Read(/etc/**)` both cover `/etc/passwd`),
 /// a bare basename pattern (`Read(.env)` covers any `.env`), and a relative
@@ -2183,6 +2503,22 @@ fn pathContentMatches(
 /// single-segment relative patterns is resolved before this point, where the
 /// pattern is anchored.
 fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8) bool {
+    // `//path` is the documented FILESYSTEM-ROOT anchor: "`//path` Absolute
+    // path from filesystem root -- `Read(//Users/alice/secrets/**)` matches
+    // `/Users/alice/secrets/**`", with its own warning that a single leading
+    // slash is NOT absolute ("Use `//Users/alice/file` for absolute paths").
+    // The second slash is the marker, not part of the path, and nothing
+    // stripped it: every branch below compared a two-slash pattern against a
+    // one-slash path, so `deny: ["Read(//Users/me/.ssh/**)"]` -- the spelling
+    // the docs tell you to use for an absolute rule, and the one
+    // "Exclude sensitive files" is pasted from -- matched nothing at all.
+    // Fold it here rather than at add time so `/permissions` keeps showing
+    // the operator's own line.
+    if (std.mem.startsWith(u8, pattern, "//")) {
+        var folded = pattern;
+        while (folded.len > 1 and isPathSep(folded[1])) folded = folded[1..];
+        return pathPatternMatches(folded, cwd, path);
+    }
     if (pathGlob(pattern, path)) return true;
     if (dirPatternCovers(pattern, path)) return true;
     if (std.mem.indexOfAny(u8, pattern, "/\\") == null) {
@@ -4943,4 +5279,191 @@ test "a settings permissions.allow bare entry is the one spelling that widens" {
 
     try store.addSettingsFileRuleString(.allow, .global, "Write", "settings.json", "user");
     try testing.expect(store.widensToolOutsideWorkspace("/repo", "Write"));
+}
+
+test "bench-r9: a ! negation carves a named file out of a deny pattern above it" {
+    // Documented (permissions, "Special characters and `!` negation"): "In
+    // one settings file's `deny` list, `Read(*.env)` followed by
+    // `Read(!sample.env)` blocks every file whose name ends in `.env` at any
+    // depth, except files named `sample.env`."
+    //
+    // `!` was absent from the grammar entirely, so `Read(!sample.env)` was
+    // stored as an ordinary deny rule on the literal string `!sample.env` --
+    // which matches no path -- while the sibling `Read(*.env)` matched
+    // `sample.env` through the basename branch. Both files were refused and
+    // the carve-out was dropped with no diagnostic.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.deny, .global, "Read(*.env)", "settings.json", "project");
+    try store.addSettingsFileRuleString(.deny, .global, "Read(!sample.env)", "settings.json", "project");
+
+    const sample = try pathArgsJson(alloc, "/ws/sample.env");
+    defer alloc.free(sample);
+    const secret = try pathArgsJson(alloc, "/ws/secret.env");
+    defer alloc.free(secret);
+
+    try testing.expect(store.decide("/ws", "Read", sample) == null);
+    try testing.expectEqual(Action.deny, store.decide("/ws", "Read", secret).?.action);
+
+    // The same answer through the path-only seam the Bash gate asks.
+    try testing.expect(!store.readDeniesPath("/ws", "/ws/sample.env"));
+    try testing.expect(store.readDeniesPath("/ws", "/ws/secret.env"));
+
+    // The negation entry decides nothing on its own, so it must not be the
+    // rule `/permissions explain` reports as the match for the path it
+    // carves out, and it must not act as a deny on the literal name.
+    try testing.expect(store.match("/ws", "Read", sample) == null);
+}
+
+test "bench-r9: a ! negation listed first carves nothing out" {
+    // "A `!` rule listed first carves nothing out." The fail-closed
+    // direction: with the order reversed, `sample.env` stays blocked.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.deny, .global, "Read(!sample.env)", "settings.json", "project");
+    try store.addSettingsFileRuleString(.deny, .global, "Read(*.env)", "settings.json", "project");
+
+    try testing.expect(store.readDeniesPath("/ws", "/ws/sample.env"));
+}
+
+test "bench-r9: a ! negation reaches only rules from the same source" {
+    // "The carve-out reaches only rules from the same source. A
+    // `Read(!.env)` in project settings or in `--disallowedTools` doesn't
+    // cancel a `Read(./.env)` deny from managed settings or any other
+    // settings file."
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.deny, .global, "Read(*.env)", "managed-settings.json", "policy");
+    try store.addSettingsFileRuleString(.deny, .global, "Read(!sample.env)", "settings.json", "project");
+
+    try testing.expect(store.readDeniesPath("/ws", "/ws/sample.env"));
+}
+
+test "bench-r9: a ! negation cannot reach an anchored rule or reopen a blocked directory" {
+    const alloc = testing.allocator;
+
+    // "Claude Code reads a `!` pattern relative to the current directory
+    // even when `/`, `~/`, or `//` follows the `!`, so the pattern can't
+    // reach a rule anchored with one of those prefixes."
+    for ([_][]const u8{ "Read(/ws/notes/**)", "Read(//ws/notes/**)" }) |rule_str| {
+        var anchored = Store.init(alloc);
+        defer anchored.deinit();
+        try anchored.addSettingsFileRuleString(.deny, .global, rule_str, "settings.json", "project");
+        try anchored.addSettingsFileRuleString(.deny, .global, "Read(!/ws/notes/public.md)", "settings.json", "project");
+        try testing.expect(anchored.readDeniesPath("/ws", "/ws/notes/public.md"));
+    }
+
+    // "A carve-out can't reopen a file inside a directory that a rule blocks
+    // as a whole. With `Read(secrets/**)` and `Read(!secrets/public/**)`,
+    // Claude Code still blocks `secrets/public` along with the rest of
+    // `secrets`."
+    var dir = Store.init(alloc);
+    defer dir.deinit();
+    try dir.addSettingsFileRuleString(.deny, .global, "Read(secrets/**)", "settings.json", "project");
+    try dir.addSettingsFileRuleString(.deny, .global, "Read(!secrets/public/**)", "settings.json", "project");
+    try testing.expect(dir.readDeniesPath("/ws", "/ws/secrets/public"));
+    try testing.expect(dir.readDeniesPath("/ws", "/ws/secrets/public/notes.md"));
+    try testing.expect(dir.readDeniesPath("/ws", "/ws/secrets/key.pem"));
+}
+
+test "bench-r9: a // pattern is the filesystem-root anchor, not a two-slash path" {
+    // Documented (permissions, "How path patterns match"): "`//path`
+    // Absolute path from filesystem root -- `Read(//Users/alice/secrets/**)`
+    // matches `/Users/alice/secrets/**`", with the warning that "A pattern
+    // like `/Users/alice/file` isn't an absolute path. The single leading
+    // slash anchors at the settings source, not the filesystem root. Use
+    // `//Users/alice/file` for absolute paths."
+    //
+    // Nothing folded the marker slash away, so every branch of the matcher
+    // compared a two-slash pattern against a one-slash path and the rule
+    // matched NOTHING -- fail-open on the one spelling the docs tell you to
+    // use for an absolute deny, and the spelling "Exclude sensitive files"
+    // is pasted from. Found while writing the `!`-negation anchor test; no
+    // scenario covered it.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.deny, .global, "Read(//ws/secrets/**)", "settings.json", "project");
+    try store.addSettingsFileRuleString(.deny, .global, "Edit(//tmp/scratch.txt)", "settings.json", "project");
+
+    try testing.expect(store.readDeniesPath("/elsewhere", "/ws/secrets/id_rsa"));
+    try testing.expect(store.readDeniesPath("/elsewhere", "/ws/secrets"));
+    try testing.expect(!store.readDeniesPath("/elsewhere", "/ws/public/readme.md"));
+    // `/tmp` is a symlink to `/private/tmp` on macOS, and a deny rule
+    // "appl[ies] when either the requested path or the file it resolves to
+    // matches", so the rule written at the symlink still covers the request.
+    try testing.expectEqual(Action.deny, store.decideFileAccess("/ws", .write, "/tmp/scratch.txt").?.action);
+    try testing.expect(store.decideFileAccess("/ws", .write, "/tmp/other.txt") == null);
+
+    // The anchor is the filesystem root, so it does NOT also match a literal
+    // two-slash path or a same-named directory under the cwd.
+    try testing.expect(!store.readDeniesPath("/elsewhere", "/elsewhere/ws/secrets/id_rsa"));
+}
+
+test "bench-r9: a leading ! on a non-path rule stays the literal character" {
+    // The negation is a gitignore PATH pattern. `Bash(!foo)` has no path to
+    // carve out of anything, so its `!` has to keep meaning the byte the
+    // command text would have to contain.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.deny, .global, "Bash(!foo)", "settings.json", "project");
+    try testing.expect(!store.rules.items[0].negated);
+    try testing.expectEqual(Action.deny, store.decideRawCommand("/ws", "Bash", "echo !foo").?.action);
+}
+
+test "bench-r9: a negation round-trips through the rules file with its ! intact" {
+    const alloc = testing.allocator;
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(dir);
+    const path = try std.fs.path.join(alloc, &.{ dir, "rules.tsv" });
+    defer alloc.free(path);
+
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.deny, .global, "Read(*.env)", path, "user");
+    try store.addSettingsFileRuleString(.deny, .global, "Read(!sample.env)", path, "user");
+    try store.saveToFile(path);
+
+    var reloaded = Store.init(alloc);
+    defer reloaded.deinit();
+    try testing.expect(try reloaded.loadFromFile(path));
+    try testing.expectEqual(@as(usize, 2), reloaded.rules.items.len);
+    try testing.expect(reloaded.rules.items[1].negated);
+    try testing.expect(!reloaded.readDeniesPath("/ws", "/ws/sample.env"));
+    try testing.expect(reloaded.readDeniesPath("/ws", "/ws/secret.env"));
+}
+
+test "bench-r9: decideFileAccess splits the Read half from the Edit half" {
+    // Documented (permissions, "Redirections"): an output redirect and a
+    // `tee` target are checked against "your `Edit` allow and deny rules",
+    // an input redirect against "your `Read` allow and deny rules". This is
+    // the seam the Bash file-operand gate asks, so the split has to hold.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.deny, .global, "Edit(./protected.txt)", "settings.json", "project");
+    try store.addSettingsFileRuleString(.deny, .global, "Read(./secret.txt)", "settings.json", "project");
+    try store.addSettingsFileRuleString(.allow, .global, "Bash", "settings.json", "project");
+
+    try testing.expectEqual(Action.deny, store.decideFileAccess("/ws", .write, "/ws/protected.txt").?.action);
+    // An `Edit` deny says nothing about reading the same file.
+    try testing.expect(store.decideFileAccess("/ws", .read, "/ws/protected.txt") == null);
+    // "A `Read` deny rule also blocks the Edit and Write tools on the same
+    // path, including creating a new file there."
+    try testing.expectEqual(Action.deny, store.decideFileAccess("/ws", .read, "/ws/secret.txt").?.action);
+    try testing.expectEqual(Action.deny, store.decideFileAccess("/ws", .write, "/ws/secret.txt").?.action);
+    // A relative operand is resolved against cwd, so the rule still matches,
+    // and a `..` cannot walk around it.
+    try testing.expectEqual(Action.deny, store.decideFileAccess("/ws", .write, "protected.txt").?.action);
+    try testing.expectEqual(Action.deny, store.decideFileAccess("/ws", .write, "sub/../protected.txt").?.action);
+    // An allow rule for the Bash TOOL is not a file rule, and an unrelated
+    // path is covered by nothing.
+    try testing.expect(store.decideFileAccess("/ws", .write, "/ws/other.txt") == null);
 }
