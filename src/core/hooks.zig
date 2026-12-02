@@ -1742,13 +1742,16 @@ fn processDef(
             // parsed/dispatched either way, unlike before where it was
             // silently dropped at parse time.
             ran.* = true;
-            const fields = [_]hook_exec_mcp_tool.Field{
-                .{ .path = "tool_name", .value = ctx.tool_name },
-                .{ .path = "tool_input", .value = ctx.tool_args },
-            };
+            // The substitution table is built from the payload rather than
+            // hard-coded to two flat entries, so the dotted paths the docs
+            // name (`${tool_input.file_path}`) actually resolve instead of
+            // missing and substituting "".
+            var field_table = hook_exec_mcp_tool.buildFields(allocator, ctx.tool_name, ctx.tool_args) catch
+                return failureResult(allocator, ctx, def, last_output, failed, "could not run");
+            defer field_table.deinit();
             const mcp_timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);
             const invoker: ?hook_exec_mcp_tool.Invoker = if (ctx.mcp_ctx != null) mcpToolInvoker else null;
-            var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, &fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch
+            var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, field_table.fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch
                 return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer outcome.deinit(allocator);
             if (outcome.error_message) |msg| {
@@ -1788,7 +1791,12 @@ fn processDef(
             ran.* = true;
             const allowlist = hook_exec_http.readAllowlist(allocator, ctx.cwd);
             defer hook_exec_http.freeAllowlist(allowlist, allocator);
-            var outcome = hook_exec_http.runHttpHook(allocator, def, payload, allowlist) catch
+            // `httpHookAllowedEnvVars` narrows what a header may carry: a
+            // variable is interpolated only when the hook's own
+            // `allowedEnvVars` and this setting both name it.
+            const env_allowlist = hook_exec_http.readEnvAllowlist(allocator, ctx.cwd);
+            defer hook_exec_http.freeEnvAllowlist(env_allowlist, allocator);
+            var outcome = hook_exec_http.runHttpHook(allocator, def, payload, allowlist, env_allowlist) catch
                 return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer outcome.deinit(allocator);
 

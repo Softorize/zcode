@@ -441,6 +441,31 @@ fn writeToolInput(allocator: std.mem.Allocator, w: *std.Io.Writer, tool_input_ra
     try w.print("{f}", .{std.json.fmt(tool_input_raw, .{})});
 }
 
+/// The `tool_input` **object** a tool event's stdin payload carries, as JSON
+/// object text, or null when the raw blob yields no object at all (a bare
+/// `"ls -la"`, an empty blob, or a non-object JSON value -- the cases
+/// `writeToolInput` emits as a JSON string / verbatim scalar).
+///
+/// Same decoding rule as `writeToolInput`, through the same
+/// `flatArgsToJsonObject`, so there is one answer to "what fields does a hook
+/// see under `tool_input`?". A caller that needs those fields individually --
+/// `hook_exec_mcp_tool`, resolving the documented `${tool_input.file_path}`
+/// substitution -- must agree with what a command hook reads from stdin, and
+/// agrees by construction if it comes through here. Caller owns the result.
+pub fn toolInputObject(allocator: std.mem.Allocator, tool_input_raw: []const u8) !?[]u8 {
+    const trimmed = std.mem.trim(u8, tool_input_raw, " \t\r\n");
+    if (trimmed.len > 0) {
+        if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+            var p = parsed;
+            defer p.deinit();
+            // Valid JSON: the object is the answer, and a non-object scalar is
+            // the "no object to be had" case `writeToolInput` emits verbatim.
+            return if (p.value == .object) try allocator.dupe(u8, trimmed) else null;
+        } else |_| {}
+    }
+    return flatArgsToJsonObject(allocator, tool_input_raw);
+}
+
 /// Rebuild a flattened tool-arg blob as a JSON object, or null when the blob
 /// holds no `key=value` pair at all. Caller owns the result.
 ///
@@ -679,6 +704,31 @@ test "buildToolEventPayload embeds non-json input as a string" {
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ls -la", parsed.value.object.get("tool_input").?.string);
+}
+
+test "toolInputObject agrees with the tool_input a command hook reads from stdin" {
+    const alloc = testing.allocator;
+
+    // The flattened blob the dispatch layer carries -> the same object the
+    // stdin payload shows under `tool_input`.
+    const flat = (try toolInputObject(alloc, "file_path=/a/b.txt;content=ok")).?;
+    defer alloc.free(flat);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, flat, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("/a/b.txt", parsed.value.object.get("file_path").?.string);
+    try testing.expectEqualStrings("ok", parsed.value.object.get("content").?.string);
+
+    // Already-JSON input comes back as itself.
+    const json = (try toolInputObject(alloc, "{\"a\":1}")).?;
+    defer alloc.free(json);
+    try testing.expectEqualStrings("{\"a\":1}", json);
+
+    // No object to be had: a bare non-pair blob, an empty blob, and a valid
+    // JSON scalar are each the "null" case -- the same inputs `writeToolInput`
+    // emits as a JSON string / verbatim scalar rather than an object.
+    try testing.expect((try toolInputObject(alloc, "ls -la")) == null);
+    try testing.expect((try toolInputObject(alloc, "")) == null);
+    try testing.expect((try toolInputObject(alloc, "42")) == null);
 }
 
 test "buildToolEventPayloadFull PostToolUse embeds json tool_response as object" {
