@@ -1126,8 +1126,9 @@ fn scanRulesDirectory(
 /// newline-separated lists are both accepted (the shared frontmatter
 /// parser yields a single line value; we split it on commas).
 ///
-/// Best-effort: any read/parse failure degrades to `&.{}`
-/// (unconditional load), matching the reference's tolerance.
+/// Best-effort: a read failure, a missing frontmatter block, and a
+/// frontmatter block that is not well-formed YAML all degrade to `&.{}`
+/// (unconditional load), matching the documented tolerance.
 fn parseFrontmatterPaths(allocator: std.mem.Allocator, file_path: []const u8) ![]const []const u8 {
     // Peek at most the first 8 KiB; frontmatter lives at the very top
     // and rules files are small. Failure to read -> treat as no gating.
@@ -1135,6 +1136,23 @@ fn parseFrontmatterPaths(allocator: std.mem.Allocator, file_path: []const u8) ![
     defer allocator.free(peek.bytes);
 
     const block = frontmatter.extract(peek.bytes) orelse return &.{};
+
+    // Documented tolerance: when the YAML between the markers does not parse,
+    // the frontmatter is ignored and the rule loads as if it had no `paths`.
+    // Nothing on the path below checks well-formedness -- `extract` only finds
+    // the two `---` fences, and `getListValue` is a lenient per-line scanner
+    // that salvages `src/**` out of the unterminated flow sequence
+    // `paths: ["src/**"`. One such pattern is enough to set `any_specific`,
+    // after which the rule is gated out at launch and the team's rule is gone
+    // from every session with no diagnostic to go on. Degrade instead.
+    if (!frontmatter.isWellFormed(block.body)) {
+        std.log.debug(
+            "instructions: frontmatter in {s} does not parse; loading the rule as if it had no paths",
+            .{file_path},
+        );
+        return &.{};
+    }
+
     // Accept `paths` (reference key) or `globs` (alias). Read as a LIST: the
     // documented spelling is a YAML block sequence
     //
@@ -2029,14 +2047,26 @@ fn parseImports(allocator: std.mem.Allocator, text: []const u8) ![][]u8 {
             if (in_inline or ch != '@') continue;
 
             var j = i + 1;
-            while (j < line.len and !isImportTerminator(line[j])) : (j += 1) {}
+            while (j < line.len) {
+                // A backslash escapes the space that follows it, which is how
+                // a path containing spaces is imported: `@Design\ Docs/api.md`
+                // names a file in a folder called `Design Docs`. Nothing else
+                // is escapable, so an unescaped space still ends the token and
+                // the scan never runs to end of line.
+                if (line[j] == '\\' and j + 1 < line.len and line[j + 1] == ' ') {
+                    j += 2;
+                    continue;
+                }
+                if (isImportTerminator(line[j])) break;
+                j += 1;
+            }
             if (j <= i + 1) continue;
 
             var token = std.mem.trim(u8, line[i + 1 .. j], " \t\"'");
             token = trimImportToken(token);
             if (!looksLikeImportPath(token)) continue;
 
-            try out.append(try allocator.dupe(u8, token));
+            try out.append(try unescapeImportSpaces(allocator, token));
             i = j;
         }
     }
@@ -2074,7 +2104,27 @@ fn parseIncludeDirective(allocator: std.mem.Allocator, trimmed: []const u8) !?[]
     if (cleaned.len == 0) return null;
 
     // For @include directives, accept any path since user intent is explicit.
-    return try allocator.dupe(u8, cleaned);
+    // The `\<space>` escape is still honoured so the three spellings of a path
+    // with spaces -- quoted, bare (an `@include` path runs to end of line) and
+    // escaped -- all name the same file.
+    return try unescapeImportSpaces(allocator, cleaned);
+}
+
+/// Resolve the `\<space>` escape an import path uses to carry a literal space:
+/// "To import a file whose path contains spaces, put a backslash before each
+/// space." Only a space is escapable, so every other backslash stays a literal
+/// path byte.
+fn unescapeImportSpaces(allocator: std.mem.Allocator, token: []const u8) ![]u8 {
+    var out = try std.array_list.Managed(u8).initCapacity(allocator, token.len);
+    errdefer out.deinit();
+
+    var i: usize = 0;
+    while (i < token.len) : (i += 1) {
+        // Drop the backslash; the space it escapes is appended next round.
+        if (token[i] == '\\' and i + 1 < token.len and token[i + 1] == ' ') continue;
+        out.appendAssumeCapacity(token[i]);
+    }
+    return out.toOwnedSlice();
 }
 
 /// Resolve an @include / @import path token against its importer, with
@@ -2434,6 +2484,103 @@ test "parse import directives skips fenced and inline code" {
     try testing.expectEqual(@as(usize, 2), imports.len);
     try testing.expectEqualStrings("docs/root.md", imports[0]);
     try testing.expectEqualStrings("docs/one.md", imports[1]);
+}
+
+test "parse import path with escaped spaces" {
+    const allocator = testing.allocator;
+    // A backslash before a space keeps the space in the path; an unescaped
+    // space still ends the token, so the second line imports nothing (`Other`
+    // is not an import path). Both forms name the same two files.
+    const text =
+        \\- API conventions @Design\ Docs/api.md
+        \\- Other conventions @Other Docs/misc.md
+    ;
+
+    const imports = try parseImports(allocator, text);
+    defer freeStringSliceMutable(allocator, imports);
+
+    try testing.expectEqual(@as(usize, 1), imports.len);
+    try testing.expectEqualStrings("Design Docs/api.md", imports[0]);
+}
+
+test "parse import path with escaped spaces does not run to end of line" {
+    const allocator = testing.allocator;
+    // Every escape is honoured, and the prose that follows the last
+    // (unescaped) space is not swallowed into the path.
+    const text = "See @a\\ b/c\\ d.md for the rules, and nothing after it.\n";
+
+    const imports = try parseImports(allocator, text);
+    defer freeStringSliceMutable(allocator, imports);
+
+    try testing.expectEqual(@as(usize, 1), imports.len);
+    try testing.expectEqualStrings("a b/c d.md", imports[0]);
+}
+
+test "parse import path keeps a backslash that escapes nothing" {
+    const allocator = testing.allocator;
+    // Only a space is escapable: a backslash anywhere else is a literal byte
+    // of the path, not an escape that eats the next character.
+    const text = "@docs\\sub/notes.md\n";
+
+    const imports = try parseImports(allocator, text);
+    defer freeStringSliceMutable(allocator, imports);
+
+    try testing.expectEqual(@as(usize, 1), imports.len);
+    try testing.expectEqualStrings("docs\\sub/notes.md", imports[0]);
+}
+
+test "parse @include honours escaped spaces" {
+    const allocator = testing.allocator;
+    const text =
+        \\@include Design\ Docs/api.md
+        \\@include "Other Docs/misc.md"
+    ;
+
+    const imports = try parseImports(allocator, text);
+    defer freeStringSliceMutable(allocator, imports);
+
+    try testing.expectEqual(@as(usize, 2), imports.len);
+    try testing.expectEqualStrings("Design Docs/api.md", imports[0]);
+    try testing.expectEqualStrings("Other Docs/misc.md", imports[1]);
+}
+
+test "escaped-space import resolves to the file on disk" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "Design Docs");
+    try tmp.dir.createDirPath(rt.io, "Other Docs");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "Design Docs/api.md",
+        .data = "Escaped import body.\n",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "Other Docs/misc.md",
+        .data = "Unescaped import body.\n",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "CLAUDE.md",
+        .data = "# Project notes\n\n- API conventions @Design\\ Docs/api.md\n- Other conventions @Other Docs/misc.md\n",
+    });
+
+    const entries = try discover(allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+    });
+    defer freeEntries(allocator, entries);
+
+    var saw_escaped = false;
+    var saw_unescaped = false;
+    for (entries) |e| {
+        if (std.mem.indexOf(u8, e.content, "Escaped import body.") != null) saw_escaped = true;
+        if (std.mem.indexOf(u8, e.content, "Unescaped import body.") != null) saw_unescaped = true;
+    }
+    try testing.expect(saw_escaped);
+    // The unescaped spelling stops at the space, so `Other` names no file.
+    try testing.expect(!saw_unescaped);
 }
 
 test "stripHtmlComments removes a standalone block comment" {
@@ -3077,6 +3224,50 @@ test "trailing /** is stripped so the dir itself matches" {
         });
         defer freeEntries(testing.allocator, entries);
         try testing.expect(entriesContainSource(entries, "api.md"));
+    }
+}
+
+test "rule with unparseable frontmatter loads unscoped" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".claude/rules");
+    // The flow sequence after `paths:` never closes, so no YAML parser accepts
+    // this block. A lenient line scanner still salvages `src/**` out of it,
+    // which used to gate the rule out of every session whose target paths were
+    // elsewhere -- the opposite of the documented tolerance, which is to
+    // ignore the frontmatter and load the rule as if it had no `paths`.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/broken.md",
+        .data = "---\npaths: [\"src/**\"\n  bad: value\n---\n\n# Broken frontmatter rule\n\nBody survives.\n",
+    });
+    // A well-formed sibling with the same patterns still gates: the fix must
+    // not widen into ignoring a paths field that does parse.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/scoped.md",
+        .data = "---\npaths:\n  - \"src/**\"\n---\n\n# Scoped rule\n",
+    });
+
+    const targets = [_][]const u8{"docs/readme.md"};
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .target_paths = &targets,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    try testing.expect(entriesContainSource(entries, "broken.md"));
+    try testing.expect(!entriesContainSource(entries, "scoped.md"));
+    for (entries) |e| {
+        if (std.mem.endsWith(u8, e.source, "broken.md")) {
+            // Loaded unconditionally...
+            try testing.expectEqual(@as(usize, 0), e.globs.len);
+            // ...and the frontmatter text itself still does not reach context.
+            try testing.expect(std.mem.indexOf(u8, e.content, "bad: value") == null);
+            try testing.expect(std.mem.indexOf(u8, e.content, "Body survives.") != null);
+        }
     }
 }
 
