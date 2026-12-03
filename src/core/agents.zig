@@ -326,9 +326,10 @@ fn appendDiscoveredAgents(
     try appendFromDir(allocator, out, workspace_dir, .workspace);
 
     // Plugin agents: each enabled plugin may ship an agents/ dir under its root
-    // (plugins-04). Appended last so a plugin agent overrides a same-named
-    // builtin/user/workspace agent via the last-wins `upsert`, mirroring the
-    // plugin-skills loader in skills.zig:appendPluginSkills.
+    // (plugins-04). Each is loaded under its scoped `<plugin>:<name>` name, so
+    // unlike the roots above it cannot collide with -- and therefore cannot
+    // shadow -- a builtin/user/workspace agent. Mirrors the plugin-skills
+    // loader in skills.zig:appendPluginSkills.
     appendPluginAgents(allocator, out, cwd) catch {};
 }
 
@@ -507,10 +508,10 @@ fn appendFromDir(
 
 /// Load agent definitions from every enabled plugin's `agents/` subdirectory
 /// (plugins-04). Direct analog of `skills.zig:appendPluginSkills`: iterate the
-/// installed plugins, skip the disabled ones, join `<root>/agents`, and reuse
-/// the existing `appendFromDir` machinery (which tolerates a missing dir). Each
+/// installed plugins, skip the disabled ones, and walk `<root>/agents`. Each
 /// agent loaded here is stamped with the `.plugin` scope so `agents show`
-/// reveals it came from a plugin. Failures are swallowed so one broken plugin
+/// reveals it came from a plugin, and carries the SCOPED name described on
+/// `appendPluginAgentsFromDir`. Failures are swallowed so one broken plugin
 /// cannot wedge the whole agents list (mirrors the `catch {}` in skills.zig).
 fn appendPluginAgents(
     allocator: std.mem.Allocator,
@@ -522,30 +523,117 @@ fn appendPluginAgents(
     defer plugins_mod.freeList(allocator, plugin_list);
     for (plugin_list) |plugin| {
         if (!plugin.enabled) continue;
+        // A plugin whose manifest `name` is empty cannot be namespaced, and an
+        // un-namespaced plugin agent would shadow a builtin under its bare
+        // name. Fail closed: contribute nothing rather than something
+        // unaddressable. (The same reasoning the `plugin_name` stamp uses for
+        // a plugin agent's inline `mcpServers`.)
+        if (plugin.name.len == 0) continue;
         const agents_dir = std.fs.path.join(allocator, &.{ plugin.root_path, "agents" }) catch continue;
         defer allocator.free(agents_dir);
-        appendFromDir(allocator, out, agents_dir, .plugin) catch continue;
-        // Attribute whatever this plugin just contributed. Keyed on "plugin
-        // scope and not yet attributed" rather than on an index range, because
-        // `appendFromDir` UPSERTS: a plugin agent that replaces a same-named
-        // earlier one lands at that entry's old index, not at the tail. Every
-        // `.plugin` entry an earlier iteration left behind already carries its
-        // own name, so an unnamed one can only have come from this plugin.
-        stampPluginName(allocator, out.items, plugin.name);
+        appendPluginAgentsFromDir(allocator, out, agents_dir, plugin.name, "", 0) catch continue;
     }
 }
 
-/// Fill in `plugin_name` on every `.plugin`-scope agent that does not have one
-/// yet. A failed dupe leaves the agent unattributed, which the MCP merge reads
-/// as "cannot be namespaced" and refuses to trust -- fail-closed, not
-/// fail-open.
-fn stampPluginName(allocator: std.mem.Allocator, items: []AgentSpec, plugin_name: []const u8) void {
-    for (items) |*agent| {
-        if (agent.scope != .plugin or agent.plugin_name.len > 0) continue;
-        const dup = allocator.dupe(u8, plugin_name) catch continue;
-        allocator.free(agent.plugin_name);
-        agent.plugin_name = dup;
+/// How deep into `agents/` the subfolder walk goes before giving up. A plugin
+/// laying its agents out more than this many levels down is indistinguishable
+/// from a symlink loop, and the scoped name would be unusable anyway.
+const max_plugin_agent_depth: usize = 8;
+
+/// Walk one level of a plugin's `agents/` tree, loading every definition under
+/// its documented SCOPED name.
+///
+/// A plugin agent is addressed as `<plugin>:<subfolder>:...:<name>` -- Claude
+/// Code "joins the plugin name, each subfolder name, and the file name with
+/// colons to form the agent's scoped name", and `<name>` is the frontmatter
+/// `name` when present, otherwise the file name. `agents/review/security.md`
+/// in `my-plugin` is therefore `my-plugin:review:security`, which is the name
+/// `--agent`, `agents show` and the Task tool's `subagent_type` all take.
+///
+/// Namespacing is not cosmetic. Without it a plugin's `agents/reviewer.md`
+/// upserted over the BUILTIN `reviewer` (plugin agents are appended last), so
+/// sideloading a plugin silently replaced a session agent the operator never
+/// asked it to touch, and the scoped name the docs promise resolved to
+/// nothing. The same reasoning -- and the same `<plugin>:<component>` spelling
+/// -- as `skills.zig:appendPluginSkills`.
+///
+/// `name_prefix` is the colon-joined subfolder path walked so far ("" at the
+/// `agents/` root). `upsert` still de-dupes, so two plugins of the same name
+/// collide on the scoped name exactly as they did on the bare one.
+fn appendPluginAgentsFromDir(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed(AgentSpec),
+    root: []const u8,
+    plugin_name: []const u8,
+    name_prefix: []const u8,
+    depth: usize,
+) !void {
+    if (depth > max_plugin_agent_depth) return;
+
+    var dir = std.Io.Dir.cwd().openDir(rt.io, root, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        error.NotDir => return,
+        error.AccessDenied => return,
+        else => return err,
+    };
+    defer dir.close(rt.io);
+
+    var it = dir.iterate();
+    while (try it.next(rt.io)) |entry| {
+        const path = try std.fs.path.join(allocator, &.{ root, entry.name });
+        defer allocator.free(path);
+
+        if (entry.kind == .directory) {
+            const nested = if (name_prefix.len == 0)
+                try allocator.dupe(u8, entry.name)
+            else
+                try std.fmt.allocPrint(allocator, "{s}:{s}", .{ name_prefix, entry.name });
+            defer allocator.free(nested);
+            try appendPluginAgentsFromDir(allocator, out, path, plugin_name, nested, depth + 1);
+            continue;
+        }
+        if (entry.kind != .file) continue;
+
+        var agent = if (std.mem.endsWith(u8, entry.name, ".json"))
+            try loadFile(allocator, path, .plugin)
+        else if (std.mem.endsWith(u8, entry.name, ".md"))
+            try loadMarkdownFile(allocator, path, entry.name, .plugin)
+        else
+            continue;
+
+        // On OOM here the agent would stay under its bare name and shadow a
+        // builtin, so drop it instead of appending it unscoped.
+        scopePluginAgent(allocator, &agent, plugin_name, name_prefix) catch |err| {
+            agent.deinit(allocator);
+            return err;
+        };
+        try upsert(out, allocator, agent);
     }
+}
+
+/// Rewrite `agent.name` to its scoped `<plugin>:<prefix>:<name>` form and
+/// record which plugin supplied it. The attribution is load-bearing, not
+/// decorative: the MCP merge needs it to namespace a plugin agent's inline
+/// `mcpServers` as `plugin:<plugin>:<server>`, and an unattributed plugin
+/// agent has those servers dropped (fail-closed).
+fn scopePluginAgent(
+    allocator: std.mem.Allocator,
+    agent: *AgentSpec,
+    plugin_name: []const u8,
+    name_prefix: []const u8,
+) !void {
+    const scoped = if (name_prefix.len == 0)
+        try std.fmt.allocPrint(allocator, "{s}:{s}", .{ plugin_name, agent.name })
+    else
+        try std.fmt.allocPrint(allocator, "{s}:{s}:{s}", .{ plugin_name, name_prefix, agent.name });
+    errdefer allocator.free(scoped);
+
+    const attribution = try allocator.dupe(u8, plugin_name);
+
+    allocator.free(agent.name);
+    agent.name = scoped;
+    allocator.free(agent.plugin_name);
+    agent.plugin_name = attribution;
 }
 
 /// Env var `--agents <json>` is passed through as (set via `env.setOverride`
@@ -1298,19 +1386,20 @@ test "--bare keeps the subagents of a plugin loaded with --plugin-dir, and drops
     try env_mod.setOverride("XDG_CONFIG_HOME", "");
     try env_mod.setOverride(@import("plugins.zig").ENV_CLI_PLUGIN_DIRS, plug_dir);
 
-    // Control: both plugins' agents are present without the flag.
+    // Control: both plugins' agents are present without the flag. Each under
+    // its scoped `<plugin>:<name>` name.
     {
         const found = try list(testing.allocator, cwd);
         defer freeList(testing.allocator, found);
-        try testing.expect(hasAgentNamed(found, "stale-probe"));
-        try testing.expect(hasAgentNamed(found, "flag-probe"));
+        try testing.expect(hasAgentNamed(found, "installedplug:stale-probe"));
+        try testing.expect(hasAgentNamed(found, "flagplug:flag-probe"));
     }
 
     try env_mod.setOverride("ZCODE_SIMPLE", "1");
     const bare = try list(testing.allocator, cwd);
     defer freeList(testing.allocator, bare);
-    try testing.expect(!hasAgentNamed(bare, "stale-probe"));
-    try testing.expect(hasAgentNamed(bare, "flag-probe"));
+    try testing.expect(!hasAgentNamed(bare, "installedplug:stale-probe"));
+    try testing.expect(hasAgentNamed(bare, "flagplug:flag-probe"));
 }
 
 fn hasAgentNamed(agents: []const AgentSpec, name: []const u8) bool {
@@ -1991,7 +2080,7 @@ test "Task 17.4: enabled plugin agents/ dir surfaces with plugin scope" {
     const agents = try list(allocator, cwd);
     defer freeList(allocator, agents);
 
-    const found = agentInList(agents, "reviewer_plug") orelse return error.MissingPluginAgent;
+    const found = agentInList(agents, "pluga:reviewer_plug") orelse return error.MissingPluginAgent;
     try testing.expectEqual(AgentScope.plugin, found.scope);
     try testing.expectEqual(AgentMode.review, found.mode);
     // bench-r10-r2: the SCOPE tag alone cannot say which plugin, and the MCP
@@ -2062,18 +2151,22 @@ test "Task 17.4: disabled plugin agents are absent from list" {
     const agents = try list(allocator, cwd);
     defer freeList(allocator, agents);
 
+    try testing.expect(agentInList(agents, "plugb:ghost_agent") == null);
     try testing.expect(agentInList(agents, "ghost_agent") == null);
 }
 
-test "Task 17.4: plugin agent colliding with a builtin does not crash and the plugin wins" {
+test "Task 17.4: a plugin agent named like a builtin does not shadow it" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     // An enabled user-scope plugin ships agents/reviewer.json named "reviewer",
-    // which collides with the builtin "reviewer". Plugin agents are appended
-    // last, so the last-wins upsert means the plugin definition wins (scope
-    // becomes .plugin). The list must not crash or duplicate the name.
+    // the same name as the BUILTIN reviewer. Plugin agents are appended last,
+    // so before the scoped name went in the last-wins upsert silently replaced
+    // the builtin: loading any plugin that happened to ship `agents/review*`
+    // changed what `--agent reviewer` ran. The documented name is
+    // `<plugin>:<name>`, so the two cannot collide -- both must be present,
+    // each with its own prompt.
     try tmp.dir.createDirPath(rt.io, ".zcode/plugins/plugc/agents");
     try tmp.dir.writeFile(rt.io, .{
         .sub_path = ".zcode/plugins/plugc/plugin.json",
@@ -2100,14 +2193,110 @@ test "Task 17.4: plugin agent colliding with a builtin does not crash and the pl
     const agents = try list(allocator, cwd);
     defer freeList(allocator, agents);
 
-    // Exactly one "reviewer" entry (no duplication on collision).
-    var count: usize = 0;
+    // Exactly one entry per name (no duplication).
+    var bare_count: usize = 0;
+    var scoped_count: usize = 0;
     for (agents) |a| {
-        if (eqlIgnoreCase(a.name, "reviewer")) count += 1;
+        if (eqlIgnoreCase(a.name, "reviewer")) bare_count += 1;
+        if (eqlIgnoreCase(a.name, "plugc:reviewer")) scoped_count += 1;
     }
-    try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqual(@as(usize, 1), bare_count);
+    try testing.expectEqual(@as(usize, 1), scoped_count);
 
-    const found = agentInList(agents, "reviewer") orelse return error.MissingReviewer;
+    // The builtin survives, with its own prompt untouched.
+    const builtin = agentInList(agents, "reviewer") orelse return error.MissingReviewer;
+    try testing.expectEqual(AgentScope.builtin, builtin.scope);
+    try testing.expect(!std.mem.eql(u8, "plugin-provided reviewer override", builtin.system_prompt));
+
+    // And the plugin's own copy is reachable under its scoped name.
+    const scoped = agentInList(agents, "plugc:reviewer") orelse return error.MissingPluginReviewer;
+    try testing.expectEqual(AgentScope.plugin, scoped.scope);
+    try testing.expectEqualStrings("plugc", scoped.plugin_name);
+    try testing.expectEqualStrings("plugin-provided reviewer override", scoped.system_prompt);
+}
+
+test "a --plugin-dir plugin's agent resolves by its documented plugin:agent name" {
+    // bench-r14: `--agent benchplug:reviewer --plugin-dir <plug>` exited 2 with
+    // `agent not found`. `appendPluginAgents` loaded the file and stamped the
+    // scope, but never formed the scoped name the docs promise, and
+    // `findByName` only ever compares against `agent.name`. The agent was
+    // therefore reachable ONLY under its bare name -- where it also shadowed
+    // the builtin -- so the name an operator is told to pass resolved to
+    // nothing.
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.createDirPath(rt.io, ".claude-plugin");
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude-plugin/plugin.json",
+        .data =
+        \\{"name":"benchplug","version":"0.0.1","description":"d"}
+        ,
+    });
+    // Both layouts the docs name: a file at the `agents/` root, and one in a
+    // subfolder whose name joins into the scoped name.
+    try plug_tmp.dir.createDirPath(rt.io, "agents/review");
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "agents/reviewer.md",
+        .data =
+        \\---
+        \\name: reviewer
+        \\description: review the bench changes
+        \\---
+        \\
+        \\You are the bench plugin reviewer.
+        \\
+        ,
+    });
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "agents/review/security.md",
+        .data =
+        \\---
+        \\description: review security
+        \\---
+        \\
+        \\You are the bench plugin security reviewer.
+        \\
+        ,
+    });
+    const plug_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &plug_tmp);
+    defer allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(@import("plugins.zig").ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    // The name `--agent` is given resolves...
+    var found = (try findByName(allocator, cwd, "benchplug:reviewer")) orelse
+        return error.MissingScopedPluginAgent;
+    defer found.deinit(allocator);
     try testing.expectEqual(AgentScope.plugin, found.scope);
-    try testing.expectEqualStrings("plugin-provided reviewer override", found.system_prompt);
+    try testing.expectEqualStrings("benchplug", found.plugin_name);
+    try testing.expect(std.mem.indexOf(u8, found.system_prompt, "bench plugin reviewer") != null);
+
+    // ...a subfolder contributes its own segment, and the file name is the
+    // last one when the frontmatter sets no `name`...
+    var nested = (try findByName(allocator, cwd, "benchplug:review:security")) orelse
+        return error.MissingNestedPluginAgent;
+    defer nested.deinit(allocator);
+    try testing.expectEqual(AgentScope.plugin, nested.scope);
+
+    // ...and the builtin `reviewer` is still the builtin.
+    var builtin = (try findByName(allocator, cwd, "reviewer")) orelse
+        return error.MissingBuiltinReviewer;
+    defer builtin.deinit(allocator);
+    try testing.expectEqual(AgentScope.builtin, builtin.scope);
 }

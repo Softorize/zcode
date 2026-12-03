@@ -301,9 +301,12 @@ pub fn disableAll(allocator: std.mem.Allocator, cwd: []const u8, scope: Scope) !
     return count;
 }
 
-/// Derive the canonical `name@marketplace` id for a plugin. A locally-installed
-/// plugin with no remote source uses the `@local` sentinel (matches the
-/// reference's inline-marketplace intent). Caller owns the returned slice.
+/// Derive the canonical `name@<origin>` id for a plugin. `marketplace` is the
+/// origin: a real marketplace name, or one of the reserved origin sentinels
+/// (`local` for a locally-installed plugin with no remote source, `inline` for
+/// one sideloaded with `--plugin-dir`). Null means `local`, the default for a
+/// bare reference the user typed. Callers that know the origin pass
+/// `plugins.PluginOrigin.marketplace()`. Caller owns the returned slice.
 pub fn pluginId(allocator: std.mem.Allocator, name: []const u8, marketplace: ?[]const u8) ![]u8 {
     const mkt = marketplace orelse "local";
     return std.fmt.allocPrint(allocator, "{s}@{s}", .{ name, mkt });
