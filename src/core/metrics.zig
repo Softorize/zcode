@@ -191,12 +191,18 @@ pub const Names = struct {
     /// long-running REPL that outlives its session still accumulates.
     pub const lines_added_total = "zcode_lines_added_total";
     pub const lines_removed_total = "zcode_lines_removed_total";
-    /// Running total of wall time spent inside provider HTTP calls,
-    /// matching claude-code-main/src/bootstrap/state.ts
-    /// totalAPIDuration. Feeds the "Total duration (API)" line in
-    /// /cost output so users can see how much of their session was
-    /// "the model is thinking" vs tool-execution vs idle.
-    pub const api_duration_ms_total = "zcode_api_duration_ms_total";
+    /// Running total of wall time spent inside provider HTTP calls. Feeds
+    /// the "Total duration (API)" line in /cost output and the SDK result
+    /// envelope's `duration_api_ms`, so a user (or a scripted caller) can see
+    /// how much of a run was "the model is thinking" vs tool-execution vs
+    /// idle.
+    ///
+    /// Denominated in NANOSECONDS, not milliseconds, because its consumers
+    /// want sub-millisecond calls counted: accumulating whole milliseconds
+    /// floored every call against a fast endpoint to zero, so a run against a
+    /// local endpoint reported `duration_api_ms: 0` however many requests it
+    /// made. Read it through `getTotalApiDurationMs`, never raw.
+    pub const api_duration_ns_total = "zcode_api_duration_ns_total";
 };
 
 /// Add to the per-process lines-added / lines-removed counters. Safe
@@ -208,12 +214,21 @@ pub fn addToTotalLinesChanged(added: u64, removed: u64) void {
     if (removed > 0) globalMetrics().incrementBy(Names.lines_removed_total, removed);
 }
 
-/// Add to the per-process API duration counter (milliseconds). Called
-/// from the provider HTTP wrapper on every successful response so
-/// /cost can report how much wall-clock time was spent waiting on
-/// the model. Safe to call from any thread.
-pub fn addToTotalApiDurationMs(ms: u64) void {
-    if (ms > 0) globalMetrics().incrementBy(Names.api_duration_ms_total, ms);
+/// Add to the per-process API duration counter. Called from BOTH provider
+/// transports (streaming and non-streaming) around the curl invocation, so
+/// every attempt a turn makes is counted whether it succeeded or failed.
+/// Safe to call from any thread.
+///
+/// Takes nanoseconds: see `Names.api_duration_ns_total` for why the counter
+/// is not denominated in the milliseconds its consumers report.
+pub fn addToTotalApiDurationNanos(ns: u64) void {
+    if (ns > 0) globalMetrics().incrementBy(Names.api_duration_ns_total, ns);
+}
+
+/// Wall milliseconds spent inside provider HTTP calls so far, truncated from
+/// the nanosecond counter. The one correct way to read that counter.
+pub fn getTotalApiDurationMs() u64 {
+    return globalMetrics().getCounter(Names.api_duration_ns_total) / std.time.ns_per_ms;
 }
 
 /// Session start nanosecond timestamp. Captured lazily on first read
@@ -241,6 +256,59 @@ pub fn getSessionWallDurationMs() u64 {
     if (delta_ns <= 0) return 0;
     return @intCast(@divTrunc(delta_ns, std.time.ns_per_ms));
 }
+
+/// One timed span of agent work, carrying the two durations the SDK
+/// `result` envelope documents side by side:
+///
+///   - `duration_ms` -- wall time the whole turn took, including tool
+///     execution, hook processes and permission gating.
+///   - `duration_api_ms` -- the part of that wall time spent waiting inside
+///     provider HTTP calls, taken as the delta of the process-wide
+///     `api_duration_ns_total` counter (which `providers/common.zig` feeds
+///     from each model-generation attempt) across the span.
+///
+/// The pair is what lets a scripted caller tell "the model was slow" from
+/// "our own tools were slow", so both have to be real measurements: a
+/// builder that leaves them at their struct defaults ships `0`/`0`, which
+/// reads as a run that took no time at all.
+///
+/// Wall time is measured on the MONOTONIC clock, so a wall-clock adjustment
+/// mid-turn cannot make a turn look negative or hours long. `wallMs` reports
+/// at least 1 for any span that was actually entered and exited, because a
+/// turn that really happened did not take zero time -- it took less than the
+/// millisecond this field is denominated in.
+pub const DurationSpan = struct {
+    timer: ?clock.Timer,
+    api_ns_at_start: u64,
+
+    pub fn start() DurationSpan {
+        return .{
+            .timer = clock.Timer.start() catch null,
+            .api_ns_at_start = globalMetrics().getCounter(Names.api_duration_ns_total),
+        };
+    }
+
+    /// Wall milliseconds elapsed since `start`. 0 only when the monotonic
+    /// timer was unavailable, which is the one case where there is no honest
+    /// measurement to report.
+    pub fn wallMs(self: *DurationSpan) i64 {
+        if (self.timer) |*t| {
+            const ns = t.read();
+            const ms = ns / std.time.ns_per_ms;
+            return @intCast(if (ms == 0) 1 else ms);
+        }
+        return 0;
+    }
+
+    /// Milliseconds this span spent inside provider HTTP calls. Zero is a
+    /// truthful answer here: a turn that a hook blocked, or that was served
+    /// entirely from a cached/synthesized reply, made no provider call.
+    pub fn apiMs(self: *const DurationSpan) i64 {
+        const now = globalMetrics().getCounter(Names.api_duration_ns_total);
+        if (now <= self.api_ns_at_start) return 0;
+        return @intCast((now - self.api_ns_at_start) / std.time.ns_per_ms);
+    }
+};
 
 /// Count newlines in a slice. A trailing byte that isn't '\n' still
 /// counts as its own line (so "a\nb" is 2 lines). Empty string is 0
@@ -350,12 +418,12 @@ test "addToTotalLinesChanged accumulates on the global counter" {
     try testing.expectEqual(before_removed + 3, globalMetrics().getCounter(Names.lines_removed_total));
 }
 
-test "addToTotalApiDurationMs accumulates and ignores zero" {
-    const before = globalMetrics().getCounter(Names.api_duration_ms_total);
-    addToTotalApiDurationMs(0); // no-op
-    addToTotalApiDurationMs(120);
-    addToTotalApiDurationMs(80);
-    try testing.expectEqual(before + 200, globalMetrics().getCounter(Names.api_duration_ms_total));
+test "addToTotalApiDurationNanos accumulates and ignores zero" {
+    const before = globalMetrics().getCounter(Names.api_duration_ns_total);
+    addToTotalApiDurationNanos(0); // no-op
+    addToTotalApiDurationNanos(120);
+    addToTotalApiDurationNanos(80);
+    try testing.expectEqual(before + 200, globalMetrics().getCounter(Names.api_duration_ns_total));
 }
 
 test "getSessionWallDurationMs returns a non-negative value" {
@@ -387,4 +455,38 @@ test "labeled name construction" {
     defer testing.allocator.free(name);
 
     try testing.expectEqualStrings("zcode_errors{provider=\"openai\",type=\"timeout\"}", name);
+}
+
+test "DurationSpan: a span that actually ran never reports zero wall time" {
+    var span = DurationSpan.start();
+    // Busy work rather than a sleep: the point is that even a span shorter
+    // than a millisecond reports a duration, because the result-envelope
+    // field it fills reads 0 as "this run was instantaneous".
+    var sink: u64 = 0;
+    var i: u64 = 0;
+    while (i < 10_000) : (i += 1) sink +%= i;
+    try testing.expect(sink != 0);
+    try testing.expect(span.wallMs() >= 1);
+}
+
+test "DurationSpan: apiMs is the counter delta over the span, in milliseconds" {
+    var span = DurationSpan.start();
+    // Two provider attempts' worth of nanoseconds: 7ms and 3ms.
+    addToTotalApiDurationNanos(7 * std.time.ns_per_ms);
+    addToTotalApiDurationNanos(3 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(i64, 10), span.apiMs());
+
+    // A span opened after them sees none of it -- the figure is per-span, not
+    // the process total, so one turn never inherits an earlier turn's API time.
+    const later = DurationSpan.start();
+    try testing.expectEqual(@as(i64, 0), later.apiMs());
+}
+
+test "api duration counts sub-millisecond calls: 600us x 3 is 1ms, not 0" {
+    const before = getTotalApiDurationMs();
+    var i: usize = 0;
+    while (i < 3) : (i += 1) addToTotalApiDurationNanos(600 * std.time.ns_per_us);
+    // Accumulating whole milliseconds instead floored each of the three calls
+    // to zero and reported no API time at all.
+    try testing.expectEqual(before + 1, getTotalApiDurationMs());
 }

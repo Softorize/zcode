@@ -56,6 +56,7 @@ const prompt_sections = @import("../core/prompt_sections.zig");
 const tool_schemas = @import("../tools/tool_schemas.zig");
 const agents_mod = @import("../core/agents.zig");
 const uuid_mod = @import("../core/uuid.zig");
+const metrics_mod = @import("../core/metrics.zig");
 const plugins_mod = @import("../core/plugins.zig");
 const http_common = @import("../providers/common.zig");
 const permission_decision_mod = @import("../core/permission_decision.zig");
@@ -246,12 +247,23 @@ const ToolEvent = struct {
     /// tool that ran and reported its own failure (an MCP server's
     /// `isError: true`, carried on `ToolTrace.tool_error`).
     is_error: bool,
+    /// Per-step token usage of the model response that requested this call,
+    /// carried through from `ToolTrace.request_usage` so the `assistant`
+    /// event for this `tool_use` block can report its own step's usage.
+    /// Null for a call no model response asked for (the bare-shell direct
+    /// dispatch), in which case the event carries no `usage` key.
+    usage: ?output.Usage,
+    /// The de-duplication id for that response, shared by every event emitted
+    /// from it -- see `output.Result.message_id`. Owned; empty when the call
+    /// had no requesting response.
+    message_id: []u8,
 
     fn deinit(self: *ToolEvent, allocator: std.mem.Allocator) void {
         allocator.free(self.tool_use_id);
         allocator.free(self.name);
         allocator.free(self.input_json);
         allocator.free(self.output_text);
+        if (self.message_id.len > 0) allocator.free(self.message_id);
     }
 };
 
@@ -274,6 +286,35 @@ const UserMessageRecord = struct {
 fn freeOwnedStrings(allocator: std.mem.Allocator, items: [][]u8) void {
     for (items) |i| allocator.free(i);
     if (items.len > 0) allocator.free(items);
+}
+
+/// Map a runtime per-response usage snapshot onto the SDK wire `usage` shape.
+/// Null when no model response produced the thing being stamped, so the
+/// `usage` key is omitted rather than reported as an all-zero block that
+/// would claim a step with no tokens.
+fn usageFromResponse(u: agent_runtime.ResponseUsage) ?output.Usage {
+    if (u.response_index == 0) return null;
+    return .{
+        .input_tokens = u.input_tokens,
+        .output_tokens = u.output_tokens,
+        .cache_read_input_tokens = u.cache_read_input_tokens,
+        .cache_creation_input_tokens = u.cache_creation_input_tokens,
+    };
+}
+
+/// The id every `assistant` event emitted from the same model response
+/// shares, so a host summing per-step usage can de-duplicate the events a
+/// single multi-tool response produced ("all messages in that turn share the
+/// same ID, so deduplicate by ID to avoid double-counting").
+///
+/// Derived from the session id and the response's own sequence number rather
+/// than invented per event: a fresh uuid per event would label every event as
+/// its own step and inflate any sum over them. It is zcode's own id, not the
+/// provider's `message.id` -- zcode does not carry that out of the provider
+/// layer -- but it is stable, unique within the run, and groups exactly the
+/// events the de-duplication contract is about.
+fn messageIdFor(allocator: std.mem.Allocator, session_id: []const u8, response_index: usize) ![]u8 {
+    return std.fmt.allocPrint(allocator, "msg_{s}_{d}", .{ session_id, response_index });
 }
 
 /// Map a finished turn's `ToolTrace` list into owned `ToolEvent`s. Caller owns
@@ -303,6 +344,11 @@ fn buildToolEvents(
         const input_json = try args_json.toJsonObject(allocator, t.args);
         errdefer allocator.free(input_json);
         const output_text = try allocator.dupe(u8, t.output);
+        errdefer allocator.free(output_text);
+        const message_id: []u8 = if (t.request_usage.response_index > 0)
+            try messageIdFor(allocator, session_id, t.request_usage.response_index)
+        else
+            &.{};
         const denied = t.approval_state == .denied or t.approval_state == .blocked;
         out[idx] = .{
             .tool_use_id = id,
@@ -311,6 +357,8 @@ fn buildToolEvents(
             .output_text = output_text,
             .denied = denied,
             .is_error = denied or !t.executed or t.tool_error,
+            .usage = usageFromResponse(t.request_usage),
+            .message_id = message_id,
         };
         built += 1;
     }
@@ -1219,6 +1267,12 @@ fn runTurn(
     reporter: ?repl_mod.ProgressReporter,
 ) !TurnOutcome {
     const allocator = rc.allocator;
+    // Both documented duration fields are measured across THIS turn -- from
+    // here, not from process start, so a long-lived stream-json session
+    // reports each turn's own duration rather than its age. Opened before the
+    // runtime is built, because building it (and running the prompt's slash
+    // expansion and its UserPromptSubmit hooks) is time the caller waited.
+    var span = metrics_mod.DurationSpan.start();
     var runtime = try buildRuntime(rc);
     defer runtime.deinit();
     prompt_sections.setGlobal(&runtime.prompt_sections_registry);
@@ -1405,6 +1459,12 @@ fn runTurn(
 
     if (rc.caps.no_session_persistence) removeSessionFile(rc, runtime.session_id);
 
+    const message_id: []const u8 = if (result.final_usage.response_index > 0)
+        try messageIdFor(allocator, runtime.session_id, result.final_usage.response_index)
+    else
+        "";
+    errdefer if (message_id.len > 0) allocator.free(message_id);
+
     return .{
         .result = .{
             .subtype = subtype,
@@ -1413,6 +1473,10 @@ fn runTurn(
             .num_turns = result.rounds,
             .total_cost_usd = est_cost,
             .usage = usage,
+            .message_usage = usageFromResponse(result.final_usage),
+            .message_id = message_id,
+            .duration_ms = span.wallMs(),
+            .duration_api_ms = span.apiMs(),
             .model = try allocator.dupe(u8, runtime.active_model),
             .stop_reason = stop_reason,
             .api_error_status = result.api_error_status,
@@ -1434,6 +1498,7 @@ pub fn freeResult(allocator: std.mem.Allocator, result: *output.Result) void {
     if (result.structured_output_json.len > 0) allocator.free(result.structured_output_json);
     if (result.uuid.len > 0) allocator.free(result.uuid);
     if (result.final_thinking.len > 0) allocator.free(result.final_thinking);
+    if (result.message_id.len > 0) allocator.free(result.message_id);
 }
 
 /// headless-sdk-02 (`--no-session-persistence`): remove the on-disk session
@@ -2057,6 +2122,11 @@ pub fn runOutput(
                     .session_id = result.session_id,
                     .uuid = tu_uuid,
                     .model = result.model,
+                    // Per-step usage + the response-level de-dup id: every
+                    // assistant event carries "a `usage` object with token
+                    // counts" for its OWN step, not the run's running total.
+                    .message_id = ev.message_id,
+                    .usage = ev.usage,
                     .content = &.{.{ .tool_use = .{ .id = ev.tool_use_id, .name = ev.name, .input_json = ev.input_json } }},
                 });
                 defer allocator.free(tool_use_line);
@@ -2078,8 +2148,9 @@ pub fn runOutput(
                 try maybeForwardSubagentText(allocator, writer, result.session_id, rc.caps.forward_subagent_text, ev);
             }
 
-            // The final assistant text message: this is the only assistant
-            // event that carries model/stop_reason/usage (headless-sdk-08).
+            // The final assistant text message: the only assistant event
+            // that carries stop_reason (headless-sdk-08). Usage is on every
+            // assistant event -- each one reporting its own step.
             const msg_uuid = try uuid_mod.allocV4(allocator);
             defer allocator.free(msg_uuid);
             // headless-sdk-missed-184: a real thinking block, when the model
@@ -2098,8 +2169,12 @@ pub fn runOutput(
                 .session_id = result.session_id,
                 .uuid = msg_uuid,
                 .model = result.model,
+                .message_id = result.message_id,
                 .stop_reason = result.stop_reason,
-                .usage = result.usage,
+                // This event's OWN step usage, not the run total: the
+                // cumulative figure belongs to the `result` line below, and
+                // reporting it here made per-step usage unsummable.
+                .usage = result.message_usage,
                 .content = content_buf[0..content_len],
             });
             defer allocator.free(assistant_line);
@@ -2166,6 +2241,11 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
         /// A fresh UUIDv4 for the most recent result line, owned. Freed on the
         /// next turn and on deinit (headless-sdk-05/06).
         last_result_uuid: []u8 = &.{},
+        /// The de-duplication id of the response behind the most recent
+        /// turn's final text, owned (see `output.Result.message_id`). Empty
+        /// when that turn made no model request. Freed on the next turn and
+        /// on deinit, same lifetime discipline as `last_text`.
+        last_message_id: []u8 = &.{},
         /// headless-sdk-01: the structured can_use_tool relay, built alongside
         /// `runtime` in `ensureRuntime`. Carries the REAL tool_name/input the
         /// runtime's single dispatch call site stamps via `setPendingCb`
@@ -2264,6 +2344,10 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             if (self.last_thinking.len > 0) {
                 self.rc.allocator.free(self.last_thinking);
                 self.last_thinking = &.{};
+            }
+            if (self.last_message_id.len > 0) {
+                self.rc.allocator.free(self.last_message_id);
+                self.last_message_id = &.{};
             }
             if (self.last_result_uuid.len > 0) {
                 self.rc.allocator.free(self.last_result_uuid);
@@ -2634,6 +2718,11 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                     .session_id = result.session_id,
                     .uuid = tu_uuid,
                     .model = result.model,
+                    // Per-step usage + the response-level de-dup id: every
+                    // assistant event carries "a `usage` object with token
+                    // counts" for its OWN step, not the run's running total.
+                    .message_id = ev.message_id,
+                    .usage = ev.usage,
                     .content = &.{.{ .tool_use = .{ .id = ev.tool_use_id, .name = ev.name, .input_json = ev.input_json } }},
                 });
                 defer allocator.free(tool_use_line);
@@ -2656,9 +2745,10 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             }
 
             // The final assistant text message: the only assistant event that
-            // carries model/stop_reason/usage (headless-sdk-08), and (on the
-            // turn's first reply frame) the triggering user message's own
-            // uuid (missed-186).
+            // carries stop_reason (headless-sdk-08), and (on the turn's first
+            // reply frame) the triggering user message's own uuid
+            // (missed-186). Usage is on every assistant event, each reporting
+            // its own step.
             const msg_uuid = try uuid_mod.allocV4(allocator);
             defer allocator.free(msg_uuid);
             // headless-sdk-missed-184: see the one-shot path above -- same
@@ -2675,8 +2765,10 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 .session_id = result.session_id,
                 .uuid = msg_uuid,
                 .model = result.model,
+                .message_id = result.message_id,
                 .stop_reason = result.stop_reason,
-                .usage = result.usage,
+                // See the one-shot path above: own step, not the run total.
+                .usage = result.message_usage,
                 .user_message_uuid = message_uuid,
                 .content = content_buf[0..content_len],
             });
@@ -2722,6 +2814,10 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             reporter: ?repl_mod.ProgressReporter,
         ) !output.Result {
             const allocator = self.rc.allocator;
+            // This turn's own wall/API durations -- the stream-json session
+            // runs many turns on one process, so a process-start epoch would
+            // report every turn as lasting since the session opened.
+            var span = metrics_mod.DurationSpan.start();
             var tr = try runtime.handlePromptDetailedWithReporter(prompt, reporter);
             defer tr.deinit(allocator);
 
@@ -2771,6 +2867,11 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             self.last_thinking = if (tr.final_thinking) |t| try allocator.dupe(u8, t) else &.{};
             if (self.last_result_uuid.len > 0) allocator.free(self.last_result_uuid);
             self.last_result_uuid = try uuid_mod.allocV4(allocator);
+            if (self.last_message_id.len > 0) allocator.free(self.last_message_id);
+            self.last_message_id = if (tr.final_usage.response_index > 0)
+                try messageIdFor(allocator, runtime.session_id, tr.final_usage.response_index)
+            else
+                &.{};
             return .{
                 .subtype = subtype,
                 .session_id = runtime.session_id,
@@ -2778,6 +2879,10 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 .num_turns = tr.rounds,
                 .total_cost_usd = est_cost,
                 .usage = usage,
+                .message_usage = usageFromResponse(tr.final_usage),
+                .message_id = self.last_message_id,
+                .duration_ms = span.wallMs(),
+                .duration_api_ms = span.apiMs(),
                 .final_thinking = self.last_thinking,
                 .model = runtime.active_model,
                 .stop_reason = stop_reason,
@@ -3548,7 +3653,79 @@ fn testToolEvent(alloc: std.mem.Allocator, tool_use_id: []const u8, name: []cons
         .output_text = try alloc.dupe(u8, output_text),
         .denied = false,
         .is_error = false,
+        .usage = null,
+        .message_id = &.{},
     };
+}
+
+test "buildToolEvents: each event carries its requesting response's own usage" {
+    const alloc = testing.allocator;
+
+    // Two calls from response #1, one from response #3. Only the per-response
+    // snapshot is on the trace -- there is no running total here, by design.
+    var traces = [_]agent_runtime.ToolTrace{
+        .{
+            .name = try alloc.dupe(u8, "Bash"),
+            .args = try alloc.dupe(u8, "command=echo a"),
+            .risk = .LOW,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 1,
+            .output = try alloc.dupe(u8, "a"),
+            .request_usage = .{ .input_tokens = 1201, .output_tokens = 17, .cache_creation_input_tokens = 64, .response_index = 1 },
+        },
+        .{
+            .name = try alloc.dupe(u8, "Read"),
+            .args = try alloc.dupe(u8, "path=x"),
+            .risk = .LOW,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 1,
+            .output = try alloc.dupe(u8, "x"),
+            .request_usage = .{ .input_tokens = 1201, .output_tokens = 17, .cache_creation_input_tokens = 64, .response_index = 1 },
+        },
+        .{
+            .name = try alloc.dupe(u8, "Bash"),
+            .args = try alloc.dupe(u8, "command=echo b"),
+            .risk = .LOW,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 1,
+            .output = try alloc.dupe(u8, "b"),
+            .request_usage = .{ .input_tokens = 1450, .cache_read_input_tokens = 1265, .response_index = 3 },
+        },
+        // A call no model response asked for (the bare-shell direct dispatch).
+        .{
+            .name = try alloc.dupe(u8, "Bash"),
+            .args = try alloc.dupe(u8, "command=echo c"),
+            .risk = .LOW,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 1,
+            .output = try alloc.dupe(u8, "c"),
+        },
+    };
+    defer for (&traces) |*t| t.deinit(alloc);
+
+    const events = try buildToolEvents(alloc, "sess-7", &traces);
+    defer freeToolEvents(alloc, events);
+    try testing.expectEqual(@as(usize, 4), events.len);
+
+    try testing.expectEqual(@as(usize, 1201), events[0].usage.?.input_tokens);
+    try testing.expectEqual(@as(usize, 64), events[0].usage.?.cache_creation_input_tokens);
+    try testing.expectEqual(@as(usize, 1450), events[2].usage.?.input_tokens);
+    try testing.expectEqual(@as(usize, 1265), events[2].usage.?.cache_read_input_tokens);
+
+    // The two events from one response share an id, so a host summing per-step
+    // usage can count that step once; the third response's id differs.
+    try testing.expectEqualStrings("msg_sess-7_1", events[0].message_id);
+    try testing.expectEqualStrings("msg_sess-7_1", events[1].message_id);
+    try testing.expectEqualStrings("msg_sess-7_3", events[2].message_id);
+
+    // No response behind the call -> no usage block and no id, rather than a
+    // zeroed block claiming a step that never happened.
+    try testing.expect(events[3].usage == null);
+    try testing.expectEqual(@as(usize, 0), events[3].message_id.len);
 }
 
 test "headless-sdk-14: maybeForwardSubagentText emits user+assistant lines tagged with parent_tool_use_id for an Agent call" {
@@ -4784,15 +4961,15 @@ test "LIVE headless-sdk-15: without --prompt-suggestions, no prompt_suggestion l
 
 test "headless-sdk-15: derivePromptSuggestion reflects the real turn content" {
     // A failed tool call -> ask to fix it.
-    const failed = [_]ToolEvent{.{ .tool_use_id = @constCast("t1"), .name = @constCast("Bash"), .input_json = @constCast("{}"), .output_text = @constCast("boom"), .denied = false, .is_error = true }};
+    const failed = [_]ToolEvent{.{ .tool_use_id = @constCast("t1"), .name = @constCast("Bash"), .input_json = @constCast("{}"), .output_text = @constCast("boom"), .denied = false, .is_error = true, .usage = null, .message_id = &.{} }};
     try testing.expectEqualStrings("Can you fix the error from the last command and try again?", derivePromptSuggestion("done", &failed));
 
     // A successful edit -> ask to verify.
-    const edited = [_]ToolEvent{.{ .tool_use_id = @constCast("t2"), .name = @constCast("Write"), .input_json = @constCast("{}"), .output_text = @constCast("ok"), .denied = false, .is_error = false }};
+    const edited = [_]ToolEvent{.{ .tool_use_id = @constCast("t2"), .name = @constCast("Write"), .input_json = @constCast("{}"), .output_text = @constCast("ok"), .denied = false, .is_error = false, .usage = null, .message_id = &.{} }};
     try testing.expectEqualStrings("Can you run the tests to confirm that change works?", derivePromptSuggestion("done", &edited));
 
     // A non-edit, non-error tool call (e.g. a read) -> generic next-step ask.
-    const read = [_]ToolEvent{.{ .tool_use_id = @constCast("t3"), .name = @constCast("Read"), .input_json = @constCast("{}"), .output_text = @constCast("contents"), .denied = false, .is_error = false }};
+    const read = [_]ToolEvent{.{ .tool_use_id = @constCast("t3"), .name = @constCast("Read"), .input_json = @constCast("{}"), .output_text = @constCast("contents"), .denied = false, .is_error = false, .usage = null, .message_id = &.{} }};
     try testing.expectEqualStrings("What should we do next?", derivePromptSuggestion("done", &read));
 
     // No tool calls, final text is a question -> affirmative answer.

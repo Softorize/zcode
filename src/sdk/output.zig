@@ -228,9 +228,34 @@ pub const Result = struct {
     /// Tool-call rounds. Maps to `num_turns`.
     num_turns: usize = 0,
     total_cost_usd: f64 = 0,
+    /// CUMULATIVE token usage for the whole run: "the result message provides
+    /// the cumulative estimate". Serialized as `result.usage` / the single
+    /// `modelUsage` entry. Not the same quantity as `message_usage` below --
+    /// see that field.
     usage: Usage = .{},
+    /// Per-STEP usage of the final model response, for the `assistant` event
+    /// this result's text is emitted on. Never serialized into the `result`
+    /// line; it exists here because the dispatcher builds one struct per turn
+    /// and the final assistant frame is emitted from it (the same reason
+    /// `final_thinking` lives here).
+    ///
+    /// Null when the turn made no model request at all, in which case the
+    /// assistant frame carries no `usage` key -- there is no step to
+    /// attribute tokens to, and a zeroed block would claim there was one.
+    message_usage: ?Usage = null,
+    /// Stable id of the model response behind `result_text`, shared by every
+    /// `assistant` event emitted from that one response. The documented
+    /// de-duplication key: "all messages in that turn share the same ID, so
+    /// deduplicate by ID to avoid double-counting". Empty -> the `id` key is
+    /// omitted. Never serialized into the `result` line.
+    message_id: []const u8 = "",
     /// The active model, used as the single `modelUsage` key.
     model: []const u8 = "",
+    /// Wall milliseconds the run took, and the part of that spent inside
+    /// provider HTTP calls. Both are documented `SDKResultMessage` fields and
+    /// both are measured (`core/metrics.zig DurationSpan`): leaving them at
+    /// these defaults ships `"duration_ms":0,"duration_api_ms":0`, which tells
+    /// a scripted caller the run was instantaneous.
     duration_ms: i64 = 0,
     duration_api_ms: i64 = 0,
     /// Why the turn stopped (e.g. "end_turn", "max_turns"). Empty -> omitted.
@@ -614,12 +639,14 @@ pub const ToolUseBlock = struct {
 ///
 /// zcode's turn loop is synchronous/batch (see headless.zig's module doc): a
 /// tool_use/tool_result pair is emitted for each completed `ToolTrace` once
-/// the round it belongs to has run, and `stop_reason`/`usage` are only known
-/// (and only carried) on the turn's FINAL assistant message -- matching the
-/// reference's own behavior of leaving those fields absent on in-progress
-/// messages. This is a deliberate, documented approximation of true
-/// mid-turn streaming, not a fabrication: every block still reflects a real
-/// completed tool call or the real final text, never a guess.
+/// the round it belongs to has run. `stop_reason` is only known on the turn's
+/// FINAL assistant message, and is left absent before that -- matching the
+/// reference's own behavior on in-progress messages. `usage` and `message_id`
+/// are carried on EVERY event, each describing the one model response behind
+/// it. This is a deliberate, documented approximation of true mid-turn
+/// streaming, not a fabrication: every block still reflects a real completed
+/// tool call or the real final text, and every usage block is a real recorded
+/// response's own counts, never a guess.
 pub const AssistantMessage = struct {
     session_id: []const u8,
     content: []const ContentBlock,
@@ -629,14 +656,21 @@ pub const AssistantMessage = struct {
     /// The active model (headless-sdk-08). Empty -> key omitted (test
     /// fixtures that don't care about this field).
     model: []const u8 = "",
-    /// Per-response id (headless-sdk-08). Empty -> key omitted.
+    /// Per-response id (headless-sdk-08). Every event emitted from one model
+    /// response carries the same one, which is the documented key for
+    /// de-duplicating the per-step `usage` below. Empty -> key omitted.
     message_id: []const u8 = "",
     /// Why the turn stopped. Empty -> emitted as JSON `null` (in-progress /
     /// per-tool-call events; matches the reference leaving it unset until the
     /// turn concludes).
     stop_reason: []const u8 = "",
-    /// Present only on the turn's final assistant message (headless-sdk-08);
-    /// null on per-tool-call events emitted mid-turn.
+    /// This event's OWN step usage: "each step produces assistant messages
+    /// ... with an `id` and a `usage` object with token counts". Never the
+    /// run's cumulative total -- that belongs to `Result.usage` on the
+    /// `result` line, and putting it here instead made the per-step figures
+    /// impossible to sum. Null only when no model response stands behind the
+    /// event (a locally synthesized tool call), in which case the key is
+    /// omitted rather than zeroed.
     usage: ?Usage = null,
     parent_tool_use_id: []const u8 = "",
     user_message_uuid: []const u8 = "",
@@ -2075,7 +2109,59 @@ test "serializeAssistant: text-only message carries model, id, stop_reason, usag
     try testing.expectEqualStrings("all done", content[0].object.get("text").?.string);
 }
 
-test "serializeAssistant: in-progress tool_use event omits stop_reason/usage (null stop_reason)" {
+test "serializeResult: the measured durations ride on the envelope" {
+    const allocator = testing.allocator;
+    const line = try serializeResult(allocator, .{
+        .session_id = "sess-dur",
+        .result_text = "done",
+        .num_turns = 2,
+        .duration_ms = 1734,
+        .duration_api_ms = 421,
+    }, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    // Both documented fields are serialized unconditionally, so a builder that
+    // forgets to fill them ships 0/0 -- a run that took no time and spent none
+    // of it on the model. These are the values a measured span would hand over.
+    try testing.expectEqual(@as(i64, 1734), obj.get("duration_ms").?.integer);
+    try testing.expectEqual(@as(i64, 421), obj.get("duration_api_ms").?.integer);
+}
+
+test "serializeAssistant: a mid-turn tool_use event carries its own step's usage" {
+    const allocator = testing.allocator;
+    const line = try serializeAssistant(allocator, .{
+        .session_id = "sess-1",
+        .uuid = "u-9",
+        .model = "mock-agent",
+        .message_id = "msg-sess-1-1",
+        // The step that REQUESTED this call, not the run total.
+        .usage = .{
+            .input_tokens = 1201,
+            .output_tokens = 17,
+            .cache_creation_input_tokens = 64,
+            .cache_read_input_tokens = 0,
+        },
+        .content = &.{.{ .tool_use = .{ .id = "tu-7", .name = "Bash", .input_json = "{\"command\":\"ls\"}" } }},
+    });
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const message = parsed.value.object.get("message").?.object;
+    // Per-step usage is present on an in-progress event; stop_reason still is
+    // not, because the turn has not concluded.
+    try testing.expect(message.get("stop_reason").? == .null);
+    const usage = message.get("usage").?.object;
+    try testing.expectEqual(@as(i64, 1201), usage.get("input_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 64), usage.get("cache_creation_input_tokens").?.integer);
+    // The de-duplication key every event from one response shares.
+    try testing.expectEqualStrings("msg-sess-1-1", message.get("id").?.string);
+}
+
+test "serializeAssistant: an event with no response behind it omits usage (null stop_reason)" {
     const allocator = testing.allocator;
     const line = try serializeAssistant(allocator, .{
         .session_id = "sess-1",

@@ -240,7 +240,7 @@ pub fn renderCostReport(
     // from bootstrap/state.ts. API duration is the running counter
     // populated in providers/common.zig; wall duration is elapsed
     // since metrics.initSessionStart captured the start ns.
-    const api_ms = metrics.globalMetrics().getCounter(metrics.Names.api_duration_ms_total);
+    const api_ms = metrics.getTotalApiDurationMs();
     const wall_ms = metrics.getSessionWallDurationMs();
     var dur_buf1: [32]u8 = undefined;
     var dur_buf2: [32]u8 = undefined;

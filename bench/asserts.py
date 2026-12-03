@@ -46,6 +46,11 @@ instead (``-1`` is the last line, the usual result envelope).
         is: object | array | string | number | bool | null
     {"type": "json_path", "path": "$.subtype", "equals": "success",
      "jsonl_line": -1}
+``min`` / ``max`` compare a number instead of matching it, for the fields
+whose documented content is "a real measurement" rather than a fixed value --
+a duration a CLI leaves unimplemented is a `number` of exactly 0, which
+``json_path_type`` cannot tell from a measured one.
+    {"type": "json_path", "path": "$.duration_ms", "min": 1}
 
 Files, relative to the scenario working directory unless absolute (a path may
 use the adapter placeholders, so {CONFIG_DIR}/settings.json works):
@@ -373,6 +378,15 @@ def check_json_path(outcome, spec):
             return Failure(_label(spec), "to contain %r" % spec["contains"], value)
     if "in" in spec and value not in spec["in"]:
         return Failure(_label(spec), "one of %r" % (spec["in"],), value)
+    for key, want, ok in (("min", ">= %r", lambda v, b: v >= b),
+                          ("max", "<= %r", lambda v, b: v <= b)):
+        if key not in spec:
+            continue
+        bound = spec[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return Failure(_label(spec), want % bound, "not a number (%r)" % (value,))
+        if not ok(value, bound):
+            return Failure(_label(spec), want % bound, value)
     return None
 
 

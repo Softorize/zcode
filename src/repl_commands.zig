@@ -4504,7 +4504,7 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     const lines_removed = metrics_mod.globalMetrics().getCounter(metrics_mod.Names.lines_removed_total);
     try out.writer().print("  lines added: {d}\n", .{lines_added});
     try out.writer().print("  lines removed: {d}\n", .{lines_removed});
-    const api_ms = metrics_mod.globalMetrics().getCounter(metrics_mod.Names.api_duration_ms_total);
+    const api_ms = metrics_mod.getTotalApiDurationMs();
     const wall_ms = metrics_mod.getSessionWallDurationMs();
     var dur_buf1: [32]u8 = undefined;
     var dur_buf2: [32]u8 = undefined;

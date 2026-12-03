@@ -535,6 +535,10 @@ pub fn recordResponseUsage(
     // is a few hundred tokens no matter how large the conversation is.
     token_status.last_cache_read_tokens = cache_read_tokens;
     token_status.last_cache_creation_tokens = cache_creation_tokens;
+    // Which response the `last_*` snapshot above describes. Bumped here, at
+    // the single place a response's usage is recorded, so the sequence number
+    // and the counts it labels can never disagree.
+    token_status.responses += 1;
 }
 
 pub fn statusMetrics(
@@ -4930,4 +4934,32 @@ test "History.appendWithThinking owns and frees the thinking slice (no leak)" {
     // clearInMemory must free the thinking slice too.
     history.clearInMemory();
     try testing.expectEqual(@as(usize, 0), history.len());
+}
+
+test "recordResponseUsage: per-response snapshot and totals are separate quantities" {
+    var status: agent_runtime.TokenStatus = .{};
+    var lock: std.Io.Mutex = .init;
+
+    try testing.expectEqual(@as(usize, 0), status.responses);
+
+    recordResponseUsage(&status, &lock, 1201, 17, 0, 64);
+    try testing.expectEqual(@as(usize, 1), status.responses);
+    try testing.expectEqual(@as(usize, 1201), status.last_input_tokens);
+    try testing.expectEqual(@as(usize, 1201), status.total_input_tokens);
+
+    recordResponseUsage(&status, &lock, 1450, 9, 1265, 0);
+    // `responses` labels WHICH response the `last_*` snapshot describes, so a
+    // consumer can tell "the same step, seen twice" from "two steps".
+    try testing.expectEqual(@as(usize, 2), status.responses);
+    // The snapshot is the second response alone...
+    try testing.expectEqual(@as(usize, 1450), status.last_input_tokens);
+    try testing.expectEqual(@as(usize, 9), status.last_output_tokens);
+    try testing.expectEqual(@as(usize, 1265), status.last_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 0), status.last_cache_creation_tokens);
+    // ...while the totals are both responses. Reporting the totals as a
+    // message's own usage is what made per-step figures unsummable.
+    try testing.expectEqual(@as(usize, 2651), status.total_input_tokens);
+    try testing.expectEqual(@as(usize, 26), status.total_output_tokens);
+    try testing.expectEqual(@as(usize, 1265), status.total_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 64), status.total_cache_creation_tokens);
 }

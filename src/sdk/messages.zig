@@ -27,9 +27,10 @@
 //!   - `total_cost_usd` is an *estimate* from core/cost.zig:estimateCost using
 //!     the static price table, NOT a billed figure. Unknown models yield 0.
 //!   - `duration_api_ms` is the accumulated provider call time from
-//!     core/metrics.zig (api_duration_ms_total). When the caller has no
-//!     separate API timing it may pass the same value as `duration_ms`; the
-//!     builder does not invent a number.
+//!     core/metrics.zig (`api_duration_ns_total`, read through
+//!     `getTotalApiDurationMs`). When the caller has no separate API timing
+//!     it may pass the same value as `duration_ms`; the builder does not
+//!     invent a number.
 
 const std = @import("std");
 const output = @import("output.zig");
@@ -119,7 +120,7 @@ pub const ResultInputs = struct {
     /// (core/metrics.zig:getSessionWallDurationMs deltas).
     duration_ms: i64 = 0,
     /// Accumulated provider call time in milliseconds
-    /// (core/metrics.zig api_duration_ms_total). When not separately tracked,
+    /// (core/metrics.zig api_duration_ns_total). When not separately tracked,
     /// the caller passes the same value as `duration_ms` -- documented as an
     /// approximation, never an invented metric.
     duration_api_ms: i64 = 0,
