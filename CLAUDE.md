@@ -57,7 +57,9 @@ Full detail and the migration rules live in `docs/MIGRATION_0.17.md`. The short 
 - File ObjectMap.put after parse: take `&parsed.value.object` by pointer (a value copy desyncs entries pointer on realloc).
 
 ## Version Bumping
-**Bump the patch number in `build.zig.zon` (`.version = "X.Y.Z"`) for every change.** `build.zig` reads that value and appends the git short-hash automatically, so the user-facing version is always `X.Y.Z+<hash>` with no manual hash work. Do not edit the `computeVersionString` function in `build.zig` directly -- it just reads the manifest.
+**Bump the patch number in `build.zig.zon` (`.version = "X.Y.Z"`) for every change.** `build.zig` reads that value and appends the git short-hash automatically, so the user-facing version is always `X.Y.Z+<hash>` (plus `.dirty` on a modified tree) with no manual hash work.
+
+Do not hand-write a version anywhere else, and do not reach for `-Dapp_version_override` to work around a stale stamp — the stamp is no longer stale. The git part is produced by `tools/version_stamp.zig`, which `build.zig` runs as a **make-phase** step with `has_side_effects = true`, so it re-reads git on every `zig build`; the manifest stays the single source of `X.Y.Z`. It cannot be computed in `build.zig` itself: 0.17 caches the configure phase, and neither HEAD's hash nor the dirty flag can be declared as a configure input (`b.dependOnFileContents` covers `build.zig.zon` and `CHANGELOG.md`, which can). That file's doc comment has the full reasoning; read it before changing `versionSourceFile` in `build.zig`. `-Dapp_version_override` is the release/reproducible-build path and must keep bypassing git entirely.
 
 ## Install After Build
 **ALWAYS build the release binary and install it on the user's machine after every change:**
