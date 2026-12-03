@@ -255,13 +255,20 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
 /// call site in `load()` for why this is one pass at the end rather than a
 /// resolution at every source.
 fn resolveModelAliases(allocator: std.mem.Allocator, cfg: *Config) !void {
+    // The retired-Opus remap is scoped to the Anthropic API, so it needs the
+    // route this session actually uses. `default_provider` is final by the time
+    // this pass runs -- which is the other reason the pass sits at the end of
+    // `load()` rather than at each source: a bridge that resolved a `model` key
+    // mid-merge could not know yet which provider a later layer would select.
+    const route = model_alias.Route.forProvider(cfg.default_provider);
+
     const fields = [_]*[]u8{
         &cfg.default_model,
         &cfg.small_fast_model,
     };
     for (fields) |field| {
         if (field.*.len == 0) continue;
-        const resolved = model_alias.resolve(allocator, field.*) catch continue;
+        const resolved = model_alias.resolveOnRoute(allocator, field.*, route) catch continue;
         defer resolved.deinit(allocator);
         if (std.mem.eql(u8, resolved.model, field.*)) continue;
         try cfg.setOwnedString(allocator, field, resolved.model);
@@ -272,7 +279,7 @@ fn resolveModelAliases(allocator: std.mem.Allocator, cfg: *Config) !void {
     // through the scalar loop above would have matched `opus,haiku` against the
     // alias table as a single token, missed, and put that literal on the wire.
     if (cfg.fallback_model.len > 0) {
-        if (model_alias.resolveChain(allocator, cfg.fallback_model)) |resolved| {
+        if (model_alias.resolveChain(allocator, cfg.fallback_model, route)) |resolved| {
             defer allocator.free(resolved);
             if (!std.mem.eql(u8, resolved, cfg.fallback_model)) {
                 try cfg.setOwnedString(allocator, &cfg.fallback_model, resolved);
@@ -454,6 +461,11 @@ fn applySettingsJsonBridge(
 
         // config-layout-15: top-level "model" (a bare alias like "opus"/
         // "sonnet"/"haiku"/"best"/"opusplan", or a full model ID).
+        //
+        // Route-free `resolve`: this is mid-merge, so `default_provider` is not
+        // settled and no route is known here. The retired-Opus remap is left to
+        // `resolveModelAliases` at the end of `load()`, which runs over this
+        // same field with the final provider in hand.
         if (settings_sources.getString(parsed.value, "model")) |raw_model| {
             if (model_alias.resolve(allocator, raw_model)) |resolved| {
                 defer resolved.deinit(allocator);
@@ -2747,6 +2759,64 @@ test "bench-r1 headless-contract: the fallback is headless-only" {
     var flag_opts = cli.CliOptions{ .print = true, .approval_mode = "acceptEdits" };
     try applyCliOverrides(allocator, &flagged, &flag_opts);
     try testing.expectEqualStrings("acceptedits", flagged.approval_mode);
+}
+
+test "resolveModelAliases remaps a retired Opus id on the Anthropic provider" {
+    const allocator = testing.allocator;
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    try mergeLine(allocator, &cfg, "default_provider = \"anthropic\"");
+    try mergeLine(allocator, &cfg, "default_model = \"claude-opus-4-1\"");
+    try mergeLine(allocator, &cfg, "fallback_model = \"claude-opus-4-0,haiku\"");
+
+    try resolveModelAliases(allocator, &cfg);
+
+    try testing.expectEqualStrings(model_alias.getDefaultOpusModel(), cfg.default_model);
+    const expected_chain = try std.fmt.allocPrint(
+        allocator,
+        "{s},{s}",
+        .{ model_alias.getDefaultOpusModel(), model_alias.getDefaultHaikuModel() },
+    );
+    defer allocator.free(expected_chain);
+    try testing.expectEqualStrings(expected_chain, cfg.fallback_model);
+}
+
+test "resolveModelAliases leaves a retired Opus id alone off the Anthropic API" {
+    // The remap is documented for "the current Opus version on the Anthropic
+    // API". zcode also routes to openai/openrouter/azure/local/ollama, where
+    // `claude-opus-4-1` is frequently a literal route key or deployment name
+    // that is still served -- rewriting it would break a working pin, and the
+    // only escape would be an env var the user has no reason to know about.
+    // Aliases must still resolve, because a bare `haiku` serves on no wire.
+    for ([_][]const u8{ "openrouter", "azure", "local", "ollama", "openai" }) |provider| {
+        const allocator = testing.allocator;
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+
+        const provider_line = try std.fmt.allocPrint(
+            allocator,
+            "default_provider = \"{s}\"",
+            .{provider},
+        );
+        defer allocator.free(provider_line);
+        try mergeLine(allocator, &cfg, provider_line);
+        try mergeLine(allocator, &cfg, "default_model = \"claude-opus-4-1\"");
+        try mergeLine(allocator, &cfg, "small_fast_model = \"claude-opus-4-0\"");
+        try mergeLine(allocator, &cfg, "fallback_model = \"claude-opus-4-1-20250805,haiku\"");
+
+        try resolveModelAliases(allocator, &cfg);
+
+        try testing.expectEqualStrings("claude-opus-4-1", cfg.default_model);
+        try testing.expectEqualStrings("claude-opus-4-0", cfg.small_fast_model);
+        const expected_chain = try std.fmt.allocPrint(
+            allocator,
+            "claude-opus-4-1-20250805,{s}",
+            .{model_alias.getDefaultHaikuModel()},
+        );
+        defer allocator.free(expected_chain);
+        try testing.expectEqualStrings(expected_chain, cfg.fallback_model);
+    }
 }
 
 test "strip quotes" {

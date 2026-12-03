@@ -1894,7 +1894,16 @@ pub fn main(init: std.process.Init) !void {
         // was applied -- so a bare alias on the flag would reach the wire as
         // the model id `haiku`, which no provider serves. Resolve the chain
         // here, at the flag's own seam.
-        const resolved_chain = try @import("core/model_alias.zig").resolveChain(allocator, raw);
+        //
+        // The route comes from the config this flag is about to land in, so a
+        // `default_provider = "openrouter"` session does not get a chain entry
+        // silently rewritten by the Anthropic-API-only retired-Opus remap.
+        const model_alias_mod = @import("core/model_alias.zig");
+        const resolved_chain = try model_alias_mod.resolveChain(
+            allocator,
+            raw,
+            model_alias_mod.Route.forProvider(loaded_cfg.config.default_provider),
+        );
         defer allocator.free(resolved_chain);
         if (resolved_chain.len > 0) {
             try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.fallback_model, resolved_chain);

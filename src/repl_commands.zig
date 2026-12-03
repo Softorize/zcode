@@ -6184,7 +6184,16 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
     // into a concrete model id before catalog validation. Custom names pass
     // through with original case. The resolved string owns its own memory; free
     // it once we have duped the final next_model below.
-    const resolved = try model_alias.resolve(allocator, target_model);
+    //
+    // `target_provider` is the route: it is the active provider, or the one the
+    // `provider/model` prefix just selected. That matters for the retired-Opus
+    // remap, which is Anthropic-API-only -- `/model openrouter/claude-opus-4-1`
+    // names a route key openrouter serves and must reach it verbatim.
+    const resolved = try model_alias.resolveOnRoute(
+        allocator,
+        target_model,
+        model_alias.Route.forProvider(target_provider),
+    );
     defer resolved.deinit(allocator);
     target_model = resolved.model;
 
@@ -8777,6 +8786,29 @@ test "switchReplModel resolves the opus alias to the concrete id it stores" {
     defer s.deinit(testing.allocator);
     try testing.expectEqualStrings("claude-sonnet-4-6[1m]", s.model);
     try testing.expect(s.one_m);
+}
+
+test "switchReplModel takes its remap route from the provider the request names" {
+    // `/model openrouter/<id>` switches provider AND model, so the route the
+    // retired-Opus remap is scoped to is the one named on the line -- not
+    // whatever was active. A full AgentRuntime switch is not hermetic, so we
+    // assert the resolution the switch path applies for each route, mirroring
+    // the alias test above.
+    const on_openrouter = try model_alias.resolveOnRoute(
+        testing.allocator,
+        "claude-opus-4-1",
+        model_alias.Route.forProvider("openrouter"),
+    );
+    defer on_openrouter.deinit(testing.allocator);
+    try testing.expectEqualStrings("claude-opus-4-1", on_openrouter.model);
+
+    const on_anthropic = try model_alias.resolveOnRoute(
+        testing.allocator,
+        "claude-opus-4-1",
+        model_alias.Route.forProvider("anthropic"),
+    );
+    defer on_anthropic.deinit(testing.allocator);
+    try testing.expectEqualStrings(model_alias.getDefaultOpusModel(), on_anthropic.model);
 }
 
 test "switchReplModel allowlist gate refuses a disallowed model" {

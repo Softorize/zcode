@@ -192,6 +192,14 @@ fn dupLower(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
 
 /// Resolve a model string to its concrete lowercased id (alias + `[1m]`
 /// stripped). Caller frees the returned slice.
+///
+/// Route-free `model_alias.resolve`, so the retired-Opus remap does NOT run
+/// here: this function answers "which name is this", and the allowlist is a
+/// narrowing rule, not a wire. If the remap ran, an `availableModels` entry
+/// naming `claude-opus-4-1` would resolve to the current Opus and start
+/// permitting a model the operator did not list -- an allowlist that widens
+/// itself. Aliases still resolve on both sides, which is the matching the
+/// allowlist is documented to do.
 fn resolveLower(allocator: std.mem.Allocator, model: []const u8) ![]u8 {
     const resolved = try model_alias.resolve(allocator, model);
     defer resolved.deinit(allocator);
@@ -272,6 +280,24 @@ test "family narrowed by specific entry denies the family default" {
     // claude-opus-4-5-* allowed via the specific version prefix.
     try testing.expect(!try isAllowed(testing.allocator, "claude-opus-4-6", "opus,opus-4-5"));
     try testing.expect(try isAllowed(testing.allocator, "claude-opus-4-5-20251101", "opus,opus-4-5"));
+}
+
+test "an allowlist entry naming a retired Opus id does not widen to the current one" {
+    // The retired-Opus remap is a wire rewrite, not a naming rule: if it ran
+    // inside allowlist matching, an operator who listed exactly
+    // `claude-opus-4-1-20250805` would silently start permitting whatever the
+    // current Opus release is. An allowlist must not widen itself.
+    try testing.expect(!try isAllowed(
+        testing.allocator,
+        model_alias.getDefaultOpusModel(),
+        "claude-opus-4-1-20250805",
+    ));
+    // The entry still allows the id it actually names.
+    try testing.expect(try isAllowed(
+        testing.allocator,
+        "claude-opus-4-1-20250805",
+        "claude-opus-4-1-20250805",
+    ));
 }
 
 test "full id exact match only" {
