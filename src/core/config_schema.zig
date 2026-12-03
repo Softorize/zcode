@@ -49,14 +49,26 @@ pub const KeySpec = struct {
     enum_values: ?[]const []const u8 = null,
 };
 
-// `default` leads because it is the built-in value
-// (`config.default_approval_mode`): a schema that omitted it described a key
-// whose own default it called invalid. The reference spellings
-// (`acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`) are accepted
-// by `Config.isKnownApprovalMode` too but are listed in `default_modes` /
-// documented separately, so this stays the set of zcode's own spellings plus
-// the baseline.
-const approval_modes = [_][]const u8{ "default", "tiered-auto", "manual", "strict" };
+// Every canonical spelling `Config.isKnownApprovalMode` accepts, which is what
+// `enum_values` means here: the published JSON schema (`zcode config schema`)
+// marks anything outside this list invalid, so a short list calls a working
+// config broken. `default` leads because it is the built-in value
+// (`config.default_approval_mode`) -- a schema that omitted it described a key
+// whose own default it rejected.
+//
+// The reference spellings were previously left out on the grounds that they
+// were "listed in `default_modes` / documented separately". They are not:
+// `default_modes` is the unrelated `default_mode` key, and
+// `docs/reference/configuration-keys.md` is GENERATED from this list, so the
+// omission put the shipped schema, the generated doc and the validator three
+// ways apart. The hyphenated aliases (`accept-edits`, `bypass`, `dont-ask`)
+// are accepted too but are deliberately absent: a schema enumerates the
+// spelling to write, not every spelling tolerated. See the test below, which
+// pins both directions against `Config.validate`.
+const approval_modes = [_][]const u8{
+    "default", "tiered-auto",       "manual",  "strict", "acceptEdits",
+    "plan",    "bypassPermissions", "dontAsk", "auto",
+};
 // ui-dialogs-03: persisted default permission mode set by the AutoMode opt-in
 // dialog's accept-default branch. Mirrors the reference's permissions.defaultMode.
 const default_modes = [_][]const u8{"auto"};
@@ -474,6 +486,52 @@ test "config schema: every listed key is accepted by applyKeyValue" {
     }
 }
 
+test "bench-r14: the approval_mode schema lists exactly what the validator accepts" {
+    // The schema said `default, tiered-auto, manual, strict` while
+    // `Config.validate` accepted five reference spellings besides, and
+    // `docs/reference/configuration-keys.md` -- which is GENERATED from this
+    // list -- had been hand-edited to the full set. So the published JSON
+    // schema called a working `approval_mode = "acceptEdits"` invalid and the
+    // docs gate failed. Pin both directions.
+    const allocator = testing.allocator;
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // Every advertised value really validates.
+    for (approval_modes) |mode| {
+        try cfg.setOwnedString(allocator, &cfg.approval_mode, mode);
+        cfg.validate() catch |err| {
+            std.debug.print("approval_mode '{s}' rejected by validate: {s}\n", .{ mode, @errorName(err) });
+            return err;
+        };
+    }
+
+    // And nothing the validator accepts is missing. The hyphenated aliases are
+    // the deliberate exception: a schema enumerates the spelling to write.
+    for ([_][]const u8{
+        "default",     "tiered-auto", "manual",            "strict",
+        "acceptEdits", "plan",        "bypassPermissions", "dontAsk",
+        "auto",
+    }) |mode| {
+        var found = false;
+        for (approval_modes) |listed| {
+            if (std.mem.eql(u8, listed, mode)) found = true;
+        }
+        if (!found) {
+            std.debug.print("approval_mode '{s}' validates but is not in the schema\n", .{mode});
+            return error.TestExpectedEqual;
+        }
+    }
+
+    // The built-in default must be one of them, or the schema rejects the
+    // config a fresh install writes.
+    var has_builtin = false;
+    for (approval_modes) |listed| {
+        if (std.mem.eql(u8, listed, config_mod.default_approval_mode)) has_builtin = true;
+    }
+    try testing.expect(has_builtin);
+}
+
 test "config schema: emitted document is valid JSON" {
     const allocator = testing.allocator;
     var buf = std_io.StringBuilder.init(allocator);
@@ -693,7 +751,7 @@ test "config schema: enum keys carry their value set" {
     const approval = props.get("approval_mode").?.object;
     const en = approval.get("enum") orelse return error.MissingEnum;
     try testing.expect(en == .array);
-    try testing.expectEqual(@as(usize, 4), en.array.items.len);
+    try testing.expectEqual(approval_modes.len, en.array.items.len);
     // The built-in value leads: a schema that omitted it would call the key's
     // own default invalid.
     try testing.expectEqualStrings(

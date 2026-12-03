@@ -7,6 +7,10 @@ const std_io = @import("../core/std_io.zig");
 const worktree_launch = @import("worktree_launch.zig");
 const env = @import("../core/env.zig");
 const clock = @import("../core/clock.zig");
+/// For `default_approval_mode` only: `--help`'s `--approval-mode` value list
+/// names the built-in default, so it has to read it from the one place that
+/// defines it instead of spelling it out. See `approval_mode_help`.
+const config_mod = @import("../core/config.zig");
 
 // libc setenv (Zig 0.16 has no std wrapper). Used to mirror --bare/--no-memory
 // into the env-equivalents that core/memory_gate.zig reads as its single
@@ -3107,7 +3111,7 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\  validate    Re-parse the policy file and report any errors. Useful
                 \\              after editing ~/.zcode/policy/policy.toml.
                 \\
-                \\Policy drives the approval-mode (tiered-auto|manual|strict) gating,
+                \\Policy drives the approval-mode (default|tiered-auto|manual|strict) gating,
                 \\per-tool risk tiers, destructive-shell blocks, and network allow/deny.
                 \\
             );
@@ -3545,6 +3549,21 @@ const AGENTS_NO_SUBCOMMAND_HELP =
     \\
 ;
 
+/// The `--approval-mode` / `--permission-mode` value list `--help` prints,
+/// indented to the usage block's description column.
+///
+/// It names the built-in default by interpolating
+/// `config.default_approval_mode` rather than spelling it out, because the
+/// two had already drifted: the built-in default flipped to `default` and
+/// this line still read "tiered-auto (default)", so the binary's own help
+/// contradicted both its behaviour and `docs/reference/cli.md`. The test
+/// "bench-r14: --help names the built-in approval mode as the default" pins
+/// the interpolation, so the next flip updates the help text for free.
+const approval_mode_help =
+    "                                  " ++ config_mod.default_approval_mode ++ " (the default) | tiered-auto | manual | strict |\n" ++
+    "                                  acceptEdits | plan | bypassPermissions | dontAsk |\n" ++
+    "                                  auto (approximated: no cloud classifier)\n";
+
 pub fn printUsage(writer: anytype) !void {
     try writer.writeAll(
         \\zcode - Enterprise coding agent CLI
@@ -3618,8 +3637,8 @@ pub fn printUsage(writer: anytype) !void {
         \\      --agents <json>             Inline custom agent definitions for this process only (not persisted)
         \\      --profile <name>
         \\      --approval-mode, --permission-mode <mode>
-        \\                                  tiered-auto (default) | manual | strict | acceptEdits | plan |
-        \\                                  bypassPermissions | dontAsk | auto (approximated: no cloud classifier)
+        \\
+    ++ approval_mode_help ++
         \\      --dangerously-skip-permissions   Alias for -y/--yolo (a spelling also used by other agentic CLIs)
         \\      --allow-dangerously-skip-permissions  Permit (but do not itself enable) bypassing permission checks
         \\      --sandbox <profile>         read-only | workspace-write | no-network | danger-full-access
@@ -5148,6 +5167,38 @@ test "headless-sdk-15: --prompt-suggestions appears in --help" {
     defer buf.deinit();
     try printUsage(buf.writer());
     try testing.expect(std.mem.indexOf(u8, buf.items(), "--prompt-suggestions") != null);
+}
+
+test "bench-r14: --help names the built-in approval mode as the default" {
+    // The usage block kept advertising "tiered-auto (default)" after the
+    // built-in default became `default`, so `zcode --help` contradicted both
+    // the binary's own behaviour and docs/reference/cli.md. Assert against
+    // `config.default_approval_mode` itself so the help text cannot drift
+    // from it again.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    try printUsage(buf.writer());
+    const help = buf.items();
+
+    const marker = config_mod.default_approval_mode ++ " (the default)";
+    try testing.expect(std.mem.indexOf(u8, help, marker) != null);
+    // No other mode may claim to be the default.
+    try testing.expect(std.mem.indexOf(u8, help, "tiered-auto (default)") == null);
+    // Every mode `Config.validate` accepts is still listed, so the help stays
+    // a complete answer to "what can I pass here?".
+    for ([_][]const u8{
+        "tiered-auto",
+        "manual",
+        "strict",
+        "acceptEdits",
+        "plan",
+        "bypassPermissions",
+        "dontAsk",
+        "auto",
+    }) |mode| {
+        try testing.expect(std.mem.indexOf(u8, help, mode) != null);
+    }
 }
 
 test "identity-leak: --help never claims zcode is Claude Code" {
