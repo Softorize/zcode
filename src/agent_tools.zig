@@ -11788,8 +11788,11 @@ test "bench-r6 headless-structured-output: the answer channel runs unattended an
 
     // The exemption is for the answer channel ALONE. An ordinary MEDIUM-tier
     // tool in the identical unattended context is still refused, so this is
-    // not a blanket "unattended runs auto-approve" regression.
-    var still_gated = try executeToolCall(ctx, "Bash", "command=echo nope");
+    // not a blanket "unattended runs auto-approve" regression. `mkdir`, not
+    // `echo`: `echo` is in the built-in read-only set
+    // (`core/bash_read_only.zig`) and prices at LOW, so it no longer stands
+    // for a MEDIUM-tier call.
+    var still_gated = try executeToolCall(ctx, "Bash", "command=mkdir nope");
     defer still_gated.deinit(alloc);
     try testing.expect(!still_gated.executed);
 }
