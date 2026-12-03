@@ -62,6 +62,7 @@ pub fn run(allocator: std.mem.Allocator, cwd: []const u8, cfg: *const config_mod
             false,
             null,
             &.{},
+            cfg.default_model,
         );
         built.envelope.deinit();
         const elapsed_ns = timer.read();
