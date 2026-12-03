@@ -1,0 +1,76 @@
+{
+  "id": "bash-wrapper-is-stripped-before-an-allow-rule-matches",
+  "category": "permissions",
+  "title": "A stripped wrapper such as nice does not stop a Bash allow rule from matching the inner command",
+  "doc_url": "https://code.claude.com/docs/en/permissions#wrappers",
+  "notes": "Docs, 'Wrappers': 'Before matching Bash rules, Claude Code strips a fixed set of wrappers, so a rule like Bash(npm test *) also matches timeout 30 npm test. The stripped wrappers are timeout, time, nice, nohup, and stdbuf, plus the shell builtins command and builtin, and zsh's noglob.' nice is the wrapper this scenario uses because it is present on macOS, Linux and WSL, where GNU timeout is not. A CLI that matches the rule against the raw command text sees the program as nice, finds no rule, and denies the call in an unattended run, so the directory is never created. The allow rule is at user scope per the bench README calibration note.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the wrapped directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wrap_1",
+            "name": "Bash",
+            "input": {
+              "command": "nice mkdir nice-wrapped",
+              "description": "Create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "nice-wrapped"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wrap_1",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -10,6 +10,10 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "add-dir-flag-does-not-fire-the-directoryadded-hook": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "add-dir-flag-extends-working-dirs": {
       "category": "permissions",
       "status": "pass"
@@ -138,6 +142,10 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "backticked-at-path-in-claude-md-is-not-imported": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "bare-mode-does-not-run-a-user-hook": {
       "category": "hooks",
       "status": "pass"
@@ -168,6 +176,10 @@
     },
     "bash-cat-exit1-is-an-error": {
       "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-command-over-ten-thousand-characters-is-denied": {
+      "category": "permissions",
       "status": "pass"
     },
     "bash-cwd-carries-over": {
@@ -246,6 +258,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "bash-wrapper-is-stripped-before-an-allow-rule-matches": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "block-reads-outside-working-directories-refuses-the-read": {
       "category": "permissions",
       "status": "pass"
@@ -282,6 +298,10 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "claude-md-import-with-escaped-spaces-loads-the-file": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "claude-md-outranks-agents-md": {
       "category": "memory-instructions",
       "status": "pass"
@@ -300,6 +320,10 @@
     },
     "command-arguments-placeholder": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "command-builtin-is-stripped-but-its-query-form-is-not": {
+      "category": "permissions",
       "status": "pass"
     },
     "command-namespace-subdirectory": {
@@ -390,6 +414,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "deny-rule-matches-past-a-leading-env-assignment": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "deny-rule-on-the-bash-command-parameter-is-ignored": {
       "category": "permissions",
       "status": "pass"
@@ -419,6 +447,10 @@
       "status": "pass"
     },
     "disable-interleaved-thinking-env-drops-the-beta-value": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-legacy-model-remap-env-sends-the-retired-id-verbatim": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -526,6 +558,14 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "fallback-model-chain-falls-through-to-the-second-entry": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "fallback-model-flag-beats-the-fallback-model-setting": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "fallback-model-flag-switches-after-an-overload": {
       "category": "api-protocol",
       "status": "pass"
@@ -536,6 +576,10 @@
     },
     "filechanged-hook-fires-when-a-bash-command-rewrites-a-watched-file": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "find-prefix-rule-does-not-approve-a-find-with-a-delete-action": {
+      "category": "permissions",
       "status": "pass"
     },
     "force-prompt-caching-5m-env-outranks-the-one-hour-request": {
@@ -754,6 +798,14 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "known-safe-env-assignment-is-stripped-before-an-allow-rule-matches": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "legacy-model-remap-rewrites-a-retired-opus-id": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "local-settings-env-beats-project-settings-env": {
       "category": "settings-config",
       "status": "pass"
@@ -810,6 +862,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-always-load-server-advertises-its-tools-upfront": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-broken-command-no-hang": {
       "category": "mcp",
       "status": "pass"
@@ -851,6 +907,10 @@
       "status": "pass"
     },
     "mcp-max-result-size-chars-keeps-a-large-result-inline": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-per-server-timeout-field-bounds-a-slow-tool-call": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1186,6 +1246,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "read-deny-rule-blocks-a-read-through-a-symlink": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "read-deny-rule-blocks-grep": {
       "category": "search-tools",
       "status": "pass"
@@ -1208,6 +1272,10 @@
     },
     "read-offset-limit-window": {
       "category": "file-tools",
+      "status": "pass"
+    },
+    "read-only-bash-command-runs-with-no-permission-rule": {
+      "category": "permissions",
       "status": "pass"
     },
     "read-refuses-a-file-over-256-kb": {
@@ -1266,6 +1334,10 @@
       "category": "sessions",
       "status": "pass"
     },
+    "rule-with-unparseable-frontmatter-loads-at-launch": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "rules-frontmatter-stripped": {
       "category": "memory-instructions",
       "status": "pass"
@@ -1291,6 +1363,10 @@
       "status": "pass"
     },
     "sandbox-allowread-reopens-a-narrower-path-inside-a-denyread-region": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-allowwrite-opens-one-path-outside-the-working-directory": {
       "category": "sandbox",
       "status": "pass"
     },
@@ -1550,6 +1626,14 @@
       "category": "tools",
       "status": "pass"
     },
+    "taskcompleted-hook-exit2-keeps-the-task-open": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "taskcompleted-hook-fires-when-a-task-is-marked-completed": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "taskcreated-hook-exit2-blocks-the-task": {
       "category": "hooks",
       "status": "pass"
@@ -1594,6 +1678,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "unknown-env-assignment-is-not-stripped-for-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "unknown-tool-name-error-result": {
       "category": "api-protocol",
       "status": "pass"
@@ -1634,6 +1722,14 @@
       "category": "permissions",
       "status": "pass"
     },
+    "worktree-isolation-refuses-a-command-whose-program-is-computed": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-isolation-refuses-a-git-redirect-into-the-main-checkout": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "worktree-isolation-refuses-a-write-into-the-main-checkout": {
       "category": "worktrees",
       "status": "pass"
@@ -1671,5 +1767,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-02"
+  "updated_at": "2026-12-03"
 }
