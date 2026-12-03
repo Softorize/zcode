@@ -59,6 +59,7 @@ const custom_headers_mod = @import("core/custom_headers.zig");
 const small_fast_model = @import("core/small_fast_model.zig");
 const side_question_mod = @import("core/side_question.zig");
 const fallback_model = @import("core/fallback_model.zig");
+const prompt_cache_env = @import("core/prompt_cache_env.zig");
 const shell_snapshot_mod = @import("core/shell_snapshot.zig");
 const tool_artifacts = @import("core/tool_artifacts.zig");
 
@@ -3378,6 +3379,11 @@ pub const AgentRuntime = struct {
                     !self.interactive,
                     &self.permission_rules,
                     self.additional_directories,
+                    // The model this turn goes out on (see `.model =
+                    // self.active_model` on the request below), which is what
+                    // the per-model prompt-caching arms must be judged
+                    // against.
+                    self.active_model,
                 );
                 defer built.envelope.deinit();
 
@@ -8007,6 +8013,19 @@ pub const AgentRuntime = struct {
                         // call.
                         try self.applyModelOverride(fb);
                         attempt_request.model = self.active_model;
+                        // The hints on this request were decided for the model
+                        // that just went overloaded (`prompt_engine.build` is
+                        // handed `self.active_model` as it stood then). The
+                        // swap moves the turn onto a different model, possibly
+                        // a different family, so the per-model
+                        // `DISABLE_PROMPT_CACHING_*` arms have to be re-read
+                        // against the model now on the wire -- otherwise a
+                        // fallback into an Opus deployment whose operator
+                        // disabled caching carries `cache_control` after all.
+                        attempt_request.cache_hints = prompt_cache_env.hintsForModel(
+                            attempt_request.cache_hints,
+                            self.active_model,
+                        );
                         continue;
                     }
                 }
@@ -9856,6 +9875,7 @@ pub const AgentRuntime = struct {
             !self.interactive,
             &self.permission_rules,
             self.additional_directories,
+            self.active_model,
         );
         defer built.envelope.deinit();
 

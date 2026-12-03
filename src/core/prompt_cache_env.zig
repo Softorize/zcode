@@ -27,12 +27,22 @@
 //!     the blanket row is tested first and short-circuits.
 //!   - **the per-model rows name a model, not a provider** -- so they are read
 //!     at the same seam, against the model the request is actually going out
-//!     on (`cfg.default_model`, already alias-resolved by
-//!     `config_parse.resolveModelAliases`). An operator reaches for one of
-//!     these when ONE model's cache behaviour is the problem -- a gateway that
-//!     rejects `cache_control` on its Sonnet deployment but not its Opus one --
-//!     and a CLI that reads only the blanket name either keeps paying for the
-//!     broken writes or forces the operator to turn caching off everywhere.
+//!     on: the session's live model (`AgentRuntime.active_model`), threaded
+//!     into `buildCacheHints` as its `wire_model`. NOT `cfg.default_model`:
+//!     that is the model the session was *configured* with, and nothing in a
+//!     session writes a switch back to it -- `/model`, an `/agent` activation,
+//!     an SDK `setActiveModel`, a skill or subagent `model:` override and a
+//!     mid-turn fallback swap all move `active_model` alone -- so deciding on
+//!     it consults the wrong family in both directions. An operator reaches
+//!     for one of these when ONE model's cache behaviour is the problem -- a
+//!     gateway that rejects `cache_control` on its Sonnet deployment but not
+//!     its Opus one -- and both a CLI that reads only the blanket name and one
+//!     that reads the arms against a stale model either keep paying for the
+//!     broken writes or lose caching on a model the operator never named.
+//!
+//!     A fallback swap changes the model after the packet is built, which is
+//!     the one place the turn's hints outlive the model they were decided
+//!     for; `hintsForModel` re-decides them there.
 //!
 //! These variables only ever turn caching OFF. Setting one to `0` does not
 //! force caching back on over a `prompt_cache_hints_enabled = false` in
@@ -43,6 +53,7 @@
 const std = @import("std");
 const env = @import("env.zig");
 const model_alias = @import("model_alias.zig");
+const types = @import("types.zig");
 
 /// `DISABLE_PROMPT_CACHING`: truthy disables prompt caching everywhere.
 pub const DISABLE_PROMPT_CACHING_ENV: []const u8 = "DISABLE_PROMPT_CACHING";
@@ -166,6 +177,21 @@ pub fn cachingDisabledForModel(model: []const u8) bool {
 /// The blanket switch on its own, for a caller with no model in hand.
 pub fn cachingDisabledByEnv() bool {
     return env.isEnvTruthy(DISABLE_PROMPT_CACHING_ENV);
+}
+
+/// `hints` as they may be sent to `model`: the set itself, or none when the
+/// operator has turned caching off for that model.
+///
+/// For the one seam that learns the model AFTER the hints were decided -- a
+/// mid-turn fallback swap, which moves `active_model` on while the request
+/// already carries the hints built for the overloaded model. Only the
+/// turning-off direction can be honoured here (an already-empty set has
+/// nothing to restore, and the next turn rebuilds against the new model), and
+/// that is the direction with an upstream consequence: a request must never
+/// carry `cache_control` to a model whose operator disabled it.
+pub fn hintsForModel(hints: []const types.CacheHint, model: []const u8) []const types.CacheHint {
+    if (cachingDisabledForModel(model)) return &.{};
+    return hints;
 }
 
 const testing = std.testing;
@@ -318,4 +344,35 @@ test "no arm set leaves every model caching" {
     }) |model| {
         try testing.expect(!cachingDisabledForModel(model));
     }
+}
+
+test "hintsForModel drops a mid-turn swap's inherited hints when the new model's arm is set" {
+    // The fallback path reaches this holding the hints built for the model
+    // that went overloaded. A swap into a family the operator disabled must
+    // not carry them onto the wire.
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    const built = [_]types.CacheHint{
+        .{ .key = "prefix:anthropic:claude-sonnet-4-6:1", .ttl_seconds = 3600 },
+        .{ .key = "history:2", .ttl_seconds = 1200 },
+    };
+
+    // Nothing set: the swap keeps the breakpoints it was given.
+    try testing.expectEqual(@as(usize, 2), hintsForModel(&built, "claude-opus-4-6").len);
+
+    try env.setOverride("DISABLE_PROMPT_CACHING_OPUS", "1");
+    try testing.expectEqual(@as(usize, 0), hintsForModel(&built, "claude-opus-4-6").len);
+    // The arm names Opus, so a swap into Haiku is unaffected by it.
+    try testing.expectEqual(@as(usize, 2), hintsForModel(&built, "claude-haiku-4-5").len);
+
+    // The blanket switch covers whatever the swap landed on.
+    env.clearOverrides();
+    try env.setOverride(DISABLE_PROMPT_CACHING_ENV, "1");
+    try testing.expectEqual(@as(usize, 0), hintsForModel(&built, "claude-haiku-4-5").len);
+
+    // No enabling direction: an empty set stays empty, so a `/break-cache`
+    // bust or a blanket-disabled build cannot come back through this seam.
+    env.clearOverrides();
+    try testing.expectEqual(@as(usize, 0), hintsForModel(&.{}, "claude-opus-4-6").len);
 }

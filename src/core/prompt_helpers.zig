@@ -1006,6 +1006,19 @@ pub fn hashContext(context_blocks: []const types.ContextBlock) u64 {
 pub fn buildCacheHints(
     allocator: std.mem.Allocator,
     cfg: *const config_mod.Config,
+    /// The model id this turn's request is actually sent with -- the session's
+    /// live model, not `cfg.default_model`. The per-model
+    /// `DISABLE_PROMPT_CACHING_*` arms name a model, so they have to be judged
+    /// against the one on the wire: `/model`, an `/agent` activation, an SDK
+    /// `setActiveModel`, a skill or subagent `model:` override and a mid-turn
+    /// fallback swap all move the session off the configured default without
+    /// ever writing back to `cfg`. It also keys the prefix hint, so a cached
+    /// prefix is never claimed across two models.
+    ///
+    /// Callers with no live session (a one-shot prompt dump, the benchmark)
+    /// pass `cfg.default_model`, which for them IS the model the packet
+    /// describes.
+    wire_model: []const u8,
     system_policy: []const u8,
     instruction_stack: []const types.InstructionEntry,
     tool_schemas: []const types.ToolSchema,
@@ -1019,10 +1032,11 @@ pub fn buildCacheHints(
     // is OR-ed in here -- the one place every provider reads -- rather than in
     // an adapter, which would leave the other providers caching. The per-model
     // arms (`DISABLE_PROMPT_CACHING_SONNET` and friends) read the same seam
-    // against `cfg.default_model`, which `config_parse.resolveModelAliases`
-    // has already turned into the concrete id this turn goes out on.
+    // against `wire_model` -- the id this turn goes out on, already
+    // alias-resolved -- and not against `cfg.default_model`, which no
+    // in-session model switch updates.
     if (!cfg.prompt_cache_hints_enabled or
-        prompt_cache_env.cachingDisabledForModel(cfg.default_model))
+        prompt_cache_env.cachingDisabledForModel(wire_model))
     {
         return allocator.alloc(types.CacheHint, 0);
     }
@@ -1038,7 +1052,7 @@ pub fn buildCacheHints(
     const prefix_key = try std.fmt.allocPrint(
         allocator,
         "prefix:{s}:{s}:{x}",
-        .{ cfg.default_provider, cfg.default_model, prefix_hash },
+        .{ cfg.default_provider, wire_model, prefix_hash },
     );
     errdefer allocator.free(prefix_key);
     const history_key = try std.fmt.allocPrint(allocator, "history:{x}", .{history_hash});
@@ -2430,12 +2444,12 @@ test "DISABLE_PROMPT_CACHING empties the cache hints, which is how every provide
 
     // Unset: an ordinary run still gets its hints, so the assertion below is
     // about the switch and not about caching being broken outright.
-    try testing.expect((try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len > 0);
+    try testing.expect((try buildCacheHints(a, &cfg, cfg.default_model, "policy", &.{}, &.{}, &.{}, &.{})).len > 0);
 
     try env_mod.setOverride("DISABLE_PROMPT_CACHING", "1");
     try testing.expectEqual(
         @as(usize, 0),
-        (try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len,
+        (try buildCacheHints(a, &cfg, cfg.default_model, "policy", &.{}, &.{}, &.{}, &.{})).len,
     );
 
     // It takes precedence over configuration rather than being a default that
@@ -2445,7 +2459,7 @@ test "DISABLE_PROMPT_CACHING empties the cache hints, which is how every provide
     cfg.prompt_cache_hints_enabled = false;
     try testing.expectEqual(
         @as(usize, 0),
-        (try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len,
+        (try buildCacheHints(a, &cfg, cfg.default_model, "policy", &.{}, &.{}, &.{}, &.{})).len,
     );
 }
 
@@ -2472,16 +2486,85 @@ test "DISABLE_PROMPT_CACHING_SONNET empties the hints on a Sonnet run only" {
     try cfg.setOwnedString(testing.allocator, &cfg.default_model, "claude-sonnet-4-5-20250929");
     try testing.expectEqual(
         @as(usize, 0),
-        (try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len,
+        (try buildCacheHints(a, &cfg, cfg.default_model, "policy", &.{}, &.{}, &.{}, &.{})).len,
     );
 
     try cfg.setOwnedString(testing.allocator, &cfg.default_model, "claude-opus-4-6");
-    try testing.expect((try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len > 0);
+    try testing.expect((try buildCacheHints(a, &cfg, cfg.default_model, "policy", &.{}, &.{}, &.{}, &.{})).len > 0);
 
     // The Opus arm is the one that covers that turn.
     try env_mod.setOverride("DISABLE_PROMPT_CACHING_OPUS", "1");
     try testing.expectEqual(
         @as(usize, 0),
-        (try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len,
+        (try buildCacheHints(a, &cfg, cfg.default_model, "policy", &.{}, &.{}, &.{}, &.{})).len,
     );
+}
+
+test "the per-model caching arm is decided against the model on the wire, not the configured default" {
+    // `cfg.default_model` is the model the session was CONFIGURED with and
+    // nothing in a session writes back to it: `/model`, an `/agent`
+    // activation, an SDK `setActiveModel`, a skill or subagent `model:`
+    // override and a mid-turn fallback swap all move the runtime's
+    // `active_model` alone. Judging the arms against the configured default
+    // therefore consults the wrong family in both directions -- the Opus turn
+    // an operator disabled keeps all three breakpoints (the upstream
+    // rejection the knob exists to prevent), and an Opus turn nobody named
+    // silently loses caching because the Sonnet arm is set.
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // Configured default is Sonnet; the turn in progress is going out on Opus
+    // after a `/model opus`.
+    try cfg.setOwnedString(testing.allocator, &cfg.default_model, "claude-sonnet-4-6");
+
+    // The operator's gateway rejects `cache_control` on its Opus deployment.
+    try env_mod.setOverride("DISABLE_PROMPT_CACHING_OPUS", "1");
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try buildCacheHints(a, &cfg, "claude-opus-4-6", "policy", &.{}, &.{}, &.{}, &.{})).len,
+    );
+
+    // And the other direction: the Sonnet arm must not reach a turn that is
+    // not going out on Sonnet, however the session's default is spelled.
+    env_mod.clearOverrides();
+    try env_mod.setOverride("DISABLE_PROMPT_CACHING_SONNET", "1");
+    try testing.expect(
+        (try buildCacheHints(a, &cfg, "claude-opus-4-6", "policy", &.{}, &.{}, &.{}, &.{})).len > 0,
+    );
+    // The configured default still being Sonnet is what made this case look
+    // disabled before; the Sonnet arm only fires on a Sonnet wire model.
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try buildCacheHints(a, &cfg, "claude-sonnet-4-6", "policy", &.{}, &.{}, &.{}, &.{})).len,
+    );
+}
+
+test "the prefix cache hint is keyed by the wire model, so no prefix is claimed across two models" {
+    // The prefix key names the model whose cached prefix it stands for. Keyed
+    // by `cfg.default_model` it was the same string for a Sonnet turn and the
+    // Opus turn after `/model opus`.
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    try cfg.setOwnedString(testing.allocator, &cfg.default_model, "claude-sonnet-4-6");
+
+    const on_sonnet = try buildCacheHints(a, &cfg, "claude-sonnet-4-6", "policy", &.{}, &.{}, &.{}, &.{});
+    const on_opus = try buildCacheHints(a, &cfg, "claude-opus-4-6", "policy", &.{}, &.{}, &.{}, &.{});
+    try testing.expect(on_sonnet.len > 0 and on_opus.len > 0);
+    try testing.expect(!std.mem.eql(u8, on_sonnet[0].key, on_opus[0].key));
+    try testing.expect(std.mem.indexOf(u8, on_opus[0].key, "claude-opus-4-6") != null);
 }

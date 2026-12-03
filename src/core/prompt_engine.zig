@@ -256,6 +256,19 @@ pub fn build(
     /// gate, so this is always safe to pass: without the switch the roots are
     /// not even opened. Empty for callers with no workspace of their own.
     additional_directories: []const []const u8,
+    /// The model id the request built from this packet is actually sent with:
+    /// `AgentRuntime.active_model`, never `cfg.default_model`. Nothing in a
+    /// session writes a model switch back to `cfg` -- `/model`, an `/agent`
+    /// activation, an SDK `setActiveModel` and a skill/subagent `model:`
+    /// override all move `active_model` alone -- so a seam that reads the
+    /// configured default is reading the model of the run that was
+    /// *configured*, not the one in progress. Forwarded to
+    /// `prompt_helpers.buildCacheHints`, which judges the per-model
+    /// `DISABLE_PROMPT_CACHING_*` arms against it.
+    ///
+    /// Callers with no live session (the benchmark, `--dump-prompt`) pass
+    /// `cfg.default_model`.
+    wire_model: []const u8,
 ) !BuildOutput {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -526,6 +539,7 @@ pub fn build(
     const cache_hints = try prompt_helpers.buildCacheHints(
         a,
         cfg,
+        wire_model,
         system_policy,
         instruction_stack,
         tool_schemas_owned,
@@ -2342,6 +2356,7 @@ test "cli-flags-10: build() threads cfg.system_prompt_override into the envelope
         true,
         null,
         &.{},
+        cfg.default_model,
     );
     defer built.envelope.deinit();
 
@@ -2350,6 +2365,90 @@ test "cli-flags-10: build() threads cfg.system_prompt_override into the envelope
     var rendered = try renderPromptPacket(allocator, &built.envelope.envelope);
     defer rendered.deinit(allocator);
     try testing.expectEqualStrings("You are a terse bot.", rendered.system);
+}
+
+test "build() decides the per-model caching arms against the model it is told the turn goes out on" {
+    // `/model opus` under `default_model = claude-sonnet-4-6` leaves
+    // `cfg.default_model` alone and moves `AgentRuntime.active_model`, which
+    // is what `build()` receives as `wire_model`. With the Opus arm set, that
+    // turn has to lose its breakpoints; with only the Sonnet arm set, it has
+    // to keep them.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "repo");
+    const cwd = try allocator.dupe(u8, "repo");
+    defer allocator.free(cwd);
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try cfg.setOwnedString(allocator, &cfg.default_model, "claude-sonnet-4-6");
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    const hintCount = struct {
+        fn f(
+            a: std.mem.Allocator,
+            c: *const config_mod.Config,
+            p: *const policy_mod.Policy,
+            dir: []const u8,
+            snap: *const types.SessionSnapshot,
+            wire_model: []const u8,
+        ) !usize {
+            var built = try build(
+                a,
+                c,
+                p,
+                "hi",
+                &.{},
+                &.{},
+                dir,
+                snap,
+                null,
+                c.output_style,
+                "",
+                "",
+                null,
+                0,
+                null,
+                "",
+                .execution,
+                true,
+                null,
+                &.{},
+                wire_model,
+            );
+            defer built.envelope.deinit();
+            return built.envelope.envelope.cache_hints.len;
+        }
+    }.f;
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    try env_mod.setOverride("DISABLE_PROMPT_CACHING_OPUS", "1");
+    try testing.expectEqual(
+        @as(usize, 0),
+        try hintCount(allocator, &cfg, &policy, cwd, &snapshot, "claude-opus-4-6"),
+    );
+
+    env_mod.clearOverrides();
+    try env_mod.setOverride("DISABLE_PROMPT_CACHING_SONNET", "1");
+    try testing.expect(try hintCount(allocator, &cfg, &policy, cwd, &snapshot, "claude-opus-4-6") > 0);
+    try testing.expectEqual(
+        @as(usize, 0),
+        try hintCount(allocator, &cfg, &policy, cwd, &snapshot, "claude-sonnet-4-6"),
+    );
 }
 
 test "renderPromptPacket surfaces MCP server instructions when attached" {
@@ -2582,7 +2681,7 @@ test "a path-scoped .claude/rules file loads when the session is inside its subt
 
     // cwd inside the globbed subtree: the rule loads.
     {
-        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, api_dir, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, api_dir, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -2593,7 +2692,7 @@ test "a path-scoped .claude/rules file loads when the session is inside its subt
     // documented behaviour ("a src/api-scoped rule does not load at a bare
     // directory level").
     {
-        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -2612,7 +2711,7 @@ test "a path-scoped .claude/rules file loads when the session is inside its subt
             .recent_tool_outcomes = &.{},
             .handoff_summary = "",
         };
-        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &focused_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &focused_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -2751,7 +2850,7 @@ test "the history window leaves room for the rest of the prompt on a small windo
     );
     try testing.expectEqual(@as(usize, 14_336), budget.input_budget);
 
-    var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
+    var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
     defer built.envelope.deinit();
 
     // The whole rendered request fits the input budget. With the flat 75%
@@ -2831,7 +2930,7 @@ test "auto_compact_enabled = false actually stops the per-turn auto compaction" 
         cfg.safe_mode = true;
         cfg.auto_compact_enabled = true;
 
-        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
+        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -2847,7 +2946,7 @@ test "auto_compact_enabled = false actually stops the per-turn auto compaction" 
         cfg.safe_mode = true;
         cfg.auto_compact_enabled = false;
 
-        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{});
+        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -2937,6 +3036,7 @@ test "prompt fixture preserves instruction precedence" {
         false,
         null,
         &.{},
+        cfg.default_model,
     );
     defer built.envelope.deinit();
 
@@ -3011,6 +3111,7 @@ test "cli-flags-12: --safe-mode drops CLAUDE.md/instruction-file content from th
         false,
         null,
         &.{},
+        cfg.default_model,
     );
     defer built.envelope.deinit();
 
@@ -3097,6 +3198,7 @@ test "--bare drops CLAUDE.md/instruction-file content from the rendered prompt" 
             false,
             null,
             &.{},
+            cfg.default_model,
         );
         defer built.envelope.deinit();
 
@@ -3175,6 +3277,7 @@ test "prompt build includes configured output style and orchestration reminder" 
         false,
         null,
         &.{},
+        cfg.default_model,
     );
     defer built.envelope.deinit();
 
@@ -3230,6 +3333,7 @@ test "build threads is_headless through to the rendered dynamic policy (system-p
         true,
         null,
         &.{},
+        cfg.default_model,
     );
     defer headless_built.envelope.deinit();
     try testing.expect(std.mem.indexOf(u8, headless_built.envelope.envelope.dynamic_policy, "operating autonomously") != null);
@@ -3255,6 +3359,7 @@ test "build threads is_headless through to the rendered dynamic policy (system-p
         false,
         null,
         &.{},
+        cfg.default_model,
     );
     defer interactive_built.envelope.deinit();
     try testing.expect(std.mem.indexOf(u8, interactive_built.envelope.envelope.dynamic_policy, "operating autonomously") == null);

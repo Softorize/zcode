@@ -4409,6 +4409,7 @@ test "an env-only bare run drops the project CLAUDE.md, exactly as --bare does" 
             false,
             null,
             &.{},
+            cfg.default_model,
         );
         defer built.envelope.deinit();
 
