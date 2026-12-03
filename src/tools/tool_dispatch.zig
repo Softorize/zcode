@@ -581,18 +581,43 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
 ///
 /// Registering the pid is what turns that race into a wait -- see
 /// `core/detached_commands.zig`.
+///
+/// The envelope is also the one place the retrieval affordance is either kept
+/// or broken. It used to say `[background_output=<path>]` -- here is the file
+/// with the command's output -- and then `[noOutputExpected=true]` on the very
+/// next line, which is the opposite statement, followed by a verbatim re-dump
+/// of the `id=/pid=/status=/output=` block the three bracket lines above had
+/// just reported. A model reading that has been told the output both exists
+/// and does not, twice over, which is how "`Read` the path if you need to see
+/// it -- no other tool is needed" (the Bash description) turns into a hunt
+/// through ToolSearch and TaskGet. There is output; it is in a file; say that
+/// once.
 fn renderManagedBackgroundShellStart(allocator: std.mem.Allocator, command: []const u8, raw: []const u8) ![]u8 {
     const task_id = fieldValue(raw, "id") orelse "";
     const output_path = fieldValue(raw, "output") orelse "";
-    if (fieldValue(raw, "pid")) |pid_text| {
+    const pid_text = fieldValue(raw, "pid") orelse "";
+    if (pid_text.len > 0) {
         if (std.fmt.parseInt(i64, pid_text, 10)) |pid| {
             _ = detached_commands.adopt(pid);
         } else |_| {}
     }
+    // `taskRun` answers with a failure sentence instead of a field block when
+    // it could not start the command ("task command is empty", "task already
+    // running", ...). It has no id and no log, so dressing it up as a started
+    // background task would be a lie; pass it through as what it is.
+    if (task_id.len == 0 or output_path.len == 0) {
+        return std.fmt.allocPrint(
+            allocator,
+            "$ {s}\n[background_task_started=false]\n{s}\n",
+            .{ command, raw },
+        );
+    }
     return std.fmt.allocPrint(
         allocator,
-        "$ {s}\n[background_task_started=true]\n[background_task_id={s}]\n[background_output={s}]\n[noOutputExpected=true]\n{s}\n",
-        .{ command, task_id, output_path, raw },
+        "$ {s}\n[background_task_started=true]\n[background_task_id={s}]\n[background_task_pid={s}]\n[background_output={s}]\n" ++
+            "The command is running detached and its output -- stdout and stderr -- is being captured to the path above. " ++
+            "`Read` that path when you want to see it; no other tool is needed, and nothing has to be polled, because you are re-invoked when the command exits.\n",
+        .{ command, task_id, pid_text, output_path },
     );
 }
 
@@ -3267,6 +3292,34 @@ test "tools-08: Monitor spawns a background task and returns immediately" {
     const out = try dispatch(testing.allocator, null, .{ .name = "Monitor", .args = "\"command\":\"true\",\"description\":\"wait for it\"", .cwd = cwd });
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "background_task_started=true") != null);
+}
+
+test "a backgrounded command's envelope names its log once and does not deny having output" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"echo hi\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+    });
+    defer testing.allocator.free(out);
+
+    // The retrieval affordance the Bash description promises.
+    try testing.expect(std.mem.indexOf(u8, out, "[background_output=") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "`Read` that path") != null);
+    // `[noOutputExpected=true]` contradicted the line above it: the output
+    // exists, it is in that file. It must not come back.
+    try testing.expect(std.mem.indexOf(u8, out, "noOutputExpected") == null);
+    // And the raw `taskRun` field block is not re-dumped underneath the
+    // bracket lines that already reported the same id/pid/log.
+    try testing.expect(std.mem.indexOf(u8, out, "task started") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "\noutput=") == null);
+    // One mention of the log, not two.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "background_output="));
 }
 
 test "tools-09: ScheduleWakeup clamps delaySeconds to [60, 3600]" {
