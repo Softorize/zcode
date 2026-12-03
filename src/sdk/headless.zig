@@ -1478,6 +1478,10 @@ fn runTurn(
             .duration_ms = span.wallMs(),
             .duration_api_ms = span.apiMs(),
             .model = try allocator.dupe(u8, runtime.active_model),
+            // The two budgeting numbers of the `modelUsage` entry, taken from
+            // the config this run actually sent its requests under.
+            .model_context_window = runtime.cfg.model_context_window,
+            .max_output_tokens = runtime.cfg.reserved_output_tokens,
             .stop_reason = stop_reason,
             .api_error_status = result.api_error_status,
             // cli-headless-08: the model's own validated payload, not the
@@ -2885,6 +2889,9 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 .duration_api_ms = span.apiMs(),
                 .final_thinking = self.last_thinking,
                 .model = runtime.active_model,
+                // See runTurn: the `modelUsage` entry's own window/output cap.
+                .model_context_window = runtime.cfg.model_context_window,
+                .max_output_tokens = runtime.cfg.reserved_output_tokens,
                 .stop_reason = stop_reason,
                 .api_error_status = tr.api_error_status,
                 .structured_output_json = "",

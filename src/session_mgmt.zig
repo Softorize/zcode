@@ -672,6 +672,10 @@ pub fn runHeadlessResult(
         .duration_ms = span.wallMs(),
         .duration_api_ms = span.apiMs(),
         .model = try allocator.dupe(u8, runtime.active_model),
+        // The `modelUsage` entry's own window / per-request output cap, taken
+        // from the config this run made its requests under.
+        .model_context_window = cfg.model_context_window,
+        .max_output_tokens = cfg.reserved_output_tokens,
         .stop_reason = stop_reason,
         .api_error_status = result.api_error_status,
         // cli-headless-08: the model's own validated structured payload, not
@@ -775,6 +779,9 @@ pub fn runHeadlessResumeResult(
         .duration_ms = span.wallMs(),
         .duration_api_ms = span.apiMs(),
         .model = try allocator.dupe(u8, runtime.active_model),
+        // See runHeadlessResult: the same two `modelUsage` budgeting numbers.
+        .model_context_window = cfg.model_context_window,
+        .max_output_tokens = cfg.reserved_output_tokens,
         .stop_reason = seeded.stop_reason,
         .api_error_status = result.api_error_status,
         .structured_output_json = "",
