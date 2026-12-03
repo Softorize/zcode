@@ -40,7 +40,22 @@ pub const DiscoverOptions = struct {
     per_file_cap: usize,
     total_cap: usize,
     imports_enabled: bool = true,
-    import_max_depth: u8 = 5,
+    /// "Imported files can recursively import other files, with a maximum
+    /// depth of four hops." (memory reference, "Import additional files".)
+    ///
+    /// Counted in HOPS, and the root file is hop zero: the root `CLAUDE.md`
+    /// enters the walk with `import_depth = 0`, so the file reached by its
+    /// own `@path` is hop 1 and the fourth file down the chain is hop 4.
+    /// `recordEntry`'s guard is `import_depth >= import_max_depth`, i.e. the
+    /// file AT the cap is loaded and its own imports are refused -- which
+    /// makes `4` the value that loads four hops.
+    ///
+    /// It was `5`, which loaded five. One extra hop sounds harmless until the
+    /// tree branches: this cap is the only thing standing between a
+    /// repository that imports a README that imports everything and a
+    /// per-request context bill nobody asked for, and a cycle is bounded by
+    /// nothing else at all.
+    import_max_depth: u8 = 4,
     /// Optional cross-turn cache. When supplied, discover() will
     /// first compute a cheap mtime+size fingerprint of every
     /// candidate file on the walk and skip the full content read
@@ -4260,4 +4275,58 @@ test "the opt-in and the root list are part of the discovery cache key" {
     const before = hashDecisionInputs(with_a);
     try env.setOverride("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
     try testing.expect(hashDecisionInputs(with_a) != before);
+}
+
+test "bench-r13: an @import chain loads four hops and stops" {
+    // "Imported files can recursively import other files, with a maximum
+    // depth of four hops." (memory reference.) The chain here is six files
+    // long, so the cap has to fall INSIDE it: the root plus four hops load,
+    // and the fifth file is the first one refused. The default used to be
+    // five, which loaded one hop more than documented -- invisible to any
+    // chain short enough to stay inside the limit, which is why the sibling
+    // three-hop test never saw it.
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    try env.setOverride("HOME", cwd);
+    gitInitForTest(cwd) catch return;
+
+    try proj.dir.writeFile(rt.io, .{
+        .sub_path = "CLAUDE.md",
+        .data = "DEPTH-ROOT\n\n@mem/level1.md\n",
+    });
+    try proj.dir.createDirPath(rt.io, "mem");
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level1.md", .data = "DEPTH-1\n@level2.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level2.md", .data = "DEPTH-2\n@level3.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level3.md", .data = "DEPTH-3\n@level4.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level4.md", .data = "DEPTH-4\n@level5.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level5.md", .data = "DEPTH-5\n@level6.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level6.md", .data = "DEPTH-6\n" });
+
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 1_000_000,
+        .instruction_files = .claude_md,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    for ([_][]const u8{ "DEPTH-ROOT", "DEPTH-1", "DEPTH-2", "DEPTH-3", "DEPTH-4" }) |marker| {
+        var found = false;
+        for (entries) |entry| {
+            if (std.mem.indexOf(u8, entry.content, marker) != null) found = true;
+        }
+        try testing.expect(found);
+    }
+    // Each level's marker is unique to its own BODY -- level4's text carries
+    // the `@level5.md` directive, not the string `DEPTH-5` -- so an absent
+    // marker really does mean the file was never loaded.
+    for ([_][]const u8{ "DEPTH-5", "DEPTH-6" }) |marker| {
+        for (entries) |entry| {
+            try testing.expect(std.mem.indexOf(u8, entry.content, marker) == null);
+        }
+    }
 }

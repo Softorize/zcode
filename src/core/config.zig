@@ -148,6 +148,10 @@ pub const Config = struct {
     instruction_file_cap_bytes: usize,
     instruction_total_cap_bytes: usize,
     instruction_imports_enabled: bool,
+    /// How many HOPS of `@path` imports an instruction file may pull in.
+    /// Documented as four; see `core/instructions.zig`'s `DiscoverOptions
+    /// .import_max_depth`, which this overrides and whose comment explains
+    /// why four hops is the value `4` rather than `5`.
     instruction_import_max_depth: u8,
     prompt_cache_hints_enabled: bool,
     feature_kill_switches: []u8,
@@ -696,7 +700,7 @@ pub const Config = struct {
             .instruction_file_cap_bytes = 65_536,
             .instruction_total_cap_bytes = 262_144,
             .instruction_imports_enabled = true,
-            .instruction_import_max_depth = 5,
+            .instruction_import_max_depth = 4,
             .prompt_cache_hints_enabled = true,
             .feature_kill_switches = try allocator.dupe(u8, ""),
             .preferred_notif_channel = try allocator.dupe(u8, "auto"),
