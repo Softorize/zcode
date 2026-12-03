@@ -242,10 +242,16 @@ const ToolEvent = struct {
     /// True when the call was never executed because a permission gate denied
     /// or blocked it (ApprovalState.denied / .blocked).
     denied: bool,
-    /// True when the tool_result should carry `is_error: true` -- a denial, a
-    /// call the runtime marked as not executed for any other reason, or a
-    /// tool that ran and reported its own failure (an MCP server's
-    /// `isError: true`, carried on `ToolTrace.tool_error`).
+    /// True when the tool_result should carry `is_error: true`.
+    ///
+    /// Always `agent_tools.traceIsError(trace)` -- the SAME predicate the
+    /// model-facing `tool_result` block uses (agent_runtime.zig). It is never
+    /// re-derived here: a second, shorter version of it is how the SDK stream
+    /// came to report a failed Edit as `is_error: false` while the wire
+    /// result for the same call said true. A stream-json consumer reading
+    /// `[tool_error=true]`, a ran-and-reported-failure output, or a read-only
+    /// tool's refusal marker has no other way to tell a failed call from a
+    /// successful one, so the two flags have to be one flag.
     is_error: bool,
     /// Per-step token usage of the model response that requested this call,
     /// carried through from `ToolTrace.request_usage` so the `assistant`
@@ -356,7 +362,9 @@ fn buildToolEvents(
             .input_json = input_json,
             .output_text = output_text,
             .denied = denied,
-            .is_error = denied or !t.executed or t.tool_error,
+            // The one predicate, not a copy of its first three arms: see the
+            // field's doc comment on `ToolEvent`.
+            .is_error = agent_tools.traceIsError(t),
             .usage = usageFromResponse(t.request_usage),
             .message_id = message_id,
         };
@@ -3733,6 +3741,97 @@ test "buildToolEvents: each event carries its requesting response's own usage" {
     // zeroed block claiming a step that never happened.
     try testing.expect(events[3].usage == null);
     try testing.expectEqual(@as(usize, 0), events[3].message_id.len);
+}
+
+test "bench-r14 headless-contract: buildToolEvents reports a ran-and-failed call as is_error, exactly as the wire result does" {
+    const alloc = testing.allocator;
+
+    // The fault: `is_error` was hand-rolled here as `denied or !executed or
+    // tool_error`, which is `agent_tools.traceIsError` with three of its arms
+    // missing. Every trace below is one of those arms -- each EXECUTED, each
+    // APPROVED, each with `tool_error` false -- so the old predicate called
+    // all four of them successes while the model-facing `tool_result` for the
+    // same call said `is_error: true`. Measured on a kept sandbox: all nine
+    // tool_result blocks of `add-cli-flag-and-test` carried
+    // `"is_error":false`, two of them answering `edit failed: file ... has
+    // not been read yet in this session.`
+    var traces = [_]agent_runtime.ToolTrace{
+        // Ran and reported its own failure: the common case, and the one a
+        // stream-json consumer most needs to see.
+        .{
+            .name = try alloc.dupe(u8, "Edit"),
+            .args = try alloc.dupe(u8, "file_path=/w/greet.py"),
+            .risk = .MEDIUM,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 1,
+            .output = try alloc.dupe(u8, "edit failed: file '/w/greet.py' has not been read yet in this session. Call Read('/w/greet.py') first."),
+        },
+        // A built-in tool's own error channel: the leading marker line.
+        .{
+            .name = try alloc.dupe(u8, "Grep"),
+            .args = try alloc.dupe(u8, "pattern=[unclosed"),
+            .risk = .LOW,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 1,
+            .output = try alloc.dupe(u8, "[tool_error=true]\nregex parse error: unclosed character class"),
+        },
+        // A read-only tool that refused its target: waved through by
+        // toolActionSucceeded, caught by the failure-marker prefix.
+        .{
+            .name = try alloc.dupe(u8, "Read"),
+            .args = try alloc.dupe(u8, "file_path=/w/missing.py"),
+            .risk = .LOW,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 1,
+            .output = try alloc.dupe(u8, "error: '/w/missing.py' does not exist."),
+        },
+        // The control: a successful Edit stays false, so this is not a test
+        // that would pass by flagging everything.
+        .{
+            .name = try alloc.dupe(u8, "Edit"),
+            .args = try alloc.dupe(u8, "file_path=/w/ok.py"),
+            .risk = .MEDIUM,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 1,
+            .output = try alloc.dupe(u8, "edit ok: /w/ok.py (1 replacement)"),
+        },
+        // And finding nothing is not failing: the call did what it was asked.
+        .{
+            .name = try alloc.dupe(u8, "Grep"),
+            .args = try alloc.dupe(u8, "pattern=nope"),
+            .risk = .LOW,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 1,
+            .output = try alloc.dupe(u8, "No matches found"),
+        },
+    };
+    defer for (&traces) |*t| t.deinit(alloc);
+
+    const events = try buildToolEvents(alloc, "sess-r14", &traces);
+    defer freeToolEvents(alloc, events);
+    try testing.expectEqual(@as(usize, 5), events.len);
+
+    // The flag the SDK stream publishes IS the flag the wire result carries:
+    // one predicate, asserted against it trace by trace rather than against a
+    // hard-coded list, so a later arm of `traceIsError` cannot drift back out
+    // of the SDK contract.
+    for (events, &traces) |ev, *t| {
+        try testing.expectEqual(agent_tools.traceIsError(t.*), ev.is_error);
+    }
+    try testing.expect(events[0].is_error);
+    try testing.expect(events[1].is_error);
+    try testing.expect(events[2].is_error);
+    try testing.expect(!events[3].is_error);
+    try testing.expect(!events[4].is_error);
+
+    // `denied` is a narrower fact and must NOT widen with `is_error`: none of
+    // these was refused by a permission gate.
+    for (events) |ev| try testing.expect(!ev.denied);
 }
 
 test "headless-sdk-14: maybeForwardSubagentText emits user+assistant lines tagged with parent_tool_use_id for an Agent call" {

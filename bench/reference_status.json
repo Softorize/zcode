@@ -1846,6 +1846,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "stream-json-tool-result-is-error-for-a-failed-tool": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "strict-plugin-only-customization-is-ignored-in-user-settings": {
       "category": "settings-config",
       "status": "pass"
