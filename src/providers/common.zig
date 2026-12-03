@@ -5359,3 +5359,33 @@ test "requestCancel records reason and bool, beginNewRequest resets both (task 2
     // Leave the global signal clean for any later test in the run.
     beginNewRequest();
 }
+
+test "bench-r12 (r2): the OpenAI-shaped tools array carries no usage_hint" {
+    // Twin of the Anthropic assertion in `providers/anthropic.zig`. The
+    // OpenAI-shaped tool definition is name + description + parameters and has
+    // no slot for a usage hint, so on every provider that routes through this
+    // helper (openai, azure, azure-openai, deepseek, groq, openrouter) the
+    // prose `hint:` line in the packet's [TOOLS] block is the request's only
+    // copy of a tool's usage steering. `prompt_engine` therefore keeps that
+    // line even when it drops the duplicated description and `schema=`.
+    const allocator = testing.allocator;
+    var body = std_io.StringBuilder.init(allocator);
+    defer body.deinit();
+    try body.writer().writeAll("{\"model\":\"m\"}");
+
+    const schemas = [_]types.ToolSchema{.{
+        .name = "Read",
+        .description = "Reads a file from the local filesystem.",
+        .usage_hint = "ONLY-COPY-OF-THE-HINT",
+        .json_schema = "{\"type\":\"object\",\"properties\":{}}",
+    }};
+    appendToolsAndChoiceToBody(&body, &schemas, null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.items(), .{});
+    defer parsed.deinit();
+    const fn_obj = parsed.value.object.get("tools").?.array.items[0].object.get("function").?.object;
+    try testing.expect(fn_obj.get("description") != null);
+    try testing.expect(fn_obj.get("parameters") != null);
+    try testing.expect(fn_obj.get("usage_hint") == null);
+    try testing.expect(std.mem.indexOf(u8, body.items(), "ONLY-COPY-OF-THE-HINT") == null);
+}

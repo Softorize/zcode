@@ -1443,6 +1443,41 @@ test "writeRequestBody emits the real message array when wire_messages is set" {
     try testing.expect(std.mem.indexOf(u8, buf.items(), "[USER]\\ndo it") == null);
 }
 
+test "bench-r12 (r2): the native tools array carries no usage_hint" {
+    // Load-bearing for `prompt_engine.renderUserPromptPacket`: when
+    // `native_tools_advertised` is set it drops the per-tool description and
+    // `schema=` prose because this writer sends exactly those bytes. There is
+    // no `usage_hint` here and the Anthropic tool schema has no field for one,
+    // so the prose `hint:` line is the ONLY copy of a tool's usage steering in
+    // the request and must not be dropped with the duplicates. If this
+    // assertion ever flips, that branch may drop the hint too.
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const schemas = [_]types.ToolSchema{.{
+        .name = "Read",
+        .description = "Reads a file from the local filesystem.",
+        .usage_hint = "ONLY-COPY-OF-THE-HINT",
+        .json_schema = "{\"type\":\"object\",\"properties\":{}}",
+    }};
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "[USER]\nhello",
+        .tool_schemas = &schemas,
+        .max_output_tokens = 256,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("tools").?.array.items;
+    try testing.expectEqual(@as(usize, 1), tools.len);
+    try testing.expect(tools[0].object.get("description") != null);
+    try testing.expect(tools[0].object.get("input_schema") != null);
+    try testing.expect(tools[0].object.get("usage_hint") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "ONLY-COPY-OF-THE-HINT") == null);
+}
+
 test "writeRequestBody keeps the single-message shape when wire_messages is empty" {
     var buf = std_io.StringBuilder.init(testing.allocator);
     defer buf.deinit();

@@ -580,9 +580,16 @@ pub const Config = struct {
     /// such as the auto memory location, out of the system prompt and into the
     /// first user message. Improves prompt-cache reuse across different users
     /// and machines running the same task." Read by
-    /// `prompt_helpers.renderDynamicSystemPolicy` (which then omits the
+    /// `prompt_helpers.renderDynamicSystemPolicy` (which then omits both
+    /// relocated regions -- the per-machine `# Environment` lines and the
     /// auto-memory region) and by `prompt_engine.build` (which renders the
-    /// same region onto the envelope's `per_user_context` instead).
+    /// same bytes onto the envelope's `per_user_context` instead, via
+    /// `prompt_helpers.renderRelocatedPerUserContext`).
+    ///
+    /// "machines" in the documented sentence is why `cwd`, `platform`,
+    /// `os_version`, `shell` and the session date move too: relocating only
+    /// the memory region still leaves every machine with a different system
+    /// prefix, so nothing could be shared.
     exclude_dynamic_system_prompt_sections: bool,
     /// `--brief`: enables the `SendUserMessage` tool (agent-to-user
     /// proactive messaging), which is otherwise hidden from the advertised

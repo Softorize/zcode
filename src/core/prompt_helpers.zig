@@ -353,19 +353,24 @@ pub fn renderDynamicSystemPolicy(
         }
     }
 
-    var os_buf: [192]u8 = undefined;
-    try out.writer().print(
-        "# Environment\nToday's date is {s}.\ncwd={s}\nplatform={s}\nos_version={s}\nshell={s}\nmodel={s}/{s}\n",
-        .{
-            session_date.getSessionStartDate(),
-            cwd,
-            platform.detect().toString(),
-            platform.writeOsVersion(&os_buf),
-            platform.shellBasename(),
-            cfg.default_provider,
-            cfg.default_model,
-        },
-    );
+    // `# Environment` splits in two under
+    // `--exclude-dynamic-system-prompt-sections`. The date, cwd, platform,
+    // os_version and shell lines are precisely the per-user / per-machine
+    // bytes the flag's documented purpose names ("Improves prompt-cache reuse
+    // across different users and machines running the same task"): leaving
+    // them here is enough on its own to make two machines running the same
+    // task send different system prefixes, so the cache can never be shared
+    // no matter what else moves. `renderPerMachineEnvironment` emits them, and
+    // the caller relocates them into the first user message together with the
+    // auto-memory region. `model=` and the policy lines below stay: they are
+    // the same for every user running the same task with the same flags.
+    try out.writer().writeAll("# Environment\n");
+    if (!cfg.exclude_dynamic_system_prompt_sections) {
+        const per_machine = try renderPerMachineEnvironment(allocator, cwd);
+        defer allocator.free(per_machine);
+        try out.writer().writeAll(per_machine);
+    }
+    try out.writer().print("model={s}/{s}\n", .{ cfg.default_provider, cfg.default_model });
 
     const detected_vcs = platform.detectVcs(allocator, cwd) catch |err| blk: {
         std.log.debug("prompt: vcs detection failed: {s}", .{@errorName(err)});
@@ -483,9 +488,10 @@ pub fn renderDynamicSystemPolicy(
     // sub-blocks is keyed to the running user's own memory directory, which
     // sits under their home. `--exclude-dynamic-system-prompt-sections` moves
     // the whole region into the first user message instead (see
-    // `renderPerUserMemoryContext`), so the system prefix two different users
-    // running the same task send is byte-identical and the provider's prompt
-    // cache can be shared across them. The caller
+    // `renderRelocatedPerUserContext`), together with the per-machine
+    // `# Environment` lines above, so the system prefix two different users
+    // on two different machines running the same task send is byte-identical
+    // and the provider's prompt cache can be shared across them. The caller
     // (`prompt_engine.build`) renders the region itself in that case.
     if (!cfg.exclude_dynamic_system_prompt_sections) {
         const per_user = try renderPerUserMemoryContext(allocator, cfg, cwd, user_turn, is_headless);
@@ -528,6 +534,70 @@ pub fn renderDynamicSystemPolicy(
                 "REVIEW MODE IS ACTIVE. Use read-only tools only. Do NOT edit files, run mutating commands, create commits, or change repository state. Review the target like a code reviewer: prioritize correctness bugs, behavioral regressions, missing tests, security risks, and risky assumptions. Findings must come first, ordered by severity, and grounded in file:line references when available. Keep summaries secondary. If you find no issues, say that explicitly and mention residual test gaps or risk.\n",
         );
     }
+
+    return out.toOwnedSlice();
+}
+
+/// The lines of the `# Environment` block that differ between two machines, or
+/// between two users on one machine, running the same task: the session date,
+/// the working directory, the OS family, the OS version and the login shell.
+/// No `# Environment` header -- the caller owns it, because these lines render
+/// under one in the system block and under another in the relocated per-user
+/// block.
+///
+/// Caller owns the returned slice.
+pub fn renderPerMachineEnvironment(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    var os_buf: [192]u8 = undefined;
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    try out.writer().print(
+        "Today's date is {s}.\ncwd={s}\nplatform={s}\nos_version={s}\nshell={s}\n",
+        .{
+            session_date.getSessionStartDate(),
+            cwd,
+            platform.detect().toString(),
+            platform.writeOsVersion(&os_buf),
+            platform.shellBasename(),
+        },
+    );
+    return out.toOwnedSlice();
+}
+
+/// Everything `--exclude-dynamic-system-prompt-sections` moves out of the
+/// system prompt and into the first user message: the per-machine
+/// `# Environment` lines and the per-user auto-memory region.
+///
+/// The flag's documented purpose is cache reuse "across different users and
+/// machines running the same task", so both halves have to move. Relocating
+/// only the memory region leaves `cwd`, `platform`, `os_version`, `shell` and
+/// the date in the system block, which is by itself enough to give every
+/// machine a different system prefix -- the flag would then be a no-op for the
+/// thing it is for.
+///
+/// Returns "" only when there is nothing to relocate, which cannot happen
+/// while the environment lines exist; the caller treats "" as "flag absent".
+///
+/// Caller owns the returned slice.
+pub fn renderRelocatedPerUserContext(
+    allocator: std.mem.Allocator,
+    cfg: *const config_mod.Config,
+    cwd: []const u8,
+    user_turn: []const u8,
+    is_headless: bool,
+) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+
+    const per_machine = try renderPerMachineEnvironment(allocator, cwd);
+    defer allocator.free(per_machine);
+    try out.writer().print("# Environment\n{s}", .{per_machine});
+
+    // Best-effort, exactly as in the system-block path: a memory directory
+    // that cannot be resolved must not abort the prompt build, and must not
+    // take the environment lines down with it.
+    const memory_region = try renderPerUserMemoryContext(allocator, cfg, cwd, user_turn, is_headless);
+    defer allocator.free(memory_region);
+    try out.writer().writeAll(memory_region);
 
     return out.toOwnedSlice();
 }
@@ -1292,6 +1362,86 @@ test "renderSystemPolicy omits the Doing tasks section for a replacing custom st
     try testing.expect(std.mem.indexOf(u8, rendered, "# System") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "# Executing actions with care") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "# Tone and style") != null);
+}
+
+test "bench-r12 (r2): --exclude-dynamic-system-prompt-sections empties the system block of per-machine bytes" {
+    // The flag's documented purpose is cache reuse "across different users and
+    // machines running the same task". Relocating only the auto-memory region
+    // left `Today's date`, `cwd`, `platform`, `os_version` and `shell` in the
+    // system block -- which is on its own enough to give every machine a
+    // different system prefix, so nothing could ever be shared and the flag
+    // was a no-op for the thing it exists for.
+    const allocator = testing.allocator;
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    cfg.exclude_dynamic_system_prompt_sections = true;
+
+    const system_block = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        "/tmp/zcode-test-cwd-marker",
+        "hello",
+        "default",
+        "",
+        "",
+        .execution,
+        true,
+        &.{},
+    );
+    defer allocator.free(system_block);
+
+    try testing.expect(std.mem.indexOf(u8, system_block, "cwd=") == null);
+    try testing.expect(std.mem.indexOf(u8, system_block, "/tmp/zcode-test-cwd-marker") == null);
+    try testing.expect(std.mem.indexOf(u8, system_block, "Today's date is ") == null);
+    try testing.expect(std.mem.indexOf(u8, system_block, "platform=") == null);
+    try testing.expect(std.mem.indexOf(u8, system_block, "os_version=") == null);
+    // `\n`-anchored: `block_destructive_shell=` below is a policy line, not a
+    // per-machine one, and it stays.
+    try testing.expect(std.mem.indexOf(u8, system_block, "\nshell=") == null);
+    // Not per-user, so it stays: two users running the same task with the same
+    // flags send these bytes identically.
+    try testing.expect(std.mem.indexOf(u8, system_block, "model=") != null);
+    try testing.expect(std.mem.indexOf(u8, system_block, "approval_mode=") != null);
+
+    // Relocated, never dropped: the same bytes come back out of the block the
+    // caller renders into the first user message.
+    const relocated = try renderRelocatedPerUserContext(
+        allocator,
+        &cfg,
+        "/tmp/zcode-test-cwd-marker",
+        "hello",
+        true,
+    );
+    defer allocator.free(relocated);
+    try testing.expect(std.mem.indexOf(u8, relocated, "cwd=/tmp/zcode-test-cwd-marker") != null);
+    try testing.expect(std.mem.indexOf(u8, relocated, "Today's date is ") != null);
+    try testing.expect(std.mem.indexOf(u8, relocated, "platform=") != null);
+    try testing.expect(std.mem.indexOf(u8, relocated, "os_version=") != null);
+    try testing.expect(std.mem.indexOf(u8, relocated, "shell=") != null);
+
+    // Without the flag nothing moves: the system block carries them as before.
+    cfg.exclude_dynamic_system_prompt_sections = false;
+    const unflagged = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        "/tmp/zcode-test-cwd-marker",
+        "hello",
+        "default",
+        "",
+        "",
+        .execution,
+        true,
+        &.{},
+    );
+    defer allocator.free(unflagged);
+    try testing.expect(std.mem.indexOf(u8, unflagged, "cwd=/tmp/zcode-test-cwd-marker") != null);
+    try testing.expect(std.mem.indexOf(u8, unflagged, "Today's date is ") != null);
 }
 
 test "renderDynamicSystemPolicy injects Today's date into the prompt" {

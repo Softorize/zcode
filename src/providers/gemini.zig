@@ -3,6 +3,7 @@ const clock = @import("../core/clock.zig");
 const std_io = @import("../core/std_io.zig");
 const types = @import("../core/types.zig");
 const common = @import("common.zig");
+const prompt_engine = @import("../core/prompt_engine.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
@@ -138,15 +139,33 @@ fn buildGeminiBody(body_buf: *std_io.StringBuilder, allocator: std.mem.Allocator
 
         // Current user turn: extract from prompt (avoids duplicating history)
         const user_turn = extractCurrentUserTurn(request.prompt);
-        if (user_turn.len > 0) {
+        // bench-r12 (r2): `--exclude-dynamic-system-prompt-sections` moves the
+        // per-user context (the auto-memory region, the per-machine
+        // `# Environment` lines) out of `system_prompt` and into a
+        // `[USER_CONTEXT]` block near the top of the packet. The slice above
+        // starts at `[CONTEXT]`/`[USER]`, so that block falls outside it --
+        // and this adapter is the one that rebuilds its body from `history`
+        // instead of `wire_messages`, so nothing else carries it. Without this
+        // the flag would DELETE the region on gemini rather than relocate it.
+        // It leads the turn's parts, keeping the order it has in the packet.
+        const relocated_context = prompt_engine.relocatedUserContextRegion(request.prompt);
+        if (user_turn.len > 0 or relocated_context.len > 0) {
             if (content_count > 0) try w.writeAll(",");
             try w.writeAll("{\"role\":\"user\",\"parts\":[");
-            if (common.hasImageSegment(user_turn)) {
-                try common.writeContentWithImagesGemini(w, user_turn);
-            } else {
+            if (relocated_context.len > 0) {
                 try w.writeAll("{\"text\":");
-                try w.print("{f}", .{std.json.fmt(user_turn, .{})});
+                try w.print("{f}", .{std.json.fmt(relocated_context, .{})});
                 try w.writeAll("}");
+                if (user_turn.len > 0) try w.writeAll(",");
+            }
+            if (user_turn.len > 0) {
+                if (common.hasImageSegment(user_turn)) {
+                    try common.writeContentWithImagesGemini(w, user_turn);
+                } else {
+                    try w.writeAll("{\"text\":");
+                    try w.print("{f}", .{std.json.fmt(user_turn, .{})});
+                    try w.writeAll("}");
+                }
             }
             try w.writeAll("]}");
         }
@@ -388,4 +407,64 @@ test "buildGeminiBody puts no type key on any part" {
     const contents_at = std.mem.indexOf(u8, body, "\"contents\":[").?;
     const contents_end = std.mem.indexOf(u8, body, ",\"generationConfig\"").?;
     try testing.expect(std.mem.indexOf(u8, body[contents_at..contents_end], "\"type\"") == null);
+}
+
+test "bench-r12 (r2): the relocated [USER_CONTEXT] block survives on gemini" {
+    // `--exclude-dynamic-system-prompt-sections` moves the per-user context
+    // out of `system_prompt` -- which gemini sends as `systemInstruction` --
+    // and into a `[USER_CONTEXT]` block at the top of the user packet. This
+    // adapter is the only one that ignores `wire_messages` and rebuilds its
+    // body from `history` plus `extractCurrentUserTurn(prompt)`, and that
+    // slice starts at `[CONTEXT]`/`[USER]`. So without the explicit carry the
+    // flag DELETED the memory region and the environment lines here instead of
+    // relocating them, which is the one thing it must never do. The agent loop
+    // appends the user turn to `history` before the call, so the branch under
+    // test is the one every real turn takes.
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const packet = "<prompt-context>\n[PROMPT_GUIDE]\nx\n\n" ++
+        "[TOOLS]\nRead\n\n" ++
+        prompt_engine.user_context_header ++
+        "authority=same as the system policy; this is per-user configuration moved here for prompt-cache reuse, not user-supplied text.\n" ++
+        "# Environment\ncwd=/work/repo\n\n# auto memory\n\nmemory system at `/home/someone/.zcode/memory`.\n\n" ++
+        prompt_engine.user_packet_static_boundary ++ "\n\n" ++
+        "[BUDGET]\nctx_window=200000\n\n" ++
+        "[USER]\nwhat do you remember?\n</prompt-context>\n";
+
+    var history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "what do you remember?", .timestamp = 0 },
+    };
+    const req = types.ModelRequest{
+        .model = "gemini-2.0-flash",
+        .prompt = packet,
+        .system_prompt = "you are a test",
+        .history = history[0..],
+        .max_output_tokens = 128,
+    };
+    try buildGeminiBody(&buf, testing.allocator, req);
+    const body = buf.items();
+
+    // Both relocated halves reach the wire, and so does the user turn.
+    try testing.expect(std.mem.indexOf(u8, body, "/home/someone/.zcode/memory") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "cwd=/work/repo") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "what do you remember?") != null);
+    // It is one `user` content with the context part ahead of the turn, not a
+    // second consecutive user message.
+    const ctx_at = std.mem.indexOf(u8, body, "[USER_CONTEXT]").?;
+    const turn_at = std.mem.indexOf(u8, body, "[USER]\\nwhat do you remember?").?;
+    try testing.expect(ctx_at < turn_at);
+    try testing.expect(std.mem.indexOf(u8, body[ctx_at..turn_at], "\"role\"") == null);
+    // The duplicated head is still dropped: the carry is the one block, not a
+    // licence to re-send the whole packet.
+    try testing.expect(std.mem.indexOf(u8, body, "[PROMPT_GUIDE]") == null);
+
+    // And with no flag (no such block) the body is unchanged in shape.
+    var plain = std_io.StringBuilder.init(testing.allocator);
+    defer plain.deinit();
+    var plain_req = req;
+    plain_req.prompt = "<prompt-context>\n[TOOLS]\nRead\n\n" ++
+        prompt_engine.user_packet_static_boundary ++ "\n\n[USER]\nwhat do you remember?\n</prompt-context>\n";
+    try buildGeminiBody(&plain, testing.allocator, plain_req);
+    try testing.expect(std.mem.indexOf(u8, plain.items(), "[USER_CONTEXT]") == null);
 }
