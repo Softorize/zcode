@@ -165,6 +165,32 @@ fn freeCustomHeaderLines(allocator: std.mem.Allocator, lines: []const []const u8
     allocator.free(lines);
 }
 
+/// The token usage of a SINGLE model response, as distinct from the session
+/// totals `TokenStatus` accumulates.
+///
+/// Per-step usage is a documented part of the agent stream -- "each step
+/// produces assistant messages ... with an `id` and a `usage` object with
+/// token counts" -- and it is a different quantity from the cumulative
+/// `usage` on the `result` envelope. Summing per-step usage and reading the
+/// envelope must both work, so the two are kept apart rather than one being
+/// derived from the other.
+///
+/// `response_index` is 1-based and counts model responses in the order they
+/// came back **within the process**. It exists because one response can
+/// request several tools, and the stream then carries several assistant
+/// events whose usage is the same response's usage: a consumer adding them
+/// up has to be able to tell "the same step, seen twice" from "two steps",
+/// which is exactly the de-duplication the docs ask for ("all messages in
+/// that turn share the same ID, so deduplicate by ID"). 0 means no response
+/// has come back yet.
+pub const ResponseUsage = struct {
+    input_tokens: usize = 0,
+    output_tokens: usize = 0,
+    cache_read_input_tokens: usize = 0,
+    cache_creation_input_tokens: usize = 0,
+    response_index: usize = 0,
+};
+
 pub const ToolTrace = struct {
     name: []u8,
     args: []u8,
@@ -192,6 +218,23 @@ pub const ToolTrace = struct {
     /// labels nothing a host could correlate against the assistant message it
     /// just saw. Owned; freed by `deinit` when non-empty.
     call_id: []u8 = &.{},
+    /// Token usage of the ONE model response that asked for this call, and
+    /// the sequence number of that response -- stamped when the trace is
+    /// recorded, which is the only moment the requesting response is still
+    /// identifiable.
+    ///
+    /// Carried on the trace for the same reason `call_id` is: the trace is
+    /// what outlives the round. The headless `stream-json` output emits one
+    /// `assistant` event per `tool_use` block, and the documented contract
+    /// is that every assistant message carries "a `usage` object with token
+    /// counts" for its own step, not the run's running total. Without this
+    /// the only usage on the wire was the cumulative figure on the last
+    /// event, so a host could not attribute spend to a step at all.
+    ///
+    /// Defaults to the zero value, which is the honest answer for a call no
+    /// model response requested (the bare-shell direct dispatch, or a call
+    /// zcode synthesized locally).
+    request_usage: ResponseUsage = .{},
 
     pub fn deinit(self: *ToolTrace, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -317,6 +360,16 @@ pub const TurnResult = struct {
     /// never a fabricated/guessed thinking block, only ever the real
     /// `response.reasoning_text` already captured in `self.history`.
     final_thinking: ?[]u8 = null,
+    /// Token usage of the LAST model response of this turn -- the one that
+    /// produced `final_text`. The per-step counterpart of the cumulative
+    /// session totals in `TokenStatus`, carried out so the headless stream's
+    /// final `assistant` event can report its own step's usage while the
+    /// `result` envelope keeps reporting the run total.
+    ///
+    /// Zero on every path that never made a model request (a hook-blocked
+    /// prompt, an interrupted turn), which is the honest answer: there was no
+    /// step to attribute tokens to.
+    final_usage: ResponseUsage = .{},
 
     pub fn deinit(self: *TurnResult, allocator: std.mem.Allocator) void {
         allocator.free(self.final_text);
@@ -455,6 +508,12 @@ pub const TokenStatus = struct {
     last_cache_creation_tokens: usize = 0,
     last_cache_hints: usize = 0,
     last_budget_input: usize = 0,
+    /// How many model responses have been recorded, ever. Bumped by
+    /// `agent_history.recordResponseUsage`, which is the single place a
+    /// response's usage lands, so it cannot drift from the `last_*` fields
+    /// beside it. Labels which response the `last_*` snapshot belongs to --
+    /// see `ResponseUsage.response_index`.
+    responses: usize = 0,
 };
 
 pub const ApprovalPromptFn = *const fn (ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse;
@@ -2897,7 +2956,7 @@ pub const AgentRuntime = struct {
                     "DIRECT_BARE_SHELL_DISPATCH: The latest user prompt was an unambiguous shell command and zcode already executed it through the Bash tool using normal policy, approval, sandbox, transcript, and trace handling. Summarize the tool result for the user. Do not rerun the same command unless the output clearly requires a retry or follow-up command.",
                 );
             }
-            try traces.append(trace);
+            try self.appendTrace(&traces, trace);
         }
 
         var rounds: usize = 0;
@@ -4634,7 +4693,7 @@ pub const AgentRuntime = struct {
                                 .content = try round_alloc.dupe(u8, refusal_history),
                                 .is_error = agent_tools.traceIsError(decision),
                             };
-                            try traces.append(decision);
+                            try self.appendTrace(&traces, decision);
                         }
 
                         if (approved.items.len > 0) {
@@ -4749,7 +4808,7 @@ pub const AgentRuntime = struct {
                                     .content = try round_alloc.dupe(u8, history_output),
                                     .is_error = agent_tools.traceIsError(batch_trace),
                                 };
-                                try traces.append(batch_trace);
+                                try self.appendTrace(&traces, batch_trace);
                                 if (reporter != null and output.executed) {
                                     agent_tools.emitToolTraceToReporter(reporter.?, output.name, output.args, output.output);
                                 }
@@ -4907,7 +4966,7 @@ pub const AgentRuntime = struct {
                         .content = try round_alloc.dupe(u8, history_output),
                         .is_error = agent_tools.traceIsError(trace),
                     };
-                    try traces.append(trace);
+                    try self.appendTrace(&traces, trace);
                     const action_succeeded = trace.executed and agent_tools.toolActionSucceeded(trace.name, trace.args, trace.output);
                     if (is_action_tool and !agent_tools.isVerificationTool(trace.name, call.args)) {
                         if (action_succeeded) {
@@ -5386,6 +5445,11 @@ pub const AgentRuntime = struct {
             .terminal_reason = terminal_reason,
             .api_error_status = api_error_status,
             .final_thinking = self.thinkingForFinalText(final_text),
+            // The last response recorded in this turn is the one that produced
+            // `final_text`, so its own usage is this step's usage. Read here
+            // rather than accumulated, so it stays the per-step figure the
+            // cumulative totals beside it are NOT.
+            .final_usage = self.lastResponseUsage(),
         };
     }
 
@@ -5411,6 +5475,23 @@ pub const AgentRuntime = struct {
             break;
         }
         return null;
+    }
+
+    /// Record a finished tool trace on the turn's trace list, stamped with the
+    /// usage of the model response that asked for it.
+    ///
+    /// Every trace in a turn goes through here so the stamp cannot be
+    /// forgotten on one of the four dispatch shapes (sequential, parallel
+    /// read-only batch, a gate refusal inside that batch, and the bare-shell
+    /// direct dispatch). The stamp is read HERE rather than passed in because
+    /// here is still inside the round that dispatched the call: the newest
+    /// recorded response is the requesting one, and the next request has not
+    /// been sent yet. Ownership of `trace`'s allocations transfers to the
+    /// list exactly as a direct `append` would.
+    fn appendTrace(self: *AgentRuntime, traces: *std.array_list.Managed(ToolTrace), trace: ToolTrace) !void {
+        var stamped = trace;
+        stamped.request_usage = self.lastResponseUsage();
+        try traces.append(stamped);
     }
 
     // --- Delegating methods to sub-modules ---
@@ -9690,6 +9771,27 @@ pub const AgentRuntime = struct {
             cache_read_tokens,
             cache_creation_tokens,
         ) catch {};
+    }
+
+    /// A snapshot of the most recent model response's own token usage, taken
+    /// under the token-status lock so it cannot be read mid-update.
+    ///
+    /// Read at two moments, both chosen so the snapshot really is the usage of
+    /// the response in question: right after a tool trace is recorded (the
+    /// requesting response is the newest one, and no further request has been
+    /// sent), and at the end of a turn (the response that produced the final
+    /// text is the newest one). Zero when no response has come back at all.
+    pub fn lastResponseUsage(self: *AgentRuntime) ResponseUsage {
+        self.token_status_lock.lock(core_rt.io) catch {};
+        defer self.token_status_lock.unlock(core_rt.io);
+        if (self.token_status.responses == 0) return .{};
+        return .{
+            .input_tokens = self.token_status.last_input_tokens,
+            .output_tokens = self.token_status.last_output_tokens,
+            .cache_read_input_tokens = self.token_status.last_cache_read_tokens,
+            .cache_creation_input_tokens = self.token_status.last_cache_creation_tokens,
+            .response_index = self.token_status.responses,
+        };
     }
 
     pub fn statusMetrics(self: *AgentRuntime) repl.StatusMetrics {

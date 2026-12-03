@@ -810,6 +810,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "json-result-durations-are-measured": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "json-result-envelope-fields": {
       "category": "headless-output",
       "status": "pass"
@@ -1648,6 +1652,10 @@
     },
     "stopfailure-hook-fires-instead-of-stop-on-an-api-error": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "stream-json-assistant-events-carry-per-step-usage": {
+      "category": "headless-output",
       "status": "pass"
     },
     "stream-json-assistant-message-event": {

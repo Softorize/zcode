@@ -1196,6 +1196,39 @@ fn runCurlCancelable(
     return .{ .stdout = stdout_slice, .stderr = stderr_slice, .term = term };
 }
 
+/// Wall time one MODEL-GENERATION HTTP attempt took, accumulated into the
+/// process-wide API-duration counter when the attempt returns -- success,
+/// HTTP error or transport failure alike, because all three spent real time
+/// waiting on the endpoint.
+///
+/// Installed in BOTH transports (non-streaming and streaming) rather than in
+/// one shared wrapper, because there is no shared wrapper: the resilience
+/// wrapper that used to carry this measurement sits on no provider's path, so
+/// the counter stayed at zero for every real turn and everything derived from
+/// it (`/cost`'s "Total duration (API)" line, the headless result envelope's
+/// `duration_api_ms`) reported zero with it.
+///
+/// `enabled` is what keeps the figure meaningful. The non-streaming
+/// chokepoint is shared with every short utility request in the tree (an
+/// audit POST, a JWKS fetch, a WebFetch, an MCP round-trip), and counting
+/// those would turn "how much of this run was the model thinking" into "how
+/// much of it was any HTTP at all". `.generation` is the profile only a
+/// provider completion asks for -- the same discriminator `runCurlCancelable`
+/// uses to decide what an ESC may interrupt -- so it is the honest gate. The
+/// streaming transport has no non-provider callers and always counts.
+const ApiDurationScope = struct {
+    timer: ?clock.Timer,
+
+    fn start(enabled: bool) ApiDurationScope {
+        if (!enabled) return .{ .timer = null };
+        return .{ .timer = clock.Timer.start() catch null };
+    }
+
+    fn finish(self: *ApiDurationScope) void {
+        if (self.timer) |*t| metrics_mod.addToTotalApiDurationNanos(t.read());
+    }
+};
+
 pub fn callHttpWithHeadersAndOptions(
     allocator: std.mem.Allocator,
     method: HttpMethod,
@@ -1224,6 +1257,11 @@ pub fn callHttpWithHeadersAndOptions(
     // This attempt has not seen a response yet; the >= 400 branch below is the
     // only thing that gives it a status.
     beginAttempt();
+
+    // Count this attempt's wall time towards the process API-duration total,
+    // but only when it is a model generation -- see ApiDurationScope.
+    var api_scope = ApiDurationScope.start(options.profile == .generation);
+    defer api_scope.finish();
 
     const method_name = switch (method) {
         .GET => "GET",
@@ -1418,6 +1456,12 @@ pub fn callHttpStreamingWithPolicy(
 
     // Same per-attempt reset as the non-streaming path.
     beginAttempt();
+
+    // Same API-duration accounting as the non-streaming path, unconditional
+    // here because every caller of this transport is a provider completion --
+    // and a streamed generation is where most of a turn's API time goes.
+    var api_scope = ApiDurationScope.start(true);
+    defer api_scope.finish();
 
     // Write the request body, the URL and every header (Authorization / api-key
     // among them) to private 0600 tempfiles and hand curl a `-K` config, exactly
@@ -2349,12 +2393,9 @@ pub fn callHttpWithResilienceAndRetryStatus(
             const elapsed_ns = clock.nowNanos() - start_ns;
             const elapsed_ms: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
             m.setGauge(metrics_mod.Names.provider_latency_ms, elapsed_ms);
-            // Also accumulate into the cross-request total so /cost
-            // can report wall time spent inside provider calls.
-            // Matches claude-code-main's addToTotalDurationState at
-            // bootstrap/state.ts:543.
-            const elapsed_ms_u64: u64 = @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms));
-            metrics_mod.addToTotalApiDurationMs(elapsed_ms_u64);
+            // The cross-request API-duration total is NOT accumulated here:
+            // `callHttp` below it already did, in the transport. Adding it
+            // again at this layer double-counted every call this wrapper made.
             return response;
         } else |err| {
             if (cb) |breaker| {

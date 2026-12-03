@@ -24,6 +24,7 @@ const team_tool = @import("tools/team.zig");
 const sdk_output = @import("sdk/output.zig");
 const sdk_headless = @import("sdk/headless.zig");
 const cost_mod = @import("core/cost.zig");
+const metrics_mod = @import("core/metrics.zig");
 const session_registry = @import("core/session_registry.zig");
 const tmux_socket = @import("core/tmux_socket.zig");
 const streaming_child = @import("core/streaming_child.zig");
@@ -611,6 +612,10 @@ pub fn runHeadlessResult(
     // stay open until it exits (bounded) before this run's caller is allowed
     // to see the process go away.
     defer awaitMovedBackgroundCommands();
+    // The two documented duration fields, measured across the turn. Omitting
+    // them here shipped the struct defaults, so every headless result line
+    // claimed `"duration_ms":0,"duration_api_ms":0`.
+    var span = metrics_mod.DurationSpan.start();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
 
@@ -664,6 +669,8 @@ pub fn runHeadlessResult(
         .num_turns = result.rounds,
         .total_cost_usd = est_cost,
         .usage = usage,
+        .duration_ms = span.wallMs(),
+        .duration_api_ms = span.apiMs(),
         .model = try allocator.dupe(u8, runtime.active_model),
         .stop_reason = stop_reason,
         .api_error_status = result.api_error_status,
@@ -726,6 +733,9 @@ pub fn runHeadlessResumeResult(
     // stay open until it exits (bounded) before this run's caller is allowed
     // to see the process go away.
     defer awaitMovedBackgroundCommands();
+    // Same measured pair as runHeadlessResult -- a resumed turn reports its
+    // OWN duration, not the duration of the session it continues.
+    var span = metrics_mod.DurationSpan.start();
     var result = try runtime.handlePromptDetailed(prompt);
     defer result.deinit(allocator);
 
@@ -762,6 +772,8 @@ pub fn runHeadlessResumeResult(
         .num_turns = result.rounds,
         .total_cost_usd = est_cost,
         .usage = usage,
+        .duration_ms = span.wallMs(),
+        .duration_api_ms = span.apiMs(),
         .model = try allocator.dupe(u8, runtime.active_model),
         .stop_reason = seeded.stop_reason,
         .api_error_status = result.api_error_status,
