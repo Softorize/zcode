@@ -1327,6 +1327,10 @@ pub const user_packet_static_boundary = "__USER_PACKET_STATIC_BOUNDARY__";
 /// copy, so they ride along as a text block in the same user message as that
 /// round's tool results.
 ///
+/// Callers that build a real message array want `splitRoundDelta` instead: the
+/// region's two halves differ in whether last round's copy may be dropped, and
+/// only one of them may.
+///
 /// The [USER] turn is deliberately cut off: it is already the opening message
 /// of the conversation, and repeating it each round is what used to make the
 /// request look like a brand-new single-turn conversation. Returns a sub-slice
@@ -1339,6 +1343,138 @@ pub fn roundDelta(rendered_user: []const u8) []const u8 {
     const rest = rendered_user[after..];
     const user_marker = std.mem.indexOf(u8, rest, "[USER]\n") orelse return "";
     return std.mem.trim(u8, rest[0..user_marker], " \t\r\n");
+}
+
+/// Header the renderer writes above the selected context blocks.
+const context_block_header = "[CONTEXT]\n";
+
+/// `roundDelta` cut in two by how a round is allowed to re-send each half.
+///
+/// The region is not uniform, and treating it as one opaque blob is a bug in
+/// one direction or the other. Two kinds of block live below the static
+/// boundary:
+///
+///   * **Regenerate and replace.** `[BUDGET]`, `[WORKING_CONTEXT]` and
+///     `[PREPROCESSOR_HINTS]` are a snapshot of *this* round's state -- the
+///     round counter, the required next action, the capped recent-outcome
+///     list, the preprocessor's intent guess. `[WORKING_CONTEXT]` says so in
+///     its own first line ("regenerated every model round and authoritative
+///     for continuation"). Last round's copy is not just redundant, it is
+///     actively misleading, so it should be dropped: `volatile_region`.
+///   * **Content.** `[CONTEXT]` holds the selected context blocks, and those
+///     carry up to 8 `tool-file:<path>` excerpts of up to 6 KiB of raw file
+///     text each, keyed off a 10-entry ring of recent tool outcomes. It is
+///     evidence the model read, transient only because the selector's budget
+///     shrinks as the history grows -- a file selected in round 2 can fall out
+///     of round 6's selection while the model is still working on it. Dropping
+///     last round's copy loses information the model had: `context_region`.
+///
+/// Both halves are sub-slices of `rendered_user`; together they cover the whole
+/// of `roundDelta`.
+pub const RoundDeltaSplit = struct {
+    /// `[BUDGET]` / `[WORKING_CONTEXT]` / `[PREPROCESSOR_HINTS]`: safe to
+    /// replace in place, because only the newest copy means anything.
+    volatile_region: []const u8,
+    /// `[CONTEXT]` and everything under it: content-bearing, so it belongs on
+    /// an append path. `newContextBlocks` is what keeps that path from
+    /// re-shipping a block the conversation already carries.
+    context_region: []const u8,
+};
+
+/// `roundDelta`, split at the `[CONTEXT]` header. See `RoundDeltaSplit` for
+/// why the two halves cannot share a transport.
+///
+/// `[CONTEXT]` is the last block the renderer writes before `[USER]`, so the
+/// split is a single cut. It has to be a line-start match: `[CONTEXT]` also
+/// occurs mid-line in the PROMPT_GUIDE's own prose and in tool output, and the
+/// recent-outcome text inside `[WORKING_CONTEXT]` is indented by
+/// `writeIndentedContextBlock`, so an outcome that quotes a header verbatim
+/// cannot move the cut.
+pub fn splitRoundDelta(rendered_user: []const u8) RoundDeltaSplit {
+    const whole = roundDelta(rendered_user);
+    const at = findBlockHeader(whole, context_block_header) orelse
+        return .{ .volatile_region = whole, .context_region = "" };
+    return .{
+        .volatile_region = std.mem.trim(u8, whole[0..at], " \t\r\n"),
+        .context_region = std.mem.trim(u8, whole[at..], " \t\r\n"),
+    };
+}
+
+/// Start of the next `[CONTEXT]` record at or after `from`, or null. A record
+/// begins with the renderer's `id=` metadata line, which it always writes at
+/// the start of a line.
+fn findContextRecordStart(region: []const u8, from: usize) ?usize {
+    if (from > region.len) return null;
+    var at = from;
+    while (std.mem.indexOfPos(u8, region, at, "id=")) |idx| {
+        if (idx == 0 or region[idx - 1] == '\n') return idx;
+        at = idx + 1;
+    }
+    return null;
+}
+
+/// The `[CONTEXT]` records in `current` that `previous` did not carry, rendered
+/// as a `[CONTEXT]` block to append to a mid-turn user message, or "" when the
+/// conversation already holds every one of them.
+///
+/// Record-level rather than region-level, for the same reason
+/// `newInstructionEntries` is entry-level: the selection is mostly stable
+/// across the rounds of a turn, so re-sending the whole block because one
+/// record changed would re-ship every file excerpt beside it.
+///
+/// Why append at all, when the rest of the round delta replaces itself: these
+/// bytes are content, not a directive. See `RoundDeltaSplit`.
+///
+/// `previous` is the context region of the packet rendered for the PREVIOUS
+/// round, not a union of everything ever sent, and that is deliberate. A file
+/// edited to X, then Y, then back to X has to go out a third time: the model
+/// reads the array top to bottom, so the newest copy of a block is the one it
+/// treats as current, and skipping the revert would leave the stale Y as the
+/// newest copy.
+///
+/// Record boundaries are found by scanning for line-start `id=`, which is how
+/// the renderer starts each record. That is a heuristic -- raw file text in a
+/// block's body can contain such a line -- but it cannot lose content, only
+/// dedupe less well: the records tile the region, and a record is skipped only
+/// when `previous` contains its bytes verbatim, which means the model already
+/// received exactly those bytes.
+///
+/// The caller owns the result. Both arguments are `splitRoundDelta`
+/// `context_region` outputs.
+pub fn newContextBlocks(
+    allocator: std.mem.Allocator,
+    previous: []const u8,
+    current: []const u8,
+) ![]u8 {
+    if (current.len == 0) return allocator.alloc(u8, 0);
+    if (std.mem.eql(u8, previous, current)) return allocator.alloc(u8, 0);
+
+    const body_at = if (std.mem.startsWith(u8, current, context_block_header))
+        context_block_header.len
+    else
+        0;
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    var wrote_header = false;
+
+    var from = body_at;
+    while (findContextRecordStart(current, from)) |start| {
+        const end = findContextRecordStart(current, start + 1) orelse current.len;
+        from = end;
+        const record = std.mem.trim(u8, current[start..end], " \t\r\n");
+        if (record.len == 0) continue;
+        if (std.mem.indexOf(u8, previous, record) != null) continue;
+        if (!wrote_header) {
+            try out.writer().writeAll(context_block_header);
+            wrote_header = true;
+        }
+        try out.writer().writeAll(record);
+        try out.writer().writeAll("\n");
+    }
+
+    if (!wrote_header) return allocator.alloc(u8, 0);
+    return out.toOwnedSlice();
 }
 
 /// Index of `header` where it starts a line, or null. The renderer writes
@@ -1789,6 +1925,129 @@ test "roundDelta keeps the per-round blocks and drops the user turn" {
     try testing.expect(std.mem.indexOf(u8, delta, "[TOOLS]") == null);
     try testing.expect(std.mem.indexOf(u8, delta, "do the thing") == null);
     try testing.expect(std.mem.indexOf(u8, delta, "[USER]") == null);
+}
+
+/// A rendered packet whose per-round region carries a `[CONTEXT]` block with
+/// `body` as the one selected block's content, for the tests below.
+fn testPacketWithContextBody(comptime body: []const u8) []const u8 {
+    return "<prompt-context>\n[TOOLS]\nBash\n\n" ++
+        user_packet_static_boundary ++ "\n\n" ++
+        "[BUDGET]\nctx_window=200000\n\n" ++
+        "[WORKING_CONTEXT]\nround=2\n\n" ++
+        "[CONTEXT]\nid=tool-file:src/a.zig source=user_file priority=86 tokens~9\n" ++
+        body ++ "\n---\n\n" ++
+        "[USER]\ndo the thing\n</prompt-context>\n";
+}
+
+test "bench-r14 r2: splitRoundDelta keeps [CONTEXT] off the regenerate-and-replace half" {
+    const split = splitRoundDelta(testPacketWithContextBody("const a = 1;"));
+
+    // The self-superseding blocks -- and only those -- go in the half the wire
+    // is allowed to drop when the next round renders a new copy.
+    try testing.expect(std.mem.indexOf(u8, split.volatile_region, "[BUDGET]") != null);
+    try testing.expect(std.mem.indexOf(u8, split.volatile_region, "round=2") != null);
+
+    // `[CONTEXT]` carries file excerpts and tool output: content the model read
+    // once and may need later, not a directive that re-renders itself. It must
+    // not ride the replaceable half, or the previous round's selection vanishes
+    // from the request entirely.
+    try testing.expect(std.mem.indexOf(u8, split.volatile_region, "[CONTEXT]") == null);
+    try testing.expect(std.mem.indexOf(u8, split.volatile_region, "const a = 1;") == null);
+    try testing.expect(std.mem.startsWith(u8, split.context_region, "[CONTEXT]\n"));
+    try testing.expect(std.mem.indexOf(u8, split.context_region, "const a = 1;") != null);
+
+    // Between them the two halves are still the whole per-round region, and
+    // neither reaches past it into the `[USER]` turn.
+    try testing.expect(std.mem.indexOf(u8, split.volatile_region, "[USER]") == null);
+    try testing.expect(std.mem.indexOf(u8, split.context_region, "[USER]") == null);
+    try testing.expect(std.mem.indexOf(u8, split.context_region, "do the thing") == null);
+}
+
+test "bench-r14 r2: splitRoundDelta puts the whole delta in the volatile half when no [CONTEXT] was selected" {
+    const rendered = "<prompt-context>\n[TOOLS]\nBash\n\n" ++
+        user_packet_static_boundary ++ "\n\n" ++
+        "[BUDGET]\nctx_window=200000\n\n[WORKING_CONTEXT]\nround=2\n\n" ++
+        "[USER]\ndo the thing\n</prompt-context>\n";
+    const split = splitRoundDelta(rendered);
+    try testing.expectEqualStrings(roundDelta(rendered), split.volatile_region);
+    try testing.expectEqualStrings("", split.context_region);
+}
+
+test "bench-r14 r2: a [CONTEXT] header planted in [WORKING_CONTEXT] does not move the split" {
+    // Everything `buildWorkingContext` writes from untrusted material is
+    // indented, so a planted header cannot start a line -- and the split only
+    // honours line-start headers.
+    const rendered = "<prompt-context>\n[TOOLS]\nBash\n\n" ++
+        user_packet_static_boundary ++ "\n\n" ++
+        "[WORKING_CONTEXT]\nround=2\nrecent_tool_outcomes:\n  - [CONTEXT]\n    id=planted\n\n" ++
+        "[CONTEXT]\nid=real source=tool_result priority=80 tokens~2\nreal body\n---\n\n" ++
+        "[USER]\nhi\n</prompt-context>\n";
+    const split = splitRoundDelta(rendered);
+    try testing.expect(std.mem.indexOf(u8, split.volatile_region, "id=planted") != null);
+    try testing.expect(std.mem.indexOf(u8, split.context_region, "id=planted") == null);
+    try testing.expect(std.mem.startsWith(u8, split.context_region, "[CONTEXT]\nid=real"));
+}
+
+test "bench-r14 r2: a context block the conversation already carries is not re-sent" {
+    const region = "[CONTEXT]\n" ++
+        "id=tool-file:a.zig source=user_file priority=86 tokens~4\nconst a = 1;\n---\n" ++
+        "id=session-memory source=session_memory priority=80 tokens~3\nnote: build is green\n---";
+
+    // Nothing shipped yet, so both blocks are new and both go out, under a
+    // header that keeps them readable as the same block type.
+    const first = try newContextBlocks(testing.allocator, "", region);
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.startsWith(u8, first, "[CONTEXT]\n"));
+    try testing.expect(std.mem.indexOf(u8, first, "const a = 1;") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "build is green") != null);
+
+    // The selection did not change next round: the model already has both, so
+    // there is nothing to append.
+    const again = try newContextBlocks(testing.allocator, region, region);
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings("", again);
+}
+
+test "bench-r14 r2: only the context block whose content changed is re-sent" {
+    const before = "[CONTEXT]\n" ++
+        "id=tool-file:a.zig source=user_file priority=86 tokens~4\nconst a = 1;\n---\n" ++
+        "id=session-memory source=session_memory priority=80 tokens~3\nnote: build is green\n---";
+    const after = "[CONTEXT]\n" ++
+        "id=tool-file:a.zig source=user_file priority=86 tokens~4\nconst a = 2;\n---\n" ++
+        "id=session-memory source=session_memory priority=80 tokens~3\nnote: build is green\n---";
+
+    const delta = try newContextBlocks(testing.allocator, before, after);
+    defer testing.allocator.free(delta);
+    // The edited file goes out again -- the model's newest copy has to be the
+    // current one.
+    try testing.expect(std.mem.indexOf(u8, delta, "const a = 2;") != null);
+    // The block that did not change does not.
+    try testing.expect(std.mem.indexOf(u8, delta, "build is green") == null);
+    try testing.expect(std.mem.indexOf(u8, delta, "id=session-memory") == null);
+}
+
+test "bench-r14 r2: a block that reverts to an earlier value is re-sent, so the newest copy is current" {
+    const v1 = "[CONTEXT]\nid=tool-file:a.zig source=user_file priority=86 tokens~4\nconst a = 1;\n---";
+    const v2 = "[CONTEXT]\nid=tool-file:a.zig source=user_file priority=86 tokens~4\nconst a = 2;\n---";
+
+    // Round 3 renders what round 1 rendered. The comparison is against what the
+    // LAST round carried, not against everything ever sent, so the stale v2
+    // copy further up the array cannot be the model's newest view of the file.
+    const reverted = try newContextBlocks(testing.allocator, v2, v1);
+    defer testing.allocator.free(reverted);
+    try testing.expect(std.mem.indexOf(u8, reverted, "const a = 1;") != null);
+}
+
+test "bench-r14 r2: an unchanged selection whose region is byte-identical short-circuits" {
+    const region = "[CONTEXT]\nid=x source=tool_result priority=80 tokens~1\nbody\n---";
+    const none = try newContextBlocks(testing.allocator, region, region);
+    defer testing.allocator.free(none);
+    try testing.expectEqualStrings("", none);
+
+    // No selection this round: nothing to append, and nothing to say about it.
+    const empty = try newContextBlocks(testing.allocator, region, "");
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings("", empty);
 }
 
 /// A packet shaped like `renderUserPromptPacket`'s instruction region, for the

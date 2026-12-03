@@ -25,10 +25,13 @@
 //!     the user message that carries them, so `addToolResult` inserts after
 //!     the last existing `tool_result` instead of appending at the end.
 //!
-//! One thing it is deliberately NOT: append-only. `setVolatileText` holds a
-//! named block whose newest value is the only meaningful one, so a region the
-//! prompt regenerates every round costs the wire one copy rather than one per
-//! round. See that function for why the distinction is worth a separate slot.
+//! One thing it is deliberately NOT *entirely*: append-only. `setVolatileText`
+//! holds a named block whose newest value is the only meaningful one, so a
+//! block that is purely a snapshot of the current round's state costs the wire
+//! one copy rather than one per round. Everything else -- including the
+//! packet's selected `[CONTEXT]` blocks, which are regenerated every round but
+//! carry content the model read -- still appends. See that function for where
+//! the line is and why it is drawn there.
 //!
 //! Everything is allocated from a turn-scoped arena, so `deinit` is a single
 //! free and no individual block needs ownership bookkeeping. A turn is bounded
@@ -143,20 +146,36 @@ pub const Conversation = struct {
     /// which is where appending it landed anyway -- so the wire shape of the
     /// round being sent is unchanged and only the stale copies disappear.
     ///
-    /// Why this is not `addText`. The per-round region of the user packet (the
-    /// budget line, `[WORKING_CONTEXT]` with the round counter and the required
-    /// next action, the selected context blocks) is regenerated every round and
-    /// says so in its own first line: only the newest copy is authoritative.
-    /// Appending it left every earlier copy in the array, so a turn's shipped
-    /// bytes grew quadratically in rounds -- at round 15, fourteen superseded
-    /// `[BUDGET]`/`[WORKING_CONTEXT]` messages worth tens of kilobytes against
-    /// a few of real tool output, and on an endpoint without prompt caching
-    /// that prefill is wall-clock time.
+    /// Why this is not `addText`. What belongs here is a block that is a
+    /// snapshot of the current round's state and nothing else -- the budget
+    /// line, `[WORKING_CONTEXT]` with the round counter and the required next
+    /// action. `[WORKING_CONTEXT]` says exactly that in its own first line
+    /// ("regenerated every model round and authoritative for continuation"), so
+    /// an older copy is not merely redundant, it contradicts the live one.
+    /// Appending such a block left every earlier copy in the array, so a turn's
+    /// shipped bytes grew quadratically in rounds -- at round 15, fourteen
+    /// superseded `[BUDGET]`/`[WORKING_CONTEXT]` messages worth tens of
+    /// kilobytes against a few of real tool output, and on an endpoint without
+    /// prompt caching that prefill is wall-clock time.
     ///
-    /// What must NOT come through here: anything cumulative. Instruction
-    /// entries that activate mid-turn (a subdirectory `CLAUDE.md`, a
-    /// `paths:`-scoped rule) are each announced exactly once and have to stay
-    /// announced, so they go through `addText`.
+    /// What must NOT come through here is anything the model may still need
+    /// later, and that is two distinct categories:
+    ///
+    ///   * **Cumulative announcements.** Instruction entries that activate
+    ///     mid-turn (a subdirectory `CLAUDE.md`, a `paths:`-scoped rule) are
+    ///     each announced exactly once and have to stay announced.
+    ///   * **Content.** The packet's `[CONTEXT]` block looks like part of the
+    ///     same per-round region -- it is regenerated every round and sits
+    ///     below the same static boundary -- but it holds selected file
+    ///     excerpts and tool output, i.e. evidence rather than a directive. It
+    ///     is transient only because the selector's budget shrinks as the
+    ///     history grows, so a file the model is still working on can drop out
+    ///     of a later round's selection. Replacing it would delete bytes the
+    ///     model had read, which is information loss, not deduplication.
+    ///
+    /// Both go through `addText`. `prompt_engine.splitRoundDelta` is what cuts
+    /// the packet's per-round region into the half that may come here and the
+    /// half that may not.
     ///
     /// No stable cache prefix is lost by dropping the old copies: the block
     /// changed every round, so nothing after the first one was ever a cache

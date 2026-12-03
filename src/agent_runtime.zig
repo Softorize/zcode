@@ -3142,6 +3142,15 @@ pub const AgentRuntime = struct {
         // rendered into a packet no later request ever sends.
         var wire_instructions_sent: []u8 = try self.allocator.alloc(u8, 0);
         defer self.allocator.free(wire_instructions_sent);
+        // The `[CONTEXT]` region as the conversation last carried it. Unlike
+        // the rest of the round delta this region is content -- up to 8
+        // `tool-file:<path>` excerpts of raw file text, selected from a ring of
+        // recent tool outcomes under a budget that shrinks as the history grows
+        // -- so a block that drops out of a later round's selection must stay on
+        // the wire rather than be replaced away. Keeping the previous round's
+        // region lets `newContextBlocks` append only what actually changed.
+        var wire_context_sent: []u8 = try self.allocator.alloc(u8, 0);
+        defer self.allocator.free(wire_context_sent);
         stop_retry: while (true) {
             while (!skip_model_loop and rounds < round_budget) : (rounds += 1) {
                 // sdk-headless-06: an SDK `interrupt` control_request sets a
@@ -3633,14 +3642,21 @@ pub const AgentRuntime = struct {
                 // continue, so the delta also guarantees the array ends on a
                 // user message.
                 //
-                // The delta goes in as a VOLATILE block, which replaces the
-                // previous round's copy rather than landing beside it. The
-                // region it carries ([BUDGET], [WORKING_CONTEXT] with the round
-                // counter and the capped recent-tool-outcomes list) is
-                // regenerated every round and authoritative only in its newest
-                // copy, so appending it made a turn's shipped bytes quadratic
-                // in rounds -- measured at ~+6.4 KB per round of superseded
-                // text against a few hundred bytes of new tool output.
+                // The delta travels in two pieces, because its two halves differ
+                // in whether last round's copy may be dropped (see
+                // `prompt_engine.RoundDeltaSplit`). [BUDGET] /
+                // [WORKING_CONTEXT] / [PREPROCESSOR_HINTS] go in as a VOLATILE
+                // block, which replaces the previous round's copy rather than
+                // landing beside it: they are this round's state, authoritative
+                // only in their newest copy, and appending them made a turn's
+                // shipped bytes quadratic in rounds -- measured at ~+6.4 KB per
+                // round of superseded text against a few hundred bytes of new
+                // tool output. [CONTEXT] stays on the APPEND path: it carries
+                // file excerpts and tool output the model read, and a block can
+                // fall out of a later round's selection while the model is still
+                // working on it, so replacing it away would delete evidence
+                // rather than a stale directive. `newContextBlocks` keeps the
+                // byte win by appending only the records that actually changed.
                 //
                 // Two things have to be settled before the array is read, and
                 // this is the only place both are in scope. A pending restart
@@ -3659,10 +3675,10 @@ pub const AgentRuntime = struct {
                     _ = try wire_conv.answerPendingToolUses(UNEXECUTED_TOOL_RESULT);
                 }
                 const instructions_now = prompt_engine.instructionsRegion(rendered_prompt.user);
+                const delta = prompt_engine.splitRoundDelta(rendered_prompt.user);
                 if (wire_conv.isEmpty()) {
                     try wire_conv.addText(.user, rendered_prompt.user);
                 } else {
-                    const delta = prompt_engine.roundDelta(rendered_prompt.user);
                     // Instructions that only became active this round ride with
                     // the delta: the opening message cannot have carried them.
                     // These are cumulative -- an entry is announced exactly
@@ -3675,7 +3691,17 @@ pub const AgentRuntime = struct {
                     );
                     defer self.allocator.free(activated);
                     if (activated.len > 0) try wire_conv.addText(.user, activated);
-                    try wire_conv.setVolatileText(WIRE_ROUND_DELTA_TAG, delta);
+                    // Context records the conversation does not already carry,
+                    // appended for the same reason: they are content the model
+                    // may still need several rounds from now.
+                    const new_context = try prompt_engine.newContextBlocks(
+                        self.allocator,
+                        wire_context_sent,
+                        delta.context_region,
+                    );
+                    defer self.allocator.free(new_context);
+                    if (new_context.len > 0) try wire_conv.addText(.user, new_context);
+                    try wire_conv.setVolatileText(WIRE_ROUND_DELTA_TAG, delta.volatile_region);
                     // With no delta and no newly activated instruction there may
                     // be nothing after the previous round's assistant message,
                     // and `lastRole` already accounts for a volatile block
@@ -3686,11 +3712,16 @@ pub const AgentRuntime = struct {
                 }
                 // Record what the conversation now carries, whichever branch put
                 // it there -- a reset re-sends the whole packet, so the opening
-                // message's region counts as sent too.
+                // message's regions count as sent too.
                 if (!std.mem.eql(u8, wire_instructions_sent, instructions_now)) {
                     const next = try self.allocator.dupe(u8, instructions_now);
                     self.allocator.free(wire_instructions_sent);
                     wire_instructions_sent = next;
+                }
+                if (!std.mem.eql(u8, wire_context_sent, delta.context_region)) {
+                    const next = try self.allocator.dupe(u8, delta.context_region);
+                    self.allocator.free(wire_context_sent);
+                    wire_context_sent = next;
                 }
                 const wire_messages = try wire_conv.messages();
 
@@ -13795,4 +13826,113 @@ test "StopFailure's status evidence reads the per-attempt stash, not just the tu
         hook_event_module.StopFailureError.rate_limit,
         hook_event_module.stopFailureErrorFor(error.CircuitBreakerOpen, stopFailureStatusEvidence()),
     );
+}
+
+/// Every `text` block of `msgs`, concatenated. The per-round regions the wire
+/// carries are text blocks, so this is "what the model can still read".
+fn concatWireText(allocator: std.mem.Allocator, msgs: []const wire_turn.Message) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    for (msgs) |m| {
+        for (m.content) |block| switch (block) {
+            .text => |t| {
+                try out.writer().writeAll(t.text);
+                try out.writer().writeAll("\n");
+            },
+            else => {},
+        };
+    }
+    return out.toOwnedSlice();
+}
+
+/// A rendered packet shaped like the real one's per-round region, for the test
+/// below: a round counter in the self-superseding block and one selected
+/// `[CONTEXT]` block whose body is the file text of the moment.
+fn testRoundPacket(comptime round: []const u8, comptime context_body: []const u8) []const u8 {
+    return "<prompt-context>\n[TOOLS]\nBash\n\n" ++
+        prompt_engine.user_packet_static_boundary ++ "\n\n" ++
+        "[BUDGET]\nctx_window=200000\n\n" ++
+        "[WORKING_CONTEXT]\n" ++
+        "This block is regenerated every model round and is authoritative for continuation.\n" ++
+        "round=" ++ round ++ "\n\n" ++
+        "[CONTEXT]\n" ++ context_body ++ "\n\n" ++
+        "[USER]\nread both files\n</prompt-context>\n";
+}
+
+/// The calls the round loop makes to carry the per-round region forward, as one
+/// step, so the test below drives exactly the production wiring.
+fn carryRoundDeltaForTest(
+    allocator: std.mem.Allocator,
+    conv: *wire_turn.Conversation,
+    context_sent: *[]u8,
+    rendered_user: []const u8,
+) !void {
+    const delta = prompt_engine.splitRoundDelta(rendered_user);
+    if (!conv.isEmpty()) {
+        const new_context = try prompt_engine.newContextBlocks(allocator, context_sent.*, delta.context_region);
+        defer allocator.free(new_context);
+        if (new_context.len > 0) try conv.addText(.user, new_context);
+        try conv.setVolatileText(WIRE_ROUND_DELTA_TAG, delta.volatile_region);
+    } else {
+        try conv.addText(.user, rendered_user);
+    }
+    const next = try allocator.dupe(u8, delta.context_region);
+    allocator.free(context_sent.*);
+    context_sent.* = next;
+}
+
+test "bench-r14 r2: file text selected in an earlier round stays on the wire" {
+    // The defect this pins: routing the WHOLE round delta through the volatile
+    // slot made `[CONTEXT]` self-superseding, so the only file excerpt a request
+    // carried was the newest round's selection. A long loop reads a file in
+    // round 2 and needs it in round 6; under append-only every round's selection
+    // stayed in the array, and dropping them silently shrank what the model
+    // could see.
+    const allocator = testing.allocator;
+
+    var conv = wire_turn.Conversation.init(allocator);
+    defer conv.deinit();
+    var context_sent: []u8 = try allocator.alloc(u8, 0);
+    defer allocator.free(context_sent);
+
+    try carryRoundDeltaForTest(allocator, &conv, &context_sent, testRoundPacket(
+        "1",
+        "id=session-memory source=session_memory priority=80 tokens~2\n(none)\n---",
+    ));
+
+    try conv.addToolUse("t2", "Read", "{\"file_path\":\"src/a.zig\"}");
+    try conv.addToolResult("t2", "read src/a.zig", false);
+    try carryRoundDeltaForTest(allocator, &conv, &context_sent, testRoundPacket(
+        "2",
+        "id=tool-file:src/a.zig source=user_file priority=86 tokens~6\nAAA-UNIQUE-BODY\n---",
+    ));
+
+    try conv.addToolUse("t3", "Read", "{\"file_path\":\"src/b.zig\"}");
+    try conv.addToolResult("t3", "read src/b.zig", false);
+    try carryRoundDeltaForTest(allocator, &conv, &context_sent, testRoundPacket(
+        "3",
+        "id=tool-file:src/b.zig source=user_file priority=86 tokens~6\nBBB-UNIQUE-BODY\n---",
+    ));
+
+    const text = try concatWireText(allocator, try conv.messages());
+    defer allocator.free(text);
+
+    // Round 2's file excerpt is still readable in round 3's request.
+    try testing.expect(std.mem.indexOf(u8, text, "AAA-UNIQUE-BODY") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "BBB-UNIQUE-BODY") != null);
+
+    // And the win the volatile slot was for is intact. Two copies of the
+    // self-superseding block reach the wire after three rounds: the one inside
+    // the opening message, which is the whole packet verbatim and always was,
+    // and the one live copy the slot holds. Not one per round.
+    try testing.expectEqual(
+        @as(usize, 2),
+        std.mem.count(u8, text, "This block is regenerated every model round"),
+    );
+    try testing.expect(std.mem.indexOf(u8, text, "round=3") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "round=2\n") == null);
+
+    // A context block is shipped once, not once per round: round 3 re-rendered
+    // none of round 2's selection, so round 2's excerpt appears a single time.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "AAA-UNIQUE-BODY"));
 }
