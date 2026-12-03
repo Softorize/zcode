@@ -184,11 +184,16 @@ pub const ResultSubtype = enum {
     }
 };
 
-/// Token usage carried in the `result.usage` / `result.modelUsage.<model>`
-/// object. `cache_creation_input_tokens` / `cache_read_input_tokens` default to
+/// Token usage carried in the `result.usage` object (the documented
+/// `NonNullableUsage`, which is the Messages API's own snake_case usage block).
+/// `cache_creation_input_tokens` / `cache_read_input_tokens` default to
 /// 0 when zcode has not separately tracked prompt-cache accounting for the
 /// active provider (headless-sdk-09) -- 0 is the reference's own default value
 /// for a session that used no caching, not a fabricated number.
+///
+/// This is deliberately NOT the shape of a `result.modelUsage.<model>` entry:
+/// see `ModelUsage` below, which is a different documented type with different
+/// key spellings and two fields this one has no notion of.
 pub const Usage = struct {
     input_tokens: usize = 0,
     output_tokens: usize = 0,
@@ -196,10 +201,43 @@ pub const Usage = struct {
     cache_read_input_tokens: usize = 0,
 };
 
+/// One `result.modelUsage.<model>` entry -- the documented `ModelUsage` type,
+/// which is a *different* schema from `result.usage` (`NonNullableUsage`)
+/// even though both count the same tokens: camelCase keys rather than the
+/// API's snake_case ones, a per-model `costUSD`, and the two budgeting numbers
+/// (`contextWindow`, `maxOutputTokens`) that the usage block never carries.
+///
+/// Serializing both through one writer is what shipped the per-model entry
+/// with `input_tokens`/`output_tokens` and the usage block's shape-stability
+/// keys, which no documented reader of `modelUsage` looks for. Only the
+/// non-optional fields of the documented type are emitted; the optional ones
+/// (`thinkingTokens`, the two ephemeral cache-write splits, `canonicalModel`,
+/// `provider`, `costBasis`) are omitted rather than zero-filled, because zcode
+/// does not track them separately and a 0 there would be a claim, not a
+/// default.
+pub const ModelUsage = struct {
+    input_tokens: usize = 0,
+    output_tokens: usize = 0,
+    cache_creation_input_tokens: usize = 0,
+    cache_read_input_tokens: usize = 0,
+    /// Server-side web-search calls billed to this model. zcode does not meter
+    /// these separately yet, so this is the same 0 the `usage` block's
+    /// `server_tool_use.web_search_requests` reports.
+    web_search_requests: usize = 0,
+    /// Estimated spend attributed to this model (core/cost.zig). With a single
+    /// `modelUsage` entry this equals the envelope's `total_cost_usd`.
+    cost_usd: f64 = 0,
+    /// The model's context window in tokens, and the per-request output cap --
+    /// the two numbers a caller budgeting off the breakdown needs. Both come
+    /// from the run's own config, never from a guess about the model name.
+    context_window: usize = 0,
+    max_output_tokens: usize = 0,
+};
+
 /// Write the full reference usage-object shape (headless-sdk-09): the two
 /// dynamic token counts plus the reference's zero-valued shape-stability
 /// fields (`of` in cc_strings.txt) so a strict SDK consumer parsing
-/// `result.usage` / `result.modelUsage.<model>` never hits a missing key.
+/// `result.usage` never hits a missing key.
 fn writeUsageObject(w: *std.Io.Writer, usage: Usage) !void {
     try w.print("{{\"input_tokens\":{d},\"output_tokens\":{d}", .{ usage.input_tokens, usage.output_tokens });
     try w.print(",\"cache_creation_input_tokens\":{d},\"cache_read_input_tokens\":{d}", .{
@@ -211,6 +249,25 @@ fn writeUsageObject(w: *std.Io.Writer, usage: Usage) !void {
     try w.writeAll(",\"service_tier\":\"standard\"");
     try w.writeAll(",\"cache_creation\":{\"ephemeral_1h_input_tokens\":0,\"ephemeral_5m_input_tokens\":0}");
     try w.writeAll(",\"inference_geo\":\"\",\"iterations\":[],\"speed\":\"standard\"}");
+}
+
+/// Write one `result.modelUsage.<model>` entry in the documented `ModelUsage`
+/// shape. Every key here is non-optional in that type, so all eight are
+/// emitted unconditionally -- a consumer reading the breakdown to decide
+/// whether another turn fits in the window must never find the window absent.
+fn writeModelUsageObject(w: *std.Io.Writer, usage: ModelUsage) !void {
+    try w.print("{{\"inputTokens\":{d},\"outputTokens\":{d}", .{ usage.input_tokens, usage.output_tokens });
+    try w.print(",\"cacheCreationInputTokens\":{d},\"cacheReadInputTokens\":{d}", .{
+        usage.cache_creation_input_tokens,
+        usage.cache_read_input_tokens,
+    });
+    try w.print(",\"webSearchRequests\":{d}", .{usage.web_search_requests});
+    try w.print(",\"costUSD\":{d}", .{usage.cost_usd});
+    try w.print(",\"contextWindow\":{d},\"maxOutputTokens\":{d}", .{
+        usage.context_window,
+        usage.max_output_tokens,
+    });
+    try w.writeAll("}");
 }
 
 /// The data behind an SDK `result` message. Hand-buildable for tests; the
@@ -251,6 +308,14 @@ pub const Result = struct {
     message_id: []const u8 = "",
     /// The active model, used as the single `modelUsage` key.
     model: []const u8 = "",
+    /// The active model's context window in tokens
+    /// (`Config.model_context_window`) and the per-request output-token cap
+    /// (`Config.reserved_output_tokens`), reported as the `contextWindow` /
+    /// `maxOutputTokens` of this run's `modelUsage` entry. Both are
+    /// configuration the run already made its requests with, not a lookup
+    /// against the model name; 0 is only the hand-built-fixture default.
+    model_context_window: usize = 0,
+    max_output_tokens: usize = 0,
     /// Wall milliseconds the run took, and the part of that spent inside
     /// provider HTTP calls. Both are documented `SDKResultMessage` fields and
     /// both are measured (`core/metrics.zig DurationSpan`): leaving them at
@@ -283,6 +348,20 @@ pub const Result = struct {
     /// model returned one. Empty -> no `thinking` content block emitted;
     /// never fabricated, only ever the model's own captured reasoning_text.
     final_thinking: []const u8 = "",
+    /// The failure messages behind an error subtype, serialized as the error
+    /// arm's documented `errors: string[]`. The two arms of the result message
+    /// differ in exactly two fields: the success arm has `result`, the error
+    /// arm has `errors`, so a caller that branches on `subtype` and then reads
+    /// `errors` found nothing to read.
+    ///
+    /// Borrowed, and empty on the success arm. A run that ended on one
+    /// terminal failure (which is every error zcode reports today -- the
+    /// round cap, the budget cap, the retry ceiling, a hard provider error)
+    /// leaves this empty and the serializer falls back to the single
+    /// `result_text` entry, so the array is never empty when there is a
+    /// message; the field exists for a caller that genuinely accumulated
+    /// several.
+    errors: []const []const u8 = &.{},
 };
 
 /// One entry in `result.permission_denials`. Mirrors SDKPermissionDenialSchema.
@@ -317,11 +396,26 @@ pub fn serializeResult(
 
     // Single-entry modelUsage keyed by the active model. When the model is
     // unknown we still emit an empty object so the key is always present.
+    //
+    // The entry is NOT the `usage` object again: `ModelUsage` is its own
+    // documented schema (camelCase, plus costUSD/contextWindow/maxOutputTokens
+    // and without the usage block's shape-stability keys). Reusing
+    // writeUsageObject here published the breakdown under key names no
+    // documented consumer of `modelUsage` reads.
     try w.writeAll(",\"modelUsage\":{");
     if (result.model.len > 0) {
         try writeJsonString(w, result.model);
         try w.writeAll(":");
-        try writeUsageObject(w, result.usage);
+        try writeModelUsageObject(w, .{
+            .input_tokens = result.usage.input_tokens,
+            .output_tokens = result.usage.output_tokens,
+            .cache_creation_input_tokens = result.usage.cache_creation_input_tokens,
+            .cache_read_input_tokens = result.usage.cache_read_input_tokens,
+            // One entry means the whole run's estimated spend belongs to it.
+            .cost_usd = result.total_cost_usd,
+            .context_window = result.model_context_window,
+            .max_output_tokens = result.max_output_tokens,
+        });
     }
     try w.writeAll("}");
 
@@ -373,6 +467,23 @@ pub fn serializeResult(
     if (result.subtype.isError()) {
         try w.writeAll(",\"error\":");
         try writeJsonString(w, result.result_text);
+        // `errors: string[]` is the error arm's own documented field -- the
+        // one the success arm does not have, and the array form a consumer
+        // iterates. It is always written on this arm, even empty, so
+        // `for (r.errors)` is safe on any failed run. With no accumulated
+        // list, the run's single terminal message (the same text `error`
+        // carries) is that list: an empty array next to a populated `error`
+        // would say the run failed for no stated reason.
+        try w.writeAll(",\"errors\":[");
+        if (result.errors.len > 0) {
+            for (result.errors, 0..) |msg, idx| {
+                if (idx != 0) try w.writeAll(",");
+                try writeJsonString(w, msg);
+            }
+        } else if (result.result_text.len > 0) {
+            try writeJsonString(w, result.result_text);
+        }
+        try w.writeAll("]");
     }
 
     if (result.session_id.len > 0) {
@@ -2073,9 +2184,140 @@ test "serializeResult: usage and modelUsage carry cache token fields and shape-s
     try testing.expectEqualStrings("standard", usage.get("service_tier").?.string);
     try testing.expect(usage.get("output_tokens_details").?.object.get("thinking_tokens") != null);
 
+    // The per-model entry is the OTHER documented schema: it must not have
+    // picked up `usage`'s snake_case keys or its shape-stability block.
     const model_usage = parsed.value.object.get("modelUsage").?.object.get("claude-sonnet-4").?.object;
-    try testing.expectEqual(@as(i64, 3), model_usage.get("cache_creation_input_tokens").?.integer);
-    try testing.expectEqual(@as(i64, 7), model_usage.get("cache_read_input_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 3), model_usage.get("cacheCreationInputTokens").?.integer);
+    try testing.expectEqual(@as(i64, 7), model_usage.get("cacheReadInputTokens").?.integer);
+    try testing.expect(model_usage.get("cache_creation_input_tokens") == null);
+    try testing.expect(model_usage.get("cache_read_input_tokens") == null);
+    try testing.expect(model_usage.get("service_tier") == null);
+}
+
+test "serializeResult: the modelUsage entry carries the documented ModelUsage shape" {
+    const allocator = testing.allocator;
+    const result = Result{
+        .subtype = .success,
+        .model = "claude-sonnet-4-5-20250929",
+        .total_cost_usd = 0.0042,
+        .usage = .{
+            .input_tokens = 643,
+            .output_tokens = 11,
+            .cache_creation_input_tokens = 256,
+            .cache_read_input_tokens = 2048,
+        },
+        .model_context_window = 200_000,
+        .max_output_tokens = 16_384,
+    };
+    const line = try serializeResult(allocator, result, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const entry = parsed.value.object.get("modelUsage").?.object
+        .get("claude-sonnet-4-5-20250929").?.object;
+
+    // Every non-optional field of the documented `ModelUsage` type, in the
+    // documented spelling. A breakdown keyed by the model but written in the
+    // `usage` block's schema is not the breakdown a scripted caller reads.
+    try testing.expectEqual(@as(i64, 643), entry.get("inputTokens").?.integer);
+    try testing.expectEqual(@as(i64, 11), entry.get("outputTokens").?.integer);
+    try testing.expectEqual(@as(i64, 256), entry.get("cacheCreationInputTokens").?.integer);
+    try testing.expectEqual(@as(i64, 2048), entry.get("cacheReadInputTokens").?.integer);
+    try testing.expectEqual(@as(i64, 0), entry.get("webSearchRequests").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 0.0042), entry.get("costUSD").?.float, 1e-9);
+    try testing.expectEqual(@as(i64, 200_000), entry.get("contextWindow").?.integer);
+    try testing.expectEqual(@as(i64, 16_384), entry.get("maxOutputTokens").?.integer);
+
+    // `usage` keeps the API's own snake_case block -- the two schemas are
+    // serialized by two writers and neither may drift into the other.
+    const usage = parsed.value.object.get("usage").?.object;
+    try testing.expectEqual(@as(i64, 643), usage.get("input_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 2048), usage.get("cache_read_input_tokens").?.integer);
+    try testing.expect(usage.get("inputTokens") == null);
+}
+
+test "serializeResult: the error arm carries errors[] alongside the accounting fields" {
+    const allocator = testing.allocator;
+    const result = Result{
+        .subtype = .error_max_turns,
+        .session_id = "sess-err",
+        .result_text = "Reached the maximum number of turns.",
+        .num_turns = 4,
+        .total_cost_usd = 0.0031,
+        .usage = .{ .input_tokens = 2048, .output_tokens = 36 },
+        .model = "claude-sonnet-4-5-20250929",
+        .model_context_window = 200_000,
+        .max_output_tokens = 16_384,
+        .duration_ms = 4100,
+        .duration_api_ms = 900,
+        .uuid = "11111111-2222-4333-8444-555555555555",
+    };
+    const line = try serializeResult(allocator, result, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    // The error arm loses `result` in the reference and gains `errors`; zcode
+    // keeps `result` (so `jq -r .result` still reports the failure) and must
+    // additionally publish the array form.
+    const errors = obj.get("errors").?.array.items;
+    try testing.expectEqual(@as(usize, 1), errors.len);
+    try testing.expectEqualStrings("Reached the maximum number of turns.", errors[0].string);
+    try testing.expectEqualStrings("Reached the maximum number of turns.", obj.get("error").?.string);
+
+    // Everything the success arm accounts for is still here: a failed run
+    // spent the tokens, and whoever bills from the envelope needs them.
+    try testing.expectEqual(true, obj.get("is_error").?.bool);
+    try testing.expectEqual(@as(i64, 4), obj.get("num_turns").?.integer);
+    try testing.expectEqual(@as(i64, 4100), obj.get("duration_ms").?.integer);
+    try testing.expectEqual(@as(i64, 2048), obj.get("usage").?.object.get("input_tokens").?.integer);
+    try testing.expect(obj.get("total_cost_usd").?.float > 0);
+    try testing.expect(obj.get("permission_denials").? == .array);
+    try testing.expectEqual(
+        @as(i64, 200_000),
+        obj.get("modelUsage").?.object.get("claude-sonnet-4-5-20250929").?.object
+            .get("contextWindow").?.integer,
+    );
+    try testing.expectEqualStrings("sess-err", obj.get("session_id").?.string);
+    try testing.expectEqualStrings("11111111-2222-4333-8444-555555555555", obj.get("uuid").?.string);
+}
+
+test "serializeResult: a caller-supplied errors list is serialized verbatim" {
+    const allocator = testing.allocator;
+    const msgs = [_][]const u8{ "first failure", "second failure" };
+    const line = try serializeResult(allocator, .{
+        .subtype = .error_during_execution,
+        .result_text = "second failure",
+        .errors = &msgs,
+    }, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const errors = parsed.value.object.get("errors").?.array.items;
+    try testing.expectEqual(@as(usize, 2), errors.len);
+    try testing.expectEqualStrings("first failure", errors[0].string);
+    try testing.expectEqualStrings("second failure", errors[1].string);
+}
+
+test "serializeResult: the success arm has no errors key" {
+    const allocator = testing.allocator;
+    const line = try serializeResult(allocator, .{
+        .subtype = .success,
+        .result_text = "all good",
+    }, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    // `errors` belongs to the error arm only: on a successful run its
+    // presence would tell a consumer branching on it that something failed.
+    try testing.expect(parsed.value.object.get("errors") == null);
+    try testing.expect(parsed.value.object.get("error") == null);
+    try testing.expectEqualStrings("all good", parsed.value.object.get("result").?.string);
 }
 
 // ── headless-sdk-08/missed-182/missed-184: assistant content blocks ────────

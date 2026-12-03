@@ -135,6 +135,16 @@ pub const ResultInputs = struct {
     uuid: []const u8 = "",
     /// Client uuid of the triggering user message (headless-sdk-missed-186).
     user_message_uuid: []const u8 = "",
+    /// The run's configured context window and per-request output cap
+    /// (`Config.model_context_window` / `Config.reserved_output_tokens`),
+    /// reported as the `modelUsage` entry's `contextWindow` /
+    /// `maxOutputTokens`.
+    model_context_window: usize = 0,
+    max_output_tokens: usize = 0,
+    /// The error arm's documented `errors: string[]`. Empty on success, and
+    /// empty on a failure that has only the one terminal message in
+    /// `final_text` -- see `output.Result.errors`.
+    errors: []const []const u8 = &.{},
 };
 
 /// Build an SDK `result` struct from a finished turn. `total_cost_usd` is
@@ -162,6 +172,9 @@ pub fn buildResult(inputs: ResultInputs) Result {
             .cache_read_input_tokens = inputs.cache_read_input_tokens,
         },
         .model = inputs.model,
+        .model_context_window = inputs.model_context_window,
+        .max_output_tokens = inputs.max_output_tokens,
+        .errors = inputs.errors,
         .duration_ms = inputs.duration_ms,
         .duration_api_ms = inputs.duration_api_ms,
         .stop_reason = inputs.stop_reason,
