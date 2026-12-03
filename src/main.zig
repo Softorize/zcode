@@ -664,11 +664,21 @@ fn loadCliMcpConfig(
         };
 
         const result = try mcp_config.parseMcpJson(allocator, bytes, .local, true);
-        // Stamp the provenance the startup-connect policy reads: these are
-        // the servers THIS invocation asked for, which is what "when you pass
-        // `--mcp-config` with `-p`, Claude Code waits for still-pending
-        // servers before running the first turn" is about. A server merely
-        // configured on disk is not waited for unless it says `alwaysLoad`.
+        // Stamp the provenance: these are the servers THIS invocation asked
+        // for, named on the operator's own command line, as opposed to found
+        // by scanning the checkout or their home directory. The scope stays
+        // `.local` because that is a PRECEDENCE statement (CLI-supplied config
+        // wins), so everything that needs to know who authored the entry reads
+        // this field instead -- see `ServerConfig.from_cli_flag`:
+        //
+        //   - the startup-connect policy: "when you pass `--mcp-config` with
+        //     `-p`, Claude Code waits for still-pending servers before running
+        //     the first turn". A server merely configured on disk is not
+        //     waited for unless it says `alwaysLoad`.
+        //   - the `headersHelper` trust gate: judging it by `.local` judged an
+        //     operator-named file as if it had arrived by `git clone`, so the
+        //     documented session-start helper never ran for the very case the
+        //     docs introduce it with.
         for (result.servers) |*s| s.from_cli_flag = true;
         if (result.errors.len > 0) {
             mcp_config.renderValidationErrors(std_io.stderrWriter(), result.errors) catch {};
@@ -828,13 +838,25 @@ fn downgradeRequestedBypassMode(
 /// while the repository's `.mcp.json`, the user registries and the plugin
 /// servers contribute nothing. Round 1 answered it here and lost both.
 ///
-/// `--safe-mode` (hermetic: no MCP at all) and `--bare` keep their existing
-/// answers, untouched by that fix.
+/// bench-r13: `--bare` is NOT answered here either, for exactly the same
+/// reason. Its documented contract is a PAIR -- "skipping auto-discovery of
+/// ... MCP servers" and "MCP servers: only servers supplied on the command
+/// line connect, for example with `--mcp-config`" -- and turning the switch
+/// off delivers only the first half: the flag's own servers are installed into
+/// the merge BY the load it gates, so `--bare --mcp-config` connected nothing,
+/// and `scopedConfigActive()` stayed false so `rpcRequestForServer` dropped
+/// onto the unpoliced legacy registry. `--bare` therefore narrows the same
+/// sources inside the same load (`bare_mode.enabled()`, so the `ZCODE_SIMPLE`
+/// / `CLAUDE_CODE_SIMPLE` spelling is covered there too).
+///
+/// `--safe-mode` is the one that still belongs here: it is "no MCP at all for
+/// this run", not "only what the command line supplied", so there is nothing
+/// for the merge to install and no server to police.
 ///
 /// Named rather than inlined at the one call site so the gate is a thing a
 /// test can ask, instead of an expression a test can only re-type.
 fn mcpScopedConfigEnabled(cfg: *const config_mod.Config) bool {
-    return !cfg.safe_mode and !cfg.bare;
+    return !cfg.safe_mode;
 }
 
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
@@ -878,8 +900,11 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
     // subagents, plugins and auto memory -- all of which read the module --
     // while CLAUDE.md was still discovered and injected, the skills listing was
     // still rendered and MCP scoped config was still enabled, because those
-    // three read this field. `enabled()` treats a defined-falsy value as "not
-    // bare", so `ZCODE_SIMPLE=0` still turns the mode back off for a child.
+    // three read this field. (bench-r13 moved the MCP half onto the module as
+    // well -- `Client.loadScopedConfig` -- so only the first two still read
+    // this field, and the OR is what keeps them honest.) `enabled()` treats a
+    // defined-falsy value as "not bare", so `ZCODE_SIMPLE=0` still turns the
+    // mode back off for a child.
     cfg.bare = cfg.bare or opts.bare or @import("core/bare_mode.zig").enabled();
     cfg.brief = cfg.brief or opts.brief;
     cfg.restricted = cfg.restricted or opts.restricted;
@@ -2328,16 +2353,16 @@ pub fn main(init: std.process.Init) !void {
 
     // `--bare` skips MCP-server auto-discovery: per the public docs, "only
     // servers supplied on the command line connect, for example with
-    // --mcp-config". `enableScopedConfig` is the switch that lets the client
-    // read the scoped registries (project `.mcp.json`, the user/workspace
-    // settings scopes), so leaving it off delivers the "no auto-discovery"
-    // half. It does NOT deliver the "for example with --mcp-config" half: the
-    // CLI-supplied servers are installed into the merge BY the load this
-    // switch gates (`loadScopedConfig`), so under `--bare` they are dropped
-    // too. Left as-is here rather than widened as a side effect of the
-    // `--restricted` fix below -- `--bare`'s documented shape is
-    // `--strict-mcp-config`'s (CLI servers only, nothing else), which is a
-    // behaviour change with its own calibration to do.
+    // --mcp-config". bench-r13 moved that answer OFF this switch and into the
+    // load's source list, because the switch could only ever deliver the
+    // first half of that sentence: `enableScopedConfig` gates the merge, and
+    // the merge is what installs the CLI-supplied servers, applies the
+    // enterprise allow/deny policy, and makes `scopedConfigActive()` true so
+    // `rpcRequestForServer` fails closed. With the switch off, `--bare
+    // --mcp-config` connected nothing and fell through to the unpoliced legacy
+    // registry -- the regression the `--restricted` round already paid for
+    // once. `Client.loadScopedConfig` now silences the discovered sources for
+    // `--bare` the same way it does for `--restricted`.
     //
     // `--restricted` needs the same project `.mcp.json` kept out -- it is a
     // committed file naming a `command` and `args` that get SPAWNED, with the
@@ -4216,13 +4241,21 @@ test "bench-r7 restricted r2: the MCP scoped-config switch stays ON, because --m
     cfg.restricted = true;
     try testing.expect(mcpScopedConfigEnabled(&cfg));
 
-    // ...and the two switches that were already there still answer, unchanged
-    // by this fix.
+    // bench-r13: `--bare` moved onto the same answer, for the same reason --
+    // its documented second half is "only servers supplied on the command
+    // line connect, for example with --mcp-config", and those servers are
+    // installed BY this load. See the gate's own doc comment.
     cfg.restricted = false;
     cfg.bare = true;
-    try testing.expect(!mcpScopedConfigEnabled(&cfg));
+    try testing.expect(mcpScopedConfigEnabled(&cfg));
+
+    // `--safe-mode` is the one that still answers here: no MCP at all for this
+    // run, so there is nothing for the merge to install and nothing to police.
     cfg.bare = false;
     cfg.safe_mode = true;
+    try testing.expect(!mcpScopedConfigEnabled(&cfg));
+    // ...and it wins over `--bare` when both are set.
+    cfg.bare = true;
     try testing.expect(!mcpScopedConfigEnabled(&cfg));
 }
 
