@@ -7918,81 +7918,103 @@ pub const AgentRuntime = struct {
 
     fn callModel(self: *AgentRuntime, raw_request: types.ModelRequest) !types.ModelResponse {
         const request = self.withSubagentCacheTtl(raw_request);
-        // Gated, announced fallback swap on repeated overload (PRD #534, Phase
-        // 7.4). agent_history.callModel writes the configured fallback model
-        // name here and returns error.FallbackTriggered after
-        // MAX_CONSECUTIVE_529 consecutive overloads, but ONLY when the operator
-        // configured a distinct `fallback_model`. With default config this stays
-        // null and behavior is byte-identical to before.
-        var fallback_model_name: ?[]const u8 = null;
-        // Reset the per-call reactive-compaction flag; agent_history sets it true
-        // when this request only succeeded after a 413 -> reduce -> retry, which
-        // the loop folds into the TurnResult's `compaction_applied`.
-        self.last_call_reactive_compacted = false;
-        const response = agent_history.callModel(self.allocator, self.cfg, self.active_provider, self.active_model, self.interactive, self.current_reporter, request, &fallback_model_name, &self.last_call_reactive_compacted) catch |err| {
-            // Update the cached breaker state for the status chip.
-            // We only distinguish the explicit open signal; other
-            // errors don't necessarily reflect breaker state so we
-            // leave the cached value untouched. Atomic store because
-            // the status-render thread reads this field concurrently.
-            if (err == error.CircuitBreakerOpen) self.last_circuit_state_tag.store(2, .release);
 
-            // Repeated-overload fallback: announce the swap, apply the model
-            // override, and retry exactly once with the new model. One swap
-            // only -- any further error surfaces normally so we never loop.
-            if (err == error.FallbackTriggered) {
-                if (fallback_model_name) |fb| {
-                    if (self.current_reporter) |reporter| {
-                        const msg = std.fmt.allocPrint(
-                            self.allocator,
-                            "model {s} overloaded after {d} attempts; switching to fallback {s}",
-                            .{ self.active_model, agent_history.maxConsecutiveOverloads(), fb },
-                        ) catch null;
-                        if (msg) |m| {
-                            defer self.allocator.free(m);
-                            reporter.update(reporter.ctx, m);
+        // The request the next attempt sends. Re-pointed at the new model after
+        // each swap, because `request.model` BORROWS the old self.active_model
+        // buffer (the loop builds the request with `.model = self.active_model`)
+        // and applyModelOverride frees it. Retrying with the request untouched
+        // put freed memory on the wire as the model id -- the swap looked like
+        // it worked and the request carried 26 bytes of recycled heap where
+        // `claude-sonnet-4-5-20250929` had been.
+        var attempt_request = request;
+
+        // How many swaps this turn may still make. "Configure one or more
+        // fallback models and Claude Code tries them in order", so the ceiling
+        // is the chain's length and not one: a two-entry chain whose first
+        // entry is also overloaded has to reach the second, which a hard
+        // one-swap cap made unreachable. The chain is walked strictly forward
+        // (`fallback_model.nextAfter`), so this counter is a belt-and-braces
+        // bound on a loop that already cannot revisit an entry.
+        var swaps_left = fallback_model.count(self.cfg.fallback_model);
+
+        while (true) {
+            // Gated, announced fallback swap on repeated overload (PRD #534,
+            // Phase 7.4). agent_history.callModel writes the next chain entry
+            // here and returns error.FallbackTriggered after
+            // MAX_CONSECUTIVE_529 consecutive overloads, but ONLY while the
+            // chain still has an entry the active model is not already on.
+            // With default config (empty chain) this stays null and behavior is
+            // byte-identical to before.
+            var fallback_model_name: ?[]const u8 = null;
+            // Reset the per-call reactive-compaction flag; agent_history sets it
+            // true when this request only succeeded after a 413 -> reduce ->
+            // retry, which the loop folds into the TurnResult's
+            // `compaction_applied`.
+            self.last_call_reactive_compacted = false;
+            const response = agent_history.callModel(
+                self.allocator,
+                self.cfg,
+                self.active_provider,
+                self.active_model,
+                self.interactive,
+                self.current_reporter,
+                attempt_request,
+                if (swaps_left > 0) &fallback_model_name else null,
+                &self.last_call_reactive_compacted,
+            ) catch |err| {
+                // Update the cached breaker state for the status chip.
+                // We only distinguish the explicit open signal; other
+                // errors don't necessarily reflect breaker state so we
+                // leave the cached value untouched. Atomic store because
+                // the status-render thread reads this field concurrently.
+                if (err == error.CircuitBreakerOpen) self.last_circuit_state_tag.store(2, .release);
+
+                // Repeated-overload fallback: announce the swap, apply the
+                // model override, and retry with the new model. Once the chain
+                // is spent `pick` stops answering, so the overload surfaces
+                // normally and the loop ends.
+                if (err == error.FallbackTriggered) {
+                    if (fallback_model_name) |fb| {
+                        swaps_left -= 1;
+                        if (self.current_reporter) |reporter| {
+                            const msg = std.fmt.allocPrint(
+                                self.allocator,
+                                "model {s} overloaded after {d} attempts; switching to fallback {s}",
+                                .{ self.active_model, agent_history.maxConsecutiveOverloads(), fb },
+                            ) catch null;
+                            if (msg) |m| {
+                                defer self.allocator.free(m);
+                                reporter.update(reporter.ctx, m);
+                            }
                         }
+                        // agent-loop-deep-03: persist the swap as a `.system`
+                        // history turn (the reference appends a "Switched to ...
+                        // due to high demand" system message, query.ts:893-951)
+                        // so a saved transcript and the model itself can see why
+                        // the model changed mid-turn -- the reporter notice
+                        // above is transient. Capture the overloaded model name
+                        // BEFORE applyModelOverride dupes the fallback into
+                        // self.active_model.
+                        const swap_notice = try fallback_model.announceSwap(self.allocator, self.active_model, fb);
+                        {
+                            errdefer self.allocator.free(swap_notice);
+                            try self.appendHistoryTurn(.system, swap_notice);
+                        }
+                        self.allocator.free(swap_notice);
+                        // applyModelOverride dupes the fallback name into
+                        // self.active_model with its staged-dupe discipline; the
+                        // borrowed `fb` (config-owned) is not retained past this
+                        // call.
+                        try self.applyModelOverride(fb);
+                        attempt_request.model = self.active_model;
+                        continue;
                     }
-                    // agent-loop-deep-03: persist the swap as a `.system` history
-                    // turn (the reference appends a "Switched to ... due to high
-                    // demand" system message, query.ts:893-951) so a saved
-                    // transcript and the model itself can see why the model
-                    // changed mid-turn -- the reporter notice above is transient.
-                    // Capture the overloaded model name BEFORE applyModelOverride
-                    // dupes the fallback into self.active_model.
-                    const swap_notice = try fallback_model.announceSwap(self.allocator, self.active_model, fb);
-                    {
-                        errdefer self.allocator.free(swap_notice);
-                        try self.appendHistoryTurn(.system, swap_notice);
-                    }
-                    self.allocator.free(swap_notice);
-                    // applyModelOverride dupes the fallback name into
-                    // self.active_model with its staged-dupe discipline; the
-                    // borrowed `fb` (config-owned) is not retained past this call.
-                    try self.applyModelOverride(fb);
-                    // `request.model` BORROWS the old self.active_model buffer
-                    // (the loop builds the request with `.model =
-                    // self.active_model`), and applyModelOverride has just
-                    // freed it. Retrying with the request untouched put freed
-                    // memory on the wire as the model id -- the swap looked
-                    // like it worked and the request carried 26 bytes of
-                    // recycled heap where `claude-sonnet-4-5-20250929` had
-                    // been. Repoint it at the fallback, which is also the
-                    // model this retry is actually for.
-                    var retry_request = request;
-                    retry_request.model = self.active_model;
-                    const retried = agent_history.callModel(self.allocator, self.cfg, self.active_provider, self.active_model, self.interactive, self.current_reporter, retry_request, null, &self.last_call_reactive_compacted) catch |retry_err| {
-                        if (retry_err == error.CircuitBreakerOpen) self.last_circuit_state_tag.store(2, .release);
-                        return retry_err;
-                    };
-                    self.last_circuit_state_tag.store(1, .release);
-                    return retried;
                 }
-            }
-            return err;
-        };
-        self.last_circuit_state_tag.store(1, .release);
-        return response;
+                return err;
+            };
+            self.last_circuit_state_tag.store(1, .release);
+            return response;
+        }
     }
 
     /// Returns the stable string label for the cached breaker state.

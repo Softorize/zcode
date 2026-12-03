@@ -77,6 +77,7 @@ const command_canonical = @import("core/command_canonical.zig");
 const cc_stub_commands = @import("core/cc_stub_commands.zig");
 const removed_commands = @import("core/removed_commands.zig");
 const model_alias = @import("core/model_alias.zig");
+const fallback_model_mod = @import("core/fallback_model.zig");
 const model_allowlist = @import("core/model_allowlist.zig");
 const deprecation = @import("core/deprecation.zig");
 const shell_completion = @import("core/shell_completion.zig");
@@ -4847,7 +4848,13 @@ fn appendConfiguredCatalogModels(
         try appendCatalogModel(allocator, list, cfg.default_model, ctx, .configured);
     }
     if (cfg.fallback_model.len > 0 and std.mem.eql(u8, cfg.fallback_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.fallback_model, ctx, .configured);
+        // `fallback_model` is a comma-separated chain, so every entry is a
+        // model this session may end up on and belongs in the catalog; the
+        // field as a whole is not a model id.
+        var chain = fallback_model_mod.iterate(cfg.fallback_model);
+        while (chain.next()) |entry| {
+            try appendCatalogModel(allocator, list, entry, ctx, .configured);
+        }
     }
     if (cfg.preprocessor_enabled and cfg.preprocessor_model.len > 0 and std.mem.eql(u8, cfg.preprocessor_provider, provider_name)) {
         try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx, .configured);
@@ -6177,7 +6184,16 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
     // into a concrete model id before catalog validation. Custom names pass
     // through with original case. The resolved string owns its own memory; free
     // it once we have duped the final next_model below.
-    const resolved = try model_alias.resolve(allocator, target_model);
+    //
+    // `target_provider` is the route: it is the active provider, or the one the
+    // `provider/model` prefix just selected. That matters for the retired-Opus
+    // remap, which is Anthropic-API-only -- `/model openrouter/claude-opus-4-1`
+    // names a route key openrouter serves and must reach it verbatim.
+    const resolved = try model_alias.resolveOnRoute(
+        allocator,
+        target_model,
+        model_alias.Route.forProvider(target_provider),
+    );
     defer resolved.deinit(allocator);
     target_model = resolved.model;
 
@@ -8770,6 +8786,29 @@ test "switchReplModel resolves the opus alias to the concrete id it stores" {
     defer s.deinit(testing.allocator);
     try testing.expectEqualStrings("claude-sonnet-4-6[1m]", s.model);
     try testing.expect(s.one_m);
+}
+
+test "switchReplModel takes its remap route from the provider the request names" {
+    // `/model openrouter/<id>` switches provider AND model, so the route the
+    // retired-Opus remap is scoped to is the one named on the line -- not
+    // whatever was active. A full AgentRuntime switch is not hermetic, so we
+    // assert the resolution the switch path applies for each route, mirroring
+    // the alias test above.
+    const on_openrouter = try model_alias.resolveOnRoute(
+        testing.allocator,
+        "claude-opus-4-1",
+        model_alias.Route.forProvider("openrouter"),
+    );
+    defer on_openrouter.deinit(testing.allocator);
+    try testing.expectEqualStrings("claude-opus-4-1", on_openrouter.model);
+
+    const on_anthropic = try model_alias.resolveOnRoute(
+        testing.allocator,
+        "claude-opus-4-1",
+        model_alias.Route.forProvider("anthropic"),
+    );
+    defer on_anthropic.deinit(testing.allocator);
+    try testing.expectEqualStrings(model_alias.getDefaultOpusModel(), on_anthropic.model);
 }
 
 test "switchReplModel allowlist gate refuses a disallowed model" {

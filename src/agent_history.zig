@@ -585,9 +585,12 @@ pub fn callModel(
     current_reporter: ?repl.ProgressReporter,
     request: types.ModelRequest,
     // When non-null and the active model is overloaded MAX_CONSECUTIVE_529 times
-    // in a row AND a distinct `fallback_model` is configured, the chosen
-    // fallback model name is written here and `error.FallbackTriggered` is
-    // surfaced so the caller can announce the swap and retry once. Borrowed from
+    // in a row AND `fallback_model` still holds a chain entry after the active
+    // model, that next entry is written here and `error.FallbackTriggered` is
+    // surfaced so the caller can announce the swap and retry on it. The caller
+    // re-enters with the new active model, so a multi-entry chain is walked one
+    // entry per overload burst; once the active model is the chain's last entry
+    // `pick` answers null and the overload surfaces normally. Borrowed from
     // cfg.fallback_model (config-owned, stable for the session): do NOT free it.
     fallback_out: ?*?[]const u8,
     // When non-null and the request succeeded only after at least one reactive
@@ -657,9 +660,9 @@ pub fn callModel(
     // With default config (no `fallback_model` configured) the behavior is
     // unchanged: a failing active model surfaces its error so the user can
     // diagnose and fix it or switch manually. Only when the operator has opted
-    // in by configuring a distinct `fallback_model` do MAX_CONSECUTIVE_529
+    // in by configuring a `fallback_model` chain do MAX_CONSECUTIVE_529
     // consecutive overloads trigger an announced swap (handled by callModel's
-    // caller, which reads `fallback_out` and retries once with the new model).
+    // caller, which reads `fallback_out` and retries on the new model).
     return callWithAdapter(allocator, cfg, active_provider, active_model, interactive, current_reporter, &adapter, wired, fallback_out, reactive_applied_out);
 }
 
@@ -793,9 +796,10 @@ fn callWithAdapter(
             // BEFORE the retry-budget gate so the swap fires at exactly
             // MAX_CONSECUTIVE_529 overloads even when the normal retry budget
             // (provider_retry_count) would otherwise stop the loop first. `pick`
-            // returns null when no distinct fallback is configured, so default
-            // config never swaps and falls through to the normal retry/surface
-            // path unchanged.
+            // returns null when the chain is empty or the active model is
+            // already its last entry, so default config never swaps -- and the
+            // chain's last model rides the burst out on the normal overload
+            // retry budget rather than cycling back to a model that is down.
             if (consecutive_529 >= backoff.MAX_CONSECUTIVE_529) {
                 const trig = fallback_model.triggerFromStatus(529);
                 if (fallback_model.pick(active_model, cfg.fallback_model, trig)) |fb| {
@@ -3016,6 +3020,56 @@ test "callWithAdapter: 3 consecutive overloads with fallback configured triggers
     try testing.expectError(error.FallbackTriggered, result);
     try testing.expect(fb_out != null);
     try testing.expectEqualStrings("sonnet", fb_out.?);
+}
+
+test "callWithAdapter: a two-entry chain hands back the entry after the active model" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    // "Configure one or more fallback models and Claude Code tries them in
+    // order": each overload burst must hand back the NEXT entry, so the caller
+    // re-entering with the swapped model walks the chain instead of being
+    // offered the same hop twice.
+    try setFallbackModel(alloc, &cfg, "sonnet,haiku");
+    cfg.provider_retry_count = 5;
+    cfg.interactive_streaming = false;
+
+    const burst = [_]anyerror{ error.ServerOverloaded, error.ServerOverloaded, error.ServerOverloaded };
+
+    // Hop 1: the primary is not in the chain, so the chain's first entry.
+    var fake1 = FallbackTestAdapter{ .script = &burst };
+    var adapter1 = fake1.make();
+    var fb1: ?[]const u8 = null;
+    try testing.expectError(
+        error.FallbackTriggered,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter1, fallbackTestRequest(), &fb1, null),
+    );
+    try testing.expectEqualStrings("sonnet", fb1.?);
+
+    // Hop 2: now ON the first entry, so the second one -- the hop a hard
+    // one-swap cap made unreachable.
+    var fake2 = FallbackTestAdapter{ .script = &burst };
+    var adapter2 = fake2.make();
+    var fb2: ?[]const u8 = null;
+    try testing.expectError(
+        error.FallbackTriggered,
+        callWithAdapter(alloc, &cfg, "anthropic", "sonnet", false, null, &adapter2, fallbackTestRequest(), &fb2, null),
+    );
+    try testing.expectEqualStrings("haiku", fb2.?);
+
+    // Hop 3: the chain is spent. The overload surfaces on its own retry budget
+    // rather than cycling back to a model already known to be down.
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    const long_burst: [64]anyerror = @splat(error.ServerOverloaded);
+    var fake3 = FallbackTestAdapter{ .script = &long_burst };
+    var adapter3 = fake3.make();
+    var fb3: ?[]const u8 = null;
+    try testing.expectError(
+        error.ServerOverloaded,
+        callWithAdapter(alloc, &cfg, "anthropic", "haiku", false, null, &adapter3, fallbackTestRequest(), &fb3, null),
+    );
+    try testing.expect(fb3 == null);
 }
 
 test "callWithAdapter: 3 consecutive overloads with NO fallback configured surfaces overload" {
