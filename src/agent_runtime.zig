@@ -521,6 +521,14 @@ pub const TokenStatus = struct {
 pub const ApprovalPromptFn = *const fn (ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse;
 pub const AskUserPromptFn = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, question: []const u8, choices: []const []const u8) anyerror![]u8;
 
+/// A non-null `ctx` for `agent_tools.stdinApprovalPromptWithCtx`, which
+/// ignores it -- the stdin approver reads the terminal and carries no state.
+/// An `ApprovalHandler` needs both halves non-null (the gate checks
+/// `prompt_ctx == null` as well as `prompt_cb == null`), so one process-wide
+/// byte to point at is enough. Used by `delegableApprover` when an
+/// interactive parent has no front-end handler installed.
+var stdin_approver_token: u8 = 0;
+
 /// How a front-end answers a tool-approval prompt. Bundles the
 /// type-erased `ctx` with its `prompt` callback so they cannot desync and
 /// so the runtime carries one nullable field instead of a ctx/fn pair.
@@ -1139,6 +1147,13 @@ pub const AgentRuntime = struct {
     /// and the stdin fallback in the tool gate. Null for every non-host-driven
     /// session so the local path is unchanged.
     sdk_relay: ?ApprovalHandler = null,
+    /// bench-r14: the PARENT session's approver, set on a non-interactive
+    /// CHILD runtime zcode spawned for itself (a Task subagent, a forked
+    /// skill) so an `ask` from the permission gate reaches the human who is
+    /// actually sitting there. See `delegableApprover` for the whole
+    /// argument, and `agent_tools.ToolExecContext.approval_delegate` for the
+    /// precedence. Null for the root runtime and for background agents.
+    approval_delegate: ?ApprovalHandler = null,
     ask_user_ctx: ?*anyopaque,
     ask_user_fn: ?AskUserPromptFn,
     plan_approved: bool = false,
@@ -4811,7 +4826,10 @@ pub const AgentRuntime = struct {
                             // carried the PREVIOUS dispatched call's tool_name/input,
                             // and the previous call's `updatedInput` verdict was still
                             // sitting in the relay's rewrite slot.
-                            if (self.sdk_relay) |relay| {
+                            // `pendingStampTarget`, not `self.sdk_relay`: a
+                            // child runtime reaches the host relay through
+                            // `approval_delegate`.
+                            if (self.pendingStampTarget()) |relay| {
                                 if (relay.setPending) |setFn| setFn(relay.ctx, ro_call.name, ro_call.args, "");
                             }
                             var decision = try agent_tools.executeToolCall(decide_ctx, ro_call.name, ro_call.args);
@@ -5677,7 +5695,11 @@ pub const AgentRuntime = struct {
         // call, so it is the one place we stamp them onto the relay before the
         // gate runs; the gate itself (agent_tools.effectiveApproval) is
         // unchanged and still only ever sees `ctx`/`prompt`.
-        if (self.sdk_relay) |relay| {
+        // `pendingStampTarget`, not `self.sdk_relay` directly: a child runtime
+        // reaches the host relay through `approval_delegate`, so stamping only
+        // this runtime's own field would send a subagent's `can_use_tool`
+        // request carrying the previous dispatched call's name/input.
+        if (self.pendingStampTarget()) |relay| {
             if (relay.setPending) |setFn| setFn(relay.ctx, name, args, "");
         }
         // bundled-skills-03/17: refuse a call outside the active skill's
@@ -6065,6 +6087,111 @@ pub const AgentRuntime = struct {
         return self.cfg.noApprovalSurface();
     }
 
+    /// The approver a SYNCHRONOUS child runtime zcode spawns for itself -- a
+    /// Task subagent, a forked skill -- may route an `ask` to, or null when
+    /// this session cannot prompt at all.
+    ///
+    /// Every such child is constructed `interactive = false` with no approver
+    /// of its own, and that flag answers "is this a terminal session with a
+    /// user at it?" (the auto-memory/dream recursion guards, the prompt
+    /// assembly, the REPL side effects) -- not "can an `ask` be answered".
+    /// Under the built-in `default` mode the conflation cost a flagless
+    /// install every MEDIUM-tier call its subagents make: `Write`, `Edit` and
+    /// a non-read-only `Bash` all came back "permission mode requires
+    /// interactive approval", with no prompt and nothing to answer, while
+    /// `auto_approve_high` kept rescuing the HIGH tier so the child could
+    /// still `Delete`.
+    ///
+    /// Delegating is sound precisely because these children are synchronous:
+    /// the parent is parked inside the child's turn loop, on the parent's own
+    /// thread, with its handler live and the terminal idle. The human is
+    /// asked for the child's Write exactly as they would be for the parent's.
+    /// Nothing is auto-approved and no posture is widened -- in a `-p` run,
+    /// or with `--permission-prompts none`, this is null and the gate keeps
+    /// refusing.
+    ///
+    /// Precedence mirrors `agent_tools.effectiveApproval` so the delegate can
+    /// never disagree with what the parent itself would have done: no
+    /// approval surface wins over everything, then the SDK host relay, then
+    /// this runtime's own delegate (so a nested spawn passes the chain along),
+    /// then the REPL handler, then the stdin fallback.
+    fn delegableApprover(self: *const AgentRuntime) ?ApprovalHandler {
+        if (self.noApprovalSurface()) return null;
+        if (self.sdk_relay) |r| return r;
+        if (self.approval_delegate) |d| return d;
+        if (!self.interactive) return null;
+        if (self.approval_handler) |h| return h;
+        return .{
+            .ctx = @ptrCast(&stdin_approver_token),
+            .prompt = agent_tools.stdinApprovalPromptWithCtx,
+        };
+    }
+
+    /// The permission posture for an UNATTENDED MAINTENANCE fork -- the dream
+    /// consolidator, the auto-memory extraction fork, the session-notes
+    /// summarizer -- or null to leave the inherited posture alone.
+    ///
+    /// These three are not `delegableApprover` cases. They are not a tool
+    /// call the model made and the user can reason about: they fire off a
+    /// turn BOUNDARY, on a cadence the user configured once (auto memory is
+    /// on by default, the dream at most daily), so turning their one write
+    /// into a prompt would interrupt a finished turn with a question about
+    /// zcode's own bookkeeping. The reference does not ask either: the gate
+    /// these forks already carry (`auto_mem_dir` / `session_mem_file`, ports
+    /// of the fork's own `canUseTool`) is an allow/deny decision, and it is
+    /// their real fence -- every tool outside a fixed allowlist on a fixed
+    /// path is denied there, before approval is ever consulted.
+    ///
+    /// `acceptEdits` is the narrowest posture that lets them do their one
+    /// job: "Automatically accepts file edit permissions for the session"
+    /// (code.claude.com/docs/en/permission-modes). Edit/Write are approved;
+    /// a `Delete`, a `Move`, a non-read-only `Bash`, a `WebFetch` all stay on
+    /// the ordinary ask-on-tier footing, where a fork with no approver is
+    /// still refused. It is strictly tighter than the `tiered-auto` these
+    /// forks ran under before the built-in default moved, which approved the
+    /// whole MEDIUM tier outright. Nothing bypass-immune is touched: the
+    /// path-safety floor, deny rules and the BLOCKED tier all still apply.
+    ///
+    /// Only the BASELINE prompting posture is lifted -- `default` (what a
+    /// flagless install gets, and the mode the built-in default moved to) and
+    /// `auto` (zcode's documented approximation of it). Every other mode is
+    /// one the user named, so it keeps governing the fork: `plan` keeps
+    /// blocking the write, `strict`/`manual` keep asking and therefore keep
+    /// refusing, and `tiered-auto`/`acceptEdits`/`bypassPermissions` already
+    /// approve it -- applying this there could only NARROW them.
+    /// The approver whose `setPending` has to be stamped with the real
+    /// tool_name/input before a dispatch: this session's own host relay, or --
+    /// in a child runtime -- the parent's approver it delegates to, which in a
+    /// host-driven session IS that relay.
+    ///
+    /// The second half exists because `approval_delegate` made the relay
+    /// reachable from a child for the first time (before, a child's ask-tier
+    /// call was simply denied and no `can_use_tool` request was raised at
+    /// all). Stamping only `self.sdk_relay` would therefore send the child's
+    /// request carrying the PREVIOUS dispatched call's tool_name/input, and
+    /// leave that call's `updatedInput` verdict sitting in the rewrite slot.
+    /// `setPending` is null on every non-relay handler (REPL, stdin), so this
+    /// is a no-op for them.
+    fn pendingStampTarget(self: *const AgentRuntime) ?ApprovalHandler {
+        return self.sdk_relay orelse self.approval_delegate;
+    }
+
+    fn maintenanceForkMode(self: *const AgentRuntime) ?permission_decision_mod.Mode {
+        const named = if (self.permission_mode_override) |m|
+            permission_decision_mod.modeToString(m)
+        else
+            self.cfg.approval_mode;
+        // `isDecidableModeName` first, because `modeFromString`'s catch-all
+        // maps ANY unrecognized string -- "strict", "manual", "tiered-auto",
+        // a typo -- to `.default`. Without this the legacy engines would all
+        // read as the baseline and get lifted.
+        if (!permission_decision_mod.isDecidableModeName(named)) return null;
+        return switch (permission_decision_mod.modeFromString(named)) {
+            .default, .auto => .acceptEdits,
+            else => null,
+        };
+    }
+
     /// Prompt the user to approve running a model-invoked skill, persisting a
     /// session-approve on "always". Returns null when the run is approved (the
     /// caller proceeds) or a denied/blocked trace otherwise. Non-interactive
@@ -6141,6 +6268,13 @@ pub const AgentRuntime = struct {
         var child = try AgentRuntime.init(self.allocator, self.cwd, self.cfg, self.policy, self.audit, self.store, self.mcp, self.browser, false, true, self.strict, self.yolo_mode);
         child.depth = self.depth + 1;
         child.max_tool_rounds_override = 15;
+        // bench-r14: the fork is `interactive = false` and has no approver of
+        // its own, so without the parent's every MEDIUM-tier call it makes --
+        // `Write`, `Edit`, a non-read-only `Bash` -- came back "permission
+        // mode requires interactive approval" under the built-in `default`.
+        // This runs synchronously inside the parent's turn, so the parent's
+        // approver is live. See `delegableApprover`.
+        child.approval_delegate = self.delegableApprover();
         defer child.deinit();
         // bundled-skills-03/17: the forked skill's tool-surface restriction is
         // naturally scoped to the child runtime's lifetime (it is torn down
@@ -6781,6 +6915,13 @@ pub const AgentRuntime = struct {
         // leaked the entire child runtime on every failed sub-agent spawn.
         defer child.deinit();
         child.depth = self.depth + 1;
+        // bench-r14: the subagent is `interactive = false` with no approver of
+        // its own, so under the built-in `default` every MEDIUM-tier call it
+        // made was hard-denied with "permission mode requires interactive
+        // approval" -- no prompt, nothing to answer. This spawn is
+        // synchronous (the parent is parked in the child's turn loop on this
+        // thread), so the parent's approver answers. See `delegableApprover`.
+        child.approval_delegate = self.delegableApprover();
         if (config.max_rounds) |override| {
             child.max_tool_rounds_override = override;
         }
@@ -7573,6 +7714,11 @@ pub const AgentRuntime = struct {
         };
         child.depth = self.depth + 1;
         child.max_tool_rounds_override = 15;
+        // bench-r14: an unattended maintenance fork. It fires off a turn
+        // boundary with nobody to ask, so under the built-in `default` every
+        // memory file it exists to rewrite came back "permission mode
+        // requires interactive approval". See `maintenanceForkMode`.
+        if (self.maintenanceForkMode()) |mode| child.permission_mode_override = mode;
         defer child.deinit();
 
         // Use the detailed handler so we get the child's tool traces; the
@@ -7701,6 +7847,11 @@ pub const AgentRuntime = struct {
         ) catch return;
         child.depth = self.depth + 1;
         child.max_tool_rounds_override = extract_memories_mod.MAX_EXTRACT_ROUNDS;
+        // bench-r14: an unattended maintenance fork. `autoMemGate` below only
+        // ever DENIES, so under the built-in `default` the memory Write it
+        // allowlists still reached the gate and was refused for want of an
+        // approver that cannot exist here. See `maintenanceForkMode`.
+        if (self.maintenanceForkMode()) |mode| child.permission_mode_override = mode;
         // Constrain every tool the child dispatches to the auto-memory
         // allowlist. mem_dir outlives the child (freed by the defer above,
         // after child.deinit runs).
@@ -8023,6 +8174,11 @@ pub const AgentRuntime = struct {
         ) catch return null;
         child.depth = self.depth + 1;
         child.max_tool_rounds_override = session_memory_mod.MAX_SESSION_MEMORY_ROUNDS;
+        // bench-r14: an unattended maintenance fork. `sessionMemGate` below
+        // only ever DENIES, so the one Edit it allowlists still had to clear
+        // the approval gate, which under the built-in `default` refused it.
+        // See `maintenanceForkMode`.
+        if (self.maintenanceForkMode()) |mode| child.permission_mode_override = mode;
         // Constrain the child to Read + Edit on the one notes file. `path`
         // outlives the child (freed by the defer above, after child.deinit).
         child.session_mem_file_restriction = path;
@@ -8088,6 +8244,7 @@ pub const AgentRuntime = struct {
             .yolo_mode = self.yolo_mode,
             .approval_handler = self.approval_handler,
             .sdk_relay = self.sdk_relay,
+            .approval_delegate = self.approval_delegate,
             .ask_user_ctx = self.ask_user_ctx,
             .ask_user_fn = self.ask_user_fn,
             .session_approved_tools = &self.session_approved_tools,
@@ -9832,6 +9989,18 @@ pub const AgentRuntime = struct {
                     ctx.allocator.destroy(ctx);
                 }
 
+                // bench-r14: deliberately NO `approval_delegate` here, unlike
+                // the synchronous Task/skill forks. This child runs on its
+                // own thread while the parent keeps reading the terminal, so
+                // handing it the parent's approver would race two readers for
+                // stdin and pop a prompt in the middle of an unrelated turn.
+                // A background agent is therefore an unattended run: under a
+                // prompting mode its ask-tier calls are refused, exactly as
+                // they are in a `-p` run, and the refusal is reported in the
+                // task notification rather than silently dropped. Running
+                // background work that needs to write means naming a posture
+                // that does not ask (`--permission-mode acceptEdits`, a
+                // `permissions.allow` rule, `bypassPermissions`).
                 var child = AgentRuntime.init(
                     ctx.allocator,
                     ctx.cwd,
@@ -11341,6 +11510,9 @@ fn skillGuardWriteFile(dir: std.Io.Dir, sub_path: []const u8, data: []const u8) 
     try dir.writeFile(core_rt.io, .{ .sub_path = sub_path, .data = data });
 }
 
+/// `ctx` byte for `SkillGuardHarness.harnessApprove`, which ignores it.
+var harness_approve_token: u8 = 0;
+
 const SkillGuardHarness = struct {
     cfg: config_mod.Config,
     policy: policy_mod.Policy,
@@ -11392,7 +11564,32 @@ const SkillGuardHarness = struct {
             false,
             false,
         );
+        // These tests are about the SKILL tool guard, not about the permission
+        // gate behind it, and the harness runtime is non-interactive --
+        // `interactive = false`, the shape of every child runtime zcode
+        // spawns for itself. Under the built-in `default` mode an ask-tier
+        // Write needs an approver, and a child's approver is its parent's
+        // (`delegableApprover`), so the harness installs the one it would
+        // really have: a parent whose human says yes. An unrestricted Write
+        // then reaches the filesystem and a refused one can only have been
+        // refused by the skill guard.
+        //
+        // Pinning `cfg.approval_mode = "tiered-auto"` here instead would be
+        // the bug these tests tripped over (a child could no longer Write
+        // under the built-in default) papered over inside the harness.
+        self.runtime.approval_delegate = .{
+            .ctx = @ptrCast(&harness_approve_token),
+            .prompt = harnessApprove,
+        };
         return self;
+    }
+
+    /// Always-approve stand-in for the parent session's approver. See
+    /// `SkillGuardHarness.init`.
+    fn harnessApprove(ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse {
+        _ = ctx;
+        _ = message;
+        return .approve;
     }
 
     fn deinit(self: *SkillGuardHarness) void {
@@ -11416,6 +11613,116 @@ test "hooks-permissions-03: classifyMemoryType distinguishes Local/User/Project"
     try testing.expectEqualStrings("Project", AgentRuntime.classifyMemoryType("/repo/ZCODE.md", "/home/user"));
     // No HOME available -> never misclassify as User.
     try testing.expectEqualStrings("Project", AgentRuntime.classifyMemoryType("/repo/ZCODE.md", null));
+}
+
+test "bench-r14: a child runtime inherits an approver it can actually reach" {
+    // The blocker: every child runtime zcode spawns for itself (Task
+    // subagent, forked skill, dream, auto-memory extraction, session notes,
+    // background agent) is built `interactive = false` with no approval
+    // handler. Under the BUILT-IN default (`default`) that made the gate take
+    // the `!interactive or prompt_cb == null` arm for every MEDIUM-tier call
+    // and hard-deny it -- "permission mode requires interactive approval" --
+    // with no prompt and nothing for the user to answer. `auto_approve_high`
+    // rescued only tier HIGH, so a child could `Delete` but not `Write`.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    // The posture under test is the built-in one, not a pinned legacy mode.
+    try testing.expectEqualStrings(config_mod.default_approval_mode, h.cfg.approval_mode);
+
+    // An interactive parent hands a synchronous child its own approver...
+    h.runtime.interactive = true;
+    h.runtime.approval_delegate = null;
+    h.runtime.approval_handler = null;
+    {
+        const d = h.runtime.delegableApprover();
+        try testing.expect(d != null);
+        // No front-end handler installed -> the stdin approver, with a
+        // non-null ctx (the gate requires both halves).
+        try testing.expect(d.?.prompt == agent_tools.stdinApprovalPromptWithCtx);
+        try testing.expect(@intFromPtr(d.?.ctx) != 0);
+    }
+
+    // ...and prefers the front-end's handler when there is one.
+    h.runtime.approval_handler = .{
+        .ctx = @ptrCast(&harness_approve_token),
+        .prompt = SkillGuardHarness.harnessApprove,
+    };
+    try testing.expect(h.runtime.delegableApprover().?.prompt == SkillGuardHarness.harnessApprove);
+
+    // A nested child passes the chain along rather than dead-ending on its
+    // own `interactive = false`.
+    h.runtime.interactive = false;
+    h.runtime.approval_handler = null;
+    try testing.expect(h.runtime.delegableApprover() == null);
+    h.runtime.approval_delegate = .{
+        .ctx = @ptrCast(&harness_approve_token),
+        .prompt = SkillGuardHarness.harnessApprove,
+    };
+    try testing.expect(h.runtime.delegableApprover().?.prompt == SkillGuardHarness.harnessApprove);
+
+    // It can only ever ADD an approver: a non-interactive parent with no
+    // approval surface delegates nothing, so the child keeps failing closed.
+    h.runtime.interactive = true;
+    h.runtime.approval_delegate = null;
+    h.cfg.deny_instead_of_prompting = true;
+    try testing.expect(h.runtime.delegableApprover() == null);
+    h.cfg.deny_instead_of_prompting = false;
+}
+
+test "bench-r14: an unattended maintenance fork gets a posture it can satisfy" {
+    // The dream consolidator, the auto-memory extraction fork and the
+    // session-notes summarizer fire off a turn BOUNDARY with nobody to ask,
+    // so a prompting mode makes them dead rather than safe: `autoMemGate` and
+    // `sessionMemGate` only ever DENY, so the one Write/Edit each allowlists
+    // still had to clear the approval gate, which refused it.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // The baseline prompting posture is lifted to the narrowest mode that
+    // covers the fork's job: edits approved, everything else untouched.
+    h.runtime.permission_mode_override = null;
+    try testing.expectEqualStrings("default", h.cfg.approval_mode);
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, h.runtime.maintenanceForkMode().?);
+    h.runtime.permission_mode_override = .auto;
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, h.runtime.maintenanceForkMode().?);
+
+    // Plan mode's block is documented to hold "wherever Claude Code runs", so
+    // a maintenance fork is not an exception the user asked for.
+    h.runtime.permission_mode_override = .plan;
+    try testing.expect(h.runtime.maintenanceForkMode() == null);
+
+    // A mode that already approves the edit is never NARROWED to acceptEdits.
+    h.runtime.permission_mode_override = .bypassPermissions;
+    try testing.expect(h.runtime.maintenanceForkMode() == null);
+    h.runtime.permission_mode_override = .acceptEdits;
+    try testing.expect(h.runtime.maintenanceForkMode() == null);
+
+    // And a mode the user named by hand keeps governing the fork. These are
+    // the legacy string engines, which `modeFromString`'s catch-all maps to
+    // `.default` -- the trap `isDecidableModeName` exists to close.
+    h.runtime.permission_mode_override = null;
+    for ([_][]const u8{ "strict", "manual", "tiered-auto", "nonsense-typo" }) |mode| {
+        try h.cfg.setOwnedString(alloc, &h.cfg.approval_mode, mode);
+        try testing.expect(h.runtime.maintenanceForkMode() == null);
+    }
+    try h.cfg.setOwnedString(alloc, &h.cfg.approval_mode, config_mod.default_approval_mode);
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, h.runtime.maintenanceForkMode().?);
 }
 
 test "hooks-permissions-09: transcript_path is derived from session_id at construction" {

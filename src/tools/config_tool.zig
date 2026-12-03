@@ -60,7 +60,10 @@ pub const Setting = struct {
 pub const supported = [_]Setting{
     .{ .key = "theme", .kind = .theme, .config_key = "ui_theme" },
     .{ .key = "model", .kind = .string, .config_key = "default_model" },
-    .{ .key = "approval_mode", .kind = .enumerated, .options = &.{ "tiered-auto", "manual", "strict" } },
+    // `default` is listed because it is the built-in value
+    // (`config.default_approval_mode`): without it the model could read the
+    // setting but never put it back after changing it.
+    .{ .key = "approval_mode", .kind = .enumerated, .options = &.{ "default", "tiered-auto", "manual", "strict" } },
     .{ .key = "output_style", .kind = .string },
 };
 
@@ -333,7 +336,7 @@ test "config valid enum write lowercases and reports previous+new" {
 
     const out = try run(testing.allocator, &cfg, "approval_mode", "Manual");
     defer testing.allocator.free(out);
-    try testing.expectEqualStrings("setting=approval_mode previous=tiered-auto new=manual", out);
+    try testing.expectEqualStrings("setting=approval_mode previous=default new=manual", out);
     try testing.expectEqualStrings("manual", cfg.approval_mode);
 }
 

@@ -1512,6 +1512,34 @@ pub const ToolExecContext = struct {
     /// `approval_handler` and the stdin fallback in `effectiveApproval`. Null at
     /// every local (non-host-driven) call site so the gate is unchanged there.
     sdk_relay: ?ApprovalHandler = null,
+    /// bench-r14: the PARENT session's approver, handed to a non-interactive
+    /// CHILD runtime that zcode spawned for itself -- a Task subagent, a
+    /// forked skill (`agent_runtime.delegableApprover`).
+    ///
+    /// Those children are constructed with `interactive = false`, which
+    /// answers "is this a terminal session with a user at it?" -- it drives
+    /// the auto-memory/dream recursion guards, the prompt assembly and the
+    /// REPL side effects. It does NOT answer "can an `ask` be answered",
+    /// and conflating the two is what made every MEDIUM-tier call inside a
+    /// subagent of an ordinary flagless session come back "permission mode
+    /// requires interactive approval": under the built-in `default` mode a
+    /// `Write`/`Edit`/non-read-only `Bash` asks, `auto_approve_high` rescues
+    /// only tier HIGH, and the child had no approver of its own.
+    ///
+    /// The parent is parked inside the child's turn loop on the same thread
+    /// with its handler live, so its prompt is the honest answer: the human
+    /// is asked for the child's Write exactly as they would be for the
+    /// parent's. Nothing is auto-approved and no posture is widened.
+    ///
+    /// Null everywhere else, including for a BACKGROUND agent: that one runs
+    /// on its own thread, where a prompt would race the parent for the
+    /// terminal, so it keeps the session's posture and an `ask` there is
+    /// still refused (fail closed, exactly like a `-p` run).
+    ///
+    /// Precedence mirrors `sdk_relay`'s: `noApprovalSurface` still wins (it
+    /// may only ever REMOVE an approver), and a host relay still wins over
+    /// this.
+    approval_delegate: ?ApprovalHandler = null,
     /// When true, `executeToolCall` runs the ENTIRE authorization chain -- agent
     /// policy, CLI tool flags, path-safety floor, sandbox containment, policy
     /// classification, PreToolUse hook/plugin, permission rules, approval -- and
@@ -2085,6 +2113,13 @@ fn effectiveApproval(ctx: ToolExecContext, stdin_token: *u8) EffectiveApproval {
     // the relay IS the (non-stdin) interactivity for a headless host-driven
     // run. Without it, a non-interactive run would auto-deny.
     if (ctx.sdk_relay) |relay| return .{ .ctx = relay.ctx, .prompt = relay.prompt };
+    // bench-r14: a child runtime zcode spawned for itself is non-interactive
+    // but its parent is not, and the parent is blocked inside this child's
+    // turn loop on the same thread. Its approver is the one that can answer,
+    // so it wins over the `!interactive` short-circuit below -- the same way
+    // the SDK relay does, and for the same reason. See
+    // `ToolExecContext.approval_delegate`.
+    if (ctx.approval_delegate) |h| return .{ .ctx = h.ctx, .prompt = h.prompt };
     if (!ctx.interactive) return .{ .ctx = null, .prompt = null };
     if (ctx.approval_handler) |h| return .{ .ctx = h.ctx, .prompt = h.prompt };
     return .{ .ctx = @ptrCast(stdin_token), .prompt = stdinApprovalPromptWithCtx };
@@ -2098,11 +2133,17 @@ fn effectiveApproval(ctx: ToolExecContext, stdin_token: *u8) EffectiveApproval {
 /// `permissions.denyInsteadOfPrompting`) overrides that back to
 /// non-interactive (nobody answers, so the gate must auto-deny ask-tier
 /// outcomes instead of trying to relay them).
+///
+/// A child runtime holding its parent's `approval_delegate` is "interactive"
+/// for the same reason: the parent's handler can produce a decision, so the
+/// gate must route the `ask` to it instead of auto-denying a call nobody was
+/// ever asked about (bench-r14).
+///
 /// Otherwise it is `ctx.interactive` unchanged. Single source of truth so every
 /// evaluate call site agrees with `effectiveApproval`.
 fn effectiveInteractive(ctx: ToolExecContext) bool {
     if (noApprovalSurface(ctx)) return false;
-    return ctx.interactive or ctx.sdk_relay != null;
+    return ctx.interactive or ctx.sdk_relay != null or ctx.approval_delegate != null;
 }
 
 fn promptForPermissionRule(
@@ -3715,6 +3756,13 @@ const ApproverRewrite = union(enum) {
 fn rewritingApprover(ctx: ToolExecContext) ?ApprovalHandler {
     if (noApprovalSurface(ctx)) return null;
     if (ctx.sdk_relay) |relay| return relay;
+    // bench-r14: the same branch `effectiveApproval` grew, in the same place.
+    // It has to be here, not just there: a child runtime's answer comes from
+    // its parent's authorizer, and if that authorizer attached an
+    // `updatedInput` this is the only place it is read back. Without the
+    // branch the rewrite is silently dropped and the call runs with the
+    // model's original arguments -- which is not what was approved.
+    if (ctx.approval_delegate) |d| return d;
     if (!ctx.interactive) return null;
     return ctx.approval_handler;
 }
@@ -8830,6 +8878,120 @@ test "effectiveApproval prefers the SDK relay when host-driven, else falls back"
         try testing.expect(a.prompt == Relay.prompt);
         try testing.expect(effectiveInteractive(base));
     }
+}
+
+test "bench-r14: a child runtime's Write reaches the parent's approver under the built-in default" {
+    // Every non-interactive CHILD runtime zcode spawns for itself -- a Task
+    // subagent, a forked skill -- is built with `interactive = false` and no
+    // approver of its own. Under the built-in `default` mode that made
+    // `approval.evaluate` take the `!interactive or prompt_cb == null` arm and
+    // return "permission mode requires interactive approval" for every
+    // MEDIUM-tier call, so a subagent of an ordinary flagless session could
+    // `Delete` (tier HIGH, rescued by `auto_approve_high`) but could no longer
+    // `Write`, `Edit`, or run a non-read-only `Bash`. There was no prompt and
+    // nothing for the user to answer.
+    //
+    // `approval_delegate` is the parent's live approver: the parent is parked
+    // inside this child's turn loop, on the same thread, so its handler can
+    // answer. Nothing is auto-approved -- the human is asked, exactly as they
+    // would be for the same Write in the parent turn.
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    // The BUILT-IN default, stated rather than inherited so this test is
+    // about the posture a flagless install actually gets.
+    try testing.expectEqualStrings("default", cfg.approval_mode);
+    cfg.mcp_tool_bridge_enabled = false;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    // Joined rather than realpath'd: the file does not exist yet -- the child
+    // creating it is the whole point.
+    const target = try std.fs.path.join(alloc, &.{ cwd, "child-wrote-this.txt" });
+    defer alloc.free(target);
+    const args = try std.fmt.allocPrint(alloc, "file_path={s}\ncontent=hello", .{target});
+    defer alloc.free(args);
+
+    var approver = RecordingApprover{};
+    var child = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        // The exact shape of every child spawn site in `agent_runtime`.
+        .interactive = false,
+        .auto_approve_high = true,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+    };
+
+    // Before: the regression. Tier MEDIUM, nobody to ask, hard denial.
+    {
+        try testing.expect(!effectiveInteractive(child));
+        var trace = try executeToolCall(child, "Write", args);
+        defer trace.deinit(alloc);
+        try testing.expect(!trace.executed);
+        try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+        try testing.expectEqual(@as(usize, 0), approver.asked);
+    }
+
+    // After: the parent's approver answers, and the write lands.
+    child.approval_delegate = approver.handler();
+    try testing.expect(effectiveInteractive(child));
+    {
+        var trace = try executeToolCall(child, "Write", args);
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        try testing.expectEqual(@as(usize, 1), approver.asked);
+        const written = try tmp.dir.readFileAlloc(@import("zcode_runtime").io, "child-wrote-this.txt", alloc, .limited(64));
+        defer alloc.free(written);
+        try testing.expect(std.mem.indexOf(u8, written, "hello") != null);
+    }
+
+    // The rewrite seam has to agree with the prompt seam: the delegate is the
+    // authorizer that actually answered, so it is the one whose `updatedInput`
+    // may be read back. Disagreeing silently drops a rewrite and runs the
+    // model's original arguments, which is not what was approved.
+    try testing.expect(rewritingApprover(child).?.prompt == RecordingApprover.prompt);
+
+    // And the delegate can only ever ADD an approver: a session with no
+    // approval surface still auto-denies, interactive or not.
+    alloc.free(cfg.permission_prompts);
+    cfg.permission_prompts = try alloc.dupe(u8, "none");
+    try testing.expect(!effectiveInteractive(child));
+    var tok: u8 = 0;
+    try testing.expect(effectiveApproval(child, &tok).prompt == null);
+    try testing.expect(rewritingApprover(child) == null);
 }
 
 test "acceptEdits bash auto-allow gate: filesystem command allows, non-filesystem passes through" {

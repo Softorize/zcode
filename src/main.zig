@@ -1796,7 +1796,7 @@ pub fn main(init: std.process.Init) !void {
                 .{loaded_cfg.config.sandbox},
             ),
             error.InvalidApprovalMode => try stderr.print(
-                "error: invalid --approval-mode/--permission-mode '{s}'. Expected one of: tiered-auto, manual, strict, acceptEdits, plan, bypassPermissions, dontAsk.\n",
+                "error: invalid --approval-mode/--permission-mode '{s}'. Expected one of: default, tiered-auto, manual, strict, acceptEdits, plan, bypassPermissions, dontAsk, auto.\n",
                 .{loaded_cfg.config.approval_mode},
             ),
             error.InvalidProvider => try stderr.print(
@@ -4678,7 +4678,24 @@ test "bench-r2: a refused bypass lands in the mode its warning names" {
         defer cfg.deinit(alloc);
         var opts = cli.CliOptions{};
         opts.yolo = true;
-        try testing.expectEqualStrings("tiered-auto", cfg.approval_mode);
+        try testing.expectEqualStrings(config_mod.default_approval_mode, cfg.approval_mode);
+
+        const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings("default", landing);
+        try testing.expectEqualStrings("default", cfg.approval_mode);
+        try testing.expect(!requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // `--yolo` on a session that configured zcode's own wide legacy mode: the
+    // original shape of the bug, kept now that it is no longer what
+    // `Config.init` installs. `tiered-auto` auto-approves the whole LOW and
+    // MEDIUM tier unasked, so a refused bypass must not land there.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.yolo = true;
+        try cfg.setOwnedString(alloc, &cfg.approval_mode, "tiered-auto");
 
         const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
         try testing.expectEqualStrings("default", landing);

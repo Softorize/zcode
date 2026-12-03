@@ -95,7 +95,7 @@ not taking effect.
 | `local_base_url` | `http://127.0.0.1:11434` | Ollama-compatible endpoint for the `local` provider. |
 | `provider_timeout_ms` | `60000` | How long a provider connection may make **no progress** before the request is abandoned — an idle / time-to-first-byte budget, not a cap on how long a reply may take. A generation that keeps producing output runs as long as it needs to, under a separate absolute ceiling (10x this value, at least 30 minutes, at most 6 hours). Raise it for a slow local model that takes a long time to emit its first token. |
 | `provider_retry_count` | `2` | Retries per request. |
-| `approval_mode` | `tiered-auto` | `tiered-auto`, `manual` or `strict`. See the permissions guide. |
+| `approval_mode` | `default` | `default`, `tiered-auto`, `manual` or `strict` (plus the reference spellings `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`). See the permissions guide. |
 | `sandbox` | `workspace-write` | `read-only`, `workspace-write`, `no-network`, `danger-full-access`. |
 | `model_context_window` | `200000` | Budget used for context selection. Kept as set, except when the provider reports a real window for that exact model id (vLLM's `max_model_len`, llama.cpp's `context_length`), which wins because it is the window the model is actually served with. A provider adapter's own default never overrides it. |
 | `reserved_output_tokens` | `16384` | Headroom reserved for the reply. |
@@ -112,7 +112,7 @@ or a user can override them.
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `approval_mode` | `tiered-auto` | Lock to `strict` for high-risk fleets: a denied or blocked tool action fails the run instead of prompting. |
+| `approval_mode` | `default` | Lock to `strict` for high-risk fleets: a denied or blocked tool action fails the run instead of prompting. |
 | `sandbox` | `workspace-write` | Lock to `workspace-write`, or `no-network` for teams with no networked tools. |
 | `privacy_redact_prompt_bodies` | `false` | Keeps prompt bodies out of audit records. |
 | `session_encryption_enabled` | `true` | Encrypts session records at rest. Requires a 32-byte key in `ZCODE_SESSION_KEY`; with encryption on and no valid key, zcode fails fast rather than writing plaintext. |

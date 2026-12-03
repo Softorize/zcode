@@ -27,7 +27,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `provider_timeout_ms` | integer | any |
 | `provider_retry_count` | integer | any |
 | `profile` | string | any |
-| `approval_mode` | string | `tiered-auto`, `manual`, `strict` |
+| `approval_mode` | string | `default`, `tiered-auto`, `manual`, `strict`, `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto` |
 | `default_mode` | string | `auto` |
 | `sandbox` | string | `workspace-write`, `read-only`, `no-network`, `danger-full-access`, `none` |
 | `interactive_streaming` | boolean | any |

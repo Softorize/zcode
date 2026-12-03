@@ -120,6 +120,13 @@ pub const InputEvent = enum {
     submit,
     insert_newline,
     interrupt,
+    /// Ctrl+D. Its own event rather than `.interrupt`, because the two keys
+    /// have different documented rules and sharing the event gave Ctrl+D
+    /// Ctrl+C's three-press counter: "`Ctrl+D` | Exit Claude Code session |
+    /// The first press shows a confirmation hint and a second press within
+    /// 800ms exits. When the prompt has text, `Ctrl+D` deletes the character
+    /// after the cursor instead" (code.claude.com/docs/en/interactive-mode).
+    eof,
     autocomplete,
     attachment_next,
     attachment_previous,
@@ -360,7 +367,7 @@ fn fallbackEventForChord(chord: []const u8) InputEvent {
     if (std.mem.eql(u8, chord, "shift+up")) return .message_actions;
     if (std.mem.eql(u8, chord, "shift+tab")) return .toggle_mode;
     if (std.mem.eql(u8, chord, "ctrl+c")) return .interrupt;
-    if (std.mem.eql(u8, chord, "ctrl+d")) return .interrupt;
+    if (std.mem.eql(u8, chord, "ctrl+d")) return .eof;
     if (std.mem.eql(u8, chord, "ctrl+u")) return .clear_line;
     if (std.mem.eql(u8, chord, "ctrl+w")) return .delete_prev_word;
     if (std.mem.eql(u8, chord, "alt+backspace")) return .delete_prev_word;
@@ -390,6 +397,13 @@ fn fallbackEventForChord(chord: []const u8) InputEvent {
     if (std.mem.eql(u8, chord, "alt+o")) return .fast_toggle;
     if (std.mem.eql(u8, chord, "alt+t")) return .thinking_toggle;
     return .none;
+}
+
+/// Test-only seam: the unbound-chord fallback table, so a test can ask which
+/// event a key resolves to without driving a terminal. Production callers go
+/// through `resolvePromptBinding`, which consults the user's keybindings first.
+pub fn fallbackEventForChordForTest(chord: []const u8) InputEvent {
+    return fallbackEventForChord(chord);
 }
 
 fn printableAsciiChord(ch: u8, out: *[8]u8) ?[]const u8 {
@@ -1206,7 +1220,7 @@ fn parseEscapeSequenceCursorInternal(
             if (key.codepoint == 19) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+s", .stash_toggle);
             if (key.codepoint == 31) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+_", .undo_edit);
             if (key.codepoint == 3) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+c", .interrupt);
-            if (key.codepoint == 4) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+d", .interrupt);
+            if (key.codepoint == 4) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+d", .eof);
 
             // Kitty keyboard-protocol numpad keys arrive as Private Use Area
             // codepoints (57399..57415). Without explicit handling they would

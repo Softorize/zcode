@@ -622,6 +622,62 @@ fn togglePrimaryMode(mode: SessionMode) SessionMode {
     };
 }
 
+/// How long after a first Ctrl+D a second one still counts as the
+/// confirmation. "The first press shows a confirmation hint and a second press
+/// within 800ms exits" (code.claude.com/docs/en/interactive-mode).
+const eof_confirm_window_ms: i64 = 800;
+
+/// What one Ctrl+D press does at the composer.
+const EofAction = enum {
+    /// The prompt has text: "When the prompt has text, `Ctrl+D` deletes the
+    /// character after the cursor instead."
+    delete_forward,
+    /// Empty prompt, nothing pending: show the confirmation hint.
+    confirm,
+    /// Empty prompt, a press already pending inside the window: leave.
+    exit,
+};
+
+/// Decide a Ctrl+D press. Pure, so the rule is a thing a test can ask rather
+/// than an arm of a thousand-line switch.
+///
+/// Ctrl+D used to be mapped onto the same `.interrupt` event as Ctrl+C, so it
+/// inherited Ctrl+C's rule -- "the first press clears the prompt input and a
+/// second press exits" with zcode's three-press counter on top -- and an empty
+/// prompt needed THREE Ctrl+Ds to leave. The two keys are documented
+/// separately and differently, so they get separate events; Ctrl+C's counter
+/// is untouched by this.
+fn eofActionFor(input_len: usize, pending_since_ms: ?i64, now_ms: i64) EofAction {
+    if (input_len > 0) return .delete_forward;
+    if (pending_since_ms) |since| {
+        if (now_ms >= since and now_ms - since <= eof_confirm_window_ms) return .exit;
+    }
+    return .confirm;
+}
+
+/// True when Shift+Tab at the idle composer cycles the documented PERMISSION
+/// modes rather than zcode's own execution/planning session modes.
+///
+/// "Shift+Tab ... Cycle permission modes | Cycle through `default` (labeled
+/// Manual in the mode indicator), `acceptEdits`, and `plan`, then
+/// `bypassPermissions` and `auto` where available"
+/// (code.claude.com/docs/en/interactive-mode).
+///
+/// `isDecidableModeName` is the right predicate because it is exactly "a mode
+/// `permission_decision.decide` resolves", which is what the cycle moves
+/// between. `isReferenceModeName` answers a narrower question -- "did the
+/// caller name a reference mode EXPLICITLY?" -- and deliberately excludes
+/// `default`, so using it here left the first stop of the cycle out of the
+/// cycle. zcode's legacy `tiered-auto` / `manual` / `strict` are not decidable
+/// mode names and keep the session-mode toggle, which `/mode <name>` also
+/// reaches.
+///
+/// Named rather than inlined so it is a thing a test can ask instead of an
+/// expression a test can only re-type.
+fn permissionModeCycleActive(approval_mode: []const u8) bool {
+    return permission_decision.isDecidableModeName(approval_mode);
+}
+
 fn parseModeName(text: []const u8) ?SessionMode {
     if (std.mem.eql(u8, text, "execution")) return .execution;
     if (std.mem.eql(u8, text, "planning")) return .planning;
@@ -2319,12 +2375,21 @@ fn insertPromptAttachmentToken(
     try repl_input_mod.insertInputBytesAt(input_buf, cursor, with_space);
 }
 
+/// Turn the composer's buffer into the prompt text that is actually sent.
+///
+/// A spooled paste is put back inline here: it is text the user typed, not a
+/// file they referenced, and leaving it as an `@<spool path>` mention meant
+/// `core/at_file_refs.zig` dropped it for being outside the workspace (which
+/// is correct of at_file_refs -- see
+/// `repl_attachments.compilePromptInliningPastes`). An image attachment keeps
+/// its mention: that one is resolved by the image pipeline, not by the text
+/// prompt.
 fn compilePromptForSubmit(
     allocator: std.mem.Allocator,
     input_text: []const u8,
     attachments: *const repl_attachments_mod.Store,
 ) ![]u8 {
-    return repl_attachments_mod.compilePrompt(allocator, input_text, attachments);
+    return repl_attachments_mod.compilePromptInliningPastes(allocator, input_text, attachments);
 }
 
 fn materializePromptForInput(
@@ -4724,7 +4789,11 @@ fn runExternalEditorUi(
     mode: SessionMode,
     options: Options,
 ) !void {
-    const editor_initial_text = try compilePromptForSubmit(allocator, input_buf.items(), attachments);
+    // `compilePrompt`, not `compilePromptForSubmit`: what comes back from the
+    // editor is fed through `materializePromptForInput`, which turns a file
+    // mention back into an attachment chip. Inlining the paste here would send
+    // the whole block through the editor and lose the chip on the way back.
+    const editor_initial_text = try repl_attachments_mod.compilePrompt(allocator, input_buf.items(), attachments);
     defer allocator.free(editor_initial_text);
 
     raw_mode.disable();
@@ -6775,11 +6844,25 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     var mode: SessionMode = .execution;
     // P3 (PRD #534): live permission mode for Shift+Tab cycling inside the
     // approval overlay. Seeded from the config's approval_mode only when it
-    // carries a reference mode name (acceptEdits/plan/bypassPermissions/dontAsk);
-    // legacy tiered-auto/manual/strict sessions keep the overlay inactive so
-    // their behavior is byte-for-byte unchanged.
+    // names a mode the permission engine actually resolves; legacy
+    // tiered-auto/manual/strict sessions keep the overlay inactive so their
+    // behavior is byte-for-byte unchanged.
+    //
+    // `isDecidableModeName`, not `isReferenceModeName`: the baseline `default`
+    // is the first stop of the documented cycle -- "Cycle through `default`
+    // (labeled Manual in the mode indicator), `acceptEdits`, and `plan`, then
+    // `bypassPermissions` and `auto` where available"
+    // (code.claude.com/docs/en/interactive-mode, Shift+Tab) -- but it is
+    // deliberately NOT a "reference mode name" (that predicate answers "did
+    // the caller name a reference mode *explicitly*?", which
+    // `resolveInitialPermissionMode` and `applyHeadlessManualDefault` both
+    // depend on excluding `default` from). Dispatching on the narrower
+    // predicate left `--permission-mode default` -- and, now that it is the
+    // built-in default, every flagless session -- in the `else` arm below,
+    // where Shift+Tab opened zcode's own planning session mode instead of
+    // cycling to acceptEdits.
     var permission_mode: permission_decision.Mode = permission_decision.modeFromString(original_status_approval_mode);
-    const permission_mode_active: bool = permission_decision.isReferenceModeName(original_status_approval_mode);
+    const permission_mode_active: bool = permissionModeCycleActive(original_status_approval_mode);
     var latest_plan_path: ?[]u8 = null;
     defer if (latest_plan_path) |path| allocator.free(path);
     var queued_prompt: ?[]u8 = null;
@@ -6824,6 +6907,12 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     var plan_approved_pending: bool = false;
     var interrupt_count: u8 = 0;
     var last_interrupt_ts: i64 = 0;
+    // Ctrl+D's confirmation state, kept apart from Ctrl+C's `interrupt_count`:
+    // the two keys have different documented rules (one press to confirm and
+    // exit vs. three presses to exit), so one counter cannot serve both.
+    // Milliseconds, because the documented window is 800ms and
+    // `clock.nowSeconds()` cannot see it.
+    var eof_pending_since_ms: ?i64 = null;
     var last_kill_background_tasks_ts: i64 = 0;
     // Start cursor at current file size so we only show notifications from this session
     var task_notification_cursor: usize = blk: {
@@ -8586,8 +8675,12 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         }
                         const compiled_prompt = try compilePromptForSubmit(allocator, input_buf.items(), &prompt_attachments);
                         defer allocator.free(compiled_prompt);
-                        var line_clean_buf: [16 * 1024]u8 = undefined;
-                        const line = sanitizePromptText(compiled_prompt, line_clean_buf[0..]);
+                        // The allocating sanitizer, not the fixed-buffer one:
+                        // this is the prompt that is about to be SENT, and the
+                        // 16 KiB buffer truncated a large pasted block with
+                        // nothing said about it.
+                        const line = try repl_spinner_mod.sanitizePromptTextAlloc(allocator, compiled_prompt);
+                        defer allocator.free(line);
                         // Exact-match removals (PRD #534 P9b): intercept removed
                         // commands here, BEFORE any inline handler below, so the
                         // removed_commands list is the true single source of
@@ -8711,9 +8804,54 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         }
                         break;
                     },
+                    .eof => {
+                        resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                        switch (eofActionFor(input_buf.items().len, eof_pending_since_ms, clock.nowMillis())) {
+                            .delete_forward => {
+                                eof_pending_since_ms = null;
+                                clearHint(&input_hint_len);
+                                prompt_surface_selection = null;
+                                if (input_cursor < input_buf.items().len) {
+                                    try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                                    // An attachment chip goes whole, the way
+                                    // Backspace removes one: half a
+                                    // `<@paste:1>` token is not a character.
+                                    const end = blk: {
+                                        if (repl_attachments_mod.tokenAt(input_buf.items(), input_cursor)) |token| {
+                                            if (token.start == input_cursor) break :blk token.end;
+                                        }
+                                        const rest = input_buf.items()[input_cursor..];
+                                        const width = std.unicode.utf8ByteSequenceLength(rest[0]) catch 1;
+                                        break :blk @min(input_cursor + width, input_buf.items().len);
+                                    };
+                                    try replaceInputRange(&input_buf, &input_cursor, input_cursor, end, "");
+                                    input_cursor = @min(input_cursor, input_buf.items().len);
+                                    prompt_history.resetBrowse(allocator);
+                                }
+                                continue;
+                            },
+                            .confirm => {
+                                eof_pending_since_ms = clock.nowMillis();
+                                setHint(&input_hint_buf, &input_hint_len, "Press Ctrl+D again to exit");
+                                continue;
+                            },
+                            .exit => {
+                                eof_pending_since_ms = null;
+                                clearHint(&input_hint_len);
+                                if (fullscreen_active) {
+                                    fullscreen_active = false;
+                                    raw_mode.disable();
+                                    try leaveAltScreen(writer);
+                                }
+                                try writer.writeAll("\nexiting\n");
+                                return;
+                            },
+                        }
+                    },
                     .interrupt => {
                         clearHint(&input_hint_len);
                         resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                        eof_pending_since_ms = null;
                         // If there's input text, first Ctrl+C clears it
                         if (input_buf.items().len > 0) {
                             input_buf.clearRetainingCapacity();
@@ -11125,4 +11263,69 @@ test "repl-slash-04: type-ahead during a !cmd run is kept, not dropped" {
     const first = try repl_input_mod.readOneByte(std.Io.File.stdin().handle);
     try testing.expectEqual(@as(u8, 0x1b), first);
     repl_input_mod.clearPushBack();
+}
+
+// ── bench-r14: Ctrl+D is its own key, and Shift+Tab cycles permission modes ──
+
+test "bench-r14: Ctrl+D exits on the second press at an empty prompt" {
+    // "`Ctrl+D` | Exit Claude Code session | The first press shows a
+    // confirmation hint and a second press within 800ms exits."
+    // (code.claude.com/docs/en/interactive-mode)
+    //
+    // The regression: Ctrl+D was mapped onto the same `.interrupt` event as
+    // Ctrl+C, so it inherited Ctrl+C's rule and an empty prompt needed THREE
+    // presses to leave -- an interactive session simply did not exit.
+    try testing.expectEqual(EofAction.confirm, eofActionFor(0, null, 1_000));
+    try testing.expectEqual(EofAction.exit, eofActionFor(0, 1_000, 1_600));
+
+    // Exactly at the window, and one millisecond past it.
+    try testing.expectEqual(EofAction.exit, eofActionFor(0, 1_000, 1_000 + eof_confirm_window_ms));
+    try testing.expectEqual(EofAction.confirm, eofActionFor(0, 1_000, 1_001 + eof_confirm_window_ms));
+
+    // A clock that went backwards must not be read as "within the window".
+    try testing.expectEqual(EofAction.confirm, eofActionFor(0, 1_000, 900));
+}
+
+test "bench-r14: Ctrl+D with text in the prompt deletes forward instead of exiting" {
+    // "When the prompt has text, `Ctrl+D` deletes the character after the
+    // cursor instead" -- so a typing user can never quit the session by
+    // accident, pending confirmation or not.
+    try testing.expectEqual(EofAction.delete_forward, eofActionFor(1, null, 1_000));
+    try testing.expectEqual(EofAction.delete_forward, eofActionFor(12, 1_000, 1_100));
+}
+
+test "bench-r14: Ctrl+C and Ctrl+D no longer share one event" {
+    // Ctrl+C's own documented rule ("the first press clears the prompt input
+    // and a second press exits") is unchanged, and the scenario that pins it
+    // -- ctrl-c-clears-the-input-then-a-second-exits -- must keep passing, so
+    // the two keys have to resolve to different events.
+    try testing.expectEqual(repl_input_mod.InputEvent.eof, repl_input_mod.fallbackEventForChordForTest("ctrl+d"));
+    try testing.expectEqual(repl_input_mod.InputEvent.interrupt, repl_input_mod.fallbackEventForChordForTest("ctrl+c"));
+}
+
+test "bench-r14: Shift+Tab cycles permission modes from the baseline default" {
+    const permission_mode_cycle = @import("../core/permission_mode_cycle.zig");
+
+    // `--permission-mode default`, and now also a flagless session, is inside
+    // the documented cycle: "Cycle through `default` (labeled Manual in the
+    // mode indicator), `acceptEdits`, and `plan`". It was not, because the
+    // gate used `isReferenceModeName`, which deliberately excludes `default`
+    // -- so Shift+Tab opened zcode's planning session mode instead.
+    try testing.expect(permissionModeCycleActive("default"));
+    try testing.expect(permissionModeCycleActive(@import("../core/config.zig").default_approval_mode));
+    try testing.expectEqual(
+        permission_decision.Mode.acceptEdits,
+        permission_mode_cycle.getNext(permission_decision.modeFromString("default"), false),
+    );
+
+    // Every reference spelling still activates it.
+    for ([_][]const u8{ "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto" }) |name| {
+        try testing.expect(permissionModeCycleActive(name));
+    }
+
+    // zcode's legacy modes keep the execution/planning session-mode toggle.
+    for ([_][]const u8{ "tiered-auto", "manual", "strict" }) |name| {
+        try testing.expect(!permissionModeCycleActive(name));
+    }
+    try testing.expectEqual(SessionMode.planning, togglePrimaryMode(.execution));
 }

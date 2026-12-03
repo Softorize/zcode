@@ -70,18 +70,18 @@ does not describe. The rest of the deny array in that file still applies.
 
 ## Approval modes
 
-`--approval-mode <mode>`, also spelled `--permission-mode`. Default
-`tiered-auto` interactively; a headless run (`--print`, `run`, `exec`) with no
-mode flag starts in the reference's Manual mode instead, which appears as
-`default` and denies any call no allow rule, hook or flag approved. Also
-settable as `approval_mode` in `config.toml`, and as
-`permissions.defaultMode` in `settings.json` — either of which wins over that
-headless default.
+`--approval-mode <mode>`, also spelled `--permission-mode`. Default `default`
+— read-only calls run and anything else asks, which in a headless run
+(`--print`, `run`, `exec`) means it is denied, because there is nobody to ask.
+Also settable as `approval_mode` in `config.toml`, and as
+`permissions.defaultMode` in `settings.json`. A session that names
+`tiered-auto` explicitly still gets it interactively, but a headless run
+narrows it to `default` for the same reason.
 
 | Mode | Behaviour |
 | --- | --- |
-| `tiered-auto` | Low/medium-risk calls run; high-risk calls prompt. The interactive default. |
-| `default` | Read-only calls run; anything else prompts, and is denied where there is nobody to prompt. The headless default. |
+| `default` | Read-only calls run; anything else prompts, and is denied where there is nobody to prompt. The default. |
+| `tiered-auto` | zcode's own wider mode: low/medium-risk calls run unasked; high-risk calls prompt. Opt in by name. |
 | `manual` | Prompt for anything that is not explicitly allowed. |
 | `strict` | Never prompt. A call that would need approval is blocked. |
 | `acceptEdits` | Accept file edits without prompting. |
@@ -99,6 +99,24 @@ makes a denied or blocked action a non-zero exit, which is what CI wants.
 
 For a fleet, set `approval_mode = "strict"` in the managed layer and
 managed-lock it; see [enterprise readiness](../enterprise/READINESS.md).
+
+### What subagents and background work run under
+
+zcode runs some work in a child session of its own: a `Task` subagent, a
+forked skill, a background agent, and the three maintenance forks (memory
+consolidation, auto-memory extraction, session notes). None of them has a
+terminal of its own, so "who answers the prompt?" has a different answer in
+each case.
+
+| Child | Approval |
+| --- | --- |
+| `Task` subagent, forked skill | Asks **you**, through the parent session's prompt. The parent is waiting on the child, so the question arrives in the same terminal as any other one. In a headless run there is nobody to ask and the call is denied, exactly as it would be in the parent. |
+| Background agent (`Task` with `run_in_background`) | Unattended: it runs on its own thread and cannot interrupt you for an answer, so anything the mode would prompt for is denied. Give background work a posture that does not ask (`acceptEdits`, a `permissions.allow` rule, `bypassPermissions`) if it needs to write. |
+| Memory consolidation, auto-memory extraction, session notes | Unattended, and fenced to the memory directory or the one notes file by their own allowlist. Under the baseline `default`/`auto` posture they run as `acceptEdits`, so the file they exist to update is written without a prompt at the end of a turn. Any mode you name yourself still governs them — `plan` keeps blocking the write, `strict`/`manual` keep refusing it. |
+
+In every case the bypass-immune floors apply unchanged: the path-safety guard,
+`deny` rules, blocked-tier calls and the sandbox are not something a child can
+be handed its way past.
 
 ## Sandbox profiles
 
