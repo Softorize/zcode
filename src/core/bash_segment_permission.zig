@@ -33,6 +33,7 @@ const Allocator = std.mem.Allocator;
 const permission_rules = @import("permission_rules.zig");
 const bash_ast = @import("bash_ast.zig");
 const bash_file_access = @import("bash_file_access.zig");
+const bash_read_only = @import("bash_read_only.zig");
 const command_prefix = @import("command_prefix.zig");
 
 /// The aggregated behavior class for a compound/piped command.
@@ -372,6 +373,24 @@ pub fn evaluate(
                     try appendSuggestion(allocator, &suggestions, for_suggestion);
                 },
             }
+        } else if (bash_read_only.isReadOnly(trimmed)) {
+            // No rule, but the segment is in the built-in read-only set.
+            // Documented (permissions, "Compound commands"): "Every
+            // subcommand must be allowed for a compound command to run
+            // without a prompt, for example because the subcommand matches
+            // an allow rule or is a read-only command", and (permissions,
+            // "Read-only commands"): "a compound command like
+            // `cd packages/api && ls` runs without a prompt when each part
+            // qualifies on its own."
+            //
+            // Below the rule branch, not above it, so `ask: ["Bash(ls)"]`
+            // still prompts for `ls` -- the docs' escape hatch for this very
+            // set. `isReadOnly` sees the segment WHOLE, redirects included,
+            // and refuses one, so `ls > out.txt` keeps asking -- and
+            // `bash_ast.analyze` has already split a top-level pipe into its
+            // own segment, so each stage of a pipeline is judged here on its
+            // own, rules first.
+            continue;
         } else {
             // No matching rule: treat as "needs approval" (ask) and
             // suggest a reusable prefix. The single-command path already
@@ -686,6 +705,62 @@ test "evaluate: no matching rules -> ask with suggestions, not allow" {
     // both segments resolve to the `make` prefix; deduped to one.
     try testing.expectEqual(@as(usize, 1), v.suggestions.len);
     try testing.expectEqualStrings("make", v.suggestions[0]);
+}
+
+test "bench-r11: a compound of built-in read-only segments needs no rule" {
+    var store = try buildStore(testing.allocator, &.{});
+    defer store.deinit();
+
+    // Documented (permissions, "Compound commands"): "Every subcommand must
+    // be allowed for a compound command to run without a prompt, for example
+    // because the subcommand matches an allow rule or is a read-only
+    // command", and (permissions, "Read-only commands"): "a compound command
+    // like `cd packages/api && ls` runs without a prompt when each part
+    // qualifies on its own."
+    var ok = try evaluate(testing.allocator, &store, "/repo", "Bash", "cd packages/api && ls");
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqual(Decision.allow, ok.decision);
+
+    // A pipeline too: `bash_ast.analyze` splits a top-level `|` into its own
+    // segment, so each stage is judged -- rules first -- on its own.
+    var piped = try evaluate(testing.allocator, &store, "/repo", "Bash", "cat seed.txt | wc -l");
+    defer piped.deinit(testing.allocator);
+    try testing.expectEqual(Decision.allow, piped.decision);
+
+    // One stage of a pipeline outside the set is enough to ask.
+    var piped_mixed = try evaluate(testing.allocator, &store, "/repo", "Bash", "cat seed.txt | tee copy.txt");
+    defer piped_mixed.deinit(testing.allocator);
+    try testing.expectEqual(Decision.ask, piped_mixed.decision);
+
+    // One segment outside the set is enough to ask.
+    var mixed = try evaluate(testing.allocator, &store, "/repo", "Bash", "ls && mkdir out");
+    defer mixed.deinit(testing.allocator);
+    try testing.expectEqual(Decision.ask, mixed.decision);
+
+    // The segment is judged whole, redirect included.
+    var redirected = try evaluate(testing.allocator, &store, "/repo", "Bash", "cd src && ls > out.txt");
+    defer redirected.deinit(testing.allocator);
+    try testing.expectEqual(Decision.ask, redirected.decision);
+}
+
+test "bench-r11: an ask rule still prompts for a built-in read-only segment" {
+    // The docs' escape hatch: "to require a prompt for one of these
+    // commands, add an `ask` or `deny` rule for it."
+    var asking = try buildStore(testing.allocator, &.{
+        .{ .action = .ask, .tool = "Bash", .args = "ls" },
+    });
+    defer asking.deinit();
+    var v = try evaluate(testing.allocator, &asking, "/repo", "Bash", "cd src && ls");
+    defer v.deinit(testing.allocator);
+    try testing.expectEqual(Decision.ask, v.decision);
+
+    var denying = try buildStore(testing.allocator, &.{
+        .{ .action = .deny, .tool = "Bash", .args = "ls" },
+    });
+    defer denying.deinit();
+    var d = try evaluate(testing.allocator, &denying, "/repo", "Bash", "cd src && ls");
+    defer d.deinit(testing.allocator);
+    try testing.expectEqual(Decision.deny, d.decision);
 }
 
 test "stripOutputRedirections drops redirect target, keeps command" {
