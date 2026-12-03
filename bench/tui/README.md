@@ -1,0 +1,350 @@
+# zcode interactive parity benchmark
+
+The scripted tier (`bench/`) answers "does zcode implement the documented
+protocol?" and the live tier (`bench/live/`) answers "can zcode finish a piece
+of work?". Neither can answer **"does zcode behave like a terminal
+application?"** — both drive the CLIs headlessly, and `bench/README.md`'s
+"Known limitations" said so outright: *"No interactive coverage. The TUI, the
+REPL, slash commands typed at a prompt and interactive permission prompts are
+out of scope."*
+
+This tier is that coverage. Both CLIs are driven through a **real
+pseudo-terminal** against the same scripted local mock of the public Anthropic
+Messages API, with the same isolation discipline: a throwaway `HOME`, a
+throwaway config dir, an env built from scratch, a dummy credential and a
+loopback base URL. No real model, no network, no API spend, no access to the
+user's real `~/.claude`, `~/.zcode` or login.
+
+```
+bench/tui/
+  run.sh                  entry point (bash 3.2 compatible)
+  runner.py               orchestration, sandboxing, step driving, scoring
+  ptysession.py           the pty driver: keyboard, resize, signals, teardown
+  vt.py                   a VT100/xterm screen model (no dependencies)
+  clis.py                 how to start each CLI's TUI and how to answer it
+  spec.py                 scenario loading, validation, placeholders
+  checks.py               the assertion vocabulary
+  scenarios/<id>.json     one file per scenario
+  reference_status.json   committed: which scenarios the reference passes
+  baseline.json           committed: which scenarios zcode passes (the ratchet)
+  results/                gitignored: per-run reports
+```
+
+Python 3 standard library only — `pty`, `os`, `select`, `termios`, `struct`,
+`fcntl`, `signal`. No pip dependencies, ever. The mock
+(`bench/mockapi.py`) and the per-CLI config layout and isolation env
+(`bench/adapters/`) are reused from the scripted tier rather than reinvented.
+
+---
+
+## How to run
+
+```sh
+bench/tui/run.sh --list                      # what scenarios exist
+bench/tui/run.sh --cli zcode                 # the thing under test
+bench/tui/run.sh --cli reference             # calibrate the scenarios
+bench/tui/run.sh --cli both
+bench/tui/run.sh --cli zcode --id ctrl-d-on-empty-input-exits --keep
+bench/tui/run.sh --check-baseline            # the ratchet (CI runs this)
+bench/tui/run.sh --cli zcode --json /tmp/r.json
+bench/tui/run.sh --cli zcode --repeat 3      # flake hunting
+```
+
+| flag | meaning |
+| --- | --- |
+| `--cli zcode\|reference\|both` | which CLI to drive (default `zcode`) |
+| `--id ID` | only scenario `ID` (repeatable) |
+| `--jobs N` | run N scenarios at once (default **1**) |
+| `--json FILE` | also write the whole report to `FILE` |
+| `--list` | print the scenario table and exit |
+| `--keep` | keep each scenario's temp dir for debugging |
+| `--verbose` | include a screen tail for passing runs too |
+| `--repeat N` | run the selection N times |
+| `--check-baseline` | run zcode; exit non-zero if a `baseline.json` id now fails |
+| `--write-baseline` | rewrite `baseline.json` from this zcode run |
+| `--write-reference-status` | rewrite `reference_status.json` from a reference run |
+
+Binary overrides: `BENCH_ZCODE_BIN`, `BENCH_REFERENCE_BIN`, `BENCH_PYTHON` —
+the same variables the scripted tier uses, resolved by the same code.
+
+`--jobs` defaults to **1**, unlike the scripted tier's 4. A pty is a scarcer
+resource than a pipe, and this tier waits on wall-clock conditions ("the output
+went quiet", "the screen now shows X"), so contention shows up as flake rather
+than as slowness. 2 or 3 works on a developer machine; keep it small.
+
+Exit status: `0` when everything asked for passed, `1` on a failure or a
+baseline regression, `2` on a malformed scenario or a bad invocation.
+
+---
+
+## Why a screen model
+
+A TUI does not *print* its state, it *paints* it. The same final screen can be
+produced by a thousand different byte streams — absolute cursor moves, erases,
+a redraw of one line, a full repaint after a resize. Asserting on the raw bytes
+would be asserting on a CLI's layout and its repaint strategy, which is exactly
+what this tier must not do.
+
+So every byte the child writes is fed through `vt.py`, a small VT100/xterm
+emulator, and the assertions run against **the text a user would see**. SGR
+(colour, bold) is parsed and thrown away: this tier never asserts on styling.
+
+Two text surfaces are available:
+
+- **`screen`** — the rendered grid as it is right now.
+- **`output`** — every distinct line the terminal has *ever* rendered.
+
+The second one matters more than it looks. A TUI paints an overlay — a help
+page, a cost report, a permission dialog — and then paints over it, so the
+final grid plus the scrollback is not "what the user saw", only "what they were
+still looking at when the scenario ended". `output_contains` therefore means
+*appeared at some point*, and `output_not_contains` means *never appeared at
+all*, which is the stronger of the two and the one that catches a leak.
+
+`no_unknown_escapes` is a guard on the harness rather than on the CLI: an
+escape sequence `vt.py` cannot parse is a sequence whose effect on the screen is
+missing from the model, which would quietly weaken every text assertion in the
+scenario.
+
+---
+
+## The readiness barrier
+
+"Startup reaches an input prompt" cannot be checked by looking for a prompt
+glyph or a placeholder string — those are each CLI's own wording, and
+`bench/README.md`'s provenance rule forbids asserting on them.
+
+The `ready` step checks it behaviourally instead:
+
+1. wait until the pty's line discipline has **echo off**, which is the CLI
+   taking the terminal for itself;
+2. wait for the output to go quiet;
+3. type a token the harness itself planted (`rdy7f3a`) and wait for it to
+   appear on the screen — the CLI is echoing it, because the kernel is not;
+4. delete it again with as many backspaces, and check it is gone.
+
+Step 1 is not optional decoration. Until the CLI clears `ECHO`, the *kernel*
+echoes anything typed, so the probe token would appear whether or not the CLI
+was reading the keyboard — and the first version of this barrier passed against
+a CLI still painting its splash screen for exactly that reason.
+
+A CLI is entitled to answer a very narrow terminal by staying in canonical
+mode, which is a design choice and not the documented behaviour under test, so
+`narrow-terminal-still-renders-the-reply` deliberately uses no readiness
+barrier and relies on its request and reply assertions instead.
+
+---
+
+## Teardown
+
+Every scenario carries a hard wall-clock deadline, and when it expires a
+watchdog **SIGKILLs the process group**, not the leader. A TUI spawns shells,
+hooks and MCP servers; one of those holding the pty open would block the next
+read forever and leak into the next scenario. `PtySession.close` does the same
+thing on the normal path: SIGTERM the group, drain, SIGKILL the group, drain,
+reap, and only then read the terminal state the child left behind.
+
+Whether a CLI exited **on its own** is recorded *before* teardown, and it has
+to be: a process that handles SIGTERM and returns 143 looks, to `waitpid`,
+exactly like one that chose to exit with 143. Both CLIs do exactly that, which
+is why the first version of this runner reported every scenario as "exited".
+
+---
+
+## Ground rules
+
+Everything in `bench/README.md`'s "Ground rules" applies here unchanged —
+black box, public-docs provenance, nothing proprietary ever stored, complete
+env isolation, a per-scenario temp dir. Two things are worth restating because
+an interactive tier makes them easier to get wrong.
+
+**Assertions are never on wording or layout.** A string an assertion names must
+be one of: a token the scenario itself planted (in the prompt, a fixture, a mock
+turn's text, a usage number), a path the scenario chose, or a word from the
+public documentation's own vocabulary for a *mode* or a *command the user
+typed*. Never a sentence either CLI wrote. Where no such string exists — `/help`
+is the clearest case, since the two CLIs paginate help completely differently —
+the scenario asserts the *structural* outcome (it was answered locally, it can
+be dismissed, the session survives) and says in its `notes` that it is not
+asserting on the content.
+
+**Keystrokes that differ per CLI live in the adapter, not the scenario.** A
+scenario says `permission_allow`; `clis.py` spells it. That is the same
+arrangement as flag spelling in the scripted tier, and the *oracle* stays
+CLI-neutral: the file on disk, the request the mock received, the exit code.
+
+### First-run gates
+
+Each CLI puts something in front of its prompt on a fresh config, and
+`clis.py` pre-answers each one through that CLI's own documented mechanism:
+
+- **zcode** gates an interactive session on its workspace-trust store, so the
+  harness runs `zcode trust allow <dir>` once before the session starts.
+- **the reference** asks three questions: a theme and a per-directory trust
+  dialog, both pre-answered in its config, and a custom-API-key confirmation,
+  which is avoided by giving the run only `ANTHROPIC_AUTH_TOKEN` and no
+  `ANTHROPIC_API_KEY` — the documented auth precedence, not a trick.
+
+### Auto-memory is off by default
+
+`clis.SHARED_USER_SETTINGS` sets `autoMemoryEnabled: false` for both CLIs
+unless a scenario declares its own `user_settings`. Memory extraction is a
+model request of its own carrying a full tool set, so with it on a scenario
+cannot tell "the turn asked the model once" from "the turn asked once and then
+wrote a memory", and a two-turn script has its second turn eaten by the memory
+call. `one-prompt-makes-one-model-request-by-default` is the one scenario that
+declares `"user_settings": {}` — it asks for the CLI's real defaults, because
+what a fresh install costs per turn is itself the thing under test.
+
+---
+
+## Scenario format
+
+One JSON file per scenario in `scenarios/`; the `id` must equal the file name.
+See the `spec.py` module docstring for the full field list.
+
+```json
+{
+  "id": "ctrl-d-on-empty-input-exits",
+  "title": "...",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "free text for the next human",
+  "timeout_sec": 150,
+  "term": {"cols": 100, "rows": 30, "type": "xterm-256color"},
+  "setup": {"git_init": true, "files": {"seed.txt": "hi\n"}},
+  "cli": {"permission_mode": null, "args": [], "env": {}},
+  "mock": {"turns": [...]},
+  "steps": [{"op": "ready"}, {"op": "key", "name": "ctrl-d"}],
+  "assertions": [{"type": "process_exited"}, {"type": "terminal_restored"}]
+}
+```
+
+`setup` takes everything the scripted tier's does (`git_init`, `files`,
+`settings`, `user_settings`, `instructions`, `hooks`, `mcp_servers`,
+`zcode_config`) plus three of its own:
+
+| field | effect |
+| --- | --- |
+| `stdin` | fd 0 is a **pipe** carrying this text while fd 1/2 stay on the pty |
+| `prior_session_prompt` | hold one complete earlier interactive session (prompt, then `/exit`) before the session under test starts — what `--continue` resumes |
+| `prior_prompt` | run one headless `--print` turn before the session starts |
+
+Placeholders (`{WORKDIR}`, `{HOME}`, `{BASE_URL}`, `{CONFIG_DIR}`, …) are the
+same set the scripted tier expands, in the same places.
+
+### Steps
+
+| op | what it does |
+| --- | --- |
+| `ready` | the readiness barrier above (`"raw": false` skips the raw-mode wait) |
+| `type` / `submit` | type text; `submit` presses Enter after it |
+| `key` / `keys` | one or several named keys (see `ptysession.KEYS`) |
+| `paste` | one bracketed-paste block — how a terminal really delivers a paste |
+| `expect` | wait until the rendered text shows a string; **fails** if it never does |
+| `expect_absent` / `expect_gone` | assert a string is not there now / wait for it to go |
+| `quiet` / `sleep` | wait for the output to stop / wait unconditionally |
+| `resize` | `TIOCSWINSZ` on the pty plus `SIGWINCH` to the group |
+| `signal` | send a named signal to the process group |
+| `permission_allow` / `permission_deny` | the adapter's answer to a permission prompt |
+| `await_exit` | wait for the process to exit; **fails** if it does not |
+| `snapshot` | label the screen in the step log, for failure reports |
+
+A failing `expect` or `await_exit` is a scenario *failure*, with the expected
+string and the screen tail in the report — not a harness error.
+
+### Assertions
+
+Process: `exit_code`, `process_exited`, `process_running`.
+Text: `screen_contains`, `screen_not_contains`, `output_contains`,
+`output_not_contains`.
+Files: `file_exists`, `file_not_exists`, `file_contains`, `file_not_contains`,
+`file_unchanged`.
+Requests: `request_count`, `request_marker`, `request_no_marker`,
+`request_model`, `request_tools_include`, `request_tools_exclude`.
+Terminal: `no_raw_escapes`, `no_color_escapes`, `terminal_restored`,
+`alt_screen_left`, `cursor_visible`, `max_line_width`, `no_unknown_escapes`.
+
+Every assertion takes an optional `because`, which is appended to its name in
+the failure report. See `checks.py` for the argument lists.
+
+`terminal_restored` is the interesting one: it reads the pty's own line
+discipline **after the child is gone**, which is what the user's next shell
+prompt would read — echo back on, canonical mode back on, signal generation
+back on — and combines that with the screen model's view of whether the CLI
+left the alternate screen, made the cursor visible again and disarmed
+bracketed paste. "The terminal is usable again" is an outcome, not a layout.
+
+`no_color_escapes` counts only the SGR parameters that select a **colour**.
+Cursor movement is not colour, and neither are bold, dim, underline or reverse
+video — the NO_COLOR convention is about colour, and a CLI that marks a
+selection with reverse video on a dumb terminal is honouring it.
+
+---
+
+## Adding a scenario
+
+1. `bench/tui/run.sh --cli reference --id <id>` — **it must pass.** If the
+   reference fails, the scenario or the mock script is wrong. Fix *that*, never
+   the expectation.
+2. `bench/tui/run.sh --cli zcode --id <id>` — record whatever happens. A zcode
+   failure is a product finding; leave it failing.
+3. `bench/tui/run.sh --cli reference --write-reference-status`.
+4. If zcode passes, `--write-baseline` so it cannot regress.
+
+---
+
+## Scoring
+
+**PARITY SCORE = zcode passes / scenarios the reference passes.** A scenario
+the reference fails is excluded from the denominator, because such a scenario is
+evidence that the *scenario* is wrong, not that zcode is.
+
+**Current: 19 / 25 = 76%** (zcode 0.12.88, reference `claude` 2.1.333). The
+reference passes all 25. The six zcode failures, all left failing on purpose:
+
+| scenario | observed on zcode | the reference |
+| --- | --- | --- |
+| `default-mode-asks-before-a-write` | with no `--permission-mode`, a `Write` runs unasked: the file appears and the tool result goes back | asks, and the turn parks |
+| `large-bracketed-paste-arrives-as-one-prompt` | the block is spooled to `$TMPDIR/zcode-pasted-text/paste-*.txt` and the prompt becomes a bare `@<abs path>` that is never expanded, so **none** of the pasted text reaches the model | sends the whole block |
+| `esc-interrupts-a-streaming-reply` | Esc does nothing; the turn runs to completion and the reply's tail is rendered | aborts the stream |
+| `shift-tab-switches-to-accept-edits` | the first Shift-Tab lands in **plan** mode, so the edit is refused | lands in accept-edits |
+| `ctrl-d-on-empty-input-exits` | two presses do nothing; it takes three | two |
+| `one-prompt-makes-one-model-request-by-default` | auto-memory is on by default, so a turn costs **two** full tool-set requests | one |
+
+One more divergence has no scenario, because the public docs state no minimum
+terminal size and "which rendering mode a CLI picks" is a design choice rather
+than a documented outcome: below 60x20 zcode prints
+`fullscreen UI needs at least 60x20. Falling back to inline mode.` and serves
+the session from the line discipline, where the reference runs its full
+interactive UI at 40x20.
+
+### The ratchet
+
+`baseline.json` lists the ids zcode passes today; `--check-baseline` fails if
+any of them now fails. CI runs it **non-blocking** (the `parity-bench-tui` job
+in `.github/workflows/ci.yml`), for two reasons: the tier is new, and it is
+timing-sensitive in a way the scripted tier is not. Three consecutive local
+runs on x86_64 macOS were identical (19/25, baseline holds), which is the bar
+the job was added against; the Linux leg has not been measured locally and
+only CI on a PR can measure it.
+
+---
+
+## Known limitations
+
+- **The reference leg is macOS/local only**, like the scripted tier's.
+  `reference_status.json` is refreshed by hand on a machine that has `claude`
+  installed, which is why it records the version it was taken with.
+- **No mouse, no image paste, no OSC 52 clipboard.** The pty driver can send
+  mouse reports and the screen model parses the mode switches, but nothing
+  asserts on them yet.
+- **Reflow on resize is not modelled faithfully.** A real terminal's reflow is
+  implementation-defined; `vt.Screen.resize` keeps the top-left corner and
+  lets the CLI's own repaint fill the new grid. Scenarios therefore assert
+  that a resize is *survivable*, never what it looks like afterwards.
+- **`/help` content is not asserted.** See "Ground rules" above.
+- **Timing, not events.** Several scenarios wait a fixed number of seconds
+  because the thing they are waiting for has no observable event — "the turn
+  is parked on a question" looks, from outside, exactly like "the turn is
+  slow". The waits are generous (the interrupt scenario's margin is about two
+  seconds against a 1500 ms-per-event stream) but they are waits.

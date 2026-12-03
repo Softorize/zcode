@@ -1,0 +1,82 @@
+{
+  "_comment": "Which interactive scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no screen text, nothing model-facing.",
+  "reference_version": "2.1.333",
+  "scenarios": {
+    "at-file-mention-attaches-the-file-contents": {
+      "status": "pass"
+    },
+    "backslash-enter-continues-on-a-second-line": {
+      "status": "pass"
+    },
+    "bang-prefix-runs-a-bash-command": {
+      "status": "pass"
+    },
+    "continue-resumes-the-previous-session": {
+      "status": "pass"
+    },
+    "ctrl-c-clears-the-input-then-a-second-exits": {
+      "status": "pass"
+    },
+    "ctrl-d-on-empty-input-exits": {
+      "status": "pass"
+    },
+    "default-mode-asks-before-a-write": {
+      "status": "pass"
+    },
+    "esc-interrupts-a-streaming-reply": {
+      "status": "pass"
+    },
+    "large-bracketed-paste-arrives-as-one-prompt": {
+      "status": "pass"
+    },
+    "narrow-terminal-still-renders-the-reply": {
+      "status": "pass"
+    },
+    "no-color-dumb-terminal-emits-no-styling": {
+      "status": "pass"
+    },
+    "one-prompt-makes-one-model-request-by-default": {
+      "status": "pass"
+    },
+    "permission-prompt-allow-writes-the-file": {
+      "status": "pass"
+    },
+    "permission-prompt-deny-leaves-no-file": {
+      "status": "pass"
+    },
+    "piped-stdin-with-a-tty-stdout-answers-once": {
+      "status": "pass"
+    },
+    "plan-mode-does-not-write": {
+      "status": "pass"
+    },
+    "prompt-enter-sends-one-request-and-renders-the-reply": {
+      "status": "pass"
+    },
+    "shift-tab-switches-to-accept-edits": {
+      "status": "pass"
+    },
+    "slash-clear-drops-the-previous-turn": {
+      "status": "pass"
+    },
+    "slash-commands-are-answered-locally-known-and-unknown": {
+      "status": "pass"
+    },
+    "slash-cost-reports-usage-without-a-model-request": {
+      "status": "pass"
+    },
+    "slash-exit-ends-the-session-and-restores-the-terminal": {
+      "status": "pass"
+    },
+    "slash-model-switches-the-model-on-the-wire": {
+      "status": "pass"
+    },
+    "startup-prompt-survives-a-resize": {
+      "status": "pass"
+    },
+    "up-arrow-recalls-the-previous-prompt": {
+      "status": "pass"
+    }
+  },
+  "updated_at": "2026-12-03"
+}

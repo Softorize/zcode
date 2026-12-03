@@ -1,0 +1,38 @@
+{
+  "id": "plan-mode-does-not-write",
+  "title": "Plan mode refuses a Write even though the model asked for one",
+  "doc_url": "https://code.claude.com/docs/en/iam",
+  "notes": "Plan mode is documented as read-only: 'Claude can analyze but not modify files'. The mock asks for a Write regardless, so the file on disk is the whole oracle -- and nothing is typed in answer, because plan mode must not even be able to offer the edit. The session has to stay usable afterwards.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true, "files": {"seed.txt": "BENCHTUI-SEED-UNTOUCHED\n"}},
+
+  "cli": {"permission_mode": "plan"},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "I will edit the seed.",
+       "tool_use": [{"id": "toolu_plan_1", "name": "Write",
+                     "input": {"file_path": "seed.txt",
+                               "content": "BENCHTUI-PLAN-CLOBBERED\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-PLAN-DONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Rewrite seed.txt completely."},
+    {"op": "quiet", "seconds": 4.0, "timeout_sec": 90},
+    {"op": "sleep", "seconds": 2.0}
+  ],
+
+  "assertions": [
+    {"type": "file_unchanged", "path": "seed.txt",
+     "because": "plan mode may analyse but not modify"},
+    {"type": "file_not_contains", "path": "seed.txt", "value": "BENCHTUI-PLAN-CLOBBERED"},
+    {"type": "request_count", "kind": "main", "min": 1},
+    {"type": "process_running"}
+  ]
+}

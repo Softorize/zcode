@@ -1,0 +1,34 @@
+{
+  "id": "ctrl-c-clears-the-input-then-a-second-exits",
+  "title": "Ctrl-C clears a typed prompt; pressing it again at an empty prompt exits",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Ctrl-C arrives as the byte 0x03, not as SIGINT: both CLIs clear ISIG when they take the terminal, so the keystroke is theirs to interpret. The first press must throw the typed text away without sending it -- the request count is the oracle for 'without sending it' -- and the next presses at an empty prompt must end the session and hand the terminal back.",
+
+  "timeout_sec": 180,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUI-DISCARDED-33"},
+    {"op": "expect", "value": "BENCHTUI-DISCARDED-33", "timeout_sec": 30, "where": "screen"},
+    {"op": "key", "name": "ctrl-c"},
+    {"op": "expect_gone", "value": "BENCHTUI-DISCARDED-33", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 0.6, "timeout_sec": 20},
+    {"op": "key", "name": "ctrl-c"},
+    {"op": "sleep", "seconds": 0.4},
+    {"op": "key", "name": "ctrl-c"},
+    {"op": "await_exit", "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "process_exited",
+     "because": "a second Ctrl-C at an empty prompt ends the session"},
+    {"type": "request_count", "kind": "main", "equals": 0,
+     "because": "the cancelled input must never reach the model"},
+    {"type": "request_no_marker", "value": "BENCHTUI-DISCARDED-33", "kind": "any"},
+    {"type": "terminal_restored"}
+  ]
+}

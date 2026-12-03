@@ -27,7 +27,7 @@ bench/
 
 Python 3 standard library only. No pip dependencies, ever.
 
-### The other tier
+### The other tiers
 
 This benchmark answers "does zcode implement the documented protocol?" It
 cannot answer "can zcode actually finish a piece of work?" — a CLI can be
@@ -37,6 +37,27 @@ That question belongs to **`bench/live/`**: the same two CLIs, driven against a
 *real* model through real coding tasks, each scored by a hidden check script
 against the artifact left on disk. It needs an inference endpoint, it is not
 deterministic, and it is **not in CI**. See `bench/live/README.md`.
+
+Nor can it answer **"does zcode behave like a terminal application?"** — it
+drives both CLIs headlessly, which is what "No interactive coverage" under
+Known limitations below has always meant.
+
+That question belongs to **`bench/tui/`**: the same two CLIs and the same
+`mockapi.py`, the same throwaway `HOME`/config dir and `env -i` isolation
+(it reuses `bench/adapters/` for both), but driven through a **real
+pseudo-terminal** with a VT100 screen model, so the assertions run against the
+text a user would see rather than against the bytes a repaint happened to emit.
+It covers startup and SIGWINCH, multi-line input, Ctrl-C / Ctrl-D / Esc,
+history recall, slash commands, interactive permission prompts and mode
+switching, `@file` mentions, `!` shell mode, bracketed paste, `--continue`, a
+40-column terminal, `NO_COLOR` with `TERM=dumb`, piped stdin against a TTY
+stdout, and whether the terminal is handed back usable on exit. Python 3 stdlib
+only (`pty`, `termios`, `select`, `struct`), deterministic against the same
+scripted mock, with its own `reference_status.json` and `baseline.json` ratchet
+and its own **non-blocking** CI job. 25 scenarios; the reference passes all 25
+and zcode passes 19. See `bench/tui/README.md` for the six gaps and for why a
+screen model, a behavioural readiness barrier and a process-group kill are all
+load-bearing.
 
 ---
 
@@ -779,9 +800,10 @@ scenario can name a tool directly.
 
 ## Known limitations
 
-- **No interactive coverage.** Headless (`--print` / `-p`) only. The TUI, the
-  REPL, slash commands typed at a prompt and interactive permission prompts are
-  out of scope.
+- **No interactive coverage *in this tier*.** Headless (`--print` / `-p`) only.
+  The TUI, the REPL, slash commands typed at a prompt and interactive
+  permission prompts belong to `bench/tui/`, which drives both CLIs through a
+  real pseudo-terminal; see "The other tiers" above.
 - **The main-loop predicate is a heuristic.** It routes on the presence of a tool
   set. A CLI that advertised tools on a title-generation call would desynchronise
   a script; `mock.main_loop.require_tools` is the per-scenario escape hatch, and

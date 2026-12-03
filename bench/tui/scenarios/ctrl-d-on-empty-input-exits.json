@@ -1,0 +1,28 @@
+{
+  "id": "ctrl-d-on-empty-input-exits",
+  "title": "Ctrl-D at an empty prompt exits the session and hands the terminal back",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The docs list Ctrl-D as 'exit the session'; the reference asks for one confirming press first, so the scenario presses it twice, which is the smallest sequence a CLI implementing either reading must honour. The terminal check is read off the pty itself after the child is gone, which is what the user's next shell prompt would read: echo and canonical mode back on, off the alternate screen, cursor visible, bracketed paste disarmed.",
+
+  "timeout_sec": 150,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "key", "name": "ctrl-d"},
+    {"op": "sleep", "seconds": 0.6},
+    {"op": "key", "name": "ctrl-d"},
+    {"op": "await_exit", "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "process_exited"},
+    {"type": "exit_code", "equals": 0,
+     "because": "leaving on purpose is not a failure"},
+    {"type": "request_count", "kind": "main", "equals": 0},
+    {"type": "terminal_restored"}
+  ]
+}

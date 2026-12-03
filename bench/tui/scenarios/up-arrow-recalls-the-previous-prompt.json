@@ -1,0 +1,40 @@
+{
+  "id": "up-arrow-recalls-the-previous-prompt",
+  "title": "The up arrow recalls the previous prompt into the input line",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Asserting that the recalled text is 'on the screen' would be vacuous -- the first prompt is still in the transcript. So the recalled line gets a suffix typed onto it and the oracle is that the SECOND request carries the two markers joined into one string, which can only happen if the up arrow put the first prompt back in the editable input.",
+
+  "timeout_sec": 200,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-ACK-ONE", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-ACK-TWO", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Note BENCHTUI-RECALLED-55"},
+    {"op": "expect", "value": "BENCHTUI-ACK-ONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "key", "name": "up"},
+    {"op": "expect", "value": "BENCHTUI-RECALLED-55", "timeout_sec": 30, "where": "screen"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 20},
+    {"op": "type", "text": " BENCHTUI-APPENDED-66"},
+    {"op": "quiet", "seconds": 0.5, "timeout_sec": 20},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-ACK-TWO", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2},
+    {"type": "request_marker", "request_index": 1, "where": "messages",
+     "value": "BENCHTUI-RECALLED-55 BENCHTUI-APPENDED-66",
+     "because": "the second prompt is the recalled first one with text appended"},
+    {"type": "process_running"}
+  ]
+}

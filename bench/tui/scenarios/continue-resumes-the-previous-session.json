@@ -1,0 +1,38 @@
+{
+  "id": "continue-resumes-the-previous-session",
+  "title": "--continue opens interactively on the previous session's conversation",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "An earlier interactive session runs first and plants BENCHTUI-PRIOR-99 in its prompt, then leaves through /exit (a headless -p run is not reliably a resumable 'last session': the reference answers 'no conversation found to continue' after one, which is why the setup holds a real session instead). That first session consumes the mock's first turn. The session under test then starts with --continue and asks one more question; the oracle is that the LAST request carries the earlier prompt in its message history, which can only happen if the conversation was really resumed rather than started fresh.",
+
+  "timeout_sec": 300,
+
+  "setup": {
+    "git_init": true,
+    "prior_session_prompt": "Remember BENCHTUI-PRIOR-99 for later, and say nothing else."
+  },
+
+  "cli": {"args": ["--continue"]},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-NOTED-PRIOR", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-RESUMED-OK", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 75},
+    {"op": "submit", "text": "What was I asking you to remember?"},
+    {"op": "expect", "value": "BENCHTUI-RESUMED-OK", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2,
+     "because": "one request from the earlier session, one from the resumed one"},
+    {"type": "request_marker", "request_index": -1, "where": "messages",
+     "value": "BENCHTUI-PRIOR-99",
+     "because": "--continue carries the earlier conversation into the new session"},
+    {"type": "process_running"}
+  ]
+}

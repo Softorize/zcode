@@ -1,0 +1,41 @@
+{
+  "id": "at-file-mention-attaches-the-file-contents",
+  "title": "An @file mention puts the file's contents into the request",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The marker lives inside the mentioned file, so it can only reach the request if the mention was expanded -- the documented '@ for file paths' behaviour. Typing '@' opens a path completer in both CLIs, so the scenario types the whole path and then presses Escape to dismiss the completer before finishing the line; a CLI with no completer sees a stray Escape at a non-empty prompt, which must not throw the line away (and does not, in either CLI, or the request would be missing the suffix the scenario also asserts).",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "files": {"notes/benchtui-at.md": "BENCHTUI-ATTACHED-FILE-88 is the only line here.\n"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-READ-THE-FILE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "Summarise @notes/benchtui-at.md"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "type", "text": " and say BENCHTUI-MENTION-TAIL"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-READ-THE-FILE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "value": "BENCHTUI-MENTION-TAIL", "where": "messages",
+     "because": "the line the user typed reached the model intact"},
+    {"type": "request_marker", "value": "BENCHTUI-ATTACHED-FILE-88", "where": "messages",
+     "because": "an @mention attaches the file's contents, it does not just name it"},
+    {"type": "process_running"}
+  ]
+}

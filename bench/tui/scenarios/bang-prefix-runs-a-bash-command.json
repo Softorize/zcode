@@ -1,0 +1,31 @@
+{
+  "id": "bang-prefix-runs-a-bash-command",
+  "title": "A line starting with ! runs as a shell command, not as a prompt",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "'! for shell mode' is documented interactive behaviour. The file the command creates is the oracle that it really ran as a command rather than being described to the model. Note what is NOT asserted: that no request happens. Calibration showed the reference does take one turn after a shell-mode command -- the documented behaviour is that the command's output is added to the conversation -- so the count is capped rather than pinned to zero, which still catches a CLI that loops or that re-sends the line as a prompt every round.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "!"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "type", "text": "touch benchtui-bang-ran.txt"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "quiet", "seconds": 4.0, "timeout_sec": 90},
+    {"op": "sleep", "seconds": 2.0}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": "benchtui-bang-ran.txt",
+     "because": "shell mode runs the command"},
+    {"type": "request_count", "kind": "main", "max": 1,
+     "because": "a shell-mode command is run, not handed round the loop"},
+    {"type": "process_running"}
+  ]
+}
