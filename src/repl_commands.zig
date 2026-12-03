@@ -1248,6 +1248,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         try w.print("configured_default_provider={s}\n", .{runtime.cfg.default_provider});
         try w.print("configured_default_model={s}\n", .{runtime.cfg.default_model});
         try w.print("available_models={s}\n", .{agent_runtime.displayValueOr(runtime.cfg.available_models, "<none>")});
+        try w.print("enforce_available_models={}\n", .{runtime.cfg.enforce_available_models});
         try w.print("version={s}\n", .{build_options.app_version});
         try w.print("profile={s}\n", .{runtime.cfg.profile});
         try w.print("approval_mode={s}\n", .{runtime.cfg.approval_mode});

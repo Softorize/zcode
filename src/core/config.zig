@@ -36,6 +36,20 @@ pub const Config = struct {
     default_provider: []u8,
     default_model: []u8,
     available_models: []u8,
+    /// `enforceAvailableModels` / `enforce_available_models`: the key that
+    /// closes the gap `availableModels` leaves open on its own. The list
+    /// constrains every model SELECTION either way (see
+    /// `core/model_allowlist.zig`); with this on, the pre-call gate in
+    /// `agent_history.callModel` also narrows a model that reached it anyway
+    /// rather than refusing the call -- so a session cannot escape the policy
+    /// by resolving a default to something unlisted. It also closes the one
+    /// route no selection gate can see, `modelOverrides`: the map is applied
+    /// by the provider adapter AFTER the pre-call gate, so with this key on
+    /// `config_parse.constrainModelOverridesToAllowlist` drops an entry whose
+    /// mapped id the list does not permit. Between the three, nothing outside
+    /// the list is put on a request. Off by default, because a bare
+    /// `availableModels` is documented not to touch those paths.
+    enforce_available_models: bool,
     fallback_provider: []u8,
     /// The fallback model *chain*, comma-separated and already resolved to
     /// concrete model ids: "Configure one or more fallback models and Claude
@@ -634,6 +648,7 @@ pub const Config = struct {
             .default_provider = try allocator.dupe(u8, "anthropic"),
             .default_model = try allocator.dupe(u8, "claude-opus-4-6"),
             .available_models = try allocator.dupe(u8, ""),
+            .enforce_available_models = false,
             .fallback_provider = try allocator.dupe(u8, ""),
             .fallback_model = try allocator.dupe(u8, ""),
             .small_fast_model = try allocator.dupe(u8, "claude-haiku-4-5"),

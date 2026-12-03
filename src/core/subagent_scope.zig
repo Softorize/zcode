@@ -10,6 +10,17 @@
 //!     model Claude passes when it spawns the agent, and a `model` field in
 //!     the agent's definition, including `inherit`. ... Setting it to
 //!     `inherit` is the same as leaving it unset."
+//!   - `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` -- "To apply one model to every
+//!     subagent, teammate, and workflow agent, set
+//!     `CLAUDE_CODE_SUBAGENT_MODEL` to that model and
+//!     `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` to 1", and "While
+//!     `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is on, Claude Code ignores the
+//!     `model` field in subagent definitions, and Claude can't pass a model
+//!     when it starts a subagent." It is the exact INVERSE of the precedence
+//!     above: unforced, the variable is the last resort; forced, it is the
+//!     only source, because the point of the pair is to keep every delegated
+//!     turn on one approved model and the two things that would otherwise
+//!     outrank it are both written by the repository or the model.
 //!   - `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` -- "Number of subagent layers
 //!     allowed below the main conversation (default: 3). At the default,
 //!     subagents can spawn their own subagents, and a subagent at the third
@@ -50,6 +61,10 @@ const prompt_cache_ttl = @import("prompt_cache_ttl.zig");
 /// `CLAUDE_CODE_SUBAGENT_MODEL`: the fleet-wide default model for a subagent
 /// that is not assigned one another way.
 pub const MODEL_ENV: []const u8 = "CLAUDE_CODE_SUBAGENT_MODEL";
+
+/// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`: turns `MODEL_ENV` from the last resort
+/// into the only source.
+pub const MODEL_FORCE_ENV: []const u8 = "CLAUDE_CODE_SUBAGENT_MODEL_FORCE";
 
 /// `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`: how many subagent layers may exist
 /// below the main conversation.
@@ -266,6 +281,31 @@ pub fn defaultModelFromEnv() ?[]const u8 {
     return trimmed;
 }
 
+/// The model every subagent must run on, or null when nothing is forced.
+///
+/// Non-null only when `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is truthy AND
+/// `CLAUDE_CODE_SUBAGENT_MODEL` names a usable model, because the two are
+/// documented as a pair ("set `CLAUDE_CODE_SUBAGENT_MODEL` to that model and
+/// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` to 1"). A force with nothing to force --
+/// the variable unset, blank, or `inherit`, all of which read as "no opinion"
+/// -- is not an instruction to pin every subagent to the conversation's model;
+/// it is a half-finished configuration, and the unforced precedence still
+/// applies so an agent definition's own `model` keeps working.
+///
+/// Callers read this BEFORE the two sources it inverts, not after. "Claude
+/// Code ignores the `model` field in subagent definitions, and Claude can't
+/// pass a model when it starts a subagent" -- ignored outright, so the spawn
+/// site must not apply either one and then overwrite it. Both accept a
+/// `provider/model` token, and overwriting only the model half leaves the
+/// child on the provider the skipped source named, asking it for a model id
+/// that does not live there. Hence `activateSpawnedAgentByName` for the
+/// definition's field and the `forcedModelFromEnv() == null` guard on the
+/// Agent call's.
+pub fn forcedModelFromEnv() ?[]const u8 {
+    if (!env.isEnvTruthy(MODEL_FORCE_ENV)) return null;
+    return defaultModelFromEnv();
+}
+
 /// Assemble a subagent's session-level system prompt: the agent definition's
 /// own prompt (empty for a general-purpose subagent) with the operator's
 /// `--append-subagent-system-prompt` text at the end, per "Append custom text
@@ -326,6 +366,40 @@ test "defaultModelFromEnv treats unset, blank and inherit alike" {
     try testing.expectEqual(@as(?[]const u8, null), defaultModelFromEnv());
     try env.setOverride(MODEL_ENV, "  haiku ");
     try testing.expectEqualStrings("haiku", defaultModelFromEnv().?);
+}
+
+test "forcedModelFromEnv needs both halves of the documented pair" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    // Neither set: nothing is forced.
+    try testing.expectEqual(@as(?[]const u8, null), forcedModelFromEnv());
+
+    // The model alone is the unforced arm, which loses to an agent file and
+    // to the Agent call -- so it must not read as forced here.
+    try env.setOverride(MODEL_ENV, "opus");
+    try testing.expectEqual(@as(?[]const u8, null), forcedModelFromEnv());
+
+    // Both: "set CLAUDE_CODE_SUBAGENT_MODEL to that model and
+    // CLAUDE_CODE_SUBAGENT_MODEL_FORCE to 1".
+    try env.setOverride(MODEL_FORCE_ENV, "1");
+    try testing.expectEqualStrings("opus", forcedModelFromEnv().?);
+
+    // The force alone has nothing to force. It is a half-finished
+    // configuration, not an instruction to pin every subagent to the
+    // conversation's model -- which would silently override agent definitions
+    // with a model nobody named.
+    for ([_][]const u8{ "", "   ", "inherit", "INHERIT" }) |nothing| {
+        try env.setOverride(MODEL_ENV, nothing);
+        try testing.expectEqual(@as(?[]const u8, null), forcedModelFromEnv());
+    }
+
+    // A defined-falsy force is off, like every other truthy-gated switch.
+    try env.setOverride(MODEL_ENV, "haiku");
+    for ([_][]const u8{ "0", "false", "" }) |off| {
+        try env.setOverride(MODEL_FORCE_ENV, off);
+        try testing.expectEqual(@as(?[]const u8, null), forcedModelFromEnv());
+    }
 }
 
 test "maxSpawnDepthFromEnv falls back to the documented default" {
