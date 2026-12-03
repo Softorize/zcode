@@ -95,15 +95,42 @@ fn readPolicy(allocator: std.mem.Allocator) !?ParsedPolicy {
 /// entry, an array entry, or no policy file at all all return false (only an
 /// explicit `false` blocks).
 pub fn isBlockedByPolicy(allocator: std.mem.Allocator, plugin_id: []const u8) !bool {
+    return isAnyBlockedByPolicy(allocator, &.{plugin_id});
+}
+
+/// True when org policy force-disables ANY of `plugin_ids`, reading the policy
+/// file once.
+///
+/// A plugin can answer to more than one id: a `--plugin-dir` plugin is
+/// `<name>@inline` (`plugins.PluginOrigin`) but was `<name>@local` before that
+/// origin existed, which is the spelling an administrator's deployed
+/// `policy_plugins.json` has -- `@local` is the only id zcode ever produced
+/// for such a plugin. Matching only the canonical id would hand back exactly
+/// the bypass this control exists to prevent: copy a force-disabled plugin's
+/// directory and pass `--plugin-dir`. It would also leave the two halves of
+/// the mechanism disagreeing, since `isNameManaged` -- the half that forbids
+/// the USER disabling a managed plugin -- already matches the bare NAME across
+/// every origin. The force-disable half must never be narrower than the
+/// protection half, so `plugins.parseManifestFile` passes both ids here and an
+/// explicit `false` on either one blocks.
+///
+/// Unlike the user/workspace `enabledPlugins` fallback in
+/// `plugin_settings.effectiveEnabledWithLegacyId`, this is not a
+/// "canonical-id-wins" lookup: policy is the strongest authority, so a `true`
+/// entry on one id does not lift a `false` on the other. Fail closed.
+pub fn isAnyBlockedByPolicy(allocator: std.mem.Allocator, plugin_ids: []const []const u8) !bool {
     var policy = (try readPolicy(allocator)) orelse return false;
     defer policy.deinit();
 
     const map = policy.enabledMap() orelse return false;
-    const entry = map.get(plugin_id) orelse return false;
-    return switch (entry) {
-        .bool => |b| b == false,
-        else => false,
-    };
+    for (plugin_ids) |plugin_id| {
+        const entry = map.get(plugin_id) orelse continue;
+        switch (entry) {
+            .bool => |b| if (b == false) return true,
+            else => {},
+        }
+    }
+    return false;
 }
 
 /// The set of plugin NAMES (the part before `@`) that org policy manages, i.e.

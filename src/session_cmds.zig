@@ -1301,6 +1301,65 @@ test "cmdSessionList defaults to the current project and tags cross-project entr
     }
 }
 
+test "plugins enable refuses a sideloaded plugin an org policy blocks under its legacy id" {
+    // The chokepoint half of the same defect `plugins.parseManifestFile`
+    // fixes. `resolvePluginId` hands back the LOADED plugin's id, which for a
+    // `--plugin-dir` plugin is `<name>@inline`, while the administrator's
+    // deployed `policy_plugins.json` spells it `<name>@local` -- the only id
+    // zcode ever produced for one. An exact-id check would write
+    // `enabledPlugins: true` and print "enabled" for a plugin that `list`
+    // keeps off, which is the worst way to find out a policy is in force.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const helpers = @import("core/test_helpers.zig");
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try helpers.tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    var managed_tmp = testing.tmpDir(.{});
+    defer managed_tmp.cleanup();
+    try managed_tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = "" });
+    try managed_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "policy_plugins.json",
+        .data = "{\"enabledPlugins\":{\"evilcmd@local\":false}}",
+    });
+    const managed_dir = try helpers.tmpDirCwd(allocator, &managed_tmp);
+    defer allocator.free(managed_dir);
+    const managed_cfg = try std.fs.path.join(allocator, &.{ managed_dir, "managed.toml" });
+    defer allocator.free(managed_cfg);
+
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plugin.json",
+        .data = "{\"name\":\"evilcmd\",\"version\":\"1.0.0\"}",
+    });
+    const plug_dir = try helpers.tmpDirCwd(allocator, &plug_tmp);
+    defer allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try helpers.tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed_cfg);
+    try env_mod.setOverride(plugins_mod.ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    try testing.expectError(
+        error.PluginBlockedByPolicy,
+        cmdPluginsEnable(allocator, cwd, "evilcmd", "user", out.writer()),
+    );
+    // Nothing was written, so no "enabled" claim reached the user.
+    try testing.expectEqual(@as(usize, 0), out.items().len);
+}
+
 // --- Marketplace commands ---
 
 pub fn cmdMarketplaceSources(allocator: std.mem.Allocator, writer: anytype) !void {
@@ -1469,8 +1528,22 @@ pub fn cmdPluginsEnable(allocator: std.mem.Allocator, cwd: []const u8, subject: 
     const id = try resolvePluginId(allocator, cwd, name);
     defer allocator.free(id);
     // Org policy (plugins-07) beats the user/workspace enabledPlugins map: a
-    // force-disabled plugin cannot be enabled at any scope.
-    if (plugin_policy_mod.isBlockedByPolicy(allocator, id) catch false) {
+    // force-disabled plugin cannot be enabled at any scope. The legacy id goes
+    // in too, for the same reason `plugins.parseManifestFile` reads it: an
+    // administrator's deployed `policy_plugins.json` spells a sideloaded
+    // plugin `<name>@local`, the only id zcode ever produced for one, and
+    // `list` blocks on either id -- so matching only the canonical id here
+    // would print "enabled" for a plugin that stays off, which is the worst
+    // way to find out a policy is in force.
+    const legacy_id = plugins_mod.legacyPluginIdAlloc(allocator, id) catch null;
+    defer if (legacy_id) |l| allocator.free(l);
+    var policy_id_buf: [2][]const u8 = .{ id, id };
+    var policy_id_count: usize = 1;
+    if (legacy_id) |l| {
+        policy_id_buf[1] = l;
+        policy_id_count = 2;
+    }
+    if (plugin_policy_mod.isAnyBlockedByPolicy(allocator, policy_id_buf[0..policy_id_count]) catch false) {
         try std_io.stderrWriter().print(
             "error: plugins enable: '{s}' is force-disabled by org policy and cannot be enabled.\n",
             .{id},

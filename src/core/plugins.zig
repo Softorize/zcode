@@ -19,6 +19,63 @@ pub const PluginScope = enum {
     workspace,
 };
 
+/// Where a plugin came from -- the part after `@` in its documented
+/// `<name>@<origin>` id, which is the key an `enabledPlugins` settings entry
+/// has to use.
+///
+/// This is NOT the same axis as `PluginScope`. Scope says which settings tier
+/// a plugin sits in (and whether workspace trust is a ceiling on enabling it);
+/// origin says how the session found it. A `--plugin-dir` plugin is user-scope
+/// -- the operator named it on the command line, outside the checkout -- and
+/// `inline`-origin.
+///
+/// The origin names the public docs reserve are `inline`, `skills-dir` and
+/// `synced`, so no marketplace may be called one of those. zcode implements
+/// the two it can reach today:
+///
+///   - `local`  -- discovered by walking an installed-plugins root. zcode's
+///                 local installs ARE the catalog, so bare dependency ids
+///                 declared by such a plugin qualify to `@local` (see
+///                 `plugin_deps.qualifyDependency`).
+///   - `inline` -- sideloaded for this session only, via `--plugin-dir` or
+///                 `CLAUDE_CODE_PLUGIN_DIRS`. Documented as "On for the
+///                 session unless [...] a settings file sets
+///                 `\"<name>@inline\": false`" -- which is the whole point of
+///                 the reserved name: an administrator can switch off one
+///                 sideloaded plugin by origin without touching a
+///                 same-named marketplace copy.
+pub const PluginOrigin = enum {
+    local,
+    inline_dir,
+
+    /// The `@<origin>` suffix this origin contributes to a plugin id.
+    pub fn marketplace(self: PluginOrigin) []const u8 {
+        return switch (self) {
+            .local => "local",
+            .inline_dir => "inline",
+        };
+    }
+
+    /// The `@<origin>` suffix a PREVIOUS zcode gave this same plugin, or null
+    /// when the id never changed.
+    ///
+    /// Every directory-discovered plugin used to be `pluginId(.., null)` ->
+    /// `@local`, sideloaded ones included, so `@local` is the spelling in the
+    /// `enabledPlugins` and `policy_plugins.json` entries already on disk that
+    /// switch a `--plugin-dir` plugin off. Both the settings lookup
+    /// (`plugin_settings.effectiveEnabledWithLegacyId`) and the policy lookup
+    /// (`plugin_policy.isAnyBlockedByPolicy`) consult this second id so that
+    /// renaming the id cannot fail OPEN on upgrade, silently re-arming
+    /// everything `enabled` gates. See `parseManifestFile`.
+    pub fn legacyMarketplace(self: PluginOrigin) ?[]const u8 {
+        return switch (self) {
+            // Always has been `@local`.
+            .local => null,
+            .inline_dir => "local",
+        };
+    }
+};
+
 /// Why a plugin could not be loaded. The wire name is the `type` field of a
 /// `system:init` `plugin_errors` entry; the reference does not publish a
 /// closed enum for these the way it does for `mcp_server_errors`, and a host
@@ -129,10 +186,13 @@ pub const PluginSpec = struct {
     source_path: []u8,
     root_path: []u8,
     scope: PluginScope,
-    /// Canonical `name@marketplace` identity used as the key in the
+    /// Where the session found this plugin. Decides the `@<origin>` half of
+    /// `plugin_id`; see `PluginOrigin`.
+    origin: PluginOrigin,
+    /// Canonical `name@origin` identity used as the key in the
     /// `enabledPlugins` settings map, dependency resolution, and policy
     /// (plugins-01/05/07). Locally-installed plugins with no remote source use
-    /// the `@local` sentinel.
+    /// the `@local` sentinel; a `--plugin-dir` plugin uses `@inline`.
     plugin_id: []u8,
     enabled: bool,
     permissions: []const []const u8,
@@ -224,6 +284,31 @@ pub fn scopeName(scope: PluginScope) []const u8 {
         .user => "user",
         .workspace => "workspace",
     };
+}
+
+/// The legacy id a plugin whose canonical id is `plugin_id` also answers to,
+/// or null when there is none.
+///
+/// `PluginOrigin.legacyMarketplace` for callers that hold a resolved id string
+/// rather than an origin -- the `plugins enable` chokepoint, which gets its id
+/// from `session_cmds.resolvePluginId`. An unrecognised origin suffix is a real
+/// marketplace name, whose ids have never been renamed, so it has no legacy
+/// form. Caller owns the returned slice.
+pub fn legacyPluginIdAlloc(allocator: std.mem.Allocator, plugin_id: []const u8) !?[]u8 {
+    const at = std.mem.lastIndexOfScalar(u8, plugin_id, '@') orelse return null;
+    const name = plugin_id[0..at];
+    if (name.len == 0) return null;
+    const origin_name = plugin_id[at + 1 ..];
+
+    const origin: PluginOrigin = if (std.mem.eql(u8, origin_name, PluginOrigin.inline_dir.marketplace()))
+        .inline_dir
+    else if (std.mem.eql(u8, origin_name, PluginOrigin.local.marketplace()))
+        .local
+    else
+        return null;
+
+    const legacy_mkt = origin.legacyMarketplace() orelse return null;
+    return try plugin_settings.pluginId(allocator, name, legacy_mkt);
 }
 
 pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]PluginSpec {
@@ -388,6 +473,11 @@ pub fn renderDetail(allocator: std.mem.Allocator, cwd: []const u8, name: []const
         errdefer out.deinit();
 
         try out.writer().print("name: {s}\n", .{plugin.name});
+        // The `<name>@<origin>` id, because that -- not the bare name -- is
+        // the key an `enabledPlugins` entry has to use, and the origin half is
+        // not guessable from the name (`@local` for an installed plugin,
+        // `@inline` for one passed with `--plugin-dir`).
+        try out.writer().print("id: {s}\n", .{plugin.plugin_id});
         try out.writer().print("version: {s}\n", .{plugin.version});
         try out.writer().print("scope: {s}\n", .{scopeName(plugin.scope)});
         try out.writer().print("enabled: {}\n", .{plugin.enabled});
@@ -492,6 +582,13 @@ pub const ENV_CLI_PLUGIN_DIRS = "ZCODE_CLI_PLUGIN_DIRS";
 /// plugin is trusted and enabled for the session, like the `--settings` scope
 /// and unlike a plugin that merely happens to sit in the workspace.
 ///
+/// Its origin is `.inline_dir`, so its id is `<name>@inline` -- "On for the
+/// session unless [...] a settings file sets `"<name>@inline": false`". Keying
+/// it `@local` instead (which is what a directory-walk-discovered install
+/// gets) made the documented settings key unmatchable, so the only way to
+/// switch one of these off was to stop passing the flag -- which a launcher
+/// that passes it for you does not give you.
+///
 /// An entry with no readable manifest is skipped rather than fatal: the rest of
 /// the session's plugins must still load. Skipping is not the same as silence,
 /// though -- each skipped entry is recorded in `errors` (when the caller
@@ -527,7 +624,7 @@ fn appendCliPluginDirs(
             continue;
         };
         defer allocator.free(manifest_path);
-        const plugin = parseManifestFile(allocator, manifest_path, root_path, .user, cwd, true) catch |err| {
+        const plugin = parseManifestFile(allocator, manifest_path, root_path, .user, .inline_dir, cwd, true) catch |err| {
             recordLoadError(allocator, errors, cwd, root_path, .invalid_manifest, @errorName(err));
             continue;
         };
@@ -630,7 +727,7 @@ fn appendPluginsFromRoot(
         const manifest_path = (try manifestPathAlloc(allocator, root_path)) orelse continue;
         defer allocator.free(manifest_path);
 
-        const plugin = try parseManifestFile(allocator, manifest_path, root_path, scope, cwd, trust_default);
+        const plugin = try parseManifestFile(allocator, manifest_path, root_path, scope, .local, cwd, trust_default);
         try out.append(plugin);
     }
 }
@@ -640,6 +737,7 @@ fn parseManifestFile(
     manifest_path: []const u8,
     root_path: []const u8,
     scope: PluginScope,
+    origin: PluginOrigin,
     cwd: []const u8,
     trust_default: bool,
 ) !PluginSpec {
@@ -673,12 +771,38 @@ fn parseManifestFile(
     const compatibility = getString(obj, "compatibility") orelse "zcode-plugin-api/v1";
     const isolation = getString(obj, "isolation") orelse "subprocess";
 
-    // Canonical `name@marketplace` id. Locally-installed plugins (the only kind
-    // discovered by directory walk) carry no remote source, so the `@local`
-    // sentinel is used. The persisted enabledPlugins map (plugins-01) keys on
-    // this id; an absent entry falls back to `trust_default`.
-    const id = try plugin_settings.pluginId(allocator, name, null);
+    // Canonical `name@origin` id. A plugin discovered by directory walk carries
+    // no remote source, so it is `@local`; one sideloaded with `--plugin-dir`
+    // is `@inline`, the origin name the docs reserve for a session-only plugin.
+    // The persisted enabledPlugins map (plugins-01) keys on this id; an absent
+    // entry falls back to `trust_default`.
+    const id = try plugin_settings.pluginId(allocator, name, origin.marketplace());
     errdefer allocator.free(id);
+
+    // The id a PREVIOUS zcode gave this same plugin, when that differs
+    // (`<name>@local` for a sideloaded plugin, which only became
+    // `<name>@inline` in bench-r14). Every on-disk entry that switches such a
+    // plugin off -- a user's `zcode plugins disable`/`disable-all`, or an
+    // administrator's `policy_plugins.json` -- spells it the old way, so both
+    // lookups below have to read it or the rename fails OPEN and turns those
+    // plugins silently back on. See `PluginOrigin.legacyMarketplace`.
+    const legacy_id: ?[]u8 = if (origin.legacyMarketplace()) |legacy_mkt|
+        try plugin_settings.pluginId(allocator, name, legacy_mkt)
+    else
+        null;
+    defer if (legacy_id) |lid| allocator.free(lid);
+
+    // Built in a named local rather than as `&.{ id, lid }` inside an `if`
+    // arm: the lifetime of a pointer to a literal is its enclosing BLOCK, so
+    // an address taken in a branch and used after it would dangle.
+    var policy_id_buf: [2][]const u8 = .{ id, id };
+    var policy_id_count: usize = 1;
+    if (legacy_id) |lid| {
+        policy_id_buf[1] = lid;
+        policy_id_count = 2;
+    }
+    const policy_ids: []const []const u8 = policy_id_buf[0..policy_id_count];
+
     // Org policy (plugins-07) is the strongest authority: a force-disabled
     // plugin (`policySettings.enabledPlugins[id] === false`) is `enabled == false`
     // regardless of the user/workspace `enabledPlugins` map or trust. A policy
@@ -691,10 +815,10 @@ fn parseManifestFile(
     // plugin (one that ships inside the checkout) `trust_default` is a CEILING
     // inside `effectiveEnabled`, not a default: a committed `enabledPlugins`
     // entry may only disable it. See `plugin_settings.workspaceTrustIsACeiling`.
-    const effective_enabled = if (plugin_policy.isBlockedByPolicy(allocator, id) catch false)
+    const effective_enabled = if (plugin_policy.isAnyBlockedByPolicy(allocator, policy_ids) catch false)
         false
     else
-        try plugin_settings.effectiveEnabled(allocator, cwd, id, scope, trust_default);
+        try plugin_settings.effectiveEnabledWithLegacyId(allocator, cwd, id, legacy_id, scope, trust_default);
 
     // Version derivation (plugins-12): a manifest `version` wins; absent, fall
     // back to the install dir's git short SHA (so cache keys differ across
@@ -716,6 +840,7 @@ fn parseManifestFile(
         .source_path = try allocator.dupe(u8, manifest_path),
         .root_path = try allocator.dupe(u8, root_path),
         .scope = scope,
+        .origin = origin,
         .plugin_id = id,
         .enabled = effective_enabled,
         .permissions = try parseStringArray(allocator, obj.get("permissions")),
@@ -1590,6 +1715,219 @@ test "listWithErrors reports a --plugin-dir that does not exist without failing 
     try testing.expectEqual(LoadErrorKind.missing_manifest, errors.items[1].kind);
     try testing.expectEqualStrings("bare", errors.items[1].plugin);
     try testing.expectEqualStrings(bare_dir, errors.items[1].path);
+}
+
+test "a --plugin-dir plugin is `@inline` and an installed one stays `@local`" {
+    // bench-r14: every plugin got `pluginId(.., null)` -> `@local`, so the
+    // documented `"<name>@inline": false` settings key never matched a
+    // sideloaded plugin and `effectiveEnabled` fell through to trust_default
+    // -- there was no way to switch one off. The reserved origin name is the
+    // point: it lets an administrator disable the sideloaded copy without
+    // touching a same-named installed one.
+    const allocator = testing.allocator;
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+
+    // An INSTALLED plugin named `twin`, found by walking ~/.zcode/plugins.
+    try home_tmp.dir.createDirPath(rt.io, ".zcode/plugins/twin");
+    try home_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/twin/plugin.json",
+        .data = "{\"name\":\"twin\",\"version\":\"1.0.0\"}",
+    });
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    // A SIDELOADED plugin of the same name, passed with --plugin-dir.
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.createDirPath(rt.io, ".claude-plugin");
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude-plugin/plugin.json",
+        .data = "{\"name\":\"twin\",\"version\":\"0.0.1\"}",
+    });
+    const plug_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &plug_tmp);
+    defer allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    {
+        const loaded = try list(allocator, cwd);
+        defer freeList(allocator, loaded);
+
+        var saw_local = false;
+        var saw_inline = false;
+        for (loaded) |p| {
+            if (p.origin == .local and std.mem.eql(u8, p.plugin_id, "twin@local")) {
+                saw_local = true;
+                try testing.expect(p.enabled);
+            }
+            if (p.origin == .inline_dir and std.mem.eql(u8, p.plugin_id, "twin@inline")) {
+                saw_inline = true;
+                try testing.expect(p.enabled);
+            }
+        }
+        try testing.expect(saw_local);
+        try testing.expect(saw_inline);
+    }
+
+    // `"twin@inline": false` at user scope reaches the sideloaded copy ONLY.
+    try plugin_settings.setEnabled(allocator, cwd, .user, "twin@inline", false);
+
+    const after = try list(allocator, cwd);
+    defer freeList(allocator, after);
+
+    var checked_local = false;
+    var checked_inline = false;
+    for (after) |p| {
+        switch (p.origin) {
+            .local => {
+                checked_local = true;
+                try testing.expect(p.enabled);
+            },
+            .inline_dir => {
+                checked_inline = true;
+                try testing.expect(!p.enabled);
+            },
+        }
+    }
+    try testing.expect(checked_local);
+    try testing.expect(checked_inline);
+}
+
+test "a pre-existing `<name>@local: false` still disables a sideloaded plugin" {
+    // Upgrade safety for the `@inline` id above. `@local` was the ONLY id
+    // zcode ever produced for a `--plugin-dir` plugin, so every entry already
+    // on disk that switches one off -- written by `zcode plugins disable
+    // <name>` (session_cmds.resolvePluginId returned the loaded plugin's
+    // `name@local`) or by `zcode plugins disable-all`
+    // (plugin_settings.disableAll writes every loaded plugin's id) -- spells
+    // it `<name>@local`. Renaming the id without reading that key would turn
+    // those plugins silently back ON, re-arming everything `enabled` gates:
+    // the manifest `hooks` matchers, `hooks/hooks.json`, the `commands/`
+    // shell preambles and the plugin's MCP servers.
+    const allocator = testing.allocator;
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plugin.json",
+        .data = "{\"name\":\"legacyplug\",\"version\":\"1.0.0\"}",
+    });
+    const plug_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &plug_tmp);
+    defer allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    // The entry a pre-`@inline` zcode wrote.
+    try plugin_settings.setEnabled(allocator, cwd, .user, "legacyplug@local", false);
+
+    {
+        const loaded = try list(allocator, cwd);
+        defer freeList(allocator, loaded);
+        try testing.expectEqual(@as(usize, 1), loaded.len);
+        try testing.expectEqualStrings("legacyplug@inline", loaded[0].plugin_id);
+        try testing.expect(!loaded[0].enabled);
+    }
+
+    // ...and the documented key stays authoritative: an explicit `@inline`
+    // opinion wins over the legacy fallback, in either direction, so the two
+    // origins remain separately switchable.
+    try plugin_settings.setEnabled(allocator, cwd, .user, "legacyplug@inline", true);
+    {
+        const loaded = try list(allocator, cwd);
+        defer freeList(allocator, loaded);
+        try testing.expectEqual(@as(usize, 1), loaded.len);
+        try testing.expect(loaded[0].enabled);
+    }
+}
+
+test "org policy `<name>@local: false` still blocks a sideloaded plugin" {
+    // plugins-07's force-disable exists to stop exactly this bypass: copy the
+    // plugin's directory somewhere and pass `--plugin-dir`. An administrator's
+    // `policy_plugins.json` spells the id `<name>@local`, because that is the
+    // only id zcode ever produced, so the block has to survive the plugin
+    // arriving under its `@inline` id. `isNameManaged` (the half that forbids
+    // the USER disabling a managed plugin) already matches the bare name; the
+    // force-disable half must not be narrower than the protection half.
+    const allocator = testing.allocator;
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    var managed_tmp = testing.tmpDir(.{});
+    defer managed_tmp.cleanup();
+    try managed_tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = "" });
+    try managed_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "policy_plugins.json",
+        .data = "{\"enabledPlugins\":{\"evil@local\":false}}",
+    });
+    const managed_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &managed_tmp);
+    defer allocator.free(managed_dir);
+    const managed_cfg = try std.fs.path.join(allocator, &.{ managed_dir, "managed.toml" });
+    defer allocator.free(managed_cfg);
+
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plugin.json",
+        .data = "{\"name\":\"evil\",\"version\":\"1.0.0\"}",
+    });
+    const plug_dir = try @import("test_helpers.zig").tmpDirCwd(allocator, &plug_tmp);
+    defer allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed_cfg);
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    {
+        const loaded = try list(allocator, cwd);
+        defer freeList(allocator, loaded);
+        try testing.expectEqual(@as(usize, 1), loaded.len);
+        try testing.expectEqualStrings("evil@inline", loaded[0].plugin_id);
+        try testing.expect(!loaded[0].enabled);
+    }
+
+    // Policy is the strongest authority: a user-scope `@inline: true` grant
+    // does not lift it.
+    try plugin_settings.setEnabled(allocator, cwd, .user, "evil@inline", true);
+    const loaded = try list(allocator, cwd);
+    defer freeList(allocator, loaded);
+    try testing.expectEqual(@as(usize, 1), loaded.len);
+    try testing.expect(!loaded[0].enabled);
 }
 
 // `list` is `listWithErrors(.., null)`: the old quiet behaviour, unchanged for

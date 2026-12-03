@@ -165,15 +165,55 @@ pub fn effectiveEnabled(
     scope: Scope,
     trust_default: bool,
 ) !bool {
-    // Workspace overrides user regardless of the plugin's install scope:
-    // a workspace policy can disable a user-installed plugin just for this
-    // repo, and vice versa. We probe workspace first to honor "most specific
-    // scope wins".
-    const configured: ?bool = blk: {
-        if (try readScopeState(allocator, cwd, plugin_id, .workspace)) |st| break :blk st.enabled;
-        if (try readScopeState(allocator, cwd, plugin_id, .user)) |st| break :blk st.enabled;
-        break :blk null;
-    };
+    return effectiveEnabledWithLegacyId(allocator, cwd, plugin_id, null, scope, trust_default);
+}
+
+/// Whether any scope has an opinion about `plugin_id`.
+///
+/// Workspace overrides user regardless of the plugin's install scope: a
+/// workspace policy can disable a user-installed plugin just for this repo,
+/// and vice versa. We probe workspace first to honor "most specific scope
+/// wins".
+fn configuredState(allocator: std.mem.Allocator, cwd: []const u8, plugin_id: []const u8) !?bool {
+    if (try readScopeState(allocator, cwd, plugin_id, .workspace)) |st| return st.enabled;
+    if (try readScopeState(allocator, cwd, plugin_id, .user)) |st| return st.enabled;
+    return null;
+}
+
+/// `effectiveEnabled` with a second, LEGACY id consulted only when no scope
+/// has an opinion about the canonical `plugin_id`.
+///
+/// This exists because a plugin's canonical id can change under a settings
+/// file that is already on disk. A `--plugin-dir` plugin is `<name>@inline`
+/// (`plugins.PluginOrigin`), but before that origin existed zcode keyed the
+/// same plugin `<name>@local` -- and that is the spelling in every entry that
+/// `zcode plugins disable <name>` and `zcode plugins disable-all` (see
+/// `disableAll`, which writes each loaded plugin's `plugin_id`) have written
+/// so far. Reading only the new id would make those entries inert and turn
+/// the plugins they switch off silently back ON, re-arming everything
+/// `enabled` gates: the manifest `hooks` matchers, `hooks/hooks.json`, the
+/// `commands/` shell preambles and the plugin's MCP servers. So an upgrade
+/// must keep honoring the old key.
+///
+/// The canonical id stays authoritative, in both directions: an explicit
+/// entry for it -- `true` or `false`, at either scope -- decides the answer
+/// and the legacy key is never read. The legacy key is a fallback, not an
+/// override, so the two origins remain separately switchable (the whole point
+/// of the reserved `@inline` name) once the operator uses the documented key.
+pub fn effectiveEnabledWithLegacyId(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    plugin_id: []const u8,
+    legacy_plugin_id: ?[]const u8,
+    scope: Scope,
+    trust_default: bool,
+) !bool {
+    const configured: ?bool = if (try configuredState(allocator, cwd, plugin_id)) |c|
+        c
+    else if (legacy_plugin_id) |legacy|
+        try configuredState(allocator, cwd, legacy)
+    else
+        null;
 
     // Checked after the reads, not instead of them, so that a malformed or
     // unreadable settings file still surfaces as an error rather than being
@@ -301,9 +341,12 @@ pub fn disableAll(allocator: std.mem.Allocator, cwd: []const u8, scope: Scope) !
     return count;
 }
 
-/// Derive the canonical `name@marketplace` id for a plugin. A locally-installed
-/// plugin with no remote source uses the `@local` sentinel (matches the
-/// reference's inline-marketplace intent). Caller owns the returned slice.
+/// Derive the canonical `name@<origin>` id for a plugin. `marketplace` is the
+/// origin: a real marketplace name, or one of the reserved origin sentinels
+/// (`local` for a locally-installed plugin with no remote source, `inline` for
+/// one sideloaded with `--plugin-dir`). Null means `local`, the default for a
+/// bare reference the user typed. Callers that know the origin pass
+/// `plugins.PluginOrigin.marketplace()`. Caller owns the returned slice.
 pub fn pluginId(allocator: std.mem.Allocator, name: []const u8, marketplace: ?[]const u8) ![]u8 {
     const mkt = marketplace orelse "local";
     return std.fmt.allocPrint(allocator, "{s}@{s}", .{ name, mkt });
