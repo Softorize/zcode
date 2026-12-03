@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const std_io = @import("core/std_io.zig");
+const termios_safe = @import("core/termios_safe.zig");
 const keychain = @import("core/keychain.zig");
 const config_mod = @import("core/config.zig");
 const config_parse = @import("core/config_parse.zig");
@@ -448,12 +449,12 @@ fn readLine(allocator: std.mem.Allocator, max: usize) !?[]u8 {
 /// (a pipe, CI), where there is no echo to suppress anyway.
 fn readLineNoEcho(allocator: std.mem.Allocator, max: usize) !?[]u8 {
     const fd = std.Io.File.stdin().handle;
-    const saved = std.posix.tcgetattr(fd) catch return readLine(allocator, max);
+    const saved = termios_safe.get(fd) orelse return readLine(allocator, max);
 
     var quiet = saved;
     quiet.lflag.ECHO = false;
-    std.posix.tcsetattr(fd, .NOW, quiet) catch return readLine(allocator, max);
-    defer std.posix.tcsetattr(fd, .NOW, saved) catch {};
+    if (!termios_safe.set(fd, .NOW, &quiet)) return readLine(allocator, max);
+    defer _ = termios_safe.set(fd, .NOW, &saved);
 
     return readLine(allocator, max);
 }

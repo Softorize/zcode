@@ -6,6 +6,7 @@ const removed_commands = @import("../core/removed_commands.zig");
 const terminal_response = @import("../core/terminal_response.zig");
 const terminal_caps = @import("../core/terminal_caps.zig");
 const term_restore = @import("../core/term_restore.zig");
+const termios_safe = @import("../core/termios_safe.zig");
 const repl_help = @import("repl_help.zig");
 
 pub const TerminalRawMode = struct {
@@ -16,7 +17,11 @@ pub const TerminalRawMode = struct {
         const fd = std.Io.File.stdin().handle;
         if (std.c.isatty(fd) == 0) return;
 
-        const current = std.posix.tcgetattr(fd) catch return;
+        // Through `termios_safe` rather than `std.posix`: the std wrapper maps
+        // EBADF to `unreachable`, which in a release build trapped instead of
+        // falling back to canonical mode -- see that module's header for the
+        // ubuntu-latest crash the bench/tui tier recorded.
+        const current = termios_safe.get(fd) orelse return;
         self.saved = current;
 
         var raw = current;
@@ -33,7 +38,7 @@ pub const TerminalRawMode = struct {
         raw.cc[@backingInt(std.posix.V.MIN)] = 1;
         raw.cc[@backingInt(std.posix.V.TIME)] = 0;
 
-        std.posix.tcsetattr(fd, .NOW, raw) catch return;
+        if (!termios_safe.set(fd, .NOW, &raw)) return;
         self.enabled = true;
         // reliability-03: publish the pre-raw termios to process scope so the
         // signal / panic / fault handlers in main.zig can put the terminal
@@ -81,7 +86,7 @@ pub const TerminalRawMode = struct {
         // prompt that is going away with the raw mode; dropping it here matches
         // what `drainPendingInput` does to the tty's own buffer.
         clearPushBack();
-        std.posix.tcsetattr(fd, .NOW, self.saved) catch {};
+        _ = termios_safe.set(fd, .NOW, &self.saved);
         self.enabled = false;
         // reliability-03: the tty is the user's again -- a later signal must
         // not re-apply a now-stale termios over it.

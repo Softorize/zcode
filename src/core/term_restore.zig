@@ -20,6 +20,7 @@
 //! the flag also observes the saved struct.
 
 const std = @import("std");
+const termios_safe = @import("termios_safe.zig");
 
 /// True while the tty is in raw mode and `saved_termios` holds the state to
 /// put back. Atomic because the reader is a signal handler.
@@ -81,7 +82,7 @@ pub fn restore() void {
         const fd: std.posix.fd_t = @intCast(raw_fd.load(.acquire));
         // Best-effort: if this fails the write below still un-does the
         // terminal's own modes, which is the larger half of the damage.
-        std.posix.tcsetattr(fd, .NOW, saved_termios) catch {};
+        _ = termios_safe.set(fd, .NOW, &saved_termios);
         raw_active.store(false, .release);
     }
 

@@ -4,7 +4,7 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
-### Parity benchmark, round 13 (0.12.89)
+### Parity benchmark, round 13 (0.12.90)
 
 Round 13 of the parity loop, seven lanes. A twelfth completeness pass had taken
 the scripted suite to 491 scenarios and the score to 483/491; this round closes
@@ -19,6 +19,26 @@ through a real pseudo-terminal, reference 25/25 and zcode 19/25), removes a flat
 reporting a stale commit hash. The ratchet in `bench/baseline.json` went from
 483 to 491 ids and nothing was removed. Every item below is a zcode behaviour
 change unless its bullet names a benchmark, CI or documentation file.
+
+#### Found by the new interactive tier, on Linux only
+
+- fix(repl): an interactive session no longer aborts at startup when the
+  terminal refuses `TCGETS`. `std.posix.tcgetattr` maps `EBADF` to
+  `unreachable` and `std.posix.tcsetattr` maps `EBADF` **and** `EINVAL` to
+  `unreachable`, so in a release build the `catch return` beside each call --
+  already the right policy, "leave the terminal in canonical mode and carry
+  on" -- could never run: the process took an illegal instruction first. The
+  new `bench/tui/` tier caught it on ubuntu-latest, where 23 of 25 scenarios
+  failed with exit 134 and a stack ending in `repl_input.enable` ->
+  `repl.run` -> `runInteractive`. The two calls now go through
+  `src/core/termios_safe.zig`, which reports any refusal as a value (`null` /
+  `false`) because every caller in the tree already treats every failure the
+  same way. `core/term_restore.zig` is the sharpest of them: it runs from the
+  signal and panic handlers, where a trap means the user's terminal is never
+  put back. `provider_login.zig`'s no-echo password read is converted too, so
+  a terminal that cannot be queried falls back to an echoing read instead of
+  killing the login. Three regression tests pin a non-terminal descriptor, a
+  closed one (the exact `EBADF` that trapped) and a refused `set`.
 
 #### Documented keys and flags with no reader
 
