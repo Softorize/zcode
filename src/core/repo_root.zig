@@ -12,6 +12,16 @@
 //! per tool call, one turn ended up spawning `git` fifteen times for the same
 //! unchanged directory.
 //!
+//! The fix-up pass added two more that the profile could not see because the
+//! bench sandbox configures no hooks: `hooks.resolveProjectDir`, which runs
+//! once per hook COMMAND (a configured PreToolUse+PostToolUse pair therefore
+//! paid two git children on every tool call), and `skills.resolveProjectDir`,
+//! once per skill render. Those two also have to agree with `trust`'s answer:
+//! `CLAUDE_PROJECT_DIR` and `${CLAUDE_PROJECT_DIR}` are supposed to name the
+//! root that `.claude/` was resolved against, and a memoized trust root beside
+//! an unmemoized hook root is how they come apart. `spawnGitRevParse` below
+//! records which callers deliberately do NOT come through here, and why.
+//!
 //! Measured with `sample(1)` on a ReleaseFast build driven by a zero-latency
 //! stand-in endpoint, so no model time is in the figure: of 9,381 main-thread
 //! samples across 11 turns, ~7,900 (84%) were this one question being asked
@@ -135,9 +145,33 @@ fn store(dir: []const u8, answer: ?[]const u8) void {
     }
 }
 
-/// The uncached question. Kept private so there is exactly one place that
-/// knows the git invocation, and so a caller cannot accidentally reintroduce
-/// the per-turn spawn by reaching past the memo.
+/// The uncached question. Kept private so a caller cannot reach past the memo
+/// and reintroduce the per-turn spawn through this module.
+///
+/// It is NOT the only `git rev-parse --show-toplevel` in the tree, and the two
+/// that remain are deliberate rather than overlooked. Both ask in order to
+/// drive an action on the answer, which is exactly the case the memo's "the
+/// root is fixed for the run" assumption does not cover:
+///
+///   * `session/bundles.zig`'s `detectRepoRoot` -- a checkpoint capture or
+///     restore. The restore runs `git reset --hard` and `git clean -fd` in the
+///     root it is handed, so a stale answer is a destructive action in the
+///     wrong tree: after a mid-session `git init` the memo still names the
+///     ENCLOSING repo, and cleaning that one would delete the inner checkout
+///     the user meant to roll back. It is also user-initiated and rare, so the
+///     one spawn is on no measured path.
+///   * `cli/worktree_launch.zig`'s `repoRoot` / `gitWorkingTree` -- the
+///     documented separate-checkout refusal. `gitWorkingTree` is asked about a
+///     directory a `WorktreeCreate` hook created DURING this process, i.e. the
+///     one transition a memo is allowed to miss; serving a cached "not in a
+///     repo" there would turn a refusal into an acceptance, and a fail-closed
+///     security check does not get to be fast. `repoRoot` runs once per
+///     `zcode --worktree` launch.
+///
+/// Everything that asks in order to LOCATE files under a root -- `trust`,
+/// `instructions`, `hooks` (`CLAUDE_PROJECT_DIR`) and `skills`
+/// (`${CLAUDE_PROJECT_DIR}`) -- goes through `find`, which is also what keeps
+/// those four from disagreeing about which workspace they are in.
 fn spawnGitRevParse(allocator: std.mem.Allocator, dir: []const u8) !?[]u8 {
     const argv = [_][]const u8{ "git", "-C", dir, "rev-parse", "--show-toplevel" };
     const result = std.process.run(allocator, rt.io, .{
