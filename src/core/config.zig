@@ -37,6 +37,12 @@ pub const Config = struct {
     default_model: []u8,
     available_models: []u8,
     fallback_provider: []u8,
+    /// The fallback model *chain*, comma-separated and already resolved to
+    /// concrete model ids: "Configure one or more fallback models and Claude
+    /// Code tries them in order". One scalar field so it has one owner and one
+    /// free; `core/fallback_model.zig` owns the comma spelling's semantics, and
+    /// every reader iterates it from there rather than reading the field as a
+    /// single model id. Empty means no fallback is configured.
     fallback_model: []u8,
     /// Small/fast model used for cheap secondary passes (e.g. the WebFetch
     /// `prompt`-summarization pass). When the active provider is Anthropic the

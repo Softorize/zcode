@@ -77,6 +77,7 @@ const command_canonical = @import("core/command_canonical.zig");
 const cc_stub_commands = @import("core/cc_stub_commands.zig");
 const removed_commands = @import("core/removed_commands.zig");
 const model_alias = @import("core/model_alias.zig");
+const fallback_model_mod = @import("core/fallback_model.zig");
 const model_allowlist = @import("core/model_allowlist.zig");
 const deprecation = @import("core/deprecation.zig");
 const shell_completion = @import("core/shell_completion.zig");
@@ -4847,7 +4848,13 @@ fn appendConfiguredCatalogModels(
         try appendCatalogModel(allocator, list, cfg.default_model, ctx, .configured);
     }
     if (cfg.fallback_model.len > 0 and std.mem.eql(u8, cfg.fallback_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.fallback_model, ctx, .configured);
+        // `fallback_model` is a comma-separated chain, so every entry is a
+        // model this session may end up on and belongs in the catalog; the
+        // field as a whole is not a model id.
+        var chain = fallback_model_mod.iterate(cfg.fallback_model);
+        while (chain.next()) |entry| {
+            try appendCatalogModel(allocator, list, entry, ctx, .configured);
+        }
     }
     if (cfg.preprocessor_enabled and cfg.preprocessor_model.len > 0 and std.mem.eql(u8, cfg.preprocessor_provider, provider_name)) {
         try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx, .configured);

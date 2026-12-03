@@ -257,7 +257,6 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
 fn resolveModelAliases(allocator: std.mem.Allocator, cfg: *Config) !void {
     const fields = [_]*[]u8{
         &cfg.default_model,
-        &cfg.fallback_model,
         &cfg.small_fast_model,
     };
     for (fields) |field| {
@@ -266,6 +265,19 @@ fn resolveModelAliases(allocator: std.mem.Allocator, cfg: *Config) !void {
         defer resolved.deinit(allocator);
         if (std.mem.eql(u8, resolved.model, field.*)) continue;
         try cfg.setOwnedString(allocator, field, resolved.model);
+    }
+
+    // `fallback_model` is a chain, not one model name, so each entry gets the
+    // same alias/remap treatment -- `resolveChain` over `resolve`. Routing it
+    // through the scalar loop above would have matched `opus,haiku` against the
+    // alias table as a single token, missed, and put that literal on the wire.
+    if (cfg.fallback_model.len > 0) {
+        if (model_alias.resolveChain(allocator, cfg.fallback_model)) |resolved| {
+            defer allocator.free(resolved);
+            if (!std.mem.eql(u8, resolved, cfg.fallback_model)) {
+                try cfg.setOwnedString(allocator, &cfg.fallback_model, resolved);
+            }
+        } else |_| {}
     }
 }
 
@@ -458,14 +470,14 @@ fn applySettingsJsonBridge(
         // single-entry form of an array and refusing it would only produce a
         // silent no-op.
         //
-        // Two documented narrowings, both inherited from the `--fallback-model`
-        // flag arm in `main.zig` rather than invented here:
-        //   * zcode's `fallback_model` is ONE model name, so the chain's first
-        //     usable entry drives the existing single-hop swap in
-        //     `agent_history.callModel`. The flag already narrows the same way.
-        //   * the value may be an alias (`haiku`), which `resolveModelAliases`
-        //     turns into a model id at the end of `load()` -- after this
-        //     bridge, which is exactly why the bridge stores the raw spelling.
+        // The whole array is kept, joined with commas into the one scalar field
+        // `core/fallback_model.zig` iterates -- "Claude Code tries them in
+        // order", so dropping everything after the first entry would have made
+        // a configured chain a single hop.
+        //
+        // Each entry may be an alias (`haiku`), which `resolveModelAliases`
+        // turns into a model id at the end of `load()` -- after this bridge,
+        // which is exactly why the bridge stores the raw spellings.
         // `--fallback-model` is applied after `load()` returns and so still
         // outranks this key, as "takes precedence over this key for one
         // session" requires.
@@ -474,12 +486,17 @@ fn applySettingsJsonBridge(
         // that defines it supplies the whole chain" -- which is what the
         // last-source-wins loop this sits in already does for a scalar.
         if (settings_sources.getArray(parsed.value, "fallbackModel")) |chain| {
+            var joined: std.array_list.Managed(u8) = .init(allocator);
+            defer joined.deinit();
             for (chain) |item| {
                 if (item != .string) continue;
                 const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
                 if (trimmed.len == 0) continue;
-                try cfg.setOwnedString(allocator, &cfg.fallback_model, trimmed);
-                break;
+                if (joined.items.len > 0) try joined.append(',');
+                try joined.appendSlice(trimmed);
+            }
+            if (joined.items.len > 0) {
+                try cfg.setOwnedString(allocator, &cfg.fallback_model, joined.items);
             }
         } else if (settings_sources.getString(parsed.value, "fallbackModel")) |single| {
             const trimmed = std.mem.trim(u8, single, " \t\r\n");
@@ -4684,12 +4701,15 @@ test "settings.json promptCacheTtl/modelOverrides/fallbackModel bridge into Conf
 
     try testing.expectEqualStrings("1h", loaded.config.prompt_cache_ttl);
 
-    // The chain's FIRST entry drives zcode's single-hop fallback, and the
-    // alias it was written as has become a model id by the end of load().
-    try testing.expectEqualStrings(
+    // The WHOLE chain is kept, in order, with each alias it was written as
+    // turned into a model id by the end of load(). Keeping only the first entry
+    // would have made a configured chain a single hop.
+    const expected_chain = try std.fmt.allocPrint(allocator, "{s},{s}", .{
         model_alias.getDefaultHaikuModel(),
-        loaded.config.fallback_model,
-    );
+        model_alias.getDefaultOpusModel(),
+    });
+    defer allocator.free(expected_chain);
+    try testing.expectEqualStrings(expected_chain, loaded.config.fallback_model);
 
     try testing.expectEqual(@as(usize, 1), loaded.config.model_overrides.items.len);
     try testing.expectEqualStrings(

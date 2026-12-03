@@ -1883,25 +1883,21 @@ pub fn main(init: std.process.Init) !void {
             try std_io.stderrWriter().writeAll("error: --fallback-model only works with --print.\n");
             std.process.exit(2);
         }
-        // Claude accepts a comma-separated chain and retries each in order;
-        // zcode's fallback_model field is a single model name today, so the
-        // first entry drives the existing single-hop fallback (documented
-        // narrowing -- a full chain is a follow-on for whichever package
-        // extends agent_runtime.zig's retry loop).
-        var it = std.mem.splitScalar(u8, raw, ',');
-        if (it.next()) |first| {
-            const trimmed = std.mem.trim(u8, first, " \t");
-            if (trimmed.len > 0) {
-                // "Each entry accepts a model name or alias", so `haiku` has
-                // to become a model id. config_parse.resolveModelAliases does
-                // this for the `fallbackModel` setting, but it ran during
-                // load() -- before this flag was applied -- so a bare alias on
-                // the flag would reach the wire as the model id `haiku`, which
-                // no provider serves. Resolve it here, at the flag's own seam.
-                const resolved = try @import("core/model_alias.zig").resolve(allocator, trimmed);
-                defer resolved.deinit(allocator);
-                try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.fallback_model, resolved.model);
-            }
+        // "Set a chain for one session with the --fallback-model flag, which
+        // accepts a comma-separated list" -- the WHOLE list, which
+        // `cfg.fallback_model` carries comma-separated and
+        // `core/fallback_model.zig` walks one entry per overload burst.
+        //
+        // "Each entry accepts a model name or alias", so `haiku` has to become
+        // a model id. config_parse.resolveModelAliases does this for the
+        // `fallbackModel` setting, but it ran during load() -- before this flag
+        // was applied -- so a bare alias on the flag would reach the wire as
+        // the model id `haiku`, which no provider serves. Resolve the chain
+        // here, at the flag's own seam.
+        const resolved_chain = try @import("core/model_alias.zig").resolveChain(allocator, raw);
+        defer allocator.free(resolved_chain);
+        if (resolved_chain.len > 0) {
+            try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.fallback_model, resolved_chain);
         }
     }
     if (opts.await_initialize and !(opts.input_format != null and std.mem.eql(u8, opts.input_format.?, "stream-json"))) {

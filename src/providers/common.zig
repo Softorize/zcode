@@ -2028,6 +2028,31 @@ pub fn allowStreamRequest(cb: *circuit_breaker_mod.CircuitBreaker) error{Circuit
     if (!cb.allowRequest()) return error.CircuitBreakerOpen;
 }
 
+/// Whether a failed request counts against the provider's circuit breaker.
+///
+/// A breaker is how one layer stops hammering a provider it keeps failing
+/// against, so it may only count the errors that layer actually decides
+/// about. An overload (529, or a 503 that maps to the same class) is not one
+/// of those: no adapter's `streamLive` retries it and Anthropic's `send` hands
+/// it straight up, because the RUN of consecutive overloads is counted one
+/// layer up in `agent_history.callWithAdapter` -- and that count is what paces
+/// the retries (`backoff.overloadRetryBudget`) and arms the documented
+/// `--fallback-model` chain swap (`backoff.MAX_CONSECUTIVE_529`).
+///
+/// Counting it here made the breaker a SECOND, stricter authority on the same
+/// question, and the stricter one silently won: a model that stayed overloaded
+/// burned `failure_threshold` requests, tripped the breaker, and the turn died
+/// on `CircuitBreakerOpen` -- with a configured fallback chain's later entries
+/// never tried and the overload budget (8 by default) never spent.
+///
+/// Nothing becomes unbounded as a result. The turn-level loop caps the run per
+/// model, and the adapter -- breaker included -- is rebuilt per
+/// `agent_history.callModel`, so this breaker never carried overload state
+/// across a turn to begin with.
+pub fn breakerCountsFailure(err: anyerror) bool {
+    return err != error.ServerOverloaded;
+}
+
 /// Record a streaming request's outcome on the breaker and pass the result
 /// through unchanged. See `allowStreamRequest`.
 pub fn recordStreamOutcome(
@@ -2035,7 +2060,7 @@ pub fn recordStreamOutcome(
     result: anyerror![]const u8,
 ) anyerror![]const u8 {
     const body = result catch |err| {
-        cb.recordFailure();
+        if (breakerCountsFailure(err)) cb.recordFailure();
         return err;
     };
     cb.recordSuccess();
@@ -2071,6 +2096,33 @@ test "a streaming request opens, and closes, the provider's circuit breaker" {
         try std.testing.expectEqualStrings("frames", body);
     }
     try std.testing.expectEqual(circuit_breaker_mod.CircuitBreaker.State.closed, cb.state);
+}
+
+test "an overload does not count against the breaker, so the turn loop keeps its budget" {
+    // The overload class is paced, budgeted and swapped away from one layer up
+    // (agent_history.callWithAdapter + the --fallback-model chain). A breaker
+    // that counted it too was a second, stricter cap: with a threshold of 2 the
+    // third overload became CircuitBreakerOpen, which is neither retryable nor
+    // a signal the fallback chain can act on, so the chain's later entries were
+    // unreachable.
+    var cb = circuit_breaker_mod.CircuitBreaker.init(2, 30);
+    var overloads: usize = 0;
+    while (overloads < 6) : (overloads += 1) {
+        try allowStreamRequest(&cb);
+        try std.testing.expectError(
+            error.ServerOverloaded,
+            recordStreamOutcome(&cb, @as(anyerror![]const u8, error.ServerOverloaded)),
+        );
+    }
+    try std.testing.expectEqual(circuit_breaker_mod.CircuitBreaker.State.closed, cb.state);
+    try allowStreamRequest(&cb);
+
+    // Every other failure class still counts: the breaker is unchanged for the
+    // errors this layer does decide about.
+    try std.testing.expect(breakerCountsFailure(error.HttpTransport));
+    try std.testing.expect(breakerCountsFailure(error.RateLimited));
+    try std.testing.expect(breakerCountsFailure(error.ConnectionRefused));
+    try std.testing.expect(!breakerCountsFailure(error.ServerOverloaded));
 }
 
 /// Resilient HTTP call with circuit breaker and exponential backoff.

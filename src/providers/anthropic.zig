@@ -383,7 +383,12 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         defer allocator.free(headers);
 
         const raw = common.callHttpJsonForGeneration(allocator, endpoint, headers, body_buf.items(), self.timeout_ms) catch |err| {
-            self.cb.recordFailure();
+            // The overload class is the one error this loop does not decide
+            // about -- it is handed straight up (see the long note at the
+            // `return err` below) -- so it is not this loop's failure to
+            // record either. `common.breakerCountsFailure` owns that rule and
+            // the reasoning behind it.
+            if (common.breakerCountsFailure(err)) self.cb.recordFailure();
             if (try_cache_directive and err == error.HttpStatusCode) {
                 std.log.warn("anthropic: cache directive unsupported, retrying without cache", .{});
                 try_cache_directive = false;
