@@ -1262,6 +1262,7 @@ test "parseInitializeInfo ignores empty instructions string" {
 // -- mcp-08 content transform tests --
 
 const test_helpers = @import("../core/test_helpers.zig");
+const env_mod = @import("../core/env.zig");
 
 test "transform inlines a resource with text behind a provenance prefix" {
     const raw =
@@ -1529,6 +1530,74 @@ test "transform spills an oversized text result via shouldSpill" {
     try testing.expect(out.len < big_len);
     try testing.expect(std.mem.indexOf(u8, out, spill_dir) != null);
     try testing.expect(std.mem.indexOf(u8, out, "saved to") != null);
+}
+
+test "transform persists a result under 50,000 chars once MAX_MCP_OUTPUT_TOKENS is lowered" {
+    // "You can adjust the maximum allowed MCP output tokens using the
+    // MAX_MCP_OUTPUT_TOKENS environment variable" (default 25,000), and "when
+    // a successful result with no image content exceeds the token limit,
+    // Claude Code saves it to a file and replaces it in the conversation with
+    // a message that names the file path".
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const spill_dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(spill_dir);
+
+    // 4,000 characters: far under the 50,000-character rule, so only a lowered
+    // token ceiling can push it out of line. The tail marker is what must stop
+    // reaching the model.
+    const marker = "TAIL-MARKER-7B52";
+    const filler_len = 4_000 - marker.len;
+    const filler = try testing.allocator.alloc(u8, filler_len);
+    defer testing.allocator.free(filler);
+    @memset(filler, 'b');
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try body.appendSlice("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"");
+    try body.appendSlice(filler);
+    try body.appendSlice(marker);
+    try body.appendSlice("\"}]}}");
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // Unset: 25,000 tokens is ~100,000 characters, so a 4,000-character result
+    // is inlined whole. This is the arm that must not change.
+    {
+        const out = try extractToolCallResultTextCtx(testing.allocator, body.items(), .{
+            .server_name = "mmot-server",
+            .spill_dir = spill_dir,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, marker) != null);
+    }
+
+    // Lowered to 100 tokens (~400 characters): the result is written to a file
+    // and replaced by its path, so the tail never reaches the model.
+    try env_mod.setOverride(output_limits.MAX_MCP_OUTPUT_TOKENS_ENV, "100");
+    {
+        const out = try extractToolCallResultTextCtx(testing.allocator, body.items(), .{
+            .server_name = "mmot-server",
+            .spill_dir = spill_dir,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, marker) == null);
+        try testing.expect(std.mem.indexOf(u8, out, spill_dir) != null);
+        try testing.expect(std.mem.indexOf(u8, out, "saved to") != null);
+    }
+
+    // A tool that declares its own limit is exempt: the annotation applies
+    // "regardless of what MAX_MCP_OUTPUT_TOKENS is set to" for text content.
+    {
+        const out = try extractToolCallResultTextCtx(testing.allocator, body.items(), .{
+            .server_name = "mmot-server",
+            .spill_dir = spill_dir,
+            .max_result_size_chars = 200_000,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, marker) != null);
+    }
 }
 
 // -- mcp-13 reconnect / session-expiry tests --

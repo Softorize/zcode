@@ -1017,8 +1017,13 @@ pub fn buildCacheHints(
     // `request.cache_hints.len > 0`. `DISABLE_PROMPT_CACHING` is documented to
     // hold "for all models (takes precedence over per-model settings)", so it
     // is OR-ed in here -- the one place every provider reads -- rather than in
-    // an adapter, which would leave the other providers caching.
-    if (!cfg.prompt_cache_hints_enabled or prompt_cache_env.cachingDisabledByEnv()) {
+    // an adapter, which would leave the other providers caching. The per-model
+    // arms (`DISABLE_PROMPT_CACHING_SONNET` and friends) read the same seam
+    // against `cfg.default_model`, which `config_parse.resolveModelAliases`
+    // has already turned into the concrete id this turn goes out on.
+    if (!cfg.prompt_cache_hints_enabled or
+        prompt_cache_env.cachingDisabledForModel(cfg.default_model))
+    {
         return allocator.alloc(types.CacheHint, 0);
     }
 
@@ -2438,6 +2443,43 @@ test "DISABLE_PROMPT_CACHING empties the cache hints, which is how every provide
     // value does not switch it back on.
     try env_mod.setOverride("DISABLE_PROMPT_CACHING", "0");
     cfg.prompt_cache_hints_enabled = false;
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len,
+    );
+}
+
+test "DISABLE_PROMPT_CACHING_SONNET empties the hints on a Sonnet run only" {
+    // "Set to 1 to disable prompt caching for the default Sonnet model." The
+    // arm reads the same seam as the blanket switch, so a Sonnet turn loses
+    // the system, messages and tools breakpoints together while an Opus turn
+    // in the same environment keeps all three.
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // The pinned id is what `sonnet` resolves to, which is how an operator
+    // points the alias at a deployment a gateway actually serves.
+    try env_mod.setOverride("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-4-5-20250929");
+    try env_mod.setOverride("DISABLE_PROMPT_CACHING_SONNET", "1");
+
+    try cfg.setOwnedString(testing.allocator, &cfg.default_model, "claude-sonnet-4-5-20250929");
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len,
+    );
+
+    try cfg.setOwnedString(testing.allocator, &cfg.default_model, "claude-opus-4-6");
+    try testing.expect((try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len > 0);
+
+    // The Opus arm is the one that covers that turn.
+    try env_mod.setOverride("DISABLE_PROMPT_CACHING_OPUS", "1");
     try testing.expectEqual(
         @as(usize, 0),
         (try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len,
