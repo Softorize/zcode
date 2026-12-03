@@ -16,6 +16,7 @@ const plugins_mod = @import("../core/plugins.zig");
 const agents_mod = @import("../core/agents.zig");
 const settings_sources = @import("../core/settings_sources.zig");
 const restricted_mode = @import("../core/restricted_mode.zig");
+const bare_mode = @import("../core/bare_mode.zig");
 const headers_helper = @import("headers_helper.zig");
 const http_common = @import("../providers/common.zig");
 const egress = @import("../core/egress.zig");
@@ -1537,10 +1538,32 @@ pub const Client = struct {
         // discovery modules read it.
         const restricted = restricted_mode.active();
 
+        // bench-r13: `--bare` is the same shape, for the same reason. Its two
+        // documented halves are "skipping auto-discovery of ... MCP servers"
+        // AND "MCP servers: only servers supplied on the command line connect,
+        // for example with `--mcp-config`" -- so it silences the discovered
+        // sources and keeps the flag's. zcode used to answer it one level up by
+        // leaving `enableScopedConfig` off, which delivered the first half and
+        // broke the second: `--mcp-config`'s servers are installed into this
+        // merge BY this load, so a `--bare --mcp-config` run connected nothing
+        // at all, and `scopedConfigActive()` stayed false so
+        // `rpcRequestForServer` dropped to the unpoliced legacy registry. Same
+        // trap `--restricted` fell into in round 2, same way out.
+        //
+        // `bare_mode.enabled()` and not `Config.bare` for the reason above: the
+        // `ZCODE_SIMPLE` / `CLAUDE_CODE_SIMPLE` spelling is then covered here
+        // by construction, exactly as it is in every other discovery gate.
+        const bare = bare_mode.enabled();
+
+        // The discovered sources: found by scanning the workspace or the
+        // launching user's home, as opposed to named on this command line.
+        // Both lockdowns silence all of them.
+        const skip_discovered = restricted or bare;
+
         // user scope: the legacy `{name, transport}` registry, imported so an
         // existing `mcp add` server is not lost when scoped config takes over.
         var user_result: mcp_config.ParseResult = .{ .servers = &.{}, .errors = &.{} };
-        if (!restricted) {
+        if (!skip_discovered) {
             if (std.Io.Dir.cwd().readFileAlloc(rt.io, self.registry_path, self.allocator, .limited(512 * 1024))) |bytes| {
                 defer self.allocator.free(bytes);
                 user_result = try mcp_config.importLegacyRegistry(self.allocator, bytes, .user);
@@ -1575,7 +1598,7 @@ pub const Client = struct {
         // within the user scope (concatServerConfigs keeps `b`'s entries
         // last; mergeScopes's within-scope merge keeps the last occurrence
         // of a given name).
-        var claude_json_user: mcp_config.ParseResult = if (restricted)
+        var claude_json_user: mcp_config.ParseResult = if (skip_discovered)
             .{ .servers = &.{}, .errors = &.{} }
         else
             try mcp_config.loadClaudeDotJsonUserScope(self.allocator, true);
@@ -1588,7 +1611,7 @@ pub const Client = struct {
 
         // project scope: `.mcp.json` parent traversal, closest-wins, with
         // `${VAR}` expansion against the live environment.
-        var project_result: mcp_config.ParseResult = if (restricted)
+        var project_result: mcp_config.ParseResult = if (skip_discovered)
             .{ .servers = &.{}, .errors = &.{} }
         else
             try mcp_config.loadProjectScope(self.allocator, cwd, true);
@@ -1619,7 +1642,7 @@ pub const Client = struct {
 
         // config-layout-12: `~/.claude.json`'s `projects["<cwd>"].mcpServers`
         // is the reference's local (per-project) MCP scope.
-        var claude_json_local: mcp_config.ParseResult = if (restricted)
+        var claude_json_local: mcp_config.ParseResult = if (skip_discovered)
             .{ .servers = &.{}, .errors = &.{} }
         else
             try mcp_config.loadClaudeDotJsonLocalScope(self.allocator, cwd, true);
@@ -1675,6 +1698,15 @@ pub const Client = struct {
         // (`restricted_mode.skipsWorkspaceExtensions`), so this would come back
         // empty anyway; it is spelled out here so the merge's source list reads
         // the same as the documented row.
+        //
+        // bench-r13: `restricted` and NOT `skip_discovered` on purpose. A bare
+        // run discovers no INSTALLED plugin either -- `core/plugins.zig`'s
+        // `list()` already asks `bare_mode.skipsDiscovery()` -- but it keeps the
+        // `--plugin-dir`/`--plugin-url` carve-out that `core/bare_mode.zig`
+        // documents ("it does not make a flag-loaded extension inert"), and a
+        // plugin the launcher named on the command line is the launcher's own
+        // voice, like `--mcp-config`. Silencing the bucket here would overrule
+        // that narrowing instead of adding to it.
         var plugin_servers: []mcp_config.ServerConfig = if (restricted)
             &.{}
         else
@@ -3399,24 +3431,26 @@ pub const Client = struct {
             return error.ServerNotFound;
         }
 
-        // bench-r7 (round 2): and a restricted run never reaches the fallback
-        // at all, whatever left scoped config off.
+        // bench-r7 (round 2) / bench-r13: and a locked-down run never reaches
+        // the fallback at all, whatever left scoped config off.
         //
         // This is the unpoliced path -- no `allowedMcpServers`/
         // `deniedMcpServers`, no approval filter -- and
         // `{zcode_home}/mcp/servers.json` is a user-scope file, one of the
-        // registries the lockdown's documented row says a restricted session
-        // does not read. `loadScopedConfig` already drops it as a SOURCE, so in
-        // an ordinary restricted run the merged set is authoritative and this
-        // line is unreachable. It is here because the gate above is keyed on
-        // something else entirely (`scoped_loaded`), and a future switch that
-        // turns the load off -- `--restricted --bare` is one today -- must not
-        // silently re-open a registry with every policy check skipped.
+        // registries `--restricted`'s documented row says a restricted session
+        // does not read and one `--bare` does not auto-discover either (bare
+        // mode connects "only servers supplied on the command line").
+        // `loadScopedConfig` already drops it as a SOURCE for both, so in an
+        // ordinary restricted or bare run the merged set is authoritative and
+        // this line is unreachable. It is here because the gate above is keyed
+        // on something else entirely (`scoped_loaded`), and a future switch
+        // that turns the load off must not silently re-open a registry with
+        // every policy check skipped.
         //
         // `ServerNotFound` and not a bespoke error: the registry is not a
         // source for this run, so a name only it knows really is not
         // configured here.
-        if (restricted_mode.active()) return error.ServerNotFound;
+        if (restricted_mode.active() or bare_mode.enabled()) return error.ServerNotFound;
 
         // Legacy fallback: the flat `{name, transport}` registry path. Reached
         // only when scoped config is off (`--safe-mode`, and the hermetic unit
@@ -7707,7 +7741,9 @@ test "mcp-ide-05: the headersHelper gate options are derived, not hardcoded open
 // The three tests below pin the shape that replaces it, each with the
 // un-restricted control arm that stops it passing vacuously.
 
-/// Shared fixture for the restricted-mode scoped-config tests: a hermetic HOME
+/// Shared fixture for the restricted-mode scoped-config tests -- and, since
+/// `--bare` narrows the same sources in the same load, for the bare-mode ones
+/// below: a hermetic HOME
 /// (so `~/.claude.json` and `{zcode_home}/policy/settings.json` are this test's
 /// own files, not the developer's) with `{HOME}/.zcode` pre-created so
 /// `paths.resolve` picks it over `$XDG_CONFIG_HOME`.
@@ -7730,10 +7766,14 @@ fn leaveRestrictedModeForTest() void {
     settings_sources.installEnabledSources(null);
 }
 
-/// `--mcp-config`-supplied servers, handed to the client the way `main` does.
+/// `--mcp-config`-supplied servers, handed to the client the way `main` does --
+/// including the `from_cli_flag` provenance stamp `loadCliMcpConfig` applies,
+/// without which the fixture would be a `~/.claude.json` local entry wearing
+/// the flag's name.
 fn installCliMcpServerForTest(client: *Client, json: []const u8, strict: bool) !void {
     const parsed = try mcp_config.parseMcpJson(client.allocator, json, .local, false);
     if (parsed.errors.len > 0) client.allocator.free(parsed.errors);
+    for (parsed.servers) |*s| s.from_cli_flag = true;
     client.setCliMcpConfig(parsed.servers, strict);
 }
 
@@ -7875,4 +7915,261 @@ test "bench-r7 restricted r2: a managed deniedMcpServers entry still blocks unde
         error.McpServerBlockedByPolicy,
         client.rpcRequestForServer("launchersrv", "ping", "{}"),
     );
+}
+
+// ── bench-r13 bare mode ────────────────────────────────────────────────
+//
+// `--bare`'s documented contract is a PAIR, and only together do they say
+// anything useful: "skipping auto-discovery of your hooks, skills, custom
+// commands, subagents, installed plugins, MCP servers, auto memory, and
+// CLAUDE.md", and, under what bare mode limits, "MCP servers: only servers
+// supplied on the command line connect, for example with `--mcp-config`".
+//
+// zcode used to answer that by leaving `enableScopedConfig` off, which is the
+// same mistake round 1 made for `--restricted`: the switch gates the whole
+// merge, and the merge is the only installer of `--mcp-config`, the only
+// caller of the enterprise allow/deny policy, and what makes
+// `scopedConfigActive()` true so `rpcRequestForServer` fails closed. So a
+// `--bare --mcp-config` run connected nothing and dropped onto the unpoliced
+// legacy registry. `--bare` now narrows the SOURCES inside the load instead.
+
+/// Latch bare mode the way `src/cli/args.zig` does for `--bare`: the flag
+/// mirrors itself into `ZCODE_SIMPLE`, which is what every discovery gate
+/// (including this one) reads. Must be paired with `env.clearOverrides()`.
+fn enterBareModeForTest() !void {
+    try env.setOverride("ZCODE_SIMPLE", "1");
+}
+
+test "bench-r13 bare: --bare --mcp-config connects the flag's server while the repo's .mcp.json does not" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The auto-discovered half: a committed `.mcp.json` whose `command` would
+    // be SPAWNED with the parent environment on the first MCP call. This is
+    // the half a CI job reaches for `--bare` to be rid of.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"projsrv\":{\"command\":\"/nonexistent/proj\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+    try enterBareModeForTest();
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // A pre-existing `zcode mcp add` server: the user-scope legacy registry,
+    // which is auto-discovery too.
+    try client.add("legacysrv", "/nonexistent/legacy");
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"clisrv\":{\"command\":\"echo\"}}}", false);
+
+    // `--bare` is a headless-run flag, which is also the run mode whose
+    // approval carve-out auto-approves every `.mcp.json` server -- so this is
+    // the arm that has to stay shut.
+    client.setRunMode(.non_interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // "only servers supplied on the command line connect, for example with
+    // --mcp-config": the flag's server is in the merged set.
+    const cli_srv = client.serverConfigFor("clisrv") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("echo", cli_srv.command.?);
+
+    // "skipping auto-discovery of ... MCP servers": nothing the checkout or
+    // the home directory supplied is.
+    try testing.expect(client.serverConfigFor("projsrv") == null);
+    try testing.expect(client.serverConfigFor("legacysrv") == null);
+
+    // And the merged set is authoritative, so the unpoliced legacy fallback is
+    // never taken: a name only the legacy registry knows is refused rather
+    // than quietly connected with no policy check. This is the half that the
+    // old `enableScopedConfig`-off answer lost.
+    try testing.expectError(
+        error.ServerNotFound,
+        client.rpcRequestForServer("legacysrv", "ping", "{}"),
+    );
+}
+
+test "bench-r13 bare: control -- without ZCODE_SIMPLE both the repo and the legacy registry speak" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"projsrv\":{\"command\":\"/nonexistent/proj\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try client.add("legacysrv", "/nonexistent/legacy");
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"clisrv\":{\"command\":\"echo\"}}}", false);
+
+    // Trusted so the project-approval filter is not the thing under test here.
+    client.setConsentContext(.{ .workspace_trusted = true });
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // Every source speaks without the mode -- which is what makes the
+    // assertions above a statement about `--bare` and not about the fixture.
+    try testing.expect(client.serverConfigFor("clisrv") != null);
+    try testing.expect(client.serverConfigFor("projsrv") != null);
+    try testing.expect(client.serverConfigFor("legacysrv") != null);
+}
+
+test "bench-r13 bare: a managed deniedMcpServers entry still blocks under --bare" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The administrator's own file. `--bare` is set by whoever launches the
+    // CLI, so it may not overrule the policy scope -- the same limit
+    // `core/bare_mode.zig` spells out for hooks.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "managed-settings.json",
+        .data = "{\"deniedMcpServers\":[{\"serverName\":\"clisrv\"}]}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+    const managed_path = try std.fs.path.join(allocator, &.{ project_dir, "managed-settings.json" });
+    defer allocator.free(managed_path);
+
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+    try env.setOverride("ZCODE_MANAGED_SETTINGS_JSON", managed_path);
+    try enterBareModeForTest();
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"clisrv\":{\"command\":\"echo\"}}}", false);
+
+    client.setRunMode(.non_interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("clisrv") == null);
+    try testing.expectEqual(
+        mcp_config.DropReason.policy,
+        client.blockReasonFor("clisrv").?,
+    );
+    try testing.expectError(
+        error.McpServerBlockedByPolicy,
+        client.rpcRequestForServer("clisrv", "ping", "{}"),
+    );
+}
+
+test "bench-r13 bare: --strict-mcp-config under --bare is still only the flag's servers" {
+    // The two narrowings compose rather than fight: `--strict-mcp-config`
+    // short-circuits the merge to the CLI servers alone, and bare mode's
+    // source narrowing must not turn that into an empty set.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"projsrv\":{\"command\":\"/nonexistent/proj\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+    try enterBareModeForTest();
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"clisrv\":{\"command\":\"echo\"}}}", true);
+
+    client.setRunMode(.non_interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("clisrv") != null);
+    try testing.expect(client.serverConfigFor("projsrv") == null);
+}
+
+test "bench-r13 provenance: a --mcp-config server's headersHelper is not trust-gated, a .mcp.json one is" {
+    // The gate's inputs come from the client (`headersHelperOptions`), and the
+    // provenance comes from the merged `ServerConfig` -- so this drives both
+    // ends through the real seam rather than hand-building an `Options`.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // Never trusted, and nothing can be asked: the arm the documented trust
+    // table keeps a repo-supplied helper off in.
+    client.setRunMode(.non_interactive);
+    const opts = client.headersHelperOptions();
+    try testing.expect(!opts.workspace_trusted);
+    try testing.expect(!opts.interactive);
+    try testing.expect(!opts.allow_untrusted);
+
+    // Same scope, same helper, same options -- only the provenance differs.
+    var flag_cfg = mcp_config.ServerConfig{
+        .name = try allocator.dupe(u8, "clisrv"),
+        .scope = .local,
+        .type = .http,
+        .from_cli_flag = true,
+    };
+    defer flag_cfg.deinit(allocator);
+    flag_cfg.url = try allocator.dupe(u8, "https://x.example/mcp");
+    flag_cfg.headers_helper = try allocator.dupe(u8, "echo '{\"X-Token\":\"abc\"}'");
+
+    var disk_cfg = mcp_config.ServerConfig{
+        .name = try allocator.dupe(u8, "projsrv"),
+        .scope = .local,
+        .type = .http,
+    };
+    defer disk_cfg.deinit(allocator);
+    disk_cfg.url = try allocator.dupe(u8, "https://x.example/mcp");
+    disk_cfg.headers_helper = try allocator.dupe(u8, "echo '{\"X-Token\":\"abc\"}'");
+
+    // The operator named the file on their own command line: the helper runs,
+    // which is the documented "Claude Code runs the helper fresh on each
+    // connection, at session start and on reconnect".
+    const flag_headers = try headers_helper.getMcpServerHeaders(allocator, &flag_cfg, opts);
+    defer headers_helper.freeHeaders(allocator, flag_headers);
+    try testing.expectEqual(@as(usize, 1), flag_headers.len);
+    try testing.expectEqualStrings("abc", flag_headers[0].value);
+
+    // The same shell command line found in an untrusted checkout does not.
+    const disk_headers = try headers_helper.getMcpServerHeaders(allocator, &disk_cfg, opts);
+    defer headers_helper.freeHeaders(allocator, disk_headers);
+    try testing.expectEqual(@as(usize, 0), disk_headers.len);
 }

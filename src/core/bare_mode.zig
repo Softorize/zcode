@@ -16,9 +16,19 @@
 //! still deny under `--bare`, and an allow rule in the very same file must
 //! still allow -- while the `hooks` block in that file does not run. So the
 //! gate is consulted at each discovery entry point (hook dispatch, the
-//! skills/commands/agents/plugins `list()` scans, the MCP scoped-config
-//! switch, instruction-file discovery, the auto-memory chain) and never at
-//! the settings reader.
+//! skills/commands/agents/plugins `list()` scans, the MCP merge's source list,
+//! instruction-file discovery, the auto-memory chain) and never at the
+//! settings reader.
+//!
+//! "the MCP merge's source list" and deliberately not "the MCP scoped-config
+//! switch": the switch gates the whole merge, and the merge is the only
+//! installer of `--mcp-config`, the only caller of the enterprise allow/deny
+//! policy, and what makes the merged set authoritative so an unknown server
+//! fails closed instead of falling back to the unpoliced legacy registry.
+//! Turning it off therefore delivered "no auto-discovery" and broke "only
+//! servers supplied on the command line connect" in the same stroke. So
+//! `mcp/client.zig`'s `loadScopedConfig` silences the DISCOVERED sources and
+//! keeps the flag-supplied ones -- the same shape `--restricted` uses.
 //!
 //! Two limits on what this switch may do, both load-bearing:
 //!
@@ -54,7 +64,9 @@
 //! `enabled()` into `Config.bare`. Without that the run went half-bare --
 //! hooks, skills, commands, subagents, plugins and auto memory skipped, but
 //! CLAUDE.md still injected, the skills listing still rendered and MCP scoped
-//! config still enabled.
+//! config still enabled. (The MCP decision has since moved onto this module
+//! too, so `Config.bare` now carries only the CLAUDE.md and skills-listing
+//! halves -- but they are reason enough for the OR.)
 //!
 //! The `CLAUDE_CODE_SIMPLE` alias follows `core/env.zig`'s dual-name
 //! convention. No new toggles are invented here.

@@ -435,8 +435,16 @@ pub const CliOptions = struct {
     /// `core/bare_mode.zig` holds the contract and is the gate every skipped
     /// subsystem reads. This flag feeds it two ways, which are documented to
     /// agree: the ZCODE_SIMPLE env-equivalent set below (what the leaf
-    /// discovery modules and a spawned child see) and `Config.bare` set from
-    /// this field in main.zig (what prompt_engine and the MCP wiring see).
+    /// discovery modules, the MCP merge's source list and a spawned child see)
+    /// and `Config.bare` set from this field in main.zig (what prompt_engine
+    /// sees).
+    ///
+    /// The MCP half is the one with a second documented sentence: "only
+    /// servers supplied on the command line connect, for example with
+    /// `--mcp-config`". It is answered inside the scoped-config merge
+    /// (`mcp/client.zig`'s `loadScopedConfig` narrows the SOURCES) and not by
+    /// skipping the merge, because the merge is also the only installer of
+    /// `--mcp-config` and the only caller of the enterprise MCP policy.
     ///
     /// The env-equivalent is also an entry point in its own right -- an
     /// operator may export it with no flag -- so `Config.bare` is set from

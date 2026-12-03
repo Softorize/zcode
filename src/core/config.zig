@@ -561,9 +561,14 @@ pub const Config = struct {
     /// `~/.claude/settings.json` applies exactly as it does without the flag.
     ///
     /// This field is the in-process carrier for the callers that already hold
-    /// a `Config`: `core/prompt_engine.zig` (skips instruction-file discovery
-    /// and the skills listing) and `main.zig` (skips `mcp.enableScopedConfig`,
-    /// so only `--mcp-config` servers connect). The leaf discovery modules
+    /// a `Config`: today that is `core/prompt_engine.zig`, which skips
+    /// instruction-file discovery and the skills listing. The MCP half is NOT
+    /// read from here any more: "only servers supplied on the command line
+    /// connect" needs the scoped-config MERGE to still run (it is the only
+    /// installer of `--mcp-config` and the only caller of the enterprise
+    /// policy), so `mcp/client.zig`'s `loadScopedConfig` narrows the merge's
+    /// SOURCES off `bare_mode.enabled()` instead of `main.zig` skipping
+    /// `mcp.enableScopedConfig`. The leaf discovery modules
     /// that deliberately do not depend on this file -- `core/hooks*.zig`,
     /// `core/skills.zig`, `core/commands.zig`, `core/agents.zig`,
     /// `core/plugins.zig`, `core/memory_gate.zig` -- read the same decision

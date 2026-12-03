@@ -205,14 +205,28 @@ pub const ServerConfig = struct {
     disabled: bool = false,
     plugin_source: ?[]u8 = null,
 
-    /// True when THIS invocation supplied the entry via `--mcp-config`, as
-    /// opposed to finding it in a file on disk. Not a scope (CLI entries join
-    /// the `local` scope for precedence, so the scope field cannot carry it),
-    /// but the distinction the startup-connect policy turns on: the "waits
-    /// for still-pending servers before running the first turn" behaviour is
-    /// documented for `--mcp-config` with `-p`, not for every server the user
-    /// happens to have configured. Set by the `--mcp-config` loader; false
-    /// for every parsed-from-disk scope.
+    /// PROVENANCE: true when THIS invocation supplied the entry via
+    /// `--mcp-config` (a path, or inline JSON, named on the command line), as
+    /// opposed to finding it in a file on disk. Not a scope -- CLI entries join
+    /// the `local` scope for precedence, because the reference's own precedence
+    /// has CLI-supplied config win -- so the scope field cannot carry it.
+    ///
+    /// Two decisions turn on it, and both are really the same question
+    /// ("who wrote this entry: the operator launching the CLI, or the
+    /// checkout?"), which is why they key off one field rather than two:
+    ///
+    ///   - the startup-connect policy (`Client.loadsToolsUpfront`): the "waits
+    ///     for still-pending servers before running the first turn" behaviour
+    ///     is documented for `--mcp-config` with `-p`, not for every server the
+    ///     user happens to have configured;
+    ///   - the `headersHelper` trust gate (`mcp/headers_helper.zig`): a helper
+    ///     is a shell command line, gated when it arrives by `git clone` and
+    ///     ungated when the operator named the file holding it. Scope alone
+    ///     cannot tell those apart once a CLI entry sits in `local`.
+    ///
+    /// Set by the `--mcp-config` loader (`main.loadCliMcpConfig`); false for
+    /// every parsed-from-disk scope, so a `~/.claude.json` project entry or a
+    /// repository `.mcp.json` server stays gated.
     from_cli_flag: bool = false,
 
     /// `alwaysLoad`: whether this server's tools load into the model's tool
