@@ -97,9 +97,9 @@
     "package": "npx @vscode/vsce package"
   },
   "devDependencies": {
-    "@vscode/vsce": "^3.3.2",
-    "@types/node": "^22.10.2",
-    "@types/vscode": "^1.95.0",
-    "typescript": "^5.7.2"
+    "@vscode/vsce": "^4.1.1",
+    "@types/node": "^26.6.11",
+    "@types/vscode": "^1.146.0",
+    "typescript": "^7.0.2"
   }
 }
