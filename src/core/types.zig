@@ -321,6 +321,35 @@ pub const PromptEnvelope = struct {
     /// native tool-calling, so telling the model to emit JSON is redundant and
     /// off-spec vs Claude Code (PRD #533). Set for native-capable providers.
     suppress_response_contract: bool = false,
+    /// True when this turn's wire path puts the SAME `tool_schemas` on the
+    /// request as a native tools array (`provider_caps.nativeToolsReliable`).
+    ///
+    /// The prose `[TOOLS]` registry in the user packet then carries tool NAMES
+    /// only: the per-tool description, usage hint and `schema=` JSON are an
+    /// exact, verbatim second copy of bytes the request already carries in its
+    /// own `tools` field, so sending both spends roughly a quarter of every
+    /// request on duplication the model gains nothing from. The names stay
+    /// because the tool-protocol reminder tells the model to "use only tools
+    /// listed in [TOOLS]" -- that sentence needs a list to point at.
+    ///
+    /// False for providers that get no native tools array (local/ollama
+    /// without the override, and the unknown/mock providers), where the prose
+    /// registry is the only schema the model ever sees.
+    native_tools_advertised: bool = false,
+    /// Per-user context relocated out of the system prompt by
+    /// `--exclude-dynamic-system-prompt-sections` (empty = flag absent, so the
+    /// sections render in the system block as usual).
+    ///
+    /// Documented: "Move per-user context, such as the auto memory location,
+    /// out of the system prompt and into the first user message. Improves
+    /// prompt-cache reuse across different users and machines running the same
+    /// task." The auto-memory region names the running user's home directory,
+    /// so leaving it in the system block makes the cacheable system prefix
+    /// differ per user even when the task is identical. `prompt_engine`
+    /// renders this as the packet's `[USER_CONTEXT]` block, above the user
+    /// packet's static boundary so it is sent once per session rather than per
+    /// round.
+    per_user_context: []const u8 = "",
     /// cli-flags-10: `--system-prompt`/`--system-prompt-file`'s full-replacement
     /// text (empty = flag absent). When non-empty,
     /// `prompt_engine.renderSystemPromptPacket` returns this verbatim instead

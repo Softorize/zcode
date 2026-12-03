@@ -883,6 +883,8 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
     cfg.bare = cfg.bare or opts.bare or @import("core/bare_mode.zig").enabled();
     cfg.brief = cfg.brief or opts.brief;
     cfg.restricted = cfg.restricted or opts.restricted;
+    cfg.exclude_dynamic_system_prompt_sections =
+        cfg.exclude_dynamic_system_prompt_sections or opts.exclude_dynamic_system_prompt_sections;
 }
 
 /// Make the settings `env` block visible to zcode's OWN process, not just to
@@ -4336,6 +4338,21 @@ test "an env-only safe-mode run agrees with --safe-mode: Config.safe_mode carrie
     try applyCliFlagCarrierFields(allocator, &off_cfg, &opts);
     try testing.expectEqual(safe_mode.enabled(), off_cfg.safe_mode);
     try testing.expect(!off_cfg.safe_mode);
+}
+
+test "bench-r12: --exclude-dynamic-system-prompt-sections reaches Config" {
+    // `prompt_helpers.renderDynamicSystemPolicy` and `prompt_engine.build`
+    // both read the Config field, so a flag that parsed but never got carried
+    // across would leave the per-user context in the system prompt anyway.
+    const allocator = testing.allocator;
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try testing.expect(!cfg.exclude_dynamic_system_prompt_sections);
+
+    const opts = cli.CliOptions{ .exclude_dynamic_system_prompt_sections = true };
+    try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+    try testing.expect(cfg.exclude_dynamic_system_prompt_sections);
 }
 
 test "an env-only bare run drops the project CLAUDE.md, exactly as --bare does" {
