@@ -3281,6 +3281,14 @@ pub const AgentRuntime = struct {
                             .interactive = self.interactive,
                             .plan_mode = effective_mode == .planning,
                             .review_mode = effective_mode == .review,
+                            // bench-r14: `Glob`/`Grep` are out of the
+                            // documented default tool set on macOS, Linux
+                            // and WSL. Which arm restores them is a function
+                            // of the flags, the rule store, the active agent,
+                            // the active skill's declared tool surface and
+                            // whether this round has a shell at all, so it is
+                            // resolved per round next to the mode.
+                            .search_tools = self.sessionSearchTools(read_only_tools),
                         },
                     };
                     const tool_set = try tool_registry.collectToolSet(
@@ -5826,6 +5834,52 @@ pub const AgentRuntime = struct {
     fn blockedBySkillRestriction(self: *AgentRuntime, name: []const u8, args: []const u8) !?ToolTrace {
         if (try self.skillRestrictionDenial(self.turn_skill_restriction, name, args)) |trace| return trace;
         return self.skillRestrictionDenial(self.active_skill_restriction, name, args);
+    }
+
+    /// bench-r14: the same two layers, as borrowed values the tool-set builders
+    /// can read. `blockedBySkillRestriction` is a dispatch gate, so a skill
+    /// whose `allowed-tools` leaves `Bash` out is a session with no shell --
+    /// which is one of the conditions that restores `Glob`/`Grep`
+    /// (`agent_tools.resolveSearchTools`). Writing the pair into caller-owned
+    /// storage keeps the strings borrowed from `self` rather than copied: the
+    /// returned slice is valid only while `self`'s restrictions are untouched.
+    ///
+    /// Order matches `blockedBySkillRestriction`, though the search-tool
+    /// resolver treats the two symmetrically.
+    fn skillToolSurfaces(
+        self: *const AgentRuntime,
+        buf: *[2]agent_tools.SkillToolSurface,
+    ) []const agent_tools.SkillToolSurface {
+        var n: usize = 0;
+        for ([_]*const ActiveSkillRestriction{
+            &self.turn_skill_restriction,
+            &self.active_skill_restriction,
+        }) |restriction| {
+            if (restriction.allowed_tools.len == 0 and restriction.disallowed_tools.len == 0) continue;
+            buf[n] = .{
+                .allowed_tools = restriction.allowed_tools,
+                .disallowed_tools = restriction.disallowed_tools,
+            };
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    /// bench-r14: which of `Glob`/`Grep` the next round carries, from the one
+    /// resolver both the request's tool list and `prompt inspect` ask. Resolved
+    /// per round because every input is per round: the mode decides
+    /// `read_only_tools`, the active agent and the active skill can both change
+    /// mid-session.
+    fn sessionSearchTools(self: *AgentRuntime, read_only_tools: bool) tool_registry.SearchToolSet {
+        var surfaces: [2]agent_tools.SkillToolSurface = undefined;
+        return agent_tools.resolveSearchTools(
+            self.cfg,
+            &self.permission_rules,
+            self.cwd,
+            self.active_agent,
+            read_only_tools,
+            self.skillToolSurfaces(&surfaces),
+        );
     }
 
     /// One layer of the check above: the denial trace `restriction` produces for
@@ -10308,6 +10362,9 @@ pub const AgentRuntime = struct {
                 .interactive = self.interactive,
                 .plan_mode = effective_mode == .planning,
                 .review_mode = effective_mode == .review,
+                // bench-r14: and the same search-tool arm, so the oracle
+                // reports the `Glob`/`Grep` pair a turn would really carry.
+                .search_tools = self.sessionSearchTools(read_only_tools),
             },
         };
         var tool_schemas: []types.ToolSchema = blk: {
@@ -13912,6 +13969,53 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 comptime {
     _ = agent_tools;
     _ = agent_history;
+}
+
+test "bench-r14: a round under the debug skill's restriction carries the search tools" {
+    // End of the plumbing the unit test pins in `agent_tools`: the restriction
+    // the dispatch gate reads and the restriction the tool-set builder reads
+    // have to be the same one. They were not -- `/debug` denied `Bash` at
+    // dispatch while the request shipped neither `Glob` nor `Grep`, so the
+    // turn had no search route of any kind.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Default session, no skill: the documented withdrawn pair.
+    const before = h.runtime.sessionSearchTools(false);
+    try testing.expectEqual(!tool_registry.search_tools_out_of_default_set, before.glob);
+    try testing.expectEqual(!tool_registry.search_tools_out_of_default_set, before.grep);
+
+    // Install the bundled `debug` skill's real tool surface the way an inline
+    // skill run does, by hand rather than through a full `Skill` dispatch so
+    // the test needs no model round-trip.
+    const debug = @import("core/bundled_skills.zig").findByName("debug").?;
+    const allowed = try alloc.alloc([]u8, debug.allowed_tools.len);
+    for (debug.allowed_tools, 0..) |name, i| allowed[i] = try alloc.dupe(u8, name);
+    h.runtime.active_skill_restriction.deinit(alloc);
+    h.runtime.active_skill_restriction = .{
+        .skill_name = try alloc.dupe(u8, debug.name),
+        .allowed_tools = allowed,
+    };
+
+    // The gate really does refuse the shell this skill's list leaves out...
+    var denial = (try h.runtime.blockedBySkillRestriction("Bash", "{}")).?;
+    defer denial.deinit(alloc);
+    try testing.expect(!denial.executed);
+
+    // ...so the round it gates is handed both search tools back.
+    const after = h.runtime.sessionSearchTools(false);
+    try testing.expect(after.glob);
+    try testing.expect(after.grep);
+    // Non-vacuous: they are the tools the skill itself permits, not a blanket
+    // restore of everything.
+    try testing.expect((try h.runtime.blockedBySkillRestriction("Grep", "{}")) == null);
+    try testing.expect((try h.runtime.blockedBySkillRestriction("Glob", "{}")) == null);
 }
 
 test "grantTurnAllowedTools adds a rule-shaped allowed-tools entry to the permission store" {

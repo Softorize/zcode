@@ -1,5 +1,6 @@
 const std = @import("std");
 const coordinator_mode = @import("coordinator_mode.zig");
+const tool_schemas = @import("../tools/tool_schemas.zig");
 
 /// Boundary marker emitted at the head of the dynamic system policy.
 /// Mirrors Claude Code's `SYSTEM_PROMPT_DYNAMIC_BOUNDARY` (constants/
@@ -170,17 +171,88 @@ pub const actions_section: []const u8 =
     "- Uploading content to third-party web tools (diagram renderers, pastebins, gists) publishes it - consider whether it could be sensitive before sending, since it may be cached or indexed even if later deleted.\n\n" ++
     "When you encounter an obstacle, do not use destructive actions as a shortcut to simply make it go away. For instance, try to identify root causes and fix underlying issues rather than bypassing safety checks (e.g. --no-verify). If you discover unexpected state like unfamiliar files, branches, or configuration, investigate before deleting or overwriting, as it may represent the user's in-progress work. For example, typically resolve merge conflicts rather than discarding changes; similarly, if a lock file exists, investigate what process holds it rather than deleting it. In short: only take risky actions carefully, and when in doubt, ask before acting. Follow both the spirit and letter of these instructions - measure twice, cut once.\n";
 
-pub const using_your_tools_section: []const u8 =
+const using_your_tools_head: []const u8 =
     "\n# Using your tools\n" ++
     " - Do NOT use the Bash tool to run commands when a relevant dedicated tool is provided. Using dedicated tools allows the user to better understand and review your work. This is CRITICAL to assisting the user:\n" ++
     "  - To read files use Read instead of cat, head, tail, or sed\n" ++
     "  - To edit files use Edit instead of sed or awk\n" ++
-    "  - To create files use Write instead of cat with heredoc or echo redirection\n" ++
-    "  - To search for files use Glob instead of find or ls\n" ++
-    "  - To search the content of files, use Grep instead of grep or rg\n" ++
-    "  - Reserve using the Bash tool exclusively for system commands and terminal operations that require shell execution. If you are unsure and there is a relevant dedicated tool, default to using the dedicated tool and only fallback on using the Bash tool for these if it is absolutely necessary.\n" ++
+    "  - To create files use Write instead of cat with heredoc or echo redirection\n";
+
+// bench-r14: the two search bullets are conditional, because the two search
+// TOOLS are. `Glob` and `Grep` are out of the default tool set on macOS,
+// Linux and WSL (tools-reference, "Glob tool behavior"), and a prompt that
+// tells the model to call a tool whose schema is not in the same request buys
+// a refusal or a wasted round. When they are absent the documented route is
+// the one these bullets then name: Claude "searches with `find` and `grep`
+// through the Bash tool instead". `tool_schemas.SearchToolSet` decides which
+// pair of bullets a given session gets; `agent_tools.resolveSearchTools`
+// resolves it from the flags, the rule store and the active agent.
+//
+// The absent bullets must not name `Glob` or `Grep` AT ALL -- not even to
+// say the tool is missing. `core/prompt_helpers.zig`'s "a prompt zcode always
+// sends may not tell the model to call a deferred tool" invariant scans these
+// bytes for tool identifiers and cannot tell an apology from a steer, and a
+// model that reads the name is liable to try the call anyway. They describe
+// the capability instead ("no dedicated file-search tool").
+const glob_bullet_present: []const u8 =
+    "  - To search for files use Glob instead of find or ls\n";
+const glob_bullet_absent: []const u8 =
+    "  - To search for files by name, run `find` through the Bash tool. This session has no dedicated file-search tool.\n";
+const grep_bullet_present: []const u8 =
+    "  - To search the content of files, use Grep instead of grep or rg\n";
+const grep_bullet_absent: []const u8 =
+    "  - To search the content of files, run `grep` through the Bash tool. This session has no dedicated content-search tool, and one `grep` that returns every match beats opening each file in turn.\n";
+
+/// The bullet that closes the dedicated-tool list, verbatim. It survives the
+/// search-tool withdrawal unchanged because it is already conditional on a
+/// dedicated tool being "provided"; `search_route_note` below is what says
+/// out loud that the shell is the provided route when the search tools are
+/// not loaded, so the model does not read a `grep` run as the last resort the
+/// bullet discourages.
+const reserve_bash_bullet: []const u8 =
+    "  - Reserve using the Bash tool exclusively for system commands and terminal operations that require shell execution. If you are unsure and there is a relevant dedicated tool, default to using the dedicated tool and only fallback on using the Bash tool for these if it is absolutely necessary.\n";
+const search_route_note: []const u8 =
+    "  - Searching is the exception to the bullet above: with no dedicated search tool loaded, a `find` or `grep` run through the Bash tool IS the dedicated route, not a fallback.\n";
+
+const using_your_tools_tail: []const u8 =
     " - Break down and manage your work with the TaskCreate tool. These tools are helpful for planning your work and helping the user track your progress. Mark each task as completed as soon as you are done with the task. Do not batch up multiple tasks before marking them as completed.\n" ++
     " - You can call multiple tools in a single response. If you intend to call multiple tools and there are no dependencies between them, make all independent tool calls in parallel. Maximize use of parallel tool calls where possible to increase efficiency. However, if some tool calls depend on previous calls to inform dependent values, do NOT call these tools in parallel and instead call them sequentially. For instance, if one operation must complete before another starts, run these operations sequentially instead.\n";
+
+/// `# Using your tools` for a session that has both search tools -- the
+/// section as it was before the search bullets became conditional, kept
+/// under its old name so the Windows arm and every restored session read the
+/// identical bytes.
+pub const using_your_tools_section: []const u8 =
+    using_your_tools_head ++ glob_bullet_present ++ grep_bullet_present ++
+    reserve_bash_bullet ++ using_your_tools_tail;
+
+const using_your_tools_section_no_glob: []const u8 =
+    using_your_tools_head ++ glob_bullet_absent ++ grep_bullet_present ++
+    reserve_bash_bullet ++ search_route_note ++ using_your_tools_tail;
+
+const using_your_tools_section_no_grep: []const u8 =
+    using_your_tools_head ++ glob_bullet_present ++ grep_bullet_absent ++
+    reserve_bash_bullet ++ search_route_note ++ using_your_tools_tail;
+
+const using_your_tools_section_no_search: []const u8 =
+    using_your_tools_head ++ glob_bullet_absent ++ grep_bullet_absent ++
+    reserve_bash_bullet ++ search_route_note ++ using_your_tools_tail;
+
+/// bench-r14: the `# Using your tools` section for a session that has
+/// `search.glob` / `search.grep` and nothing else about it.
+///
+/// The old constant named `Glob` and `Grep` unconditionally, which was wrong
+/// in both directions once the two tools left the default set on macOS,
+/// Linux and WSL: the model was told to prefer a tool whose schema was not
+/// in the request, and told NOT to use the one route that was. All four
+/// variants are comptime-concatenated, so this is a pointer choice and the
+/// static prefix stays byte-for-byte stable for a given session.
+pub fn usingYourToolsSection(search: tool_schemas.SearchToolSet) []const u8 {
+    if (search.glob and search.grep) return using_your_tools_section;
+    if (search.grep) return using_your_tools_section_no_glob;
+    if (search.glob) return using_your_tools_section_no_grep;
+    return using_your_tools_section_no_search;
+}
 
 pub const tone_and_style_section: []const u8 =
     "\n# Tone and style\n" ++
@@ -251,7 +323,17 @@ pub const writing_for_user_section: []const u8 =
 /// flag changes the produced bytes, the prompt-cache fingerprint -- which hashes
 /// `system_policy` (see prompt_helpers.hashStablePrefix) -- automatically varies
 /// per flag, so two styles never share a stale cache entry.
-pub fn renderStaticPrefix(allocator: std.mem.Allocator, keep_coding: bool) ![]u8 {
+/// bench-r14: `search` is which of `Glob`/`Grep` this session has, and it
+/// changes the produced bytes exactly as `keep_coding` does -- the
+/// prompt-cache fingerprint hashes them (`prompt_helpers.hashStablePrefix`),
+/// so the key varies in lockstep and a restored session never reads a
+/// withdrawn session's cached prefix.
+pub fn renderStaticPrefix(
+    allocator: std.mem.Allocator,
+    keep_coding: bool,
+    search: tool_schemas.SearchToolSet,
+) ![]u8 {
+    const using_tools = usingYourToolsSection(search);
     // Coordinator mode swaps the engineering persona for the orchestrator
     // persona (remote-server-01). Gated on CLAUDE_CODE_COORDINATOR_MODE so the
     // common single-session path is unchanged. We keep the shared sections
@@ -264,7 +346,7 @@ pub fn renderStaticPrefix(allocator: std.mem.Allocator, keep_coding: bool) ![]u8
             coordinator_mode.coordinatorSystemPrompt(),
             system_section,
             actions_section,
-            using_your_tools_section,
+            using_tools,
             tone_and_style_section,
             pronoun_and_accuracy_section,
             delivering_work_section,
@@ -279,7 +361,7 @@ pub fn renderStaticPrefix(allocator: std.mem.Allocator, keep_coding: bool) ![]u8
             system_section,
             doing_tasks_section,
             actions_section,
-            using_your_tools_section,
+            using_tools,
             tone_and_style_section,
             pronoun_and_accuracy_section,
             delivering_work_section,
@@ -292,7 +374,7 @@ pub fn renderStaticPrefix(allocator: std.mem.Allocator, keep_coding: bool) ![]u8
         intro_section,
         system_section,
         actions_section,
-        using_your_tools_section,
+        using_tools,
         tone_and_style_section,
         pronoun_and_accuracy_section,
         delivering_work_section,
@@ -316,14 +398,62 @@ fn concatSections(allocator: std.mem.Allocator, sections: []const []const u8) ![
 
 const testing = std.testing;
 
+test "bench-r14: the search bullets follow the search tools the session has" {
+    // The defect: the always-sent prompt said "To search for files use Glob
+    // instead of find or ls" in every request, including the ones that
+    // carried no Glob schema at all -- a steer at a tool the model could not
+    // call, and a steer AWAY from `find`, the one route it had.
+    const both = try renderStaticPrefix(testing.allocator, true, .both);
+    defer testing.allocator.free(both);
+    try testing.expect(std.mem.indexOf(u8, both, "use Glob instead of find or ls") != null);
+    try testing.expect(std.mem.indexOf(u8, both, "use Grep instead of grep or rg") != null);
+    try testing.expect(std.mem.indexOf(u8, both, "no dedicated file-search tool") == null);
+    try testing.expect(std.mem.indexOf(u8, both, "IS the dedicated route") == null);
+
+    const neither = try renderStaticPrefix(testing.allocator, true, .{ .glob = false, .grep = false });
+    defer testing.allocator.free(neither);
+    try testing.expect(std.mem.indexOf(u8, neither, "use Glob instead of find or ls") == null);
+    try testing.expect(std.mem.indexOf(u8, neither, "use Grep instead of grep or rg") == null);
+    try testing.expect(std.mem.indexOf(u8, neither, "no dedicated file-search tool") != null);
+    try testing.expect(std.mem.indexOf(u8, neither, "no dedicated content-search tool") != null);
+    // ...and the shell is named as the route rather than as a last resort,
+    // so the "reserve Bash" bullet above it does not read as a refusal.
+    try testing.expect(std.mem.indexOf(u8, neither, "IS the dedicated route") != null);
+
+    // `--tools Glob` is the mixed arm: one bullet moves, the other does not.
+    const glob_only = try renderStaticPrefix(testing.allocator, true, .{ .glob = true, .grep = false });
+    defer testing.allocator.free(glob_only);
+    try testing.expect(std.mem.indexOf(u8, glob_only, "use Glob instead of find or ls") != null);
+    try testing.expect(std.mem.indexOf(u8, glob_only, "no dedicated content-search tool") != null);
+    try testing.expect(std.mem.indexOf(u8, glob_only, "no dedicated file-search tool") == null);
+}
+
+test "bench-r14: no prompt variant names a search tool the session lacks" {
+    // The invariant behind the test above, stated over the whole matrix: a
+    // section that names `Glob`/`Grep` as an identifier is only ever sent to
+    // a session that has that tool. `core/prompt_helpers.zig` holds the same
+    // invariant for the deferred set at large; this one is specific because
+    // these two names are the only ones a PLATFORM withdraws.
+    for ([_]tool_schemas.SearchToolSet{
+        .both,
+        .{ .glob = true, .grep = false },
+        .{ .glob = false, .grep = true },
+        .{ .glob = false, .grep = false },
+    }) |search| {
+        const section = usingYourToolsSection(search);
+        try testing.expectEqual(search.glob, tool_schemas.namesToolIdentifier(section, "Glob"));
+        try testing.expectEqual(search.grep, tool_schemas.namesToolIdentifier(section, "Grep"));
+    }
+}
+
 test "renderStaticPrefix begins with the Claude Code intro" {
-    const out = try renderStaticPrefix(testing.allocator, true);
+    const out = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.startsWith(u8, out, "You are an interactive agent that helps users with software engineering tasks."));
 }
 
 test "renderStaticPrefix carries the verbatim shared sections" {
-    const out = try renderStaticPrefix(testing.allocator, true);
+    const out = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "# System") != null);
     try testing.expect(std.mem.indexOf(u8, out, "# Doing tasks") != null);
@@ -337,20 +467,20 @@ test "renderStaticPrefix carries the verbatim shared sections" {
 }
 
 test "renderStaticPrefix carries the 2.1.261 pronoun default (system-prompt-missed-76)" {
-    const out = try renderStaticPrefix(testing.allocator, true);
+    const out = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "they/them") != null);
     try testing.expect(std.mem.indexOf(u8, out, "never infer pronouns from a name") != null);
 }
 
 test "renderStaticPrefix carries the verified-vs-assumed reporting sentence (system-prompt-missed-78)" {
-    const out = try renderStaticPrefix(testing.allocator, true);
+    const out = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "Report outcomes faithfully") != null);
 }
 
 test "renderStaticPrefix carries the Delivering work section (system-prompt-missed-72)" {
-    const out = try renderStaticPrefix(testing.allocator, true);
+    const out = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "# Delivering work") != null);
     try testing.expect(std.mem.indexOf(u8, out, "Do not use subagents (the Agent tool) unless the user, a CLAUDE.md file, or a skill asks for them.") != null);
@@ -362,7 +492,7 @@ test "renderStaticPrefix carries the Delivering work section (system-prompt-miss
 }
 
 test "renderStaticPrefix carries the Writing for the user section (system-prompt-missed-73)" {
-    const out = try renderStaticPrefix(testing.allocator, true);
+    const out = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "# Writing for the user") != null);
     try testing.expect(std.mem.indexOf(u8, out, "No em-dashes, no parentheticals, no arrows.") != null);
@@ -371,7 +501,7 @@ test "renderStaticPrefix carries the Writing for the user section (system-prompt
 }
 
 test "renderStaticPrefix orders Delivering work and Writing for the user after Tone and style (system-prompt-missed-77)" {
-    const out = try renderStaticPrefix(testing.allocator, true);
+    const out = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(out);
     const tone_idx = std.mem.indexOf(u8, out, "# Tone and style") orelse return error.MissingTone;
     const pronoun_idx = std.mem.indexOf(u8, out, "they/them") orelse return error.MissingPronoun;
@@ -383,7 +513,7 @@ test "renderStaticPrefix orders Delivering work and Writing for the user after T
 }
 
 test "renderStaticPrefix drops the old zcode-only sections" {
-    const out = try renderStaticPrefix(testing.allocator, true);
+    const out = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "# Prompt strategy") == null);
     try testing.expect(std.mem.indexOf(u8, out, "# Output efficiency") == null);
@@ -397,12 +527,12 @@ test "renderStaticPrefix never self-identifies as Claude Code or Anthropic (iden
     // values, plus the coordinator-mode persona), so a future section added
     // to any branch is caught here even if its own dedicated test forgets
     // the identity assertion.
-    const with_coding = try renderStaticPrefix(testing.allocator, true);
+    const with_coding = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(with_coding);
     try testing.expect(std.mem.indexOf(u8, with_coding, "Claude Code") == null);
     try testing.expect(std.mem.indexOf(u8, with_coding, "Anthropic") == null);
 
-    const without_coding = try renderStaticPrefix(testing.allocator, false);
+    const without_coding = try renderStaticPrefix(testing.allocator, false, .both);
     defer testing.allocator.free(without_coding);
     try testing.expect(std.mem.indexOf(u8, without_coding, "Claude Code") == null);
     try testing.expect(std.mem.indexOf(u8, without_coding, "Anthropic") == null);
@@ -417,16 +547,16 @@ test "renderStaticPrefix never self-identifies as Claude Code or Anthropic (iden
 }
 
 test "renderStaticPrefix has no long dashes" {
-    const out = try renderStaticPrefix(testing.allocator, true);
+    const out = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "\u{2014}") == null); // em dash
     try testing.expect(std.mem.indexOf(u8, out, "\u{2013}") == null); // en dash
 }
 
 test "renderStaticPrefix is byte-identical across calls (cacheable)" {
-    const a = try renderStaticPrefix(testing.allocator, true);
+    const a = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(a);
-    const b = try renderStaticPrefix(testing.allocator, true);
+    const b = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(b);
     try testing.expectEqualStrings(a, b);
 }
@@ -435,7 +565,7 @@ test "renderStaticPrefix with keep_coding=false omits Doing tasks but keeps the 
     // styles-onboarding-01: a custom output style that does not keep the base
     // coding instructions fully replaces coding-agent behavior, so the base
     // "Doing tasks" section is dropped. The remaining shared sections stay.
-    const out = try renderStaticPrefix(testing.allocator, false);
+    const out = try renderStaticPrefix(testing.allocator, false, .both);
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "# Doing tasks") == null);
     try testing.expect(std.mem.indexOf(u8, out, "# System") != null);
@@ -447,9 +577,9 @@ test "renderStaticPrefix with keep_coding=false omits Doing tasks but keeps the 
 }
 
 test "renderStaticPrefix keep_coding flag changes the produced bytes (cache key varies)" {
-    const kept = try renderStaticPrefix(testing.allocator, true);
+    const kept = try renderStaticPrefix(testing.allocator, true, .both);
     defer testing.allocator.free(kept);
-    const dropped = try renderStaticPrefix(testing.allocator, false);
+    const dropped = try renderStaticPrefix(testing.allocator, false, .both);
     defer testing.allocator.free(dropped);
     // The two outputs must differ so the prompt-cache fingerprint (which hashes
     // these bytes) does not serve a stale prefix across styles.

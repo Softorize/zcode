@@ -72,8 +72,16 @@ pub const SHELL =
 // actively misleading -- `run_in_background` is a boolean (see SHELL above
 // and the Bash JSON schema in tool_schemas.zig). Only `timeout` is a
 // duration.
+// bench-r14: this used to read "Prefer Grep/Glob/Read for file discovery and
+// content search", naming two tools the documented default tool set leaves
+// out on macOS, Linux and WSL -- and a `usage_hint` DOES reach the model on
+// every provider with no native tools array (`core/prompt_engine.zig`'s prose
+// registry, `providers/local.zig`), so on those wires it was a steer at a
+// schema the request did not carry. The steer at `Read`, which is always
+// advertised, stays by name; the search half describes the capability so it
+// is true in a session with the search tools and in one without.
 pub const SHELL_USAGE =
-    "Use for non-interactive shell commands not covered by a dedicated tool. Interactive terminals (vim, less, top, ssh, REPLs) belong in `/!`, not Bash. Always quote paths with spaces. Prefer Grep/Glob/Read for file discovery and content search. `timeout` is in milliseconds; `run_in_background` is a boolean, and its `[background_output=<path>]` log already captures the command's output, so add no redirection of your own. Wait for a condition by backgrounding the whole `until` loop, not by sleeping in the foreground.";
+    "Use for non-interactive shell commands not covered by a dedicated tool. Interactive terminals (vim, less, top, ssh, REPLs) belong in `/!`, not Bash. Always quote paths with spaces. Prefer `Read` over `cat`/`head`/`tail`, and a dedicated search tool over `grep`/`find` in a session that loads one. `timeout` is in milliseconds; `run_in_background` is a boolean, and its `[background_output=<path>]` log already captures the command's output, so add no redirection of your own. Wait for a condition by backgrounding the whole `until` loop, not by sleeping in the foreground.";
 
 pub const FILE_READ =
     "Reads a file from the local filesystem. Assume this tool can read any file on the machine; if the user provides a path, trust it.\n" ++
@@ -87,8 +95,14 @@ pub const FILE_READ =
     " - Do NOT re-read a file you just edited to verify -- Edit/Write would have errored if the change failed, and the harness tracks file state for you.\n" ++
     " - Empty files return a system-reminder warning rather than an error.";
 
+// bench-r14: same fault as SHELL_USAGE above -- "(use Glob)" / "(use Grep)"
+// named the two tools the default set withdraws, and this hint is on the wire
+// wherever the provider has no native tools array. Reading each of twelve
+// files to collect one line from each is the behaviour that steer produced
+// when neither tool was there to redirect to; the replacement names a route
+// that always exists.
 pub const FILE_READ_USAGE =
-    "Use to read file contents by absolute path. Do NOT use to search for files (use Glob). Do NOT use to search file contents (use Grep). Page large files with offset/limit (e.g. offset=200, limit=100 reads lines 200-299). Only read files within the workspace; do NOT read other tools' config (e.g. ~/.claude/, ~/.config/).";
+    "Use to read file contents by absolute path. Do NOT use it to search: locate the file or the line first -- with this session's search tool when it has one, otherwise with `find`/`grep` through Bash -- and then Read the hits. One search that returns every match beats one Read per file. Page large files with offset/limit (e.g. offset=200, limit=100 reads lines 200-299). Only read files within the workspace; do NOT read other tools' config (e.g. ~/.claude/, ~/.config/).";
 
 pub const FILE_WRITE =
     "Writes a file to the local filesystem.\n" ++

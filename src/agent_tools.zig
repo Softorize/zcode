@@ -23,6 +23,7 @@ const file_watcher_mod = @import("core/file_watcher.zig");
 const permission_events = @import("core/permission_events.zig");
 const security_mod = @import("core/security.zig");
 const agents_mod = @import("core/agents.zig");
+const skills_types = @import("core/skill_types.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
 const env_mod = @import("core/env.zig");
 const bash_segment_permission = @import("core/bash_segment_permission.zig");
@@ -914,6 +915,181 @@ pub const ToolRemoval = struct {
         return toolNameListContains(self.cfg.tools_allowlist, tool_name);
     }
 };
+
+/// bench-r14: one layer's declared tool surface, as `resolveSearchTools` reads
+/// it: a skill's `allowed-tools`/`disallowed-tools` frontmatter, borrowed from
+/// whoever owns the strings. Two of these are in force at once -- the
+/// `/name`-turn restriction and the session-long active one -- and they compose
+/// the way `AgentRuntime.blockedBySkillRestriction` composes them: a tool has
+/// to clear every surface to be callable.
+pub const SkillToolSurface = struct {
+    allowed_tools: []const []const u8 = &.{},
+    disallowed_tools: []const []const u8 = &.{},
+
+    /// Would a call to `tool_name` be refused at dispatch by this surface?
+    /// The dispatch gate's own predicate, so the two cannot disagree.
+    pub fn blocks(self: SkillToolSurface, tool_name: []const u8) bool {
+        return skills_types.isToolBlockedBySkillRestriction(
+            self.allowed_tools,
+            self.disallowed_tools,
+            tool_name,
+        );
+    }
+};
+
+/// Would a call to `tool_name` be refused by ANY of `surfaces`?
+fn skillSurfacesBlock(surfaces: []const SkillToolSurface, tool_name: []const u8) bool {
+    for (surfaces) |surface| {
+        if (surface.blocks(tool_name)) return true;
+    }
+    return false;
+}
+
+/// bench-r14: which of `Glob`/`Grep` this session has back.
+///
+/// Documented (tools-reference, "Glob tool behavior"): "On Windows, it's part
+/// of the default tool set. On macOS, Linux, and WSL, Claude Code leaves Glob
+/// and Grep out of the default tool set, and Claude searches with `find` and
+/// `grep` through the Bash tool instead." On those platforms the tools come
+/// back in these cases, and this is the function that asks:
+///
+///   1. `--tools` names the tool. "With `--tools` you get the ones you
+///      list" -- so naming `Glob` there restores Glob and NOT Grep.
+///   2. `--allowedTools` names either. "naming either tool in
+///      `--allowedTools` restores both" -- the one place the two flags are
+///      not interchangeable, and the reason this reads `Config` rather than
+///      the permission engine: "An allow rule in a settings file doesn't
+///      have this effect", so a `permissions.allow` entry of `Glob` must
+///      restore nothing.
+///   3. `Bash` is gone: "A permissions deny rule, the `--disallowedTools`
+///      flag, or `--restricted` removes `Bash` from the session." With no
+///      shell there is no `find` or `grep` either, so a session that denied
+///      Bash and did not get these back could not look at the repository at
+///      all. `read_only_tools` is zcode's own fourth route to the same
+///      state -- plan, review and brainstorm rounds advertise no shell
+///      because `Bash` is not on `read_only_tool_names` -- and it restores
+///      them for exactly the reason the documented three do.
+///   4. A subagent "lists `Glob` or `Grep` in its `tools` field and leaves
+///      out `Bash`. The listed tools come back for that subagent only, or
+///      for the whole session when it runs as the main session agent."
+///      `active_agent` is that agent, and this is resolved per round, so a
+///      nested loop and its parent each get their own answer.
+///   5. The active skill's declared tool surface leaves `Bash` out. This is
+///      arm (4) one layer down, and it is not optional: a skill's
+///      `allowed-tools` frontmatter is a HARD dispatch gate
+///      (`AgentRuntime.blockedBySkillRestriction` refuses the call outright),
+///      so a skill that does not name `Bash` is a round with no shell by
+///      exactly the mechanism arm (3) describes. The bundled `debug`
+///      (`Read`, `Grep`, `Glob`) and `explain-usage` (`Read`, `Grep`) skills
+///      are the live cases. Without this arm such a turn had no search route
+///      at all: the shell refused at dispatch, and neither search tool in the
+///      request.
+///
+///      Scoped the way arm (4) is scoped: "the LISTED tools come back", so a
+///      skill restores the search tools it permits and no others.
+///      `explain-usage` gets `Grep` and not `Glob`, and a skill whose list
+///      names neither gets neither -- its author narrowed the surface to a
+///      list with no search tool on it.
+///
+/// Not implemented: the Code Mode arm ("the code that Claude writes can call
+/// both tools by default"), because zcode has no Code Mode to turn on.
+///
+/// The arms UNION rather than override: `--tools Bash,Glob` with
+/// `--allowedTools Grep` restores both, each by its own rule. Deliberately
+/// there is no arm that SUBTRACTS, including arm (5)'s own surface: a skill
+/// restriction is enforced when the call is made and does not shrink the
+/// advertised tool list (the behaviour
+/// `bench/scenarios/skills-commands-agents/skill-disallowed-tools-refuses-the-call`
+/// calibrated against the reference, and the reason `Bash` itself still ships
+/// in a `/debug` request and is refused at dispatch). So `explain-usage` under
+/// `--restricted` keeps the `Glob` that arm (3) restored, and that `Glob` call
+/// is refused by the skill rather than by its absence.
+pub fn resolveSearchTools(
+    cfg: *const @import("core/config.zig").Config,
+    rules: ?*const permission_rules_mod.Store,
+    cwd: []const u8,
+    active_agent: ?agents_mod.AgentSpec,
+    read_only_tools: bool,
+    skill_surfaces: []const SkillToolSurface,
+) tool_registry.SearchToolSet {
+    // On Windows they are in the default set and nothing has to restore them.
+    if (!tool_registry.search_tools_out_of_default_set) return .both;
+
+    // (3) first: it is the only arm that answers "both" for a reason that
+    // has nothing to do with either tool being named.
+    if (bashRemovedFromSession(cfg, rules, cwd, read_only_tools)) return .both;
+
+    // (2) `--allowedTools`: either name restores both.
+    if (toolNameListContains(cfg.allowed_tools, "Glob") or
+        toolNameListContains(cfg.allowed_tools, "Grep")) return .both;
+
+    var out = tool_registry.SearchToolSet{ .glob = false, .grep = false };
+
+    // (1) `--tools`: exactly the ones listed. A not-passed flag, or the
+    // literal `default`, restores nothing -- it is the base set, which is
+    // the set this function exists to describe.
+    if (cfg.tools_flag_set) {
+        const trimmed = std.mem.trim(u8, cfg.tools_allowlist, " \t");
+        if (trimmed.len > 0 and !std.ascii.eqlIgnoreCase(trimmed, "default")) {
+            if (toolNameListContains(cfg.tools_allowlist, "Glob")) out.glob = true;
+            if (toolNameListContains(cfg.tools_allowlist, "Grep")) out.grep = true;
+        }
+    }
+
+    // (4) the active subagent's own `tools:` allowlist, which has to leave
+    // `Bash` out for the restore to apply.
+    if (active_agent) |agent| {
+        if (agent.tools.len > 0 and !agents_mod.allowsAllTools(&agent) and
+            !agents_mod.allowsTool(&agent, "Bash"))
+        {
+            if (agents_mod.allowsTool(&agent, "Glob")) out.glob = true;
+            if (agents_mod.allowsTool(&agent, "Grep")) out.grep = true;
+        }
+    }
+
+    // (5) the active skill's own declared tool surface, which -- like an
+    // agent's `tools:` list -- has to leave `Bash` out for the restore to
+    // apply, and which restores only the search tools it would let the model
+    // call. It does not take back one an earlier arm restored: see the
+    // "no arm SUBTRACTS" paragraph above.
+    if (skillSurfacesBlock(skill_surfaces, "Bash")) {
+        if (!skillSurfacesBlock(skill_surfaces, "Glob")) out.glob = true;
+        if (!skillSurfacesBlock(skill_surfaces, "Grep")) out.grep = true;
+    }
+
+    return out;
+}
+
+/// Is `Bash` out of this session's tool set by one of the routes that
+/// restores the search tools? The three the docs name, plus zcode's own
+/// read-only-round shell removal (see `resolveSearchTools`).
+///
+/// Deliberately NOT here: `--tools` narrowing that happens to omit `Bash`.
+/// The documented list of Bash-removing switches is a deny rule,
+/// `--disallowedTools` and `--restricted`; `--tools` has its own arm, whose
+/// whole point is that you get the ones you list and nothing more.
+fn bashRemovedFromSession(
+    cfg: *const @import("core/config.zig").Config,
+    rules: ?*const permission_rules_mod.Store,
+    cwd: []const u8,
+    read_only_tools: bool,
+) bool {
+    if (read_only_tools) return true;
+    // `--restricted` removes the shell, unless `--tools` names it back (the
+    // documented escape hatch `ToolRemoval.namedInToolsFlag` applies).
+    if (cfg.restricted and
+        !(cfg.tools_flag_set and toolNameListContains(cfg.tools_allowlist, "Bash"))) return true;
+    // `--disallowedTools Bash`, or the bare `*` that removes every tool.
+    if (cfg.disallowed_tools.len > 0 and
+        (permission_rules_mod.toolListHasBareName(cfg.disallowed_tools, "*") or
+            permission_rules_mod.toolListHasBareName(cfg.disallowed_tools, "Bash"))) return true;
+    // A bare `permissions.deny` entry, tool position glob included -- the
+    // same predicate the advertised-set removal pass asks.
+    if (rules) |store| {
+        if (denyRulesRemoveTool(store, cwd, "Bash")) return true;
+    }
+    return false;
+}
 
 /// The name-based half of the advertised-tool filter chain, as one predicate
 /// over a single tool NAME.
@@ -11829,6 +12005,333 @@ test "bench-r9 mcp-tool-advertisement: a deferred MCP name obeys the switches th
         defer tool_registry.freeToolNames(testing.allocator, kept);
         try testing.expectEqual(@as(usize, 1), kept.len);
         try testing.expectEqualStrings("mcp__bench__fetch", kept[0]);
+    }
+}
+
+/// An `AgentSpec` whose `tools:` list is `tools`, allocated from
+/// `testing.allocator`. Caller `deinit`s it.
+fn searchToolTestAgent(tools: []const []const u8) !agents_mod.AgentSpec {
+    const list = try testing.allocator.alloc([]u8, tools.len);
+    for (tools, 0..) |name, i| list[i] = try testing.allocator.dupe(u8, name);
+    return agents_mod.AgentSpec{
+        .name = try testing.allocator.dupe(u8, "searcher"),
+        .description = try testing.allocator.dupe(u8, ""),
+        .system_prompt = try testing.allocator.dupe(u8, "p"),
+        .model = try testing.allocator.dupe(u8, ""),
+        .mode = .execution,
+        .tools = list,
+        .scope = .workspace,
+        .source_path = try testing.allocator.dupe(u8, "x"),
+        .mcp_servers = &.{},
+        .disallowed_tools = &.{},
+        .skills = &.{},
+        .effort = try testing.allocator.dupe(u8, ""),
+        .permission_mode = try testing.allocator.dupe(u8, ""),
+        .max_turns = null,
+        .memory = try testing.allocator.dupe(u8, ""),
+        .hooks_json = try testing.allocator.dupe(u8, ""),
+        .color = try testing.allocator.dupe(u8, ""),
+    };
+}
+
+test "bench-r14: a settings allow rule does not restore the search tools" {
+    // The defect this pins: `Glob` and `Grep` sat unconditionally in the
+    // always-loaded set, so every macOS/Linux request paid ~2.7 KB for two
+    // tool definitions the documented default leaves out -- and no rule
+    // source could change that, including the one source the docs single out
+    // as having no effect. "An allow rule in a settings file doesn't have
+    // this effect" (tools-reference, "Glob tool behavior").
+    if (!tool_registry.search_tools_out_of_default_set) return error.SkipZigTest;
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var rules = permission_rules_mod.Store.init(testing.allocator);
+    defer rules.deinit();
+    // The exact shape of the failing scenario: Glob, Grep and Bash all
+    // allowed in a settings file, no CLI flag at all.
+    try rules.addRuleString(.allow, .global, "Glob", "settings.json", "project");
+    try rules.addRuleString(.allow, .global, "Grep", "settings.json", "project");
+    try rules.addRuleString(.allow, .global, "Bash", "settings.json", "project");
+
+    const search = resolveSearchTools(&cfg, &rules, "/repo", null, false, &.{});
+    try testing.expect(!search.glob);
+    try testing.expect(!search.grep);
+    // Non-vacuous in the same direction the scenario is: the shell the
+    // search tools stand in for on this platform is still there, so this is
+    // a withdrawal of two tools and not an empty tool set.
+    const visibility = ToolVisibility.resolve(&cfg, &rules, "/repo", null, false);
+    try testing.expect(visibility.allows("Bash"));
+}
+
+test "bench-r14: each documented arm restores the search tools it names" {
+    if (!tool_registry.search_tools_out_of_default_set) return error.SkipZigTest;
+    const config_mod = @import("core/config.zig");
+
+    {
+        // "naming either tool in `--allowedTools` restores both"
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.allowed_tools);
+        cfg.allowed_tools = try testing.allocator.dupe(u8, "Glob");
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{});
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+    }
+
+    {
+        // "With `--tools` you get the ones you list" -- so the same name on
+        // the other flag must NOT pull its sibling in.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.tools_allowlist);
+        cfg.tools_allowlist = try testing.allocator.dupe(u8, "Bash,Glob");
+        cfg.tools_flag_set = true;
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{});
+        try testing.expect(search.glob);
+        try testing.expect(!search.grep);
+    }
+
+    {
+        // `--tools default` and a `--tools` list naming neither are the base
+        // set, which is the set with neither tool.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.tools_allowlist);
+        cfg.tools_allowlist = try testing.allocator.dupe(u8, "default");
+        cfg.tools_flag_set = true;
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{});
+        try testing.expect(!search.glob);
+        try testing.expect(!search.grep);
+    }
+
+    {
+        // "the `--disallowedTools` flag ... removes `Bash` from the session"
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.disallowed_tools);
+        cfg.disallowed_tools = try testing.allocator.dupe(u8, "Bash");
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{});
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+    }
+
+    {
+        // "A permissions deny rule ... removes `Bash`", tool-position glob
+        // included -- the same predicate the removal pass asks.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        var rules = permission_rules_mod.Store.init(testing.allocator);
+        defer rules.deinit();
+        try rules.addRuleString(.deny, .global, "Bash", "settings.json", "project");
+        const search = resolveSearchTools(&cfg, &rules, "/repo", null, false, &.{});
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+
+        // A SCOPED deny leaves Bash advertised, so it restores nothing --
+        // the same asymmetry `denyRulesRemoveTool` already enforces.
+        var scoped_cfg = try config_mod.Config.init(testing.allocator);
+        defer scoped_cfg.deinit(testing.allocator);
+        var scoped = permission_rules_mod.Store.init(testing.allocator);
+        defer scoped.deinit();
+        try scoped.addRuleString(.deny, .global, "Bash(rm *)", "settings.json", "project");
+        const still_withdrawn = resolveSearchTools(&scoped_cfg, &scoped, "/repo", null, false, &.{});
+        try testing.expect(!still_withdrawn.glob);
+        try testing.expect(!still_withdrawn.grep);
+    }
+
+    {
+        // "or `--restricted` removes `Bash` from the session" -- and its
+        // documented escape hatch puts it back, which withdraws the search
+        // tools again.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        cfg.restricted = true;
+        try testing.expect(resolveSearchTools(&cfg, null, "/repo", null, false, &.{}).grep);
+
+        testing.allocator.free(cfg.tools_allowlist);
+        cfg.tools_allowlist = try testing.allocator.dupe(u8, "Bash");
+        cfg.tools_flag_set = true;
+        const kept_bash = resolveSearchTools(&cfg, null, "/repo", null, false, &.{});
+        try testing.expect(!kept_bash.glob);
+        try testing.expect(!kept_bash.grep);
+    }
+
+    {
+        // "A subagent lists `Glob` or `Grep` in its `tools` field and leaves
+        // out `Bash`. The listed tools come back" -- Grep only, here.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        var agent = try searchToolTestAgent(&.{ "Read", "Grep" });
+        defer agent.deinit(testing.allocator);
+        const search = resolveSearchTools(&cfg, null, "/repo", agent, false, &.{});
+        try testing.expect(!search.glob);
+        try testing.expect(search.grep);
+
+        // The same list WITH Bash on it restores nothing: the documented
+        // condition is that the agent leaves the shell out.
+        var with_bash = try searchToolTestAgent(&.{ "Read", "Grep", "Bash" });
+        defer with_bash.deinit(testing.allocator);
+        const shell_agent = resolveSearchTools(&cfg, null, "/repo", with_bash, false, &.{});
+        try testing.expect(!shell_agent.grep);
+
+        // And an agent with no `tools:` list inherits the session's set,
+        // which on this platform is the withdrawn one.
+        var open_agent = try searchToolTestAgent(&.{});
+        defer open_agent.deinit(testing.allocator);
+        try testing.expect(!resolveSearchTools(&cfg, null, "/repo", open_agent, false, &.{}).grep);
+    }
+
+    {
+        // zcode's own route to a shell-less round: plan, review and
+        // brainstorm advertise the read-only set, and `Bash` is not in it.
+        // Without this arm a planning turn could neither run `grep` nor call
+        // `Grep`, so it could only read files it had already been told about.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        try testing.expect(!isReadOnlyTool("Bash"));
+        const search = resolveSearchTools(&cfg, null, "/repo", null, true, &.{});
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+    }
+}
+
+test "bench-r14: a skill restriction that drops Bash restores the search tools it names" {
+    // The defect this pins: a skill's `allowed-tools` is a HARD dispatch gate
+    // (`AgentRuntime.blockedBySkillRestriction`), so a skill that leaves
+    // `Bash` off the list is a round with no shell -- exactly the condition
+    // arms (3) and (4) exist for. The resolver could not see that layer, so
+    // the bundled `debug` skill got no `Glob`, no `Grep` and no `Bash`: a
+    // turn with no way to search the repository at all, reading a prompt
+    // that told it to run `grep` through a tool it would be refused.
+    if (!tool_registry.search_tools_out_of_default_set) return error.SkipZigTest;
+    const config_mod = @import("core/config.zig");
+    const bundled = @import("core/bundled_skills.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    {
+        // The bundled `debug` skill's own frontmatter, read from the list
+        // rather than retyped, so renaming a tool there cannot leave this
+        // test pinning a surface the skill no longer declares.
+        const debug = bundled.findByName("debug").?;
+        const surface = SkillToolSurface{ .allowed_tools = debug.allowed_tools };
+        try testing.expect(surface.blocks("Bash"));
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{surface});
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+    }
+
+    {
+        // `explain-usage` names only `Grep`, and gets only `Grep` -- the same
+        // "you get the ones you list" bargain arm (4) strikes, and the only
+        // honest answer: `Glob` would be refused at dispatch by this very
+        // list, so advertising it would buy a wasted round.
+        const usage = bundled.findByName("explain-usage").?;
+        const surface = SkillToolSurface{ .allowed_tools = usage.allowed_tools };
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{surface});
+        try testing.expect(!search.glob);
+        try testing.expect(search.grep);
+    }
+
+    {
+        // A list that keeps the shell restores nothing: the documented
+        // condition is that the restriction leaves `Bash` out.
+        const surface = SkillToolSurface{ .allowed_tools = &.{ "Read", "Grep", "Bash" } };
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{surface});
+        try testing.expect(!search.glob);
+        try testing.expect(!search.grep);
+    }
+
+    {
+        // The deny-list half: `disallowed-tools: Bash` blocks neither search
+        // tool, so both come back -- arm (3)'s reasoning, one layer down.
+        const surface = SkillToolSurface{ .disallowed_tools = &.{"Bash"} };
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{surface});
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+
+        // ...and a deny-list that names a search tool too does not hand that
+        // one back.
+        const narrower = SkillToolSurface{ .disallowed_tools = &.{ "Bash", "Glob" } };
+        const partial = resolveSearchTools(&cfg, null, "/repo", null, false, &.{narrower});
+        try testing.expect(!partial.glob);
+        try testing.expect(partial.grep);
+    }
+
+    {
+        // An unrestricted skill is not a restriction: it restores nothing,
+        // the same way an agent with no `tools:` list does.
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{.{}});
+        try testing.expect(!search.glob);
+        try testing.expect(!search.grep);
+    }
+
+    {
+        // The two layers compose the way the dispatch gate composes them: a
+        // tool has to clear BOTH, so a turn-scoped deny-list narrows what the
+        // session-scoped allow-list restored.
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{
+            .{ .disallowed_tools = &.{"Glob"} },
+            .{ .allowed_tools = &.{ "Read", "Grep", "Glob" } },
+        });
+        try testing.expect(!search.glob);
+        try testing.expect(search.grep);
+    }
+}
+
+test "bench-r14: a skill restriction never takes back a search tool another arm restored" {
+    // The direction this fix deliberately does NOT go. A skill restriction is
+    // enforced when the call is made and does not shrink the advertised tool
+    // list -- the behaviour
+    // `skills-commands-agents/skill-disallowed-tools-refuses-the-call`
+    // calibrated against the reference, and the reason `Bash` itself still
+    // ships in a `/debug` request. So a skill that refuses `Glob` alongside
+    // `--restricted` keeps the `Glob` arm (3) restored, and that call is
+    // refused by the skill rather than by the tool's absence.
+    if (!tool_registry.search_tools_out_of_default_set) return error.SkipZigTest;
+    const config_mod = @import("core/config.zig");
+    const bundled = @import("core/bundled_skills.zig");
+    const usage = SkillToolSurface{
+        .allowed_tools = bundled.findByName("explain-usage").?.allowed_tools,
+    };
+    try testing.expect(usage.blocks("Glob"));
+
+    {
+        // Arm (3), via `--restricted`.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        cfg.restricted = true;
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{usage});
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+    }
+
+    {
+        // Arm (2), via `--allowedTools Grep` -- "either name restores both",
+        // and the skill does not take the other one back out.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.allowed_tools);
+        cfg.allowed_tools = try testing.allocator.dupe(u8, "Grep");
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{usage});
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+    }
+
+    {
+        // Arm (1), via `--tools`: the operator named both, and a skill whose
+        // list names neither does not withdraw them.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.tools_allowlist);
+        cfg.tools_allowlist = try testing.allocator.dupe(u8, "Bash,Glob,Grep");
+        cfg.tools_flag_set = true;
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false, &.{
+            .{ .allowed_tools = &.{"Read"} },
+        });
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
     }
 }
 
