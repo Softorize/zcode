@@ -25,6 +25,11 @@
 //!     the user message that carries them, so `addToolResult` inserts after
 //!     the last existing `tool_result` instead of appending at the end.
 //!
+//! One thing it is deliberately NOT: append-only. `setVolatileText` holds a
+//! named block whose newest value is the only meaningful one, so a region the
+//! prompt regenerates every round costs the wire one copy rather than one per
+//! round. See that function for why the distinction is worth a separate slot.
+//!
 //! Everything is allocated from a turn-scoped arena, so `deinit` is a single
 //! free and no individual block needs ownership bookkeeping. A turn is bounded
 //! by `max_tool_rounds` and each tool result is capped before it gets here, so
@@ -54,9 +59,19 @@ const Entry = struct {
     blocks: std.ArrayList(ContentBlock) = .empty,
 };
 
+/// A named text block whose newest value replaces its predecessor instead of
+/// accumulating beside it. Kept out of `entries` so that replacing one cannot
+/// empty a message, split a `tool_result` run, or otherwise disturb the shape
+/// of the array the rounds built up.
+const VolatileBlock = struct {
+    tag: []const u8,
+    text: []const u8,
+};
+
 pub const Conversation = struct {
     arena: std.heap.ArenaAllocator,
     entries: std.ArrayList(Entry) = .empty,
+    volatiles: std.ArrayList(VolatileBlock) = .empty,
     flat: std.ArrayList(Message) = .empty,
 
     pub fn init(child_allocator: std.mem.Allocator) Conversation {
@@ -68,23 +83,41 @@ pub const Conversation = struct {
         self.* = undefined;
     }
 
-    /// Drop every message, keeping the arena's capacity. Called when the turn
-    /// restarts its conversation from scratch (a `/compact`-style reset, or a
-    /// Stop-hook continuation that re-renders the opening user packet).
+    /// Drop every message and every volatile block, keeping the arena's
+    /// capacity. Called when the turn restarts its conversation from scratch (a
+    /// `/compact`-style reset, or a Stop-hook continuation that re-renders the
+    /// opening user packet) -- the freshly rendered packet carries its own copy
+    /// of the per-round region inline, so a surviving volatile block would be a
+    /// second, staler copy of it.
     pub fn reset(self: *Conversation) void {
         self.entries = .empty;
+        self.volatiles = .empty;
         self.flat = .empty;
         _ = self.arena.reset(.retain_capacity);
     }
 
     pub fn isEmpty(self: *const Conversation) bool {
-        return self.entries.items.len == 0;
+        return self.entries.items.len == 0 and !self.hasVolatileText();
     }
 
-    /// The role of the newest message, or null when there is none yet.
+    /// The role of the newest message as `messages()` will emit it, or null
+    /// when there is none yet. A volatile block rides at the tail of the
+    /// trailing user message -- creating one if the array ends on an assistant
+    /// message -- so an installed volatile block makes the newest role `.user`
+    /// whatever `entries` ends on. Callers use this to keep the array from
+    /// ending on an assistant message, which both APIs read as a prefill to
+    /// continue rather than a turn to answer.
     pub fn lastRole(self: *const Conversation) ?Role {
+        if (self.hasVolatileText()) return .user;
         if (self.entries.items.len == 0) return null;
         return self.entries.items[self.entries.items.len - 1].role;
+    }
+
+    fn hasVolatileText(self: *const Conversation) bool {
+        for (self.volatiles.items) |v| {
+            if (v.text.len > 0) return true;
+        }
+        return false;
     }
 
     fn entryFor(self: *Conversation, role: Role) !*Entry {
@@ -102,6 +135,50 @@ pub const Conversation = struct {
         const a = self.arena.allocator();
         const entry = try self.entryFor(role);
         try entry.blocks.append(a, .{ .text = .{ .text = try a.dupe(u8, text) } });
+    }
+
+    /// Install the user-turn text block named `tag`, replacing whatever was
+    /// installed under that tag before. `text == ""` removes it. The block is
+    /// emitted by `messages()` as the last block of the trailing user message,
+    /// which is where appending it landed anyway -- so the wire shape of the
+    /// round being sent is unchanged and only the stale copies disappear.
+    ///
+    /// Why this is not `addText`. The per-round region of the user packet (the
+    /// budget line, `[WORKING_CONTEXT]` with the round counter and the required
+    /// next action, the selected context blocks) is regenerated every round and
+    /// says so in its own first line: only the newest copy is authoritative.
+    /// Appending it left every earlier copy in the array, so a turn's shipped
+    /// bytes grew quadratically in rounds -- at round 15, fourteen superseded
+    /// `[BUDGET]`/`[WORKING_CONTEXT]` messages worth tens of kilobytes against
+    /// a few of real tool output, and on an endpoint without prompt caching
+    /// that prefill is wall-clock time.
+    ///
+    /// What must NOT come through here: anything cumulative. Instruction
+    /// entries that activate mid-turn (a subdirectory `CLAUDE.md`, a
+    /// `paths:`-scoped rule) are each announced exactly once and have to stay
+    /// announced, so they go through `addText`.
+    ///
+    /// No stable cache prefix is lost by dropping the old copies: the block
+    /// changed every round, so nothing after the first one was ever a cache
+    /// hit, and the surviving copy sits at the very end of the array where it
+    /// cannot push a breakpoint off a stable prefix.
+    pub fn setVolatileText(self: *Conversation, tag: []const u8, text: []const u8) !void {
+        const a = self.arena.allocator();
+        for (self.volatiles.items) |*existing| {
+            if (!std.mem.eql(u8, existing.tag, tag)) continue;
+            // The previous value is simply forgotten. It lives in the
+            // turn-scoped arena, so there is nothing to free and the only cost
+            // is arena high-water mark -- bounded by the round budget, and the
+            // append-only version paid exactly the same copy while also
+            // shipping it.
+            existing.text = if (text.len == 0) "" else try a.dupe(u8, text);
+            return;
+        }
+        if (text.len == 0) return;
+        try self.volatiles.append(a, .{
+            .tag = try a.dupe(u8, tag),
+            .text = try a.dupe(u8, text),
+        });
     }
 
     /// Echo back the assistant's extended-thinking block. `signature` is the
@@ -224,10 +301,15 @@ pub const Conversation = struct {
     /// up with no content are dropped: the API rejects an empty content array,
     /// and an empty message carries nothing anyway. Borrowed from the arena,
     /// valid until the next mutation or `deinit`.
+    ///
+    /// Any installed volatile block (see `setVolatileText`) is spliced on at
+    /// the end, as the trailing blocks of the trailing user message. `entries`
+    /// is not touched, so building the array twice yields the same array
+    /// rather than two copies of the volatile tail.
     pub fn messages(self: *Conversation) ![]const Message {
         const a = self.arena.allocator();
         self.flat.clearRetainingCapacity();
-        try self.flat.ensureTotalCapacity(a, self.entries.items.len);
+        try self.flat.ensureTotalCapacity(a, self.entries.items.len + 1);
         for (self.entries.items) |entry| {
             if (entry.blocks.items.len == 0) continue;
             self.flat.appendAssumeCapacity(.{
@@ -235,6 +317,37 @@ pub const Conversation = struct {
                 .content = entry.blocks.items,
             });
         }
+
+        var tail_count: usize = 0;
+        for (self.volatiles.items) |v| {
+            if (v.text.len > 0) tail_count += 1;
+        }
+        if (tail_count == 0) return self.flat.items;
+
+        // Grow the trailing user message if there is one, otherwise start a
+        // new one -- an assistant message with nothing after it reads as a
+        // prefill to continue, and a volatile block is round guidance for the
+        // model's next move, which is a user turn either way.
+        const head: []const ContentBlock = blk: {
+            if (self.flat.items.len > 0) {
+                const last = self.flat.items[self.flat.items.len - 1];
+                if (std.mem.eql(u8, last.role, Role.user.name())) {
+                    _ = self.flat.pop();
+                    break :blk last.content;
+                }
+            }
+            break :blk &.{};
+        };
+
+        const content = try a.alloc(ContentBlock, head.len + tail_count);
+        @memcpy(content[0..head.len], head);
+        var at = head.len;
+        for (self.volatiles.items) |v| {
+            if (v.text.len == 0) continue;
+            content[at] = .{ .text = .{ .text = v.text } };
+            at += 1;
+        }
+        self.flat.appendAssumeCapacity(.{ .role = Role.user.name(), .content = content });
         return self.flat.items;
     }
 };
@@ -244,6 +357,7 @@ pub const Conversation = struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+const comptime_str = @import("comptime_str.zig");
 
 fn renderMessages(allocator: std.mem.Allocator, msgs: []const Message) ![]u8 {
     var buf = std.Io.Writer.Allocating.init(allocator);
@@ -474,6 +588,208 @@ test "reset clears the conversation so a continuation starts clean" {
     const msgs = try conv.messages();
     try testing.expectEqual(@as(usize, 1), msgs.len);
     try testing.expectEqualStrings("second turn", msgs[0].content[0].text.text);
+}
+
+/// Total bytes of text content in a message array -- the thing a round's
+/// request body pays for.
+fn textBytes(msgs: []const Message) usize {
+    var total: usize = 0;
+    for (msgs) |m| {
+        for (m.content) |block| {
+            switch (block) {
+                .text => |t| total += t.text.len,
+                .tool_result => |tr| total += tr.content.len,
+                else => {},
+            }
+        }
+    }
+    return total;
+}
+
+test "the per-round volatile block replaces its predecessor instead of accumulating" {
+    // The regression this exists for: the delta below the packet's static
+    // boundary ([BUDGET] + [WORKING_CONTEXT]) is regenerated every round and
+    // only its newest copy is authoritative, but it used to be appended -- so
+    // round 15 shipped fourteen superseded copies and a turn's wire bytes grew
+    // quadratically in rounds.
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+
+    const round_block = "[BUDGET]\nctx_window=200000\n\n[WORKING_CONTEXT]\n" ++
+        comptime_str.repeat("x", 1000);
+    try conv.addText(.user, "the opening packet");
+
+    var round: usize = 1;
+    while (round <= 15) : (round += 1) {
+        try conv.addText(.assistant, "thinking");
+        try conv.addToolUse("toolu_r", "Bash", "{}");
+        try conv.addToolResult("toolu_r", "tool output", false);
+        try conv.setVolatileText("round-delta", round_block);
+
+        const msgs = try conv.messages();
+        var volatile_copies: usize = 0;
+        for (msgs) |m| {
+            for (m.content) |block| {
+                switch (block) {
+                    .text => |t| if (std.mem.startsWith(u8, t.text, "[BUDGET]")) {
+                        volatile_copies += 1;
+                    },
+                    else => {},
+                }
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), volatile_copies);
+    }
+
+    // What the array grows by per round is now only the real content: the
+    // assistant text and the tool result, not another kilobyte of guidance.
+    const final = try conv.messages();
+    try testing.expect(textBytes(final) < "the opening packet".len + round_block.len +
+        15 * ("thinking".len + "tool output".len) + 64);
+}
+
+test "the volatile block is the last block of the trailing user message" {
+    // Placement has to match what appending produced, or the fix would change
+    // the shape of the round being sent rather than just dropping stale copies:
+    // tool_results still lead their message, the delta still trails it.
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet");
+    try conv.addToolUse("toolu_a", "Bash", "{}");
+    try conv.addToolResult("toolu_a", "out", false);
+    try conv.setVolatileText("round-delta", "[BUDGET]\nround=2\n");
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 3), msgs.len);
+    try testing.expectEqualStrings("user", msgs[2].role);
+    try testing.expectEqual(@as(usize, 2), msgs[2].content.len);
+    try testing.expectEqualStrings("toolu_a", msgs[2].content[0].tool_result.tool_use_id);
+    try testing.expectEqualStrings("[BUDGET]\nround=2\n", msgs[2].content[1].text.text);
+}
+
+test "a volatile block supplies the trailing user turn after an assistant message" {
+    // A round whose assistant reply made no tool calls leaves the array ending
+    // on an assistant message, which both APIs read as a prefill to continue.
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet");
+    try conv.addText(.assistant, "no calls this round");
+    try conv.setVolatileText("round-delta", "[BUDGET]\nround=2\n");
+    try testing.expect(conv.lastRole().? == .user);
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 3), msgs.len);
+    try testing.expectEqualStrings("user", msgs[2].role);
+    try testing.expectEqual(@as(usize, 1), msgs[2].content.len);
+    try testing.expectEqualStrings("[BUDGET]\nround=2\n", msgs[2].content[0].text.text);
+}
+
+test "clearing the volatile block takes it off the wire and off lastRole" {
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet");
+    try conv.addText(.assistant, "reply");
+    try conv.setVolatileText("round-delta", "[BUDGET]\nround=2\n");
+    try conv.setVolatileText("round-delta", "");
+
+    try testing.expect(conv.lastRole().? == .assistant);
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 2), msgs.len);
+    try testing.expectEqualStrings("assistant", msgs[1].role);
+}
+
+test "an empty volatile block is never installed in the first place" {
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.setVolatileText("round-delta", "");
+    try testing.expect(conv.isEmpty());
+    try testing.expect(conv.lastRole() == null);
+    try testing.expectEqual(@as(usize, 0), (try conv.messages()).len);
+}
+
+test "distinct tags coexist; each replaces only its own predecessor" {
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet");
+    try conv.setVolatileText("budget", "budget-1");
+    try conv.setVolatileText("hints", "hints-1");
+    try conv.setVolatileText("budget", "budget-2");
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 1), msgs.len);
+    try testing.expectEqual(@as(usize, 3), msgs[0].content.len);
+    try testing.expectEqualStrings("packet", msgs[0].content[0].text.text);
+    // Installation order is stable, so a replacement keeps its slot.
+    try testing.expectEqualStrings("budget-2", msgs[0].content[1].text.text);
+    try testing.expectEqualStrings("hints-1", msgs[0].content[2].text.text);
+}
+
+test "building the message array twice does not duplicate the volatile tail" {
+    // `messages()` is read by the request builder and the 413 reducer reads its
+    // output; splicing into `entries` would have made a second call ship two
+    // copies of the block the first call spliced in.
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet");
+    try conv.setVolatileText("round-delta", "delta");
+
+    const first = try renderMessages(testing.allocator, try conv.messages());
+    defer testing.allocator.free(first);
+    const second = try renderMessages(testing.allocator, try conv.messages());
+    defer testing.allocator.free(second);
+    try testing.expectEqualStrings(first, second);
+}
+
+test "activated instructions keep accumulating beside the volatile block" {
+    // A subdirectory CLAUDE.md or a paths:-scoped rule activates mid-turn and
+    // is announced exactly once, so it must NOT be volatile: round 3 has to
+    // still carry what round 2 activated.
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet");
+
+    try conv.addText(.assistant, "r1");
+    try conv.addText(.user, "source=src/CLAUDE.md");
+    try conv.setVolatileText("round-delta", "round=2");
+
+    try conv.addText(.assistant, "r2");
+    try conv.addText(.user, "source=tests/CLAUDE.md");
+    try conv.setVolatileText("round-delta", "round=3");
+
+    const json = try renderMessages(testing.allocator, try conv.messages());
+    defer testing.allocator.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "src/CLAUDE.md") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "tests/CLAUDE.md") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "round=2") == null);
+    try testing.expect(std.mem.indexOf(u8, json, "round=3") != null);
+}
+
+test "reset drops the volatile block along with the messages" {
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet");
+    try conv.setVolatileText("round-delta", "round=2");
+    conv.reset();
+    try testing.expect(conv.isEmpty());
+    try testing.expect(conv.lastRole() == null);
+    try testing.expectEqual(@as(usize, 0), (try conv.messages()).len);
+}
+
+test "a volatile block does not disturb tool_result ordering in its message" {
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addToolUse("toolu_a", "Bash", "{}");
+    try conv.addToolUse("toolu_b", "Bash", "{}");
+    try conv.setVolatileText("round-delta", "round guidance");
+    try conv.addToolResult("toolu_a", "A", false);
+    try conv.addToolResult("toolu_b", "B", false);
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 2), msgs.len);
+    try testing.expectEqual(@as(usize, 3), msgs[1].content.len);
+    try testing.expectEqualStrings("toolu_a", msgs[1].content[0].tool_result.tool_use_id);
+    try testing.expectEqualStrings("toolu_b", msgs[1].content[1].tool_result.tool_use_id);
+    try testing.expectEqualStrings("round guidance", msgs[1].content[2].text.text);
 }
 
 test "lastRole tracks the newest message" {

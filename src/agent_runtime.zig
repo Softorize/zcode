@@ -627,6 +627,11 @@ const EMPTY_FINAL_MSG =
 /// dropped mid-batch and a call the round abandoned on its way out.
 const UNEXECUTED_TOOL_RESULT = "This tool call was not executed.";
 
+/// Name of the `wire_turn` volatile block the per-round packet delta occupies.
+/// One tag for the one region the prompt regenerates each round, so round N+1's
+/// copy replaces round N's instead of shipping both.
+const WIRE_ROUND_DELTA_TAG = "round-delta";
+
 /// Phase 7 (compaction-04): cap on consecutive failed LLM auto-compaction
 /// attempts before the circuit breaker trips for the rest of the session.
 /// Mirrors the reference `MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES`
@@ -3628,6 +3633,15 @@ pub const AgentRuntime = struct {
                 // continue, so the delta also guarantees the array ends on a
                 // user message.
                 //
+                // The delta goes in as a VOLATILE block, which replaces the
+                // previous round's copy rather than landing beside it. The
+                // region it carries ([BUDGET], [WORKING_CONTEXT] with the round
+                // counter and the capped recent-tool-outcomes list) is
+                // regenerated every round and authoritative only in its newest
+                // copy, so appending it made a turn's shipped bytes quadratic
+                // in rounds -- measured at ~+6.4 KB per round of superseded
+                // text against a few hundred bytes of new tool output.
+                //
                 // Two things have to be settled before the array is read, and
                 // this is the only place both are in scope. A pending restart
                 // (mid-turn compaction, or a Stop-hook continuation) throws the
@@ -3651,16 +3665,22 @@ pub const AgentRuntime = struct {
                     const delta = prompt_engine.roundDelta(rendered_prompt.user);
                     // Instructions that only became active this round ride with
                     // the delta: the opening message cannot have carried them.
+                    // These are cumulative -- an entry is announced exactly
+                    // once and has to stay announced -- so they go in as
+                    // ordinary appended text, not as the volatile block.
                     const activated = try prompt_engine.newInstructionEntries(
                         self.allocator,
                         wire_instructions_sent,
                         instructions_now,
                     );
                     defer self.allocator.free(activated);
-                    if (delta.len > 0 or activated.len > 0) {
-                        if (activated.len > 0) try wire_conv.addText(.user, activated);
-                        if (delta.len > 0) try wire_conv.addText(.user, delta);
-                    } else if (wire_conv.lastRole()) |role| {
+                    if (activated.len > 0) try wire_conv.addText(.user, activated);
+                    try wire_conv.setVolatileText(WIRE_ROUND_DELTA_TAG, delta);
+                    // With no delta and no newly activated instruction there may
+                    // be nothing after the previous round's assistant message,
+                    // and `lastRole` already accounts for a volatile block
+                    // having supplied a trailing user turn.
+                    if (wire_conv.lastRole()) |role| {
                         if (role == .assistant) try wire_conv.addText(.user, "Continue.");
                     }
                 }
