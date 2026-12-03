@@ -782,6 +782,59 @@ fn thinkingKeyInterruptsTurn(is_cancel_key: bool, is_bare_escape: bool) bool {
     return is_cancel_key or is_bare_escape;
 }
 
+/// How long `pollInputDuringThinking` waits for the rest of an escape
+/// sequence before concluding the Escape byte was BARE, split into rounds.
+///
+/// A single 30 ms window was good enough while a bare Esc merely printed
+/// "[press Esc or Ctrl+C again to cancel]" and the cancel needed a second
+/// press: a false positive cost one stray hint line. One Esc now cancels the
+/// turn outright -- `cancel_requested` plus `http_common.requestCancel(.hard)`,
+/// which kills the provider's curl child -- so the same false positive
+/// silently destroys a reply nobody asked to abandon. Any CSI sequence whose
+/// bytes straggle across the window reads as a bare Escape: an arrow key, a
+/// mouse-wheel event or a Kitty-encoded key over ssh, tmux or a loaded pty.
+///
+/// So the predicate is made as strong as the action it feeds: the wait is
+/// re-polled until the whole budget is spent, and only an entirely empty
+/// budget counts as bare. A sequence that arrives on time still costs just
+/// the first round, and a genuinely bare Esc costs the full budget once --
+/// imperceptible next to the turn it is cancelling. The single-press
+/// semantics are unchanged (`thinkingKeyInterruptsTurn`); this tightens only
+/// what gets to call itself a press.
+const ESC_FOLLOWUP_ROUND_MS: i32 = 30;
+const ESC_FOLLOWUP_ROUNDS: usize = 5;
+
+/// Is stdin still silent after the whole follow-up budget, i.e. was the
+/// Escape really bare?
+///
+/// `poll_once` answers "did a byte become ready within `timeout_ms`?" and is
+/// a parameter so the budget logic is testable without a pty. It is polled at
+/// most `ESC_FOLLOWUP_ROUNDS` times and stops at the first ready round, so an
+/// ordinary escape sequence pays nothing for the longer budget.
+fn bareEscapeConfirmed(
+    ctx: *anyopaque,
+    poll_once: *const fn (ctx: *anyopaque, timeout_ms: i32) bool,
+) bool {
+    var round: usize = 0;
+    while (round < ESC_FOLLOWUP_ROUNDS) : (round += 1) {
+        if (poll_once(ctx, ESC_FOLLOWUP_ROUND_MS)) return false;
+    }
+    return true;
+}
+
+/// `bareEscapeConfirmed`'s real poll: one `poll(2)` on stdin for `timeout_ms`.
+/// `ctx` is unused (the fd is process-global); it exists so the fake in the
+/// test can carry state through the same signature.
+fn pollStdinReadable(ctx: *anyopaque, timeout_ms: i32) bool {
+    _ = ctx;
+    var fds = [1]std.posix.pollfd{.{
+        .fd = std.Io.File.stdin().handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    return (std.posix.poll(&fds, timeout_ms) catch 0) != 0;
+}
+
 /// Non-blocking poll of stdin for ESC, Ctrl+C, arrow keys, and typed text
 /// while the agent is working. Called from both the idle (spinner) path
 /// and the streaming path so interrupts work in all thinking states.
@@ -804,14 +857,11 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
     var is_bare_escape = false;
 
     if (is_escape) {
-        // Check if bare Escape (no CSI follow-up within 30ms)
-        var poll2 = [1]std.posix.pollfd{.{
-            .fd = std.Io.File.stdin().handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready2 = std.posix.poll(&poll2, 30) catch 0;
-        if (ready2 == 0) {
+        // Bare Escape only when the WHOLE follow-up budget stayed empty --
+        // see `ESC_FOLLOWUP_ROUND_MS` for why one 30 ms window is no longer
+        // enough now that a single press cancels the turn.
+        var poll_token: u8 = 0;
+        if (bareEscapeConfirmed(@ptrCast(&poll_token), pollStdinReadable)) {
             is_bare_escape = true;
         } else {
             // Read the rest of the escape sequence (arrow keys, mouse, Kitty keys).
@@ -2381,6 +2431,51 @@ test "bench-r14: one Esc interrupts a streaming reply" {
     try testing.expect(thinkingKeyInterruptsTurn(true, false));
     // Anything that is neither key is typed text, not an interrupt.
     try testing.expect(!thinkingKeyInterruptsTurn(false, false));
+}
+
+test "bench-r14: a straggling escape sequence is not a bare Escape" {
+    // Now that ONE Esc cancels the turn (killing the provider's curl child),
+    // mis-reading an arrow key / mouse wheel / Kitty key whose bytes arrive
+    // split across the follow-up window destroys a reply nobody asked to
+    // abandon. The old detector was a single 30 ms poll: one empty window and
+    // it committed. So the budget has to outlast a straggling sequence.
+    const Fake = struct {
+        rounds: usize = 0,
+        ready_on_round: usize,
+        last_timeout_ms: i32 = -1,
+
+        fn poll(ctx: *anyopaque, timeout_ms: i32) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.rounds += 1;
+            self.last_timeout_ms = timeout_ms;
+            return self.rounds == self.ready_on_round;
+        }
+    };
+
+    // The regression itself: the sequence's next byte lands in the third
+    // window. One 30 ms poll called this bare and cancelled the turn.
+    var late = Fake{ .ready_on_round = 3 };
+    try testing.expect(!bareEscapeConfirmed(@ptrCast(&late), Fake.poll));
+    try testing.expectEqual(@as(usize, 3), late.rounds);
+
+    // A prompt sequence costs exactly one round, so the longer budget is free
+    // for every well-behaved terminal.
+    var prompt_seq = Fake{ .ready_on_round = 1 };
+    try testing.expect(!bareEscapeConfirmed(@ptrCast(&prompt_seq), Fake.poll));
+    try testing.expectEqual(@as(usize, 1), prompt_seq.rounds);
+
+    // Nothing ever arrives: a genuine bare Escape, after the whole budget.
+    var never = Fake{ .ready_on_round = 0 };
+    try testing.expect(bareEscapeConfirmed(@ptrCast(&never), Fake.poll));
+    try testing.expectEqual(ESC_FOLLOWUP_ROUNDS, never.rounds);
+    try testing.expectEqual(ESC_FOLLOWUP_ROUND_MS, never.last_timeout_ms);
+
+    // The budget must be strictly longer than the single window it replaced,
+    // or this is the old detector with extra steps.
+    try testing.expect(ESC_FOLLOWUP_ROUNDS > 1);
+
+    // And the single-press semantics the budget feeds are untouched.
+    try testing.expect(thinkingKeyInterruptsTurn(false, true));
 }
 
 test "bench-r14: the allocating prompt sanitizer does not truncate at 16 KiB" {
