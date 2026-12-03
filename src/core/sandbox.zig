@@ -431,11 +431,28 @@ pub fn isolationProtectedTool(tool_name: []const u8) bool {
 fn pathsReachInto(cwd: []const u8, bounds: Bounds, args: []const u8) bool {
     for (path_arg_keys) |key| {
         const value = extractArg(args, key) orelse continue;
-        // Inside the worktree (or an explicitly added directory) -> in bounds.
-        if (pathWithinWorkspace(cwd, bounds.extra_dirs, value)) continue;
-        if (pathWithinAnyRoot(cwd, bounds.out_of_bounds_dirs, value)) return true;
+        if (pathReachesInto(cwd, bounds.extra_dirs, bounds.out_of_bounds_dirs, value)) return true;
     }
     return false;
+}
+
+/// The per-path half of `pathsReachInto`, for a caller that finds its paths
+/// somewhere other than a tool's argument blob.
+///
+/// `core/worktree_isolation.zig` reads a path out of COMMAND TEXT (`git -C
+/// <path>`, `cd <path>`, `GIT_DIR=<path>`), so it cannot reuse the argument
+/// scan above -- but it must resolve and judge the path identically, including
+/// the workspace-wins rule documented there, or the git-redirect check and the
+/// file-edit check would disagree about where the worktree ends.
+pub fn pathReachesInto(
+    cwd: []const u8,
+    extra_dirs: []const []const u8,
+    out_of_bounds_dirs: []const []const u8,
+    raw_path: []const u8,
+) bool {
+    // Inside the worktree (or an explicitly added directory) -> in bounds.
+    if (pathWithinWorkspace(cwd, extra_dirs, raw_path)) return false;
+    return pathWithinAnyRoot(cwd, out_of_bounds_dirs, raw_path);
 }
 
 fn pathWithinAnyRoot(cwd: []const u8, roots: []const []const u8, raw_path: []const u8) bool {
