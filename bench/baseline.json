@@ -423,6 +423,7 @@
     "setting-sources-excluded-scope-drops-its-sandbox-filesystem-entries",
     "setting-sources-project-skips-user-settings",
     "setting-sources-user-skips-project-settings",
+    "settings-allow-rule-does-not-restore-the-search-tools",
     "settings-flag-inline-json-beats-local-settings",
     "setup-hook-fires-with-init-only",
     "setup-hook-json-output-is-discarded",

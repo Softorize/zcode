@@ -12,6 +12,7 @@ const memory_prompt = @import("memory_prompt.zig");
 const session_date = @import("session_date.zig");
 const platform = @import("platform.zig");
 const system_prompt = @import("system_prompt.zig");
+const tool_schemas_mod = @import("../tools/tool_schemas.zig");
 const prompt_cache_env = @import("prompt_cache_env.zig");
 const env_mod = @import("env.zig");
 const rt = @import("zcode_runtime");
@@ -238,6 +239,15 @@ pub fn renderSystemPolicy(
     session_system_prompt: []const u8,
     preferred_language: []const u8,
     prompt_mode: types.PromptMode,
+    /// bench-r14: the tool set this turn's request carries, read only to find
+    /// out whether `Glob`/`Grep` are in it. The `# Using your tools` section
+    /// told the model to prefer them in every request, including the ones
+    /// that advertised neither -- so the search bullets now describe the
+    /// request they are sent with. Pass `&.{}` when no tool set has been
+    /// built: that is the documented default (neither tool), which is also
+    /// the safe answer, since the prompt then names no tool the model cannot
+    /// call.
+    advertised_tool_schemas: []const types.ToolSchema,
 ) ![]u8 {
     _ = cfg;
     _ = policy;
@@ -256,7 +266,22 @@ pub fn renderSystemPolicy(
     // and never serves a stale prefix across styles. A resolve failure degrades
     // to keeping the base section (the safe default that matches today).
     const keep_coding = output_styles.keepCodingInstructions(allocator, cwd, output_style_name) catch true;
-    return system_prompt.renderStaticPrefix(allocator, keep_coding);
+    return system_prompt.renderStaticPrefix(allocator, keep_coding, searchToolsInRequest(advertised_tool_schemas));
+}
+
+/// bench-r14: which search tools this turn's `tools` array actually carries.
+/// Read from the built set rather than re-resolved from the flags, because
+/// the prompt has to describe the request it ships inside: every filter pass
+/// (`--tools`, an agent allowlist, a deny rule, plan mode's read-only set)
+/// has already run by the time the set reaches here, so this cannot disagree
+/// with it the way a second resolve could.
+fn searchToolsInRequest(advertised: []const types.ToolSchema) tool_schemas_mod.SearchToolSet {
+    var out = tool_schemas_mod.SearchToolSet{ .glob = false, .grep = false };
+    for (advertised) |schema| {
+        if (std.mem.eql(u8, schema.name, "Glob")) out.glob = true;
+        if (std.mem.eql(u8, schema.name, "Grep")) out.grep = true;
+    }
+    return out;
 }
 
 pub fn renderDynamicSystemPolicy(
@@ -420,7 +445,14 @@ pub fn renderDynamicSystemPolicy(
                 "\n" ++
                 "FORBIDDEN on this turn (and every turn until source files exist):\n" ++
                 "  - GitStatus, GitDiff, GitLog\n" ++
-                "  - Grep, Glob, ListDir, Stat, Read on workspace paths\n" ++
+                // bench-r14: this bullet used to name `Grep` and `Glob`, two
+                // tools the documented default set withdraws on macOS, Linux
+                // and WSL -- and this reminder goes out on every turn of an
+                // empty workspace, so it named a schema the request need not
+                // carry. The prohibition is about the ACT of searching, which
+                // covers both the tools and the shell equivalents in the
+                // bullet below, so it is worded that way instead.
+                "  - ListDir, Stat, Read, or any file-name or file-content search on workspace paths\n" ++
                 "  - Bash commands like `ls`, `find`, `cat`, `grep`, `tree`\n" ++
                 "These tools WILL return nothing on this workspace and waste tokens. Calling them is a hard failure of the protocol.\n" ++
                 "\n" ++
@@ -502,7 +534,7 @@ pub fn renderDynamicSystemPolicy(
     if (prompt_mode == .planning) {
         try out.writer().writeAll(
             "\n# Plan mode\n" ++
-                "PLAN MODE IS ACTIVE. The user has NOT authorised execution yet. You MUST NOT make any file edits, run mutating shell commands, change configs, create commits, or otherwise alter system state. This supersedes any other instruction. Use read-only tools (Read, Glob, Grep, Bash with read-only commands) to gather information, then produce a concrete plan for the user to review and approve.\n" ++
+                "PLAN MODE IS ACTIVE. The user has NOT authorised execution yet. You MUST NOT make any file edits, run mutating shell commands, change configs, create commits, or otherwise alter system state. This supersedes any other instruction. Use read-only tools (Read, Bash with read-only commands, and whichever search tools this request carries) to gather information, then produce a concrete plan for the user to review and approve.\n" ++
                 "\n" ++
                 "Your final assistant message in this turn MUST be a plan in markdown with the following sections, in this exact order:\n" ++
                 "\n" ++
@@ -1268,6 +1300,7 @@ test "renderSystemPolicy keeps dynamic session fields out of static policy" {
         "",
         "",
         .execution,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1306,6 +1339,7 @@ test "renderSystemPolicy keeps the Doing tasks section for the default style" {
         "",
         "",
         .execution,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1332,6 +1366,7 @@ test "renderSystemPolicy keeps the Doing tasks section for the explanatory built
         "",
         "",
         .execution,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1373,6 +1408,7 @@ test "renderSystemPolicy omits the Doing tasks section for a replacing custom st
         "",
         "",
         .execution,
+        &.{},
     );
     defer allocator.free(rendered);
 
@@ -1638,7 +1674,7 @@ test "bench-r9: a prompt zcode always sends may not name a tool that does not ex
     var policy = try policy_mod.Policy.init(allocator);
     defer policy.deinit();
 
-    const static_prefix = try system_prompt.renderStaticPrefix(allocator, true);
+    const static_prefix = try system_prompt.renderStaticPrefix(allocator, true, .{});
     defer allocator.free(static_prefix);
     const planning = try renderDynamicSystemPolicy(allocator, &cfg, &policy, "/tmp/zcode-test", "hello", "default", "", "", .planning, false, &.{});
     defer allocator.free(planning);
@@ -1698,7 +1734,7 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
     // prefix on every turn of plan mode -- where the gap is widest, because
     // `collectSchemas` drops deferred tools BEFORE `filterReadOnlySchemas`
     // picks the read-only set a planning turn advertises.
-    const static_prefix = try system_prompt.renderStaticPrefix(allocator, true);
+    const static_prefix = try system_prompt.renderStaticPrefix(allocator, true, .{});
     defer allocator.free(static_prefix);
     const planning = try renderDynamicSystemPolicy(
         allocator,

@@ -3252,6 +3252,19 @@ pub const AgentRuntime = struct {
                             .interactive = self.interactive,
                             .plan_mode = effective_mode == .planning,
                             .review_mode = effective_mode == .review,
+                            // bench-r14: `Glob`/`Grep` are out of the
+                            // documented default tool set on macOS, Linux
+                            // and WSL. Which arm restores them is a function
+                            // of the flags, the rule store, the active agent
+                            // and whether this round has a shell at all, so
+                            // it is resolved per round next to the mode.
+                            .search_tools = agent_tools.resolveSearchTools(
+                                self.cfg,
+                                &self.permission_rules,
+                                self.cwd,
+                                self.active_agent,
+                                read_only_tools,
+                            ),
                         },
                     };
                     const tool_set = try tool_registry.collectToolSet(
@@ -10088,6 +10101,15 @@ pub const AgentRuntime = struct {
                 .interactive = self.interactive,
                 .plan_mode = effective_mode == .planning,
                 .review_mode = effective_mode == .review,
+                // bench-r14: and the same search-tool arm, so the oracle
+                // reports the `Glob`/`Grep` pair a turn would really carry.
+                .search_tools = agent_tools.resolveSearchTools(
+                    self.cfg,
+                    &self.permission_rules,
+                    self.cwd,
+                    self.active_agent,
+                    read_only_tools,
+                ),
             },
         };
         var tool_schemas: []types.ToolSchema = blk: {

@@ -915,6 +915,117 @@ pub const ToolRemoval = struct {
     }
 };
 
+/// bench-r14: which of `Glob`/`Grep` this session has back.
+///
+/// Documented (tools-reference, "Glob tool behavior"): "On Windows, it's part
+/// of the default tool set. On macOS, Linux, and WSL, Claude Code leaves Glob
+/// and Grep out of the default tool set, and Claude searches with `find` and
+/// `grep` through the Bash tool instead." On those platforms the tools come
+/// back in these cases, and this is the function that asks:
+///
+///   1. `--tools` names the tool. "With `--tools` you get the ones you
+///      list" -- so naming `Glob` there restores Glob and NOT Grep.
+///   2. `--allowedTools` names either. "naming either tool in
+///      `--allowedTools` restores both" -- the one place the two flags are
+///      not interchangeable, and the reason this reads `Config` rather than
+///      the permission engine: "An allow rule in a settings file doesn't
+///      have this effect", so a `permissions.allow` entry of `Glob` must
+///      restore nothing.
+///   3. `Bash` is gone: "A permissions deny rule, the `--disallowedTools`
+///      flag, or `--restricted` removes `Bash` from the session." With no
+///      shell there is no `find` or `grep` either, so a session that denied
+///      Bash and did not get these back could not look at the repository at
+///      all. `read_only_tools` is zcode's own fourth route to the same
+///      state -- plan, review and brainstorm rounds advertise no shell
+///      because `Bash` is not on `read_only_tool_names` -- and it restores
+///      them for exactly the reason the documented three do.
+///   4. A subagent "lists `Glob` or `Grep` in its `tools` field and leaves
+///      out `Bash`. The listed tools come back for that subagent only, or
+///      for the whole session when it runs as the main session agent."
+///      `active_agent` is that agent, and this is resolved per round, so a
+///      nested loop and its parent each get their own answer.
+///
+/// Not implemented: the Code Mode arm ("the code that Claude writes can call
+/// both tools by default"), because zcode has no Code Mode to turn on.
+///
+/// The arms UNION rather than override: `--tools Bash,Glob` with
+/// `--allowedTools Grep` restores both, each by its own rule.
+pub fn resolveSearchTools(
+    cfg: *const @import("core/config.zig").Config,
+    rules: ?*const permission_rules_mod.Store,
+    cwd: []const u8,
+    active_agent: ?agents_mod.AgentSpec,
+    read_only_tools: bool,
+) tool_registry.SearchToolSet {
+    // On Windows they are in the default set and nothing has to restore them.
+    if (!tool_registry.search_tools_out_of_default_set) return .both;
+
+    // (3) first: it is the only arm that answers "both" for a reason that
+    // has nothing to do with either tool being named.
+    if (bashRemovedFromSession(cfg, rules, cwd, read_only_tools)) return .both;
+
+    // (2) `--allowedTools`: either name restores both.
+    if (toolNameListContains(cfg.allowed_tools, "Glob") or
+        toolNameListContains(cfg.allowed_tools, "Grep")) return .both;
+
+    var out = tool_registry.SearchToolSet{ .glob = false, .grep = false };
+
+    // (1) `--tools`: exactly the ones listed. A not-passed flag, or the
+    // literal `default`, restores nothing -- it is the base set, which is
+    // the set this function exists to describe.
+    if (cfg.tools_flag_set) {
+        const trimmed = std.mem.trim(u8, cfg.tools_allowlist, " \t");
+        if (trimmed.len > 0 and !std.ascii.eqlIgnoreCase(trimmed, "default")) {
+            if (toolNameListContains(cfg.tools_allowlist, "Glob")) out.glob = true;
+            if (toolNameListContains(cfg.tools_allowlist, "Grep")) out.grep = true;
+        }
+    }
+
+    // (4) the active subagent's own `tools:` allowlist, which has to leave
+    // `Bash` out for the restore to apply.
+    if (active_agent) |agent| {
+        if (agent.tools.len > 0 and !agents_mod.allowsAllTools(&agent) and
+            !agents_mod.allowsTool(&agent, "Bash"))
+        {
+            if (agents_mod.allowsTool(&agent, "Glob")) out.glob = true;
+            if (agents_mod.allowsTool(&agent, "Grep")) out.grep = true;
+        }
+    }
+
+    return out;
+}
+
+/// Is `Bash` out of this session's tool set by one of the routes that
+/// restores the search tools? The three the docs name, plus zcode's own
+/// read-only-round shell removal (see `resolveSearchTools`).
+///
+/// Deliberately NOT here: `--tools` narrowing that happens to omit `Bash`.
+/// The documented list of Bash-removing switches is a deny rule,
+/// `--disallowedTools` and `--restricted`; `--tools` has its own arm, whose
+/// whole point is that you get the ones you list and nothing more.
+fn bashRemovedFromSession(
+    cfg: *const @import("core/config.zig").Config,
+    rules: ?*const permission_rules_mod.Store,
+    cwd: []const u8,
+    read_only_tools: bool,
+) bool {
+    if (read_only_tools) return true;
+    // `--restricted` removes the shell, unless `--tools` names it back (the
+    // documented escape hatch `ToolRemoval.namedInToolsFlag` applies).
+    if (cfg.restricted and
+        !(cfg.tools_flag_set and toolNameListContains(cfg.tools_allowlist, "Bash"))) return true;
+    // `--disallowedTools Bash`, or the bare `*` that removes every tool.
+    if (cfg.disallowed_tools.len > 0 and
+        (permission_rules_mod.toolListHasBareName(cfg.disallowed_tools, "*") or
+            permission_rules_mod.toolListHasBareName(cfg.disallowed_tools, "Bash"))) return true;
+    // A bare `permissions.deny` entry, tool position glob included -- the
+    // same predicate the advertised-set removal pass asks.
+    if (rules) |store| {
+        if (denyRulesRemoveTool(store, cwd, "Bash")) return true;
+    }
+    return false;
+}
+
 /// The name-based half of the advertised-tool filter chain, as one predicate
 /// over a single tool NAME.
 ///
@@ -11667,6 +11778,194 @@ test "bench-r9 mcp-tool-advertisement: a deferred MCP name obeys the switches th
         defer tool_registry.freeToolNames(testing.allocator, kept);
         try testing.expectEqual(@as(usize, 1), kept.len);
         try testing.expectEqualStrings("mcp__bench__fetch", kept[0]);
+    }
+}
+
+/// An `AgentSpec` whose `tools:` list is `tools`, allocated from
+/// `testing.allocator`. Caller `deinit`s it.
+fn searchToolTestAgent(tools: []const []const u8) !agents_mod.AgentSpec {
+    const list = try testing.allocator.alloc([]u8, tools.len);
+    for (tools, 0..) |name, i| list[i] = try testing.allocator.dupe(u8, name);
+    return agents_mod.AgentSpec{
+        .name = try testing.allocator.dupe(u8, "searcher"),
+        .description = try testing.allocator.dupe(u8, ""),
+        .system_prompt = try testing.allocator.dupe(u8, "p"),
+        .model = try testing.allocator.dupe(u8, ""),
+        .mode = .execution,
+        .tools = list,
+        .scope = .workspace,
+        .source_path = try testing.allocator.dupe(u8, "x"),
+        .mcp_servers = &.{},
+        .disallowed_tools = &.{},
+        .skills = &.{},
+        .effort = try testing.allocator.dupe(u8, ""),
+        .permission_mode = try testing.allocator.dupe(u8, ""),
+        .max_turns = null,
+        .memory = try testing.allocator.dupe(u8, ""),
+        .hooks_json = try testing.allocator.dupe(u8, ""),
+        .color = try testing.allocator.dupe(u8, ""),
+    };
+}
+
+test "bench-r14: a settings allow rule does not restore the search tools" {
+    // The defect this pins: `Glob` and `Grep` sat unconditionally in the
+    // always-loaded set, so every macOS/Linux request paid ~2.7 KB for two
+    // tool definitions the documented default leaves out -- and no rule
+    // source could change that, including the one source the docs single out
+    // as having no effect. "An allow rule in a settings file doesn't have
+    // this effect" (tools-reference, "Glob tool behavior").
+    if (!tool_registry.search_tools_out_of_default_set) return error.SkipZigTest;
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var rules = permission_rules_mod.Store.init(testing.allocator);
+    defer rules.deinit();
+    // The exact shape of the failing scenario: Glob, Grep and Bash all
+    // allowed in a settings file, no CLI flag at all.
+    try rules.addRuleString(.allow, .global, "Glob", "settings.json", "project");
+    try rules.addRuleString(.allow, .global, "Grep", "settings.json", "project");
+    try rules.addRuleString(.allow, .global, "Bash", "settings.json", "project");
+
+    const search = resolveSearchTools(&cfg, &rules, "/repo", null, false);
+    try testing.expect(!search.glob);
+    try testing.expect(!search.grep);
+    // Non-vacuous in the same direction the scenario is: the shell the
+    // search tools stand in for on this platform is still there, so this is
+    // a withdrawal of two tools and not an empty tool set.
+    const visibility = ToolVisibility.resolve(&cfg, &rules, "/repo", null, false);
+    try testing.expect(visibility.allows("Bash"));
+}
+
+test "bench-r14: each documented arm restores the search tools it names" {
+    if (!tool_registry.search_tools_out_of_default_set) return error.SkipZigTest;
+    const config_mod = @import("core/config.zig");
+
+    {
+        // "naming either tool in `--allowedTools` restores both"
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.allowed_tools);
+        cfg.allowed_tools = try testing.allocator.dupe(u8, "Glob");
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false);
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+    }
+
+    {
+        // "With `--tools` you get the ones you list" -- so the same name on
+        // the other flag must NOT pull its sibling in.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.tools_allowlist);
+        cfg.tools_allowlist = try testing.allocator.dupe(u8, "Bash,Glob");
+        cfg.tools_flag_set = true;
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false);
+        try testing.expect(search.glob);
+        try testing.expect(!search.grep);
+    }
+
+    {
+        // `--tools default` and a `--tools` list naming neither are the base
+        // set, which is the set with neither tool.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.tools_allowlist);
+        cfg.tools_allowlist = try testing.allocator.dupe(u8, "default");
+        cfg.tools_flag_set = true;
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false);
+        try testing.expect(!search.glob);
+        try testing.expect(!search.grep);
+    }
+
+    {
+        // "the `--disallowedTools` flag ... removes `Bash` from the session"
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        testing.allocator.free(cfg.disallowed_tools);
+        cfg.disallowed_tools = try testing.allocator.dupe(u8, "Bash");
+        const search = resolveSearchTools(&cfg, null, "/repo", null, false);
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+    }
+
+    {
+        // "A permissions deny rule ... removes `Bash`", tool-position glob
+        // included -- the same predicate the removal pass asks.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        var rules = permission_rules_mod.Store.init(testing.allocator);
+        defer rules.deinit();
+        try rules.addRuleString(.deny, .global, "Bash", "settings.json", "project");
+        const search = resolveSearchTools(&cfg, &rules, "/repo", null, false);
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
+
+        // A SCOPED deny leaves Bash advertised, so it restores nothing --
+        // the same asymmetry `denyRulesRemoveTool` already enforces.
+        var scoped_cfg = try config_mod.Config.init(testing.allocator);
+        defer scoped_cfg.deinit(testing.allocator);
+        var scoped = permission_rules_mod.Store.init(testing.allocator);
+        defer scoped.deinit();
+        try scoped.addRuleString(.deny, .global, "Bash(rm *)", "settings.json", "project");
+        const still_withdrawn = resolveSearchTools(&scoped_cfg, &scoped, "/repo", null, false);
+        try testing.expect(!still_withdrawn.glob);
+        try testing.expect(!still_withdrawn.grep);
+    }
+
+    {
+        // "or `--restricted` removes `Bash` from the session" -- and its
+        // documented escape hatch puts it back, which withdraws the search
+        // tools again.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        cfg.restricted = true;
+        try testing.expect(resolveSearchTools(&cfg, null, "/repo", null, false).grep);
+
+        testing.allocator.free(cfg.tools_allowlist);
+        cfg.tools_allowlist = try testing.allocator.dupe(u8, "Bash");
+        cfg.tools_flag_set = true;
+        const kept_bash = resolveSearchTools(&cfg, null, "/repo", null, false);
+        try testing.expect(!kept_bash.glob);
+        try testing.expect(!kept_bash.grep);
+    }
+
+    {
+        // "A subagent lists `Glob` or `Grep` in its `tools` field and leaves
+        // out `Bash`. The listed tools come back" -- Grep only, here.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        var agent = try searchToolTestAgent(&.{ "Read", "Grep" });
+        defer agent.deinit(testing.allocator);
+        const search = resolveSearchTools(&cfg, null, "/repo", agent, false);
+        try testing.expect(!search.glob);
+        try testing.expect(search.grep);
+
+        // The same list WITH Bash on it restores nothing: the documented
+        // condition is that the agent leaves the shell out.
+        var with_bash = try searchToolTestAgent(&.{ "Read", "Grep", "Bash" });
+        defer with_bash.deinit(testing.allocator);
+        const shell_agent = resolveSearchTools(&cfg, null, "/repo", with_bash, false);
+        try testing.expect(!shell_agent.grep);
+
+        // And an agent with no `tools:` list inherits the session's set,
+        // which on this platform is the withdrawn one.
+        var open_agent = try searchToolTestAgent(&.{});
+        defer open_agent.deinit(testing.allocator);
+        try testing.expect(!resolveSearchTools(&cfg, null, "/repo", open_agent, false).grep);
+    }
+
+    {
+        // zcode's own route to a shell-less round: plan, review and
+        // brainstorm advertise the read-only set, and `Bash` is not in it.
+        // Without this arm a planning turn could neither run `grep` nor call
+        // `Grep`, so it could only read files it had already been told about.
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+        try testing.expect(!isReadOnlyTool("Bash"));
+        const search = resolveSearchTools(&cfg, null, "/repo", null, true);
+        try testing.expect(search.glob);
+        try testing.expect(search.grep);
     }
 }
 

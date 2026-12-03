@@ -443,7 +443,13 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // delegate, how much context the prompt needs, and the
         // never-delegate-understanding rule -- dropping the restatements
         // around them.
-        .description = "Launch a new agent to handle complex, multi-step tasks. Specialists: explore (read-only investigation), plan (design/planning), verify (testing/validation), reviewer (code review), general-purpose (the default when subagent_type is omitted). Any type other than \"fork\" starts a fresh agent.\n\nUse it to parallelize independent queries or to keep a flood of results out of your own context -- but never for a target you already know (Read a known path, Grep a known symbol), and never duplicate work you just delegated.\n\n## Writing the prompt\n\nBrief the agent like a colleague who just walked in: it has not seen this conversation. Say what you are trying to accomplish and why, what you already ruled out, and how short the answer should be. Hand over the exact command for a lookup, or the open question for an investigation -- prescribed steps become dead weight when the premise is wrong. Terse command-style prompts produce shallow work.\n\n**Never delegate understanding.** \"Based on your findings, fix the bug\" pushes the synthesis onto the agent. Write prompts that prove you understood: file paths, line numbers, what specifically to change.",
+        //
+        // bench-r14: the don't-delegate example said "Grep a known symbol".
+        // `Agent` is always advertised and `Grep` is not, so that phrase
+        // steered the model at a schema its own request need not carry; the
+        // point of the example is the KNOWN target, not the tool, so it names
+        // the act instead.
+        .description = "Launch a new agent to handle complex, multi-step tasks. Specialists: explore (read-only investigation), plan (design/planning), verify (testing/validation), reviewer (code review), general-purpose (the default when subagent_type is omitted). Any type other than \"fork\" starts a fresh agent.\n\nUse it to parallelize independent queries or to keep a flood of results out of your own context -- but never for a target you already know (Read a known path, search for a known symbol yourself), and never duplicate work you just delegated.\n\n## Writing the prompt\n\nBrief the agent like a colleague who just walked in: it has not seen this conversation. Say what you are trying to accomplish and why, what you already ruled out, and how short the answer should be. Hand over the exact command for a lookup, or the open question for an investigation -- prescribed steps become dead weight when the premise is wrong. Terse command-style prompts produce shallow work.\n\n**Never delegate understanding.** \"Based on your findings, fix the bug\" pushes the synthesis onto the agent. Write prompts that prove you understood: file paths, line numbers, what specifically to change.",
         // tools-23: `subagent_type` is the reference-exact field name; `agent`
         // stays a documented alias -- dispatch (agent.zig parseArgs) accepts
         // both.
@@ -515,7 +521,16 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "ToolSearch",
-        .description = "Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in system-reminder messages. Until fetched, only the name is known -- there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete schemas.\n\nQuery forms:\n - \"select:Read,Edit,Grep\" -- fetch these exact tools by name\n - \"notebook jupyter\" -- keyword search, up to max_results best matches\n - \"+slack send\" -- require \"slack\" in the name, rank by remaining terms",
+        // bench-r14: the `select:` example used to read
+        // `"select:Read,Edit,Grep"`. `Grep` is one of the two tools the
+        // documented default set withdraws, so an always-advertised
+        // description was steering at a schema the request need not carry.
+        // Only that third name is dropped. A genuinely deferred name would
+        // read better as an example and cannot go here: the bench-r8
+        // invariant below forbids an advertised description from naming one,
+        // and this description does not name `ToolSearch` itself, which is
+        // the escape hatch the invariant allows.
+        .description = "Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in system-reminder messages. Until fetched, only the name is known -- there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete schemas.\n\nQuery forms:\n - \"select:Read,Edit\" -- fetch these exact tools by name\n - \"notebook jupyter\" -- keyword search, up to max_results best matches\n - \"+slack send\" -- require \"slack\" in the name, rank by remaining terms",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Query to find deferred tools. Use select:<name> for direct selection, or keywords to search.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum number of results to return (default: 5)\"}},\"required\":[\"query\"]}",
         .usage_hint = "Use to discover and load tool schemas by name or keyword when you need a tool that isn't in your current schema set.",
         .search_hint = "discover and load deferred tool schemas",
@@ -719,10 +734,9 @@ pub const ALWAYS_LOADED_TOOL_NAMES = [_][]const u8{
     // that advertises less than this cannot do work at all.
     "Bash",           "Read",
     "Write",          "Edit",
-    // Search. Documented as absent from the default tool set on macOS/Linux/
-    // WSL (tools-reference "Glob tool behavior"), but zcode does not yet ship
-    // the embedded find/grep that documented default assumes, so demoting
-    // them here would leave a Bash-denied session unable to search at all.
+    // Search. CONDITIONAL, like the four below: documented as out of the
+    // default tool set on macOS, Linux and WSL, and back only under one of
+    // the arms `SearchToolSet` describes. `shape.search_tools` is what asks.
     "Glob",           "Grep",
     // Web (commonly needed, cheap)
     "WebFetch",       "WebSearch",
@@ -776,6 +790,64 @@ pub fn taskToolsEnabled() bool {
     return !env_mod.isDefinedFalsy(env_mod.getenv(ENABLE_TASKS_ENV));
 }
 
+/// Does this platform's DEFAULT tool set leave the two search tools out?
+///
+/// "On Windows, it's part of the default tool set. On macOS, Linux, and WSL,
+/// Claude Code leaves Glob and Grep out of the default tool set, and Claude
+/// searches with `find` and `grep` through the Bash tool instead."
+/// (tools-reference, "Glob tool behavior".) WSL is a Linux build, so the
+/// switch is Windows against everything else.
+pub const search_tools_out_of_default_set: bool =
+    @import("builtin").target.os.tag != .windows;
+
+/// Is `name` one of the two tools the documented default set withdraws?
+/// Exact-case, because the only caller compares against a builtin schema's
+/// own `name` field.
+pub fn isSearchToolName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "Glob") or std.mem.eql(u8, name, "Grep");
+}
+
+/// Which of `Glob`/`Grep` THIS session has back. On Windows both are in the
+/// default set and every field is true; everywhere else the default is
+/// neither, and `agent_tools.resolveSearchTools` turns one or both on from
+/// the documented arms:
+///
+///   * `--tools` naming the tool -- you get exactly the ones you list;
+///   * `--allowedTools` naming EITHER -- that restores BOTH;
+///   * a `permissions.deny` rule, `--disallowedTools` or `--restricted`
+///     removing `Bash` from the session -- with no shell there is no `find`
+///     or `grep` either, so both come back;
+///   * a subagent whose `tools:` field lists `Glob` or `Grep` and leaves out
+///     `Bash` -- the listed ones come back, for that agent's own loop.
+///
+/// "An allow rule in a settings file doesn't have this effect" is the one
+/// place the flag and the settings key diverge, which is why this is resolved
+/// from `Config` and the rule store rather than from the permission engine's
+/// allow side.
+///
+/// A withdrawn search tool is still a builtin: its schema exists, dispatch
+/// still accepts the call, and `ToolSearch` still serves it by name. What it
+/// is not is ADVERTISED, or named in the deferred-tool advisory -- the
+/// documented route to a file search without these tools is the shell, so
+/// steering the model at a `ToolSearch` hop instead would buy a round-trip
+/// and contradict the prompt text that tells it to run `find`.
+pub const SearchToolSet = struct {
+    glob: bool = !search_tools_out_of_default_set,
+    grep: bool = !search_tools_out_of_default_set,
+
+    /// Both tools present, whatever the platform default is -- the answer
+    /// every restore arm but `--tools` and a subagent's `tools:` list gives.
+    pub const both: SearchToolSet = .{ .glob = true, .grep = true };
+
+    /// Is `name` ("Glob"/"Grep") one this session has? False for any other
+    /// name, so a caller may ask without pre-checking `isSearchToolName`.
+    pub fn has(self: SearchToolSet, name: []const u8) bool {
+        if (std.mem.eql(u8, name, "Glob")) return self.glob;
+        if (std.mem.eql(u8, name, "Grep")) return self.grep;
+        return false;
+    }
+};
+
 /// bench-r11 (fault B): the facts about THIS session that decide whether a
 /// conditionally-always-loaded tool can fire at all.
 ///
@@ -810,6 +882,10 @@ pub const SessionShape = struct {
     /// REPL). False for `-p` / `--print` and the SDK's one-shot query, where
     /// no answer can come back and nothing resumes the loop.
     interactive: bool = true,
+    /// Which of `Glob`/`Grep` this session has back (see `SearchToolSet`).
+    /// Independent of `interactive`: the withdrawal is about the platform and
+    /// the operator's flags, not about who is reading the answer.
+    search_tools: SearchToolSet = .{},
     /// This round can present a plan for approval (`--permission-mode plan`,
     /// an agent whose mode is planning). Keeps `ExitPlanMode` loaded in a
     /// non-interactive plan run, where it really is reachable.
@@ -841,6 +917,11 @@ pub fn isAlwaysLoadedToolNameFor(name: []const u8, shape: SessionShape) bool {
 /// that is not in the list at all -- this decides whether an always-loaded
 /// tool stays always-loaded, not whether a tool exists.
 fn canFireInSession(name: []const u8, shape: SessionShape) bool {
+    // The search tools are asked FIRST and are not gated on interactivity:
+    // the documented default withdraws them from a REPL exactly as it does
+    // from a `-p` run, and only one of `SearchToolSet`'s arms brings them
+    // back. Everything below this line is the reachability gate.
+    if (isSearchToolName(name)) return shape.search_tools.has(name);
     if (shape.interactive) return true;
     if (std.mem.eql(u8, name, "ExitPlanMode")) return shape.plan_mode;
     if (std.mem.eql(u8, name, "ReportFindings")) return shape.review_mode;
@@ -977,6 +1058,16 @@ pub fn renderDeferredToolNamesListForShape(
         if (!isDeferredToolFor(schema, shape)) continue;
         if (!shouldAdvertiseDeferredTool(schema, non_interactive)) continue;
         if (isAdvertisedToolName(advertised, schema.name)) continue;
+        // A search tool this session does not have is WITHDRAWN, not
+        // deferred. Both reach the model's request without a schema, but the
+        // advisory means "ToolSearch this and then call it", and for `Glob`/
+        // `Grep` that is the wrong route: the documented default hands file
+        // search to `find`/`grep` through `Bash`, which the always-sent
+        // prompt text says in the same request. Naming them here would cost
+        // a round-trip and contradict that text. The schema still exists and
+        // `ToolSearch` still serves it to a model that asks by name -- what
+        // is removed is the steer.
+        if (isSearchToolName(schema.name) and !shape.search_tools.has(schema.name)) continue;
         // cli-flags-missed-113/117: SendUserMessage is `--brief`-gated (off
         // by default) -- a model should not even be told it EXISTS (let
         // alone be able to ToolSearch its schema) unless the flag was
@@ -2106,11 +2197,16 @@ test "mcp: the resource tools are deferred until a server declares resources" {
 }
 
 /// bench-r8 advertised-tool-schema-weight: the floor. A session that does not
-/// advertise these cannot do the work the whole suite assumes -- and four of
+/// advertise these cannot do the work the whole suite assumes -- and three of
 /// them are pinned by scenario assertions that read request 0's tool names
 /// (`write-creates-file`, `skill-tool-loads-body`,
-/// `task-tracking-tools-advertised-by-default`,
-/// `denying-bash-restores-the-search-tools`).
+/// `task-tracking-tools-advertised-by-default`).
+///
+/// bench-r14: `Glob` and `Grep` are NOT on the floor. They are out of the
+/// documented default tool set on macOS, Linux and WSL, so what they are is
+/// conditional, and `SearchToolSet` is where the condition lives; the
+/// scenario that used to hold them here (`denying-bash-restores-the-search-`
+/// `tools`) is the Bash-removed arm of that condition, not a floor.
 ///
 /// `AskUserQuestion` is on the floor for a different reason: prompt text
 /// zcode sends on every turn names it as the way to clarify, and plan mode
@@ -2118,11 +2214,10 @@ test "mcp: the resource tools are deferred until a server declares resources" {
 /// `filterReadOnlySchemas` runs), so deferring it left the turn that asks for
 /// a question with nothing to ask it with.
 const BENCH_R8_FLOOR = [_][]const u8{
-    "Bash",         "Read",            "Write",      "Edit",
-    "Glob",         "Grep",            "Skill",      "Agent",
-    "ToolSearch",   "TaskCreate",      "TaskUpdate", "TaskGet",
-    "TaskList",     "WebFetch",        "WebSearch",  "ListAgents",
-    "ExitPlanMode", "AskUserQuestion",
+    "Bash",       "Read",       "Write",        "Edit",
+    "Skill",      "Agent",      "ToolSearch",   "TaskCreate",
+    "TaskUpdate", "TaskGet",    "TaskList",     "WebFetch",
+    "WebSearch",  "ListAgents", "ExitPlanMode", "AskUserQuestion",
 };
 
 /// The names round 8 moved OUT of the advertised set. Each one is still a
@@ -2162,13 +2257,109 @@ test "bench-r8: the advertised floor stays advertised" {
         const schema = findSchema(name) orelse return error.TestUnexpectedResult;
         try testing.expect(!isDeferredTool(schema));
     }
-    // Glob and Grep specifically: `denying-bash-restores-the-search-tools`
-    // asserts both are in request 0 under `--disallowedTools Bash` with
-    // nothing else promoting them, and zcode has no documented Bash-denied
-    // promotion path, so the always-loaded list is the only thing holding
-    // that assertion up.
-    try testing.expect(isAlwaysLoadedToolName("Glob"));
-    try testing.expect(isAlwaysLoadedToolName("Grep"));
+}
+
+test "bench-r14: the search tools are out of the default set and come back by arm" {
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // The documented default on macOS, Linux and WSL: neither tool is
+    // advertised, and the shape that says so is the one with no arms on.
+    const withdrawn = SessionShape{};
+    try testing.expectEqual(!search_tools_out_of_default_set, isAlwaysLoadedToolNameFor("Glob", withdrawn));
+    try testing.expectEqual(!search_tools_out_of_default_set, isAlwaysLoadedToolNameFor("Grep", withdrawn));
+
+    // Not an interactivity gate: a REPL withdraws them exactly as a `-p` run
+    // does, which is the arm `canFireInSession`'s early `interactive` return
+    // would otherwise have swallowed.
+    try testing.expectEqual(
+        isAlwaysLoadedToolNameFor("Glob", withdrawn),
+        isAlwaysLoadedToolNameFor("Glob", .{ .interactive = false }),
+    );
+
+    // Each restore arm, as the shape the resolver hands over.
+    try testing.expect(isAlwaysLoadedToolNameFor("Glob", .{ .search_tools = .both }));
+    try testing.expect(isAlwaysLoadedToolNameFor("Grep", .{ .search_tools = .both }));
+    // `--tools Glob` restores exactly Glob.
+    const glob_only = SessionShape{ .search_tools = .{ .glob = true, .grep = false } };
+    try testing.expect(isAlwaysLoadedToolNameFor("Glob", glob_only));
+    try testing.expect(!isAlwaysLoadedToolNameFor("Grep", glob_only));
+
+    // A withdrawn search tool keeps its schema -- the withdrawal costs the
+    // advertisement, never the capability.
+    try testing.expect(findSchema("Glob") != null);
+    try testing.expect(findSchema("Grep") != null);
+}
+
+test "bench-r14: nothing in a withdrawn session's request steers at a search tool" {
+    // The generalisation of the two prompt fixes, over the OTHER surface that
+    // ships in every request: an advertised tool's own prose. `Read`'s hint
+    // said "Do NOT use to search for files (use Glob). Do NOT use to search
+    // file contents (use Grep)" and Bash's said "Prefer Grep/Glob/Read",
+    // which on a withdrawn session named two schemas the request did not
+    // carry -- and left `Read` as the only route the model could see, which
+    // is exactly the twelve-Reads-for-twelve-lines behaviour measured on
+    // `many-tool-calls-no-bash`.
+    //
+    // `usage_hint` is included because it is not always internal: a provider
+    // with no native tools array gets the prose registry in
+    // `core/prompt_engine.zig`, and `providers/local.zig` renders it too.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    var offenders: usize = 0;
+    for (builtin_schemas) |schema| {
+        if (isDeferredTool(schema)) continue; // not in a withdrawn request
+        for ([_][]const u8{ "Glob", "Grep" }) |search| {
+            if (!namesToolIdentifier(schema.description, search) and
+                !namesToolIdentifier(schema.usage_hint, search)) continue;
+            std.debug.print(
+                "advertised `{s}` steers at `{s}`, which this session withdrew\n",
+                .{ schema.name, search },
+            );
+            offenders += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), offenders);
+
+    // Not vacuous: the search tools' own prose still cross-references the
+    // sibling, which is correct because they are restored together by every
+    // arm but `--tools` and a subagent's `tools:` list.
+    const glob = findSchema("Glob") orelse return error.TestUnexpectedResult;
+    try testing.expect(namesToolIdentifier(glob.description, "Grep"));
+}
+
+test "bench-r14: a withdrawn search tool is not named in the deferred-tool advisory" {
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // The advisory says "ToolSearch this, then call it". For a withdrawn
+    // search tool that is the wrong route -- the documented one is `find`/
+    // `grep` through `Bash`, which the always-sent prompt text names in the
+    // same request -- so neither name appears.
+    const withdrawn = try renderDeferredToolNamesListForShape(testing.allocator, false, false, &.{}, .{});
+    defer testing.allocator.free(withdrawn);
+    try testing.expect(!namesToolIdentifier(withdrawn, "Glob"));
+    try testing.expect(!namesToolIdentifier(withdrawn, "Grep"));
+    // Not vacuous: a genuinely deferred tool IS named in the same list.
+    try testing.expect(namesToolIdentifier(withdrawn, "MultiEdit"));
+
+    // And with the tools restored they are advertised, so they are absent
+    // from the advisory for the ordinary reason instead.
+    const restored_shape = SessionShape{ .search_tools = .both };
+    const restored = try renderDeferredToolNamesListForShape(testing.allocator, false, false, &.{}, restored_shape);
+    defer testing.allocator.free(restored);
+    try testing.expect(!namesToolIdentifier(restored, "Glob"));
+    try testing.expect(!namesToolIdentifier(restored, "Grep"));
+    const names = try advertisedBuiltinToolNamesFor(testing.allocator, null, restored_shape);
+    defer testing.allocator.free(names);
+    var saw_glob = false;
+    var saw_grep = false;
+    for (names) |name| {
+        if (std.mem.eql(u8, name, "Glob")) saw_glob = true;
+        if (std.mem.eql(u8, name, "Grep")) saw_grep = true;
+    }
+    try testing.expect(saw_glob);
+    try testing.expect(saw_grep);
 }
 
 test "bench-r8: the advertised tool set stays inside its prefill budget" {
@@ -2180,7 +2371,13 @@ test "bench-r8: the advertised tool set stays inside its prefill budget" {
     // ratchet: a new always-loaded tool, or a description that grows back,
     // has to be paid for by trimming something else rather than silently
     // re-inflating the first request. `usage_hint`/`search_hint` are NOT
-    // counted -- they never leave the process.
+    // counted -- no native tools array has a field for them.
+    //
+    // bench-r14 takes another ~2.7 KB off the default macOS/Linux/WSL
+    // request (Glob ~1.3 KB + Grep ~1.4 KB of description and schema) by
+    // withdrawing the two search tools the documented default set leaves
+    // out. The ceiling is unchanged: it is a ratchet against growth, and a
+    // platform-conditional set cannot be the floor of one.
     env_mod.clearOverrides();
     defer env_mod.clearOverrides();
     const BUDGET_BYTES: usize = 24 * 1024;
@@ -2229,8 +2426,13 @@ test "bench-r11: a one-shot run does not advertise a tool it cannot reach" {
     try testing.expect(!isAlwaysLoadedToolNameFor("ReportFindings", .{ .interactive = false, .plan_mode = true }));
 
     // The floor is untouched: nothing a session needs to do work is gated.
-    for ([_][]const u8{ "Bash", "Read", "Write", "Edit", "Glob", "Grep", "ToolSearch", "Agent", "Skill", "AskUserQuestion" }) |name| {
+    for ([_][]const u8{ "Bash", "Read", "Write", "Edit", "ToolSearch", "Agent", "Skill", "AskUserQuestion" }) |name| {
         try testing.expect(isAlwaysLoadedToolNameFor(name, one_shot));
+    }
+    // ...and a one-shot run with the search tools restored keeps them, so
+    // the shape's two gates are independent rather than one.
+    for ([_][]const u8{ "Glob", "Grep" }) |name| {
+        try testing.expect(isAlwaysLoadedToolNameFor(name, .{ .interactive = false, .search_tools = .both }));
     }
 }
 

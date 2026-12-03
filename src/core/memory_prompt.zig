@@ -486,8 +486,17 @@ pub fn buildMemoryLinesCompact(allocator: std.mem.Allocator, memory_dir: []const
     return out.toOwnedSlice();
 }
 
-/// Build the `## Searching past context` section. zcode's search tool is
-/// `Grep`; emit the `Grep with pattern=... path=<dir> glob="*.md"` form.
+/// Build the `## Searching past context` section.
+///
+/// bench-r14: this used to emit `Grep with pattern=... path=<dir>
+/// glob="*.md"`. `Grep` is out of the documented default tool set on macOS,
+/// Linux and WSL, and this section ships in the memory block of every turn
+/// that has one, so it named a schema the request need not carry -- the same
+/// defect `core/prompt_helpers.zig`'s "a prompt zcode always sends may not
+/// tell the model to call a deferred tool" invariant guards. The instruction
+/// is about the search, so it gives the shell form, which every session can
+/// run (`Bash` is on the advertised floor), and defers to a dedicated
+/// content-search tool when the session has one.
 ///
 /// The reference gates this on the `tengu_coral_fern` GrowthBook flag; zcode
 /// has no GrowthBook, so it is always included (the flag becomes always-on, per
@@ -504,8 +513,9 @@ pub fn buildSearchingPastContextSection(allocator: std.mem.Allocator, memory_dir
             "When looking for past context:\n" ++
             "1. Search topic files in your memory directory:\n" ++
             "```\n" ++
-            "Grep with pattern=\"<search term>\" path=\"{s}\" glob=\"*.md\"\n" ++
+            "grep -rn \"<search term>\" \"{s}\" --include='*.md'\n" ++
             "```\n" ++
+            "Run that through Bash, or pass the same term, path and `*.md` filter to a dedicated content-search tool if this session loaded one.\n" ++
             "Use narrow search terms (error messages, file paths, function names) rather than broad keywords.\n",
         .{memory_dir},
     );
@@ -572,17 +582,26 @@ test "buildMemoryLines substitutes the resolved memory dir (not ~/.claude)" {
     try testing.expect(std.mem.indexOf(u8, out, dir) != null);
     // It must not hardcode the reference default.
     try testing.expect(std.mem.indexOf(u8, out, "~/.claude") == null);
-    // And the search section must reference it as the Grep path.
-    const needle = "path=\"" ++ dir ++ "\" glob=\"*.md\"";
+    // And the search section must reference it as the searched path.
+    const needle = "\"" ++ dir ++ "\" --include='*.md'";
     try testing.expect(std.mem.indexOf(u8, out, needle) != null);
 }
 
-test "buildSearchingPastContextSection emits the Grep form with the dir" {
+test "buildSearchingPastContextSection names a route every session has" {
+    // bench-r14: the emitted form used to be `Grep with pattern=...`, which
+    // on macOS, Linux and WSL named a tool the request need not carry. The
+    // shell form works in every session, and the sentence after it is what
+    // redirects a session that does have a content-search tool.
     const a = testing.allocator;
     const out = try buildSearchingPastContextSection(a, "/m/dir");
     defer a.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "## Searching past context") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "Grep with pattern=\"<search term>\" path=\"/m/dir\" glob=\"*.md\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "grep -rn \"<search term>\" \"/m/dir\" --include='*.md'") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "dedicated content-search tool") != null);
+    // And it names neither withdrawn tool as an identifier.
+    const tool_schemas = @import("../tools/tool_schemas.zig");
+    try testing.expect(!tool_schemas.namesToolIdentifier(out, "Grep"));
+    try testing.expect(!tool_schemas.namesToolIdentifier(out, "Glob"));
 }
 
 // ---------------------------------------------------------------------------

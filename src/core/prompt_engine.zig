@@ -362,7 +362,10 @@ pub fn build(
         );
 
     const tool_schemas_owned = try prompt_helpers.cloneToolSchemas(a, tool_schemas);
-    const system_policy = try prompt_helpers.renderSystemPolicy(a, cfg, policy, cwd, user_turn, effective_output_style_name, session_system_prompt, preferred_language, prompt_mode);
+    // `tool_schemas` is the advertised set for THIS request here too: the
+    // static prefix's search bullets describe the tools it ships with (see
+    // `prompt_helpers.searchToolsInRequest`).
+    const system_policy = try prompt_helpers.renderSystemPolicy(a, cfg, policy, cwd, user_turn, effective_output_style_name, session_system_prompt, preferred_language, prompt_mode, tool_schemas);
     // `tool_schemas` is the advertised set for THIS request, so the
     // deferred-tool advisory inside the dynamic policy cannot name a tool
     // whose schema is already present.
@@ -953,7 +956,7 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
                 "Do not emit duplicate tool_calls with identical name and args across consecutive turns.\n" ++
                 "Do not emit raw pseudo-XML tags like <tool_calls> or [TOOL_CALL]; emit only JSON.\n" ++
                 "If a tool is denied/blocked, adapt with a safer alternative or report blocker clearly.\n" ++
-                "NEVER return an empty turn. A response with assistant=\"\" AND tool_calls=[] is a protocol violation. Every turn must emit at least ONE of: (a) a non-empty assistant message answering the user or explaining next steps, (b) one or more tool_calls to gather information, or (c) an AskUserQuestion call if a required fact is missing. If the user sent a terse prompt like `ls` or `what's here`, call Bash or Glob rather than emitting nothing.\n" ++
+                "NEVER return an empty turn. A response with assistant=\"\" AND tool_calls=[] is a protocol violation. Every turn must emit at least ONE of: (a) a non-empty assistant message answering the user or explaining next steps, (b) one or more tool_calls to gather information, or (c) an AskUserQuestion call if a required fact is missing. If the user sent a terse prompt like `ls` or `what's here`, call Bash rather than emitting nothing.\n" ++
                 "</system-reminder>\n\n",
         );
     }
@@ -1164,7 +1167,14 @@ pub const TOOL_PROTOCOL_REMINDER =
     "For long or piped Bash commands, prefix the command with a single `# label` first line describing what the command does (e.g. `# regenerate generated parser`). zcode renders that label as the bash card title so the user can skim activity without parsing the raw command.\n" ++
     "Call AskUserQuestion only when a required fact or user choice is missing. Never use it to ask whether you should proceed with work the user already requested.\n" ++
     "Do not ask for permission to use tools or to begin execution; the runtime handles approvals.\n" ++
-    "When searching for files or code, be persistent: if the first Grep or Glob returns no matches, try broader patterns (e.g. **/*.css, **/*.tsx), different search terms, Bash find, or list directory contents. Do NOT stop after one failed search. Exhaust multiple approaches before concluding something does not exist.\n" ++
+    // bench-r14: this line used to read "if the first Grep or Glob returns no
+    // matches". Both are out of the documented default tool set on macOS,
+    // Linux and WSL, so the one always-sent instruction about being
+    // persistent in a search named two schemas the request need not carry --
+    // and told the model to fall back to `Bash find` as if that were the
+    // lesser route, when on those platforms it is the only one. The advice is
+    // about the SEARCH, not about which tool ran it, so it says that.
+    "When searching for files or code, be persistent: if the first search returns no matches, try broader patterns (e.g. **/*.css, **/*.tsx), different search terms, `find`/`grep` through Bash, or list directory contents. Do NOT stop after one failed search. Exhaust multiple approaches before concluding something does not exist.\n" ++
     "If a download, install, setup, or model-start command times out while still making progress, do not hand the choice back to the user. Check status or retry autonomously with a sensible timeout first.\n" ++
     "Do not emit shell commands or step-by-step instructions for the user to run when a listed tool can perform the work directly.\n" ++
     "Do not say 'I will try' or 'Let me search' without actually making tool calls. If you describe an action, include the tool_calls to execute it in the same response.\n" ++
@@ -2332,7 +2342,7 @@ test "renderSystemPromptPacket never leaks Claude Code or Anthropic identity (id
     defer arena.deinit();
     const a = arena.allocator();
 
-    const static_prefix = try system_prompt.renderStaticPrefix(a, true);
+    const static_prefix = try system_prompt.renderStaticPrefix(a, true, .both);
 
     const env = types.PromptEnvelope{
         .system_policy = static_prefix,

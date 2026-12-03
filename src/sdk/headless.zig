@@ -1693,20 +1693,36 @@ fn loadInitPermissionRules(
 /// A `--agent` name that no longer resolves falls back to the execution arm
 /// rather than failing the init line -- which is the same thing the turn loop
 /// would do with an agent it could not activate.
-fn initSessionShape(rc: RunContext, permission_mode: []const u8) tool_schemas.SessionShape {
+/// bench-r14: `rules` is the same store the visibility pass uses, because the
+/// search-tool arm that restores `Glob`/`Grep` reads a bare `permissions.deny`
+/// entry for `Bash` -- and the init line has to name the pair the request
+/// will really carry.
+fn initSessionShape(
+    rc: RunContext,
+    permission_mode: []const u8,
+    rules: *const permission_rules_mod.Store,
+) tool_schemas.SessionShape {
     var shape = tool_schemas.SessionShape{ .interactive = false };
     if (std.mem.eql(u8, permission_mode, "plan")) shape.plan_mode = true;
+    var agent_spec: ?agents_mod.AgentSpec = null;
+    defer if (agent_spec) |*spec| spec.deinit(rc.allocator);
     if (rc.initial_agent) |name| {
         if (agents_mod.findByName(rc.allocator, rc.cwd, name) catch null) |found| {
-            var spec = found;
-            defer spec.deinit(rc.allocator);
-            switch (spec.mode) {
+            agent_spec = found;
+            switch (found.mode) {
                 .planning => shape.plan_mode = true,
                 .review => shape.review_mode = true,
                 else => {},
             }
         }
     }
+    shape.search_tools = agent_tools.resolveSearchTools(
+        rc.cfg,
+        rules,
+        rc.cwd,
+        agent_spec,
+        shape.plan_mode or shape.review_mode,
+    );
     return shape;
 }
 
@@ -1730,10 +1746,21 @@ pub fn buildInitInfo(
     // the constant cannot express -- this is a non-interactive run, so the
     // four conditionally-always-loaded builtins are deferred here unless the
     // plan/review arm that makes one of them reachable is on.
+    //
+    // bench-r14: the rule store is loaded BEFORE the shape rather than after,
+    // because the shape reads it too -- a bare `Bash` deny rule is one of the
+    // arms that restores the search tools
+    // (`agent_tools.resolveSearchTools`). The visibility pass below gets the
+    // same store, so the init line cannot describe one rule set while the
+    // request is built from another.
+    var init_rules = permission_rules_mod.Store.init(allocator);
+    defer init_rules.deinit();
+    loadInitPermissionRules(allocator, &init_rules, rc.cfg, rc.cwd);
+
     const advertised = try tool_schemas.advertisedBuiltinToolNamesFor(
         allocator,
         rc.mcp,
-        initSessionShape(rc, permission_mode),
+        initSessionShape(rc, permission_mode, &init_rules),
     );
     defer allocator.free(advertised);
 
@@ -1741,9 +1768,6 @@ pub fn buildInitInfo(
     // the one predicate the request's own advertised-set filter asks, so a
     // `--tools`/`--disallowedTools`/`--restricted`/`CLAUDE_CODE_DISABLE_WEB_`
     // `FETCH` run reports the set the model really got.
-    var init_rules = permission_rules_mod.Store.init(allocator);
-    defer init_rules.deinit();
-    loadInitPermissionRules(allocator, &init_rules, rc.cfg, rc.cwd);
     const visibility = agent_tools.ToolVisibility.resolve(rc.cfg, &init_rules, rc.cwd, null, false);
     for (advertised) |name| {
         if (!visibility.allows(name)) continue;
