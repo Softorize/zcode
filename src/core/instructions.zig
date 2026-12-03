@@ -10,6 +10,7 @@ const skill_visibility = @import("skill_visibility.zig");
 // codebase has; instruction containment must mean exactly what workspace-scope
 // containment means in the permission store.
 const permission_rules = @import("permission_rules.zig");
+const repo_root_cache = @import("repo_root.zig");
 
 const Candidate = struct {
     name: []const u8,
@@ -2193,24 +2194,13 @@ fn isImportTerminator(ch: u8) bool {
     return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n' or ch == ',' or ch == ';' or ch == '(' or ch == ')' or ch == '[' or ch == ']' or ch == '{' or ch == '}' or ch == '<' or ch == '>' or ch == '"' or ch == '\'';
 }
 
+/// bench-r13: the second unmemoized `git rev-parse --show-toplevel` caller.
+/// `computeDiscoveryFingerprint` runs it on every `discover()`, and
+/// `prompt_engine.build` calls `discover()` once per turn -- for a question
+/// whose answer cannot change under the callers that ask it. The memo (and the
+/// measurement that found this) lives in `core/repo_root.zig`.
 fn detectRepoRoot(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
-    const args = [_][]const u8{ "git", "-C", cwd, "rev-parse", "--show-toplevel" };
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &args,
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    }) catch return null;
-    defer allocator.free(result.stderr);
-    defer allocator.free(result.stdout);
-
-    switch (result.term) {
-        .exited => |code| if (code != 0) return null,
-        else => return null,
-    }
-
-    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    return try allocator.dupe(u8, trimmed);
+    return repo_root_cache.find(allocator, cwd);
 }
 
 /// Walk the same directory chain discover() would walk and
