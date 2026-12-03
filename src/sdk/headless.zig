@@ -1722,6 +1722,11 @@ fn initSessionShape(
         rc.cwd,
         agent_spec,
         shape.plan_mode or shape.review_mode,
+        // No skill is active when `system:init` is emitted: a skill
+        // restriction is installed by a `/name` turn or a model `Skill` call,
+        // both of which come after. A real round resolves this through
+        // `AgentRuntime.sessionSearchTools`, which does read the restriction.
+        &.{},
     );
     return shape;
 }
