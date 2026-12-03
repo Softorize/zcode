@@ -123,8 +123,10 @@ pub const CommandRefusal = enum {
     opaque_expansion,
     /// `sh -c "$SCRIPT"`: a shell is handed a program the text does not hold.
     computed_shell_payload,
-    /// A git option that names a directory was given a computed value, so
-    /// whether it leaves the worktree cannot be read off the text.
+    /// A git option that names a directory was given a computed value, or a
+    /// word in git's global-option region could not be read at all (`git
+    /// $OPTS status`), so whether git leaves the worktree cannot be read off
+    /// the text.
     computed_git_path,
 
     // --- Git redirects ---
@@ -230,6 +232,21 @@ const Program = enum { git, chdir, shell, eval, other };
 /// Which git option is still waiting for its value in the next word.
 const PendingGitPath = enum { none, chdir, git_dir, work_tree };
 
+/// What one `git` invocation's arguments have said so far.
+///
+/// `seen_subcommand` is what makes it safe to fail closed on an argument the
+/// text does not spell out: `-C`, `--git-dir` and `--work-tree` are GLOBAL
+/// options, so git only reads them before the subcommand. Until the
+/// subcommand arrives, an unreadable word could be one of them; after it, an
+/// unreadable word is a value or an operand.
+const GitArgs = struct {
+    pending: PendingGitPath = .none,
+    /// The next word is a non-redirect global option's value (`git -c
+    /// user.name=x`), so it is neither a redirect nor the subcommand.
+    skip_value: bool = false,
+    seen_subcommand: bool = false,
+};
+
 /// Nesting budget for command text found inside command text (`$(...)`,
 /// `sh -c '...'`). Deep enough for anything a person writes by hand; a text
 /// that exceeds it is refused rather than left unexamined.
@@ -250,7 +267,7 @@ fn scanText(command: []const u8, st: *Scan, depth: u8) void {
     var program: ?Program = null;
     var saw_prefix = false;
     var expect_redirect_target = false;
-    var pending: PendingGitPath = .none;
+    var git_args: GitArgs = .{};
     var shell_payload_next = false;
 
     while (it.next()) |piece| {
@@ -261,7 +278,7 @@ fn scanText(command: []const u8, st: *Scan, depth: u8) void {
                 program = null;
                 saw_prefix = false;
                 expect_redirect_target = false;
-                pending = .none;
+                git_args = .{};
                 shell_payload_next = false;
                 continue;
             },
@@ -320,17 +337,43 @@ fn scanText(command: []const u8, st: *Scan, depth: u8) void {
             continue;
         }
 
-        if (program == null) {
+        // Command position, and also every word of a command whose program
+        // this check does not recognise. `isTransparentPrefix` can only ever
+        // be a partial list -- `timeout 5 git ...`, `find . -exec git ...`,
+        // `nice -n 10 git ...` all put git somewhere no fixed list reaches --
+        // so an unrecognised program must not END the scan of its simple
+        // command. It costs an occasional over-refusal (`echo git -C /repo`
+        // is read as running git), which is the direction this check is
+        // documented to fail in.
+        if (program == null or program.? == .other) {
             const lit = literalWord(&lit_buf, word) orelse {
-                st.flagShape(.computed_program);
+                if (program == null) st.flagShape(.computed_program);
                 continue;
             };
+            if (program != null) {
+                // A later word of an unrecognised command. Only git and a
+                // shell are picked up here: `cd` and `eval` are shell
+                // builtins, so no external wrapper can run them, and reading
+                // every `grep -l eval *.c` as an `eval` would over-refuse.
+                switch (classifyProgram(lit)) {
+                    .git => {
+                        program = .git;
+                        st.runs_git = true;
+                        git_args = .{};
+                    },
+                    .shell => program = .shell,
+                    else => {},
+                }
+                continue;
+            }
             if (isTransparentPrefix(lit)) {
                 saw_prefix = true;
                 continue;
             }
             // `env -i git ...`, `sudo -u x git ...`: the wrapper's own
-            // options precede the program they wrap.
+            // options precede the program they wrap. A flag's VALUE is not
+            // skipped here (`nice -n 10 git ...` makes `10` the program) --
+            // the `.other` re-entry above is what keeps the git in reach.
             if (saw_prefix and lit.len > 0 and lit[0] == '-') continue;
             program = classifyProgram(lit);
             if (program.? == .git) st.runs_git = true;
@@ -338,7 +381,7 @@ fn scanText(command: []const u8, st: *Scan, depth: u8) void {
         }
 
         switch (program.?) {
-            .git => scanGitArg(st, word, &pending, &lit_buf),
+            .git => scanGitArg(st, word, &git_args, &lit_buf),
             .chdir => {
                 // The destination is the first OPERAND: `cd -L ../main` puts
                 // an option in front of it, and `cd -` names no path at all.
@@ -354,7 +397,15 @@ fn scanText(command: []const u8, st: *Scan, depth: u8) void {
             },
             .shell => {
                 if (literalWord(&lit_buf, word)) |opt| {
-                    if (std.mem.eql(u8, opt, "-c")) shell_payload_next = true;
+                    if (shellCommandFlag(opt)) |glued| {
+                        shell_payload_next = true;
+                        // `sh -c'git ...'` glues the command text to the
+                        // flag; `sh -ce 'git ...'` puts another flag letter
+                        // there instead, so both spellings are covered by
+                        // scanning the tail AND the next word. Reading a
+                        // stray flag letter as a command text finds nothing.
+                        if (glued.len > 0) scanText(glued, st, depth + 1);
+                    }
                 }
             },
             // `eval` runs every operand as command text, so each one is a
@@ -366,6 +417,7 @@ fn scanText(command: []const u8, st: *Scan, depth: u8) void {
                     st.flagShape(.computed_shell_payload);
                 }
             },
+            // Handled above, where a later word may still name git.
             .other => {},
         }
     }
@@ -376,19 +428,31 @@ fn scanText(command: []const u8, st: *Scan, depth: u8) void {
 
 /// One argument of a `git` invocation: the three options that move git's idea
 /// of where the repository is, in both the `--opt value` and `--opt=value`
-/// spellings.
-fn scanGitArg(st: *Scan, word: []const u8, pending: *PendingGitPath, lit_buf: []u8) void {
-    if (pending.* != .none) {
-        const which = pending.*;
-        pending.* = .none;
+/// spellings -- and, until the subcommand closes the global-option region,
+/// any word the text does not spell out, which could be one of them.
+fn scanGitArg(st: *Scan, word: []const u8, ga: *GitArgs, lit_buf: []u8) void {
+    if (ga.pending != .none) {
+        const which = ga.pending;
+        ga.pending = .none;
         checkGitPathWord(st, which, word, lit_buf);
         return;
     }
-    // A git argument we cannot read is only a problem when it could BE one of
-    // these options; refusing every `git commit -m "$msg"` is not what the
-    // check says. An option name is always literal text, so a word we cannot
-    // resolve is an operand, not an option.
-    const arg = literalWord(lit_buf, word) orelse return;
+    if (ga.skip_value) {
+        ga.skip_value = false;
+        return;
+    }
+    const arg = literalWord(lit_buf, word) orelse {
+        // Fail closed while git is still reading global options: word
+        // splitting turns `OPTS="-C /repo"; git $OPTS status` into exactly
+        // the redirect this check exists to catch, so a word we cannot read
+        // there is a redirect we cannot rule out.
+        //
+        // Past the subcommand there are no global options left to hide, so
+        // `git commit -m "$msg"` and `git add "$file"` stay allowed --
+        // refusing those would ban ordinary work in the worktree.
+        if (!ga.seen_subcommand) st.flagShape(.computed_git_path);
+        return;
+    };
     const Opt = struct { flag: []const u8, which: PendingGitPath };
     const opts = [_]Opt{
         .{ .flag = "-C", .which = .chdir },
@@ -397,7 +461,7 @@ fn scanGitArg(st: *Scan, word: []const u8, pending: *PendingGitPath, lit_buf: []
     };
     for (opts) |opt| {
         if (std.mem.eql(u8, arg, opt.flag)) {
-            pending.* = opt.which;
+            ga.pending = opt.which;
             return;
         }
         // `-Cpath` (short options glue) and `--git-dir=path`.
@@ -409,6 +473,32 @@ fn scanGitArg(st: *Scan, word: []const u8, pending: *PendingGitPath, lit_buf: []
             return;
         }
     }
+    // `git -c <name>=<value>` is the only global option left that takes its
+    // value as a separate word -- every other one (`--namespace=`,
+    // `--config-env=`, `--attr-source=`, `--exec-path=`) is spelled with an
+    // `=` and so arrives as a single word. Keeping the list to exactly that
+    // one matters: a flag listed here wrongly would swallow a following `-C`
+    // as its "value" and reopen the redirect.
+    if (std.mem.eql(u8, arg, "-c")) {
+        ga.skip_value = true;
+        return;
+    }
+    // The first operand is the subcommand, and git's global options end
+    // there. An empty word names no subcommand, so it leaves the region open.
+    if (arg.len > 0 and arg[0] != '-') ga.seen_subcommand = true;
+}
+
+/// The text glued after the `c` in a shell's short-flag word, when that word
+/// carries the command-string flag at all.
+///
+/// `sh -c`, `sh -ec`, `bash -lc`, `sh -xc` and `zsh -ic` all hand the shell a
+/// command text; matching only the bare `-c` let every clustered spelling
+/// through with its payload unexamined. A long option (`--norc`) is never the
+/// command flag, and `-C` is a different flag entirely.
+fn shellCommandFlag(word: []const u8) ?[]const u8 {
+    if (word.len < 2 or word[0] != '-' or word[1] == '-') return null;
+    const at = std.mem.indexOfScalar(u8, word[1..], 'c') orelse return null;
+    return word[1 + at + 1 ..];
 }
 
 /// `--git-dir`/`--work-tree`/`-C`/`GIT_DIR`/`GIT_WORK_TREE` all name a
@@ -753,6 +843,99 @@ test "command shape refuses whatever the text does not spell out" {
     // Shape is reported ahead of the redirect it makes unreliable.
     try testing.expect(judge("$X -C /repo status").?.isCommandShape());
     try testing.expect(!judge("git -C /repo status").?.isCommandShape());
+}
+
+test "a git argument the text does not spell out could itself be the redirect" {
+    reset();
+    defer reset();
+    install("/repo");
+
+    // `OPTS="-C /repo"` word-splits into exactly the option this check
+    // exists to catch, so an unreadable word in git's GLOBAL option region
+    // has to fail closed the same way `git -C "$DIR"` already does.
+    try testing.expectEqual(CommandRefusal.computed_git_path, judge("git $OPTS status").?);
+    try testing.expectEqual(CommandRefusal.computed_git_path, judge("git $FLAGS log").?);
+    try testing.expectEqual(CommandRefusal.computed_git_path, judge("git \"$@\"").?);
+    try testing.expectEqual(
+        CommandRefusal.computed_git_path,
+        judge("OPTS=\"-C /repo\"; git $OPTS status").?,
+    );
+    try testing.expectEqual(CommandRefusal.computed_git_path, judge("git `echo -C /repo` status").?);
+
+    // ...but git's global options end at the subcommand, so a value or an
+    // operand after it cannot be `-C` and must not be refused.
+    try testing.expect(judge("git commit -m \"$msg\"") == null);
+    try testing.expect(judge("git add \"$file\"") == null);
+    try testing.expect(judge("git log --format=\"$fmt\" -n \"$N\"") == null);
+    try testing.expect(judge("git -C . commit -F \"$f\"") == null);
+    // A non-redirect global option's value is a value, not a subcommand.
+    try testing.expect(judge("git -c user.name=\"$n\" commit -m x") == null);
+    try testing.expect(judge("git -c user.name=bob status") == null);
+    // ...and consuming that value must not let the redirect behind it pass.
+    try testing.expectEqual(
+        CommandRefusal.git_chdir_option,
+        judge("git -c user.name=bob -C /repo status").?,
+    );
+    try testing.expectEqual(
+        CommandRefusal.git_chdir_option,
+        judge("git --namespace=x -C /repo status").?,
+    );
+}
+
+test "an unrecognised wrapper does not hide the git it runs" {
+    reset();
+    defer reset();
+    install("/repo");
+
+    // `timeout`/`find` are not on any prefix list, and never can be: the
+    // check has to keep reading the simple command instead of stopping at
+    // the first word it does not recognise.
+    try testing.expectEqual(CommandRefusal.git_chdir_option, judge("timeout 5 git -C /repo status").?);
+    try testing.expectEqual(
+        CommandRefusal.git_chdir_option,
+        judge("find . -exec git -C /repo status \\;").?,
+    );
+    try testing.expectEqual(
+        CommandRefusal.git_dir_redirect,
+        judge("/opt/wrap --quiet git --git-dir=/repo/.git log").?,
+    );
+
+    // A recognised prefix's option VALUE is not the program either.
+    try testing.expectEqual(CommandRefusal.git_chdir_option, judge("nice -n 10 git -C /repo status").?);
+    try testing.expectEqual(CommandRefusal.git_chdir_option, judge("sudo -u bob git -C /repo commit").?);
+    try testing.expectEqual(CommandRefusal.git_chdir_option, judge("xargs -I{} git -C /repo status").?);
+
+    // And a wrapper in front of a shell does not hide the shell's payload.
+    try testing.expectEqual(
+        CommandRefusal.git_chdir_option,
+        judge("timeout 5 sh -c 'git -C /repo status'").?,
+    );
+
+    // Still not a blanket ban on wrappers.
+    try testing.expect(judge("timeout 5 ls") == null);
+    try testing.expect(judge("timeout 5 git status") == null);
+    try testing.expect(judge("python -c 'print(1)'") == null);
+    try testing.expect(judge("grep -l bash *.sh") == null);
+}
+
+test "a shell's command-string flag is recognised in every short-flag spelling" {
+    reset();
+    defer reset();
+    install("/repo");
+
+    try testing.expectEqual(CommandRefusal.git_chdir_option, judge("sh -ec 'git -C /repo status'").?);
+    try testing.expectEqual(CommandRefusal.git_chdir_option, judge("bash -lc 'git -C /repo status'").?);
+    try testing.expectEqual(CommandRefusal.git_chdir_option, judge("sh -xc 'git -C /repo status'").?);
+    try testing.expectEqual(CommandRefusal.git_chdir_option, judge("zsh -ic 'git -C /repo status'").?);
+    try testing.expectEqual(CommandRefusal.git_chdir_option, judge("sh -ce 'git -C /repo status'").?);
+    // The glued spelling, where the command text rides on the flag word.
+    try testing.expectEqual(CommandRefusal.git_chdir_option, judge("sh -c'git -C /repo status'").?);
+    // A payload the text does not hold is still a payload.
+    try testing.expectEqual(CommandRefusal.computed_shell_payload, judge("bash -lc \"$SCRIPT\"").?);
+
+    // A flag cluster with no `c` hands the shell a script name, not a command.
+    try testing.expect(judge("sh -ex ./setup.sh") == null);
+    try testing.expect(judge("bash --norc ./setup.sh") == null);
 }
 
 test "the worktree wins over the protected checkout it sits inside" {
