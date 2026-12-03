@@ -10,6 +10,7 @@ const wire_limits = @import("core/wire_limits.zig");
 const prompt_cache_ttl = @import("core/prompt_cache_ttl.zig");
 const env_budgets = @import("core/env_budgets.zig");
 const reactive_compaction = @import("core/reactive_compaction.zig");
+const wire_protocol = @import("core/wire_protocol.zig");
 const max_tokens_overflow = @import("core/max_tokens_overflow.zig");
 const env_mod = @import("core/env.zig");
 
@@ -743,6 +744,11 @@ fn callWithAdapter(
     // exit frees the last.
     var owned_reduced_history: ?[]types.HistoryTurn = null;
     defer if (owned_reduced_history) |h| allocator.free(h);
+    // Same ownership rule for the reduced wire conversation -- which is the one
+    // the request body is actually built from on every agent turn. We own the
+    // slice; the messages themselves borrow from the caller's conversation.
+    var owned_reduced_wire: ?[]wire_protocol.Message = null;
+    defer if (owned_reduced_wire) |w| allocator.free(w);
 
     // max_tokens / context-overflow auto-adjust state (Task 7.6). On a
     // MaxTokensOverflow (a 400 "input length and `max_tokens` exceed context
@@ -810,31 +816,71 @@ fn callWithAdapter(
                 // Cap reactive retries so a model that always 413s does not loop.
                 if (reactive_retries >= MAX_REACTIVE_RETRIES) return err;
 
-                const prev_len = current_request.history.len;
-                // Nothing left to drop (no or minimal history): surface the error
-                // rather than spinning on an unshrinkable request.
-                if (prev_len == 0) return err;
-
                 // Size the reduction window by the parsed token gap when the body
                 // carried "prompt is too long: N > M". A large overflow drops more
                 // aggressively; absent/unparseable bodies use a default window.
                 const body = common.lastErrorBody();
                 const keep_last_n: usize = reactiveKeepWindow(reactive_compaction.promptTooLongGap(body));
 
-                const reduced = reactive_compaction.reduce(allocator, current_request.history, keep_last_n) catch return err;
-                // If the reduction could not shrink the history (already at or
-                // below the window), retrying would re-send the same request.
-                if (reduced.len >= prev_len) {
-                    allocator.free(reduced);
-                    return err;
+                // The reduction has to act on what actually goes out. On every
+                // agent turn the request carries `wire_messages`, and both the
+                // Anthropic adapter and the chat-completions renderer build the
+                // body from THAT and never read `history` -- so reducing only the
+                // history left the retried request byte-identical, spent the
+                // reactive budget re-sending the same oversized body, and
+                // announced a reduction that had not happened. `history` still
+                // shapes the body for the providers that render from it (gemini,
+                // the `/btw` side question), so both are reduced here and either
+                // one shrinking is enough to justify the retry.
+                var shrank = false;
+
+                const prev_wire = current_request.wire_messages.len;
+                if (prev_wire > 1) wire_shrink: {
+                    const reduced_wire = reactive_compaction.reduceWireMessages(
+                        allocator,
+                        current_request.wire_messages,
+                        keep_last_n,
+                    ) catch break :wire_shrink;
+                    if (reduced_wire.len >= prev_wire) {
+                        allocator.free(reduced_wire);
+                        break :wire_shrink;
+                    }
+                    // Swap in the reduced conversation, freeing any prior one.
+                    if (owned_reduced_wire) |old| allocator.free(old);
+                    owned_reduced_wire = reduced_wire;
+                    current_request.wire_messages = reduced_wire;
+                    emitReactiveCompactionProgress(current_reporter, prev_wire, reduced_wire.len, "messages");
+                    shrank = true;
                 }
-                // Swap in the reduced history, freeing any prior reduction slice.
-                if (owned_reduced_history) |old| allocator.free(old);
-                owned_reduced_history = reduced;
-                current_request.history = reduced;
+
+                const prev_len = current_request.history.len;
+                if (prev_len > 0) history_shrink: {
+                    const reduced = reactive_compaction.reduce(
+                        allocator,
+                        current_request.history,
+                        keep_last_n,
+                    ) catch break :history_shrink;
+                    // A reduction that could not shrink the history (already at
+                    // or below the window) is not a reason to retry.
+                    if (reduced.len >= prev_len) {
+                        allocator.free(reduced);
+                        break :history_shrink;
+                    }
+                    // Swap in the reduced history, freeing any prior reduction.
+                    if (owned_reduced_history) |old| allocator.free(old);
+                    owned_reduced_history = reduced;
+                    current_request.history = reduced;
+                    if (!shrank) {
+                        emitReactiveCompactionProgress(current_reporter, prev_len, reduced.len, "turns");
+                    }
+                    shrank = true;
+                }
+
+                // Nothing left to drop: surface the error rather than spinning on
+                // a request that cannot get any smaller.
+                if (!shrank) return err;
 
                 reactive_retries += 1;
-                emitReactiveCompactionProgress(current_reporter, prev_len, reduced.len);
                 // Retry immediately with the reduced request; no backoff needed
                 // since this is a client-side correction, not a transient fault.
                 continue;
@@ -1126,16 +1172,23 @@ fn reactiveKeepWindow(gap: ?u64) usize {
     return DEFAULT_WINDOW;
 }
 
-/// Best-effort progress line announcing a reactive history reduction so the
-/// host/TUI shows activity instead of a silent stall during the retry. The
+/// Best-effort progress line announcing a reactive reduction so the host/TUI
+/// shows activity instead of a silent stall during the retry. `unit` names what
+/// actually shrank -- "messages" for the wire conversation the request body is
+/// built from, "turns" for the history view the remaining providers render. The
 /// message is built on a small stack buffer; an overflow simply skips the line.
-fn emitReactiveCompactionProgress(reporter: ?repl.ProgressReporter, before: usize, after: usize) void {
+fn emitReactiveCompactionProgress(
+    reporter: ?repl.ProgressReporter,
+    before: usize,
+    after: usize,
+    unit: []const u8,
+) void {
     const r = reporter orelse return;
     var buf: [128]u8 = undefined;
     const msg = std.fmt.bufPrint(
         &buf,
-        "request too large; reduced history {d} -> {d} turns and retrying",
-        .{ before, after },
+        "request too large; reduced the conversation {d} -> {d} {s} and retrying",
+        .{ before, after, unit },
     ) catch return;
     r.update(r.ctx, msg);
 }
@@ -3480,6 +3533,10 @@ const ReactiveTestAdapter = struct {
     call_count: usize = 0,
     // history length observed on each send(), up to the buffer size.
     seen_history_lens: [8]usize = @splat(0),
+    // wire-conversation length observed on each send(). This is what the
+    // request body is actually built from on every agent turn, so it is what
+    // a reactive reduction has to shrink.
+    seen_wire_lens: [8]usize = @splat(0),
 
     fn make(self: *ReactiveTestAdapter) types.ProviderAdapter {
         return .{ .name = "fake", .ctx = @ptrCast(self), .vtable = &vtable };
@@ -3503,6 +3560,7 @@ const ReactiveTestAdapter = struct {
         const self: *ReactiveTestAdapter = @ptrCast(@alignCast(ctx));
         const idx = self.call_count;
         if (idx < self.seen_history_lens.len) self.seen_history_lens[idx] = request.history.len;
+        if (idx < self.seen_wire_lens.len) self.seen_wire_lens[idx] = request.wire_messages.len;
         self.call_count += 1;
         if (idx < self.script.len) return self.script[idx];
         return types.ModelResponse{
@@ -3532,6 +3590,94 @@ fn reactiveTestHistory() [12]types.HistoryTurn {
         };
     }
     return h;
+}
+
+/// One turn's wire conversation, long enough that the default reactive keep
+/// window (8) leaves something to drop. Plain text blocks only: the
+/// tool-pairing rule has its own test in `core/reactive_compaction.zig`.
+///
+/// Container scope, so the `&.{...}` content slices are comptime constants. A
+/// helper that built the same array at runtime would hand back pointers into
+/// its own frame.
+const reactive_test_wire = blk: {
+    var m: [14]wire_protocol.Message = undefined;
+    for (&m, 0..) |*slot, i| {
+        slot.* = .{
+            .role = if (i % 2 == 0) "user" else "assistant",
+            .content = &.{.{ .text = .{ .text = "turn" } }},
+        };
+    }
+    break :blk m;
+};
+
+test "callWithAdapter: 413 shrinks the wire conversation that is actually sent" {
+    // The reduction has to act on what goes out. Every agent turn sets
+    // `wire_messages`, and both the Anthropic adapter and the
+    // chat-completions renderer build the body from THAT, ignoring
+    // `history` -- so reducing only `history` left the retried request
+    // byte-identical, the reactive budget was spent re-sending the same
+    // oversized body, and the turn failed after announcing a reduction that
+    // had not happened.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    common.beginNewRequest();
+
+    const history = reactiveTestHistory();
+    const request = types.ModelRequest{
+        .model = "opus",
+        .prompt = "hi",
+        .max_output_tokens = 64,
+        .history = &history,
+        .wire_messages = &reactive_test_wire,
+    };
+
+    var fake = ReactiveTestAdapter{ .script = &.{error.RequestTooLarge} };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, request, &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expectEqualStrings("ok", response.text);
+    try testing.expectEqual(@as(usize, 2), fake.call_count);
+    try testing.expectEqual(@as(usize, 14), fake.seen_wire_lens[0]);
+    try testing.expect(fake.seen_wire_lens[1] < fake.seen_wire_lens[0]);
+    // The opening message -- the rendered packet carrying the instruction
+    // stack and the current user turn -- is never what gets dropped.
+    try testing.expect(fake.seen_wire_lens[1] >= 1);
+}
+
+test "callWithAdapter: a 413 that can shrink nothing surfaces instead of retrying" {
+    // No history and a wire conversation already inside the keep window:
+    // there is nothing to drop, so the error must come straight back rather
+    // than spending the reactive budget on identical requests.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    common.beginNewRequest();
+
+    const wire = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "only turn" } }} },
+    };
+    const request = types.ModelRequest{
+        .model = "opus",
+        .prompt = "hi",
+        .max_output_tokens = 64,
+        .wire_messages = &wire,
+    };
+
+    var fake = ReactiveTestAdapter{ .script = &.{error.RequestTooLarge} };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, request, &fb_out, null);
+    try testing.expectError(error.RequestTooLarge, result);
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
 }
 
 test "callWithAdapter: 413 then success reduces history and the turn succeeds" {

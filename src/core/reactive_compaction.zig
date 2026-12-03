@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const types = @import("types.zig");
+const wire = @import("wire_protocol.zig");
 
 /// True when the error warrants reactive reduction (request too large).
 pub fn isOverLimitStatus(status: u16) bool {
@@ -107,6 +108,53 @@ pub fn reduce(allocator: std.mem.Allocator, history: []const types.HistoryTurn, 
     return out.toOwnedSlice(allocator);
 }
 
+/// Produce a reduced wire conversation: the opening message plus the last
+/// `keep_last_n` messages, with everything between dropped.
+///
+/// This is the one that matters on a 413. Every agent turn carries
+/// `wire_messages`, and both the Anthropic adapter and the chat-completions
+/// renderer build the request body from THAT and never read `history` -- so a
+/// reduction that only touched the history left the retried body
+/// byte-identical.
+///
+/// Message 0 always stays. It is the rendered user packet: the instruction
+/// stack, the tool registry and the current user turn all live in it, so
+/// dropping it would change the question rather than shrink it.
+///
+/// The cut is then pulled FORWARD past any message that carries a
+/// `tool_result`. A result only means anything beside the `tool_use` it
+/// answers -- both APIs reject an answer whose call is not in the request --
+/// so dropping an assistant message has to drop the answers to its calls too.
+///
+/// Caller owns the returned slice; the messages themselves are shared with
+/// `messages`. The result can be the same length as the input (nothing may be
+/// dropped), which the caller reads as "cannot shrink".
+pub fn reduceWireMessages(
+    allocator: std.mem.Allocator,
+    messages: []const wire.Message,
+    keep_last_n: usize,
+) ![]wire.Message {
+    if (messages.len <= 1) return allocator.dupe(wire.Message, messages);
+
+    var cut: usize = if (messages.len > keep_last_n) messages.len - keep_last_n else 1;
+    if (cut < 1) cut = 1;
+    while (cut < messages.len and answersATool(messages[cut])) cut += 1;
+    if (cut <= 1) return allocator.dupe(wire.Message, messages);
+
+    var out: std.ArrayList(wire.Message) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, messages[0]);
+    for (messages[cut..]) |m| try out.append(allocator, m);
+    return out.toOwnedSlice(allocator);
+}
+
+fn answersATool(message: wire.Message) bool {
+    for (message.content) |block| {
+        if (block == .tool_result) return true;
+    }
+    return false;
+}
+
 const testing = std.testing;
 
 fn turn(role: types.HistoryRole, content: []const u8) types.HistoryTurn {
@@ -178,4 +226,72 @@ test "isPromptTooLongMessage matches the lead substring" {
     try testing.expect(isPromptTooLongMessage("error: prompt is too long: 1 > 0"));
     try testing.expect(isPromptTooLongMessage("PROMPT IS TOO LONG"));
     try testing.expect(!isPromptTooLongMessage("rate limit exceeded"));
+}
+
+test "reduceWireMessages keeps the opening packet and the last N messages" {
+    const messages = [_]wire.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "PACKET" } }} },
+        .{ .role = "assistant", .content = &.{.{ .text = .{ .text = "a1" } }} },
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "u2" } }} },
+        .{ .role = "assistant", .content = &.{.{ .text = .{ .text = "a2" } }} },
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "u3" } }} },
+        .{ .role = "assistant", .content = &.{.{ .text = .{ .text = "a3" } }} },
+    };
+    const out = try reduceWireMessages(testing.allocator, &messages, 2);
+    defer testing.allocator.free(out);
+
+    // The opening packet plus the last two messages; a1/u2/a2 are dropped.
+    try testing.expectEqual(@as(usize, 3), out.len);
+    try testing.expectEqualStrings("PACKET", out[0].content[0].text.text);
+    try testing.expectEqualStrings("u3", out[1].content[0].text.text);
+    try testing.expectEqualStrings("a3", out[2].content[0].text.text);
+}
+
+test "reduceWireMessages never orphans a tool answer from its call" {
+    // Dropping the assistant message that made the calls has to drop the
+    // message that answered them: both APIs reject a `tool_result` /
+    // `tool_call_id` whose `tool_use` is not in the request.
+    const messages = [_]wire.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "PACKET" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "call_1", .name = "Bash", .input = "{}" } },
+        } },
+        .{ .role = "user", .content = &.{
+            .{ .tool_result = .{ .tool_use_id = "call_1", .content = "out", .is_error = false } },
+        } },
+        .{ .role = "assistant", .content = &.{.{ .text = .{ .text = "done" } }} },
+    };
+    // A window of 2 would start the kept tail at the answer message.
+    const out = try reduceWireMessages(testing.allocator, &messages, 2);
+    defer testing.allocator.free(out);
+
+    for (out) |m| {
+        for (m.content) |block| {
+            try testing.expect(block != .tool_result);
+        }
+    }
+    try testing.expectEqualStrings("PACKET", out[0].content[0].text.text);
+    try testing.expectEqual(@as(usize, 2), out.len);
+    try testing.expectEqualStrings("done", out[1].content[0].text.text);
+}
+
+test "reduceWireMessages cannot shrink a conversation already inside the window" {
+    const messages = [_]wire.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "PACKET" } }} },
+        .{ .role = "assistant", .content = &.{.{ .text = .{ .text = "a1" } }} },
+    };
+    const out = try reduceWireMessages(testing.allocator, &messages, 8);
+    defer testing.allocator.free(out);
+    // Same length: the caller reads that as "nothing left to drop" and
+    // surfaces the original error instead of retrying.
+    try testing.expectEqual(messages.len, out.len);
+}
+
+test "reduceWireMessages leaves a single-message conversation alone" {
+    const messages = [_]wire.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "PACKET" } }} },
+    };
+    const out = try reduceWireMessages(testing.allocator, &messages, 1);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(@as(usize, 1), out.len);
 }
