@@ -61,6 +61,13 @@ or a `tool_use` replayed from a resumed session does not get through. An
 `allow` rule's tool position stays literal (`*` aside): a glob that widens an
 allow is a hole, and only deny-shaped rules take one.
 
+To match a **parameter on an MCP tool**, pass the deny rule on
+`--disallowedTools` (`--disallowedTools "mcp__bench__echo(text:SECRET)"`). That
+flag is the only route the form has: inside a settings file an `mcp__` rule
+with parentheses is skipped, because an MCP tool id has no `Tool(content)`
+shape of its own and reinterpreting one would block calls the rule as written
+does not describe. The rest of the deny array in that file still applies.
+
 ## Approval modes
 
 `--approval-mode <mode>`, also spelled `--permission-mode`. Default
@@ -150,8 +157,9 @@ and is read from every settings scope the session loads:
 | `allowUnsandboxedCommands` | `false` makes zcode ignore a call's `dangerouslyDisableSandbox` parameter outright -- it is not prompted for and an approval cannot re-open it |
 | `excludedCommands` | Commands that run **outside** the sandbox, with no filesystem restrictions. Each entry is a `Bash(...)` rule body, every command in a compound call has to match, and a command carrying a substitution, separator or redirection matches nothing. This is the only route out of the sandbox once `allowUnsandboxedCommands` is `false` |
 | `filesystem.denyRead` / `allowRead` / `denyWrite` / `allowWrite` | Paths the sandboxed command may not read or write, and narrower paths that re-open part of a denied region. Where two rules overlap the narrower path wins, in both directions |
+| `filesystem.disabled` | `true` skips filesystem isolation and keeps network isolation: sandboxed commands get unrestricted read and write access to the host filesystem, and every other `filesystem.*` entry stops applying. A `credentials.files` deny is **not** one of those entries and keeps applying. Not the same as `excludedCommands`, which takes the command out of the sandbox altogether, network included. `--sandbox read-only` still holds the write half shut, and an admin lock on the `sandbox` key refuses the key outright |
 | `credentials.envVars` | `"mode": "deny"` removes the variable from the environment of every Bash child. `"mode": "mask"` is treated as a deny, because zcode has no TLS-terminating proxy to mask at and passing the real credential through is the one reading that leaks it |
-| `credentials.files` | A `"mode": "deny"` entry is enforced as a `filesystem.denyRead` on that path |
+| `credentials.files` | A `"mode": "deny"` entry is enforced as a `filesystem.denyRead` on that path, and unlike a `filesystem.*` entry it survives `filesystem.disabled` -- a key that skips filesystem isolation does not also hand over the credentials an operator named |
 
 Paths use ordinary conventions: `/tmp/build` is absolute, `~/.kube` is relative
 to the home directory, anything else is relative to the workspace. (This is
@@ -161,16 +169,18 @@ replaced, and a scope `--setting-sources` excludes contributes nothing.
 
 Four deliberate narrowings:
 
-* `allowWrite` is ignored under the `read-only` profile. It is the one key in
-  the family that widens the sandbox, and `--sandbox read-only` is an explicit
-  command-line choice that a settings file must not undo. Every deny still
-  applies there, because a deny only ever narrows.
+* `allowWrite` is ignored under the `read-only` profile, and so is the write
+  half of `filesystem.disabled`. They are the keys in the family that widen
+  the sandbox, and `--sandbox read-only` is an explicit command-line choice
+  that a settings file must not undo. Every deny still applies there, because
+  a deny only ever narrows.
 * A wildcard path entry (`~/**/.env`) is enforced on macOS, where the Seatbelt
   profile can express it as an anchored regex. Linux's bwrap backend has no
   path-pattern primitive, so such an entry is skipped with a warning -- name
   the paths without a wildcard to have them enforced on both platforms.
 * The keys that **grant** -- `excludedCommands`, `filesystem.allowRead`,
-  `filesystem.allowWrite` and `autoAllowBashIfSandboxed` -- are read from a
+  `filesystem.allowWrite`, `filesystem.disabled` and
+  `autoAllowBashIfSandboxed` -- are read from a
   repository's own settings files (`<cwd>/.claude/settings.json` and
   `settings.local.json`) only in a working tree workspace trust covers, the
   same gate a project `settings.json` hook goes through. A cloned repository
@@ -180,8 +190,11 @@ Four deliberate narrowings:
   every scope, because a repository narrowing its own sandbox is not an attack.
   `zcode trust allow` grants the tree; `zcode trust status` reports it.
 * An admin lock on the `sandbox` key through managed settings refuses every
-  `excludedCommands` entry outright, whatever scope it came from -- the same
-  lock that already makes `dangerouslyDisableSandbox` ignored.
+  `excludedCommands` entry and every `filesystem.disabled: true` outright,
+  whatever scope either came from -- the same lock that already makes
+  `dangerouslyDisableSandbox` ignored. Every route out of the isolation is
+  gated on that lock, with no exceptions: one left open would make the lock
+  bypassable by a settings file.
 
 ### What a Bash child inherits
 
@@ -419,7 +432,7 @@ Five ways to switch the headless grant off, from blunt to surgical:
 | --- | --- |
 | `ZCODE_WORKSPACE_TRUST=never` | Nothing repo-supplied executes, store entry or not |
 | `"workspaceTrust": "never"` or `"store"` in user, `--settings` or managed settings | Same, as policy. A managed value cannot be lifted by the env var |
-| `--bare` | Reads no project hooks, skills, commands, subagents, plugins or `.mcp.json` |
+| `--bare` | Reads no project hooks, skills, commands, subagents, plugins or `.mcp.json`. With no skills discovered the model gets no skills listing and no `Skill` tool either |
 | `--setting-sources user` | Reads neither the project's settings files nor its `.mcp.json` |
 | `--restricted` | The full lockdown — see below |
 | `zcode trust hook-revoke <file>` | Blocks that one hook-declaring file, under any policy and in any run |

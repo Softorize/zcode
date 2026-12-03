@@ -638,6 +638,33 @@ pub fn isToolBlockedByCliFlags(cfg: *const @import("core/config.zig").Config, to
 /// remove the tool, not merely refuse each fetch.
 pub const DISABLE_WEB_FETCH_ENV = "CLAUDE_CODE_DISABLE_WEB_FETCH";
 
+/// Is `tool_name` the `Skill` tool? Case-insensitive, which covers both
+/// spellings `isRuntimeInterceptedTool` lists for it.
+///
+/// `--bare`'s removal arm. Bare mode is documented as "skipping
+/// auto-discovery of your hooks, skills, custom commands, subagents,
+/// installed plugins, MCP servers, auto memory, and CLAUDE.md", and -- under
+/// what bare mode limits -- that Claude "doesn't get the list of available
+/// skills, including skills from an `--add-dir` folder" (headless, "Start
+/// faster with bare mode").
+///
+/// `core/prompt_engine.zig` already suppresses the LISTING, which is the
+/// second sentence. That left the request advertising a `Skill` tool whose
+/// every argument the model had no way to learn -- `Skill` is in
+/// `tool_schemas.zig`'s `ALWAYS_LOADED_TOOL_NAMES`, so nothing else dropped
+/// it -- so the schema and its description were still billed on every turn of
+/// the run whose whole purpose is to stop paying for them. The listing being
+/// empty is exactly why the tool has nothing left to name.
+///
+/// Note which neighbours are NOT here. `--agents`, `--mcp-config` and
+/// `--plugin-dir`/`--plugin-url` are documented as the way to load those
+/// things *in* bare mode, so `Agent`, `ListAgents` and the MCP tools stay:
+/// bare mode skips DISCOVERY, and a flag-loaded extension is not discovery.
+/// Only the skills listing is documented as absent outright.
+fn isSkillToolName(tool_name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(tool_name, "Skill");
+}
+
 /// Is `tool_name` the WebFetch tool, under either name dispatch answers to
 /// (`tool_dispatch.zig`'s `{ "WebFetch", "web_fetch" }` entry)?
 fn isWebFetchToolName(tool_name: []const u8) bool {
@@ -770,19 +797,20 @@ pub fn denyRulesRemoveTool(
     return false;
 }
 
-/// The four documented switches that REMOVE a tool from the request's tool
-/// set, rather than letting the call through to be refused at dispatch:
+/// The documented switches that REMOVE a tool from the request's tool set,
+/// rather than letting the call through to be refused at dispatch:
 ///
 ///   1. a BARE `permissions.deny` entry (tool position may be a glob),
 ///   2. `CLAUDE_CODE_DISABLE_WEB_FETCH`,
 ///   3. `--restricted`,
-///   4. `--disallowedTools` (already handled by `isToolBlockedByCliFlags`;
+///   4. `--bare` (bare mode discovers no skills, so `Skill` goes with them),
+///   5. `--disallowedTools` (already handled by `isToolBlockedByCliFlags`;
 ///      its rules land in the same store, so (1) covers it a second time).
 ///
 /// Resolved once per turn so the env read and the "is there anything to do at
 /// all" scan do not repeat per schema. `rules`/`cwd` are optional: a caller
 /// with no rule store in hand (a unit test, a surface that has not loaded
-/// settings) still gets (2) and (3).
+/// settings) still gets (2), (3) and (4).
 pub const ToolRemoval = struct {
     cfg: *const @import("core/config.zig").Config,
     rules: ?*const permission_rules_mod.Store = null,
@@ -819,12 +847,26 @@ pub const ToolRemoval = struct {
     /// Can this removal pass drop anything at all? Lets a caller skip the
     /// filter (and its allocation) entirely in the common case.
     pub fn any(self: ToolRemoval) bool {
-        return self.disable_web_fetch or self.cfg.restricted or self.has_bare_deny_rule;
+        return self.disable_web_fetch or self.cfg.restricted or self.cfg.bare or
+            self.has_bare_deny_rule;
     }
 
     /// Is `tool_name` removed from the ADVERTISED set? Name-only, because a
     /// schema carries no arguments to judge.
     pub fn removes(self: ToolRemoval, tool_name: []const u8) bool {
+        // `--bare` is the one arm that lives HERE rather than in
+        // `removesName`, so it reaches the advertised set and the two
+        // name-only seams `ToolVisibility` derives from this predicate, and
+        // NOT the dispatch gate. Bare mode is about what a request carries,
+        // not about authority: it is set by whoever launched the CLI, it
+        // removes no permission, and a `Skill` call that does arrive (from
+        // resumed history, or from a plugin the operator loaded by flag --
+        // the documented way to bring skills INTO a bare run) is already
+        // answered correctly one layer up, by the runtime's own skill
+        // interception finding no such skill. Refusing it at the gate would
+        // only replace that answer with a message naming flags the operator
+        // never passed.
+        if (self.cfg.bare and isSkillToolName(tool_name)) return true;
         return self.removesName(tool_name, false, "");
     }
 
@@ -11211,6 +11253,44 @@ test "bench-r3 tool-set-visibility: CLAUDE_CODE_DISABLE_WEB_FETCH removes WebFet
     testing.allocator.free(cfg.tools_allowlist);
     cfg.tools_allowlist = try testing.allocator.dupe(u8, "Bash,Read,WebFetch");
     try testing.expect(ToolRemoval.resolve(&cfg, null, "").removes("WebFetch"));
+}
+
+test "bench-r13 tool-set-visibility: --bare removes Skill from the advertised set only" {
+    // Documented (headless, "Start faster with bare mode"): bare mode skips
+    // "auto-discovery of your hooks, skills, custom commands, subagents,
+    // installed plugins, MCP servers, auto memory, and CLAUDE.md", and under
+    // what it limits, Claude "doesn't get the list of available skills,
+    // including skills from an --add-dir folder". With no listing there is
+    // nothing for `Skill` to name, so the schema is dead weight on every
+    // turn of the run whose purpose is to stop paying for it.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    try testing.expect(!ToolRemoval.resolve(&cfg, null, "").any());
+
+    cfg.bare = true;
+    const removal = ToolRemoval.resolve(&cfg, null, "");
+    try testing.expect(removal.any());
+    try testing.expect(removal.removes("Skill"));
+    try testing.expect(removal.removes("skill"));
+
+    // Exactly one tool. `--agents`, `--mcp-config` and `--plugin-dir` are the
+    // documented way to load those things IN bare mode, so nothing else in
+    // the always-loaded set may go with it.
+    for ([_][]const u8{
+        "Bash",  "Read",       "Write",          "Edit",
+        "Glob",  "Grep",       "WebFetch",       "WebSearch",
+        "Agent", "ListAgents", "ExitPlanMode",   "AskUserQuestion",
+        "Task",  "ToolSearch", "ReportFindings", "ScheduleWakeup",
+    }) |name| {
+        try testing.expect(!removal.removes(name));
+    }
+
+    // Advertised-set only: bare mode is not an authority switch, so the
+    // dispatch gate (`removesCall`) still lets a `Skill` call reach the
+    // runtime's own skill interception, which answers it.
+    try testing.expect(!removal.removesCall("Skill", "action=run;name=x"));
 }
 
 test "bench-r3 tool-set-visibility: --restricted removes the command runners, --tools keeps one" {

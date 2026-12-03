@@ -157,7 +157,9 @@ additionally include home-level files as user-global defaults.
 `@relative/or/absolute/path.md` imports are resolved recursively, depth-limited
 and cycle-safe (`instruction_imports_enabled`,
 `instruction_import_max_depth`, `instruction_file_cap_bytes`,
-`instruction_total_cap_bytes`).
+`instruction_total_cap_bytes`). An imported file may import others in turn, to
+a maximum depth of **four hops** from the file that started the chain; the
+fifth is dropped with a warning. `instruction_import_max_depth` moves the cap.
 
 ## Other files under `~/.zcode`
 
