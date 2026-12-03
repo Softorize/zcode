@@ -85,8 +85,22 @@ class Outcome(object):
             return None
 
     def requests(self, kind="main"):
+        """Select captured requests by kind, exactly as ``bench/asserts.py`` does.
+
+        ``"any"`` means **every** record the mock wrote, including the
+        ``unknown_path`` ones it logs for a path it does not route.  That class
+        must not be filtered out: the mock records the full body on an unknown
+        path, so a CLI that POSTs a prompt to a versioned path, a beta path or
+        anything else off-spec shows up there and nowhere else.  Dropping it
+        would make "nothing reached the model" -- the tier's strongest negative
+        oracle -- fail open, and would hand a scenario author a weaker check
+        than the one the same spelling buys in the scripted tier.
+
+        To exclude one specific endpoint, assert on its ``path`` rather than
+        discarding a whole class of record.
+        """
         if kind == "any":
-            return [r for r in self.capture if r.get("kind") != "unknown_path"]
+            return list(self.capture)
         return [r for r in self.capture if r.get("kind") == kind]
 
 

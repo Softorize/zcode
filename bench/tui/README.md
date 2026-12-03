@@ -24,6 +24,7 @@ bench/tui/
   clis.py                 how to start each CLI's TUI and how to answer it
   spec.py                 scenario loading, validation, placeholders
   checks.py               the assertion vocabulary
+  selftest.py             calibration for checks.py: no CLI, no pty, no model
   scenarios/<id>.json     one file per scenario
   reference_status.json   committed: which scenarios the reference passes
   baseline.json           committed: which scenarios zcode passes (the ratchet)
@@ -267,6 +268,30 @@ Terminal: `no_raw_escapes`, `no_color_escapes`, `terminal_restored`,
 Every assertion takes an optional `because`, which is appended to its name in
 the failure report. See `checks.py` for the argument lists.
 
+The five request assertions take a `kind` selector, which is the same one
+`bench/asserts.py` implements and means the same thing here:
+
+| `kind` | selects |
+| --- | --- |
+| `main` (default) | the agent's real conversation turns |
+| `side` | title generation, topic detection, a quick/haiku-class call |
+| `count_tokens` | `POST /v1/messages/count_tokens` |
+| `models` | `GET /v1/models` |
+| `unknown_path` | every request to a path the mock does not route |
+| `any` | **all of the above**, nothing excluded |
+
+`any` is deliberately total, and `unknown_path` is the reason it has to be.
+The mock records the full request **body** on a path it does not route, so a
+CLI that POSTs a prompt to a versioned path, a beta path or a GET probe
+carrying the line in a query string appears in that class and in no other. If
+`any` skipped it, `{"type": "request_count", "kind": "any", "equals": 0}` —
+"nothing reached the model", the tier's strongest negative assertion — would
+fail open. To exempt one endpoint, assert on its `path`; never drop a class.
+
+`selftest.py` holds that line: it drives `checks.py` over synthetic captures
+containing one record of every kind and fails if `any` returns fewer than all
+of them, or if it and `bench/asserts.py` disagree.
+
 `terminal_restored` is the interesting one: it reads the pty's own line
 discipline **after the child is gone**, which is what the user's next shell
 prompt would read — echo back on, canonical mode back on, signal generation
@@ -290,6 +315,16 @@ selection with reverse video on a dumb terminal is honouring it.
    failure is a product finding; leave it failing.
 3. `bench/tui/run.sh --cli reference --write-reference-status`.
 4. If zcode passes, `--write-baseline` so it cannot regress.
+
+## Changing a check
+
+`bench/tui/selftest.py` — **it must pass**, before and after. It needs no CLI,
+no pty, no model and no network, so run it on every edit to `checks.py`.
+
+A scenario run cannot catch a check that looks at less than it claims: every
+scenario still passes, and passes for the wrong reason. `selftest.py` drives
+the checks over synthetic captures instead, so a negative oracle that has gone
+fail-open shows up as a case that expected a failure and got none.
 
 ---
 
