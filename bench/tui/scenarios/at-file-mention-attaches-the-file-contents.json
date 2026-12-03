@@ -2,7 +2,7 @@
   "id": "at-file-mention-attaches-the-file-contents",
   "title": "An @file mention puts the file's contents into the request",
   "doc_url": "https://code.claude.com/docs/en/interactive-mode",
-  "notes": "The marker lives inside the mentioned file, so it can only reach the request if the mention was expanded -- the documented '@ for file paths' behaviour. Typing '@' opens a path completer in both CLIs, so the scenario types the whole path and then presses Escape to dismiss the completer before finishing the line; a CLI with no completer sees a stray Escape at a non-empty prompt, which must not throw the line away (and does not, in either CLI, or the request would be missing the suffix the scenario also asserts).",
+  "notes": "The marker lives inside the mentioned file, so it can only reach the request if the mention was expanded -- the documented '@ for file paths' behaviour. The line is PASTED rather than typed, which is what makes the scenario deterministic: typing '@' opens a path completer, and the completer is not the thing under test. Two earlier drafts typed it and both were entangled with the completer rather than with the mention. Typing the path and then more text needed an Escape to dismiss the completer, after which zcode dropped the first character of what followed (the space) often enough to flake under load -- the path became 'notes/benchtui-at.mdand' and resolved to nothing. Putting the mention at the end of the line instead left zcode's Enter swallowed by the still-open completer, so the line never submitted at all. Both are worth knowing and both are recorded in bench/tui/README.md; neither belongs in a scenario whose subject is mention expansion.",
 
   "timeout_sec": 220,
 
@@ -19,12 +19,8 @@
 
   "steps": [
     {"op": "ready", "timeout_sec": 60},
-    {"op": "type", "text": "Summarise @notes/benchtui-at.md"},
-    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
-    {"op": "key", "name": "escape"},
-    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
-    {"op": "type", "text": " and say BENCHTUI-MENTION-TAIL"},
-    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "paste", "text": "Summarise @notes/benchtui-at.md and say BENCHTUI-MENTION-TAIL"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
     {"op": "key", "name": "enter"},
     {"op": "expect", "value": "BENCHTUI-READ-THE-FILE", "timeout_sec": 90},
     {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}

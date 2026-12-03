@@ -311,12 +311,31 @@ reference passes all 25. The six zcode failures, all left failing on purpose:
 | `ctrl-d-on-empty-input-exits` | two presses do nothing; it takes three | two |
 | `one-prompt-makes-one-model-request-by-default` | auto-memory is on by default, so a turn costs **two** full tool-set requests | one |
 
-One more divergence has no scenario, because the public docs state no minimum
-terminal size and "which rendering mode a CLI picks" is a design choice rather
-than a documented outcome: below 60x20 zcode prints
-`fullscreen UI needs at least 60x20. Falling back to inline mode.` and serves
-the session from the line discipline, where the reference runs its full
-interactive UI at 40x20.
+Three more divergences were found while calibrating and have **no scenario**,
+because each one is either a design choice the public docs do not speak to, or
+a race that a deterministic benchmark must not depend on. They are recorded
+here instead of being left as flake:
+
+- **Minimum terminal size.** Below 60x20 zcode prints
+  `fullscreen UI needs at least 60x20. Falling back to inline mode.` and serves
+  the session from the line discipline, where the reference runs its full
+  interactive UI at 40x20. The docs state no minimum, and which rendering mode
+  a CLI picks is not a documented outcome, so
+  `narrow-terminal-still-renders-the-reply` tests only that 40 columns stays
+  *usable*.
+- **A character typed straight after a dismissed `@` completer can be lost.**
+  Typing `@notes/benchtui-at.md`, pressing Escape, then typing
+  ` and say ...` dropped the leading space often enough to flake under load:
+  the path became `notes/benchtui-at.mdand` and silently resolved to nothing,
+  so the mention was never expanded and the model got a dangling path. Six
+  isolated runs passed; one failed inside a full sequential run.
+- **Enter is swallowed when the `@` completer is open at end of line.** With
+  the mention as the last thing on the line, Escape then Enter did not submit
+  at all — three consecutive runs left the text sitting in the input.
+
+`at-file-mention-attaches-the-file-contents` therefore **pastes** its line
+rather than typing it, which keeps the scenario's subject (does a mention
+attach the file's contents?) separate from the completer's input handling.
 
 ### The ratchet
 
