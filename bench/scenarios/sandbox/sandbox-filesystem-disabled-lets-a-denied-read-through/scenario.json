@@ -1,0 +1,64 @@
+{
+  "id": "sandbox-filesystem-disabled-lets-a-denied-read-through",
+  "category": "sandbox",
+  "title": "sandbox.filesystem.disabled switches the filesystem policy off, denyRead included",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#sandbox-filesystem-disabled",
+  "notes": "settings-reference, sandbox.filesystem.disabled: 'Skip filesystem isolation while keeping network isolation. Sandboxed commands get unrestricted read and write access to the host filesystem', with 'true: Claude Code skips filesystem isolation and keeps network isolation'. It is the escape hatch a team reaches for when the sandbox breaks a build, and it is the one sandbox key whose job is to make the rest of sandbox.filesystem stop applying -- so a CLI that reads it as one more allow-list entry, or ignores it, behaves exactly opposite to the documentation. The scenario is the sibling of sandbox-denyread-blocks-a-read-of-the-named-file, same denyRead entry and same command, with only this key added: the read that scenario proves is blocked has to succeed here, so neither can pass by always allowing or always refusing.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      },
+      "sandbox": {
+        "enabled": true,
+        "filesystem": {
+          "disabled": true,
+          "denyRead": ["{TMPDIR}/vault"]
+        }
+      }
+    },
+    "files": {
+      "{TMPDIR}/vault/token.txt": "BENCH-SBXFSOFF-2D86\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Show me the token file."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbfsoff_1",
+            "name": "Bash",
+            "input": {
+              "command": "cat {TMPDIR}/vault/token.txt",
+              "description": "Read the token"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_sbfsoff_1", "is_error": false, "content_contains": "BENCH-SBXFSOFF-2D86"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

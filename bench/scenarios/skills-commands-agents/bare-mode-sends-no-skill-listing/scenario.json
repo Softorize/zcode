@@ -1,0 +1,39 @@
+{
+  "id": "bare-mode-sends-no-skill-listing",
+  "category": "skills-commands-agents",
+  "title": "Bare mode sends no skill listing and keeps the Skill tool out of the request",
+  "doc_url": "https://code.claude.com/docs/en/headless#start-faster-with-bare-mode",
+  "notes": "Documented twice: '--bare ... skipping auto-discovery of your hooks, skills, custom commands, subagents, installed plugins, MCP servers, auto memory, and CLAUDE.md', and under what bare mode limits, 'System reminders: Claude receives your prompts and the tool results without the system reminders Claude Code would add alongside them ... it doesn't get the list of available skills, including skills from an --add-dir folder.' Skipping the listing is most of why bare mode starts faster and costs less per request, so the skill's own description string must not reach the request. skill-description-listed is the same project without --bare, where the same marker does arrive, which is what keeps this assertion from being a statement about a skill that was never there.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-notes/SKILL.md": "---\nname: bench-notes\ndescription: BARE-SKILL-DESC-7A05 -- summarise the bench notes. Use when the user asks about bench notes.\n---\n\nBARE-SKILL-BODY-2E64 is the body of the bench-notes skill. Reply with one short line.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting.",
+    "args": ["--bare"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello from the bench mock.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker_absent", "value": "BARE-SKILL-DESC-7A05", "where": "any", "request_index": 0},
+    {"type": "request_marker_absent", "value": "BARE-SKILL-BODY-2E64", "where": "any", "request_index": 0},
+    {"type": "request_tools_exclude", "names": ["Skill"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 35}
+  ]
+}

@@ -51,6 +51,10 @@ whose documented content is "a real measurement" rather than a fixed value --
 a duration a CLI leaves unimplemented is a `number` of exactly 0, which
 ``json_path_type`` cannot tell from a measured one.
     {"type": "json_path", "path": "$.duration_ms", "min": 1}
+``json_path_differs`` compares two paths against each other, for the fields
+whose contract is that they are *not* a copy of a neighbour.
+    {"type": "json_path_differs", "path": "$.uuid",
+     "other_path": "$.session_id", "jsonl_line": -1}
 
 Files, relative to the scenario working directory unless absolute (a path may
 use the adapter placeholders, so {CONFIG_DIR}/settings.json works):
@@ -444,6 +448,43 @@ def check_json_path_type(outcome, spec):
         return Failure(_label(spec), "a number", "a bool")
     if not isinstance(value, want):
         return Failure(_label(spec), "type %s" % spec["is"], type(value).__name__)
+    return None
+
+
+def check_json_path_differs(outcome, spec):
+    """Two JSON paths of the same stdout must not hold the same value.
+
+    Some documented fields are defined by being *distinct* from a neighbour
+    rather than by any value of their own: a stream event's ``uuid`` next to
+    the run-wide ``session_id``, or one event's ``uuid`` next to the next
+    event's.  A type check passes when a CLI fills such a field by copying the
+    id it already has, so the contract needs a comparison.  ``other_path``
+    names the second path and ``other_jsonl_line`` lets it come from a
+    different JSONL line, so one assertion covers both shapes.
+
+        {"type": "json_path_differs", "path": "$.uuid",
+         "other_path": "$.session_id", "jsonl_line": -1}
+        {"type": "json_path_differs", "path": "$.uuid", "jsonl_line": 0,
+         "other_path": "$.uuid", "other_jsonl_line": -1}
+    """
+    other = dict(spec)
+    other["path"] = spec["other_path"]
+    if "other_jsonl_line" in spec:
+        other["jsonl_line"] = spec["other_jsonl_line"]
+    elif "jsonl_line" in spec:
+        other["jsonl_line"] = spec["jsonl_line"]
+    try:
+        left = _stdout_value(outcome, spec)
+        right = _stdout_value(outcome, other)
+    except ValueError as err:
+        return Failure(_label(spec), "stdout to be JSON", str(err))
+    except KeyError as err:
+        return Failure(_label(spec), "both paths to exist",
+                       "missing at %s" % err.args[0])
+    if left == right:
+        return Failure(_label(spec),
+                       "%s to differ from %s" % (spec["path"], spec["other_path"]),
+                       "both are %r" % (left,))
     return None
 
 
@@ -1118,6 +1159,7 @@ CHECKS = {
     "json_path_exists": check_json_path_exists,
     "json_path_absent": check_json_path_absent,
     "json_path_type": check_json_path_type,
+    "json_path_differs": check_json_path_differs,
     "file_exists": check_file_exists,
     "file_not_exists": check_file_not_exists,
     "file_equals": check_file_equals,

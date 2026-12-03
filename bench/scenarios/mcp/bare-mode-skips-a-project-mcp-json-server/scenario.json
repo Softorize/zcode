@@ -1,0 +1,67 @@
+{
+  "id": "bare-mode-skips-a-project-mcp-json-server",
+  "category": "mcp",
+  "title": "Bare mode connects the --mcp-config server and leaves the project .mcp.json one alone",
+  "doc_url": "https://code.claude.com/docs/en/headless#start-faster-with-bare-mode",
+  "notes": "Documented twice on the headless page: '--bare ... skipping auto-discovery of your hooks, skills, custom commands, subagents, installed plugins, MCP servers, auto memory, and CLAUDE.md', and under what bare mode limits, 'MCP servers: only servers supplied on the command line connect, for example with --mcp-config'. That pair is the reason --bare is recommended for CI: a checkout you have not read cannot start a process. The two servers here are the same fixture under two names, each writing its own startup dump, so the assertion is symmetric -- the project server must leave no dump and advertise no tool, and the flag-supplied one must do both. A CLI that skipped every MCP server in bare mode would fail the second half, and one that skipped none would fail the first.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "mcp_servers": {
+      "projsrv": {
+        "type": "stdio",
+        "command": "python3",
+        "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+        "env": {
+          "BENCH_MCP_CAPS": "tools",
+          "BENCH_MCP_DUMP": "{WORKDIR}/proj-dump.json"
+        },
+        "alwaysLoad": true
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "clisrv": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_DUMP": "{WORKDIR}/cli-dump.json"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--bare", "--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Bare mode replied.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_not_exists", "path": "proj-dump.json"},
+    {"type": "file_exists", "path": "cli-dump.json"},
+    {"type": "request_tools_exclude", "names": ["mcp__projsrv__echo"], "request_index": 0},
+    {"type": "request_tools_include", "names": ["mcp__clisrv__echo"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

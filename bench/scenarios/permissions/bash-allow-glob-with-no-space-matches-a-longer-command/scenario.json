@@ -1,0 +1,64 @@
+{
+  "id": "bash-allow-glob-with-no-space-matches-a-longer-command",
+  "category": "permissions",
+  "title": "A Bash allow rule whose * follows no space also matches a longer program name",
+  "doc_url": "https://code.claude.com/docs/en/permissions#bash-rule-matching",
+  "notes": "The documented matching table draws the distinction explicitly: Bash(ls *) matches 'ls -la' and 'ls' but NOT 'lsof', while Bash(ls*) matches both 'ls -la' and 'lsof'. The missing space widens the rule past the program name, which is the footgun an operator needs to know about. The scenario uses two scripts it plants itself rather than system binaries, so the pair runs identically on macOS and Linux; the longer one writes a marker file, so the grant is visible on disk and not only in the transcript. Its sibling bash-allow-glob-with-a-space-does-not-match-a-longer-command is the same run with the space put back.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash(./probe*)"]
+      }
+    },
+    "files": {
+      "probeplus": {
+        "mode": "0755",
+        "text": "#!/bin/sh\n: > ran-probeplus.txt\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the probeplus helper."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nospace_glob",
+            "name": "Bash",
+            "input": {
+              "command": "./probeplus",
+              "description": "run the probeplus helper"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The helper ran.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "request_count", "equals": 2},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_nospace_glob", "is_error": false},
+    {"type": "file_exists", "path": "ran-probeplus.txt"},
+    {"type": "wall_time", "max_sec": 50}
+  ]
+}

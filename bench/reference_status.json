@@ -42,6 +42,10 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agent-model-parameter-deny-matches-only-the-named-value": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "agent-nested-loop-returns-tool-result": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -138,6 +142,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "async-posttooluse-hook-does-not-feed-its-exit-2-stderr-to-the-model": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "auto-memory-directory-setting-loads-the-memory-index": {
       "category": "memory-instructions",
       "status": "pass"
@@ -146,12 +154,32 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "auto-memory-index-over-its-line-limit-is-cut": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "available-models-setting-refuses-a-model-outside-the-list": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "backticked-at-path-in-claude-md-is-not-imported": {
       "category": "memory-instructions",
       "status": "pass"
     },
+    "bare-mode-does-not-run-a-hook-from-the-settings-flag": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "bare-mode-does-not-run-a-user-hook": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "bare-mode-sends-no-skill-listing": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "bare-mode-skips-a-project-mcp-json-server": {
+      "category": "mcp",
       "status": "pass"
     },
     "bare-mode-skips-claude-md": {
@@ -167,6 +195,14 @@
       "status": "pass"
     },
     "bare-write-allow-rule-reaches-outside-the-working-directories": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "bash-allow-glob-with-a-space-does-not-match-a-longer-command": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "bash-allow-glob-with-no-space-matches-a-longer-command": {
       "category": "permissions",
       "status": "pass"
     },
@@ -299,6 +335,10 @@
       "status": "pass"
     },
     "claude-md-html-comments-are-stripped": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-md-import-depth-stops-after-four-hops": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -506,6 +546,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "disallowed-tools-flag-accepts-an-mcp-parameter-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "disallowed-tools-kebab-alias-removes-the-tool": {
       "category": "permissions",
       "status": "pass"
@@ -520,6 +564,14 @@
     },
     "edit-after-file-changed-on-disk": {
       "category": "file-tools",
+      "status": "pass"
+    },
+    "edit-allow-glob-does-not-reach-a-nested-copy-of-the-path": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-deny-glob-reaches-a-nested-copy-of-the-path": {
+      "category": "permissions",
       "status": "pass"
     },
     "edit-deny-path-blocks-write-tool": {
@@ -576,6 +628,14 @@
     },
     "enable-tasks-zero-swaps-the-task-tools-for-todowrite": {
       "category": "tools",
+      "status": "pass"
+    },
+    "enable-tool-search-auto-threshold-loads-a-small-tool-set-upfront": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "enable-tool-search-auto-zero-threshold-defers-every-mcp-tool": {
+      "category": "mcp",
       "status": "pass"
     },
     "enabled-mcpjson-servers-approves-the-named-server": {
@@ -806,6 +866,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "json-error-result-carries-the-accounting-fields": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "json-num-turns-counts-rounds": {
       "category": "headless-output",
       "status": "pass"
@@ -815,6 +879,18 @@
       "status": "pass"
     },
     "json-result-envelope-fields": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-result-event-carries-a-uuid": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-result-model-usage-breakdown-reports-per-model-tokens": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-result-total-cost-is-estimated-from-the-usage": {
       "category": "headless-output",
       "status": "pass"
     },
@@ -942,6 +1018,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-headers-helper-runs-with-the-server-name-and-url-in-its-environment": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-http-server-that-never-connects-does-not-stop-the-run": {
       "category": "mcp",
       "status": "pass"
@@ -995,6 +1075,10 @@
       "status": "pass"
     },
     "mcp-root-level-anyof-schema-tool-stays-callable": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-rule-with-parentheses-is-skipped-in-a-settings-file": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1124,6 +1208,10 @@
     },
     "parallel-tool-results-one-message": {
       "category": "api-protocol",
+      "status": "pass"
+    },
+    "parameter-wildcard-deny-does-not-match-an-omitted-parameter": {
+      "category": "permissions",
       "status": "pass"
     },
     "partial-messages-needs-stream-json": {
@@ -1494,6 +1582,10 @@
       "category": "sandbox",
       "status": "pass"
     },
+    "sandbox-filesystem-disabled-lets-a-denied-read-through": {
+      "category": "sandbox",
+      "status": "pass"
+    },
     "server-error-500-retried": {
       "category": "api-protocol",
       "status": "pass"
@@ -1679,6 +1771,10 @@
       "status": "pass"
     },
     "subagent-model-env-sets-the-subagent-model": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "subagent-model-force-env-overrides-the-agent-files-model": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
