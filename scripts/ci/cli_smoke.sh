@@ -737,8 +737,12 @@ check "--log-level error silences plaintext warning" \
 # and leaving the user to grep source.
 check "invalid --sandbox prints valid set" \
   usage_err_has "Expected one of: read-only, workspace-write" "$BIN" --sandbox nope policy show
+# `default` leads the list because it is the built-in value
+# (config.default_approval_mode). This assertion was left pinned to the old
+# "tiered-auto, manual, strict" prefix when the default moved, so the gate had
+# been failing against a message that is now correct.
 check "invalid --approval-mode prints valid set" \
-  usage_err_has "Expected one of: tiered-auto, manual, strict" "$BIN" --approval-mode maybe policy show
+  usage_err_has "Expected one of: default, tiered-auto, manual, strict" "$BIN" --approval-mode maybe policy show
 check "invalid --provider prints valid set" \
   usage_err_has "Expected one of: openai, anthropic, gemini" "$BIN" --provider bogus policy show
 apiauthhome="$tmp/apiauthhome"
