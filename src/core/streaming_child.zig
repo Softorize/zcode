@@ -104,7 +104,29 @@ pub const Options = struct {
     /// running. The path is copied, so the caller keeps ownership of its own
     /// string either way.
     detached_cleanup_dir: ?[]const u8 = null,
+    /// Where to keep the output of a child that is MOVED to the background,
+    /// so there is something for the model to read afterwards.
+    ///
+    /// The reaper has to keep draining the pipes anyway (a chatty command
+    /// would otherwise wedge on a full one), and it used to read those bytes
+    /// into a scratch buffer and drop them -- so everything the command
+    /// printed after its timeout was destroyed by the very loop that read it,
+    /// and the result the model got had no file to offer. The path named here
+    /// is the moved-along command's equivalent of the `[background_output=]`
+    /// log a `run_in_background` command gets.
+    ///
+    /// Created (truncated) only if the child really is detached, and seeded
+    /// with what was captured before the timeout, so the file is the WHOLE
+    /// log rather than just its tail. The path is copied. A null keeps the
+    /// old behaviour: the post-timeout output is dropped.
+    detached_output_path: ?[]const u8 = null,
 };
+
+/// How much of a moved-to-background command's output `detached_output_path`
+/// keeps. Bounded because the reaper may run for as long as the command does
+/// and an unbounded log of a runaway `yes` would fill the disk; generous
+/// enough to hold any plausible build log.
+pub const detached_log_cap_bytes: usize = 4 * 1024 * 1024;
 
 pub const Result = struct {
     stdout: []u8,
@@ -122,6 +144,11 @@ pub const Result = struct {
     /// caller must NOT delete that directory, because the command still
     /// running inside it is using it.
     cleanup_dir_adopted: bool = false,
+    /// True when `Options.detached_output_path` exists and is being written
+    /// to. Only then may the caller point anybody at that path: a detach the
+    /// slot table refused, or a log that could not be created, leaves no file
+    /// there, and naming a path that is not on disk is worse than naming none.
+    detached_output_ready: bool = false,
 
     pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
         allocator.free(self.stdout);
@@ -335,6 +362,63 @@ const FinishReason = union(enum) {
 /// background commands down, which is what makes the hold recoverable.
 const orphan_probe_ceiling_ns: u64 = 10 * std.time.ns_per_min;
 
+/// The log a moved-to-background command's output keeps going into, open for
+/// as long as its reaper runs.
+///
+/// Every failure here is swallowed: the command is already running and its
+/// own work is not this file's business, so a full disk or a vanished
+/// directory loses the log and nothing else. `written` is what bounds it
+/// against `detached_log_cap_bytes`.
+const DetachedLog = struct {
+    file: std.Io.File,
+    written: usize = 0,
+    capped: bool = false,
+
+    /// Create (truncating) the log for a child that is being detached, and
+    /// seed it with the output captured before the timeout so the file holds
+    /// the whole run. Returns null when it cannot be created, which simply
+    /// means there is no log.
+    fn create(path: []const u8, head: []const []const u8) ?DetachedLog {
+        const file = createFile(path) orelse return null;
+        var log: DetachedLog = .{ .file = file };
+        for (head) |chunk| log.append(chunk);
+        return log;
+    }
+
+    /// The log's directory is made here, on the one path that needs it,
+    /// rather than by the caller before every command: only a command that
+    /// really is moved to the background gets a log, so pre-creating the
+    /// directory would leave an empty one in every workspace where any shell
+    /// command ever ran.
+    fn createFile(path: []const u8) ?std.Io.File {
+        const flags: std.Io.Dir.CreateFileOptions = .{
+            .truncate = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        };
+        if (std.Io.Dir.cwd().createFile(rt.io, path, flags)) |file| return file else |_| {}
+        const parent = std.fs.path.dirname(path) orelse return null;
+        std.Io.Dir.cwd().createDirPath(rt.io, parent) catch return null;
+        return std.Io.Dir.cwd().createFile(rt.io, path, flags) catch null;
+    }
+
+    fn append(self: *DetachedLog, bytes: []const u8) void {
+        if (bytes.len == 0 or self.capped) return;
+        if (self.written >= detached_log_cap_bytes) {
+            self.capped = true;
+            self.file.writeStreamingAll(rt.io, "\n[log truncated: the background command passed this log's size cap]\n") catch {};
+            return;
+        }
+        const room = detached_log_cap_bytes - self.written;
+        const slice = bytes[0..@min(bytes.len, room)];
+        self.file.writeStreamingAll(rt.io, slice) catch {};
+        self.written += slice.len;
+    }
+
+    fn close(self: *DetachedLog) void {
+        self.file.close(rt.io);
+    }
+};
+
 const ReapCtx = struct {
     allocator: std.mem.Allocator,
     child: std.process.Child,
@@ -344,6 +428,10 @@ const ReapCtx = struct {
     /// The scratch directory the detached child is still using, owned here
     /// (see `Options.detached_cleanup_dir`) and removed once it is gone.
     cleanup_dir: ?[]u8 = null,
+    /// The log everything this child prints from here on is appended to
+    /// (`Options.detached_output_path`), owned here and closed when the
+    /// child is gone. Null when the caller asked for no log.
+    log: ?DetachedLog = null,
 };
 
 fn reapDetached(ctx: *ReapCtx) void {
@@ -353,6 +441,7 @@ fn reapDetached(ctx: *ReapCtx) void {
         const allocator = ctx.allocator;
         const pgid = ctx.pgid;
         reportDetachedFinish(pgid, finish, read_failure);
+        if (ctx.log) |*log| log.close();
         if (ctx.cleanup_dir) |dir| {
             std.Io.Dir.cwd().deleteTree(rt.io, dir) catch {};
             allocator.free(dir);
@@ -386,9 +475,13 @@ fn reapDetached(ctx: *ReapCtx) void {
         }
         const ready = std.posix.poll(fds[0..count], 50) catch 0;
         if (ready == 0) continue;
+        // The drained bytes go to the log when there is one. Reading them and
+        // dropping them was what made a moved-to-background command's output
+        // unrecoverable: this loop is the only reader the pipes have left.
         if (out_slot) |slot| if (fds[slot].revents != 0) {
             switch (readStep(ctx.child.stdout.?, &scratch)) {
-                .data, .idle => {},
+                .data => |n| if (ctx.log) |*log| log.append(scratch[0..n]),
+                .idle => {},
                 .ended => out_open = false,
                 .failed => |name| {
                     out_open = false;
@@ -398,7 +491,8 @@ fn reapDetached(ctx: *ReapCtx) void {
         };
         if (err_slot) |slot| if (fds[slot].revents != 0) {
             switch (readStep(ctx.child.stderr.?, &scratch)) {
-                .data, .idle => {},
+                .data => |n| if (ctx.log) |*log| log.append(scratch[0..n]),
+                .idle => {},
                 .ended => err_open = false,
                 .failed => |name| {
                     err_open = false;
@@ -688,12 +782,20 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
                 allocator.dupe(u8, dir) catch null
             else
                 null;
+            // Seeded with what the command printed BEFORE the deadline, so
+            // the log the model is pointed at is the whole run and not just
+            // the part that happened to arrive after it.
+            const log: ?DetachedLog = if (opts.detached_output_path) |path|
+                DetachedLog.create(path, &.{ out_capture.buf.items, err_capture.buf.items })
+            else
+                null;
             const ctx = try allocator.create(ReapCtx);
             ctx.* = .{
                 .allocator = allocator,
                 .child = child,
                 .pgid = pid,
                 .cleanup_dir = adopted_dir,
+                .log = log,
             };
             _ = detached_live.fetchAdd(1, .release);
             if (std.Thread.spawn(.{}, reapDetached, .{ctx})) |thread| {
@@ -709,6 +811,7 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
                     .stderr_truncated = err_capture.truncated,
                     .detached = true,
                     .cleanup_dir_adopted = adopted_dir != null,
+                    .detached_output_ready = log != null,
                 };
             } else |err| {
                 // No thread to hand it to: undo the bookkeeping and fall
@@ -717,6 +820,7 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
                 _ = detached_live.fetchSub(1, .release);
                 releaseDetachedSlot(pid);
                 if (adopted_dir) |dir| allocator.free(dir);
+                if (ctx.log) |*open_log| open_log.close();
                 allocator.destroy(ctx);
                 reportDetachRefused(pid, @errorName(err));
             }

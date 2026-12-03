@@ -7545,7 +7545,7 @@ pub const AgentRuntime = struct {
         const line = self.buildBackgroundSummaryLine(rounds) catch return;
         defer self.allocator.free(line);
         const task_mod = @import("tools/task.zig");
-        if (task_mod.taskUpdate(self.allocator, task_cwd, task_id, null, line, null, null, null)) |updated| {
+        if (task_mod.taskUpdateInternal(self.allocator, task_cwd, task_id, null, line, null, null, null)) |updated| {
             self.allocator.free(updated);
         } else |_| {}
 
@@ -9374,7 +9374,7 @@ pub const AgentRuntime = struct {
         errdefer self.allocator.free(task_id_owned);
         const task_id_for_return = try self.allocator.dupe(u8, task_id_slice);
         defer self.allocator.free(task_id_for_return);
-        if (task_mod.taskUpdate(self.allocator, self.cwd, task_id_owned, null, null, "running", "background agent started", null)) |updated| {
+        if (task_mod.taskUpdateInternal(self.allocator, self.cwd, task_id_owned, null, null, "running", "background agent started", null)) |updated| {
             self.allocator.free(updated);
         } else |_| {}
 
@@ -9631,9 +9631,17 @@ pub const AgentRuntime = struct {
         return null;
     }
 
+    /// Record a finished background agent's own outcome on its task.
+    ///
+    /// `taskUpdateInternal`, not `taskUpdate`: this is zcode's bookkeeping, not
+    /// a model-driven `TaskUpdate` call, and the function is `void` with no
+    /// caller that could retry. A `TaskCompleted` hook that vetoed the
+    /// transition here would leave an agent that really did finish recorded as
+    /// `running` with nothing left to resolve it -- see
+    /// `task.TaskCompletedGate.internal`.
     fn finishBackgroundAgentTask(allocator: std.mem.Allocator, cwd: []const u8, task_id: []const u8, status: []const u8, output: []const u8) void {
         const task_mod = @import("tools/task.zig");
-        const updated = task_mod.taskUpdate(allocator, cwd, task_id, null, null, status, output, null) catch return;
+        const updated = task_mod.taskUpdateInternal(allocator, cwd, task_id, null, null, status, output, null) catch return;
         allocator.free(updated);
     }
 

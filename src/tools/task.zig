@@ -428,6 +428,57 @@ pub fn listTaskSnapshots(allocator: std.mem.Allocator, cwd: []const u8, status_f
     return out.toOwnedSlice();
 }
 
+/// Which entry point reached `taskUpdateGated`, and therefore how a
+/// `TaskCompleted` hook's verdict applies to the transition it is about to
+/// make.
+///
+/// The documented veto -- "Exit code 2: the task is not marked as completed
+/// and the stderr message is fed back to the model as feedback" -- presumes a
+/// model that is being fed back to and a caller that can address the reason
+/// and try again. That is true of the two tool calls and false of the internal
+/// path, and the documented `continue: false` opt-out is narrower still
+/// ("on a `TaskUpdate` call"), so neither answer can be hard-coded into the
+/// hook helper.
+pub const TaskCompletedGate = enum {
+    /// A `TaskUpdate` tool call. The hook may veto the transition, and this is
+    /// the one call the docs name as ignoring `continue: false`.
+    task_update_tool,
+    /// A `TaskOutput` tool call carrying an `output` argument, which records a
+    /// result and resolves the task. Just as model-driven, so the hook may
+    /// veto it too -- but it is not a `TaskUpdate` call, so `continue: false`
+    /// is honoured here like it is for every other event.
+    task_output_tool,
+    /// An internal transition: a finished background agent recording its own
+    /// completion (`agent_runtime.finishBackgroundAgentTask`). The hook still
+    /// fires -- TaskCompleted is documented to fire on the transition into a
+    /// resolved status, and this IS that transition -- but it cannot veto it.
+    ///
+    /// There is no model to feed the reason back to and no caller that will
+    /// retry: `finishBackgroundAgentTask` is `void`, so a veto would be
+    /// discarded and the record left at the `running` it was set to when the
+    /// agent spawned. Nothing resolves it afterwards either, because
+    /// `refreshTaskRuntimeState` only rescues a `running` record that has a
+    /// `run_pid`, which an in-process background agent never sets -- so an
+    /// agent that really did finish would read as unresolved forever. A
+    /// blocking verdict is logged with its reason and the transition is forced
+    /// through.
+    internal,
+
+    /// May a blocking hook actually stop the transition on this path?
+    fn mayVeto(self: TaskCompletedGate) bool {
+        return self != .internal;
+    }
+
+    /// Is this the `TaskUpdate` call on which the docs say `continue: false`
+    /// is ignored?
+    fn ignoresContinueFalse(self: TaskCompletedGate) bool {
+        return self == .task_update_tool;
+    }
+};
+
+/// The `TaskUpdate` tool's entry point: a model-driven update, where a
+/// blocking `TaskCompleted` hook keeps the task open and its reason comes back
+/// as the tool result.
 pub fn taskUpdate(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -438,6 +489,36 @@ pub fn taskUpdate(
     output: ?[]const u8,
     owner: ?[]const u8,
 ) ![]u8 {
+    return taskUpdateGated(allocator, cwd, id, title, summary, status, output, owner, .task_update_tool);
+}
+
+/// The entry point for zcode's own bookkeeping -- a background agent recording
+/// its progress and then its own finish. Same update, but a `TaskCompleted`
+/// hook cannot veto the transition: see `TaskCompletedGate.internal`.
+pub fn taskUpdateInternal(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    id: []const u8,
+    title: ?[]const u8,
+    summary: ?[]const u8,
+    status: ?[]const u8,
+    output: ?[]const u8,
+    owner: ?[]const u8,
+) ![]u8 {
+    return taskUpdateGated(allocator, cwd, id, title, summary, status, output, owner, .internal);
+}
+
+fn taskUpdateGated(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    id: []const u8,
+    title: ?[]const u8,
+    summary: ?[]const u8,
+    status: ?[]const u8,
+    output: ?[]const u8,
+    owner: ?[]const u8,
+    gate: TaskCompletedGate,
+) ![]u8 {
     const task_path = try taskPathAlloc(allocator, cwd, id);
     defer allocator.free(task_path);
     var rec = readTaskRecord(allocator, task_path) catch return allocator.dupe(u8, "task not found");
@@ -447,6 +528,11 @@ pub fn taskUpdate(
     // resolved status, not on every subsequent update of an already-done
     // task (mirrors TaskCreated firing exactly once, at creation).
     const was_resolved = isResolvedStatus(rec.status);
+    // The status to go back to if a hook vetoes the transition. Duped because
+    // `replaceOwned` frees the old string out from under us.
+    const prior_status = try allocator.dupe(u8, rec.status);
+    defer allocator.free(prior_status);
+    const prior_progress = rec.progress;
 
     if (title) |v| try helpers.replaceOwned(allocator, &rec.title, v);
     if (summary) |v| try helpers.replaceOwned(allocator, &rec.summary, v);
@@ -458,14 +544,70 @@ pub fn taskUpdate(
     if (owner) |v| try helpers.replaceOwned(allocator, &rec.owner, v);
     rec.updated_ts = clock.nowSeconds();
 
+    // The TaskCompleted gate runs on the transition and BEFORE the resolved
+    // status is written, because the documented effect of a block is that
+    // "the task is not marked as completed" -- a statement about the record,
+    // not about the sentence the model reads afterwards. Running it after
+    // `writeTaskRecord`/`appendTaskNotification` (which is what this did)
+    // persisted and announced `status=completed` first and then threw the
+    // veto away, so a hook that said "the test suite has to pass first" was
+    // fired, logged, and ignored.
+    //
+    // A block reverts the status and the `done` progress bump ONLY: the task
+    // stays open, while any other field the same call edited (summary, output,
+    // owner) is a legitimate update that the veto says nothing about.
+    //
+    // Whether a block CAN revert anything is the caller's entry point to say,
+    // not this gate's -- see `TaskCompletedGate`. On the internal path the
+    // hook fires, cannot veto, and a blocking verdict is logged rather than
+    // dropped, because the alternative is a finished background agent recorded
+    // as unresolved with nothing left to resolve it.
+    var block_reason: ?[]u8 = null;
+    defer if (block_reason) |r| allocator.free(r);
+    if (!was_resolved and isResolvedStatus(rec.status)) {
+        var hook_res = hooks.runTaskCompletedHook(
+            allocator,
+            cwd,
+            rec.id,
+            rec.title,
+            gate.ignoresContinueFalse(),
+        ) catch hooks.TaskCompletedResult.none;
+        defer hook_res.deinit(allocator);
+        if (hook_res.blocked) {
+            const reason_text = if (hook_res.message.len > 0)
+                hook_res.message
+            else
+                "a TaskCompleted hook blocked the transition and gave no reason";
+            if (gate.mayVeto()) {
+                block_reason = try allocator.dupe(u8, reason_text);
+                try helpers.replaceOwned(allocator, &rec.status, prior_status);
+                rec.progress = prior_progress;
+            } else {
+                std.log.warn(
+                    "task {s}: a TaskCompleted hook tried to block the transition to \"{s}\" on an internal completion, which cannot be vetoed; completing anyway. reason={s}",
+                    .{ rec.id, rec.status, reason_text },
+                );
+            }
+        }
+    }
+
     try writeTaskRecord(allocator, task_path, &rec);
     try appendTaskNotification(allocator, cwd, rec.id, "updated", rec.status, rec.title);
 
-    if (!was_resolved and isResolvedStatus(rec.status)) {
-        hooks.runTaskCompletedHook(allocator, cwd, rec.id, rec.title);
-    }
+    const formatted = try formatTaskRecord(allocator, &rec);
+    const reason = block_reason orelse return formatted;
 
-    return formatTaskRecord(allocator, &rec);
+    // Documented shape of the answer: "Claude receives the reason as the tool
+    // result and the turn continues, regardless of `continueOnBlock`". So this
+    // is an ORDINARY result, not the tool's error (which is what the sibling
+    // TaskCreated gate returns) and not a failure that ends the run -- the
+    // model is told the task is still open and why, and carries on.
+    defer allocator.free(formatted);
+    return std.fmt.allocPrint(
+        allocator,
+        "task NOT marked completed: a TaskCompleted hook blocked the transition to \"{s}\"\nreason={s}\nThe task is still open at status={s}. Address the reason, then mark it completed again.\n{s}",
+        .{ status orelse rec.status, reason, rec.status, formatted },
+    );
 }
 
 pub fn taskStop(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) ![]u8 {
@@ -617,7 +759,10 @@ pub fn taskOutput(
     filter: ?[]const u8,
     full: bool,
 ) ![]u8 {
-    if (new_output) |out| return taskUpdate(allocator, cwd, id, null, null, "done", out, null);
+    // Writing an `output` records the result and resolves the task, so it goes
+    // through the same TaskCompleted gate -- but as a `TaskOutput` call, which
+    // is not the `TaskUpdate` call the docs exempt from `continue: false`.
+    if (new_output) |out| return taskUpdateGated(allocator, cwd, id, null, null, "done", out, null, .task_output_tool);
     const task_path = try taskPathAlloc(allocator, cwd, id);
     defer allocator.free(task_path);
     var rec = readTaskRecord(allocator, task_path) catch return allocator.dupe(u8, "task not found");

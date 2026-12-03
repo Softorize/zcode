@@ -176,6 +176,39 @@ fn timeoutActionFor(command: []const u8) streaming_child.TimeoutAction {
     return .detach;
 }
 
+/// Where the log of a command that MIGHT be moved to the background goes.
+///
+/// A `run_in_background` command comes back with `[background_output=<path>]`
+/// and the Bash description tells the model to `Read` that path. The other way
+/// a command gets backgrounded -- outrunning its timeout -- had no path to
+/// name, because its post-timeout output was read by the reaper and dropped,
+/// so the result could only say "its effects will land on their own; do not
+/// re-run it" and a model that wanted the output had to go looking for a tool
+/// that could produce it. This is that file, so both ways of backgrounding
+/// answer the same question the same way.
+///
+/// It lives beside the background-task logs (`state/task-runs/`) rather than
+/// in the sandbox scratch dir, which is deleted when the command finishes --
+/// exactly when the output becomes complete. The name is unique per call: a
+/// counter, because two commands can reach their deadline in the same second.
+///
+/// Naming the path creates nothing. The file and its directory are made by
+/// `streaming_child` only if a command really is moved along, so a command
+/// that finishes inside its timeout leaves no trace, and a cwd that cannot be
+/// written to loses the log rather than failing the command.
+var moved_log_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+fn movedToBackgroundLogPath(allocator: std.mem.Allocator, cwd: []const u8) ?[]u8 {
+    const dir = tool_helpers.workspacePathAlloc(allocator, cwd, tool_helpers.TASK_RUNS_SUBPATH) catch return null;
+    defer allocator.free(dir);
+    const seq = moved_log_seq.fetchAdd(1, .monotonic);
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}/moved-{d}-{d}.log",
+        .{ dir, clock.nowSeconds(), seq },
+    ) catch null;
+}
+
 /// bash-shell-10: the model-visible output cap, read from
 /// `BASH_MAX_OUTPUT_LENGTH`. Ports the reference's
 /// `getMaxOutputLength` (src/utils/shell/outputLimits.ts:3-14):
@@ -671,6 +704,15 @@ pub fn runWithSnapshotAndEnv(
         // over instead.
         .detached_cleanup_dir = plan.temp_dir,
     };
+    // Only a command that CAN be moved along gets a log path; the file itself
+    // is created only if one actually is (see `Result.detached_output_ready`),
+    // so a command that finishes inside its timeout leaves nothing behind.
+    const moved_log: ?[]u8 = if (timeout_action == .detach)
+        movedToBackgroundLogPath(allocator, cwd)
+    else
+        null;
+    defer if (moved_log) |p| allocator.free(p);
+    run_opts.detached_output_path = moved_log;
     if (plan.env_map) |*env_map| run_opts.environ_map = env_map;
 
     var stdout: std.ArrayList(u8) = .empty;
@@ -681,6 +723,7 @@ pub fn runWithSnapshotAndEnv(
     var timed_out = false;
     var cancelled = false;
     var moved_to_background = false;
+    var moved_log_ready = false;
     var term: std.process.Child.Term = .{ .signal = std.posix.SIG.TERM };
     {
         var result = try streaming_child.run(allocator, run_opts);
@@ -689,6 +732,7 @@ pub fn runWithSnapshotAndEnv(
         try stderr.appendSlice(allocator, result.stderr);
         term = result.term;
         moved_to_background = result.detached;
+        moved_log_ready = result.detached_output_ready;
         if (result.cleanup_dir_adopted) plan.disownTempDir();
         switch (result.outcome) {
             .exited => {},
@@ -789,6 +833,23 @@ pub fn runWithSnapshotAndEnv(
                     "It is still running and this session stays open for it until it exits. " ++
                     "Its effects will land on their own; do not re-run it.\n",
             );
+            // And where the REST of its output goes. Without this line the
+            // envelope told the model its command was still running and gave
+            // it nowhere to look, so "I need that output" became a hunt for a
+            // tool that could produce it. Same `[background_output=]` key a
+            // `run_in_background` command answers with, so the Bash
+            // description's one instruction -- Read the path -- covers both
+            // ways a command ends up in the background.
+            if (moved_log_ready) {
+                if (moved_log) |path| {
+                    try out.writer().print(
+                        "[background_output={s}]\n" ++
+                            "Everything it printed, before and after the move, is being captured to that file. " ++
+                            "`Read` it when you want the output; no other tool is needed.\n",
+                        .{path},
+                    );
+                }
+            }
         }
         try appendShellResultContract(&out, .{
             .sandbox_profile = sandbox_profile,
@@ -3329,6 +3390,49 @@ test "a command moved to the background says so in its result" {
     try testing.expect(std.mem.indexOf(u8, result, "\"termination\":\"moved_to_background\"") != null);
     // Whatever it printed before being moved along still reaches the model.
     try testing.expect(std.mem.indexOf(u8, result, "working") != null);
+}
+
+test "a command moved to the background hands back a log holding both halves of its output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The envelope used to name no log at all for this half of backgrounding,
+    // while the Bash description told the model to `Read` the path -- and the
+    // reaper read the post-timeout output and dropped it, so there was nothing
+    // a path could have pointed at.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try run(
+        testing.allocator,
+        cwd,
+        "sh -c 'echo BEFORE-MOVE; sleep 1.2; echo AFTER-MOVE'",
+        1,
+        "danger-full-access",
+    );
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "[moved_to_background=true]") != null);
+    const key = "[background_output=";
+    const key_at = std.mem.indexOf(u8, result, key) orelse return error.NoBackgroundOutputPath;
+    const path_start = key_at + key.len;
+    const path_end = std.mem.indexOfScalarPos(u8, result, path_start, ']') orelse
+        return error.MalformedBackgroundOutputLine;
+    const log_path = result[path_start..path_end];
+
+    // The file exists the moment the result is handed over, seeded with what
+    // was captured before the deadline.
+    const seeded = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(seeded);
+    try testing.expect(std.mem.indexOf(u8, seeded, "BEFORE-MOVE") != null);
+
+    // And the reaper keeps appending, so the line the command printed AFTER
+    // it was moved along lands there too.
+    _ = streaming_child.awaitDetached(10 * std.time.ns_per_s);
+    const complete = try std.Io.Dir.cwd().readFileAlloc(rt.io, log_path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(complete);
+    try testing.expect(std.mem.indexOf(u8, complete, "BEFORE-MOVE") != null);
+    try testing.expect(std.mem.indexOf(u8, complete, "AFTER-MOVE") != null);
 }
 
 test "shell run truncates long stdout with a lines-truncated note" {
