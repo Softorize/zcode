@@ -886,6 +886,22 @@ pub const max_piped_stdin_bytes = 4 * 1024 * 1024;
 ///
 /// "Was anything actually piped?" is answered by the caller, after the read:
 /// an empty pipe leaves the prompt alone.
+///
+/// `opts.prompt` being set is deliberately NOT a fourth condition, however
+/// tempting it looks when the complaint is "this run waited on stdin it did
+/// not need". The one documented headless stdin example is
+/// `cat build-error.txt | claude -p 'explain this build error'`, which has
+/// both a prompt positional and piped input, and so does every pipeline worth
+/// piping into: `npm test 2>&1 | zcode -p 'fix these'`,
+/// `gh pr diff | zcode -p '...'`. Gating on the prompt drops the piped half
+/// of all of them and answers confidently about input it never saw. The fix
+/// for a wait that is too long is a shorter BUDGET, never a skipped read.
+///
+/// `opts.prompt` DOES pick which budget, though -- see `stdinRole` and
+/// `StdinWaitPlan.defaultFor`. A run that already has a prompt can carry on
+/// without stdin, so its first-byte wait may be bounded tightly; a run whose
+/// only prompt could come from stdin cannot, so bounding that one tightly
+/// just converts a wait into `exit 2`.
 fn wantsPipedStdin(opts: *const CliOptions, stdin_is_tty: bool) bool {
     if (!(opts.print or opts.headless or opts.command == .run or opts.command == .exec)) return false;
     if (stdin_is_tty) return false;
@@ -905,27 +921,93 @@ fn wantsPipedStdin(opts: *const CliOptions, stdin_is_tty: bool) bool {
 /// read in full.
 pub const stdin_quiet_wait_ms: i32 = 2000;
 
-/// Env knob for `stdinWaitBudget`.
+/// Env knob for `stdinWaitPlan`. Sets BOTH halves of the plan, for either
+/// role: a user who says how long to wait on stdin means the whole wait, not
+/// one phase of it.
 pub const stdin_wait_env = "ZCODE_STDIN_WAIT_MS";
 
-/// How long stdin may stay silent before the read gives up, in ms.
+/// What piped stdin is FOR on this run, which is what decides how long the
+/// wait for its first byte may last. See `StdinWaitPlan.defaultFor`.
 ///
-/// Ten minutes, which is the point: the bound exists to stop an inherited idle
-/// pipe wedging the run FOREVER, not to put a deadline on the producer. A
-/// quarter second (the bound this replaces) silently dropped the input of
-/// every pipeline with a network round trip or a slow start -- `gh pr diff |
-/// zcode -p ...`, `ssh host 'cat log' | zcode -p ...` -- and of every producer
-/// whose stdout is block-buffered until it exits, which includes the two cases
-/// most worth piping in: `npm test 2>&1 | zcode -p 'fix these'` and this
-/// project's own `zig build test 2>&1 | zcode -p 'fix'` at ~65s. Losing a
-/// build log to a timer the user cannot see is worse than waiting: the run
-/// then answers confidently about input it never received.
+/// The distinction is not a nicety: these two shapes have different answers
+/// to "what happens if nothing ever arrives?", so no single first-byte bound
+/// can be right for both.
+pub const StdinRole = enum {
+    /// A prompt was already parsed from argv, so stdin is EXTRA context:
+    /// `cat build-error.txt | zcode -p 'explain this build error'`. If nothing
+    /// is piped the run still has something to do, so the wait can be bounded
+    /// tightly and the run proceeds (loudly) without it.
+    extra_context,
+    /// No prompt anywhere but stdin, so stdin IS the prompt:
+    /// `zig build test 2>&1 | zcode --print`. Giving up here does not let the
+    /// run proceed -- `main.zig`'s `opts.prompt orelse` prints "--print
+    /// without a prompt requires --input-format stream-json" and exits 2 --
+    /// so a short bound buys nothing and costs the whole invocation.
+    sole_prompt,
+};
+
+/// How long stdin may stay silent BEFORE ITS FIRST BYTE, in ms, when the run
+/// ALREADY HAS a prompt (`StdinRole.extra_context`).
+///
+/// This is the only phase that cannot tell the two shapes apart: a pipe with
+/// no bytes in it is byte-identical whether a producer is still starting up
+/// or whether nobody will ever write. An inherited open stdin is the normal
+/// shape for a child of a CI runner, a process supervisor or another agent,
+/// and that child is usually invoked WITH its prompt in argv, so the wait is
+/// spent on input the run does not need. Ten minutes (the bound this
+/// replaces) therefore wedged `zcode --print ... -- "say hi"` for ten minutes
+/// under a wrapper that left an idle pipe behind -- no requests sent, no
+/// output, after a diagnostic that promised a bounded wait.
+///
+/// A minute, not five seconds, because the producer this phase must not drop
+/// is the block-buffered one whose first byte arrives only at exit: `npm test
+/// 2>&1 | zcode -p 'fix these'` and `gh pr diff | zcode -p '...'` both clear
+/// a minute on any ordinary repo, where five seconds dropped them and left
+/// the model answering confidently about a log it never saw. A minute is also
+/// a scale a user will actually wait out, which ten minutes is not.
+///
+/// What a minute still gives up is the producer slower than itself -- this
+/// project's own ~65s `zig build test 2>&1 | zcode -p 'fix'` is just past it.
+/// That loss is loud, in the `nothing was piped within {d}ms` line naming
+/// `ZCODE_STDIN_WAIT_MS`, and only ever happens to a run that has a prompt to
+/// fall back on; the `sole_prompt` shape does not pay it at all.
+pub const stdin_first_byte_wait_default_ms: i64 = 60 * 1000;
+
+/// How long stdin may stay silent before its first byte, in ms, when stdin is
+/// the run's ONLY possible prompt (`StdinRole.sole_prompt`).
+///
+/// Ten minutes, the same as the mid-stream budget and deliberately NOT the
+/// `extra_context` minute. There is nothing here for a short bound to buy: a
+/// run with no prompt cannot proceed on the prompt "as given", because there
+/// is none, so giving up early does not unwedge the run -- it turns a wait
+/// into `exit 2` and throws away the invocation. An idle pipe in this shape
+/// is a user error (they meant to pipe something and did not), not the
+/// supervisor-inherited descriptor the `extra_context` bound exists for, and
+/// the bound that remains still stops it blocking FOREVER.
+///
+/// Ten minutes clears the producers the shape is used with: `zig build test
+/// 2>&1 | zcode --print` at ~65s, a `-Doptimize=ReleaseSafe` build at ~4m45s.
+/// Anything slower wants `ZCODE_STDIN_WAIT_MS` (or `=-1`).
+pub const stdin_sole_prompt_wait_default_ms: i64 = 10 * 60 * 1000;
+
+/// How long stdin may stay silent AFTER IT HAS ALREADY DELIVERED BYTES, in ms.
+///
+/// Ten minutes for either role, and the asymmetry with
+/// `stdin_first_byte_wait_default_ms` is the point: once a byte has arrived
+/// the ambiguity is gone. A producer demonstrably exists and is feeding this
+/// run, so a pause is a pause and not an idle descriptor nobody will ever
+/// write to. Cutting it short is the worse half of the same bug, because what
+/// it produces is not a wedge but a PREFIX: a build between targets, a test
+/// suite between files, a paginated API walk, `kubectl logs` between events
+/// all pause mid-stream, and the truncated head of the log then goes into the
+/// prompt as though it were the whole thing. Only the person who piped it in
+/// could ever tell.
 ///
 /// Ten minutes clears a `-Doptimize=ReleaseSafe` build (~4m45s here) with room
 /// to spare, and anything slower than that wants the knob.
-pub const stdin_wait_default_ms: i64 = 10 * 60 * 1000;
+pub const stdin_idle_wait_default_ms: i64 = 10 * 60 * 1000;
 
-/// How long a wait on stdin may last. See `stdin_wait_default_ms`.
+/// How long a wait on stdin may last. See `StdinWaitPlan.defaultFor`.
 pub const StdinWait = union(enum) {
     /// Block until a writer writes or closes. `ZCODE_STDIN_WAIT_MS=-1`, for a
     /// `tail -f`-shaped producer and for the pre-bound behaviour.
@@ -945,21 +1027,67 @@ pub const StdinWait = union(enum) {
     }
 };
 
-/// The run's stdin wait budget: `ZCODE_STDIN_WAIT_MS` if it parses, else the
-/// default. A negative value (`-1`) means "wait forever"; an unparseable or
-/// empty value is ignored rather than treated as 0, so a typo cannot silently
-/// cost a user their piped input.
-pub fn stdinWaitBudget() StdinWait {
-    return parseStdinWait(env.getenv(stdin_wait_env));
+/// The two waits a single drain of stdin can spend, which are not the same
+/// question: "is anything coming at all?" (`first_byte`, whose default
+/// depends on `StdinRole`) and "is the producer that IS feeding us done?"
+/// (`idle`, `stdin_idle_wait_default_ms`).
+pub const StdinWaitPlan = struct {
+    /// Budget for the wait that precedes the first byte.
+    first_byte: StdinWait,
+    /// Budget for every wait after the first byte has arrived.
+    idle: StdinWait,
+
+    /// The default plan for a run of this shape. Only the first-byte leg
+    /// varies: see `StdinRole`, `stdin_first_byte_wait_default_ms` and
+    /// `stdin_sole_prompt_wait_default_ms` for why a single number cannot
+    /// serve both, and `stdin_idle_wait_default_ms` for why the mid-stream
+    /// leg never shortens.
+    pub fn defaultFor(role: StdinRole) StdinWaitPlan {
+        return .{
+            .first_byte = .{ .ms = switch (role) {
+                .extra_context => stdin_first_byte_wait_default_ms,
+                .sole_prompt => stdin_sole_prompt_wait_default_ms,
+            } },
+            .idle = .{ .ms = stdin_idle_wait_default_ms },
+        };
+    }
+
+    /// One budget for both phases -- what `ZCODE_STDIN_WAIT_MS` means, and
+    /// the only shape the tests of `drainPipedStdin` need. `=0` ("do not wait
+    /// at all") and `=-1` ("wait forever") have to reach BOTH phases or the
+    /// knob would not mean what it says.
+    pub fn uniform(budget: StdinWait) StdinWaitPlan {
+        return .{ .first_byte = budget, .idle = budget };
+    }
+};
+
+/// What stdin is for on this run: extra context when argv already carries a
+/// prompt, the prompt itself when it does not. Pure, so the choice of budget
+/// is testable without a pipe.
+///
+/// The predicate matches `main.zig`'s `opts.prompt orelse { ...exit(2) }`
+/// exactly -- it has to, because that `orelse` is the whole reason the
+/// `sole_prompt` wait may not be clipped.
+pub fn stdinRole(opts: *const CliOptions) StdinRole {
+    return if (opts.prompt == null) .sole_prompt else .extra_context;
 }
 
-/// `stdinWaitBudget` without the environment, so the parse is testable.
-pub fn parseStdinWait(raw: ?[]const u8) StdinWait {
-    const text = std.mem.trim(u8, raw orelse return .{ .ms = stdin_wait_default_ms }, " \t\r\n");
-    if (text.len == 0) return .{ .ms = stdin_wait_default_ms };
-    const n = std.fmt.parseInt(i64, text, 10) catch return .{ .ms = stdin_wait_default_ms };
-    if (n < 0) return .forever;
-    return .{ .ms = n };
+/// The run's stdin wait plan: `ZCODE_STDIN_WAIT_MS` for both phases if it
+/// parses, else the default for `role`. A negative value (`-1`) means "wait
+/// forever"; an unparseable or empty value is ignored rather than treated as
+/// 0, so a typo cannot silently cost a user their piped input.
+pub fn stdinWaitPlan(role: StdinRole) StdinWaitPlan {
+    return parseStdinWaitPlan(env.getenv(stdin_wait_env), role);
+}
+
+/// `stdinWaitPlan` without the environment, so the parse is testable.
+pub fn parseStdinWaitPlan(raw: ?[]const u8, role: StdinRole) StdinWaitPlan {
+    const fallback = StdinWaitPlan.defaultFor(role);
+    const text = std.mem.trim(u8, raw orelse return fallback, " \t\r\n");
+    if (text.len == 0) return fallback;
+    const n = std.fmt.parseInt(i64, text, 10) catch return fallback;
+    if (n < 0) return .uniform(.forever);
+    return .uniform(.{ .ms = n });
 }
 
 /// Is there anything to read from `file`, or will a read return EOF at once?
@@ -1101,7 +1229,12 @@ pub fn mergePipedStdinIntoPrompt(allocator: std.mem.Allocator, opts: *CliOptions
     const stdin_is_tty = std.c.isatty(stdin.handle) != 0;
     if (!wantsPipedStdin(opts, stdin_is_tty)) return null;
 
-    var drained = try drainPipedStdin(allocator, stdin, stdinWaitBudget(), true);
+    // The budget is chosen per shape, not globally: a run that already has a
+    // prompt may abandon an idle pipe after a minute and carry on, while a run
+    // whose only prompt is stdin has nothing to carry on WITH, so clipping its
+    // wait would only trade a wait for `exit 2`. See `stdinRole`.
+    const role = stdinRole(opts);
+    var drained = try drainPipedStdin(allocator, stdin, stdinWaitPlan(role), role);
     defer drained.deinit(allocator);
     if (std.mem.trim(u8, drained.bytes, " \t\r\n").len == 0) return null;
 
@@ -1141,7 +1274,7 @@ pub const PipedStdin = struct {
     }
 };
 
-/// Drain piped stdin (or any readable file) under a wait budget.
+/// Drain piped stdin (or any readable file) under a two-phase wait plan.
 ///
 /// Split out of `mergePipedStdinIntoPrompt` so the two ways this can lose
 /// input -- "nothing was piped" and "the producer stopped mid-stream" -- are
@@ -1150,12 +1283,17 @@ pub const PipedStdin = struct {
 /// `announce` lets the function speak on stderr: one line when a wait for the
 /// first byte outlasts `stdin_quiet_wait_ms` (so a slow pipeline does not look
 /// like a hung model call), one when the budget runs out, and one when the
-/// byte cap truncates. Tests pass false and read `end` instead.
+/// byte cap truncates. Tests pass null and read `end` instead.
+///
+/// It carries the `StdinRole` rather than a bare bool because the CONSEQUENCE
+/// of an empty pipe differs by shape, and a diagnostic that names the wrong
+/// one is worse than none: "continuing with the prompt as given" is a lie to
+/// a run that has no prompt to continue with and is about to exit 2.
 pub fn drainPipedStdin(
     allocator: std.mem.Allocator,
     file: std.Io.File,
-    budget: StdinWait,
-    announce: bool,
+    plan: StdinWaitPlan,
+    announce: ?StdinRole,
 ) !PipedStdin {
     const stderr = std_io.stderrWriter();
 
@@ -1164,14 +1302,22 @@ pub fn drainPipedStdin(
     // to, which is the normal shape of stdin for a child of a CI runner, a
     // supervisor or another agent -- and it blocks BEFORE the first model
     // request, so the run produces nothing at all.
-    if (awaitStdinReadable(file, budget, announce) == .gave_up) {
+    if (awaitStdinReadable(file, plan.first_byte, announce != null) == .gave_up) {
         // The old failure had no diagnostic either, which is what made it look
         // like a hung model call. Say what was skipped and why, on stderr so
         // `--output-format json` / `stream-json` stdout stays machine-readable.
-        if (announce) stderr.print(
-            "zcode: stdin is open but nothing was piped within {d}ms; continuing with the prompt as given. Raise {s} (or set it to -1) if the producer needs longer.\n",
-            .{ budget.asMillis(), stdin_wait_env },
-        ) catch {};
+        if (announce) |role| switch (role) {
+            .extra_context => stderr.print(
+                "zcode: stdin is open but nothing was piped within {d}ms; continuing with the prompt as given. Raise {s} (or set it to -1) if the producer needs longer.\n",
+                .{ plan.first_byte.asMillis(), stdin_wait_env },
+            ) catch {},
+            // No prompt to fall back on: the next thing this run does is exit
+            // 2, so the line has to say that rather than promise a turn.
+            .sole_prompt => stderr.print(
+                "zcode: stdin is open but nothing was piped within {d}ms, and no prompt was given, so there is nothing to run. Pipe something in, pass a prompt, or raise {s} (or set it to -1) if the producer needs longer.\n",
+                .{ plan.first_byte.asMillis(), stdin_wait_env },
+            ) catch {},
+        };
         return .{ .bytes = try allocator.alloc(u8, 0), .end = .nothing_piped };
     }
 
@@ -1185,14 +1331,16 @@ pub fn drainPipedStdin(
         // prefix and then keeps its end open forever would otherwise wedge the
         // run exactly as before, just later.
         //
-        // The budget is the SAME one the first byte got, and deliberately so.
-        // A short mid-stream bound is the worse half of the same mistake: a
-        // producer that pauses between writes -- a build between targets, a
-        // test suite between files, a paginated API walk, `kubectl logs`
-        // between events -- had its tail dropped and the truncated prefix
-        // folded into the prompt as if it were the whole input. The model then
-        // answers about half a log while the user believes it saw all of it.
-        if (awaitStdinReadable(file, budget, false) == .gave_up) {
+        // `plan.idle`, which by default is far LONGER than the first-byte
+        // budget, and deliberately so: a byte has arrived, so a producer
+        // demonstrably exists and a pause is only a pause. A short mid-stream
+        // bound is the worse half of the same mistake -- a build between
+        // targets, a test suite between files, a paginated API walk,
+        // `kubectl logs` between events all pause, and what a clipped bound
+        // produces is not a wedge but a truncated PREFIX folded into the
+        // prompt as if it were the whole input. The model then answers about
+        // half a log while the user believes it saw all of it.
+        if (awaitStdinReadable(file, plan.idle, false) == .gave_up) {
             end = .went_idle;
             break;
         }
@@ -1210,14 +1358,14 @@ pub fn drainPipedStdin(
         try buf.appendSlice(chunk[0..n]);
     }
 
-    if (announce) switch (end) {
+    if (announce != null) switch (end) {
         .eof, .nothing_piped => {},
         // Loud, because a silently partial prompt is worse than either a wedge
         // or a visible truncation: the only person who can tell that the log
         // was cut in half is the one who piped it in.
         .went_idle => stderr.print(
             "zcode: piped stdin went idle after {d} bytes and {d}ms; sending what arrived. Raise {s} (or set it to -1) if the producer needs longer.\n",
-            .{ buf.items().len, budget.asMillis(), stdin_wait_env },
+            .{ buf.items().len, plan.idle.asMillis(), stdin_wait_env },
         ) catch {},
         .capped => stderr.print(
             "zcode: piped stdin exceeded {d} bytes; sending the leading {d} and dropping the rest.\n",
@@ -3854,7 +4002,7 @@ test "bench-r8-r2: a producer slower than the old 250ms grace keeps its piped in
     // test that would pass on a pipe that was ready all along.
     try testing.expect(!stdinHasInput(out, 500));
 
-    var drained = try drainPipedStdin(testing.allocator, out, .{ .ms = 10_000 }, false);
+    var drained = try drainPipedStdin(testing.allocator, out, .uniform(.{ .ms = 10_000 }), null);
     defer drained.deinit(testing.allocator);
     try testing.expectEqual(PipedStdin.End.eof, drained.end);
     try testing.expectEqualStrings("ERROR piped-after-a-second\n", drained.bytes);
@@ -3868,7 +4016,7 @@ test "bench-r8-r2: a producer that pauses mid-stream is not truncated at the old
     var child = try spawnSlowProducer("printf 'first half\\n'; sleep 3; printf 'second half\\n'");
     defer _ = child.wait(rt.io) catch {};
 
-    var drained = try drainPipedStdin(testing.allocator, child.stdout.?, .{ .ms = 30_000 }, false);
+    var drained = try drainPipedStdin(testing.allocator, child.stdout.?, .uniform(.{ .ms = 30_000 }), null);
     defer drained.deinit(testing.allocator);
     try testing.expectEqual(PipedStdin.End.eof, drained.end);
     try testing.expectEqualStrings("first half\nsecond half\n", drained.bytes);
@@ -3890,7 +4038,7 @@ test "bench-r8-r2: abandoning a mid-stream pause is reported, not silently folde
 
     try write_end.writeStreamingAll(rt.io, "first half\n");
 
-    var drained = try drainPipedStdin(testing.allocator, read_end, .{ .ms = 0 }, false);
+    var drained = try drainPipedStdin(testing.allocator, read_end, .uniform(.{ .ms = 0 }), null);
     defer drained.deinit(testing.allocator);
     try testing.expectEqual(PipedStdin.End.went_idle, drained.end);
     try testing.expectEqualStrings("first half\n", drained.bytes);
@@ -3917,24 +4065,208 @@ test "bench-r8-r2: an idle pipe is abandoned, and the wait lasts as long as the 
 }
 
 test "bench-r8-r2: the stdin wait budget comes from the env, and a typo cannot cost the input" {
-    try testing.expectEqual(StdinWait{ .ms = stdin_wait_default_ms }, parseStdinWait(null));
-    try testing.expectEqual(StdinWait{ .ms = stdin_wait_default_ms }, parseStdinWait(""));
-    try testing.expectEqual(StdinWait{ .ms = stdin_wait_default_ms }, parseStdinWait("  "));
-    // Not 0: "ZCODE_STDIN_WAIT_MS=soon" must not mean "drop whatever is piped".
-    try testing.expectEqual(StdinWait{ .ms = stdin_wait_default_ms }, parseStdinWait("soon"));
-    try testing.expectEqual(StdinWait{ .ms = 0 }, parseStdinWait("0"));
-    try testing.expectEqual(StdinWait{ .ms = 45_000 }, parseStdinWait(" 45000 "));
-    try testing.expectEqual(StdinWait.forever, parseStdinWait("-1"));
+    // Unset / blank / unparseable all fall back to the default FOR THE ROLE,
+    // which is the only part of the plan the role changes.
+    for ([_]StdinRole{ .extra_context, .sole_prompt }) |role| {
+        const fallback = StdinWaitPlan.defaultFor(role);
+        try testing.expectEqual(fallback, parseStdinWaitPlan(null, role));
+        try testing.expectEqual(fallback, parseStdinWaitPlan("", role));
+        try testing.expectEqual(fallback, parseStdinWaitPlan("  ", role));
+        // Not 0: "ZCODE_STDIN_WAIT_MS=soon" must not mean "drop what is piped".
+        try testing.expectEqual(fallback, parseStdinWaitPlan("soon", role));
+        // An explicit value owns BOTH phases and BOTH roles, or `=0` ("do not
+        // wait at all") and `=-1` ("wait forever") would each only half apply.
+        try testing.expectEqual(StdinWaitPlan.uniform(.{ .ms = 0 }), parseStdinWaitPlan("0", role));
+        try testing.expectEqual(StdinWaitPlan.uniform(.{ .ms = 45_000 }), parseStdinWaitPlan(" 45000 ", role));
+        try testing.expectEqual(StdinWaitPlan.uniform(.forever), parseStdinWaitPlan("-1", role));
+    }
     const forever: StdinWait = .forever;
     try testing.expectEqual(@as(i64, -1), forever.asMillis());
 
-    // The default has to clear the producers the defect lost: a ~65s
-    // `zig build test`, and a ~4m45s ReleaseSafe build.
-    try testing.expect(stdin_wait_default_ms >= 5 * 60 * 1000);
-
     try env.setOverride(stdin_wait_env, "1234");
     defer env.clearOverrides();
-    try testing.expectEqual(StdinWait{ .ms = 1234 }, stdinWaitBudget());
+    try testing.expectEqual(StdinWaitPlan.uniform(.{ .ms = 1234 }), stdinWaitPlan(.extra_context));
+    try testing.expectEqual(StdinWaitPlan.uniform(.{ .ms = 1234 }), stdinWaitPlan(.sole_prompt));
+}
+
+test "bench-r14 headless-contract: a prompted run's first-byte wait is bounded in minutes, the mid-stream wait is not" {
+    // The fault: `zcode --print --output-format stream-json ... -- "say hi"`
+    // under a wrapper that leaves an idle open pipe on stdin printed
+    // "waiting for piped stdin (nothing after 2000ms)" and then blocked for
+    // the whole ten-minute budget -- no requests, no output, after a
+    // diagnostic that promised a bound. A bound the user is told about has to
+    // be on a scale they will actually wait out, so the first-byte budget for
+    // a run that HAS a prompt is now a minute. This is also the cheap half of
+    // the regression test for that hang: a ten-minute default fails it
+    // without any test spending ten minutes.
+    const prompted = StdinWaitPlan.defaultFor(.extra_context);
+    try testing.expect(prompted.first_byte.asMillis() <= 2 * 60 * 1000);
+    // ...but it must still outlast the quiet window, or the announcement
+    // would be printed by a wait that has already given up.
+    try testing.expect(prompted.first_byte.asMillis() > @as(i64, stdin_quiet_wait_ms));
+    // bench-r14-r2: and it must still clear the startup of the block-buffered
+    // producers the docs' own pipelines are made of -- `npm test 2>&1 | zcode
+    // -p 'fix these'`, `gh pr diff | zcode -p '...'`. Five seconds did not,
+    // which dropped their input and left the model answering about a log it
+    // never saw.
+    try testing.expect(prompted.first_byte.asMillis() >= 30 * 1000);
+
+    // The mid-stream half is NOT shortened with it. Once a byte has arrived a
+    // producer demonstrably exists, and clipping that wait truncates a log
+    // into a prefix that silently becomes the whole prompt -- the ~65s
+    // `zig build test 2>&1 | zcode -p 'fix'` and ~4m45s ReleaseSafe shapes
+    // the ten-minute bound was raised for.
+    try testing.expect(stdin_idle_wait_default_ms >= 5 * 60 * 1000);
+    try testing.expect(stdin_idle_wait_default_ms > prompted.first_byte.asMillis());
+}
+
+test "bench-r14-r2: a run whose only prompt is stdin keeps the long first-byte wait" {
+    // The defect round 14 introduced: the first-byte wait was cut to 5s for
+    // EVERY headless run, not just the ones that already have a prompt. In
+    // the no-positional shape there is nothing to proceed to -- main.zig's
+    // `opts.prompt orelse` prints "--print without a prompt requires
+    // --input-format stream-json" and exits 2 -- so the short bound did not
+    // unwedge anything, it converted a working `zig build test 2>&1 | zcode
+    // --print` into a hard error after five seconds. Measured on that branch:
+    // `sh -c 'sleep 8; printf ERROR...' | zcode --print` -> exit 2.
+    const sole = StdinWaitPlan.defaultFor(.sole_prompt);
+    const prompted = StdinWaitPlan.defaultFor(.extra_context);
+    // Long enough for the producers this shape is piped from: ~65s
+    // `zig build test`, ~4m45s ReleaseSafe.
+    try testing.expect(sole.first_byte.asMillis() >= 5 * 60 * 1000);
+    // Strictly longer than the prompted bound -- that asymmetry IS the fix.
+    try testing.expect(sole.first_byte.asMillis() > prompted.first_byte.asMillis());
+    // Still bounded, not `forever`: the original defect was a run that could
+    // block with no end at all, and that stays fixed for both shapes.
+    try testing.expect(sole.first_byte != .forever);
+    // The mid-stream leg is role-independent; only the first byte is in
+    // question, because only the first byte is ambiguous.
+    try testing.expectEqual(prompted.idle, sole.idle);
+}
+
+test "bench-r14-r2: the first-byte budget is chosen by whether argv already carries a prompt" {
+    // `stdinRole` has to agree with main.zig's `opts.prompt orelse
+    // { ...exit(2) }`, since that `orelse` is why the sole-prompt wait may
+    // not be clipped.
+    var prompted = CliOptions{ .print = true, .command = .run, .prompt = "fix these" };
+    var promptless = CliOptions{ .print = true, .command = .run };
+    try testing.expectEqual(StdinRole.extra_context, stdinRole(&prompted));
+    try testing.expectEqual(StdinRole.sole_prompt, stdinRole(&promptless));
+
+    // The role picks the BUDGET and nothing else: both shapes still read
+    // stdin, which is the rule the previous round's note set down.
+    try testing.expect(wantsPipedStdin(&prompted, false));
+    try testing.expect(wantsPipedStdin(&promptless, false));
+
+    // And the env knob still overrides both roles identically, so a harness
+    // that wants "do not wait" gets it in either shape.
+    try env.setOverride(stdin_wait_env, "0");
+    defer env.clearOverrides();
+    try testing.expectEqual(StdinWaitPlan.uniform(.{ .ms = 0 }), stdinWaitPlan(stdinRole(&promptless)));
+}
+
+test "bench-r14 headless-contract: an idle pipe is abandoned on the FIRST-BYTE leg, not the mid-stream one" {
+    // The behavioural half of the regression test for the measured hang: that
+    // phase one spends `plan.first_byte` and not `plan.idle`, so an idle
+    // inherited pipe is abandoned on the short leg. The budget is the test's
+    // own, deliberately: the leg under test has a ten-minute DEFAULT in the
+    // sole-prompt shape and a one-minute one otherwise, and spending either
+    // would add a minute to every `zig build test`. That the defaults
+    // themselves are right is asserted as arithmetic in the two tests above,
+    // where a ten-minute prompted bound (the fault) and a five-second
+    // sole-prompt bound (the round-14 overreach) each fail for free.
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), pipe(&fds));
+    const read_end = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const write_end = std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer read_end.close(rt.io);
+    // Held open and silent for the whole test: an inherited pipe whose writer
+    // never writes is the shape a CI or supervisor wrapper leaves behind.
+    defer write_end.close(rt.io);
+
+    const started = clock.nowMillis();
+    var drained = try drainPipedStdin(
+        testing.allocator,
+        read_end,
+        // A short first-byte leg beside the real ten-minute mid-stream one: if
+        // phase one ever read `plan.idle` this test would hang for ten
+        // minutes instead of failing, which is exactly the fault's shape.
+        .{ .first_byte = .{ .ms = 3000 }, .idle = .{ .ms = stdin_idle_wait_default_ms } },
+        null,
+    );
+    defer drained.deinit(testing.allocator);
+    const waited = clock.nowMillis() - started;
+
+    try testing.expectEqual(PipedStdin.End.nothing_piped, drained.end);
+    try testing.expectEqualStrings("", drained.bytes);
+    // Generous upper bound so a loaded CI box cannot flake it, but far below
+    // the ten-minute leg it must not have spent.
+    try testing.expect(waited < 60_000);
+    // And it did not give up instantly either -- a 0ms poll would race a
+    // producer that has simply not been scheduled yet.
+    try testing.expect(waited >= @as(i64, stdin_quiet_wait_ms));
+}
+
+test "bench-r14 headless-contract: a prompt positional does not stop stdin being read" {
+    // Guards the fix against the tempting version of it. "Skip the stdin wait
+    // when a prompt positional was parsed" reads like a free win -- the run
+    // has something to do either way -- but the ONE documented headless stdin
+    // example is `cat build-error.txt | claude -p 'explain this build error'`,
+    // which has both. Gating on the prompt would drop the piped half of every
+    // documented pipeline; only the BUDGET may be shortened, never the read.
+    var with_prompt = CliOptions{ .print = true, .command = .run, .prompt = "explain this build error" };
+    try testing.expect(wantsPipedStdin(&with_prompt, false));
+
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), pipe(&fds));
+    const read_end = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const write_end = std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer read_end.close(rt.io);
+
+    try write_end.writeStreamingAll(rt.io, "ERROR in module alpha\n");
+    write_end.close(rt.io);
+
+    var drained = try drainPipedStdin(testing.allocator, read_end, StdinWaitPlan.defaultFor(stdinRole(&with_prompt)), null);
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqual(PipedStdin.End.eof, drained.end);
+
+    const merged = try joinPromptAndStdin(testing.allocator, with_prompt.prompt, drained.bytes);
+    defer testing.allocator.free(merged);
+    try testing.expectEqualStrings("explain this build error\n\nERROR in module alpha", merged);
+}
+
+test "bench-r14-r2: a promptless pipeline whose producer buffers past the prompted bound keeps its input" {
+    // The defect this pins: round 14 cut the FIRST-BYTE wait to 5s for every
+    // headless run, including the shape that has nothing else to run on.
+    // `zig build test 2>&1 | zcode --print` (no positional prompt) then gave
+    // up after 5s, left `opts.prompt` null, and main.zig's `opts.prompt
+    // orelse` printed "--print without a prompt requires --input-format
+    // stream-json" and exited 2 -- an invocation that previously waited and
+    // ran. Measured on the branch: exit=2 after ~5s for `sh -c 'sleep 8;
+    // printf ERROR...' | zcode --print`.
+    //
+    // End-to-end against a real producer and the real default plan for the
+    // shape. `sleep 6` stands in for the block-buffered producer whose first
+    // byte is also its last; six seconds of wall time, paid deliberately,
+    // because nothing shorter can tell this fix from the defect -- the
+    // defect's whole budget was five.
+    var child = try spawnSlowProducer("sleep 6; printf 'ERROR buffered-until-exit\\n'");
+    defer _ = child.wait(rt.io) catch {};
+    const out = child.stdout.?;
+
+    // The bytes genuinely are not there yet, so this is not a test that would
+    // pass on a pipe that was ready all along.
+    try testing.expect(!stdinHasInput(out, 500));
+
+    var drained = try drainPipedStdin(testing.allocator, out, StdinWaitPlan.defaultFor(.sole_prompt), null);
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqual(PipedStdin.End.eof, drained.end);
+    try testing.expectEqualStrings("ERROR buffered-until-exit\n", drained.bytes);
+
+    // ...and it becomes the whole prompt, which is the run that exited 2.
+    const merged = try joinPromptAndStdin(testing.allocator, null, drained.bytes);
+    defer testing.allocator.free(merged);
+    try testing.expectEqualStrings("ERROR buffered-until-exit", merged);
 }
 
 test "bench-r8: a redirected regular file is decided by its size, not by a blocking read" {

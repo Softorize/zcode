@@ -454,6 +454,7 @@
     "stream-json-init-event-first",
     "stream-json-result-event-last",
     "stream-json-tool-events",
+    "stream-json-tool-result-is-error-for-a-failed-tool",
     "strict-plugin-only-customization-is-ignored-in-user-settings",
     "strict-sandbox-ignores-the-unsandboxed-retry-parameter",
     "subagent-model-env-sets-the-subagent-model",
