@@ -182,6 +182,21 @@ or documentation file.
   prompt_cache_env x1); existing buildCacheHints tests updated to the new
   signature and still exercise the same behaviour.
 
+#### Also in this round
+
+- fix(sandbox, Linux): a `sandbox.credentials.files` deny entry -- or any
+  `filesystem.denyRead` entry naming a regular file rather than a directory --
+  no longer takes out every Bash call in the session. The Linux backend
+  expressed a denied read as `--tmpfs <path>`, which bwrap cannot mount on a
+  file: it exited with `Can't mount tmpfs on ...: Not a directory` before
+  running anything, and because that text matches the backend-startup
+  detector, the model was told the host kernel was misconfigured. A file
+  target is now covered with `--ro-bind-try /dev/null <path>`, so the secret
+  is not readable, the node stays read-only, and the command runs. A directory
+  target still gets the tmpfs. macOS was never affected -- `(deny file-read*
+  (subpath ...))` covers a file and a directory alike -- which is why only the
+  Ubuntu leg of the parity benchmark saw it.
+
 #### Headless stream-json observability
 
 - headless: `--output-format json` and `stream-json` reported `duration_ms: 0`

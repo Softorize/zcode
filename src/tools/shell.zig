@@ -2087,6 +2087,18 @@ fn appendLinuxBwrapArgv(
 ///     command sees nothing there. The one behavioural difference from macOS:
 ///     a write inside a denied-read region lands in that throwaway tmpfs
 ///     instead of being refused. Nothing escapes the sandbox either way.
+///     EXCEPT when the path is a regular FILE: `mount -t tmpfs` needs a
+///     directory target, so `--tmpfs /path/to/token.txt` makes bwrap exit
+///     with `Can't mount tmpfs on ...: Not a directory` before anything runs
+///     -- which `sandboxStartupFailure` then reports as a host kernel
+///     problem. That is how a `sandbox.credentials.files` deny entry, whose
+///     targets are files by definition (`~/.aws/credentials`, `~/.ssh/id_rsa`),
+///     took out EVERY Bash call in the session on Linux while the same entry
+///     worked on macOS, where `(deny file-read* (subpath ...))` covers a file
+///     and a directory alike. A file target is covered with
+///     `--ro-bind-try /dev/null <path>` instead: the node is still there, the
+///     secret is not (a read yields zero bytes), and the read-only bind means
+///     the deny cannot accidentally make the credential WRITABLE either.
 ///   * `allowRead` -> `--ro-bind-try`: re-binds the real contents on top of a
 ///     covering tmpfs, which is how a narrower allow re-opens part of a denied
 ///     region. Inside the workspace it also makes that subpath read-only,
@@ -2120,8 +2132,16 @@ fn appendLinuxFilesystemPolicy(
         if (entry.kind == .allow_write and read_only) continue;
         switch (entry.kind) {
             .deny_read => {
-                try appendOwnedArg(argv, allocator, "--tmpfs");
-                try appendOwnedArg(argv, allocator, entry.path);
+                if (denyReadTargetIsRegularFile(entry.path)) {
+                    // A file cannot carry a tmpfs; cover it with an empty,
+                    // read-only node instead. See the contract above.
+                    try appendOwnedArg(argv, allocator, "--ro-bind-try");
+                    try appendOwnedArg(argv, allocator, "/dev/null");
+                    try appendOwnedArg(argv, allocator, entry.path);
+                } else {
+                    try appendOwnedArg(argv, allocator, "--tmpfs");
+                    try appendOwnedArg(argv, allocator, entry.path);
+                }
             },
             .allow_read, .deny_write => {
                 try appendOwnedArg(argv, allocator, "--ro-bind-try");
@@ -2135,6 +2155,24 @@ fn appendLinuxFilesystemPolicy(
             },
         }
     }
+}
+
+/// Does `path` name something that exists and is NOT a directory?
+///
+/// Only that case takes the `--ro-bind-try /dev/null` arm of a `denyRead`;
+/// everything else (a directory, a path that does not exist, a stat that
+/// fails) keeps `--tmpfs`, which is the behaviour every green scenario and
+/// unit test already pins. Both misclassifications fail CLOSED rather than
+/// open: a tmpfs aimed at a file and a `/dev/null` bind aimed at a directory
+/// each make bwrap refuse to start, so a path that changes shape between this
+/// check and the exec denies the whole command instead of leaking the target.
+///
+/// `statFile` follows symlinks, which is what we want: a symlink to a
+/// credential file is a file, and covering the link itself with an empty node
+/// is exactly as effective.
+fn denyReadTargetIsRegularFile(path: []const u8) bool {
+    const st = std.Io.Dir.cwd().statFile(rt.io, path, .{}) catch return false;
+    return st.kind != .directory;
 }
 
 var warned_unsupported_pattern: bool = false;
@@ -4338,6 +4376,77 @@ test "the bwrap argv expresses the filesystem policy after the workspace bind" {
     // refuses to start and kills the Bash tool outright.
     try testing.expect(argvIndexOfBind(items, "--ro-bind", "/vault/open") == null);
     try testing.expect(argvIndexOfBind(items, "--bind", "/workspace/guarded/ok") == null);
+}
+
+test "a denyRead on a FILE is covered with an empty node, not a tmpfs that bwrap refuses" {
+    // `sandbox.credentials.files` deny entries name files by definition
+    // (`~/.aws/credentials`, `~/.ssh/id_rsa`), and a `filesystem.denyRead`
+    // entry is free to name one too. `--tmpfs <regular file>` is not a mount
+    // bwrap can make, so it exited with `Can't mount tmpfs on ...` before
+    // running anything -- and `sandboxStartupFailure` matches that text, so
+    // every Bash call in the session was reported as a broken host kernel.
+    // macOS was unaffected: `(deny file-read* (subpath ...))` covers a file
+    // and a directory alike.
+    //
+    // Runs on every OS: the argv builder is pure, and bwrap is never
+    // installed on the macOS leg where most of this suite runs.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "creds");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "creds/token.txt", .data = "SECRET\n" });
+    const creds_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "creds");
+    defer allocator.free(creds_dir);
+    const token = try std.fs.path.join(allocator, &.{ creds_dir, "token.txt" });
+    defer allocator.free(token);
+
+    const entries = [_]sandbox_settings.FsEntry{
+        // The directory arm is in the same policy, so this pins the SPLIT and
+        // not just the new branch: a dir still gets the tmpfs.
+        .{ .kind = .deny_read, .path = creds_dir, .is_pattern = false },
+        .{ .kind = .deny_read, .path = token, .is_pattern = false },
+    };
+    sandbox_settings.installForTesting(.{ .enabled = true, .filesystem = &entries });
+    defer sandbox_settings.resetForTesting();
+
+    var argv = std.array_list.Managed([]const u8).init(allocator);
+    defer {
+        for (argv.items) |arg| allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        allocator,
+        "/usr/bin/bwrap",
+        "/workspace",
+        "workspace-write",
+        null,
+        "cat token.txt",
+        .foreground_stopped,
+        sandbox_settings.current(),
+    );
+    const items = argv.items;
+
+    // The file target is covered by an empty read-only node...
+    var covered = false;
+    var i: usize = 0;
+    while (i + 2 < items.len) : (i += 1) {
+        if (std.mem.eql(u8, items[i], "--ro-bind-try") and
+            std.mem.eql(u8, items[i + 1], "/dev/null") and
+            std.mem.eql(u8, items[i + 2], token)) covered = true;
+    }
+    try testing.expect(covered);
+    // ...and no tmpfs is ever aimed at it, which is the bwrap startup failure.
+    for (items, 0..) |arg, idx| {
+        if (!std.mem.eql(u8, arg, "--tmpfs")) continue;
+        try testing.expect(idx + 1 < items.len);
+        try testing.expect(!std.mem.eql(u8, items[idx + 1], token));
+    }
+    // The directory entry is untouched: it still gets the tmpfs.
+    const dir_tmpfs = argvIndexOf(items, "--tmpfs") orelse return error.MissingTmpfs;
+    try testing.expectEqualStrings(creds_dir, items[dir_tmpfs + 1]);
+    // Read-only, so the deny cannot make the credential WRITABLE either.
+    try testing.expect(argvIndexOf(items, "--bind-try") == null);
 }
 
 test "an excludedCommands entry selects the direct plan and reports it" {
