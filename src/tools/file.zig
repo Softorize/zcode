@@ -2917,6 +2917,40 @@ test "expandHomeTilde leaves absolute and relative paths unchanged" {
     }
 }
 
+test "bench-r13: Write creates missing parent directories, as its description now says" {
+    // The behaviour half of the tool-prose fix. FILE_WRITE_USAGE used to tell
+    // the model "verify the parent directory exists; if not, create it with
+    // Bash `mkdir -p` first", which cost a wasted Bash call and a whole model
+    // turn on every write into a directory that did not exist yet -- and was
+    // a dead end in a `deny: ["Bash"]` session, where the mkdir can only be
+    // refused. writeApproved has called `createDirPath(dirname(abs))` all
+    // along, so the prose was simply wrong about its own tool.
+    //
+    // Pinned here rather than only in the description test so the prose and
+    // the behaviour cannot drift apart again: if someone removes the
+    // createDirPath call, this fails, and the description that promises it is
+    // checked in tool_schemas.zig.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Two levels deep, neither of which exists: one Write, no mkdir.
+    const out = try write(testing.allocator, cwd, "data/nested/records.csv", "id,value\n1,2\n", false);
+    defer testing.allocator.free(out);
+
+    const abs = try std.fs.path.join(testing.allocator, &.{ cwd, "data/nested/records.csv" });
+    defer testing.allocator.free(abs);
+    const written = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(4096));
+    defer testing.allocator.free(written);
+    try testing.expectEqualStrings("id,value\n1,2\n", written);
+}
+
 test "write rejects directory target with WriteTargetIsDirectory" {
     // Same class as the Read IsDir handler, but the error surfaces
     // as a typed error so the dispatch layer can format a helpful

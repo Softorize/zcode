@@ -2329,6 +2329,82 @@ test "bench-r10: nothing the model always sees sends it after `Monitor`" {
     try testing.expect(std.mem.indexOf(u8, desc.SHELL, "Foreground `sleep` is blocked") == null);
 }
 
+test "bench-r13: Grep states ONE output_mode default and it is the one handleGrep uses" {
+    // The defect: GREP's prose called `content` "the default for line-level
+    // work" while the JSON schema shipped in the same request object said
+    // "Defaults to files_with_matches when omitted" and
+    // tool_dispatch.zig's handleGrep really does
+    // `getArg("output_mode") orelse "files_with_matches"`. Two defaults in
+    // one tool definition is not a wording nit: a model that believed the
+    // prose asked for line-level work and got bare paths back, then fell
+    // back to opening each file.
+    const grep = findSchema("Grep") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, grep.json_schema, "Defaults to files_with_matches when omitted") != null);
+    try testing.expect(std.mem.indexOf(u8, grep.description, "DEFAULTS to `files_with_matches` when omitted") != null);
+    // The contradicting claim is gone, in both the description and the hint.
+    try testing.expect(std.mem.indexOf(u8, grep.description, "default for line-level work") == null);
+    try testing.expect(std.mem.indexOf(u8, desc.GREP, "default for line-level work") == null);
+
+    // And `content` is now advertised as returning the matched LINES, which
+    // is the affordance the contradiction hid -- the one-call path to
+    // collecting a value out of each of N files.
+    try testing.expect(std.mem.indexOf(u8, grep.description, "returns the matching lines themselves") != null);
+    try testing.expect(std.mem.indexOf(u8, grep.description, "in one call instead of N Reads") != null);
+    try testing.expect(std.mem.indexOf(u8, grep.usage_hint, "output_mode=content") != null);
+}
+
+test "bench-r13: Write promises to create parent directories and never asks for a mkdir" {
+    // The prose half of the Write fix; `tools/file.zig`'s
+    // "Write creates missing parent directories" test is the behaviour half.
+    // The old hint ("create it with Bash `mkdir -p` first") described a tool
+    // zcode does not have: writeApproved has always called createDirPath on
+    // the dirname before writing.
+    const write = findSchema("Write") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, write.description, "Missing parent directories") != null);
+    try testing.expect(std.mem.indexOf(u8, write.usage_hint, "are created as part of the write") != null);
+
+    // No advertised Write surface may send the model to Bash for a mkdir
+    // again -- in a `deny: ["Bash"]` session that is a guaranteed refusal.
+    try testing.expect(std.mem.indexOf(u8, write.description, "mkdir -p` first") == null);
+    try testing.expect(std.mem.indexOf(u8, write.usage_hint, "mkdir -p` first") == null);
+    try testing.expect(std.mem.indexOf(u8, desc.FILE_WRITE_USAGE, "Verify the parent directory exists") == null);
+}
+
+test "bench-r13: Edit's prose uses the argument names its own JSON schema advertises" {
+    // `find` / `replace` / `all` are dispatch synonyms (handleFileEdit
+    // accepts them), but they are NOT in the schema the model is shown --
+    // that lists `old_string`, `new_string`, `replace_all`. Prose and schema
+    // handing the model two vocabularies for the same three arguments is a
+    // defect on its own, and it is why `replace_all` was invisible: the
+    // sentence that introduced it called it `all=true`.
+    const edit = findSchema("Edit") orelse return error.TestUnexpectedResult;
+    for ([_][]const u8{ "old_string", "new_string", "replace_all" }) |name| {
+        const quoted = try std.fmt.allocPrint(testing.allocator, "\"{s}\":", .{name});
+        defer testing.allocator.free(quoted);
+        if (std.mem.indexOf(u8, edit.json_schema, quoted) == null) {
+            std.debug.print("Edit's schema lost the `{s}` property\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+        // Each advertised name is also the one the prose uses.
+        if (!namesToolIdentifier(edit.description, name)) {
+            std.debug.print("Edit's description does not use its own `{s}` argument name\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The stale second vocabulary is gone from both surfaces.
+    try testing.expect(std.mem.indexOf(u8, edit.description, "`all=true`") == null);
+    try testing.expect(std.mem.indexOf(u8, edit.usage_hint, "`all=true`") == null);
+    try testing.expect(std.mem.indexOf(u8, edit.description, "`find`") == null);
+    try testing.expect(std.mem.indexOf(u8, edit.usage_hint, "`find`") == null);
+
+    // And `replace_all` is stated as the RENAME idiom, not only as the
+    // remedy for a non-unique-match failure. `multi-file-rename` spent 15
+    // single-occurrence Edits because the latter was all the prose offered.
+    try testing.expect(std.mem.indexOf(u8, edit.description, "renaming a symbol") != null);
+    try testing.expect(std.mem.indexOf(u8, edit.description, "not one Edit per occurrence") != null);
+    try testing.expect(std.mem.indexOf(u8, edit.usage_hint, "not one Edit per occurrence") != null);
+}
+
 test "bench-r8: an advertised description may not steer the model at a deferred tool" {
     // Same defect class as the Bash/`Monitor` hop above, generalised: an
     // advertised tool's description is in every request, so naming a tool
