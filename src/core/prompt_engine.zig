@@ -9,6 +9,7 @@ const context = @import("context.zig");
 const permission_rules = @import("permission_rules.zig");
 const compaction = @import("compaction.zig");
 const autocompact_threshold = @import("autocompact_threshold.zig");
+const context_room = @import("context_room.zig");
 const tokenizer = @import("tokenizer.zig");
 const policy_mod = @import("../policy/policy.zig");
 const prompt_helpers = @import("prompt_helpers.zig");
@@ -744,6 +745,15 @@ fn selectBudgetedContextBlocks(
             .freshness = clock.nowSeconds(),
         });
     }
+
+    // What is left of the input budget once EVERY part of this request is
+    // paid for: the fixed prompt, the conversation, the tool schemas, the
+    // late sections, and the context blocks just selected. That is the "room
+    // left in the session's context window" a Read with `allow_large: true`
+    // is documented to size itself against, and this is the one place in the
+    // tree that holds the whole sum -- so it is the place that publishes it.
+    // Per build, so a tool call in this turn reads this turn's room.
+    context_room.publish(available -| used);
 
     return selected.toOwnedSlice();
 }

@@ -725,6 +725,175 @@ fn pathIsDirectory(abs_path: []const u8) bool {
     return st.kind == .directory;
 }
 
+// ── Guards every writing file tool shares ────────────────────────
+//
+// Write, Edit, MultiEdit and NotebookEdit all answer two questions about a
+// file BEFORE they change it, and the two answers are properties of the file
+// on disk rather than of the call, so they live here once and each tool calls
+// both. Each returns an owned refusal message, or null to proceed.
+
+/// Perforce mode: `CLAUDE_CODE_PERFORCE_MODE`.
+///
+/// Documented (tools reference, "Protect read-only files in Perforce"): "To
+/// keep Edit, Write, and NotebookEdit from overwriting read-only files in a
+/// Perforce workspace, set `CLAUDE_CODE_PERFORCE_MODE` to `1`. Those tools
+/// then refuse to change read-only files and tell Claude to run `p4 edit`
+/// first."
+///
+/// Why it is a mode and not the default: in a Perforce workspace a file that
+/// is not checked out is read-only ON PURPOSE, and the read-only bit is the
+/// server's record of that. Forcing the write clears the bit's meaning
+/// without telling the server, so the depot and the workspace disagree and
+/// the change is invisible to `p4 status`. Outside such a workspace a
+/// read-only file is just a file the user protected, so refusing every write
+/// to one would be a different product; hence the env var.
+fn perforceModeEnabled() bool {
+    const env = @import("../core/env.zig");
+    return env.isEnvTruthy("CLAUDE_CODE_PERFORCE_MODE");
+}
+
+/// Refuse a change to a read-only file while Perforce mode is on.
+///
+/// A file that does not exist yet, or whose mode cannot be read, is NOT
+/// refused: the mode is about files the depot is holding read-only, and a
+/// `p4 edit` on a path with no file behind it is not advice anybody can
+/// follow. `Permissions.readOnly` is "no class has write permission", which
+/// is what `p4 sync` leaves behind (0444) and what Windows'
+/// FILE_ATTRIBUTE_READONLY maps to.
+pub fn perforceReadOnlyRefusal(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    abs_path: []const u8,
+) !?[]u8 {
+    if (!perforceModeEnabled()) return null;
+    const st = std.Io.Dir.cwd().statFile(rt.io, abs_path, .{}) catch return null;
+    if (st.kind != .file) return null;
+    if (!st.permissions.readOnly()) return null;
+    return try std.fmt.allocPrint(
+        allocator,
+        "error: '{s}' is read-only and CLAUDE_CODE_PERFORCE_MODE is set, so this tool will not overwrite it. Run `p4 edit {s}` to check the file out first, then make the change.",
+        .{ path, path },
+    );
+}
+
+/// How many bytes of an existing file are examined to decide its encoding.
+///
+/// The question is "which encoding is this", and a file announces that in its
+/// first bytes (a BOM) or in the shape of its byte sequences, so a prefix
+/// answers it: a legacy-encoded file is overwhelmingly likely to carry a
+/// non-UTF-8 sequence early, and a prefix keeps the check off the critical
+/// path for a large file. A file whose first 64 KiB are clean ASCII and whose
+/// tail is Shift-JIS slips through; that is the one direction this check is
+/// allowed to miss in, because the alternative is reading every byte of every
+/// file before every write.
+const ENCODING_CHECK_BYTES: usize = 64 * 1024;
+
+/// A little-endian UTF-16 byte-order mark, the one encoding other than UTF-8
+/// the docs say these tools accept.
+const UTF16_LE_BOM = [_]u8{ 0xff, 0xfe };
+
+/// Refuse a change to a file that is neither valid UTF-8 nor little-endian
+/// UTF-16.
+///
+/// Documented (tools reference, "Non-UTF-8 files"): "The Edit, Write, and
+/// NotebookEdit tools refuse to change a file that isn't valid UTF-8 and
+/// lacks a little-endian UTF-16 byte-order mark. Refused files include
+/// non-ASCII text saved in a legacy encoding such as Windows-1252 or
+/// Shift-JIS, binary files, and UTF-8 with an invalid byte sequence." And
+/// under Write: "Write refuses to overwrite some non-UTF-8 files, such as
+/// Shift-JIS text."
+///
+/// What is at stake is the user's encoding, not the user's text. Every one of
+/// these tools emits UTF-8, so writing through a Windows-1252 or Shift-JIS
+/// file does not edit it -- it replaces it with a differently-encoded file
+/// that no longer round-trips in whatever reads it, and nothing in the result
+/// says so. The refusal names the two ways out the docs give: a shell command
+/// that keeps the encoding, or converting the file to UTF-8 deliberately.
+///
+/// FAIL CLOSED. A file that exists but cannot be read is refused, not
+/// written: "I could not determine this file's encoding" is not a licence to
+/// overwrite it. Only a file that is genuinely absent passes, because there
+/// is no encoding to lose.
+pub fn encodingRefusal(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    abs_path: []const u8,
+) !?[]u8 {
+    const st = std.Io.Dir.cwd().statFile(rt.io, abs_path, .{}) catch |err| switch (err) {
+        // A brand-new file has no encoding to preserve.
+        error.FileNotFound => return null,
+        else => return try encodingUnreadableRefusal(allocator, path),
+    };
+    if (st.kind != .file) return null;
+    if (st.size == 0) return null; // nothing to misread
+
+    const file = std.Io.Dir.cwd().openFile(rt.io, abs_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return try encodingUnreadableRefusal(allocator, path),
+    };
+    defer file.close(rt.io);
+
+    // Heap, not a 64 KiB stack frame: this runs on whichever fiber the tool
+    // call landed on, and those stacks are not sized for it.
+    const want: usize = @intCast(@min(@as(u64, ENCODING_CHECK_BYTES), st.size));
+    const buf = try allocator.alloc(u8, want);
+    defer allocator.free(buf);
+
+    var got: usize = 0;
+    while (got < want) {
+        const n = file.readPositionalAll(rt.io, buf[got..], got) catch
+            return try encodingUnreadableRefusal(allocator, path);
+        if (n == 0) break;
+        got += n;
+    }
+    const prefix = buf[0..got];
+    if (prefix.len == 0) return null;
+
+    if (std.mem.startsWith(u8, prefix, &UTF16_LE_BOM)) return null;
+    if (utf8PrefixIsValid(prefix, got < st.size)) return null;
+
+    return try std.fmt.allocPrint(
+        allocator,
+        "error: '{s}' is not valid UTF-8 and carries no little-endian UTF-16 byte-order mark, so this tool will not change it -- every write it makes is UTF-8, which would replace the file's own encoding (Windows-1252, Shift-JIS, a binary format) rather than edit its text. Make the change with a Bash command that preserves the encoding (`iconv`, `sed` with the right locale, a short script), or ask the user before converting the file to UTF-8.",
+        .{path},
+    );
+}
+
+fn encodingUnreadableRefusal(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "error: '{s}' exists but its bytes could not be read, so this tool cannot tell whether it is valid UTF-8 and will not overwrite it. Check the file's permissions, or inspect it with a Bash command (`file '{s}'`, `hexdump -C '{s}' | head`) before changing it.",
+        .{ path, path, path },
+    );
+}
+
+/// Is `prefix` valid UTF-8?
+///
+/// When `truncated` is set, `prefix` is the start of a longer file, so its
+/// last few bytes may be a multi-byte sequence the read cut in half. Those
+/// bytes are not evidence of a bad encoding, so a trailing INCOMPLETE
+/// sequence is dropped before validating. A trailing sequence that is
+/// incomplete in a way UTF-8 can never continue into (a continuation byte
+/// with no lead, an over-long run) still fails, because `std.unicode`'s
+/// validator sees it in the kept portion.
+fn utf8PrefixIsValid(prefix: []const u8, truncated: bool) bool {
+    var end = prefix.len;
+    if (truncated) {
+        // Walk back over at most 3 continuation bytes to the lead byte of the
+        // final sequence; if that sequence runs past `end`, it was cut.
+        var back: usize = 0;
+        while (back < 4 and back < prefix.len) : (back += 1) {
+            const i = prefix.len - 1 - back;
+            const b = prefix[i];
+            if (b & 0xc0 == 0x80) continue; // continuation byte, keep walking
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch break;
+            if (i + seq_len > prefix.len) end = i;
+            break;
+        }
+    }
+    return std.unicode.utf8ValidateSlice(prefix[0..end]);
+}
+
 /// UTF-8 encoding of U+202F (NARROW NO-BREAK SPACE). macOS uses
 /// this character before AM/PM in screenshot filenames on newer
 /// system versions, and a plain ASCII space (' ') on older ones.
@@ -821,6 +990,108 @@ pub fn read(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, max
 /// path strips those prefixes back out before matching, so the
 /// round-trip stays transparent to the file's actual bytes.
 pub fn readRange(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, max_bytes: usize, offset: usize, limit: usize) ![]u8 {
+    return readRangeOpts(allocator, cwd, path, max_bytes, offset, limit, .{});
+}
+
+/// Per-call switches a Read carries beyond its window.
+pub const ReadOptions = struct {
+    /// The documented `allow_large` parameter.
+    ///
+    /// "By default one call returns at most 25,000 tokens, or the value you
+    /// set in `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS`, and refuses a whole
+    /// file over 256 KB, so Claude reads a larger file in pages with `offset`
+    /// and `limit`. ... it can instead read the whole file, or a long line
+    /// range, in one call by setting `allow_large: true` when it needs to,
+    /// for example because you asked for the entire file. That read is sized
+    /// against the room left in the session's context window instead of the
+    /// default limits."
+    ///
+    /// So this does not lift the ceiling, it CHANGES which ceiling applies:
+    /// from the two default limits (256 KB of file, 25,000 tokens of result)
+    /// to the room the turn's prompt left behind. Without it a user who asks
+    /// for a whole large file gets a paging loop instead of an answer; with
+    /// it unbounded, one Read could evict the conversation it was asked in.
+    allow_large: bool = false,
+};
+
+/// Bytes an `allow_large: true` Read may return.
+///
+/// `ZCODE_FILE_READ_ALLOW_LARGE_MAX_BYTES` pins it outright. Otherwise it is
+/// the room left in the session's context window, in bytes, at the tokenizer's
+/// 4-chars-per-token exchange rate -- and never BELOW the ordinary whole-file
+/// cap, because `allow_large` is a request for more room than the default, so
+/// honouring it as less would be perverse (a nearly-full window would then
+/// refuse a file an ordinary Read delivers).
+///
+/// `CONTEXT_ROOM_UNKNOWN_TOKENS` covers the case where no prompt build has
+/// measured a window: a tool driven straight from the dispatcher
+/// (`zcode tool`, the API server, a test) has no session behind it. It is a
+/// BUDGET, not a free pass -- "unknown" must not read as "unlimited" -- and it
+/// is set at half a 200,000-token window, the conservative half of the
+/// smallest window the models zcode ships against carry.
+const CONTEXT_ROOM_UNKNOWN_TOKENS: usize = 100_000;
+
+fn allowLargeMaxBytes(default_max_bytes: usize) usize {
+    const env = @import("../core/env.zig");
+    if (env.getenv("ZCODE_FILE_READ_ALLOW_LARGE_MAX_BYTES")) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.fmt.parseInt(usize, trimmed, 10)) |parsed| {
+            if (parsed > 0) return parsed;
+        } else |_| {}
+    }
+    const room_tokens = @import("../core/context_room.zig").remainingTokens() orelse
+        CONTEXT_ROOM_UNKNOWN_TOKENS;
+    return @max(default_max_bytes, room_tokens * CHARS_PER_TOKEN);
+}
+
+/// Tokens an `allow_large: true` Read may render to. Same budget as
+/// `allowLargeMaxBytes`, in the unit `enforceReadTokenCap` measures.
+fn allowLargeTokenCap(default_token_cap: usize) usize {
+    return @max(default_token_cap, allowLargeMaxBytes(0) / CHARS_PER_TOKEN);
+}
+
+/// The tokenizer's rough character-to-token exchange rate, the same 4 the
+/// skill-listing budget in `core/prompt_engine.zig` uses.
+const CHARS_PER_TOKEN: usize = 4;
+
+/// `readRange` plus the per-call switches. See `ReadOptions`.
+pub fn readRangeOpts(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    path: []const u8,
+    requested_max_bytes: usize,
+    offset: usize,
+    limit: usize,
+    opts: ReadOptions,
+) ![]u8 {
+    // "Images, PDFs, and notebooks keep their limits", so `allow_large` is
+    // dropped for those three before it can widen anything: the image branch
+    // base64-encodes (no line window to widen), the PDF branch reads pages,
+    // and a notebook's cells are capped by its own documented limit.
+    const allow_large = opts.allow_large and
+        !isImageExtension(path) and
+        !isPdfExtension(path) and
+        !std.mem.endsWith(u8, path, ".ipynb");
+    const max_bytes = if (allow_large)
+        allowLargeMaxBytes(requested_max_bytes)
+    else
+        requested_max_bytes;
+    const token_cap = if (allow_large)
+        allowLargeTokenCap(readTokenCap())
+    else
+        readTokenCap();
+    return readRangeInner(allocator, cwd, path, max_bytes, offset, limit, token_cap);
+}
+
+fn readRangeInner(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    path: []const u8,
+    max_bytes: usize,
+    offset: usize,
+    limit: usize,
+    token_cap: usize,
+) ![]u8 {
     // Image files: base64-encode for vision-capable models instead
     // of rejecting as binary. Returns a tagged block that providers
     // can detect and convert to native image content blocks.
@@ -922,7 +1193,7 @@ pub fn readRange(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
         if (offset == 0 and limit == 0 and st.size > max_bytes) {
             return std.fmt.allocPrint(
                 allocator,
-                "error: file '{s}' is {d} bytes, over the {d}-byte limit for reading a whole file in one result. Read it in pages instead -- Read with offset=1, limit=2000 (1-indexed start line, max lines) and walk forward -- or raise ZCODE_FILE_READ_MAX_BYTES if you genuinely need all of it at once.",
+                "error: file '{s}' is {d} bytes, over the {d}-byte limit for reading a whole file in one result. Read it in pages instead -- Read with offset=1, limit=2000 (1-indexed start line, max lines) and walk forward. When you genuinely need all of it at once (the user asked for the whole file), re-issue this Read with allow_large=true, which sizes the read against the room left in the context window instead of this limit. An operator can also raise ZCODE_FILE_READ_MAX_BYTES.",
                 .{ path, st.size, max_bytes },
             );
         }
@@ -1116,7 +1387,7 @@ pub fn readRange(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
         // Full file: wrap with cat -n style line numbers starting at 1.
         const numbered = try numberedReadOutput(allocator, text, 1);
         if (!was_truncated) {
-            if (try enforceReadTokenCap(allocator, path, numbered)) |err_msg| {
+            if (try enforceReadTokenCap(allocator, path, numbered, token_cap)) |err_msg| {
                 // The content was swapped for an error, so nothing was
                 // delivered -- leave the entry marked incomplete.
                 return err_msg;
@@ -1139,23 +1410,32 @@ pub fn readRange(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
     // Sliced read: find the byte range for lines [offset .. offset+limit).
     const start_line: usize = if (offset == 0) 1 else offset;
 
-    // Guard: offset past EOF. Previously we silently returned an
-    // empty slice here, which left the model guessing whether the
-    // file was empty, the offset was wrong, or something else had
-    // gone wrong. The reference (`claude-code-main/src/tools/
-    // FileReadTool`) returns a clear "offset N exceeds file length
-    // of M lines" error so the model can self-correct. We match.
+    // Offset past the last line. This returned an empty slice once, which
+    // left the model guessing whether the file was empty, the offset was
+    // wrong, or something else had gone wrong; then it returned a message
+    // opening with `error:`, which `agent_tools.outputStartsWithFailureMarker`
+    // reads as a failed tool call.
+    //
+    // Documented (Read tool behavior): "Reading an empty file returns a
+    // notice that the file exists but its contents are empty, and an `offset`
+    // past the last line returns a notice giving the file's line count." A
+    // NOTICE and an ERROR are different signals: on an error the model drops
+    // the tool and reaches for a shell command, on a notice it corrects the
+    // offset and reads again. So this carries the same line count as before,
+    // in the same `<system-reminder>` envelope the empty-file notice above
+    // uses, and no failure marker. The file's own text is deliberately absent
+    // -- that is what separates a notice from a silent clamp to page one.
     if (offset > 1) {
         const total_lines = countTotalLines(text);
         if (offset > total_lines) {
             return std.fmt.allocPrint(
                 allocator,
-                "error: offset {d} exceeds file length of {d} line{s} in '{s}'. Read with offset=1 (or omit offset) to start from the top, or pick an offset within [1, {d}].",
+                "<system-reminder>\nFile '{s}' has {d} line{s}, so offset {d} is past its last line and no content was returned. Re-issue Read with an offset within [1, {d}], or omit offset to start from the top.\n</system-reminder>",
                 .{
-                    offset,
+                    path,
                     total_lines,
                     if (total_lines == 1) @as([]const u8, "") else @as([]const u8, "s"),
-                    path,
+                    offset,
                     total_lines,
                 },
             );
@@ -1165,7 +1445,7 @@ pub fn readRange(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8
     const slice = sliceByLineRange(text, start_line, limit);
     const numbered = try numberedReadOutput(allocator, slice, start_line);
     if (!was_truncated) {
-        if (try enforceReadTokenCap(allocator, path, numbered)) |err_msg| {
+        if (try enforceReadTokenCap(allocator, path, numbered, token_cap)) |err_msg| {
             return err_msg;
         }
         return numbered;
@@ -1272,16 +1552,16 @@ fn sanitizedFileText(allocator: std.mem.Allocator, owned: []u8) ![]u8 {
     );
 }
 
-/// Check `content` against the Read token cap. Returns null when
-/// the content fits; returns an owned error string when it's over
-/// (and frees `content` as a side effect so the caller doesn't
-/// have to remember the double-handoff).
+/// Check `content` against `cap`, the Read token cap in force for THIS call:
+/// `readTokenCap()` normally, or the context-window-sized budget when the
+/// caller passed `allow_large`. Returns null when the content fits; returns an
+/// owned error string when it's over (and frees `content` as a side effect so
+/// the caller doesn't have to remember the double-handoff).
 ///
 /// Uses our conservative tokenizer estimate - slightly over-counts
 /// compared to real BPE, which is the safer direction for a context-
 /// budget guard.
-fn enforceReadTokenCap(allocator: std.mem.Allocator, path: []const u8, content: []u8) !?[]u8 {
-    const cap = readTokenCap();
+fn enforceReadTokenCap(allocator: std.mem.Allocator, path: []const u8, content: []u8, cap: usize) !?[]u8 {
     const tokenizer = @import("../core/tokenizer.zig");
     const estimated = tokenizer.estimateText("", "", content);
     if (estimated <= cap) return null;
@@ -1596,6 +1876,17 @@ pub fn writeApproved(
         return error.WriteTargetIsDirectory;
     }
 
+    // The two shared file-state guards, before read-before-write: both are
+    // about what is on disk rather than about what the caller has seen, and
+    // both refuse with advice the model can act on immediately ("run `p4
+    // edit`", "use a command that keeps the encoding") instead of sending it
+    // round the "Read it first" loop for a write that would be refused
+    // anyway. They cover append too -- appending UTF-8 to a Shift-JIS file,
+    // or to a file the depot is holding read-only, is as much a change as
+    // rewriting it.
+    if (try perforceReadOnlyRefusal(allocator, path, abs)) |msg| return msg;
+    if (try encodingRefusal(allocator, path, abs)) |msg| return msg;
+
     // Read-before-write enforcement for EXISTING files. Ports the
     // readFileState check from claude-code-main/src/tools/
     // FileWriteTool/FileWriteTool.ts. Without this, a model can
@@ -1895,6 +2186,10 @@ pub fn editApproved(
         );
     }
 
+    // The shared file-state guards -- see the pair in `writeApproved`.
+    if (try perforceReadOnlyRefusal(allocator, path, abs)) |msg| return msg;
+    if (try encodingRefusal(allocator, path, abs)) |msg| return msg;
+
     // Read-before-edit enforcement. Reject the edit if the model
     // hasn't called Read on this file yet. Ports the
     // readFileState check from claude-code-main/src/tools/
@@ -2151,6 +2446,10 @@ pub fn multiEdit(
             .{path},
         );
     }
+
+    // The shared file-state guards -- see the pair in `writeApproved`.
+    if (try perforceReadOnlyRefusal(allocator, path, abs)) |msg| return msg;
+    if (try encodingRefusal(allocator, path, abs)) |msg| return msg;
 
     if (!trackerWasRead(abs) and !readBeforeEditSkipEnvSet()) {
         return std.fmt.allocPrint(
@@ -4524,8 +4823,10 @@ test "readRange refuses a whole file over the byte limit and names the escape ha
     // Both numbers, so the model can tell how far over the limit it is.
     try testing.expect(std.mem.indexOf(u8, result, "5000 bytes") != null);
     try testing.expect(std.mem.indexOf(u8, result, "512-byte limit") != null);
-    // Both escape hatches the refusal is only honest with.
+    // Every escape hatch the refusal is only honest with: paging, the
+    // documented `allow_large` parameter, and the operator's byte override.
     try testing.expect(std.mem.indexOf(u8, result, "offset=1") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "allow_large=true") != null);
     try testing.expect(std.mem.indexOf(u8, result, "ZCODE_FILE_READ_MAX_BYTES") != null);
     // Must NOT leak Zig's raw error name, and must not carry content.
     try testing.expect(std.mem.indexOf(u8, result, "FileTooBig") == null);
@@ -4584,11 +4885,12 @@ test "readRange passes through small files untouched" {
     try testing.expect(std.mem.indexOf(u8, result, "bytes total") == null);
 }
 
-test "readRange returns a friendly error when offset is past EOF" {
-    // Previously we silently returned empty -- the model had no
-    // clue whether the file was empty or its offset was wrong.
-    // Now we match the reference and surface a concrete error
-    // listing the actual line count so the model can retry.
+test "readRange answers an offset past the last line with a notice, not an error" {
+    // Documented: "an `offset` past the last line returns a notice giving the
+    // file's line count". A notice, not an error -- the output must carry the
+    // line count AND must not open with a failure marker, because
+    // `agent_tools.outputStartsWithFailureMarker` turns such an opening into
+    // `is_error: true` on the wire and the model then abandons the tool.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -4598,16 +4900,20 @@ test "readRange returns a friendly error when offset is past EOF" {
 
     const result = try readRange(testing.allocator, cwd, "tiny.txt", 4096, 100, 5);
     defer testing.allocator.free(result);
-    try testing.expect(std.mem.indexOf(u8, result, "exceeds file length") != null);
-    try testing.expect(std.mem.indexOf(u8, result, "of 1 line") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "<system-reminder>") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "has 1 line,") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "offset 100 is past its last line") != null);
     try testing.expect(std.mem.indexOf(u8, result, "tiny.txt") != null);
-    // The file content should NOT appear in the error body.
+    // Not an error: no failure marker anywhere near the front.
+    try testing.expect(!std.mem.startsWith(u8, std.mem.trim(u8, result, " \t\r\n"), "error:"));
+    try testing.expect(std.mem.indexOf(u8, result, "error:") == null);
+    // The file content should NOT appear in the notice body.
     try testing.expect(std.mem.indexOf(u8, result, "only one line") == null);
 }
 
 test "readRange offset-at-last-line still succeeds" {
     // Edge: offset == total_lines should read the very last line,
-    // not fail with "exceeds file length".
+    // not report a past-the-end notice.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -4617,7 +4923,7 @@ test "readRange offset-at-last-line still succeeds" {
 
     const result = try readRange(testing.allocator, cwd, "three.txt", 4096, 3, 1);
     defer testing.allocator.free(result);
-    try testing.expect(std.mem.indexOf(u8, result, "exceeds") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "past its last line") == null);
     try testing.expect(std.mem.indexOf(u8, result, "c") != null);
 }
 
@@ -5121,4 +5427,297 @@ test "chooseGutterMode prefers the spelling the file actually contains" {
     // No spelling matches: the readable default, so the diagnostic quotes
     // the arrow-stripped form rather than a row with a field removed.
     try testing.expectEqual(GutterMode.arrow, try chooseGutterMode(alloc, "alpha\n", "9\tBob"));
+}
+
+// ── Non-UTF-8 refusal ────────────────────────────────────────────
+
+test "utf8PrefixIsValid tolerates a cut-off sequence only when truncated" {
+    // A whole file ending mid-sequence IS invalid UTF-8.
+    try testing.expect(!utf8PrefixIsValid("caf\xc3", false));
+    // The same bytes as the START of a longer file are just a read boundary.
+    try testing.expect(utf8PrefixIsValid("caf\xc3", true));
+    // A truncation allowance is not a licence: a byte sequence no UTF-8
+    // continuation could rescue still fails either way.
+    try testing.expect(!utf8PrefixIsValid("plain \xe9\xe8 bytes", true));
+    try testing.expect(!utf8PrefixIsValid("plain \xe9\xe8 bytes", false));
+    // A lone continuation byte has no lead and cannot be a cut sequence.
+    try testing.expect(!utf8PrefixIsValid("ok\x80", true));
+    // Valid multi-byte text passes in both readings.
+    try testing.expect(utf8PrefixIsValid("caf\xc3\xa9 \xe6\x97\xa5", true));
+    try testing.expect(utf8PrefixIsValid("caf\xc3\xa9 \xe6\x97\xa5", false));
+}
+
+test "write refuses a file that is not valid UTF-8 and leaves its bytes alone" {
+    // Documented: "The Edit, Write, and NotebookEdit tools refuse to change a
+    // file that isn't valid UTF-8 and lacks a little-endian UTF-16
+    // byte-order mark." Overwriting one does not edit the user's text, it
+    // replaces the file's encoding with UTF-8 and says nothing about it.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const legacy = "legacy \xe9\xe8 bytes\n"; // Windows-1252 / Latin-1 accents
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "legacy.txt", .data = legacy });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try write(testing.allocator, cwd, "legacy.txt", "REWRITTEN\n", false);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.startsWith(u8, result, "error:"));
+    try testing.expect(std.mem.indexOf(u8, result, "not valid UTF-8") != null);
+
+    const on_disk = try tmp.dir.readFileAlloc(rt.io, "legacy.txt", testing.allocator, .limited(4096));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings(legacy, on_disk);
+}
+
+test "write refuses an append to a non-UTF-8 file too" {
+    // Append is a change, and appending UTF-8 to a Shift-JIS file corrupts
+    // it just as surely as rewriting it -- so the append escape hatch from
+    // read-before-write does not carry over to this guard.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "legacy.txt", .data = "\x93\xfa\x96{\x8c\xea\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try write(testing.allocator, cwd, "legacy.txt", "more\n", true);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "not valid UTF-8") != null);
+}
+
+test "write accepts UTF-8, a UTF-16 LE BOM, an empty file and a new file" {
+    // The four shapes that must NOT be refused, or the guard would stop the
+    // tool working at all.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "utf8.txt", .data = "caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "utf16.txt", .data = "\xff\xfeh\x00i\x00" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "blank.txt", .data = "" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // The read-before-write gate is a different check; satisfy it so this
+    // test is only about the encoding guard.
+    _ = setenv("ZCODE_SKIP_READ_BEFORE_EDIT", "1", 1);
+    defer _ = unsetenv("ZCODE_SKIP_READ_BEFORE_EDIT");
+
+    for ([_][]const u8{ "utf8.txt", "utf16.txt", "blank.txt", "brand-new.txt" }) |name| {
+        const result = try write(testing.allocator, cwd, name, "OK\n", false);
+        defer testing.allocator.free(result);
+        testing.expect(std.mem.indexOf(u8, result, "not valid UTF-8") == null) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ name, result });
+            return err;
+        };
+    }
+}
+
+test "edit and multiEdit refuse a non-UTF-8 file as well" {
+    // "The Edit, Write, and NotebookEdit tools refuse ..." -- all three, and
+    // MultiEdit is Edit in bulk.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const legacy = "name \xe9\xe8 value\n";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "legacy.conf", .data = legacy });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    _ = setenv("ZCODE_SKIP_READ_BEFORE_EDIT", "1", 1);
+    defer _ = unsetenv("ZCODE_SKIP_READ_BEFORE_EDIT");
+
+    const edited = try edit(testing.allocator, cwd, "legacy.conf", "value", "other", false);
+    defer testing.allocator.free(edited);
+    try testing.expect(std.mem.indexOf(u8, edited, "not valid UTF-8") != null);
+
+    const multi = try multiEdit(
+        testing.allocator,
+        cwd,
+        "legacy.conf",
+        "[{\"old_string\":\"value\",\"new_string\":\"other\"}]",
+    );
+    defer testing.allocator.free(multi);
+    try testing.expect(std.mem.indexOf(u8, multi, "not valid UTF-8") != null);
+
+    const on_disk = try tmp.dir.readFileAlloc(rt.io, "legacy.conf", testing.allocator, .limited(4096));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings(legacy, on_disk);
+}
+
+// ── Perforce mode ────────────────────────────────────────────────
+
+test "CLAUDE_CODE_PERFORCE_MODE refuses a write to a read-only file" {
+    // Documented: "To keep Edit, Write, and NotebookEdit from overwriting
+    // read-only files in a Perforce workspace, set CLAUDE_CODE_PERFORCE_MODE
+    // to 1. Those tools then refuse to change read-only files and tell Claude
+    // to run `p4 edit` first."
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "locked.txt", .data = "KEEP\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "open.txt", .data = "KEEP\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    {
+        const locked = try tmp.dir.openFile(rt.io, "locked.txt", .{});
+        defer locked.close(rt.io);
+        try locked.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o444));
+    }
+
+    _ = setenv("ZCODE_SKIP_READ_BEFORE_EDIT", "1", 1);
+    defer _ = unsetenv("ZCODE_SKIP_READ_BEFORE_EDIT");
+    _ = setenv("CLAUDE_CODE_PERFORCE_MODE", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_PERFORCE_MODE");
+
+    const refused = try write(testing.allocator, cwd, "locked.txt", "NEW\n", false);
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "error:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "p4 edit") != null);
+
+    // Edit and MultiEdit refuse it too.
+    const refused_edit = try edit(testing.allocator, cwd, "locked.txt", "KEEP", "NEW", false);
+    defer testing.allocator.free(refused_edit);
+    try testing.expect(std.mem.indexOf(u8, refused_edit, "p4 edit") != null);
+
+    const on_disk = try tmp.dir.readFileAlloc(rt.io, "locked.txt", testing.allocator, .limited(4096));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("KEEP\n", on_disk);
+
+    // The WRITABLE control file in the same run is still written, so the
+    // refusal is about the mode bits and not about the mode disabling Write.
+    const allowed = try write(testing.allocator, cwd, "open.txt", "NEW\n", false);
+    defer testing.allocator.free(allowed);
+    try testing.expect(std.mem.indexOf(u8, allowed, "p4 edit") == null);
+}
+
+test "a read-only file is writable again with Perforce mode off" {
+    // Outside a Perforce workspace a read-only file is just a file, and the
+    // tool has no business inventing a checkout protocol for it. The guard
+    // must be entirely inert without the env var.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "ro.txt", .data = "KEEP\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    {
+        const file = try tmp.dir.openFile(rt.io, "ro.txt", .{});
+        defer file.close(rt.io);
+        try file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o444));
+    }
+
+    _ = setenv("ZCODE_SKIP_READ_BEFORE_EDIT", "1", 1);
+    defer _ = unsetenv("ZCODE_SKIP_READ_BEFORE_EDIT");
+    _ = unsetenv("CLAUDE_CODE_PERFORCE_MODE");
+
+    const result = try write(testing.allocator, cwd, "ro.txt", "NEW\n", false);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "p4 edit") == null);
+}
+
+// ── allow_large ──────────────────────────────────────────────────
+
+test "allow_large reads a whole file the default byte limit refuses" {
+    // Documented: Read "refuses a whole file over 256 KB, so Claude reads a
+    // larger file in pages with offset and limit. ... it can instead read the
+    // whole file ... in one call by setting allow_large: true." The marker is
+    // the file's LAST line, so a read that silently clamped to the first page
+    // would fail this too.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+    const context_room = @import("../core/context_room.zig");
+    context_room.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..4000) |i| {
+        try body.print(testing.allocator, "line {d} padding padding padding\n", .{i});
+    }
+    try body.appendSlice(testing.allocator, "BIG-TAIL-MARKER\n");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = body.items });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Without it: refused, with the parameter named as the way through.
+    const refused = try readRange(testing.allocator, cwd, "big.txt", 64 * 1024, 0, 0);
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "error:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "allow_large=true") != null);
+
+    // With it: the whole file, tail marker included.
+    const allowed = try readRangeOpts(testing.allocator, cwd, "big.txt", 64 * 1024, 0, 0, .{ .allow_large = true });
+    defer testing.allocator.free(allowed);
+    try testing.expect(!std.mem.startsWith(u8, allowed, "error:"));
+    try testing.expect(std.mem.indexOf(u8, allowed, "BIG-TAIL-MARKER") != null);
+    try testing.expect(std.mem.indexOf(u8, allowed, "line 0 padding") != null);
+}
+
+test "allow_large is sized against the room left, not unlimited" {
+    // "That read is sized against the room left in the session's context
+    // window instead of the default limits." A nearly-full window is still a
+    // limit: `allow_large` changes WHICH ceiling applies, it does not remove
+    // one, or a single Read could evict the conversation it was asked in.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+    const context_room = @import("../core/context_room.zig");
+    context_room.resetForTest();
+    defer context_room.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..4000) |i| {
+        try body.print(testing.allocator, "line {d} padding padding padding\n", .{i});
+    }
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = body.items });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // 1,000 tokens of room is 4,000 bytes, well under the file: refused even
+    // with allow_large, because there is nowhere to put it.
+    context_room.publish(1_000);
+    const refused = try readRangeOpts(testing.allocator, cwd, "big.txt", 4096, 0, 0, .{ .allow_large = true });
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "error:"));
+
+    // 100,000 tokens of room is 400,000 bytes, more than enough.
+    context_room.publish(100_000);
+    const allowed = try readRangeOpts(testing.allocator, cwd, "big.txt", 4096, 0, 0, .{ .allow_large = true });
+    defer testing.allocator.free(allowed);
+    try testing.expect(!std.mem.startsWith(u8, allowed, "error:"));
+    try testing.expect(std.mem.indexOf(u8, allowed, "line 3999 padding") != null);
 }

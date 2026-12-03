@@ -10,6 +10,7 @@ const mcp_name = @import("../core/mcp_name.zig");
 const mcp_args = @import("../core/mcp_args.zig");
 const shell_tool = @import("shell.zig");
 const file_tool = @import("file.zig");
+const bash_file_access = @import("../core/bash_file_access.zig");
 const git_tool = @import("git.zig");
 const ext_tool = @import("extended.zig");
 const todo_write = @import("todo_write.zig");
@@ -563,7 +564,58 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
         .max_chars = if (req.config_ctx) |c| c.bash_output_max_chars else 0,
     };
     const child_env: shell_tool.ChildEnv = .{ .settings_env = settings_env, .session_id = req.session_id };
-    return shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, child_env, limits);
+    const output = try shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, child_env, limits);
+    errdefer allocator.free(output);
+    try creditBashFileView(allocator, req.cwd, cmd, output);
+    return output;
+}
+
+/// Credit a `cat`/`head`/`grep`-style Bash command as a read of the file it
+/// printed, so a following Edit or Write on that file is not refused for want
+/// of a Read.
+///
+/// Documented (tools reference, Edit tool behavior): "Claude can also edit a
+/// file without a separate Read after viewing it with a Bash command such as
+/// `cat` or `grep`. Those commands are `cat`, `nl`, `bat`, `batcat`, `head`,
+/// `tail`, `sed -n 'X,Yp'`, `grep`, `egrep`, `fgrep`, and `rg`, each run on
+/// one file with no pipes or redirects. If the command printed none of the
+/// file's text, as when a search matches nothing, the read-before-edit check
+/// still applies." Write says the same: "Viewing the file with Bash also
+/// satisfies this requirement under the same rules."
+///
+/// zcode recorded a read only from its OWN file tools, so a session that
+/// looked at a file with `cat` -- which is what a model does when it wants
+/// the raw bytes rather than numbered lines -- then had every Write to it
+/// refused with "has not been read yet in this session", for a file it had
+/// just displayed in full.
+///
+/// Two conditions, both read off the shell result's own contract fields
+/// rather than by re-parsing its text: the command EXITED 0, and it printed
+/// something. `[noOutputExpected=true]` is emitted exactly when a successful
+/// command wrote nothing to stdout or stderr, which is the documented
+/// "printed none of the file's text" case (a `grep` that matched nothing) and
+/// the one that must NOT count.
+fn creditBashFileView(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    command: []const u8,
+    output: []const u8,
+) !void {
+    if (std.mem.indexOf(u8, output, "[exit_code=0]") == null) return;
+    if (std.mem.indexOf(u8, output, "[noOutputExpected=true]") != null) return;
+
+    const viewed = try bash_file_access.viewedFile(allocator, command) orelse return;
+    defer allocator.free(viewed);
+
+    const helpers = @import("helpers.zig");
+    const abs = helpers.normalizePath(allocator, cwd, viewed) catch return;
+    defer allocator.free(abs);
+    // Only an existing regular file: a `grep` over a path that no longer
+    // exists, or over a directory, viewed no file's contents.
+    const st = std.Io.Dir.cwd().statFile(rt.io, abs, .{}) catch return;
+    if (st.kind != .file) return;
+
+    file_tool.trackerRecordRead(allocator, abs);
 }
 
 /// Render the `[background_task_started=true]` result AND start accounting for
@@ -667,7 +719,15 @@ fn handleFileRead(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Too
             }
         }
     }
-    return file_tool.readRange(allocator, req.cwd, path, max_bytes, offset, limit);
+    // The documented `allow_large` escape hatch: with it set, the read is
+    // sized against the room left in the session's context window rather than
+    // against `resolveReadMaxBytes` and the token cap. Without the parameter
+    // a user who asks for a whole 350 KB file gets a refusal and a paging
+    // loop, which is the one case the parameter exists for.
+    const allow_large = parseBool(getArg(req.args, "allow_large") orelse "false");
+    return file_tool.readRangeOpts(allocator, req.cwd, path, max_bytes, offset, limit, .{
+        .allow_large = allow_large,
+    });
 }
 
 /// tools-19: parse a PDF page range like "5" (single page) or "1-5"
@@ -920,7 +980,14 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
         if (edit_mode == .delete) break :blk ""; // unused
         return missingArg(allocator, "source");
     };
-    const cell_type = getArg(req.args, "cell_type") orelse "code";
+    // An ABSENT `cell_type` arrives as the empty string, not as "code".
+    // Defaulting it here erased the difference between "the caller asked for
+    // a code cell" and "the caller named no type at all", and `insert`
+    // documents the second as a refusal: "Requires `cell_type` set to `code`
+    // or `markdown`". With the default applied first, a typeless insert wrote
+    // a code cell and reported success. `notebookEditAt` owns the per-mode
+    // rule -- see `notebook.EditMode.requiresCellType`.
+    const cell_type = std.mem.trim(u8, getArg(req.args, "cell_type") orelse "", " \t\r\n");
     // `cell_number` is zcode's 0-based position; `cell_id` is the
     // reference's field, which carries the notebook's OWN nbformat cell
     // identifier (a string). Both land here, so the value is classified
@@ -4032,4 +4099,105 @@ test "an approved path-safety verdict is not then refused by the floor" {
 
     const default_request = ToolExecutionRequest{ .name = "Delete", .args = "path=.git/index.lock", .cwd = "." };
     try testing.expect(!default_request.path_safety_approved);
+}
+
+test "viewing a file with Bash satisfies read-before-write" {
+    // Documented (Write tool behavior): "Viewing the file with Bash also
+    // satisfies this requirement under the same rules described in Edit tool
+    // behavior" -- and that list of rules names `cat` first. zcode recorded a
+    // read only from its own file tools, so a session that looked at a file
+    // with `cat` then had every Write to it refused for want of a Read.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "plain.txt", .data = "plain ascii\n" });
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+
+    // Before: a Write to a file nothing has read is refused.
+    const refused = try dispatch(allocator, null, .{
+        .name = "Write",
+        .args = "\"file_path\":\"plain.txt\",\"content\":\"REWRITTEN\"",
+        .cwd = root,
+    });
+    defer allocator.free(refused);
+    testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null) catch |err| {
+        std.debug.print("unread Write said: {s}\n", .{refused});
+        return err;
+    };
+
+    // The view.
+    const viewed = try dispatch(allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"cat plain.txt\"",
+        .cwd = root,
+    });
+    defer allocator.free(viewed);
+    testing.expect(std.mem.indexOf(u8, viewed, "plain ascii") != null) catch |err| {
+        std.debug.print("cat said: {s}\n", .{viewed});
+        return err;
+    };
+
+    // After: the same Write goes through.
+    const allowed = try dispatch(allocator, null, .{
+        .name = "Write",
+        .args = "\"file_path\":\"plain.txt\",\"content\":\"REWRITTEN\"",
+        .cwd = root,
+    });
+    defer allocator.free(allowed);
+    testing.expect(std.mem.indexOf(u8, allowed, "has not been read yet") == null) catch |err| {
+        std.debug.print("Write after cat said: {s}\n", .{allowed});
+        return err;
+    };
+
+    const on_disk = try tmp.dir.readFileAlloc(rt.io, "plain.txt", allocator, .limited(4096));
+    defer allocator.free(on_disk);
+    try testing.expectEqualStrings("REWRITTEN", on_disk);
+}
+
+test "a Bash command that printed none of the file's text credits no read" {
+    // Documented: "If the command printed none of the file's text, as when a
+    // search matches nothing, the read-before-edit check still applies." A
+    // grep that matched nothing showed the model none of the file, so the
+    // Write after it would still be blind.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "plain.txt", .data = "plain ascii\n" });
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+
+    const searched = try dispatch(allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"grep NOTHING-MATCHES-THIS plain.txt\"",
+        .cwd = root,
+    });
+    defer allocator.free(searched);
+
+    const refused = try dispatch(allocator, null, .{
+        .name = "Write",
+        .args = "\"file_path\":\"plain.txt\",\"content\":\"REWRITTEN\"",
+        .cwd = root,
+    });
+    defer allocator.free(refused);
+    testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null) catch |err| {
+        std.debug.print("grep said: {s}\nWrite said: {s}\n", .{ searched, refused });
+        return err;
+    };
+
+    const on_disk = try tmp.dir.readFileAlloc(rt.io, "plain.txt", allocator, .limited(4096));
+    defer allocator.free(on_disk);
+    try testing.expectEqualStrings("plain ascii\n", on_disk);
 }

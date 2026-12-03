@@ -162,6 +162,7 @@ comptime {
     _ = @import("core/autocompact_threshold.zig");
     _ = @import("core/post_compact_files.zig");
     _ = @import("core/context_management.zig");
+    _ = @import("core/context_room.zig");
     _ = @import("core/keep_window_compact.zig");
     // KAIROS modules. cron.zig is only reached through function-body imports
     // (tool_dispatch.getCronStore), so its tests — and the new per-project
