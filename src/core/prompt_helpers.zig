@@ -479,74 +479,18 @@ pub fn renderDynamicSystemPolicy(
         );
     }
 
-    // Gate the recalled-memory render on the auto-memory gate (memory-10).
-    // When auto-memory is disabled (--bare, ZCODE_DISABLE_AUTO_MEMORY, or an
-    // explicit auto_memory_enabled=false setting), skip loading and rendering
-    // persistent memory so those users do not pay the input-token cost.
-    if (memory_gate.isAutoMemoryEnabled(cfg)) {
-        // memory-02: emit the four-type taxonomy + save-instruction block once
-        // per turn, before the recalled-memory render. This is additive
-        // educational text that teaches the model when/how to write memories;
-        // the recalled-memory block below is the relevance-selected content.
-        // Best-effort: a failure here must not abort the whole prompt build.
-        if (memory_gate.getAutoMemPath(allocator, cfg)) |auto_mem_dir| {
-            defer allocator.free(auto_mem_dir);
-            //
-            // bench-r10 (a): a headless turn gets the COMPACT block (see
-            // `memory_prompt.buildMemoryLinesCompact` for what it keeps and
-            // why). The full version is ~14 KB of every request and is mostly
-            // worked examples of noticing things across a conversation, which
-            // a one-shot `-p` run does not have. Writing a memory still
-            // works, and the always-loaded MEMORY.md index below is rendered
-            // either way, so recall is untouched.
-            const taxonomy_build = if (is_headless)
-                memory_prompt.buildMemoryLinesCompact(allocator, auto_mem_dir)
-            else
-                memory_prompt.buildMemoryLines(allocator, auto_mem_dir);
-            if (taxonomy_build) |taxonomy| {
-                defer allocator.free(taxonomy);
-                try out.writer().print("\n{s}\n", .{taxonomy});
-            } else |err| {
-                std.log.debug("prompt: memory taxonomy build failed: {s}", .{@errorName(err)});
-            }
-
-            // memory-04 + memory-11: always load the per-project MEMORY.md index
-            // into the system prompt, enforcing the 200-line / 25000-byte dual
-            // cap with a named-cap truncation warning. This is a distinct
-            // surface from the recalled per-entry memories below: the index is
-            // the curated always-loaded pointer file; the per-entry render is
-            // the relevance-selected detail. Best-effort: a read/build failure
-            // must not abort the whole prompt build.
-            renderMemoryIndex(allocator, &out, auto_mem_dir) catch |err| {
-                std.log.debug("prompt: MEMORY.md index render failed: {s}", .{@errorName(err)});
-            };
-        } else |err| {
-            std.log.debug("prompt: auto-mem path resolve failed: {s}", .{@errorName(err)});
-        }
-
-        const memories = memory.loadAllWithWorkspace(allocator, cwd) catch |err| blk: {
-            std.log.debug("prompt: memory load failed: {s}", .{@errorName(err)});
-            break :blk try allocator.alloc(memory.MemoryEntry, 0);
-        };
-        defer {
-            for (memories) |*e| {
-                var entry = e.*;
-                entry.deinit(allocator);
-            }
-            allocator.free(memories);
-        }
-        if (memories.len > 0) {
-            // memory-03: the deterministic keyword scorer is the offline/no-network
-            // default. The optional Sonnet relevance selector (memory_relevance.zig)
-            // layers on top of this at call sites that have a provider handle and
-            // network allowed; it is never the only path. Cap raised from 4 to 5 to
-            // match the reference's "up to 5" selection size.
-            const mem_text = memory.renderRelevantForPrompt(allocator, memories, user_turn, 5) catch "";
-            defer if (mem_text.len > 0) allocator.free(mem_text);
-            if (mem_text.len > 0) {
-                try out.writer().print("\n{s}", .{mem_text});
-            }
-        }
+    // The auto-memory region is PER-USER context: every one of its three
+    // sub-blocks is keyed to the running user's own memory directory, which
+    // sits under their home. `--exclude-dynamic-system-prompt-sections` moves
+    // the whole region into the first user message instead (see
+    // `renderPerUserMemoryContext`), so the system prefix two different users
+    // running the same task send is byte-identical and the provider's prompt
+    // cache can be shared across them. The caller
+    // (`prompt_engine.build`) renders the region itself in that case.
+    if (!cfg.exclude_dynamic_system_prompt_sections) {
+        const per_user = try renderPerUserMemoryContext(allocator, cfg, cwd, user_turn, is_headless);
+        defer allocator.free(per_user);
+        try out.writer().writeAll(per_user);
     }
 
     if (prompt_mode == .planning) {
@@ -583,6 +527,102 @@ pub fn renderDynamicSystemPolicy(
             "\n# Review mode\n" ++
                 "REVIEW MODE IS ACTIVE. Use read-only tools only. Do NOT edit files, run mutating commands, create commits, or change repository state. Review the target like a code reviewer: prioritize correctness bugs, behavioral regressions, missing tests, security risks, and risky assumptions. Findings must come first, ordered by severity, and grounded in file:line references when available. Keep summaries secondary. If you find no issues, say that explicitly and mention residual test gaps or risk.\n",
         );
+    }
+
+    return out.toOwnedSlice();
+}
+
+/// Render the per-user auto-memory region: the memory taxonomy + save
+/// instructions, the always-loaded `MEMORY.md` index, and the relevance-
+/// selected recalled memories.
+///
+/// Returns the empty string when auto-memory is off for this run (`--bare`,
+/// `ZCODE_DISABLE_AUTO_MEMORY`, or an explicit `auto_memory_enabled=false`
+/// setting) -- memory-10: those users do not pay the input-token cost.
+///
+/// This is the one region of the prompt that names a path under the running
+/// user's home directory, which is why it is a function of its own rather
+/// than inline in `renderDynamicSystemPolicy`: with
+/// `--exclude-dynamic-system-prompt-sections` the same bytes are rendered into
+/// the first user message instead of the system block. The leading newlines
+/// are part of the block so either destination gets identical spacing.
+///
+/// Every step is best-effort: a memory directory that cannot be resolved, an
+/// index that cannot be read, or a taxonomy that cannot be built must not
+/// abort the prompt build.
+///
+/// Caller owns the returned slice.
+pub fn renderPerUserMemoryContext(
+    allocator: std.mem.Allocator,
+    cfg: *const config_mod.Config,
+    cwd: []const u8,
+    user_turn: []const u8,
+    is_headless: bool,
+) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+
+    if (!memory_gate.isAutoMemoryEnabled(cfg)) return out.toOwnedSlice();
+
+    // memory-02: emit the four-type taxonomy + save-instruction block once
+    // per turn, before the recalled-memory render. This is additive
+    // educational text that teaches the model when/how to write memories;
+    // the recalled-memory block below is the relevance-selected content.
+    if (memory_gate.getAutoMemPath(allocator, cfg)) |auto_mem_dir| {
+        defer allocator.free(auto_mem_dir);
+        //
+        // bench-r10 (a): a headless turn gets the COMPACT block (see
+        // `memory_prompt.buildMemoryLinesCompact` for what it keeps and
+        // why). The full version is ~14 KB of every request and is mostly
+        // worked examples of noticing things across a conversation, which
+        // a one-shot `-p` run does not have. Writing a memory still
+        // works, and the always-loaded MEMORY.md index below is rendered
+        // either way, so recall is untouched.
+        const taxonomy_build = if (is_headless)
+            memory_prompt.buildMemoryLinesCompact(allocator, auto_mem_dir)
+        else
+            memory_prompt.buildMemoryLines(allocator, auto_mem_dir);
+        if (taxonomy_build) |taxonomy| {
+            defer allocator.free(taxonomy);
+            try out.writer().print("\n{s}\n", .{taxonomy});
+        } else |err| {
+            std.log.debug("prompt: memory taxonomy build failed: {s}", .{@errorName(err)});
+        }
+
+        // memory-04 + memory-11: always load the per-project MEMORY.md index,
+        // enforcing the 200-line / 25000-byte dual cap with a named-cap
+        // truncation warning. This is a distinct surface from the recalled
+        // per-entry memories below: the index is the curated always-loaded
+        // pointer file; the per-entry render is the relevance-selected detail.
+        renderMemoryIndex(allocator, &out, auto_mem_dir) catch |err| {
+            std.log.debug("prompt: MEMORY.md index render failed: {s}", .{@errorName(err)});
+        };
+    } else |err| {
+        std.log.debug("prompt: auto-mem path resolve failed: {s}", .{@errorName(err)});
+    }
+
+    const memories = memory.loadAllWithWorkspace(allocator, cwd) catch |err| blk: {
+        std.log.debug("prompt: memory load failed: {s}", .{@errorName(err)});
+        break :blk try allocator.alloc(memory.MemoryEntry, 0);
+    };
+    defer {
+        for (memories) |*e| {
+            var entry = e.*;
+            entry.deinit(allocator);
+        }
+        allocator.free(memories);
+    }
+    if (memories.len > 0) {
+        // memory-03: the deterministic keyword scorer is the offline/no-network
+        // default. The optional Sonnet relevance selector (memory_relevance.zig)
+        // layers on top of this at call sites that have a provider handle and
+        // network allowed; it is never the only path. Cap raised from 4 to 5 to
+        // match the reference's "up to 5" selection size.
+        const mem_text = memory.renderRelevantForPrompt(allocator, memories, user_turn, 5) catch "";
+        defer if (mem_text.len > 0) allocator.free(mem_text);
+        if (mem_text.len > 0) {
+            try out.writer().print("\n{s}", .{mem_text});
+        }
     }
 
     return out.toOwnedSlice();
@@ -2442,4 +2482,100 @@ test "DISABLE_PROMPT_CACHING empties the cache hints, which is how every provide
         @as(usize, 0),
         (try buildCacheHints(a, &cfg, "policy", &.{}, &.{}, &.{}, &.{})).len,
     );
+}
+
+test "bench-r12: --exclude-dynamic-system-prompt-sections lifts the auto-memory region out of the system policy" {
+    // "Move per-user context, such as the auto memory location, out of the
+    // system prompt and into the first user message. Improves prompt-cache
+    // reuse across different users and machines running the same task."
+    //
+    // The auto-memory region is the one part of the system prompt that spells
+    // out a path under the running user's home, so it is what makes two users
+    // running the same task send different -- and therefore unshareable --
+    // cacheable system prefixes.
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `tmpDirPath` resolves a real path, so both directories have to exist.
+    try tmp.dir.createDirPath(rt.io, "per-user-memory");
+    try tmp.dir.createDirPath(rt.io, "repo");
+    const mem_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "per-user-memory");
+    defer allocator.free(mem_dir);
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    // Decisive tri-state so the gate does not depend on the ambient env.
+    cfg.auto_memory_enabled = true;
+    try cfg.setOwnedString(allocator, &cfg.auto_memory_directory, mem_dir);
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(cwd);
+
+    // Without the flag the region rides in the system block, exactly as before.
+    const included = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        cwd,
+        "hello",
+        "default",
+        "",
+        "",
+        .execution,
+        true,
+        &.{},
+    );
+    defer allocator.free(included);
+    try testing.expect(std.mem.indexOf(u8, included, "# auto memory") != null);
+    try testing.expect(std.mem.indexOf(u8, included, mem_dir) != null);
+
+    // With the flag the system block carries neither the section nor the path.
+    cfg.exclude_dynamic_system_prompt_sections = true;
+    const excluded = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        cwd,
+        "hello",
+        "default",
+        "",
+        "",
+        .execution,
+        true,
+        &.{},
+    );
+    defer allocator.free(excluded);
+    try testing.expect(std.mem.indexOf(u8, excluded, "# auto memory") == null);
+    try testing.expect(std.mem.indexOf(u8, excluded, mem_dir) == null);
+    // Everything else is untouched: the flag relocates one region, it is not
+    // a switch for the rest of the session guidance.
+    try testing.expect(std.mem.indexOf(u8, excluded, "Before ending your turn") != null);
+
+    // And the region itself is still produced -- the flag moves it, it never
+    // drops it, so a run with the flag still knows where to read and write
+    // memory.
+    const relocated = try renderPerUserMemoryContext(allocator, &cfg, cwd, "hello", true);
+    defer allocator.free(relocated);
+    try testing.expect(std.mem.indexOf(u8, relocated, "# auto memory") != null);
+    try testing.expect(std.mem.indexOf(u8, relocated, mem_dir) != null);
+    // The relocated bytes are the same bytes, so neither destination sees a
+    // different memory policy from the other.
+    const inline_start = std.mem.indexOf(u8, included, "# auto memory") orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, included[inline_start..], std.mem.trim(u8, relocated, "\n")) != null);
+}
+
+test "bench-r12: auto-memory off means no per-user context to relocate" {
+    const allocator = testing.allocator;
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    cfg.auto_memory_enabled = false;
+
+    const rendered = try renderPerUserMemoryContext(allocator, &cfg, "/tmp/zcode-test", "hello", true);
+    defer allocator.free(rendered);
+    try testing.expectEqualStrings("", rendered);
 }

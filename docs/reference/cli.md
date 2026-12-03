@@ -110,6 +110,8 @@ Flags:
       --system-prompt <text>      Full replacement for the default system prompt
       --system-prompt-file <path> Read --system-prompt from a file
       --safe-mode                 Disable CLAUDE.md/skills/plugins/hooks/MCP/commands/output-styles for this run
+      --exclude-dynamic-system-prompt-sections
+                                  Move per-user context (the auto-memory location) out of the system prompt into the first user message, for prompt-cache reuse across users
       --init-only                 Run Setup and SessionStart hooks, then exit without starting a conversation
       --init                      Run Setup hooks with the "init" matcher before the session (--print only)
       --maintenance               Run Setup hooks with the "maintenance" matcher before the session (--print only)

@@ -3411,6 +3411,10 @@ pub const AgentRuntime = struct {
                 // (local/ollama) keep the contract + nudges.
                 const native_mode = provider_caps.nativeToolsReliable(self.active_provider, false);
                 built.envelope.envelope.suppress_response_contract = native_mode;
+                // The same answer decides whether the prose [TOOLS] registry
+                // in the user packet repeats the schemas the request is about
+                // to carry natively. See `types.PromptEnvelope`'s field doc.
+                built.envelope.envelope.native_tools_advertised = native_mode;
 
                 var rendered_prompt = try prompt_engine.renderPromptPacket(self.allocator, &built.envelope.envelope);
                 defer rendered_prompt.deinit(self.allocator);
@@ -9863,6 +9867,15 @@ pub const AgentRuntime = struct {
         built.envelope.envelope.mcp_server_instructions = mcp_instruction_delta.instructions[0..mcp_instruction_delta.count];
         if (owned_deferred_mcp_names) |names| {
             built.envelope.envelope.deferred_mcp_tool_names = names;
+        }
+        // This is a diagnostic render of the SAME packet the turn would send,
+        // so it has to make the same two provider-shaped decisions the main
+        // loop makes -- otherwise the reported prompt size is of a packet
+        // nothing sends.
+        {
+            const native_mode = provider_caps.nativeToolsReliable(self.active_provider, false);
+            built.envelope.envelope.suppress_response_contract = native_mode;
+            built.envelope.envelope.native_tools_advertised = native_mode;
         }
 
         var rendered = try prompt_engine.renderPromptPacket(self.allocator, &built.envelope.envelope);

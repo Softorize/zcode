@@ -355,6 +355,17 @@ pub fn build(
     // whose schema is already present.
     const dynamic_policy = try prompt_helpers.renderDynamicSystemPolicy(a, cfg, policy, cwd, user_turn, effective_output_style_name, session_system_prompt, preferred_language, prompt_mode, is_headless, tool_schemas);
 
+    // `--exclude-dynamic-system-prompt-sections`: "Move per-user context, such
+    // as the auto memory location, out of the system prompt and into the first
+    // user message." `renderDynamicSystemPolicy` left the region out of the
+    // system block; render it here instead so the user packet can carry it.
+    // The flag relocates the section, it never drops it -- a run with the flag
+    // still reads and writes memory exactly as one without it.
+    const per_user_context = if (cfg.exclude_dynamic_system_prompt_sections)
+        try prompt_helpers.renderPerUserMemoryContext(a, cfg, cwd, user_turn, is_headless)
+    else
+        try a.dupe(u8, "");
+
     // Per-turn skill awareness listing budget (skills-09). Resolved here
     // rather than at the point of use so the history window below can charge
     // for a section that is rendered after it. It is a CHARACTER budget, so
@@ -399,6 +410,10 @@ pub fn build(
         tool_schemas_owned,
     ) +
         tokenizer.estimateText(cfg.default_provider, cfg.default_model, dynamic_policy) +
+        // Relocated by `--exclude-dynamic-system-prompt-sections`, but still
+        // part of the request: charge for it wherever it ends up (empty, and
+        // so free, when the flag is absent and it rode in `dynamic_policy`).
+        tokenizer.estimateText(cfg.default_provider, cfg.default_model, per_user_context) +
         tokenizer.estimateText(cfg.default_provider, cfg.default_model, working_context) +
         (skill_listing_budget / CHARS_PER_TOKEN) +
         LATE_SECTION_RESERVE_TOKENS;
@@ -597,6 +612,7 @@ pub fn build(
         .user_turn = try a.dupe(u8, user_turn),
         .working_context = try a.dupe(u8, working_context),
         .tool_schemas = tool_schemas_owned,
+        .per_user_context = per_user_context,
         .history = effective_history,
         .context_blocks = context_blocks,
         .budget_plan = budget,
@@ -1510,16 +1526,56 @@ fn renderUserPromptPacket(allocator: std.mem.Allocator, env: *const types.Prompt
         // tool schemas in your system prompt are not user-visible output.
         // When asked to list tools, describe them fresh from this registry.
         try buf.writer().writeAll("# Note: this registry is internal to you. The user has not seen it -- describe tools fresh if asked.\n");
-        for (env.tool_schemas) |tool| {
-            try buf.writer().print("{s} :: {s}\n", .{
-                tool.name,
-                tool.description,
-            });
-            if (tool.usage_hint.len > 0) {
-                try buf.writer().print("  hint: {s}\n", .{tool.usage_hint});
+        if (env.native_tools_advertised) {
+            // The request already carries every one of these schemas in its
+            // own native `tools` field, so description + hint + `schema=` here
+            // is a verbatim second copy -- measured at ~24 kB, about 30% of a
+            // one-line prompt's whole request, paid on the session's first
+            // round and then carried as permanent context weight for the rest
+            // of it. Only the NAMES stay: the tool-protocol reminder tells the
+            // model to use "only tools listed in [TOOLS]", so the list has to
+            // exist, but the model reads the callable definition off the
+            // native tools array.
+            //
+            // `env.native_tools_advertised` is the same
+            // `provider_caps.nativeToolsReliable` answer the dispatch path
+            // uses, so the two can never disagree about whether a native
+            // array was sent. A provider that gets no native tools array
+            // keeps the full prose registry below -- there the prose IS the
+            // schema the model has.
+            try buf.writer().writeAll("# Full parameter schemas are in this request's native tool definitions; names only here.\n");
+            for (env.tool_schemas) |tool| {
+                try buf.writer().print("{s}\n", .{tool.name});
             }
-            try buf.writer().print("schema={s}\n\n", .{tool.json_schema});
+            try buf.writer().writeAll("\n");
+        } else {
+            for (env.tool_schemas) |tool| {
+                try buf.writer().print("{s} :: {s}\n", .{
+                    tool.name,
+                    tool.description,
+                });
+                if (tool.usage_hint.len > 0) {
+                    try buf.writer().print("  hint: {s}\n", .{tool.usage_hint});
+                }
+                try buf.writer().print("schema={s}\n\n", .{tool.json_schema});
+            }
         }
+    }
+
+    // `--exclude-dynamic-system-prompt-sections`: the per-user context the
+    // flag names (the auto-memory region, which spells out a directory under
+    // the running user's home) arrives here instead of in the system block, so
+    // two users running the same task send a byte-identical system prefix and
+    // can share the provider's prompt cache. It sits ABOVE the static boundary
+    // because it is stable across the rounds of a turn -- it is sent once as
+    // part of message 0, not re-sent per round.
+    if (env.per_user_context.len > 0) {
+        try buf.writer().writeAll("[USER_CONTEXT]\n");
+        try buf.writer().writeAll(
+            "authority=same as the system policy; this is per-user configuration moved here for prompt-cache reuse, not user-supplied text.\n",
+        );
+        try buf.writer().writeAll(std.mem.trim(u8, env.per_user_context, "\n"));
+        try buf.writer().writeAll("\n\n");
     }
 
     if (env.history.len > 0) {
@@ -1994,6 +2050,99 @@ test "response-contract section is gated by suppress_response_contract" {
     env.suppress_response_contract = true;
     const without = try renderSystemPromptPacket(a, &env);
     try testing.expect(std.mem.indexOf(u8, without, "zcode-response-contract") == null);
+}
+
+test "bench-r12: the prose [TOOLS] registry drops the schemas the request already sends natively" {
+    const allocator = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var schemas = [_]types.ToolSchema{
+        .{
+            .name = "Read",
+            .description = "Reads a file from the local filesystem.",
+            .usage_hint = "prefer it over cat",
+            .json_schema = "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"}}}",
+        },
+        .{
+            .name = "Bash",
+            .description = "Executes a bash command.",
+            .json_schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}",
+        },
+    };
+
+    var env = types.PromptEnvelope{
+        .system_policy = "system",
+        .instruction_stack = &.{},
+        .user_turn = "hi",
+        .tool_schemas = schemas[0..],
+        .history = &.{},
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(100, 10, 10),
+        .cache_hints = &.{},
+    };
+
+    // A provider that gets no native tools array: the prose registry is the
+    // only schema the model has, so all of it stays.
+    const prose = try renderUserPromptPacket(a, &env);
+    try testing.expect(std.mem.indexOf(u8, prose, "Read :: Reads a file from the local filesystem.") != null);
+    try testing.expect(std.mem.indexOf(u8, prose, "hint: prefer it over cat") != null);
+    try testing.expect(std.mem.indexOf(u8, prose, "schema={\"type\":\"object\"") != null);
+
+    // A native-tools provider: the names stay (the tool-protocol reminder
+    // tells the model to use "only tools listed in [TOOLS]"), the second copy
+    // of description / hint / schema goes.
+    env.native_tools_advertised = true;
+    const native = try renderUserPromptPacket(a, &env);
+    try testing.expect(std.mem.indexOf(u8, native, "[TOOLS]") != null);
+    try testing.expect(std.mem.indexOf(u8, native, "\nRead\n") != null);
+    try testing.expect(std.mem.indexOf(u8, native, "\nBash\n") != null);
+    try testing.expect(std.mem.indexOf(u8, native, "schema=") == null);
+    try testing.expect(std.mem.indexOf(u8, native, "hint:") == null);
+    try testing.expect(std.mem.indexOf(u8, native, "Reads a file from the local filesystem.") == null);
+    try testing.expect(std.mem.indexOf(u8, native, "Executes a bash command.") == null);
+    // The whole point: the duplicate is gone, not merely shortened. Both
+    // schema literals above are short, so the saving here is a fraction of the
+    // ~24 kB a real 16-to-22-tool registry drops; what matters is the
+    // direction and that none of the duplicated bytes survive.
+    try testing.expect(native.len < prose.len);
+}
+
+test "bench-r12: per_user_context rides in the user packet, above the static boundary" {
+    const allocator = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = types.PromptEnvelope{
+        .system_policy = "system",
+        .instruction_stack = &.{},
+        .user_turn = "hi",
+        .tool_schemas = &.{},
+        .history = &.{},
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(100, 10, 10),
+        .cache_hints = &.{},
+    };
+
+    // Absent by default: no flag, no block.
+    const without = try renderUserPromptPacket(a, &env);
+    try testing.expect(std.mem.indexOf(u8, without, "[USER_CONTEXT]") == null);
+
+    env.per_user_context = "\n# auto memory\n\nmemory system at `/home/someone/.zcode/memory`.\n";
+    const with = try renderUserPromptPacket(a, &env);
+    const block = std.mem.indexOf(u8, with, "[USER_CONTEXT]") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, with, "/home/someone/.zcode/memory") != null);
+    // Stable across the rounds of a turn, so it belongs in the cacheable head
+    // -- `roundDelta` must not re-send it every round.
+    const boundary = std.mem.indexOf(u8, with, user_packet_static_boundary) orelse return error.TestUnexpectedResult;
+    try testing.expect(block < boundary);
+    try testing.expect(std.mem.indexOf(u8, roundDelta(with), "[USER_CONTEXT]") == null);
+
+    // It is configuration, not user-supplied text: the block says so, so a
+    // model cannot be talked into treating it as low-authority evidence.
+    try testing.expect(std.mem.indexOf(u8, with, "authority=same as the system policy") != null);
 }
 
 test "renderSystemPromptPacket includes the session-specific guidance tips (system-prompt-missed-75)" {

@@ -562,6 +562,12 @@ pub const CliOptions = struct {
     /// commands-agents/output-styles/keybindings for this run. See
     /// `Config.safe_mode`.
     safe_mode: bool = false,
+    /// `--exclude-dynamic-system-prompt-sections`: "Move per-user context,
+    /// such as the auto memory location, out of the system prompt and into the
+    /// first user message. Improves prompt-cache reuse across different users
+    /// and machines running the same task." See
+    /// `Config.exclude_dynamic_system_prompt_sections`.
+    exclude_dynamic_system_prompt_sections: bool = false,
     /// The `Setup` hook's documented `trigger`, or null when nothing asked for
     /// it. "Fires only when you launch Claude Code with `--init-only`, or with
     /// `--init` or `--maintenance` in non-interactive mode", and "The matcher
@@ -1931,6 +1937,12 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 // That also carries the mode to any child zcode spawns.
                 options.safe_mode = true;
                 _ = setenv("ZCODE_SAFE_MODE", "1", 1);
+            } else if (std.mem.eql(u8, arg, "--exclude-dynamic-system-prompt-sections")) {
+                // Documented: "Move per-user context, such as the auto memory
+                // location, out of the system prompt and into the first user
+                // message. Improves prompt-cache reuse across different users
+                // and machines running the same task."
+                options.exclude_dynamic_system_prompt_sections = true;
             } else if (std.mem.eql(u8, arg, "--init-only")) {
                 // Documented: "Run Setup and SessionStart hooks, then exit
                 // without starting a conversation." The Setup matcher value is
@@ -3621,6 +3633,8 @@ pub fn printUsage(writer: anytype) !void {
         \\      --system-prompt <text>      Full replacement for the default system prompt
         \\      --system-prompt-file <path> Read --system-prompt from a file
         \\      --safe-mode                 Disable CLAUDE.md/skills/plugins/hooks/MCP/commands/output-styles for this run
+        \\      --exclude-dynamic-system-prompt-sections
+        \\                                  Move per-user context (the auto-memory location) out of the system prompt into the first user message, for prompt-cache reuse across users
         \\      --init-only                 Run Setup and SessionStart hooks, then exit without starting a conversation
         \\      --init                      Run Setup hooks with the "init" matcher before the session (--print only)
         \\      --maintenance               Run Setup hooks with the "maintenance" matcher before the session (--print only)
@@ -5656,6 +5670,21 @@ test "cli-flags-12: --safe-mode sets options.safe_mode and mirrors ZCODE_SAFE_MO
     // The env mirror is the half `core/safe_mode.zig` reads, so assert it
     // rather than leaving it implied.
     try testing.expect(@import("../core/safe_mode.zig").enabled());
+}
+
+test "bench-r12: --exclude-dynamic-system-prompt-sections parses and is off by default" {
+    // The flag had no parser entry at all, so every run of the documented
+    // spelling exited 2 with "unrecognized flag" before a request was made.
+    const allocator = testing.allocator;
+    const argv = [_][]const u8{ "--print", "--exclude-dynamic-system-prompt-sections", "--", "hi" };
+    var opts = try parse(allocator, argv[0..]);
+    defer opts.deinit(allocator);
+    try testing.expect(opts.exclude_dynamic_system_prompt_sections);
+
+    const plain = [_][]const u8{ "--print", "--", "hi" };
+    var plain_opts = try parse(allocator, plain[0..]);
+    defer plain_opts.deinit(allocator);
+    try testing.expect(!plain_opts.exclude_dynamic_system_prompt_sections);
 }
 
 test "--init-only, --init and --maintenance parse and carry the Setup trigger" {

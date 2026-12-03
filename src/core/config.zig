@@ -576,6 +576,14 @@ pub const Config = struct {
     /// `ZCODE_SIMPLE=1` with no flag and the two carriers are required to
     /// agree -- a disagreement is a half-bare run.
     bare: bool,
+    /// `--exclude-dynamic-system-prompt-sections`: "Move per-user context,
+    /// such as the auto memory location, out of the system prompt and into the
+    /// first user message. Improves prompt-cache reuse across different users
+    /// and machines running the same task." Read by
+    /// `prompt_helpers.renderDynamicSystemPolicy` (which then omits the
+    /// auto-memory region) and by `prompt_engine.build` (which renders the
+    /// same region onto the envelope's `per_user_context` instead).
+    exclude_dynamic_system_prompt_sections: bool,
     /// `--brief`: enables the `SendUserMessage` tool (agent-to-user
     /// proactive messaging), which is otherwise hidden from the advertised
     /// tool set -- default OFF, matching Claude's own "Enable SendUserMessage
@@ -746,6 +754,7 @@ pub const Config = struct {
             .system_prompt_override = try allocator.dupe(u8, ""),
             .safe_mode = false,
             .bare = false,
+            .exclude_dynamic_system_prompt_sections = false,
             .brief = false,
             .restricted = false,
             .settings_env = std.array_list.Managed(EnvPair).init(allocator),

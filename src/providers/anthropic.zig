@@ -358,7 +358,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
     defer allocator.free(endpoint);
 
     var retries: u8 = 0;
-    var try_cache_directive = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request.prompt);
+    var try_cache_directive = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request);
     while (true) {
         if (retries > 0) try common.checkCancelled();
         if (!self.cb.allowRequest()) return error.CircuitBreakerOpen;
@@ -496,7 +496,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
 
     var body_buf = std_io.StringBuilder.init(allocator);
     defer body_buf.deinit();
-    const use_cache = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request.prompt);
+    const use_cache = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request);
     try writeRequestBody(body_buf.writer(), allocator, request, use_cache);
     // Anthropic requires "stream":true in the request body for SSE.
     // Without it the API returns a single JSON blob and parseSseText
@@ -537,7 +537,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
 
     var body_buf = std_io.StringBuilder.init(allocator);
     defer body_buf.deinit();
-    const use_cache = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request.prompt);
+    const use_cache = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request);
     try writeRequestBody(body_buf.writer(), allocator, request, use_cache);
     try spliceStreamFlag(&body_buf);
 
@@ -583,13 +583,39 @@ const PromptSplit = struct {
 /// per token is the tokenizer module's own rule of thumb.
 const MIN_CACHEABLE_BYTES: usize = 1_024 * 4;
 
-fn shouldApplyCacheDirectives(prompt: []const u8) bool {
-    // Measured on the part that would actually carry the breakpoint, not on
-    // the whole prompt: a 6 KB prompt whose stable head is 200 bytes has
-    // nothing worth caching.
-    const split = splitPromptForCache(prompt);
-    const prefix = if (split.stable_prefix.len > 0) split.stable_prefix else prompt;
-    return prefix.len >= MIN_CACHEABLE_BYTES;
+/// Bytes of the cacheable prefix this request would actually have.
+///
+/// "Prompt caching covers the full prefix: tools, system, and messages (in
+/// that order), up to and including the block designated with cache_control",
+/// so the API minimum applies to that whole cumulative prefix, not to any one
+/// of the three sections. Measuring only the message prefix (which is what
+/// this used to do) understates it by the size of the tool definitions and the
+/// system prompt -- together the large majority of a zcode request -- and a
+/// request whose message head is small then got NO breakpoint at all, system
+/// and tools included, even though the system prefix alone is tens of
+/// kilobytes and eminently cacheable.
+///
+/// Four bytes per token is the tokenizer module's own rule of thumb.
+fn cacheablePrefixBytes(request: types.ModelRequest) usize {
+    var total: usize = 0;
+    for (request.tool_schemas) |schema| {
+        total += schema.name.len + schema.description.len + schema.json_schema.len;
+    }
+    total += request.system_prompt.len;
+    // Only the stable head of the message packet can hold a breakpoint that
+    // survives to the next round; the volatile tail is rewritten every round.
+    const split = splitPromptForCache(request.prompt);
+    total += if (split.stable_prefix.len > 0) split.stable_prefix.len else request.prompt.len;
+    return total;
+}
+
+/// Anthropic will not create a cache entry for a prefix below ~1024 tokens
+/// (the published minimum for Sonnet/Opus), and a `cache_control` on a prefix
+/// under that is simply ignored -- so a request that cannot clear the minimum
+/// should not pay the 1.25x write multiplier for a cache entry that is never
+/// created.
+fn shouldApplyCacheDirectives(request: types.ModelRequest) bool {
+    return cacheablePrefixBytes(request) >= MIN_CACHEABLE_BYTES;
 }
 
 fn splitPromptForCache(prompt: []const u8) PromptSplit {
@@ -1215,17 +1241,52 @@ test "splitPromptForCache breaks at the static boundary, not after the volatile 
 
 test "shouldApplyCacheDirectives measures the cacheable prefix against the API minimum" {
     const boundary = prompt_engine.user_packet_static_boundary;
-    // Anthropic creates no cache entry below ~1024 tokens, so a prompt whose
-    // stable head is a few hundred bytes must not get a cache_control -- the
-    // old 1024-BYTE gate (~256 tokens) wrote one anyway.
+    // Anthropic creates no cache entry below ~1024 tokens, so a request whose
+    // whole cacheable prefix is a few hundred bytes must not get a
+    // cache_control -- the old 1024-BYTE gate (~256 tokens) wrote one anyway.
     const small_head = "[PROMPT_GUIDE]\nguide\n\n" ++ boundary ++ "\n\n[USER]\n" ++ comptime_str.repeat("x", 8000);
-    try testing.expect(!shouldApplyCacheDirectives(small_head));
+    try testing.expect(!shouldApplyCacheDirectives(.{
+        .model = "claude-sonnet-4-5",
+        .prompt = small_head,
+        .max_output_tokens = 64,
+    }));
 
     // A genuinely large stable head is worth caching even when the volatile
     // tail is tiny.
     const big_head = "[PROMPT_GUIDE]\n" ++ comptime_str.repeat("tool schema line\n", 400) ++ boundary ++ "\n\n[USER]\nhi\n";
     try testing.expect(big_head.len > MIN_CACHEABLE_BYTES);
-    try testing.expect(shouldApplyCacheDirectives(big_head));
+    try testing.expect(shouldApplyCacheDirectives(.{
+        .model = "claude-sonnet-4-5",
+        .prompt = big_head,
+        .max_output_tokens = 64,
+    }));
+
+    // bench-r12: the prefix is tools + system + the message head, in that
+    // documented order, so a request with a small message packet is still
+    // cacheable when the system prompt alone clears the minimum. This is the
+    // shape every native-tools request now has: the prose tool registry no
+    // longer repeats the schemas, so the message head is small while the
+    // system block and the tools array are tens of kilobytes.
+    const system_only = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .system_prompt = comptime_str.repeat("system policy line\n", 400),
+        .prompt = small_head,
+        .max_output_tokens = 64,
+    };
+    try testing.expect(shouldApplyCacheDirectives(system_only));
+
+    var schemas = [_]types.ToolSchema{.{
+        .name = "Read",
+        .description = "reads a file",
+        .json_schema = comptime_str.repeat("y", 6000),
+    }};
+    const tools_only = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = small_head,
+        .max_output_tokens = 64,
+        .tool_schemas = schemas[0..],
+    };
+    try testing.expect(shouldApplyCacheDirectives(tools_only));
 }
 
 test "writeRequestBody never emits a [1m] suffix in the model id" {
