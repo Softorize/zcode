@@ -760,6 +760,28 @@ fn sleepWithInputPolling(done: *std.atomic.Value(bool), state: *SpinnerState, du
     }
 }
 
+/// Does this key, pressed while the agent is working, abort the in-flight
+/// turn?
+///
+/// Documented, and both halves are single-press:
+///   * "`Esc` | Interrupt Claude, or close a dialog | Stop the current
+///     response or tool call mid-turn so you can redirect."
+///   * "`Ctrl+C` | Interrupt, or clear input | Interrupts a running
+///     operation."
+/// (code.claude.com/docs/en/interactive-mode, General controls.)
+///
+/// The press count is deliberately not an input. A bare Esc used to need
+/// `count >= 2`, so the first press only printed "press Esc or Ctrl+C again to
+/// cancel" and the turn ran to completion -- the reply it was told to abandon
+/// still arrived, was still billed and still landed in the transcript. The
+/// second Esc has its own documented job ("`Esc` + `Esc` | Clear input draft,
+/// or rewind"), so it was never a confirmation of the first.
+///
+/// Pure: the caller owns the counter, the write and the cancel.
+fn thinkingKeyInterruptsTurn(is_cancel_key: bool, is_bare_escape: bool) bool {
+    return is_cancel_key or is_bare_escape;
+}
+
 /// Non-blocking poll of stdin for ESC, Ctrl+C, arrow keys, and typed text
 /// while the agent is working. Called from both the idle (spinner) path
 /// and the streaming path so interrupts work in all thinking states.
@@ -940,7 +962,25 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
         return;
     }
 
-    if (is_cancel_key or is_bare_escape) {
+    if (thinkingKeyInterruptsTurn(is_cancel_key, is_bare_escape)) {
+        // ONE Esc interrupts the turn. Documented: "`Esc` | Interrupt Claude,
+        // or close a dialog | Stop the current response or tool call mid-turn
+        // so you can redirect. Claude keeps the work done so far."
+        // (code.claude.com/docs/en/interactive-mode). The second press is what
+        // the docs give its own row to, and it does something else entirely --
+        // "`Esc` + `Esc` | Clear input draft, or rewind" -- so it was never a
+        // confirmation of the first.
+        //
+        // This used to need `count >= 2` for a bare Esc, so a single press
+        // only printed "press Esc or Ctrl+C again to cancel" and the turn ran
+        // to completion. That is not a cosmetic difference: the reply it was
+        // asked to abandon still arrives, is still billed, and still lands in
+        // the transcript. `requestCancel` kills the in-flight curl child
+        // (`providers/common.killActiveChild`), so the bytes after the
+        // interrupt never reach the client at all.
+        //
+        // The press count is still tracked, because the force-exit path above
+        // reads `cancel_requested` and a second Ctrl+C there is the hard exit.
         const now_s = clock.nowSeconds();
         const last = state.last_escape_ts.load(.acquire);
         if (now_s - last > 3) {
@@ -950,20 +990,13 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
         }
         state.last_escape_ts.store(now_s, .release);
 
-        const count = state.escape_press_count.load(.acquire);
-        if (count >= 2 or is_cancel_key) {
-            state.cancel_requested.store(true, .release);
-            // Esc-Esc / Ctrl+C is a hard interrupt: record the reason so the
-            // agent loop's abort path emits the interruption message (task 22.1).
-            http_common.requestCancel(.hard);
-            state.write_mutex.lock(rt.io) catch {};
-            _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").ptr, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").len);
-            state.write_mutex.unlock(rt.io);
-        } else {
-            state.write_mutex.lock(rt.io) catch {};
-            _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[press Esc or Ctrl+C again to cancel]\x1b[0m").ptr, ("\r\x1b[2K\x1b[33m[press Esc or Ctrl+C again to cancel]\x1b[0m").len);
-            state.write_mutex.unlock(rt.io);
-        }
+        state.cancel_requested.store(true, .release);
+        // Esc / Ctrl+C is a hard interrupt: record the reason so the agent
+        // loop's abort path emits the interruption message (task 22.1).
+        http_common.requestCancel(.hard);
+        state.write_mutex.lock(rt.io) catch {};
+        _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").ptr, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").len);
+        state.write_mutex.unlock(rt.io);
         return;
     }
 
@@ -1797,6 +1830,32 @@ pub fn sanitizePromptText(input: []const u8, out: []u8) []const u8 {
     return normalizeFileUriTokens(clean, out);
 }
 
+/// `sanitizePromptText` with no length ceiling.
+///
+/// The fixed-buffer form above silently truncates at 16 KiB -- both its own
+/// `tmp` and whatever `out` the caller supplied -- because `sanitizeTextInternal`
+/// and `normalizeFileUriTokens` both stop when the output is full. For the hint
+/// lines and labels that is fine, and for the prompt the user is about to SEND
+/// it is not: a large pasted log would be cut off with nothing said. The
+/// submit path uses this variant so what the model gets is what the user
+/// typed.
+///
+/// Sizing is exact rather than guessed: `sanitizeTextInternal` only ever drops
+/// bytes or expands one tab into `TAB_WIDTH` spaces, and
+/// `normalizeFileUriTokens` only ever drops bytes (a percent escape shrinks
+/// three bytes to one).
+pub fn sanitizePromptTextAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    const tmp = try allocator.alloc(u8, input.len * TAB_WIDTH + 1);
+    defer allocator.free(tmp);
+    const clean = sanitizeTextInternal(input, tmp, true, true);
+
+    const scratch = try allocator.alloc(u8, clean.len + 1);
+    defer allocator.free(scratch);
+    const normalized = normalizeFileUriTokens(clean, scratch);
+
+    return allocator.dupe(u8, normalized);
+}
+
 pub fn sanitizeTextInternal(input: []const u8, out: []u8, keep_newlines: bool, trim_edges: bool) []const u8 {
     var o: usize = 0;
     var i: usize = 0;
@@ -2306,6 +2365,49 @@ test "clearPromptQueueLocked drops everything" {
     state.clearPromptQueueLocked();
     state.mutex.unlock(rt.io);
     try testing.expectEqual(@as(usize, 0), state.queuedPromptCount());
+}
+
+test "bench-r14: one Esc interrupts a streaming reply" {
+    // "`Esc` | Interrupt Claude, or close a dialog | Stop the current response
+    // or tool call mid-turn so you can redirect."
+    // (code.claude.com/docs/en/interactive-mode)
+    //
+    // The regression: a bare Esc needed a SECOND press, so the first one only
+    // printed "press Esc or Ctrl+C again to cancel" and the turn ran to
+    // completion -- the reply arrived, was billed, and landed in the
+    // transcript, which is the opposite of what the key is for.
+    try testing.expect(thinkingKeyInterruptsTurn(false, true));
+    // Ctrl+C was always single-press and stays so.
+    try testing.expect(thinkingKeyInterruptsTurn(true, false));
+    // Anything that is neither key is typed text, not an interrupt.
+    try testing.expect(!thinkingKeyInterruptsTurn(false, false));
+}
+
+test "bench-r14: the allocating prompt sanitizer does not truncate at 16 KiB" {
+    const allocator = testing.allocator;
+    // The fixed-buffer form silently stops at 16 KiB, which for the prompt
+    // about to be SENT means a large pasted block is cut off with nothing
+    // said. Build one comfortably past that and check it survives whole.
+    const line = "filler line with enough text to matter\n";
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(allocator);
+    try big.appendSlice(allocator, "HEAD-MARKER\n");
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) try big.appendSlice(allocator, line);
+    try big.appendSlice(allocator, "TAIL-MARKER");
+
+    const cleaned = try sanitizePromptTextAlloc(allocator, big.items);
+    defer allocator.free(cleaned);
+
+    try testing.expect(cleaned.len > 16 * 1024);
+    try testing.expect(std.mem.startsWith(u8, cleaned, "HEAD-MARKER\n"));
+    try testing.expect(std.mem.endsWith(u8, cleaned, "TAIL-MARKER"));
+
+    // The fixed-buffer form is what loses the tail -- kept here so the
+    // difference is a fact rather than a claim.
+    var small: [16 * 1024]u8 = undefined;
+    const truncated = sanitizePromptText(big.items, small[0..]);
+    try testing.expect(!std.mem.endsWith(u8, truncated, "TAIL-MARKER"));
 }
 
 var debug_log_spinner: ?std.Io.File = null;
