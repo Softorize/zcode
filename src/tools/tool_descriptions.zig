@@ -99,24 +99,51 @@ pub const FILE_WRITE =
     // deferred, so half the steer pointed at a schema the turn does not
     // carry. `Edit` does the same job one hunk at a time.
     " - Prefer Edit for modifying existing files -- it sends only the diff. Use Write only for new files or true full rewrites.\n" ++
+    // bench-r13 per-request-overhead-and-tool-efficiency (b): this used to
+    // say the opposite -- FILE_WRITE_USAGE told the model to "verify the
+    // parent directory exists; if not, create it with Bash `mkdir -p` first"
+    // -- while `file.zig`'s writeApproved has called
+    // `createDirPath(dirname(abs))` before every write all along. So the hint
+    // bought a wasted Bash call and a whole model turn on every
+    // write-into-a-new-directory task (measured: `tricky-file-content` opened
+    // with `mkdir -p data && printf ...` on every live run), and it was a
+    // latent dead end wherever Bash is denied -- a model that obeyed it in a
+    // `deny: ["Bash"]` session would burn its first turn on a permission
+    // refusal before discovering Write could have done it alone. State the
+    // behaviour the code actually has.
+    " - Missing parent directories in `file_path` are created as part of the write. Never spend a Bash `mkdir -p` call first.\n" ++
     " - NEVER create documentation files (*.md, README*) unless the user explicitly asks.\n" ++
     " - Only use emojis if the user explicitly requests them.";
 
 pub const FILE_WRITE_USAGE =
-    "Use to create new files or for complete rewrites. Do NOT use for targeted edits (use Edit -- it sends only the diff). Verify the parent directory exists; if not, create it with Bash `mkdir -p` first.";
+    "Use to create new files or for complete rewrites. Do NOT use for targeted edits (use Edit -- it sends only the diff). Any missing parent directories in `file_path` are created as part of the write, so writing into a directory that does not exist yet needs no `mkdir` and no Bash call.";
 
 pub const FILE_EDIT =
     "Performs exact string replacements in a file.\n" ++
     "\n" ++
     "Usage:\n" ++
     " - You MUST have Read the file at least once in this conversation before editing; the edit is rejected otherwise.\n" ++
-    " - When editing text from Read output, preserve the exact indentation that follows the line-number prefix (line number + tab). Never include any part of that prefix in `find`/`replace`.\n" ++
-    " - The edit fails if `find` is not unique. Either expand `find` with surrounding context until it appears once, or pass `all=true` (replace_all) to change every occurrence.\n" ++
+    // bench-r13 (b): the parameter names here used to be `find` / `replace` /
+    // `all=true`, which are dispatch synonyms (see tool_dispatch.zig's
+    // handleFileEdit) but are NOT the names the JSON schema shipped next to
+    // this description advertises -- that lists `old_string`, `new_string`,
+    // `replace_all`. A model reading the prose and a model reading the schema
+    // were being given two different vocabularies for the same three
+    // arguments. The schema's names win: they are the ones the model can see
+    // typed.
+    " - When editing text from Read output, preserve the exact indentation that follows the line-number prefix (line number + tab). Never include any part of that prefix in `old_string`/`new_string`.\n" ++
+    " - `old_string` must appear exactly once in the file, or the edit is rejected and nothing is written. Expand it with surrounding context until it is unique.\n" ++
+    // bench-r13 (b): `replace_all` used to be mentioned only as the remedy
+    // for a non-unique-match FAILURE, so "rename this symbol everywhere" did
+    // not read as a job this tool does. Measured on `multi-file-rename`: the
+    // model spent 15 single-occurrence Edits where one `replace_all` per file
+    // would have done, because nothing told it that was the idiom.
+    " - `replace_all: true` replaces EVERY occurrence in the file in a single call. That is the tool for renaming a symbol or updating a repeated string: one Edit per file, not one Edit per occurrence. It is also the remedy when `old_string` is deliberately short and cannot be made unique.\n" ++
     " - Prefer editing existing files over creating new ones.\n" ++
     " - Only use emojis if the user explicitly requests them.";
 
 pub const FILE_EDIT_USAGE =
-    "Use for targeted find/replace in existing files. If `find` is not unique, the edit fails -- expand with surrounding context until unique, or set `all=true`. Always Read the file first so `find` matches exactly (whitespace and indentation included).";
+    "Use for targeted find/replace in existing files. Always Read the file first so `old_string` matches exactly (whitespace and indentation included). `old_string` must be unique: expand it with surrounding context, or set `replace_all: true` to change every occurrence. Renaming a symbol throughout a file is ONE `replace_all` Edit, not one Edit per occurrence.";
 
 pub const GREP =
     "A powerful search tool built on ripgrep.\n" ++
@@ -125,12 +152,26 @@ pub const GREP =
     " - ALWAYS use Grep for content search. Never invoke `grep` or `rg` via Bash -- this tool has the right permissions and output shape.\n" ++
     " - Supports full regex (e.g. \"log.*Error\", \"function\\\\s+\\\\w+\").\n" ++
     " - Filter files with `glob` (e.g. \"*.zig\", \"**/*.tsx\") or `type` (e.g. \"zig\", \"py\", \"rust\"). `type` is faster than `glob` for standard languages.\n" ++
-    " - Output modes: `content` shows matching lines (default for line-level work); `files_with_matches` returns only file paths and is 20-100x smaller for repo-wide \"where is X?\" questions; `count` returns per-file match counts.\n" ++
+    // bench-r13 (b): this bullet used to call `content` "the default for
+    // line-level work" while the JSON schema shipped beside it said
+    // "Defaults to files_with_matches when omitted" and
+    // tool_dispatch.zig's handleGrep really does
+    // `orelse "files_with_matches"`. One stated default, and it is the one
+    // the code has.
+    //
+    // The second bullet is the affordance the contradiction hid. Measured on
+    // `many-tool-calls-no-bash`: the model opened twelve files one at a time
+    // to collect one `EXPECT: <n>` line from each, because Grep read as a
+    // file-locator ("use BEFORE Read to find relevant files") rather than as
+    // something that can hand back the matched lines themselves. It can, in
+    // one call, and saying so is the difference between 1 call and 12.
+    " - `output_mode` picks the shape of the result and DEFAULTS to `files_with_matches` when omitted: `files_with_matches` returns only the paths that matched, `content` returns the matching lines themselves (`path:line:text`) from every file that matched, and `count` returns per-file match counts.\n" ++
+    " - `output_mode: \"content\"` extracts values, it does not just locate files: ONE call returns every matching line from every matching file, so a value that occurs once in each of N files comes back in one call instead of N Reads. Add `-A`/`-B`/`-C` when the value you want sits on a neighbouring line. Reach for Read only when you need a whole file rather than the lines that matched.\n" ++
     " - Multiline patterns (e.g. `struct \\\\{[\\\\s\\\\S]*?field`) require `multiline: true`.\n" ++
     " - GOTCHA: ripgrep treats `{` `}` as quantifier delimiters, so `interface{}` in Go must be written as `interface\\\\{\\\\}`. If you see zero hits on a pattern you expect to match, check brace escaping.";
 
 pub const GREP_USAGE =
-    "Use to search file contents by regex. Use BEFORE Read to find relevant files. Do NOT use to find files by name (use Glob). Set output_mode=files_with_matches for repo-wide \"where is X defined?\" to save context.";
+    "Use to search file contents by regex. Do NOT use to find files by name (use Glob). `output_mode` defaults to `files_with_matches` (paths only), which is what you want for a repo-wide \"where is X defined?\" before Reading the hits. Set `output_mode=content` whenever you want the matched lines themselves -- that collects the same values from N files in ONE call, so prefer it over Reading each file in turn.";
 
 pub const GLOB =
     "Fast file pattern matching that works at any codebase size.\n" ++

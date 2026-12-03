@@ -28,6 +28,7 @@ const session_hooks = @import("session_hooks.zig");
 const hook_events = @import("hook_events.zig");
 const plugin_hooks = @import("plugin_hooks.zig");
 const plugins = @import("plugins.zig");
+const repo_root = @import("repo_root.zig");
 /// cli-flags-14: scoped so `-d, --debug hooks` (or `api,hooks`) can select
 /// hook-execution traces specifically -- see providers/common.zig's `log_api`
 /// for the matching `.api` half of the reference's own example filter.
@@ -3029,23 +3030,18 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
     };
 }
 
-/// Resolve the stable repo root for $CLAUDE_PROJECT_DIR. Tries
-/// `git rev-parse --show-toplevel`; falls back to `cwd` when not a repo
-/// or git is unavailable. Caller owns the returned slice.
+/// Resolve the stable repo root for $CLAUDE_PROJECT_DIR; falls back to `cwd`
+/// when not a repo or git is unavailable. Caller owns the returned slice.
+///
+/// bench-r13 fix-up: this used to spawn `git rev-parse --show-toplevel`
+/// itself, and it sits on the per-tool-call path -- `runSingle` is reached once
+/// per hook command executed, so a configured PreToolUse+PostToolUse pair paid
+/// two git children on every single tool call. It now goes through
+/// `core/repo_root.zig`, which is both where the measurement lives and the
+/// reason CLAUDE_PROJECT_DIR cannot name a different root than the one
+/// `trust`/`plugins`/`skills` resolved `.claude/` against.
 fn resolveProjectDir(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    const args = [_][]const u8{ "git", "-C", cwd, "rev-parse", "--show-toplevel" };
-    const res = std.process.run(allocator, rt.io, .{
-        .argv = &args,
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    }) catch return allocator.dupe(u8, cwd);
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-
-    if (res.term == .exited and res.term.exited == 0) {
-        const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-        if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
-    }
+    if (try repo_root.find(allocator, cwd)) |root| return root;
     return allocator.dupe(u8, cwd);
 }
 
@@ -4057,6 +4053,57 @@ test "Task 5: command hook sees CLAUDE_PROJECT_DIR resolved to the repo root" {
     const expect_line = try std.fmt.allocPrint(alloc, "PROJECTDIR={s}", .{cwd});
     defer alloc.free(expect_line);
     try testing.expect(std.mem.indexOf(u8, result.output, expect_line) != null);
+}
+
+test "CLAUDE_PROJECT_DIR is the same root the rest of the process resolved" {
+    // bench-r13 fix-up: `resolveProjectDir` used to spawn its own
+    // `git rev-parse --show-toplevel`, once per hook command executed -- so a
+    // PreToolUse+PostToolUse pair paid two git children on EVERY tool call,
+    // and the exported CLAUDE_PROJECT_DIR could name a different root than the
+    // one `trust`/`plugins`/`skills` had already memoized for the same cwd.
+    //
+    // The transition that makes the divergence observable is a repo appearing
+    // under a directory already asked about: `core/repo_root.zig` documents
+    // that as the one thing a single process is allowed to miss, which means
+    // every caller has to miss it the SAME way or `.claude/` lookups and
+    // CLAUDE_PROJECT_DIR stop describing one workspace.
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    repo_root.resetCacheForTest();
+    defer repo_root.resetCacheForTest();
+
+    // Turn 1: the trust/plugins path asks, and the answer is memoized. It is
+    // the enclosing tree's root (this source tree); a checkout that is not
+    // itself in a git work tree cannot show the divergence, so skip there.
+    const primed = (try repo_root.find(alloc, cwd)) orelse return error.SkipZigTest;
+    defer alloc.free(primed);
+    if (std.mem.eql(u8, primed, cwd)) return error.SkipZigTest;
+
+    // A repo appears underneath mid-session: a `git init` from a Bash call.
+    try gitInitForTest(alloc, cwd);
+
+    const project_dir = try resolveProjectDir(alloc, cwd);
+    defer alloc.free(project_dir);
+
+    // Must still be the memoized root, not the brand-new inner repo.
+    try testing.expectEqualStrings(primed, project_dir);
+}
+
+fn gitInitForTest(alloc: std.mem.Allocator, dir: []const u8) !void {
+    const res = std.process.run(alloc, rt.io, .{
+        .argv = &.{ "git", "-C", dir, "init" },
+        .stdout_limit = .limited(8 * 1024),
+        .stderr_limit = .limited(8 * 1024),
+    }) catch return error.SkipZigTest;
+    alloc.free(res.stdout);
+    alloc.free(res.stderr);
+    if (!(res.term == .exited and res.term.exited == 0)) return error.SkipZigTest;
 }
 
 test "a command hook and a legacy file hook both see CLAUDECODE=1" {

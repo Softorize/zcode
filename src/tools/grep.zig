@@ -150,6 +150,51 @@ test "grep files_with_matches mode returns paths only" {
     }
 }
 
+test "bench-r13: content mode harvests one matching line per file in a single call" {
+    // The behaviour half of GREP's new "`output_mode: \"content\"` extracts
+    // values, it does not just locate files" bullet. The old prose called
+    // `content` "the default for line-level work" while the schema and
+    // handleGrep both default to `files_with_matches`, and GREP_USAGE steered
+    // at Grep twice as a file-LOCATOR -- so collecting one value out of each
+    // of N files did not read as a job Grep does. It is: this asserts the
+    // one-call-for-N-files shape the prose now promises.
+    //
+    // Measured motivation: `many-tool-calls-no-bash` had the model open
+    // twelve files one at a time to read one `EXPECT: <n>` line from each.
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Three files, one distinct value each -- the shape of the live task.
+    for ([_][]const u8{ "a", "b", "c" }, [_][]const u8{ "11", "22", "33" }) |name, value| {
+        const file = try std.fmt.allocPrint(testing.allocator, "{s}.txt", .{name});
+        defer testing.allocator.free(file);
+        const body = try std.fmt.allocPrint(testing.allocator, "noise\nEXPECT: {s}\nmore noise\n", .{value});
+        defer testing.allocator.free(body);
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = file, .data = body });
+    }
+
+    const result = try grep(testing.allocator, cwd, "EXPECT: ", cwd, 50, false, false, 0, "", "", .content, 0, 0, 0, 0);
+    defer testing.allocator.free(result);
+
+    // Every value comes back from the one call -- that is the whole point.
+    for ([_][]const u8{ "11", "22", "33" }) |value| {
+        const needle = try std.fmt.allocPrint(testing.allocator, "EXPECT: {s}", .{value});
+        defer testing.allocator.free(needle);
+        if (std.mem.indexOf(u8, result, needle) == null) {
+            std.debug.print("content mode dropped `{s}`; got:\n{s}\n", .{ needle, result });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // And they arrive as `path:line:text` rows, not as bare paths, so the
+    // caller can read the value off without a follow-up Read.
+    try testing.expect(std.mem.indexOf(u8, result, "a.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, result, ":2:") != null);
+}
+
 /// Drop the trailing `[search engine: ...]` line the builtin fallback
 /// appends, so a test can assert on the rows themselves whether ripgrep or
 /// the in-process engine answered. Returns a borrowed sub-slice.

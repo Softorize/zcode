@@ -16,6 +16,7 @@ const path_utils = @import("path_utils.zig");
 const shell_refs = @import("command_shell_refs.zig");
 const bare_mode = @import("bare_mode.zig");
 const restricted_mode = @import("restricted_mode.zig");
+const repo_root = @import("repo_root.zig");
 
 // The skill data model + frontmatter parser live in skill_types.zig (a leaf
 // module so the pure transforms are unit-testable and the listing/visibility
@@ -589,21 +590,17 @@ pub fn resolvePathVars(
 }
 
 /// The stable repo root `${CLAUDE_PROJECT_DIR}` names, matching what the hook
-/// environment exports under the same name: `git rev-parse --show-toplevel`,
-/// falling back to `cwd` outside a repo or when git is unavailable.
+/// environment exports under the same name, falling back to `cwd` outside a
+/// repo or when git is unavailable.
+///
+/// bench-r13 fix-up: that "matching" claim used to be aspirational -- this
+/// spawned its own `git rev-parse --show-toplevel` per skill render while
+/// `hooks`, `trust` and `instructions` each had their own answer. Both now go
+/// through `core/repo_root.zig`'s per-process memo, so the root substituted
+/// into this skill's `allowed-tools` grants is the same root the trust
+/// decision and the `.claude/` lookups were made against.
 fn resolveProjectDir(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    const res = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "git", "-C", cwd, "rev-parse", "--show-toplevel" },
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    }) catch return allocator.dupe(u8, cwd);
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-
-    if (res.term == .exited and res.term.exited == 0) {
-        const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-        if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
-    }
+    if (try repo_root.find(allocator, cwd)) |root| return root;
     return allocator.dupe(u8, cwd);
 }
 
@@ -1033,6 +1030,57 @@ test "workspace skill overrides builtin and renders detail" {
 
     try testing.expect(std.mem.indexOf(u8, detail, "scope=workspace") != null);
     try testing.expect(std.mem.indexOf(u8, detail, "Follow the local debug workflow.") != null);
+}
+
+test "a rendered skill's ${CLAUDE_PROJECT_DIR} is the memoized repo root" {
+    // bench-r13 fix-up: `resolveProjectDir` here spawned its own
+    // `git rev-parse --show-toplevel` on every skill render, and its own doc
+    // comment claims it matches "what the hook environment exports under the
+    // same name". It did not: `trust`/`plugins`/`instructions` resolve the root
+    // through `core/repo_root.zig`'s per-process memo, so after a repo appeared
+    // under an already-asked-about directory this one answered differently --
+    // and the answer is substituted into the skill's `allowed-tools` grants.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/projdir");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/projdir/SKILL.md",
+        .data = "Run ${CLAUDE_PROJECT_DIR}/scripts/x.sh\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    repo_root.resetCacheForTest();
+    defer repo_root.resetCacheForTest();
+
+    // Turn 1: the trust/plugins path asks and the answer is memoized. A
+    // checkout that is not itself inside a git work tree cannot show the
+    // divergence, so skip there.
+    const primed = (try repo_root.find(testing.allocator, cwd)) orelse return error.SkipZigTest;
+    defer testing.allocator.free(primed);
+    if (std.mem.eql(u8, primed, cwd)) return error.SkipZigTest;
+
+    // A repo appears underneath mid-session: a `git init` from a Bash call.
+    {
+        const res = std.process.run(testing.allocator, rt.io, .{
+            .argv = &.{ "git", "-C", cwd, "init" },
+            .stdout_limit = .limited(8 * 1024),
+            .stderr_limit = .limited(8 * 1024),
+        }) catch return error.SkipZigTest;
+        testing.allocator.free(res.stdout);
+        testing.allocator.free(res.stderr);
+        if (!(res.term == .exited and res.term.exited == 0)) return error.SkipZigTest;
+    }
+
+    const rendered = try renderRun(testing.allocator, cwd, "projdir", "", "sid");
+    defer testing.allocator.free(rendered);
+
+    const expected = try std.fmt.allocPrint(testing.allocator, "{s}/scripts/x.sh", .{primed});
+    defer testing.allocator.free(expected);
+    try testing.expect(std.mem.indexOf(u8, rendered, expected) != null);
 }
 
 test "--bare skips skill auto-discovery but keeps the built-in skills" {
