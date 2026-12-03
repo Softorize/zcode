@@ -89,7 +89,8 @@ not taking effect.
 | `default_provider` | `anthropic` | Provider used when `--provider` is absent. |
 | `default_model` | `claude-opus-4-6` | Model used when `--model` is absent. |
 | `small_fast_model` | `claude-haiku-4-5` | Cheap secondary passes (e.g. WebFetch summarization). |
-| `available_models` | empty | Comma-separated allow-list offered by `/models`. |
+| `available_models` | empty | Comma-separated allow-list offered by `/models`. It also constrains every model *selection*: `--model`, `default_model`, settings.json's `model`, an agent definition's `model:` and the model Claude passes with an `Agent` call all fall back to the first listed entry when they name something outside the list. `/model <id>` outside the list is refused outright instead, so the typist is told. `availableModels` in settings.json is the same list. |
+| `enforce_available_models` | `false` | Closes the one path `available_models` leaves open: with it on, a model that reaches the pre-call gate outside the list is narrowed to a listed one instead of ending the call, so nothing outside the list can be put on a request by any route. `enforceAvailableModels` in settings.json. |
 | `fallback_provider`, `fallback_model` | empty | Where to route when the primary provider is overloaded. |
 | `local_base_url` | `http://127.0.0.1:11434` | Ollama-compatible endpoint for the `local` provider. |
 | `provider_timeout_ms` | `60000` | How long a provider connection may make **no progress** before the request is abandoned — an idle / time-to-first-byte budget, not a cap on how long a reply may take. A generation that keeps producing output runs as long as it needs to, under a separate absolute ceiling (10x this value, at least 30 minutes, at most 6 hours). Raise it for a slow local model that takes a long time to emit its first token. |

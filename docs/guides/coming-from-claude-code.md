@@ -57,7 +57,12 @@ The `settings.json` layer carries the things that are not zcode-native config:
 - `hooks` - lifecycle hooks keyed by PascalCase event name
   (`PreToolUse`, `SessionStart`, ...). See [Hooks](hooks.md).
 - `env` - environment variables applied to the session.
-- `availableModels` - the model allow-list.
+- `availableModels` - the model allow-list, plus `enforceAvailableModels`. The
+  list constrains every model selection (`--model`, a `model` key in any
+  settings scope, an agent definition's `model:`, the model Claude passes with
+  an `Agent` call): one outside the list does not take effect and the listed
+  model is used instead. `enforceAvailableModels` extends that to any model
+  that reaches the pre-call gate by another route.
 - The policy-scope guards `disableAllHooks`, `allowManagedHooksOnly` and
   `strictPluginOnlyCustomization`.
 

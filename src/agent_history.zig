@@ -615,15 +615,55 @@ pub fn callModel(
     try common.checkCancelled();
 
     // Gate the active model against the availableModels allowlist before the
-    // first API call. Fail closed with a helpful message (not a panic) when the
-    // model is not allowed. An unset/empty allowlist allows everything
-    // (documented zcode deviation), so this is a no-op for most users.
-    if (!try model_allowlist.isAllowed(allocator, active_model, cfg.available_models)) {
-        std.log.err(
-            "model '{s}' is not in the availableModels allowlist; refusing API call",
-            .{active_model},
-        );
-        return error.ModelNotAllowed;
+    // first API call. An unset/empty allowlist allows everything (documented
+    // zcode deviation), so this is a no-op for most users.
+    //
+    // This is a BACKSTOP, not the policy. Every place a model is selected
+    // narrows it to the list already (`config_parse.constrainModelsToAllowlist`
+    // for the session's own model, and `AgentRuntime.normalizeActiveModel` --
+    // reached from `activateAgentByName` for an agent definition's `model:` and
+    // from `applyModelOverride` for the model Claude passes with an Agent call,
+    // the `CLAUDE_CODE_SUBAGENT_MODEL` default and a fallback hop), because
+    // `availableModels` is documented as a constraint on selection -- "a model
+    // outside it can't be selected" -- and refusing the run is not what that
+    // describes. A model still arriving here outside the list means some route
+    // reached the wire without passing a selection gate, and the two keys part
+    // ways on what to do about it:
+    //
+    //   - `availableModels` alone: refuse. The docs are explicit that a bare
+    //     list "doesn't touch the Default option on its own", so this gate
+    //     cannot know whether the unlisted model is an escape or the one path
+    //     the policy leaves open -- and silently rewriting a model the operator
+    //     never listed as constrained would be a guess with a bill attached.
+    //   - `enforceAvailableModels`: "pair it with enforceAvailableModels for
+    //     that". With the gap closed, the answer is no longer in doubt: narrow
+    //     the request to a listed model so nothing outside the list can reach a
+    //     provider by any route, and keep the session running.
+    //
+    // The substitution lives until this function returns, which is exactly as
+    // long as the request it is written onto.
+    var wire_model = active_model;
+    var constrained_model: ?[]u8 = null;
+    defer if (constrained_model) |m| allocator.free(m);
+    switch (try model_allowlist.decideForWire(
+        allocator,
+        active_model,
+        cfg.available_models,
+        cfg.enforce_available_models,
+    )) {
+        .allow => {},
+        .narrow => |picked| {
+            model_allowlist.warnConstrained(active_model, picked);
+            constrained_model = picked;
+            wire_model = picked;
+        },
+        .refuse => {
+            std.log.err(
+                "model '{s}' is not in the availableModels allowlist; refusing API call",
+                .{active_model},
+            );
+            return error.ModelNotAllowed;
+        },
     }
 
     var adapter = try providers.createAdapterWithOverrides(
@@ -667,7 +707,7 @@ pub fn callModel(
     // in by configuring a `fallback_model` chain do MAX_CONSECUTIVE_529
     // consecutive overloads trigger an announced swap (handled by callModel's
     // caller, which reads `fallback_out` and retries on the new model).
-    return callWithAdapter(allocator, cfg, active_provider, active_model, interactive, current_reporter, &adapter, wired, fallback_out, reactive_applied_out);
+    return callWithAdapter(allocator, cfg, active_provider, wire_model, interactive, current_reporter, &adapter, wired, fallback_out, reactive_applied_out);
 }
 
 /// Ceiling on a single normal-mode retry wait, so a hostile or buggy

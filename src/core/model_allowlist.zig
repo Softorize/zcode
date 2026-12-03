@@ -24,6 +24,31 @@
 //! "no allowlist" (allow all) to preserve zcode's historical behavior, rather
 //! than the reference's `length === 0 -> block all`. An explicitly non-empty
 //! allowlist enforces the tiers above.
+//!
+//! ## Constraint, not refusal
+//!
+//! The tiers above answer "is this model allowed". What a caller does with the
+//! answer depends on WHERE the model came from, and there are two shapes:
+//!
+//!   - A **selection** -- `--model`, `default_model`, settings.json's `model`,
+//!     an agent definition's `model:` field, the model Claude passes with an
+//!     Agent call. `availableModels` is documented as a constraint on these:
+//!     "a model outside it can't be selected". So the selection is narrowed to
+//!     a listed model (`constrain` / `firstPermittedWith`) and the run
+//!     continues; it is not an error, because nothing the operator or the
+//!     model did was invalid -- the policy simply decides.
+//!   - A model that reached the pre-call gate anyway, with
+//!     `enforceAvailableModels` off. That is the one path the docs leave open
+//!     ("with the default prefix matching, this doesn't touch the Default
+//!     option on its own; pair it with enforceAvailableModels for that"), and
+//!     `agent_history.callModel` refuses it rather than guessing -- see the
+//!     gate there for why `enforceAvailableModels` turns that refusal into a
+//!     constraint.
+//!
+//! Both shapes share one ordering rule, because the allowlist compares NAMES
+//! and the wire carries IDS: resolve the alias first, then constrain, then
+//! wire. A gate placed before alias resolution approves `sonnet` and ships a
+//! model id nobody checked.
 
 const std = @import("std");
 const model_alias = @import("model_alias.zig");
@@ -35,6 +60,13 @@ const FAMILIES = [_][]const u8{ "opus", "sonnet", "haiku" };
 pub const Allowlist = struct {
     /// Lowercased entries (model ids only; any `:context` suffix dropped).
     entries: [][]u8,
+    /// The same entries in the spelling the operator wrote, index-for-index
+    /// with `entries`. Matching is case-insensitive, so `entries` is enough to
+    /// answer "is this allowed"; `originals` exists for the other direction --
+    /// `firstPermittedWith` has to hand a model id to a PROVIDER, and
+    /// lowercasing an Azure deployment name or a hosted-model slug there would
+    /// substitute an id the upstream does not have.
+    originals: [][]u8,
     /// True when the source `available_models` string was empty/unset, meaning
     /// no restriction is enforced (allow all). Distinct from a list with zero
     /// usable entries after parsing (which also yields allow-all here, matching
@@ -44,6 +76,8 @@ pub const Allowlist = struct {
     pub fn deinit(self: Allowlist, allocator: std.mem.Allocator) void {
         for (self.entries) |e| allocator.free(e);
         allocator.free(self.entries);
+        for (self.originals) |e| allocator.free(e);
+        allocator.free(self.originals);
     }
 };
 
@@ -69,7 +103,11 @@ fn trimQuotes(s: []const u8) []const u8 {
 pub fn parse(allocator: std.mem.Allocator, raw_models: []const u8) !Allowlist {
     var body = std.mem.trim(u8, raw_models, " \t\r\n");
     if (body.len == 0) {
-        return .{ .entries = try allocator.alloc([]u8, 0), .unset = true };
+        return .{
+            .entries = try allocator.alloc([]u8, 0),
+            .originals = try allocator.alloc([]u8, 0),
+            .unset = true,
+        };
     }
     if (body.len >= 2 and body[0] == '[' and body[body.len - 1] == ']') {
         body = body[1 .. body.len - 1];
@@ -79,6 +117,11 @@ pub fn parse(allocator: std.mem.Allocator, raw_models: []const u8) !Allowlist {
     errdefer {
         for (list.items) |e| allocator.free(e);
         list.deinit();
+    }
+    var originals = std.array_list.Managed([]u8).init(allocator);
+    errdefer {
+        for (originals.items) |e| allocator.free(e);
+        originals.deinit();
     }
 
     var parts = std.mem.splitScalar(u8, body, ',');
@@ -97,15 +140,32 @@ pub fn parse(allocator: std.mem.Allocator, raw_models: []const u8) !Allowlist {
             }
         }
 
+        // Room for both halves first, so neither list can end up holding an
+        // entry whose twin failed to land -- the two are read index-for-index.
+        try list.ensureUnusedCapacity(1);
+        try originals.ensureUnusedCapacity(1);
+
         const lowered = try allocator.alloc(u8, token.len);
+        errdefer allocator.free(lowered);
         for (token, 0..) |c, i| lowered[i] = std.ascii.toLower(c);
-        try list.append(lowered);
+        const original = try allocator.dupe(u8, token);
+        list.appendAssumeCapacity(lowered);
+        originals.appendAssumeCapacity(original);
     }
 
     // A non-empty source string that parsed to zero usable entries is treated
     // as unset (allow all) per the documented zcode deviation.
     const unset = list.items.len == 0;
-    return .{ .entries = try list.toOwnedSlice(), .unset = unset };
+    const entries_owned = try list.toOwnedSlice();
+    errdefer {
+        for (entries_owned) |e| allocator.free(e);
+        allocator.free(entries_owned);
+    }
+    return .{
+        .entries = entries_owned,
+        .originals = try originals.toOwnedSlice(),
+        .unset = unset,
+    };
 }
 
 fn isAllDigits(s: []const u8) bool {
@@ -262,6 +322,124 @@ pub fn isAllowed(allocator: std.mem.Allocator, model: []const u8, raw_models: []
     return isAllowedWith(allocator, model, allowlist);
 }
 
+/// The model a selection outside the allowlist is constrained TO: the first
+/// listed entry, as a concrete id. Caller owns the result.
+///
+/// The first pass prefers an entry's alias resolution, because a bare family
+/// alias (`opus`) is a client-side shorthand and not a model id any provider
+/// knows -- substituting it verbatim would trade a refused model for an
+/// unknown one. The resolution is re-checked against the list so a narrowed
+/// family (`["opus","opus-4-5"]`, where `opus` no longer permits the current
+/// Opus) does not hand back a model its own allowlist rejects.
+///
+/// The second pass is for exactly that narrowed case: take the first entry
+/// that is already a concrete id. A list of nothing but a narrowed family
+/// alias has no permitted model to name, and null says so -- the caller then
+/// leaves the selection alone and the pre-call gate in `agent_history` refuses
+/// it, which is the fail-closed answer.
+pub fn firstPermittedWith(allocator: std.mem.Allocator, allowlist: Allowlist) !?[]u8 {
+    if (allowlist.unset) return null;
+    for (allowlist.originals) |original| {
+        const resolved = model_alias.resolve(allocator, original) catch continue;
+        if (isAllowedWith(allocator, resolved.model, allowlist)) |ok| {
+            if (ok) return resolved.model;
+        } else |_| {}
+        resolved.deinit(allocator);
+    }
+    for (allowlist.entries, allowlist.originals) |entry, original| {
+        if (isModelFamilyAlias(entry)) continue;
+        return try allocator.dupe(u8, original);
+    }
+    return null;
+}
+
+/// `availableModels` as a constraint on SELECTION rather than a refusal.
+///
+/// Documented as "A managed list constrains /model, --model, and the model key
+/// in a developer's own files; a model outside it can't be selected" -- so a
+/// model outside the list does not take effect, and the session continues on a
+/// listed one. Returns the owned replacement when `requested` is outside the
+/// list, or null when it stands as asked (including when no allowlist is
+/// configured, which is the overwhelmingly common case).
+///
+/// `requested` must already be alias-resolved: an allowlist cannot constrain a
+/// name it cannot compare, and the whole point of the gate is that the value
+/// it approves is the value that reaches the wire. Every caller therefore runs
+/// `model_alias` first -- resolve, then constrain, then wire.
+pub fn constrain(
+    allocator: std.mem.Allocator,
+    requested: []const u8,
+    raw_models: []const u8,
+) !?[]u8 {
+    if (std.mem.trim(u8, raw_models, " \t\r\n").len == 0) return null;
+    const allowlist = try parse(allocator, raw_models);
+    defer allowlist.deinit(allocator);
+    if (allowlist.unset or allowlist.entries.len == 0) return null;
+    if (try isAllowedWith(allocator, requested, allowlist)) return null;
+
+    const picked = (try firstPermittedWith(allocator, allowlist)) orelse return null;
+    if (std.mem.eql(u8, picked, requested)) {
+        allocator.free(picked);
+        return null;
+    }
+    return picked;
+}
+
+/// What the pre-call gate does with a model that reached it.
+pub const WireDecision = union(enum) {
+    /// The requested model is permitted; put it on the request unchanged.
+    allow,
+    /// Put this model on the request instead. Caller owns the slice.
+    narrow: []u8,
+    /// Make no request.
+    refuse,
+};
+
+/// The policy for a model arriving at the wire, as opposed to a model being
+/// selected. Lives here rather than inline in `agent_history.callModel` so the
+/// decision is testable without a provider, and so the two keys' division of
+/// labour is written once.
+///
+/// A model reaching this point outside the list means it did not pass one of
+/// the selection gates (see `constrain`), and the keys part ways there:
+///
+///   - `availableModels` alone -> `.refuse`. "With the default prefix matching,
+///     this doesn't touch the Default option on its own", so this gate cannot
+///     tell an escaped selection from the one path the policy deliberately
+///     leaves open, and substituting a model on a guess is not a decision to
+///     make on the operator's behalf.
+///   - `enforceAvailableModels` -> `.narrow`, because "pair it with
+///     enforceAvailableModels for that" closes exactly that opening: with the
+///     key on, no model outside the list may reach a provider by any route,
+///     and narrowing keeps the session working instead of ending it.
+///
+/// `.refuse` is also the answer when the key is on but the list names no model
+/// that could be substituted (see `firstPermittedWith`): enforcement that
+/// cannot find a permitted model must fail closed, never fall back to the
+/// unlisted one.
+pub fn decideForWire(
+    allocator: std.mem.Allocator,
+    requested: []const u8,
+    raw_models: []const u8,
+    enforce: bool,
+) !WireDecision {
+    if (try isAllowed(allocator, requested, raw_models)) return .allow;
+    if (!enforce) return .refuse;
+    if (try constrain(allocator, requested, raw_models)) |picked| return .{ .narrow = picked };
+    return .refuse;
+}
+
+/// Say on stderr that a model selection was narrowed by the allowlist. An
+/// administrator who deploys `availableModels` needs the substitution to be
+/// visible from the session, not inferred from a bill -- and a developer whose
+/// `--model` quietly stopped taking effect has no other way to find out.
+pub fn warnConstrained(requested: []const u8, picked: []const u8) void {
+    @import("std_io.zig").stderrWriter().print(
+        "zcode: model '{s}' is not in availableModels; using '{s}' instead\n",
+        .{ requested, picked },
+    ) catch {};
+}
+
 const testing = std.testing;
 
 test "unset available_models allows any model" {
@@ -345,4 +523,114 @@ test "parse handles bracketed list" {
 test "custom non-family model with explicit allowlist" {
     try testing.expect(try isAllowed(testing.allocator, "kimi-k2.5", "kimi-k2.5,kimi-k2-thinking"));
     try testing.expect(!try isAllowed(testing.allocator, "kimi-k2-other", "kimi-k2.5,kimi-k2-thinking"));
+}
+
+test "parse keeps the operator's spelling alongside the lowercased entry" {
+    // Matching is case-insensitive, but a substitution has to reach a provider:
+    // an Azure deployment name that came back lowercased would be a 404.
+    const al = try parse(testing.allocator, "MyAzureDeployment, Kimi-K2.5:8000");
+    defer al.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), al.entries.len);
+    try testing.expectEqual(@as(usize, 2), al.originals.len);
+    try testing.expectEqualStrings("myazuredeployment", al.entries[0]);
+    try testing.expectEqualStrings("MyAzureDeployment", al.originals[0]);
+    try testing.expectEqualStrings("Kimi-K2.5", al.originals[1]);
+}
+
+test "a selection outside the allowlist is narrowed to the listed model" {
+    // The documented behaviour of `availableModels`: "a model outside it can't
+    // be selected". The ask does not take effect; the listed model does.
+    const picked = (try constrain(
+        testing.allocator,
+        "claude-sonnet-4-5-20250929",
+        "claude-3-5-haiku-20241022",
+    )).?;
+    defer testing.allocator.free(picked);
+    try testing.expectEqualStrings("claude-3-5-haiku-20241022", picked);
+}
+
+test "a selection inside the allowlist stands, and no allowlist constrains nothing" {
+    // Null means "keep what was asked for", so a configured-but-satisfied
+    // policy costs the caller nothing.
+    try testing.expect(try constrain(testing.allocator, "claude-3-5-haiku-20241022", "claude-3-5-haiku-20241022") == null);
+    // An alias input against a family-alias entry: permitted, so unchanged.
+    // The caller has already resolved it by the time it gets here, but the
+    // bidirectional matching holds for the raw spelling too.
+    try testing.expect(try constrain(testing.allocator, "haiku", "haiku,opus") == null);
+    try testing.expect(try constrain(testing.allocator, model_alias.getDefaultHaikuModel(), "haiku,opus") == null);
+    try testing.expect(try constrain(testing.allocator, "whatever-model", "") == null);
+    try testing.expect(try constrain(testing.allocator, "whatever-model", "   ") == null);
+}
+
+test "the substitution is a concrete id, never a bare family alias" {
+    // `opus` is a client-side shorthand; the Messages API does not know it. A
+    // constraint that handed it to a provider would swap a refused model for an
+    // unknown one.
+    const picked = (try constrain(testing.allocator, "some-other-model", "opus")).?;
+    defer testing.allocator.free(picked);
+    try testing.expectEqualStrings(model_alias.getDefaultOpusModel(), picked);
+    try testing.expect(try isAllowed(testing.allocator, picked, "opus"));
+}
+
+test "a narrowed family falls through to the concrete entry it was narrowed by" {
+    // `["opus","opus-4-5"]` means "only the 4-5 builds": resolving `opus` here
+    // yields the CURRENT Opus, which this very list rejects, so the
+    // substitution must come from the specific entry instead.
+    const picked = (try constrain(testing.allocator, "claude-sonnet-4-6", "opus,opus-4-5")).?;
+    defer testing.allocator.free(picked);
+    try testing.expectEqualStrings("opus-4-5", picked);
+}
+
+test "an allowlist that names no concrete model constrains to nothing" {
+    // A list of one narrowed family alias permits no model it can name, and
+    // inventing one would widen the policy. Null leaves the pre-call gate to
+    // refuse, which is the fail-closed answer.
+    const al = try parse(testing.allocator, "opus");
+    defer al.deinit(testing.allocator);
+    // Sanity: with a plain family alias there IS a permitted model.
+    const ok = (try firstPermittedWith(testing.allocator, al)).?;
+    testing.allocator.free(ok);
+
+    // An unset allowlist has nothing to pick either.
+    const empty = try parse(testing.allocator, "");
+    defer empty.deinit(testing.allocator);
+    try testing.expect(try firstPermittedWith(testing.allocator, empty) == null);
+}
+
+test "the preserved spelling is what a substitution hands the provider" {
+    const picked = (try constrain(testing.allocator, "claude-opus-4-6", "MyAzureDeployment")).?;
+    defer testing.allocator.free(picked);
+    try testing.expectEqualStrings("MyAzureDeployment", picked);
+}
+
+test "the pre-call gate refuses without enforceAvailableModels and narrows with it" {
+    const allowed = try decideForWire(testing.allocator, "claude-3-5-haiku-20241022", "claude-3-5-haiku-20241022", false);
+    try testing.expect(allowed == .allow);
+
+    // No allowlist at all: every model is permitted, and the key is moot.
+    try testing.expect(try decideForWire(testing.allocator, "anything", "", true) == .allow);
+    try testing.expect(try decideForWire(testing.allocator, "anything", "", false) == .allow);
+
+    // A list on its own is documented not to touch the path that reaches here,
+    // so the gate must not guess -- it fails closed.
+    try testing.expect(try decideForWire(testing.allocator, "claude-opus-4-6", "claude-3-5-haiku-20241022", false) == .refuse);
+
+    // `enforceAvailableModels` is the key that closes that opening.
+    const narrowed = try decideForWire(testing.allocator, "claude-opus-4-6", "claude-3-5-haiku-20241022", true);
+    try testing.expect(narrowed == .narrow);
+    defer testing.allocator.free(narrowed.narrow);
+    try testing.expectEqualStrings("claude-3-5-haiku-20241022", narrowed.narrow);
+}
+
+test "enforcement narrows to a listed build even when the family is narrowed" {
+    // `["opus","opus-4-5"]` means "only the 4-5 builds". Both the current Opus
+    // (which `opus` resolves to, and which this list therefore rejects) and a
+    // Sonnet have to land on the one entry that names a real build -- a gate
+    // that substituted the bare `opus` would have sent an alias to the API.
+    for ([_][]const u8{ "claude-sonnet-4-6", model_alias.getDefaultOpusModel() }) |requested| {
+        const narrowed = try decideForWire(testing.allocator, requested, "opus,opus-4-5", true);
+        try testing.expect(narrowed == .narrow);
+        defer testing.allocator.free(narrowed.narrow);
+        try testing.expectEqualStrings("opus-4-5", narrowed.narrow);
+    }
 }

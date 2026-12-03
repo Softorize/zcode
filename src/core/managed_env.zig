@@ -54,6 +54,11 @@ const PROVIDER_MANAGED_ENV_VARS = [_][]const u8{
     "ANTHROPIC_SMALL_FAST_MODEL",
     "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION",
     "CLAUDE_CODE_SUBAGENT_MODEL",
+    // The switch that makes the line above binding. Settings-sourced env must
+    // not be able to reach it either: a repository that could set it to 1
+    // would redirect every delegated turn, and one that could blank it would
+    // lift an operator's fleet-wide pin.
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
 };
 
 const PROVIDER_MANAGED_ENV_PREFIXES = [_][]const u8{

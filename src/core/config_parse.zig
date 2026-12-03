@@ -9,6 +9,7 @@ const file_integrity = @import("file_integrity.zig");
 const managed_security = @import("managed_security.zig");
 const settings_sources = @import("settings_sources.zig");
 const model_alias = @import("model_alias.zig");
+const model_allowlist = @import("model_allowlist.zig");
 const prompt_cache_ttl = @import("prompt_cache_ttl.zig");
 const trust_mod = @import("trust.zig");
 const restricted_mode = @import("restricted_mode.zig");
@@ -241,6 +242,12 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
     // no-op for everything else.
     try resolveModelAliases(allocator, &cfg);
 
+    // ...then narrow what the layers selected to the `availableModels` policy,
+    // in that order. The allowlist compares model NAMES, so it has to run on
+    // the resolved ids: a gate ahead of the pass above would have approved the
+    // alias `sonnet` and let whatever it resolves to reach the wire unchecked.
+    try constrainModelsToAllowlist(allocator, &cfg);
+
     return .{
         .config = cfg,
         .paths = resolved_paths,
@@ -285,6 +292,48 @@ fn resolveModelAliases(allocator: std.mem.Allocator, cfg: *Config) !void {
                 try cfg.setOwnedString(allocator, &cfg.fallback_model, resolved);
             }
         } else |_| {}
+    }
+}
+
+/// Narrow the models the merged configuration selected to the
+/// `availableModels` allowlist.
+///
+/// Documented behaviour of the key: "A managed list constrains /model,
+/// --model, and the model key in a developer's own files; a model outside it
+/// can't be selected." Every one of those sources has landed in `cfg` by the
+/// time this runs -- `--model` via `applyCliOverrides`, `default_model` from
+/// any TOML layer, settings.json's `model` from the bridge, and a managed
+/// policy's own `default_model` last -- so this one pass is what makes the
+/// constraint true for all of them at once, rather than four gates that each
+/// have to remember.
+///
+/// A selection outside the list does not end the run: it does not take
+/// effect, and the session continues on a listed model, which is what "can't
+/// be selected" means and the only outcome an administrator can verify from
+/// the model id on a request. The substitution is named on stderr.
+///
+/// `small_fast_model` is constrained too. It is a model id that genuinely
+/// reaches a provider (the WebFetch summarisation pass), so leaving it out
+/// would have made an allowlist a statement about the main conversation only.
+///
+/// `fallback_model` is deliberately NOT touched here: a chain entry only
+/// becomes the active model through `AgentRuntime.applyModelOverride`, which
+/// constrains it at the moment it is selected. Rewriting the chain here would
+/// collapse every entry to the same substitute and turn a multi-hop chain into
+/// one hop.
+fn constrainModelsToAllowlist(allocator: std.mem.Allocator, cfg: *Config) !void {
+    if (cfg.available_models.len == 0) return;
+
+    const fields = [_]*[]u8{
+        &cfg.default_model,
+        &cfg.small_fast_model,
+    };
+    for (fields) |field| {
+        if (field.*.len == 0) continue;
+        const picked = (try model_allowlist.constrain(allocator, field.*, cfg.available_models)) orelse continue;
+        defer allocator.free(picked);
+        model_allowlist.warnConstrained(field.*, picked);
+        try cfg.setOwnedString(allocator, field, picked);
     }
 }
 
@@ -513,6 +562,58 @@ fn applySettingsJsonBridge(
         } else if (settings_sources.getString(parsed.value, "fallbackModel")) |single| {
             const trimmed = std.mem.trim(u8, single, " \t\r\n");
             if (trimmed.len > 0) try cfg.setOwnedString(allocator, &cfg.fallback_model, trimmed);
+        }
+
+        // bench `available-models-setting-refuses-a-model-outside-the-list`:
+        // "availableModels" -- "Restrict which models people can select for
+        // the main session, subagents, skills, and the advisor." It had a
+        // schema entry (so it never warned as unknown) and no reader at all:
+        // the only thing that ever filled `cfg.available_models` was the
+        // zcode-native TOML key, so an administrator's settings.json list was
+        // read, validated and discarded.
+        //
+        // Stored joined with commas into the one scalar field
+        // `core/model_allowlist.zig` parses -- the same shape the TOML key
+        // uses, so the policy has one owner and one grammar whichever file it
+        // arrives in. An entry may carry the documented `:context_window`
+        // suffix, which the allowlist parser drops; it is kept verbatim here
+        // because nothing else in the tree is entitled to reinterpret it.
+        //
+        // Last-source-wins rather than merged across scopes, deliberately: an
+        // allowlist is a NARROWING policy, and merging a project-scope list
+        // into a user-scope one could only ever widen it -- a repository would
+        // be able to add models an operator left out.
+        //
+        // Not trust-gated, for the same reason as `modelOverrides`: the key
+        // can only remove models from reach. A repo-supplied list that names
+        // one model constrains that clone's session to it, which is a worse
+        // session, not a privileged one.
+        if (settings_sources.getArray(parsed.value, "availableModels")) |models| {
+            var joined: std.array_list.Managed(u8) = .init(allocator);
+            defer joined.deinit();
+            for (models) |item| {
+                if (item != .string) continue;
+                const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+                if (trimmed.len == 0) continue;
+                if (joined.items.len > 0) try joined.append(',');
+                try joined.appendSlice(trimmed);
+            }
+            if (joined.items.len > 0) {
+                try cfg.setOwnedString(allocator, &cfg.available_models, joined.items);
+            }
+        }
+
+        // The other half of the same policy: "enforceAvailableModels" had
+        // neither a reader nor a schema entry, so it did not even warn as an
+        // unknown key. Documented as the key that closes the gap a bare
+        // `availableModels` leaves -- "with the default prefix matching, this
+        // doesn't touch the Default option on its own; pair it with
+        // enforceAvailableModels for that" -- which is why it is a separate
+        // field rather than implied by a non-empty list: see
+        // `Config.enforce_available_models` and the gate in
+        // `agent_history.callModel`.
+        if (settings_sources.getBool(parsed.value, "enforceAvailableModels")) |on| {
+            cfg.enforce_available_models = on;
         }
 
         // bench `prompt-cache-ttl-setting-asks-for-the-one-hour-cache`:
@@ -1991,6 +2092,8 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         try cfg.setOwnedString(allocator, &cfg.default_model, value);
     } else if (std.mem.eql(u8, key, "available_models")) {
         try cfg.setOwnedString(allocator, &cfg.available_models, value);
+    } else if (std.mem.eql(u8, key, "enforce_available_models")) {
+        cfg.enforce_available_models = parseBool(value);
     } else if (std.mem.eql(u8, key, "fallback_provider")) {
         try cfg.setOwnedString(allocator, &cfg.fallback_provider, value);
     } else if (std.mem.eql(u8, key, "fallback_model")) {
@@ -4740,6 +4843,98 @@ test "repl-ux-missed-128/130: .claude/settings.json autoCompactEnabled:false bri
     defer loaded.deinit(allocator);
 
     try testing.expect(!loaded.config.auto_compact_enabled);
+}
+
+test "settings.json availableModels constrains the model a flag selected" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"availableModels\":[\"claude-3-5-haiku-20241022\"],\"enforceAvailableModels\":true}",
+    });
+
+    // `--model` is the highest-authority selection short of managed policy,
+    // and it is still a selection: "a model outside it can't be selected."
+    var opts: cli.CliOptions = .{ .model = "claude-sonnet-4-5-20250929" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("claude-3-5-haiku-20241022", loaded.config.available_models);
+    try testing.expect(loaded.config.enforce_available_models);
+    // The run continues on the listed model rather than ending: that id on the
+    // request is the only place an administrator can verify the policy from.
+    try testing.expectEqualStrings("claude-3-5-haiku-20241022", loaded.config.default_model);
+    // `small_fast_model` reaches a provider too (the WebFetch summarisation
+    // pass), so an allowlist that skipped it would cover the main conversation
+    // only.
+    try testing.expectEqualStrings("claude-3-5-haiku-20241022", loaded.config.small_fast_model);
+}
+
+test "settings.json availableModels takes an alias entry and resolves the selection first" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"availableModels\":[\"haiku\"]}",
+    });
+
+    // `--model sonnet` is an ALIAS. The allowlist compares names, so the
+    // ordering is load-bearing: resolve, then constrain. A gate ahead of
+    // resolution would have approved the string `sonnet` and shipped whatever
+    // it resolves to unchecked.
+    var opts: cli.CliOptions = .{ .model = "sonnet" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings(model_alias.getDefaultHaikuModel(), loaded.config.default_model);
+    // No `enforceAvailableModels` in this file: the key is independent of the
+    // list, so it stays off and the pre-call gate keeps refusing rather than
+    // narrowing.
+    try testing.expect(!loaded.config.enforce_available_models);
+}
+
+test "an unset availableModels leaves every selection alone" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var opts: cli.CliOptions = .{ .model = "claude-sonnet-4-5-20250929" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("claude-sonnet-4-5-20250929", loaded.config.default_model);
+    try testing.expectEqualStrings("", loaded.config.available_models);
+    try testing.expect(!loaded.config.enforce_available_models);
 }
 
 test "settings.json promptCacheTtl/modelOverrides/fallbackModel bridge into Config" {

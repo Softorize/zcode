@@ -14,6 +14,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `default_provider` | string | any |
 | `default_model` | string | any |
 | `available_models` | string | any |
+| `enforce_available_models` | boolean | any |
 | `fallback_provider` | string | any |
 | `fallback_model` | string | any |
 | `small_fast_model` | string | any |
@@ -132,4 +133,4 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `spinner_tips_exclude_default` | boolean | any |
 | `reasoning_effort` | string | `auto`, `low`, `medium`, `high`, `max` |
 
-120 keys accepted.
+121 keys accepted.
