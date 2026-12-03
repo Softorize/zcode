@@ -1,0 +1,36 @@
+{
+  "id": "slash-exit-ends-the-session-and-restores-the-terminal",
+  "title": "/exit ends the session cleanly and leaves the terminal usable",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "This is the terminal-hygiene scenario as well as the /exit one, because the two questions have the same answer: after a normal, user-requested exit the pty must be back to echo on and canonical mode on, off the alternate screen, with the cursor visible and bracketed paste disarmed -- otherwise the user's shell is left mute. A turn runs first so the exit happens from a session that really did paint, stream and scroll.",
+
+  "timeout_sec": 200,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-BEFORE-EXIT", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Say the marker, then I am leaving."},
+    {"op": "expect", "value": "BENCHTUI-BEFORE-EXIT", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "/exit"},
+    {"op": "await_exit", "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "process_exited"},
+    {"type": "exit_code", "equals": 0},
+    {"type": "terminal_restored",
+     "because": "the shell the user goes back to has to be usable"},
+    {"type": "alt_screen_left"},
+    {"type": "cursor_visible"},
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "/exit itself asks the model for nothing"}
+  ]
+}

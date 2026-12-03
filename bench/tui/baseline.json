@@ -1,0 +1,25 @@
+{
+  "_comment": "Interactive scenario ids zcode passes today. bench/tui/run.sh --check-baseline fails if any of them regresses. Add ids here as zcode starts passing them; never remove one without a reason in the commit message.",
+  "passing": [
+    "at-file-mention-attaches-the-file-contents",
+    "backslash-enter-continues-on-a-second-line",
+    "bang-prefix-runs-a-bash-command",
+    "continue-resumes-the-previous-session",
+    "ctrl-c-clears-the-input-then-a-second-exits",
+    "narrow-terminal-still-renders-the-reply",
+    "no-color-dumb-terminal-emits-no-styling",
+    "permission-prompt-allow-writes-the-file",
+    "permission-prompt-deny-leaves-no-file",
+    "piped-stdin-with-a-tty-stdout-answers-once",
+    "plan-mode-does-not-write",
+    "prompt-enter-sends-one-request-and-renders-the-reply",
+    "slash-clear-drops-the-previous-turn",
+    "slash-commands-are-answered-locally-known-and-unknown",
+    "slash-cost-reports-usage-without-a-model-request",
+    "slash-exit-ends-the-session-and-restores-the-terminal",
+    "slash-model-switches-the-model-on-the-wire",
+    "startup-prompt-survives-a-resize",
+    "up-arrow-recalls-the-previous-prompt"
+  ],
+  "updated_at": "2026-12-03"
+}

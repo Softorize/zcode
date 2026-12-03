@@ -1,0 +1,37 @@
+{
+  "id": "at-file-mention-attaches-the-file-contents",
+  "title": "An @file mention puts the file's contents into the request",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The marker lives inside the mentioned file, so it can only reach the request if the mention was expanded -- the documented '@ for file paths' behaviour. The line is PASTED rather than typed, which is what makes the scenario deterministic: typing '@' opens a path completer, and the completer is not the thing under test. Two earlier drafts typed it and both were entangled with the completer rather than with the mention. Typing the path and then more text needed an Escape to dismiss the completer, after which zcode dropped the first character of what followed (the space) often enough to flake under load -- the path became 'notes/benchtui-at.mdand' and resolved to nothing. Putting the mention at the end of the line instead left zcode's Enter swallowed by the still-open completer, so the line never submitted at all. Both are worth knowing and both are recorded in bench/tui/README.md; neither belongs in a scenario whose subject is mention expansion.",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "files": {"notes/benchtui-at.md": "BENCHTUI-ATTACHED-FILE-88 is the only line here.\n"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-READ-THE-FILE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "paste", "text": "Summarise @notes/benchtui-at.md and say BENCHTUI-MENTION-TAIL"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-READ-THE-FILE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "value": "BENCHTUI-MENTION-TAIL", "where": "messages",
+     "because": "the line the user typed reached the model intact"},
+    {"type": "request_marker", "value": "BENCHTUI-ATTACHED-FILE-88", "where": "messages",
+     "because": "an @mention attaches the file's contents, it does not just name it"},
+    {"type": "process_running"}
+  ]
+}

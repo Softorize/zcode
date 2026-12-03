@@ -16,5 +16,7 @@ __pycache__/
 
 # Parity benchmark output. Only bench/reference_status.json and
 # bench/baseline.json are committed; per-run results (which name the local
-# binary paths) are not.
+# binary paths) are not. Same rule for the interactive tier, whose reports
+# also carry screen tails from a reference run.
 bench/results/
+bench/tui/results/
