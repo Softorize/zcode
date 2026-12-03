@@ -142,6 +142,49 @@ the request.
 live in-process teammate run loop, which does not exist in production code
 today.
 
+### `Elicitation` answers an MCP server, and is the only route in `-p`
+
+`Elicitation` fires when an MCP server asks for input mid-task. Its matcher is
+the **MCP server name**, and a hook answers the request by exiting 0 and
+printing an `action`; the server receives that answer and no dialog appears.
+
+```json
+{
+  "hookSpecificOutput": {
+    "hookEventName": "Elicitation",
+    "action": "accept",
+    "content": { "project_key": "DOCS" }
+  }
+}
+```
+
+| To | Return |
+| --- | --- |
+| Answer for the user | `"action": "accept"`, with the field values in `content` |
+| Decline the request | `"action": "decline"` |
+| Cancel the request | `"action": "cancel"` |
+| Leave it to the dialog | no output, exit 0 |
+
+The hook receives `mcp_server_name`, `message`, and, when the server sent them,
+`mode` (`form` or `url`), `url`, `elicitation_id` and `requested_schema` - so
+`jq '.requested_schema.properties | keys'` selects which request to answer.
+
+Two other ways to decline both beat an `action` printed by the same hook: exit
+code 2, and a top-level `"decision": "block"`. A hook configured
+`"onFailure": "block"` that fails also declines. Across several matching hooks,
+a decline overrides an accept or cancel from another. `reason`,
+`systemMessage` and `continue` are discarded on this event.
+
+An unattended `zcode -p` run has no dialog to show, so a hook is the **only**
+way a server that elicits can be answered there. With no hook configured the
+request is declined immediately - never left unanswered, which would stall the
+server until its own timeout.
+
+`ElicitationResult` fires after a response is produced and can observe, rewrite
+or block it, with the same `action`/`content` spelling and `mcp_server_name`
+matcher. When an `Elicitation` hook answered the request, that answer goes to
+the server **without** running `ElicitationResult` hooks.
+
 ### `StopFailure`'s `error` is a fixed token list
 
 `StopFailure` fires instead of `Stop` when the turn ended on an API error. Its

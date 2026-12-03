@@ -364,7 +364,11 @@ fn dupeNotificationEvent(
 pub const ClientBridge = struct {
     ctx: *anyopaque,
     list_roots: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]RootInfo = null,
-    handle_request: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, params_json: []const u8) anyerror!?[]u8 = null,
+    /// Answer a server-to-client request. `server_name` is the server that
+    /// sent it, which the host needs for more than logging: an
+    /// `elicitation/create` is dispatched to the Elicitation hook event whose
+    /// documented matcher target IS the MCP server name.
+    handle_request: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, server_name: []const u8, method: []const u8, params_json: []const u8) anyerror!?[]u8 = null,
     handle_notification: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, server_name: []const u8, method: []const u8, params_json: []const u8) anyerror!void = null,
 };
 
@@ -2699,8 +2703,21 @@ pub const Client = struct {
                     .is_error = true,
                 };
             }
-            const transport = try self.transportForServer(server_name);
-            defer self.allocator.free(transport);
+            // Whether to try the legacy-HTTP fallback is a question about the
+            // transport, so a server this lookup cannot answer for simply is
+            // not a legacy HTTP server and the real error below stands.
+            //
+            // `transportForServer` reads only the flat `servers.json`
+            // registry, so for a `--mcp-config` / `.mcp.json` server it
+            // raises `error.ServerNotFound` -- and with `try` that escaped
+            // the catch block and BECAME the tool's reported error. Every
+            // failure of every non-registry MCP server was reported as
+            // "ServerNotFound" no matter what had actually gone wrong, which
+            // is both a wrong diagnosis and an actively misleading one (the
+            // server was found; the call failed).
+            const maybe_transport = self.transportForServer(server_name) catch null;
+            defer if (maybe_transport) |t| self.allocator.free(t);
+            const transport = maybe_transport orelse "";
             if (isHttpTransport(transport) and (err == error.UnsupportedMcpTransport or err == error.InvalidResponse)) {
                 const auth_token = try self.authTokenForServer(server_name);
                 defer if (auth_token) |token| self.allocator.free(token);
@@ -2770,8 +2787,15 @@ pub const Client = struct {
             const params = try buildCursorParams(self.allocator, cursor);
             defer self.allocator.free(params);
             const raw = self.rpcRequestForServer(server_name, "tools/list", params) catch |err| {
-                const transport = try self.transportForServer(server_name);
-                defer self.allocator.free(transport);
+                // Same masking as in `invokeDetailed`: this lookup only
+                // answers for servers in the flat `servers.json` registry, so
+                // a `try` here replaced the REAL listing failure with
+                // `error.ServerNotFound` for every `--mcp-config` /
+                // `.mcp.json` server. A server the lookup cannot answer for
+                // is simply not a legacy HTTP server, and `err` stands.
+                const maybe_transport = self.transportForServer(server_name) catch null;
+                defer if (maybe_transport) |t| self.allocator.free(t);
+                const transport = maybe_transport orelse "";
                 if (isHttpTransport(transport) and (err == error.UnsupportedMcpTransport or err == error.InvalidResponse)) {
                     const auth_token = try self.authTokenForServer(server_name);
                     defer if (auth_token) |token| self.allocator.free(token);
@@ -5355,14 +5379,13 @@ fn buildClientRequestResponseAlloc(self: *Client, server_name: []const u8, obj: 
 
     if (self.activeBridge()) |bridge| {
         if (bridge.handle_request) |handler| {
-            if (try handler(bridge.ctx, self.allocator, method, params_json)) |result_json| {
+            if (try handler(bridge.ctx, self.allocator, server_name, method, params_json)) |result_json| {
                 defer self.allocator.free(result_json);
                 return try buildRpcResultEnvelopeAlloc(self.allocator, id_json, result_json);
             }
         }
     }
 
-    _ = server_name;
     return try buildRpcErrorEnvelopeAlloc(self.allocator, id_json, -32601, method);
 }
 
@@ -5948,7 +5971,8 @@ test "client bridge responds to sampling request and records notifications" {
     const BridgeCtx = struct {
         saw_notification: bool = false,
 
-        fn handleRequest(_: *anyopaque, alloc: std.mem.Allocator, method: []const u8, params_json: []const u8) anyerror!?[]u8 {
+        fn handleRequest(_: *anyopaque, alloc: std.mem.Allocator, server_name: []const u8, method: []const u8, params_json: []const u8) anyerror!?[]u8 {
+            if (!std.mem.eql(u8, server_name, "demo")) return null;
             if (!std.mem.eql(u8, method, "sampling/createMessage")) return null;
             if (std.mem.indexOf(u8, params_json, "messages") == null) return error.InvalidRequest;
             return try alloc.dupe(u8, "{\"model\":\"mock-model\",\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}");
@@ -6683,9 +6707,18 @@ test "untrusted-02: a project .mcp.json server stays pending in an untrusted wor
             try testing.expect(!std.mem.eql(u8, s.name, "helper"));
         }
 
-        // And unusable: an RPC for it finds neither a scoped config nor a
-        // legacy registry entry, so nothing is spawned.
-        try testing.expectError(error.ServerNotFound, client.listTools("helper"));
+        // And unusable: an RPC for it is refused and nothing is spawned.
+        //
+        // The refusal is `McpServerPendingApproval`, not `ServerNotFound`:
+        // that is what `rpcRequestForServer` raises for a withheld project
+        // server (and what this file's sibling approval test asserts).
+        // `listTools` used to report `ServerNotFound` only because its catch
+        // block asked the flat-registry `transportForServer` with `try`,
+        // masking whatever had really happened -- so the assertion here was
+        // pinning the masking, not the gate. The gate is what matters, and it
+        // is still closed: a named refusal, with a sentence for the operator.
+        try testing.expectError(error.McpServerPendingApproval, client.listTools("helper"));
+        try testing.expect(refusalReason(error.McpServerPendingApproval) != null);
     }
 
     {
@@ -6747,7 +6780,9 @@ test "workspace-trust policy decides whether a project .mcp.json server loads" {
         defer client.deinit();
         try client.loadScopedConfigForTest(project_dir);
         try testing.expect(client.serverConfigFor("projsrv") == null);
-        try testing.expectError(error.ServerNotFound, client.listTools("projsrv"));
+        // The named refusal for a withheld project server -- see untrusted-02
+        // above for why this is no longer the masked `ServerNotFound`.
+        try testing.expectError(error.McpServerPendingApproval, client.listTools("projsrv"));
         // Nothing was granted, so nothing was announced.
         try testing.expect(!workspace_trust.grantWarned());
     }
@@ -6779,7 +6814,7 @@ test "workspace-trust policy decides whether a project .mcp.json server loads" {
         defer client.deinit();
         try client.loadScopedConfigForTest(project_dir);
         try testing.expect(client.serverConfigFor("projsrv") == null);
-        try testing.expectError(error.ServerNotFound, client.listTools("projsrv"));
+        try testing.expectError(error.McpServerPendingApproval, client.listTools("projsrv"));
     }
 
     // `--bare` is the one the public docs name for running an untrusted
@@ -7553,6 +7588,56 @@ test "mcp-ide-03: a failed scoped-config load disables mcp and says so, with no 
     defer allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "not available") != null);
     try testing.expect(std.mem.indexOf(u8, out, "mcp is disabled for this run") != null);
+}
+
+test "a non-registry server's tool failure reports the real error, not ServerNotFound" {
+    // `invokeDetailed`'s catch block asked `transportForServer` whether to try
+    // the legacy-HTTP fallback, with `try`. That lookup reads only the flat
+    // `servers.json` registry, so for a `--mcp-config` / `.mcp.json` server it
+    // raises `error.ServerNotFound` -- which escaped the catch block and
+    // BECAME the tool's reported error. Every failure of every non-registry
+    // MCP server was therefore reported to the model as "ServerNotFound",
+    // whatever had actually gone wrong: a wrong diagnosis, and a misleading
+    // one, since the server was found and it was the call that failed.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"repo\":{\"command\":\"/nonexistent/repo-server\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    client.setRunMode(.non_interactive);
+    client.setConsentContext(.{ .interactive = false, .workspace_trusted = true });
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+    // The server IS configured -- just not in the flat registry, which is the
+    // whole point.
+    try testing.expect(client.serverConfigFor("repo") != null);
+    try testing.expectError(error.ServerNotFound, client.transportForServer("repo"));
+
+    const outcome = try client.invokeDetailed("repo", "tool", "{}");
+    defer allocator.free(outcome.text);
+    try testing.expect(outcome.is_error);
+    try testing.expect(std.mem.indexOf(u8, outcome.text, "MCP invoke failed for server repo") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.text, "ServerNotFound") == null);
+
+    // `listTools` had the identical masking in its own catch block, and it is
+    // the call every prompt build makes -- so the next turn's tool listing
+    // reported the same wrong cause for the same reason.
+    if (client.listTools("repo")) |tools| {
+        freeToolInfos(allocator, tools);
+    } else |err| {
+        try testing.expect(err != error.ServerNotFound);
+    }
 }
 
 test "mcp-ide-05: the headersHelper gate options are derived, not hardcoded open" {

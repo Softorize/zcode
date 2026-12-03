@@ -2350,47 +2350,113 @@ pub const AgentRuntime = struct {
         return agent_history.mcpBridgeListRoots(self.cwd, allocator);
     }
 
-    fn mcpBridgeHandleRequest(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, params_json: []const u8) anyerror!?[]u8 {
+    fn mcpBridgeHandleRequest(ctx: *anyopaque, allocator: std.mem.Allocator, server_name: []const u8, method: []const u8, params_json: []const u8) anyerror!?[]u8 {
         _ = allocator;
         const self: *AgentRuntime = @ptrCast(@alignCast(ctx));
         if (std.mem.eql(u8, method, "sampling/createMessage"))
             return try agent_history.handleMcpSamplingRequest(self.buildMcpContext(), params_json);
-        if (std.mem.eql(u8, method, "elicitation/create")) {
-            // hooks-permissions-03: fire Elicitation immediately before the
-            // actual prompt (agent_history.handleMcpElicitationRequest owns
-            // the real approve/deny UX -- this wrapper is the one owned
-            // "hook emission point" call site around it, per this package's
-            // agent_runtime.zig ownership scope) and ElicitationResult right
-            // after it resolves, carrying the request/response JSON as the
-            // lifecycle `message` field (the closest existing generic
-            // carrier; Elicitation has no reference-documented matcher
-            // target to wire a dedicated discriminator against).
-            self.fireElicitationHook(.elicitation, params_json);
-            const result = try agent_history.handleMcpElicitationRequest(self.buildMcpContext(), params_json);
-            self.fireElicitationHook(.elicitation_result, result);
-            return result;
-        }
+        if (std.mem.eql(u8, method, "elicitation/create"))
+            return try self.resolveMcpElicitation(server_name, params_json);
         return null;
     }
 
-    /// See `mcpBridgeHandleRequest`'s elicitation/create branch. Best-effort
-    /// and non-blocking: elicitation already has its own real approve/deny
-    /// UX via the MCP protocol itself, so a hook here observes rather than
-    /// gates (matching `fireNotificationHook`/`firePostToolBatchHook`).
-    fn fireElicitationHook(self: *AgentRuntime, event: hooks_mod.HookEvent, payload_json: []const u8) void {
-        if (!hooksLiveEnabled()) return;
+    /// Resolve one MCP `elicitation/create` request into the reply the server
+    /// receives.
+    ///
+    /// The Elicitation hook GATES this, it does not merely observe it:
+    /// "Hooks can intercept this request and respond programmatically,
+    /// skipping the dialog entirely". A hook that returns an `action` is the
+    /// answer, and "when an Elicitation hook answers a request, Claude Code
+    /// sends that answer to the server without running ElicitationResult
+    /// hooks" -- so the second event is fired only on the path where a user
+    /// (or the headless floor) produced the response.
+    ///
+    /// This is the only route an MCP server that needs input has in an
+    /// unattended run: there is no dialog to show, so without a hook the
+    /// request can only be refused.
+    fn resolveMcpElicitation(self: *AgentRuntime, server_name: []const u8, params_json: []const u8) ![]u8 {
+        var request_fields: agent_history.ElicitationRequestFields = .{};
+        defer request_fields.deinit(self.allocator);
+        var parsed_request: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch null;
+        defer if (parsed_request) |*p| p.deinit();
+        if (parsed_request) |p| {
+            if (p.value == .object) {
+                request_fields = agent_history.parseElicitationRequestFields(self.allocator, p.value.object) catch .{};
+            }
+        }
+
+        if (try self.runElicitationHook(.elicitation, server_name, request_fields, null)) |answer| {
+            var owned = answer;
+            defer owned.deinit(self.allocator);
+            // The documented `--debug` line for this path: "the debug log has
+            // a line that contains `Elicitation resolved by hook:` and
+            // `accept`".
+            std.log.scoped(.hooks).debug("Elicitation resolved by hook: {s}", .{owned.action});
+            return agent_history.buildElicitationActionJson(self.allocator, owned.action, owned.content);
+        }
+
+        const result = try agent_history.handleMcpElicitationRequest(self.buildMcpContext(), params_json);
+        errdefer self.allocator.free(result);
+
+        // ElicitationResult: "Hooks can observe, modify, or block the
+        // response before it is sent back to the MCP server", and its
+        // `action` replaces the one the response carried.
+        var answer_fields: agent_history.ElicitationAnswerFields = .{};
+        defer answer_fields.deinit(self.allocator);
+        var parsed_result: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, result, .{}) catch null;
+        defer if (parsed_result) |*p| p.deinit();
+        if (parsed_result) |p| {
+            if (p.value == .object) {
+                answer_fields = agent_history.parseElicitationAnswerFields(self.allocator, p.value.object) catch .{};
+            }
+        }
+        if (try self.runElicitationHook(.elicitation_result, server_name, request_fields, answer_fields)) |answer| {
+            var owned = answer;
+            defer owned.deinit(self.allocator);
+            const replaced = try agent_history.buildElicitationActionJson(self.allocator, owned.action, owned.content);
+            self.allocator.free(result);
+            return replaced;
+        }
+        return result;
+    }
+
+    /// Fire one elicitation lifecycle event and return the answer a hook gave,
+    /// or null for "no hook answered" -- which the docs spell "Leave the
+    /// request to the user | No output, with exit code 0".
+    ///
+    /// A hook failure returns null rather than propagating: an elicitation is
+    /// already answerable (the dialog, or the headless decline), and a broken
+    /// hook script must not take the turn down with it.
+    fn runElicitationHook(
+        self: *AgentRuntime,
+        event: hooks_mod.HookEvent,
+        server_name: []const u8,
+        request: agent_history.ElicitationRequestFields,
+        answer: ?agent_history.ElicitationAnswerFields,
+    ) !?hooks_mod.ElicitationAnswer {
+        if (!hooksLiveEnabled()) return null;
         var result = hooks_mod.runEvent(self.allocator, .{
             .event = event,
             .cwd = self.cwd,
-            .message = payload_json,
+            .mcp_server_name = server_name,
+            .message = request.message,
+            .elicitation_mode = request.mode,
+            .elicitation_url = request.url,
+            .elicitation_id = request.elicitation_id,
+            .requested_schema_json = if (event == .elicitation) (request.requested_schema_json orelse "") else "",
+            .elicitation_action = if (answer) |a| a.action else "",
+            .elicitation_content_json = if (answer) |a| (a.content_json orelse "") else "",
             .session_id = self.session_id,
             .transcript_path = self.transcript_path,
             .prompt_id = self.promptId(),
             .agent_id = self.agentId(),
             .mcp_ctx = @ptrCast(self.mcp),
             .permission_mode = self.effectiveLivePermissionModeString(),
-        }) catch return;
+        }) catch return null;
+        const hook_answer = result.elicitation;
+        result.elicitation = null;
         result.deinit(self.allocator);
+        return hook_answer;
     }
 
     fn mcpBridgeHandleNotification(ctx: *anyopaque, allocator: std.mem.Allocator, server_name: []const u8, method: []const u8, params_json: []const u8) anyerror!void {
@@ -12631,6 +12697,343 @@ fn hooksPermissions03DummyAskUser(ctx: *anyopaque, allocator: std.mem.Allocator,
     return allocator.dupe(u8, "accept");
 }
 
+/// One MCP `elicitation/create` driven through the REAL bridge
+/// (`mcpBridgeHandleRequest` -> the Elicitation hook -> the reply), with a
+/// settings.json of the test's choosing installed as the user scope.
+///
+/// Owns the HOME pinning and the harness so each test is the fixture plus its
+/// own settings and assertions. `interactive` is false by default, which is
+/// what every `-p` / headless run is.
+const ElicitationFixture = struct {
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    zcode_home: []u8,
+    prev_home: ?[]u8,
+    harness: *SkillGuardHarness,
+    alloc: std.mem.Allocator,
+    dummy_ask_ctx: u8 = 0,
+
+    fn init(alloc: std.mem.Allocator) !*ElicitationFixture {
+        const self = try alloc.create(ElicitationFixture);
+        errdefer alloc.destroy(self);
+        self.alloc = alloc;
+        self.dummy_ask_ctx = 0;
+        self.tmp = std.testing.tmpDir(.{});
+        self.root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &self.tmp);
+        self.zcode_home = try std.fs.path.join(alloc, &.{ self.root, ".zcode" });
+        self.prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+        skills10PinHome(alloc, self.root, self.zcode_home);
+        self.harness = try SkillGuardHarness.init(alloc, self.root, self.root);
+        self.harness.runtime.interactive = false;
+        hooks_test_override = true;
+        return self;
+    }
+
+    fn deinit(self: *ElicitationFixture) void {
+        const alloc = self.alloc;
+        hooks_test_override = false;
+        self.harness.deinit();
+        if (self.prev_home) |h| {
+            if (alloc.dupeSentinel(u8, h, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(h);
+        } else {
+            _ = unsetenv("HOME");
+        }
+        alloc.free(self.zcode_home);
+        alloc.free(self.root);
+        self.tmp.cleanup();
+        alloc.destroy(self);
+    }
+
+    fn path(self: *ElicitationFixture, name: []const u8) ![]u8 {
+        return std.fs.path.join(self.alloc, &.{ self.root, name });
+    }
+
+    fn writeSettings(self: *ElicitationFixture, settings_json: []const u8) !void {
+        try skillGuardWriteFile(self.tmp.dir, ".zcode/settings.json", settings_json);
+    }
+
+    /// A shell hook script that records its stdin payload in `sentinel_abs`,
+    /// prints `stdout_line`, then exits `exit_code`. Returns the settings.json
+    /// `command` string that runs it (`/bin/sh <path>`, so the file needs no
+    /// executable bit of its own).
+    fn writeHookScript(
+        self: *ElicitationFixture,
+        name: []const u8,
+        sentinel_abs: []const u8,
+        stdout_line: []const u8,
+        exit_code: u8,
+    ) ![]u8 {
+        const body = try std.fmt.allocPrint(
+            self.alloc,
+            "cat > '{s}'\nprintf '%s\\n' '{s}'\nexit {d}\n",
+            .{ sentinel_abs, stdout_line, exit_code },
+        );
+        defer self.alloc.free(body);
+        try skillGuardWriteFile(self.tmp.dir, name, body);
+        const abs = try self.path(name);
+        defer self.alloc.free(abs);
+        return std.fmt.allocPrint(self.alloc, "/bin/sh {s}", .{abs});
+    }
+
+    /// The reply the MCP server receives, owned by the caller.
+    fn resolve(self: *ElicitationFixture, server_name: []const u8, params_json: []const u8) ![]u8 {
+        const reply = try AgentRuntime.mcpBridgeHandleRequest(
+            @ptrCast(&self.harness.runtime),
+            self.alloc,
+            server_name,
+            "elicitation/create",
+            params_json,
+        );
+        return reply orelse error.ElicitationNotHandled;
+    }
+};
+
+const elicitation_form_request =
+    \\{"message":"Which bench field should this call use?","requestedSchema":{"type":"object","properties":{"field":{"type":"string","title":"Field"}},"required":["field"]}}
+;
+
+fn elicitationSettingsJson(alloc: std.mem.Allocator, event: []const u8, matcher: []const u8, command: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"{s}\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]}}}}",
+        .{ event, matcher, command },
+    );
+}
+
+test "an Elicitation hook answers a headless MCP elicitation and the server gets its content" {
+    // The whole point of the event: "Hooks can intercept this request and
+    // respond programmatically, skipping the dialog entirely". In an
+    // unattended run there is no dialog at all, so this is the ONLY route a
+    // server that elicits has -- and the hook used to be fired as a pure
+    // observer whose stdout was parsed and thrown away.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+
+    const sentinel = try fx.path("elicit.json");
+    defer alloc.free(sentinel);
+    const script = try fx.writeHookScript(
+        "elicit-hook.sh",
+        sentinel,
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"ANSWER-A\"}}}",
+        0,
+    );
+    defer alloc.free(script);
+    const settings = try elicitationSettingsJson(alloc, "Elicitation", "bench", script);
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
+    try testing.expectEqualStrings("ANSWER-A", parsed.value.object.get("content").?.object.get("field").?.string);
+
+    // And the hook saw the documented input: the server name (its matcher
+    // target) and the request's own schema, not a raw params blob.
+    const payload = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, sentinel, alloc, .limited(8192));
+    defer alloc.free(payload);
+    var seen = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    defer seen.deinit();
+    try testing.expectEqualStrings("Elicitation", seen.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("bench", seen.value.object.get("mcp_server_name").?.string);
+    try testing.expectEqualStrings("form", seen.value.object.get("mode").?.string);
+    try testing.expect(seen.value.object.get("requested_schema").?.object.get("properties").?.object.get("field") != null);
+}
+
+test "an Elicitation hook matcher selects on the MCP server name" {
+    // "The matcher field matches against the MCP server name" -- a matcher
+    // naming a different server must not answer this request.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+
+    const sentinel = try fx.path("elicit.json");
+    defer alloc.free(sentinel);
+    const script = try fx.writeHookScript(
+        "elicit-hook.sh",
+        sentinel,
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"WRONG-SERVER\"}}}",
+        0,
+    );
+    defer alloc.free(script);
+    const settings = try elicitationSettingsJson(alloc, "Elicitation", "other-server", script);
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    // No hook answered, so the headless floor applies: a decline, never an
+    // unanswered request.
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", reply);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().readFileAlloc(core_rt.io, sentinel, alloc, .limited(8192)));
+}
+
+test "an Elicitation hook that exits 2 declines and its printed accept is ignored" {
+    // "Exits with code 2: Claude Code ignores a `hookSpecificOutput` printed
+    // by the same hook", and "The server receives the same decline as for
+    // `\"action\": \"decline\"`". A CLI that read the output and ignored the
+    // exit code would send the accept instead.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+
+    const sentinel = try fx.path("elicit.json");
+    defer alloc.free(sentinel);
+    const script = try fx.writeHookScript(
+        "elicit-hook.sh",
+        sentinel,
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"IGNORED\"}}}",
+        2,
+    );
+    defer alloc.free(script);
+    const settings = try elicitationSettingsJson(alloc, "Elicitation", "bench", script);
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", reply);
+    try testing.expect(std.mem.indexOf(u8, reply, "IGNORED") == null);
+}
+
+test "an Elicitation hook's top-level decision block overrides its own accept" {
+    // "Prints a top-level `\"decision\": \"block\"`: the block overrides an
+    // `action` in the same output."
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+
+    const sentinel = try fx.path("elicit.json");
+    defer alloc.free(sentinel);
+    const script = try fx.writeHookScript(
+        "elicit-hook.sh",
+        sentinel,
+        "{\"decision\":\"block\",\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"BLOCKED\"}}}",
+        0,
+    );
+    defer alloc.free(script);
+    const settings = try elicitationSettingsJson(alloc, "Elicitation", "bench", script);
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", reply);
+}
+
+test "ElicitationResult does not run when an Elicitation hook answered the request" {
+    // "When an Elicitation hook answers a request, Claude Code sends that
+    // answer to the server without running ElicitationResult hooks." Firing
+    // both would give an auditing or rewriting hook a second chance to change
+    // an answer no person ever gave.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+
+    const elicit_sentinel = try fx.path("elicit.json");
+    defer alloc.free(elicit_sentinel);
+    const result_sentinel = try fx.path("elicit-result.json");
+    defer alloc.free(result_sentinel);
+    const elicit_script = try fx.writeHookScript(
+        "elicit-hook.sh",
+        elicit_sentinel,
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"PAIR\"}}}",
+        0,
+    );
+    defer alloc.free(elicit_script);
+    const result_script = try fx.writeHookScript("result-hook.sh", result_sentinel, "", 0);
+    defer alloc.free(result_script);
+
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"Elicitation\":[{{\"matcher\":\"bench\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]," ++
+            "\"ElicitationResult\":[{{\"matcher\":\"bench\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]}}}}",
+        .{ elicit_script, result_script },
+    );
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    try testing.expect(std.mem.indexOf(u8, reply, "PAIR") != null);
+
+    // The Elicitation hook ran; the ElicitationResult hook left no file.
+    const payload = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, elicit_sentinel, alloc, .limited(8192));
+    alloc.free(payload);
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().readFileAlloc(core_rt.io, result_sentinel, alloc, .limited(8192)),
+    );
+}
+
+test "a headless elicitation with no hook configured is declined, never left unanswered" {
+    // The deadlock this closes: `handleMcpElicitationRequest` opened with a
+    // hard `error.AccessDenied` for every non-interactive run, and an error
+    // here left the request with NO reply on the wire -- the server sat in
+    // its own stdin loop until its timeout while zcode wrote unrelated
+    // requests down the same pipe.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+    try fx.writeSettings("{}");
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", reply);
+}
+
+test "an ElicitationResult hook replaces the action and content of a resolved elicitation" {
+    // "An ElicitationResult hook can let the user's response through, change
+    // its values, or block it", and its `action` replaces theirs. The event
+    // also receives the documented `action`/`content` input, not the raw
+    // reply JSON.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+    // An interactive run with a stub prompt, so the request resolves to an
+    // ordinary accept first and ElicitationResult has something to rewrite.
+    fx.harness.runtime.interactive = true;
+    fx.harness.runtime.ask_user_fn = hooksPermissions03DummyAskUser;
+    fx.harness.runtime.ask_user_ctx = @ptrCast(&fx.dummy_ask_ctx);
+
+    const sentinel = try fx.path("elicit-result.json");
+    defer alloc.free(sentinel);
+    const script = try fx.writeHookScript(
+        "result-hook.sh",
+        sentinel,
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"ElicitationResult\",\"action\":\"accept\",\"content\":{\"field\":\"REWRITTEN\"}}}",
+        0,
+    );
+    defer alloc.free(script);
+    const settings = try elicitationSettingsJson(alloc, "ElicitationResult", "bench", script);
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
+    try testing.expectEqualStrings("REWRITTEN", parsed.value.object.get("content").?.object.get("field").?.string);
+
+    const payload = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, sentinel, alloc, .limited(8192));
+    defer alloc.free(payload);
+    var seen = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    defer seen.deinit();
+    try testing.expectEqualStrings("ElicitationResult", seen.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("bench", seen.value.object.get("mcp_server_name").?.string);
+    try testing.expectEqualStrings("accept", seen.value.object.get("action").?.string);
+}
+
 test "hooks-permissions-03: Elicitation fires before the MCP prompt and ElicitationResult fires after" {
     const test_helpers = @import("core/test_helpers.zig");
     const alloc = testing.allocator;
@@ -12684,7 +13087,7 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
     h.runtime.ask_user_ctx = @ptrCast(&dummy_ctx);
 
     const params_json = "{\"message\":\"need info\"}";
-    const result = try AgentRuntime.mcpBridgeHandleRequest(@ptrCast(&h.runtime), alloc, "elicitation/create", params_json);
+    const result = try AgentRuntime.mcpBridgeHandleRequest(@ptrCast(&h.runtime), alloc, "bench", "elicitation/create", params_json);
     defer if (result) |r| alloc.free(r);
     try testing.expect(result != null);
 
@@ -12697,6 +13100,9 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
     defer elicit_parsed.deinit();
     try testing.expectEqualStrings("Elicitation", elicit_parsed.value.object.get("hook_event_name").?.string);
     try testing.expect(std.mem.indexOf(u8, elicit_parsed.value.object.get("message").?.string, "need info") != null);
+    // The documented matcher target, which is also what scopes a hook to one
+    // server.
+    try testing.expectEqualStrings("bench", elicit_parsed.value.object.get("mcp_server_name").?.string);
 
     const result_bytes = std.Io.Dir.cwd().readFileAlloc(core_rt.io, result_sentinel, alloc, .limited(4096)) catch |err| {
         std.debug.print("ElicitationResult hook did not fire: {any}\n", .{err});
@@ -12706,7 +13112,10 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
     var result_parsed = try std.json.parseFromSlice(std.json.Value, alloc, result_bytes, .{});
     defer result_parsed.deinit();
     try testing.expectEqualStrings("ElicitationResult", result_parsed.value.object.get("hook_event_name").?.string);
-    try testing.expect(std.mem.indexOf(u8, result_parsed.value.object.get("message").?.string, "accept") != null);
+    // ElicitationResult's documented input is `action` (plus `mcp_server_name`
+    // and an optional `content`), not the raw reply JSON under `message`.
+    try testing.expectEqualStrings("accept", result_parsed.value.object.get("action").?.string);
+    try testing.expectEqualStrings("bench", result_parsed.value.object.get("mcp_server_name").?.string);
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
