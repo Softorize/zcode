@@ -36,10 +36,13 @@
 //!   * a `find` with an action that runs, deletes or writes;
 //!   * an unquoted glob for the write-capable-flag programs in the set
 //!     (`find`, `git`), because the glob could expand to a flag;
-//!   * a `git` subcommand not on the read-only list, any `git` option before
-//!     the subcommand (`git -C other status` runs in a directory the text
-//!     does not name), and the `git` options that hand work to a configured
-//!     external program;
+//!   * a `git` subcommand not on the read-only list, a writing
+//!     sub-subcommand of a two-level one (`git reflog expire`), any `git`
+//!     option before the subcommand (`git -C other status` runs in a
+//!     directory the text does not name), the `git` options that hand work
+//!     to a configured external program, and any short `git` option with a
+//!     non-numeric attachment, since git attaches a short option's argument
+//!     straight to its letter (`git grep -O/bin/sh`);
 //!   * a `which` flag beyond lookup and display;
 //!   * a command over `MAX_ANALYZABLE_LENGTH` bytes.
 //!
@@ -138,47 +141,74 @@ const FIND_UNSAFE_ACTION_PREFIXES = [_][]const u8{
     "-fls",
 };
 
+/// One `git` subcommand that only reads.
+const GitSubcommand = struct {
+    name: []const u8,
+    /// When non-null, this is a TWO-LEVEL subcommand: its first non-flag word
+    /// picks a different command again, and only these pick a reading one.
+    /// Without this, every word after the subcommand was waved through, so
+    /// `git reflog expire --expire=now --all` -- which destroys the reflog,
+    /// the recovery path for a bad reset or rebase -- classified read-only
+    /// and ran with no prompt in any mode.
+    ///
+    /// Fails closed on a word that is neither a listed sub-subcommand nor a
+    /// flag, because the text alone cannot tell a sub-subcommand from an
+    /// operand: `git reflog HEAD` is a read, and costs a prompt. Any future
+    /// two-level subcommand added to the list below needs this field for the
+    /// same reason.
+    sub_read_only: ?[]const []const u8 = null,
+};
+
 /// `git` subcommands that only read. Deliberately short: a subcommand is on
 /// this list only when none of its ordinary forms writes the repository, the
 /// index or the filesystem. `branch`, `tag`, `remote`, `config` and `stash`
 /// are all absent because each has a deleting or writing form spelled with
 /// nothing but a flag (`git branch -d`, `git tag -d`, `git remote add`,
 /// `git config x y`).
-const GIT_READ_ONLY_SUBCOMMANDS = [_][]const u8{
-    "status",
-    "log",
-    "diff",
-    "diff-files",
-    "diff-index",
-    "diff-tree",
-    "show",
-    "blame",
-    "shortlog",
-    "whatchanged",
-    "describe",
-    "rev-parse",
-    "rev-list",
-    "ls-files",
-    "ls-tree",
-    "ls-remote",
-    "show-ref",
-    "cat-file",
-    "count-objects",
-    "grep",
-    "reflog",
-    "var",
-    "version",
+const GIT_READ_ONLY_SUBCOMMANDS = [_]GitSubcommand{
+    .{ .name = "status" },
+    .{ .name = "log" },
+    .{ .name = "diff" },
+    .{ .name = "diff-files" },
+    .{ .name = "diff-index" },
+    .{ .name = "diff-tree" },
+    .{ .name = "show" },
+    .{ .name = "blame" },
+    .{ .name = "shortlog" },
+    .{ .name = "whatchanged" },
+    .{ .name = "describe" },
+    .{ .name = "rev-parse" },
+    .{ .name = "rev-list" },
+    .{ .name = "ls-files" },
+    .{ .name = "ls-tree" },
+    .{ .name = "ls-remote" },
+    .{ .name = "show-ref" },
+    .{ .name = "cat-file" },
+    .{ .name = "count-objects" },
+    .{ .name = "grep" },
+    // `expire`, `delete` and `drop` all rewrite or destroy the reflog.
+    .{ .name = "reflog", .sub_read_only = &.{ "show", "exists" } },
+    .{ .name = "var" },
+    .{ .name = "version" },
 };
 
 /// `git` options that hand the work to a program named somewhere other than
 /// the command text: a diff or textconv driver out of the repository's own
 /// config, a transport helper, an extra `-c` config override, or an output
 /// file. A read-only subcommand carrying one of these is not read-only.
+///
+/// This list is a denylist, and a denylist of long spellings only -- the short
+/// spellings are handled the other way round, by `acceptGitShortOption`, after
+/// `git grep -O/bin/sh` got through here by spelling `--open-files-in-pager`
+/// the way git's own synopsis does.
 const GIT_UNSAFE_OPTIONS = [_][]const u8{
     "-c",
     "--config-env",
     "--ext-diff",
     "--textconv",
+    // `git cat-file --filters` runs the repository's configured clean or
+    // smudge program -- same class as `--textconv`.
+    "--filters",
     "--exec",
     "--exec-path",
     "--upload-pack",
@@ -199,6 +229,17 @@ const GIT_UNSAFE_OPTION_PREFIXES = [_][]const u8{
     "--output=",
     "--open-files-in-pager=",
 };
+
+/// Short `git` option letters that name a program or a file to write, in any
+/// subcommand that has them:
+///
+///   * `-O` is `--open-files-in-pager[=<pager>]` for `git grep` -- an
+///     arbitrary program -- and `--orderfile` for the diff family;
+///   * `-o` is the output-file spelling across git (`git archive -o`,
+///     `git format-patch -o`), so no read-only form needs it;
+///   * `-c` is the per-command config override already denied above; the
+///     letter closes the clustered spelling too.
+const GIT_UNSAFE_SHORT_LETTERS = "Ooc";
 
 /// `which` flags that only look a name up or change how the answer is
 /// printed. Documented (permissions, "Read-only commands"): "`which` prompts
@@ -301,7 +342,10 @@ fn hasGlobChar(text: []const u8) bool {
 const ArgState = struct {
     program: Program,
     /// `git`: the read-only subcommand, once seen.
-    git_subcommand: bool = false,
+    git_subcommand: ?*const GitSubcommand = null,
+    /// `git`: whether the sub-subcommand word of a two-level subcommand has
+    /// already been judged, so the words after it read as operands.
+    git_sub_judged: bool = false,
     /// `cd`: how many operands it has been given.
     cd_operands: usize = 0,
 
@@ -328,7 +372,7 @@ const ArgState = struct {
     fn complete(self: *const ArgState) bool {
         // `git` with no subcommand prints usage, but an unbounded `git` is
         // not something to auto-approve on the strength of that.
-        if (self.program == .git and !self.git_subcommand) return false;
+        if (self.program == .git and self.git_subcommand == null) return false;
         return true;
     }
 
@@ -338,23 +382,36 @@ const ArgState = struct {
             // `--git-dir` and `--work-tree` all move the repository the
             // command runs against, which the read-only judgement was made
             // about.
-            if (!self.git_subcommand) return false;
+            if (self.git_subcommand == null) return false;
             for (GIT_UNSAFE_OPTIONS) |opt| {
                 if (std.mem.eql(u8, literal, opt)) return false;
             }
             for (GIT_UNSAFE_OPTION_PREFIXES) |prefix| {
                 if (std.mem.startsWith(u8, literal, prefix)) return false;
             }
+            if (literal.len >= 2 and literal[1] != '-') return acceptGitShortOption(literal);
             return true;
         }
-        if (self.git_subcommand) return true;
-        for (GIT_READ_ONLY_SUBCOMMANDS) |sub| {
-            if (std.mem.eql(u8, literal, sub)) {
-                self.git_subcommand = true;
-                return true;
+        const sub = self.git_subcommand orelse {
+            for (&GIT_READ_ONLY_SUBCOMMANDS) |*candidate| {
+                if (std.mem.eql(u8, literal, candidate.name)) {
+                    self.git_subcommand = candidate;
+                    return true;
+                }
             }
+            return false;
+        };
+        // A two-level subcommand: the first word after it picks the command,
+        // and only a listed one reads.
+        if (sub.sub_read_only) |read_only_subs| {
+            if (self.git_sub_judged) return true;
+            self.git_sub_judged = true;
+            for (read_only_subs) |name| {
+                if (std.mem.eql(u8, literal, name)) return true;
+            }
+            return false;
         }
-        return false;
+        return true;
     }
 
     fn acceptCdArg(self: *ArgState, literal: []const u8) bool {
@@ -376,6 +433,29 @@ const ArgState = struct {
         return true;
     }
 };
+
+/// A short `git` option, seen after the subcommand.
+///
+/// An allowlist, not a denylist, because git's `parse-options` attaches a
+/// short option's argument straight to its letter and lets letters cluster, so
+/// a flag and the program it hands the work to arrive as ONE word:
+/// `git grep -O/bin/sh needle` runs `/bin/sh`, and `git grep -nO/bin/sh` hides
+/// it behind a cluster. Neither the long-spelling denylist above nor the `/`
+/// guard in `programNamed` -- which only looks at the program word -- sees it.
+///
+/// So: the leading letter must not name a program or an output file, and an
+/// attachment is analyzable only when it is all digits (`-n5`, `-U3`, `-B2`),
+/// since a number cannot name one. Anything else attached costs a prompt
+/// (`git log -Sneedle`; the separated `git log -S needle` still runs), which is
+/// the cheap half of the trade -- and the next git option spelled this way
+/// fails closed without anyone remembering to list it.
+fn acceptGitShortOption(literal: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, GIT_UNSAFE_SHORT_LETTERS, literal[1]) != null) return false;
+    for (literal[2..]) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
 
 fn acceptFindArg(literal: []const u8) bool {
     if (literal[0] != '-') return true;
@@ -537,12 +617,59 @@ test "bash_read_only: only read-only git forms qualify" {
         "git show --textconv HEAD",
         "git log --output=out.txt",
         "git grep --open-files-in-pager needle",
+        "git grep --open-files-in-pager=sh needle",
+        // `--open-files-in-pager` is spelled `-O[<pager>]` as well, and the
+        // pager is an arbitrary program. The attached form is the dangerous
+        // one: nothing separates the flag from the program name.
+        "git grep -O needle",
+        "git grep -Osh needle",
+        "git grep -O/bin/sh needle",
+        "git grep -nO/bin/sh needle",
+        "git log -O/tmp/orderfile",
+        // `git cat-file --filters` runs the repository's configured clean or
+        // smudge program, same class as `--textconv`.
+        "git cat-file --filters HEAD:f",
     }) |command| {
         testing.expect(!isReadOnly(command)) catch |err| {
             std.debug.print("expected NOT read-only: {s}\n", .{command});
             return err;
         };
     }
+}
+
+test "bash_read_only: a writing git sub-subcommand needs approval" {
+    // `reflog` is on the read-only subcommand list for `git reflog` /
+    // `git reflog show`, but the second word picks a different command
+    // entirely, and `expire`/`delete`/`drop` destroy the reflog -- the
+    // recovery path for a bad reset or rebase. Nothing downstream refuses
+    // these (`bash_security.isDestructive` has no `git reflog` cue), so the
+    // classification is the only gate.
+    for ([_][]const u8{
+        "git reflog expire --expire=now --all",
+        "git reflog expire --all",
+        "git reflog delete HEAD@{0}",
+        "git reflog drop",
+    }) |command| {
+        testing.expect(!isReadOnly(command)) catch |err| {
+            std.debug.print("expected NOT read-only: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The reading forms still run.
+    try testing.expect(isReadOnly("git reflog"));
+    try testing.expect(isReadOnly("git reflog show"));
+    try testing.expect(isReadOnly("git reflog exists refs/heads/main"));
+}
+
+test "bash_read_only: an attached git short option is unanalyzable" {
+    // A number cannot name a program, so the common attached forms still run.
+    try testing.expect(isReadOnly("git log -n5"));
+    try testing.expect(isReadOnly("git diff -U3"));
+    try testing.expect(isReadOnly("git grep -n needle"));
+    try testing.expect(isReadOnly("git log -5"));
+    // Anything else attached to a short option is text this module cannot
+    // tell a value from a program name in.
+    try testing.expect(!isReadOnly("git log -Sneedle"));
 }
 
 test "bash_read_only: which flags beyond lookup need approval" {
