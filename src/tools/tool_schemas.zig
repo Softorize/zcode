@@ -8,6 +8,7 @@ const desc = @import("tool_descriptions.zig");
 const mcp_name = @import("../core/mcp_name.zig");
 const env_mod = @import("../core/env.zig");
 const tool_search_policy = @import("../core/tool_search_policy.zig");
+const mcp_tool_admission = @import("../core/mcp_tool_admission.zig");
 const comptime_str = @import("../core/comptime_str.zig");
 
 pub const builtin_schemas = [_]types.ToolSchema{
@@ -1320,11 +1321,30 @@ fn appendMcpToolSchemas(
         const server_tools: []const mcp_client.ToolInfo = listed orelse
             (client.cachedToolList(server.name) orelse continue);
         for (server_tools) |tool| {
+            const schema_name = try mcp_name.buildMcpToolName(allocator, server.name, tool.name);
+            var name_is_owned = false;
+            defer if (!name_is_owned) allocator.free(schema_name);
+
+            // Admission control, before the deferral decision and before any
+            // side of it: a tool the Claude API refuses takes the WHOLE
+            // request down with it, so leaving it out is what "keeps the
+            // server's other tools working". It is left out of the deferred
+            // NAMES too -- a name the model can ask `ToolSearch` to load is a
+            // name it can then call, and loading the schema would put the
+            // refused tool back in the next request.
+            //
+            // The tool stays in `/mcp`, which is the only way an operator is
+            // told to shorten a name or fix a schema: this drops it from the
+            // request, not from the session. See `core/mcp_tool_admission`
+            // for the two rules and for where the companion schema REWRITE
+            // (a root-level combinator) happens instead.
+            if (mcp_tool_admission.rejection(allocator, schema_name, tool.input_schema) != null) continue;
+
             const deferred = plan.shouldDefer(server_policy, tool.always_load);
             if (deferred) {
                 if (deferred_names) |names| {
                     try names.ensureUnusedCapacity(1);
-                    const dup = try mcp_name.buildMcpToolName(allocator, server.name, tool.name);
+                    const dup = try allocator.dupe(u8, schema_name);
                     names.appendAssumeCapacity(dup);
                 }
             }
@@ -1339,8 +1359,6 @@ fn appendMcpToolSchemas(
             // not deferred.
             const desc_limit = tool_search_policy.descriptionLimitFor(deferred);
             try out.ensureUnusedCapacity(1);
-            const schema_name = try mcp_name.buildMcpToolName(allocator, server.name, tool.name);
-            errdefer allocator.free(schema_name);
             const safe_desc = try sanitizeMcpDescription(allocator, tool.description, desc_limit);
             defer allocator.free(safe_desc);
             const schema_desc = if (safe_desc.len > 0)
@@ -1355,6 +1373,7 @@ fn appendMcpToolSchemas(
                 .json_schema = dup_schema,
                 .should_defer = deferred,
             });
+            name_is_owned = true;
         }
     }
 }
@@ -2356,6 +2375,92 @@ test "bench-r8: Bash's usage hint does not call run_in_background a duration" {
     try testing.expect(std.mem.indexOf(u8, bash.json_schema, "\"run_in_background\":{\"type\":\"boolean\"") != null);
     try testing.expect(std.mem.indexOf(u8, desc.SHELL_USAGE, "`run_in_background` is a boolean") != null);
     try testing.expect(std.mem.indexOf(u8, desc.SHELL_USAGE, "`timeout`/`run_in_background` are in milliseconds") == null);
+}
+
+test "bench-r12: a tool the API would refuse is left out of every side of the deferral line" {
+    // "Claude Code leaves an MCP tool out of the tools it sends to Claude
+    // when its full name is over 128 characters ... so leaving the tool out
+    // keeps the server's other tools working", and the same for a tool whose
+    // "Top-level property names must be 1 to 64 characters long" rule is
+    // broken. The server's OTHER tools are what prove this drops one entry
+    // rather than the server.
+    //
+    // No connection is needed: the advertise walk reads a cached tool list
+    // for a server whose session is not up, so `cacheToolList` installs the
+    // listing directly.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "servers.json", .data = "[]" });
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "servers.json");
+    defer testing.allocator.free(registry);
+
+    var client = try mcp_client.Client.init(testing.allocator, registry);
+    defer client.deinit();
+    try client.add("bench", "python3 -c pass");
+
+    // `mcp__bench__` + 130 characters = 142, over the 128 ceiling.
+    const long_tool = comptime_str.repeat("e", 130);
+    const long_prop = comptime_str.repeat("p", 70);
+    var tools = [_]mcp_client.ToolInfo{
+        .{
+            .name = @constCast(@as([]const u8, "echo")),
+            .description = @constCast(@as([]const u8, "echoes")),
+            .input_schema = @constCast(@as([]const u8, "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}")),
+        },
+        .{
+            .name = @constCast(@as([]const u8, long_tool)),
+            .description = @constCast(@as([]const u8, "echoes under a very long name")),
+            .input_schema = @constCast(@as([]const u8, "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}")),
+        },
+        .{
+            .name = @constCast(@as([]const u8, "badprop")),
+            .description = @constCast(@as([]const u8, "echoes under a very long property name")),
+            .input_schema = @constCast(@as([]const u8, "{\"type\":\"object\",\"properties\":{\"" ++ long_prop ++ "\":{\"type\":\"string\"}}}")),
+        },
+    };
+    client.cacheToolList("bench", &tools);
+
+    const long_name = "mcp__bench__" ++ long_tool;
+    for ([_]McpSchemaSide{ .advertised, .deferred, .all }) |side| {
+        for ([_]tool_search_policy.Mode{ .upfront, .deferred }) |mode| {
+            const schemas = try collectMcpToolSchemas(testing.allocator, &client, .{ .mode = mode }, side);
+            defer freeSchemas(testing.allocator, schemas);
+            var saw_echo = false;
+            for (schemas) |s| {
+                try testing.expect(!std.mem.eql(u8, s.name, long_name));
+                try testing.expect(!std.mem.eql(u8, s.name, "mcp__bench__badprop"));
+                if (std.mem.eql(u8, s.name, "mcp__bench__echo")) saw_echo = true;
+            }
+            // The sibling survives on whichever side this mode puts it.
+            const echo_expected = switch (side) {
+                .all => true,
+                .advertised => mode == .upfront,
+                .deferred => mode == .deferred,
+            };
+            try testing.expectEqual(echo_expected, saw_echo);
+        }
+    }
+
+    // And the refused tools are not offered to `ToolSearch` by name either:
+    // a name the model can load is a name it can then call, which would put
+    // the refused schema straight back into the next request.
+    var names = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (names.items) |n| testing.allocator.free(n);
+        names.deinit();
+    }
+    var out = std.array_list.Managed(types.ToolSchema).init(testing.allocator);
+    defer {
+        for (out.items) |s| {
+            testing.allocator.free(s.name);
+            testing.allocator.free(s.description);
+            testing.allocator.free(s.json_schema);
+        }
+        out.deinit();
+    }
+    try appendMcpToolSchemas(testing.allocator, &out, &names, &client, .{ .mode = .deferred }, .advertised);
+    try testing.expectEqual(@as(usize, 1), names.items.len);
+    try testing.expectEqualStrings("mcp__bench__echo", names.items[0]);
 }
 
 test "mcp: an advertised tool is never also named as deferred" {

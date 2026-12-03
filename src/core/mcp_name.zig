@@ -101,6 +101,51 @@ pub fn isMcpToolName(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "mcp__") or std.mem.startsWith(u8, name, "mcp::");
 }
 
+/// The names zcode keeps for its own built-in MCP servers. Documented under
+/// MCP, "Configuration warnings": "Claude Code reserves the names of its
+/// built-in servers, including `workspace`, `claude-in-chrome`,
+/// `computer-use`, `Claude Preview`, and `Claude Browser`. If your
+/// configuration defines a server with a reserved name, Claude Code skips it
+/// at load time and shows a warning asking you to rename it. `claude mcp add`
+/// rejects a reserved name with an error."
+pub const reserved_server_names = [_][]const u8{
+    "workspace",
+    "claude-in-chrome",
+    "computer-use",
+    "Claude Preview",
+    "Claude Browser",
+};
+
+/// Would a configured server called `name` take a built-in server's name?
+///
+/// This is a fail-closed check, and it runs over the NORMALIZED form of both
+/// sides, case-insensitively, because the model-facing identity of a server
+/// is its normalized name: `getMcpPrefix` turns `Claude Preview`,
+/// `Claude_Preview` and `claude preview` all into `mcp__Claude_Preview__`.
+/// Comparing the raw strings would let any of the other spellings load and
+/// put two different servers behind one set of tool names -- a configuration
+/// in the repository could then shadow a built-in server's tools. Allocation
+/// free, so the config loader can call it on every entry it reads.
+pub fn isReservedServerName(name: []const u8) bool {
+    for (reserved_server_names) |reserved| {
+        if (eqlNormalizedIgnoreCase(name, reserved)) return true;
+    }
+    return false;
+}
+
+/// Do `a` and `b` normalize (per `normalizeNameForMCP`'s character pass) to
+/// the same name, ignoring ASCII case? The character pass is length
+/// preserving, so this needs no buffer.
+fn eqlNormalizedIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        const na = if (isAllowedMcpChar(ca)) std.ascii.toLower(ca) else '_';
+        const nb = if (isAllowedMcpChar(cb)) std.ascii.toLower(cb) else '_';
+        if (na != nb) return false;
+    }
+    return true;
+}
+
 pub const McpInfo = struct {
     /// Slice into the input name.
     server: []const u8,
@@ -199,6 +244,30 @@ test "bench-r9: isMcpToolName covers the canonical and legacy spellings" {
     try testing.expect(!isMcpToolName("mcp_invoke"));
     try testing.expect(!isMcpToolName("Bash"));
     try testing.expect(!isMcpToolName(""));
+}
+
+test "isReservedServerName covers every built-in name" {
+    for (reserved_server_names) |name| try testing.expect(isReservedServerName(name));
+    try testing.expect(isReservedServerName("workspace"));
+    try testing.expect(isReservedServerName("claude-in-chrome"));
+    try testing.expect(isReservedServerName("computer-use"));
+}
+
+test "isReservedServerName catches a spelling that normalizes onto a built-in prefix" {
+    // All three build the same `mcp__Claude_Preview__` tool prefix, so all
+    // three would shadow the built-in server.
+    try testing.expect(isReservedServerName("Claude Preview"));
+    try testing.expect(isReservedServerName("Claude_Preview"));
+    try testing.expect(isReservedServerName("claude preview"));
+    try testing.expect(isReservedServerName("WORKSPACE"));
+}
+
+test "isReservedServerName leaves an ordinary name alone" {
+    try testing.expect(!isReservedServerName("bench"));
+    try testing.expect(!isReservedServerName("workspaces"));
+    try testing.expect(!isReservedServerName("my-workspace"));
+    try testing.expect(!isReservedServerName("claude_in_chrome"));
+    try testing.expect(!isReservedServerName(""));
 }
 
 test "mcpInfoFromString server only yields null tool" {

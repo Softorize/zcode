@@ -4,6 +4,7 @@ const client = @import("client.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const blob_spill = @import("../core/mcp_blob_spill.zig");
 const output_limits = @import("../core/mcp_output_limits.zig");
+const mcp_tool_admission = @import("../core/mcp_tool_admission.zig");
 
 const ToolInfo = client.ToolInfo;
 const ResourceInfo = client.ResourceInfo;
@@ -548,16 +549,54 @@ pub fn parseToolsResponse(allocator: std.mem.Allocator, response_json: []const u
         const desc = getString(item.object, "description") orelse "";
 
         try out.ensureUnusedCapacity(1);
-        const schema_text = if (item.object.get("inputSchema")) |schema|
+        const declared_schema = if (item.object.get("inputSchema")) |schema|
             try jsonValueAlloc(allocator, schema)
         else if (item.object.get("input_schema")) |schema|
             try jsonValueAlloc(allocator, schema)
         else
             try allocator.dupe(u8, "{\"type\":\"object\",\"properties\":{\"payload\":{\"type\":\"string\"}}}");
+
+        // A root-level `anyOf`/`oneOf`/`allOf` is flattened into one object
+        // HERE, the single place a `tools/list` entry becomes a `ToolInfo`,
+        // rather than on the way to the wire -- because the flattened schema
+        // is needed on both sides of that entry. See the module comment on
+        // `core/mcp_tool_admission`: `core/mcp_args.buildArgumentsJson`
+        // rebuilds a `tools/call`'s `arguments` object from the schema's root
+        // `properties` map, which a root-level combinator leaves empty, so a
+        // schema flattened only for the request would still send the server
+        // an empty argument object.
+        //
+        // Best effort: a schema we cannot read is left exactly as the server
+        // wrote it, which is what happened before this existed -- and the
+        // call cannot propagate an error, so nothing between the allocation
+        // above and the `errdefer` below can fail.
+        const flat: ?mcp_tool_admission.Flattened =
+            mcp_tool_admission.flattenRootCombinator(allocator, declared_schema) catch null;
+        // Released at the end of the iteration rather than inline: freeing
+        // the original here while an `errdefer` for it was still armed would
+        // double-free it the first time anything below failed.
+        defer if (flat != null) allocator.free(declared_schema);
+        const schema_text = if (flat) |f| f.json else declared_schema;
         errdefer allocator.free(schema_text);
+
+        // "Before sending the tool to the API, Claude Code flattens the
+        // schema into a single object and prepends a sentence to the tool's
+        // description that tells Claude which parameter groups belong
+        // together" -- the branch `required` lists the flattened schema can
+        // no longer express. Built before anything else can fail, so the note
+        // is released on every path out.
+        const dup_description = blk: {
+            const f = flat orelse break :blk try allocator.dupe(u8, desc);
+            defer allocator.free(f.note);
+            break :blk if (desc.len > 0)
+                try std.fmt.allocPrint(allocator, "{s} {s}", .{ f.note, desc })
+            else
+                try allocator.dupe(u8, f.note);
+        };
+        errdefer allocator.free(dup_description);
+
         const dup_name = try allocator.dupe(u8, name);
         errdefer allocator.free(dup_name);
-        const dup_description = try allocator.dupe(u8, desc);
         const annotations = toolMetaAnnotations(item.object);
         out.appendAssumeCapacity(.{
             .name = dup_name,
@@ -1607,6 +1646,51 @@ test "parseToolsResponse: a tools/list entry's _meta annotations reach ToolInfo"
     try testing.expectEqualStrings("plain", tools[2].name);
     try testing.expect(!tools[2].requires_user_interaction);
     try testing.expectEqual(@as(?usize, null), tools[2].max_result_size_chars);
+}
+
+test "bench-r12: a root-level combinator is flattened as the tools/list entry becomes a ToolInfo" {
+    // "Before sending the tool to the API, Claude Code flattens the schema
+    // into a single object and prepends a sentence to the tool's description
+    // that tells Claude which parameter groups belong together."
+    //
+    // This is asserted at the PARSE seam rather than at the advertise seam
+    // because the flattened schema has a second reader:
+    // `core/mcp_args.buildArgumentsJson` rebuilds a tools/call's `arguments`
+    // from the root `properties` map it reads back out of the cached listing.
+    // A schema flattened only on the way to the wire still cost the call
+    // every argument the model supplied.
+    const allocator = testing.allocator;
+    const raw =
+        \\{"jsonrpc":"2.0","id":1,"result":{"tools":[
+        \\  {"name":"combo","description":"Return the text it was given.",
+        \\   "inputSchema":{"type":"object","anyOf":[
+        \\     {"properties":{"text":{"type":"string"}},"required":["text"]},
+        \\     {"properties":{"other":{"type":"string"}},"required":["other"]}]}},
+        \\  {"name":"plain","description":"No combinator.",
+        \\   "inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+        \\]}}
+    ;
+    const tools = try parseToolsResponse(allocator, raw);
+    defer freeToolInfosForTest(allocator, tools);
+    try testing.expectEqual(@as(usize, 2), tools.len);
+
+    try testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"other\":{\"type\":\"string\"}}}",
+        tools[0].input_schema,
+    );
+    try testing.expectEqualStrings(
+        "Parameter groups (supply at least one of them): (text) (other). " ++
+            "Return the text it was given.",
+        tools[0].description,
+    );
+
+    // A schema the API already accepts is passed through byte for byte, and
+    // its description is untouched.
+    try testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}",
+        tools[1].input_schema,
+    );
+    try testing.expectEqualStrings("No combinator.", tools[1].description);
 }
 
 test "bench-r9: a tools/list entry's anthropic/alwaysLoad marking reaches ToolInfo" {
