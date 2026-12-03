@@ -157,9 +157,9 @@ and is read from every settings scope the session loads:
 | `allowUnsandboxedCommands` | `false` makes zcode ignore a call's `dangerouslyDisableSandbox` parameter outright -- it is not prompted for and an approval cannot re-open it |
 | `excludedCommands` | Commands that run **outside** the sandbox, with no filesystem restrictions. Each entry is a `Bash(...)` rule body, every command in a compound call has to match, and a command carrying a substitution, separator or redirection matches nothing. This is the only route out of the sandbox once `allowUnsandboxedCommands` is `false` |
 | `filesystem.denyRead` / `allowRead` / `denyWrite` / `allowWrite` | Paths the sandboxed command may not read or write, and narrower paths that re-open part of a denied region. Where two rules overlap the narrower path wins, in both directions |
-| `filesystem.disabled` | `true` skips filesystem isolation and keeps network isolation: sandboxed commands get unrestricted read and write access to the host filesystem, and every other `filesystem.*` entry stops applying. Not the same as `excludedCommands`, which takes the command out of the sandbox altogether, network included. `--sandbox read-only` still holds the write half shut |
+| `filesystem.disabled` | `true` skips filesystem isolation and keeps network isolation: sandboxed commands get unrestricted read and write access to the host filesystem, and every other `filesystem.*` entry stops applying. A `credentials.files` deny is **not** one of those entries and keeps applying. Not the same as `excludedCommands`, which takes the command out of the sandbox altogether, network included. `--sandbox read-only` still holds the write half shut, and an admin lock on the `sandbox` key refuses the key outright |
 | `credentials.envVars` | `"mode": "deny"` removes the variable from the environment of every Bash child. `"mode": "mask"` is treated as a deny, because zcode has no TLS-terminating proxy to mask at and passing the real credential through is the one reading that leaks it |
-| `credentials.files` | A `"mode": "deny"` entry is enforced as a `filesystem.denyRead` on that path |
+| `credentials.files` | A `"mode": "deny"` entry is enforced as a `filesystem.denyRead` on that path, and unlike a `filesystem.*` entry it survives `filesystem.disabled` -- a key that skips filesystem isolation does not also hand over the credentials an operator named |
 
 Paths use ordinary conventions: `/tmp/build` is absolute, `~/.kube` is relative
 to the home directory, anything else is relative to the workspace. (This is
@@ -190,8 +190,11 @@ Four deliberate narrowings:
   every scope, because a repository narrowing its own sandbox is not an attack.
   `zcode trust allow` grants the tree; `zcode trust status` reports it.
 * An admin lock on the `sandbox` key through managed settings refuses every
-  `excludedCommands` entry outright, whatever scope it came from -- the same
-  lock that already makes `dangerouslyDisableSandbox` ignored.
+  `excludedCommands` entry and every `filesystem.disabled: true` outright,
+  whatever scope either came from -- the same lock that already makes
+  `dangerouslyDisableSandbox` ignored. Every route out of the isolation is
+  gated on that lock, with no exceptions: one left open would make the lock
+  bypassable by a settings file.
 
 ### What a Bash child inherits
 

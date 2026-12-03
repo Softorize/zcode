@@ -56,19 +56,23 @@
 //! and `.user` are the operator's own files and are never gated.
 //!
 //! `managed_locked` is the second lock on the same door: when an admin locked
-//! the `sandbox` key through managed settings, `excludesCommand` refuses
-//! outright, whatever scope the entry came from. `resolveBashSandboxProfile`
-//! and `sandboxDisableGate` already honour that lock for
-//! `dangerouslyDisableSandbox`, and `excludedCommands` is the other route out
-//! of the sandbox.
+//! the `sandbox` key through managed settings, `excludesCommand` and
+//! `filesystemDisabled()` both refuse outright, whatever scope the entry came
+//! from. `resolveBashSandboxProfile` and `sandboxDisableGate` already honour
+//! that lock for `dangerouslyDisableSandbox`, and those two keys are the
+//! remaining routes out of the isolation: `excludedCommands` out of the
+//! sandbox altogether, `filesystem.disabled` out of its filesystem half.
+//! Every route out of the sandbox is gated on the lock, with no exceptions --
+//! one left open makes the lock bypassable by a settings file.
 //!
 //! WHAT THIS MODULE DOES NOT DO. It holds no policy of its own: it parses,
 //! normalises and orders. `tools/shell.zig` turns the filesystem entries into
 //! Seatbelt/bwrap syntax -- including `filesystem.disabled`, where it opens
-//! the filesystem, keeps the network namespace and emits no entry at all --
-//! and the env-var denies into a child environment, while
-//! `agent_tools.zig` reads `auto_allow_bash` and `allow_unsandboxed_commands`
-//! when it decides a Bash call. `sandbox.network` and the `mask` credential
+//! the filesystem, keeps the network namespace and emits no entry but the
+//! `credentials.files` denies -- and the env-var denies into a child
+//! environment, while `agent_tools.zig` reads `auto_allow_bash` and
+//! `allow_unsandboxed_commands` when it decides a Bash call.
+//! `sandbox.network` and the `mask` credential
 //! mode are deliberately absent -- both describe a TLS-terminating proxy zcode
 //! does not have, and a `mask` entry is treated as a `deny` so a credential
 //! the operator named never silently passes through unchanged.
@@ -93,6 +97,15 @@ pub const FsEntry = struct {
     kind: Kind,
     path: []const u8,
     is_pattern: bool,
+    /// Did this entry come from `sandbox.credentials.files` rather than from
+    /// `sandbox.filesystem`? Both land in the same list because both are
+    /// enforced as a read deny, but their LIFETIME differs:
+    /// `filesystem.disabled` makes the `sandbox.filesystem` entries stop
+    /// applying, and `credentials.files` is a restricting key honoured from
+    /// every scope that survives it. Without this tag the two provenances are
+    /// indistinguishable and a backend honouring the key drops the credential
+    /// denies with them.
+    is_credential: bool = false,
 
     pub fn isDeny(self: FsEntry) bool {
         return self.kind == .deny_read or self.kind == .deny_write;
@@ -120,7 +133,9 @@ pub const Policy = struct {
     /// `sandbox.excludedCommands`, verbatim: each entry "uses the same syntax
     /// as the content of a `Bash(...)` permission rule".
     excluded_commands: []const []const u8 = &.{},
-    /// Every `sandbox.filesystem` entry plus the `credentials.files` denies,
+    /// Every `sandbox.filesystem` entry plus the `credentials.files` denies
+    /// (those carry `is_credential`, because they outlive
+    /// `filesystem.disabled` and the `sandbox.filesystem` entries do not),
     /// ordered BROADEST FIRST so a backend can emit them in order and let the
     /// narrower rule win: "when read rules overlap, the rule with the narrower
     /// path applies", in both directions (a narrow allow re-opens part of a
@@ -146,6 +161,10 @@ pub const Policy = struct {
     /// the `allowRead`/`allowWrite` entries sit behind: a `.claude/settings
     /// .json` that arrived with a `git clone` must not be able to switch
     /// filesystem isolation off.
+    ///
+    /// READ IT THROUGH `filesystemDisabled()`, never directly: the managed
+    /// lock has to be applied on top, and it is not known while `load` runs.
+    /// This field is only what the settings files asked for.
     filesystem_disabled: bool = false,
     /// The names `sandbox.credentials.envVars` withholds from a sandboxed
     /// command: "Claude Code removes the variable from the environment of
@@ -154,9 +173,10 @@ pub const Policy = struct {
     /// Did an admin lock the `sandbox` key through managed settings? Not part
     /// of the settings family -- installed separately by
     /// `installManagedLock`, because it comes from the TOML `Config`, which is
-    /// loaded after this family is. Only `excludesCommand` reads it: it is the
-    /// one key here that takes a command out of the sandbox entirely, which is
-    /// precisely what the lock exists to decide.
+    /// loaded after this family is. Read by `excludesCommand`, which takes a
+    /// command out of the sandbox entirely, and by `filesystemDisabled()`,
+    /// which takes it out of filesystem confinement -- the two keys in this
+    /// family that are routes out of the isolation the lock exists to pin.
     managed_locked: bool = false,
 
     /// Is anything configured at all? Lets a hot path skip the whole family.
@@ -167,6 +187,29 @@ pub const Policy = struct {
             self.filesystem.len == 0 and
             !self.filesystem_disabled and
             self.denied_env_vars.len == 0;
+    }
+
+    /// Does `sandbox.filesystem.disabled` really switch filesystem
+    /// confinement off for this session?
+    ///
+    /// The field on its own is only what the settings files asked for. A
+    /// managed lock on the `sandbox` key refuses the key outright, exactly
+    /// the way `excludesCommand` refuses every exclusion and
+    /// `resolveBashSandboxProfile` / `sandboxDisableGate` ignore
+    /// `dangerouslyDisableSandbox`: an admin who pinned the profile pinned
+    /// the isolation, and this key is the second route out of the FILESYSTEM
+    /// half of it. Leaving it ungated would make the lock bypassable by any
+    /// non-managed settings file -- a `~/.claude/settings.json` carrying
+    /// `{"sandbox":{"filesystem":{"disabled":true}}}` would hand every
+    /// sandboxed Bash child read-write access to the whole host while an
+    /// `excludedCommands` entry in the same file was still refused.
+    ///
+    /// Spent at READ time rather than during `load`, because
+    /// `installManagedLock` runs after the settings family is loaded (the
+    /// lock comes from the TOML `Config`), so there is nothing to consult yet
+    /// while the key is being parsed.
+    pub fn filesystemDisabled(self: Policy) bool {
+        return self.filesystem_disabled and !self.managed_locked;
     }
 
     /// Does `sandbox.credentials.envVars` withhold `name`?
@@ -398,7 +441,9 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
             // `credentials.files` with `"mode": "deny"`: "file paths are
             // denied for reads inside the sandbox". Same enforcement as a
             // `filesystem.denyRead` entry, so it joins that list rather than
-            // growing a second mechanism.
+            // growing a second mechanism -- but TAGGED, because the two have
+            // different lifetimes: `filesystem.disabled` makes the
+            // `sandbox.filesystem` entries stop applying and these survive it.
             if (settings_sources.getArray(creds, "files")) |arr| {
                 for (arr) |item| {
                     const obj = switch (item) {
@@ -413,6 +458,7 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
                         .kind = .deny_read,
                         .path = abs,
                         .is_pattern = std.mem.indexOfAny(u8, abs, "*?") != null,
+                        .is_credential = true,
                     });
                 }
             }
@@ -868,6 +914,49 @@ test "a managed lock on the sandbox key refuses every exclusion" {
 
     const locked: Policy = .{ .enabled = true, .excluded_commands = &entries, .managed_locked = true };
     try testing.expect(!locked.excludesCommand(testing.allocator, "touch a"));
+}
+
+test "bench-r13: a managed lock on the sandbox key keeps filesystem isolation" {
+    // `filesystem.disabled` is the other route out of filesystem confinement,
+    // so the admin lock has to reach it exactly the way it reaches
+    // `excludedCommands` and `dangerouslyDisableSandbox`. Without this a
+    // non-managed `~/.claude/settings.json` could hand every sandboxed Bash
+    // child read-write access to the whole host while an `excludedCommands`
+    // entry in the same file was still refused.
+    const unlocked: Policy = .{ .enabled = true, .filesystem_disabled = true };
+    try testing.expect(unlocked.filesystemDisabled());
+
+    const locked: Policy = .{ .enabled = true, .filesystem_disabled = true, .managed_locked = true };
+    try testing.expect(!locked.filesystemDisabled());
+    // The raw field still records what the settings file asked for: the lock
+    // is spent at READ time because `installManagedLock` runs after `load`,
+    // so refusing the key during the load is not an option.
+    try testing.expect(locked.filesystem_disabled);
+}
+
+test "bench-r13: a credentials.files deny is tagged apart from a filesystem entry" {
+    // The two provenances have to be distinguishable, because
+    // `filesystem.disabled` makes the `sandbox.filesystem` entries stop
+    // applying and `credentials.files` is a RESTRICTING key honoured from
+    // every scope -- it survives the grant.
+    settings_sources.installFlagSource(
+        \\{"sandbox":{"filesystem":{"denyRead":["/vault"]},
+        \\ "credentials":{"files":[{"path":"/secrets/aws","mode":"deny"}]}}}
+    );
+    defer settings_sources.installFlagSource(null);
+
+    var loaded = try load(testing.allocator, "/w", null);
+    defer loaded.deinit();
+    const p = loaded.policy;
+
+    try testing.expectEqual(@as(usize, 2), p.filesystem.len);
+    for (p.filesystem) |entry| {
+        try testing.expectEqual(FsEntry.Kind.deny_read, entry.kind);
+        try testing.expectEqual(
+            std.mem.eql(u8, entry.path, "/secrets/aws"),
+            entry.is_credential,
+        );
+    }
 }
 
 test "installManagedLock survives a settings reinstall" {

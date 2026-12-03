@@ -2046,8 +2046,11 @@ fn appendLinuxBwrapArgv(
     // `excludedCommands`, which skips bwrap entirely and takes the network
     // namespace with it. `--sandbox read-only` still wins, for the same
     // reason it outranks an `allowWrite` entry: it is the user's own
-    // command-line choice, not a settings file's.
-    const open_filesystem = policy.filesystem_disabled and
+    // command-line choice, not a settings file's. And an admin lock on the
+    // `sandbox` key refuses the key outright -- `filesystemDisabled()`, not
+    // the raw field.
+    const filesystem_disabled = policy.filesystemDisabled();
+    const open_filesystem = filesystem_disabled and
         !std.mem.eql(u8, sandbox_profile, "read-only");
     try appendOwnedArg(argv, allocator, if (open_filesystem) "--bind" else "--ro-bind");
     try appendOwnedArg(argv, allocator, "/");
@@ -2079,12 +2082,20 @@ fn appendLinuxBwrapArgv(
     // covers every bind above it -- including the workspace, which is what a
     // `denyWrite` "inside a directory that is otherwise writable" needs.
     //
-    // Skipped entirely under `filesystem.disabled`: the key's job is to make
-    // these entries stop applying, and a `--tmpfs` for a `denyRead` emitted
-    // after the binds above would cover the path whatever (1) did.
-    if (!policy.filesystem_disabled) {
-        try appendLinuxFilesystemPolicy(argv, allocator, sandbox_profile, policy);
-    }
+    // Under `filesystem.disabled` the `sandbox.filesystem` entries are
+    // skipped -- the key's job is to make them stop applying, and a `--tmpfs`
+    // for a `denyRead` emitted after the binds above would cover the path
+    // whatever (1) did. The `credentials.files` denies are NOT skipped: they
+    // are a restricting key honoured from every scope, and they are still
+    // emitted here, after the read-write root bind, so the covered credential
+    // stays covered.
+    try appendLinuxFilesystemPolicy(
+        argv,
+        allocator,
+        sandbox_profile,
+        policy,
+        if (filesystem_disabled) .credentials_only else .all,
+    );
 
     try appendOwnedArg(argv, allocator, "--chdir");
     try appendOwnedArg(argv, allocator, resolved_cwd);
@@ -2093,6 +2104,29 @@ fn appendLinuxBwrapArgv(
     try appendOwnedArg(argv, allocator, "-c");
     try appendOwnedArg(argv, allocator, command);
 }
+
+/// Which `Policy.filesystem` entries a backend is emitting on this pass.
+///
+/// The list holds two provenances that are enforced identically but live for
+/// different lengths of time: `sandbox.filesystem` entries, which
+/// `filesystem.disabled` makes stop applying, and the `credentials.files`
+/// denies, which it does not. `credentials.*` is a RESTRICTING key honoured
+/// from every settings scope, so a managed `credentials.files` deny on
+/// `~/.aws/credentials` must survive a `filesystem.disabled: true` in a
+/// project file -- dropping it with the rest would turn a key documented as
+/// "skip filesystem isolation" into "and also hand over the credentials the
+/// admin named".
+const EntrySelection = enum {
+    all,
+    credentials_only,
+
+    fn covers(self: EntrySelection, entry: sandbox_settings.FsEntry) bool {
+        return switch (self) {
+            .all => true,
+            .credentials_only => entry.is_credential,
+        };
+    }
+};
 
 /// Express the `sandbox.filesystem` policy as bwrap mount operations.
 ///
@@ -2139,9 +2173,11 @@ fn appendLinuxFilesystemPolicy(
     allocator: std.mem.Allocator,
     sandbox_profile: []const u8,
     policy: sandbox_settings.Policy,
+    selection: EntrySelection,
 ) !void {
     const read_only = std.mem.eql(u8, sandbox_profile, "read-only");
     for (policy.filesystem) |entry| {
+        if (!selection.covers(entry)) continue;
         if (entry.is_pattern) {
             warnUnsupportedPatternEntry(entry.path);
             continue;
@@ -2368,29 +2404,40 @@ fn buildMacosProfile(
     // network isolation. Sandboxed commands get unrestricted read and write
     // access to the host filesystem."
     //
-    // So: open the filesystem and emit NO operator entries -- the key's whole
-    // job is to make the rest of `sandbox.filesystem` stop applying, and an
-    // emitted `denyRead` would outrank the grant below it and do the
-    // opposite. The network stays shut because `(deny default)` above never
-    // allowed it and nothing here does either, which is the half of the
-    // sentence that distinguishes this from `excludedCommands` -- that one
-    // leaves the sandbox altogether (`buildDirectPlan`), network included.
+    // So: open the filesystem and emit no `sandbox.filesystem` entry -- the
+    // key's whole job is to make the rest of `sandbox.filesystem` stop
+    // applying, and an emitted `denyRead` would outrank the grant below it
+    // and do the opposite. The network stays shut because `(deny default)`
+    // above never allowed it and nothing here does either, which is the half
+    // of the sentence that distinguishes this from `excludedCommands` -- that
+    // one leaves the sandbox altogether (`buildDirectPlan`), network included.
     //
-    // `read-only` is the exception, and it is the same bargain `allowWrite`
-    // strikes four lines down in `appendFilesystemPolicy`: `--sandbox
-    // read-only` is the user's own command-line "nothing may be written", and
-    // a settings file does not undo it. Reads are unrestricted either way.
-    if (policy.filesystem_disabled) {
+    // Two exceptions, both of them cases where something outranks a settings
+    // file:
+    //
+    //   * `read-only` -- the same bargain `allowWrite` strikes below in
+    //     `appendFilesystemPolicy`: `--sandbox read-only` is the user's own
+    //     command-line "nothing may be written", and a settings file does not
+    //     undo it. Reads are unrestricted either way.
+    //   * the `credentials.files` denies, which are a RESTRICTING key honoured
+    //     from every scope and so survive this grant. They are written AFTER
+    //     the blanket allow on purpose: SBPL is last-rule-wins for
+    //     overlapping filters, so the order is what makes the deny outrank it.
+    //
+    // An admin lock on the `sandbox` key refuses the key outright, which is
+    // why this reads `filesystemDisabled()` and not the raw field.
+    if (policy.filesystemDisabled()) {
         try out.writer().writeAll("(allow file-read*)\n");
         if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
             try out.writer().writeAll("(allow file-write*)\n");
         }
+        try appendFilesystemPolicy(&out, allocator, sandbox_profile, policy, .credentials_only);
         return out.toOwnedSlice();
     }
 
     // LAST, so every operator deny outranks the grants above it and a narrower
     // operator allow outranks a broader operator deny.
-    try appendFilesystemPolicy(&out, allocator, sandbox_profile, policy);
+    try appendFilesystemPolicy(&out, allocator, sandbox_profile, policy, .all);
 
     return out.toOwnedSlice();
 }
@@ -2412,8 +2459,10 @@ fn appendFilesystemPolicy(
     allocator: std.mem.Allocator,
     sandbox_profile: []const u8,
     policy: sandbox_settings.Policy,
+    selection: EntrySelection,
 ) !void {
     for (policy.filesystem) |entry| {
+        if (!selection.covers(entry)) continue;
         // `allowWrite` is the one key in the family that WIDENS the sandbox,
         // and `read-only` is a user's explicit "nothing may be written"
         // choice made on the command line. A settings file must not undo it,
@@ -4418,6 +4467,129 @@ test "bench-r13: without filesystem.disabled a denyRead still fails closed" {
     try testing.expect(std.mem.indexOf(u8, profile, "(deny file-read* (subpath \"/vault\")") != null);
     try testing.expect(std.mem.indexOf(u8, profile, "(allow file-read*)\n") == null);
     try testing.expect(std.mem.indexOf(u8, profile, "(allow file-write*)\n") == null);
+}
+
+test "bench-r13: a managed lock on the sandbox key refuses filesystem.disabled" {
+    // The admin lock is pinned isolation, and every other route out of the
+    // sandbox honours it: `excludesCommand` refuses outright, and
+    // `resolveBashSandboxProfile` / `sandboxDisableGate` both ignore
+    // `dangerouslyDisableSandbox`. `filesystem.disabled` is the newest route
+    // out of FILESYSTEM confinement, so leaving it open would make the lock
+    // bypassable by a non-managed `~/.claude/settings.json`.
+    const entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .deny_read, .path = "/vault", .is_pattern = false },
+    };
+    sandbox_settings.installForTesting(.{
+        .enabled = true,
+        .filesystem_disabled = true,
+        .filesystem = &entries,
+        .managed_locked = true,
+    });
+    defer sandbox_settings.resetForTesting();
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "workspace-write",
+        null,
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+
+    // Isolation stands and the operator's own entry is emitted, exactly as if
+    // the key had never been set.
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-read*)\n") == null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-write*)\n") == null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(deny file-read* (subpath \"/vault\")") != null);
+
+    // bwrap says the same: a read-only host root and the entry still mounted.
+    // (Linux-only behaviour, asserted against the pure argv builder.)
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        "/workspace",
+        "workspace-write",
+        null,
+        "echo hi",
+        .foreground_stopped,
+        sandbox_settings.current(),
+    );
+    try testing.expect(argvIndexOfBind(argv.items, "--ro-bind", "/") != null);
+    try testing.expect(argvIndexOfBind(argv.items, "--bind", "/") == null);
+    try testing.expect(argvIndexOf(argv.items, "--tmpfs") != null);
+}
+
+test "bench-r13: filesystem.disabled still withholds a credentials.files deny" {
+    // `credentials.files` denies are stored as ordinary `deny_read` entries,
+    // so a backend that skips the whole entry list under
+    // `filesystem.disabled` silently drops them. They are a RESTRICTING key
+    // honoured from every scope -- managed settings can name `~/.aws/
+    // credentials` and a trusted project file must not be able to re-open it
+    // by asking for the filesystem to be opened.
+    const entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .deny_read, .path = "/vault", .is_pattern = false },
+        .{ .kind = .deny_read, .path = "/secrets/aws", .is_pattern = false, .is_credential = true },
+    };
+    sandbox_settings.installForTesting(.{
+        .enabled = true,
+        .filesystem_disabled = true,
+        .filesystem = &entries,
+    });
+    defer sandbox_settings.resetForTesting();
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "workspace-write",
+        null,
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+
+    // The plain `sandbox.filesystem` entry stops applying; the credential one
+    // does not -- and it has to land AFTER the blanket grant, because SBPL is
+    // last-rule-wins for overlapping filters.
+    try testing.expect(std.mem.indexOf(u8, profile, "/vault") == null);
+    const grant = std.mem.indexOf(u8, profile, "(allow file-read*)\n") orelse
+        return error.MissingGrant;
+    const deny = std.mem.indexOf(u8, profile, "(deny file-read* (subpath \"/secrets/aws\")") orelse
+        return error.MissingCredentialDeny;
+    try testing.expect(grant < deny);
+
+    // bwrap: the credential path is still covered, after the read-write host
+    // root bind. (Linux-only behaviour, asserted against the argv builder.)
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        "/workspace",
+        "workspace-write",
+        null,
+        "echo hi",
+        .foreground_stopped,
+        sandbox_settings.current(),
+    );
+    const root = argvIndexOfBind(argv.items, "--bind", "/") orelse return error.MissingRootBind;
+    // `/secrets/aws` does not exist on this host, so a deny of it takes the
+    // `--tmpfs` arm; either arm is a cover, and what the test pins is that
+    // the path is named at all and named after the root bind.
+    const covered = argvIndexOf(argv.items, "/secrets/aws") orelse
+        return error.MissingCredentialCover;
+    try testing.expect(root < covered);
+    for (argv.items) |arg| try testing.expect(!std.mem.eql(u8, arg, "/vault"));
 }
 
 test "a wildcard filesystem entry becomes an anchored Seatbelt regex, deny only" {
