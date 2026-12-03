@@ -1,0 +1,57 @@
+{
+  "id": "allowed-tools-glob-restores-both-search-tools",
+  "category": "search-tools",
+  "title": "Naming only Glob in --allowedTools restores Glob and Grep",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#glob-tool-behavior",
+  "notes": "Documented: on macOS, Linux and WSL 'Claude Code leaves Glob and Grep out of the default tool set', and you get them back when 'You name Glob or Grep in --tools or --allowedTools ... With --tools you get the ones you list, and naming either tool in --allowedTools restores both.' Every other scenario in this category names both tools, so the asymmetry between the two flags was never pinned: --allowedTools Glob has to bring Grep back as well. A CLI that treats --allowedTools as a plain per-name filter advertises Glob only and fails here.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--allowedTools",
+      "Glob"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Glob"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Tool set checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Glob",
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

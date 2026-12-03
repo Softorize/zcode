@@ -1,0 +1,66 @@
+{
+  "id": "disable-prompt-caching-opus-env-removes-every-breakpoint",
+  "category": "settings-config",
+  "title": "DISABLE_PROMPT_CACHING_OPUS removes the cache breakpoints on an Opus session",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "The per-family prompt-caching switches are listed one per family; disable-prompt-caching-sonnet-env-removes-every-breakpoint pins the Sonnet arm, and the Opus arm has to key off the model the session actually resolved to rather than off the family the default model happens to be in. A fleet that turns caching off for one family only -- which is what a provider that bills or rejects cache writes differently per family forces -- is silently overcharged if the variable is matched against the wrong family. The model is pinned through ANTHROPIC_DEFAULT_OPUS_MODEL and the alias, exactly as opus-alias-resolves-to-pinned-model-env does, so the id on the wire is asserted too.",
+  "model": "opus",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-1-20250805",
+      "DISABLE_PROMPT_CACHING_OPUS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "equals": "claude-opus-4-1-20250805"
+    },
+    {
+      "type": "request_cache_control",
+      "where": "system",
+      "request_index": 0,
+      "max": 0
+    },
+    {
+      "type": "request_cache_control",
+      "where": "messages",
+      "request_index": 0,
+      "max": 0
+    },
+    {
+      "type": "request_cache_control",
+      "where": "tools",
+      "request_index": 0,
+      "max": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

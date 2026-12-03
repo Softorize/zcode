@@ -1,0 +1,69 @@
+{
+  "id": "enabled-plugins-false-turns-off-an-inline-plugin",
+  "category": "skills-commands-agents",
+  "title": "enabledPlugins can switch off a plugin that --plugin-dir loaded",
+  "doc_url": "https://code.claude.com/docs/en/plugins/loading#find-where-a-plugin-came-from",
+  "notes": "Documented: a plugin loaded with --plugin-dir has the id '<name>@inline' and is 'On for the session unless the manifest sets defaultEnabled: false or a settings file sets \"<name>@inline\": false'. The reserved origin name is the whole point -- a settings key has to address the plugin by origin, not by bare name, so an administrator can turn off one sideloaded plugin without touching the marketplace copy. plugin-dir-skill-namespaced pins that the same plugin's skill description reaches the request by default, so the absence asserted here is not vacuous.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "enabledPlugins": {
+        "benchplug@inline": false
+      }
+    },
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchplug",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark."
+        }
+      },
+      "{WORKDIR}/plug/skills/review/SKILL.md": "---\nname: review\ndescription: OFFPLUG-SKILL-DESC-5E21 -- review the bench changes.\n---\n\nOFFPLUG-SKILL-BODY-C118 is the plugin review brief. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Greeting.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "OFFPLUG-SKILL-DESC-5E21",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "id": "postmodelswitch-hook-stays-quiet-for-a-fallback-chain-turn",
+  "category": "hooks",
+  "title": "PostModelSwitch does not run when a fallback chain serves one turn",
+  "doc_url": "https://code.claude.com/docs/en/hooks#postmodelswitch",
+  "notes": "Documented verbatim: 'Claude Code doesn't run PostModelSwitch hooks when a model from a fallback model chain serves a turn, because that substitution lasts one turn and leaves the session's model unchanged.' The --fallback-model flag is the chain form ('Set a chain for one session with the --fallback-model flag'), so a long unattended run that rides out a stretch of 529s must not fire a model-switch hook per retried turn -- a hook that posts to an endpoint or appends context would otherwise fire on every overload. Calibrated against the reference, which fires nothing here. The paired premodelswitch-hook-stays-quiet-on-an-automatic-fallback covers the pre-event; this is the post-event, where the documented reason is different.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PostModelSwitch": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh",
+                "timeout": 30
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/post-switch.json\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say something once a model is available.",
+    "args": [
+      "--fallback-model",
+      "haiku"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded",
+        "retry_after": "0",
+        "repeat": 4
+      },
+      {
+        "type": "assistant",
+        "text": "Answered after the switch.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_model",
+      "request_index": -1,
+      "contains": "haiku"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "post-switch.json"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 100
+    }
+  ]
+}

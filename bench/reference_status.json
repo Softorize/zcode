@@ -74,6 +74,18 @@
       "category": "permissions",
       "status": "pass"
     },
+    "allow-managed-hooks-only-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "allow-managed-mcp-servers-only-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "allow-managed-permission-rules-only-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "allowed-http-hook-urls-blocks-a-url-that-is-not-listed": {
       "category": "hooks",
       "status": "pass"
@@ -84,6 +96,10 @@
     },
     "allowed-tools-flag-permits-bash": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "allowed-tools-glob-restores-both-search-tools": {
+      "category": "search-tools",
       "status": "pass"
     },
     "allowed-tools-kebab-alias-permits-bash": {
@@ -510,6 +526,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "disable-prompt-caching-opus-env-removes-every-breakpoint": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "disable-prompt-caching-sonnet-env-removes-every-breakpoint": {
       "category": "settings-config",
       "status": "pass"
@@ -524,6 +544,10 @@
     },
     "disable-slash-commands-does-not-expand-a-command": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "disable-structured-outputs-env-omits-the-output-config-format": {
+      "category": "settings-config",
       "status": "pass"
     },
     "disable-thinking-env-omits-the-thinking-parameter": {
@@ -579,6 +603,10 @@
       "status": "pass"
     },
     "edit-deny-rule-blocks-a-bash-output-redirect": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-deny-rule-blocks-a-notebook-edit": {
       "category": "permissions",
       "status": "pass"
     },
@@ -640,6 +668,10 @@
     },
     "enabled-mcpjson-servers-approves-the-named-server": {
       "category": "mcp",
+      "status": "pass"
+    },
+    "enabled-plugins-false-turns-off-an-inline-plugin": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "env-block-adds-custom-request-header": {
@@ -762,11 +794,19 @@
       "category": "search-tools",
       "status": "pass"
     },
+    "grep-offset-past-the-last-match-is-not-no-match": {
+      "category": "search-tools",
+      "status": "pass"
+    },
     "grep-rejected-pattern-is-an-error": {
       "category": "search-tools",
       "status": "pass"
     },
     "grep-respects-gitignore": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-type-parameter-filters-by-language": {
       "category": "search-tools",
       "status": "pass"
     },
@@ -1094,6 +1134,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-skip-warning-stays-off-captured-stderr": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-strict-config-ignores-project": {
       "category": "mcp",
       "status": "pass"
@@ -1186,6 +1230,10 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "notebook-insert-without-a-cell-type-is-refused": {
+      "category": "file-tools",
+      "status": "pass"
+    },
     "notebook-replace-clears-outputs": {
       "category": "file-tools",
       "status": "pass"
@@ -1216,6 +1264,10 @@
     },
     "partial-messages-needs-stream-json": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "perforce-mode-refuses-a-write-to-a-read-only-file": {
+      "category": "file-tools",
       "status": "pass"
     },
     "permission-denials-in-stream-json-result": {
@@ -1262,6 +1314,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "plugin-dir-agent-runs-as-the-main-session-agent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "plugin-dir-command-namespaced": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -1288,6 +1344,14 @@
     },
     "plugins-array-in-the-init-event-names-the-loaded-plugin": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "policy-helper-is-not-run-from-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "postmodelswitch-hook-stays-quiet-for-a-fallback-chain-turn": {
+      "category": "hooks",
       "status": "pass"
     },
     "posttoolbatch-hook-fires-once-for-a-parallel-batch": {
@@ -1319,6 +1383,10 @@
       "status": "pass"
     },
     "posttooluse-stdin-has-tool-response": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "premodelswitch-hook-stays-quiet-on-an-automatic-fallback": {
       "category": "hooks",
       "status": "pass"
     },
@@ -1402,6 +1470,10 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "read-allow-large-reads-a-file-over-256-kb": {
+      "category": "file-tools",
+      "status": "pass"
+    },
     "read-binary-extension-refused": {
       "category": "file-tools",
       "status": "pass"
@@ -1447,6 +1519,10 @@
       "status": "pass"
     },
     "read-offset-limit-window": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "read-offset-past-the-last-line-is-not-an-error": {
       "category": "file-tools",
       "status": "pass"
     },
@@ -1642,6 +1718,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "settings-allow-rule-does-not-restore-the-search-tools": {
+      "category": "search-tools",
+      "status": "pass"
+    },
     "settings-flag-inline-json-beats-local-settings": {
       "category": "settings-config",
       "status": "pass"
@@ -1766,6 +1846,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "strict-plugin-only-customization-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "strict-sandbox-ignores-the-unsandboxed-retry-parameter": {
       "category": "sandbox",
       "status": "pass"
@@ -1862,6 +1946,10 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "tools-flag-glob-does-not-restore-grep": {
+      "category": "search-tools",
+      "status": "pass"
+    },
     "tools-flag-restricts-the-built-in-tool-set": {
       "category": "permissions",
       "status": "pass"
@@ -1934,6 +2022,10 @@
       "category": "worktrees",
       "status": "pass"
     },
+    "worktree-tools-are-gated-when-writes-outside-the-working-directories-are-blocked": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "worktreecreate-hook-path-inside-the-main-checkout-is-refused": {
       "category": "worktrees",
       "status": "pass"
@@ -1955,6 +2047,10 @@
       "status": "pass"
     },
     "write-overwrites-whole-file": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "write-refuses-to-overwrite-a-non-utf-8-file": {
       "category": "file-tools",
       "status": "pass"
     },

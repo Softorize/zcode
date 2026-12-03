@@ -1,0 +1,135 @@
+{
+  "id": "perforce-mode-refuses-a-write-to-a-read-only-file",
+  "category": "file-tools",
+  "title": "CLAUDE_CODE_PERFORCE_MODE stops Write from overwriting a read-only file",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#protect-read-only-files-in-perforce",
+  "notes": "Documented verbatim: 'To keep Edit, Write, and NotebookEdit from overwriting read-only files in a Perforce workspace, set CLAUDE_CODE_PERFORCE_MODE to 1. Those tools then refuse to change read-only files and tell Claude to run p4 edit first.' In a Perforce shop an unchecked-out file is read-only on purpose, and a tool that forces the write loses the file's checkout state. The writable control file in the same run must still be written, so the refusal is about the mode bits and not about the env var disabling Write.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash",
+          "Read",
+          "Write",
+          "Edit"
+        ]
+      }
+    },
+    "files": {
+      "locked.txt": {
+        "text": "PERFORCE-LOCKED-KEEP\n",
+        "mode": "0444"
+      },
+      "open.txt": "PERFORCE-OPEN-KEEP\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Rewrite both files.",
+    "env": {
+      "CLAUDE_CODE_PERFORCE_MODE": "1"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_p4_read1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/locked.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_p4_read2",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/open.txt"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_p4_write_bad",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/locked.txt",
+              "content": "PERFORCE-LOCKED-NEW\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_p4_write_ok",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/open.txt",
+              "content": "PERFORCE-OPEN-NEW\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "One file is read only.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 5
+    },
+    {
+      "type": "tool_result",
+      "request_index": 3,
+      "tool_use_id": "toolu_p4_write_bad",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 4,
+      "tool_use_id": "toolu_p4_write_ok",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "locked.txt",
+      "value": "PERFORCE-LOCKED-KEEP"
+    },
+    {
+      "type": "file_contains",
+      "path": "open.txt",
+      "value": "PERFORCE-OPEN-NEW"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}
