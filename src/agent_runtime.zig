@@ -11318,6 +11318,17 @@ const SkillGuardHarness = struct {
 
         self.cfg = try config_mod.Config.init(allocator);
         errdefer self.cfg.deinit(allocator);
+        // These tests are about the SKILL tool guard, not about the
+        // permission gate behind it, so they state their permission posture
+        // instead of inheriting whatever the built-in default happens to be.
+        // `tiered-auto` is the posture they were written under: it
+        // auto-approves the LOW and MEDIUM tiers, so an unrestricted Write
+        // reaches the filesystem and a refused one can only have been refused
+        // by the skill guard. Under the built-in `default` the gate itself
+        // refuses a Write in a non-interactive harness, which made case (c)
+        // ("an unrestricted skill lifts the earlier restriction") fail for a
+        // reason that has nothing to do with skills.
+        try self.cfg.setOwnedString(allocator, &self.cfg.approval_mode, "tiered-auto");
         self.policy = try policy_mod.Policy.init(allocator);
         errdefer self.policy.deinit();
         self.audit = try logger_mod.AuditLogger.init(allocator, self.logs_dir);

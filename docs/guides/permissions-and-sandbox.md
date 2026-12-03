@@ -70,18 +70,18 @@ does not describe. The rest of the deny array in that file still applies.
 
 ## Approval modes
 
-`--approval-mode <mode>`, also spelled `--permission-mode`. Default
-`tiered-auto` interactively; a headless run (`--print`, `run`, `exec`) with no
-mode flag starts in the reference's Manual mode instead, which appears as
-`default` and denies any call no allow rule, hook or flag approved. Also
-settable as `approval_mode` in `config.toml`, and as
-`permissions.defaultMode` in `settings.json` — either of which wins over that
-headless default.
+`--approval-mode <mode>`, also spelled `--permission-mode`. Default `default`
+— read-only calls run and anything else asks, which in a headless run
+(`--print`, `run`, `exec`) means it is denied, because there is nobody to ask.
+Also settable as `approval_mode` in `config.toml`, and as
+`permissions.defaultMode` in `settings.json`. A session that names
+`tiered-auto` explicitly still gets it interactively, but a headless run
+narrows it to `default` for the same reason.
 
 | Mode | Behaviour |
 | --- | --- |
-| `tiered-auto` | Low/medium-risk calls run; high-risk calls prompt. The interactive default. |
-| `default` | Read-only calls run; anything else prompts, and is denied where there is nobody to prompt. The headless default. |
+| `default` | Read-only calls run; anything else prompts, and is denied where there is nobody to prompt. The default. |
+| `tiered-auto` | zcode's own wider mode: low/medium-risk calls run unasked; high-risk calls prompt. Opt in by name. |
 | `manual` | Prompt for anything that is not explicitly allowed. |
 | `strict` | Never prompt. A call that would need approval is blocked. |
 | `acceptEdits` | Accept file edits without prompting. |

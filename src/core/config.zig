@@ -14,10 +14,30 @@ pub const resolveWorkingDirectory = config_parse.resolveWorkingDirectory;
 
 /// zcode's built-in `approval_mode`, used by `Config.init` and named here so
 /// a caller can ask "is this still the built-in default?" without hard-coding
-/// the spelling. `config_parse.applyHeadlessManualDefault` is that caller: a
-/// `--print` run must fail closed, and the ONLY value it is allowed to
-/// replace is this one.
-pub const default_approval_mode = "tiered-auto";
+/// the spelling. `config_parse.applyHeadlessManualDefault` is one such caller.
+///
+/// This is the baseline `default` mode, which is what the documented
+/// permission-mode table describes: "`default` | File reads inside your
+/// working directories and other actions that need no approval ... | Sensitive
+/// work, unfamiliar code" (code.claude.com/docs/en/permission-modes). A tool
+/// call above the read-only tier therefore reaches an approver on its first
+/// use instead of running unasked.
+///
+/// It used to be `tiered-auto`, zcode's own legacy mode, which auto-approves
+/// the whole LOW *and MEDIUM* tier with no approver consulted at all
+/// (`core/approval.zig`). That made a flagless interactive session write files
+/// without ever asking, against the documented posture, and it is the one
+/// place the whole permission grammar could be bypassed by simply not passing
+/// a flag. `tiered-auto` is still a mode a user may ask for by name
+/// (`--approval-mode tiered-auto`, `approval_mode` in config.toml,
+/// `/permissions mode tiered-auto`); it is no longer what they get by
+/// accident.
+///
+/// Changing this also makes `permission_decision.isDecidableModeName` true for
+/// a flagless session, which is what puts the documented Shift+Tab permission
+/// cycle (`default` -> `acceptEdits` -> `plan` -> ...) in front of a default
+/// user instead of zcode's own execution/planning session-mode toggle.
+pub const default_approval_mode = "default";
 
 /// A single settings-sourced environment variable (settings-02). Both
 /// `name` and `value` are owned by `Config`; freed in `Config.deinit`.

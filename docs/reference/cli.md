@@ -87,8 +87,9 @@ Flags:
       --agents <json>             Inline custom agent definitions for this process only (not persisted)
       --profile <name>
       --approval-mode, --permission-mode <mode>
-                                  tiered-auto (default) | manual | strict | acceptEdits | plan |
-                                  bypassPermissions | dontAsk | auto (approximated: no cloud classifier)
+                                  default (the default) | tiered-auto | manual | strict |
+                                  acceptEdits | plan | bypassPermissions | dontAsk |
+                                  auto (approximated: no cloud classifier)
       --dangerously-skip-permissions   Alias for -y/--yolo (a spelling also used by other agentic CLIs)
       --allow-dangerously-skip-permissions  Permit (but do not itself enable) bypassing permission checks
       --sandbox <profile>         read-only | workspace-write | no-network | danger-full-access

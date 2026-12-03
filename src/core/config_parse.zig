@@ -2629,8 +2629,8 @@ fn setOwnedStringLower(allocator: std.mem.Allocator, target: *[]u8, value: []con
 /// Calls needing approval are denied unless you approve them with an allow
 /// rule, hook, `canUseTool` callback, or `--permission-prompt-tool`."
 ///
-/// zcode's own built-in default is `tiered-auto`, which auto-approves every
-/// LOW *and MEDIUM* tier call with no approver consulted at all
+/// `tiered-auto`, zcode's own legacy mode, auto-approves every LOW *and
+/// MEDIUM* tier call with no approver consulted at all
 /// (`core/approval.zig`). In an interactive session that is a deliberate
 /// ergonomics choice; in a non-interactive `--print` run it is a fail-OPEN
 /// gate: `Bash(mkdir x)`, `Write` and `Edit` all executed with no allow rule,
@@ -2638,7 +2638,8 @@ fn setOwnedStringLower(allocator: std.mem.Allocator, target: *[]u8, value: []con
 /// rule and every allow-rule shape untestable because the tool ran either
 /// way.
 ///
-/// Only the built-in default is replaced, and only for a headless run:
+/// Only the built-in default and `tiered-auto` are replaced, and only for a
+/// headless run:
 ///   * an explicit `--permission-mode` / `--approval-mode` is handled by the
 ///     caller and never reaches here;
 ///   * `strict` / `manual` / any reference spelling from config.toml is left
@@ -2649,12 +2650,18 @@ fn setOwnedStringLower(allocator: std.mem.Allocator, target: *[]u8, value: []con
 ///     `default` deliberately is not one (`permission_decision
 ///     .isReferenceModeName`).
 ///
-/// Known, accepted approximation (the same one `resolveInitialPermissionMode`
-/// documents): a user who writes `approval_mode = "tiered-auto"` into
-/// config.toml by hand is indistinguishable here from one who never set it.
-/// Resolving that needs a "was this explicit" bit threaded through `Config`.
+/// `tiered-auto` is named here as well as the built-in default because the
+/// built-in default is now `default` itself (see `config.default_approval_mode`),
+/// so the equality against it has become a no-op. Dropping the `tiered-auto`
+/// arm with it would have re-opened the headless gate for anyone who has that
+/// mode in a config.toml -- and unlike the interactive case, a `--print` run
+/// has nobody to ask, so a mode that never asks is a mode that never refuses.
+/// The widening direction is the one this function exists to close, so it
+/// closes it whether the value was written by hand or inherited.
 fn applyHeadlessManualDefault(allocator: std.mem.Allocator, cfg: *Config) !void {
-    if (!std.mem.eql(u8, cfg.approval_mode, config_mod.default_approval_mode)) return;
+    const is_builtin_default = std.mem.eql(u8, cfg.approval_mode, config_mod.default_approval_mode);
+    const is_legacy_wide = std.mem.eql(u8, cfg.approval_mode, "tiered-auto");
+    if (!is_builtin_default and !is_legacy_wide) return;
     try cfg.setOwnedString(allocator, &cfg.approval_mode, "default");
 }
 
@@ -2914,12 +2921,29 @@ test "bench-r1 headless-contract: a -p run with no mode flag falls back to Manua
     try testing.expectEqualStrings("default", cfg.approval_mode);
 }
 
+test "bench-r14 headless-contract: an explicit tiered-auto still narrows in a -p run" {
+    // The built-in default is `default` now, so the equality that used to
+    // catch `tiered-auto` here no longer fires on its own. A config.toml that
+    // names the mode explicitly must still be narrowed for a headless run:
+    // `tiered-auto` never asks above the read-only tier, and a `--print` run
+    // has nobody to ask, so leaving it in place would mean the gate never
+    // refuses either.
+    const allocator = testing.allocator;
+
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try cfg.setOwnedString(allocator, &cfg.approval_mode, "tiered-auto");
+    try applyHeadlessManualDefault(allocator, &cfg);
+    try testing.expectEqualStrings("default", cfg.approval_mode);
+}
+
 test "bench-r1 headless-contract: only the BUILT-IN approval mode is replaced" {
     const allocator = testing.allocator;
     // Anything the user (or a config file) actually chose is left alone --
     // including zcode's own stricter legacy modes and every reference
     // spelling. Replacing those would be a behaviour change nobody asked for,
-    // and in `bypassPermissions`' case a security one.
+    // and in `bypassPermissions`' case a security one. (`tiered-auto` is the
+    // one exception, and it goes the narrowing way -- see the test above.)
     const preserved = [_][]const u8{
         "manual",  "strict",       "plan",    "acceptEdits",
         "dontAsk", "auto",         "default", "bypassPermissions",
@@ -2936,8 +2960,8 @@ test "bench-r1 headless-contract: only the BUILT-IN approval mode is replaced" {
 
 test "bench-r1 headless-contract: the fallback is headless-only" {
     const allocator = testing.allocator;
-    // An interactive session keeps `tiered-auto`: there IS somebody to
-    // prompt there, which is the whole reason the mode exists.
+    // An interactive session keeps whatever the built-in default is: there IS
+    // somebody to prompt there, so nothing has to be narrowed on its behalf.
     var cfg = try Config.init(allocator);
     defer cfg.deinit(allocator);
     var opts = cli.CliOptions{};
@@ -5496,7 +5520,7 @@ test "untrusted-01: a restricted layer drops privileged keys and [env] but keeps
     try testing.expectEqualStrings("", cfg.control_plane_url);
     try testing.expect(!cfg.control_plane_managed_settings_sync);
     try testing.expect(cfg.control_plane_managed_settings_verify_hash);
-    try testing.expectEqualStrings("tiered-auto", cfg.approval_mode);
+    try testing.expectEqualStrings(config_mod.default_approval_mode, cfg.approval_mode);
     try testing.expectEqualStrings("", cfg.default_mode);
     try testing.expect(!cfg.skip_dangerous_mode_permission_prompt);
     try testing.expectEqualStrings("workspace-write", cfg.sandbox);

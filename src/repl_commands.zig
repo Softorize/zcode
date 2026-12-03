@@ -3336,7 +3336,7 @@ fn runPermissionsCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, a
                 "  /permissions add [--workspace] <allow|deny|ask> <tool|*> [args-contains]\n" ++
                 "  /permissions replace [--workspace] <allow|deny|ask> [tool[:args] ...]\n" ++
                 "  /permissions remove <index>\n" ++
-                "  /permissions mode <tiered-auto|manual|strict|acceptEdits|plan|bypassPermissions|dontAsk>\n" ++
+                "  /permissions mode <default|tiered-auto|manual|strict|acceptEdits|plan|bypassPermissions|dontAsk>\n" ++
                 "  /permissions add-dir <path>\n" ++
                 "  /permissions remove-dir <index|path>\n" ++
                 "  /permissions explain <tool|*> [args]",
@@ -3592,27 +3592,29 @@ fn replacePermissionRules(allocator: std.mem.Allocator, runtime: *AgentRuntime, 
 }
 
 /// `/permissions mode <mode>` updates the active approval mode and persists it
-/// to the user config (config.toml `approval_mode`). Accepts both zcode's legacy
-/// modes (tiered-auto / manual / strict) and the Claude Code reference mode
-/// names (acceptEdits / plan / bypassPermissions / dontAsk and hyphen variants).
+/// to the user config (config.toml `approval_mode`). Accepts the baseline
+/// `default`, zcode's legacy modes (tiered-auto / manual / strict) and the
+/// Claude Code reference mode names (acceptEdits / plan / bypassPermissions /
+/// dontAsk / auto and hyphen variants).
+///
+/// `default` is accepted by `isDecidableModeName` rather than
+/// `isReferenceModeName`: the narrower predicate deliberately excludes the
+/// baseline, and with `default` now the built-in mode
+/// (`config.default_approval_mode`) that meant a session which had switched
+/// to `acceptEdits` could not be told to go back to where it started.
 fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_args: []const u8) ![]u8 {
-    const mode_token = takeToken(raw_args) orelse return allocator.dupe(
-        u8,
-        "usage: /permissions mode <tiered-auto|manual|strict|acceptEdits|plan|bypassPermissions|dontAsk>",
-    );
-    if (mode_token.rest.len != 0) return allocator.dupe(
-        u8,
-        "usage: /permissions mode <tiered-auto|manual|strict|acceptEdits|plan|bypassPermissions|dontAsk>",
-    );
+    const usage = "usage: /permissions mode <default|tiered-auto|manual|strict|acceptEdits|plan|bypassPermissions|dontAsk>";
+    const mode_token = takeToken(raw_args) orelse return allocator.dupe(u8, usage);
+    if (mode_token.rest.len != 0) return allocator.dupe(u8, usage);
 
     const requested = mode_token.value;
     const is_legacy = std.ascii.eqlIgnoreCase(requested, "tiered-auto") or
         std.ascii.eqlIgnoreCase(requested, "manual") or
         std.ascii.eqlIgnoreCase(requested, "strict");
-    if (!is_legacy and !permission_decision_mod.isReferenceModeName(requested)) {
+    if (!is_legacy and !permission_decision_mod.isDecidableModeName(requested)) {
         return std.fmt.allocPrint(
             allocator,
-            "invalid permission mode: {s}\nexpected one of: tiered-auto, manual, strict, acceptEdits, plan, bypassPermissions, dontAsk",
+            "invalid permission mode: {s}\nexpected one of: default, tiered-auto, manual, strict, acceptEdits, plan, bypassPermissions, dontAsk",
             .{requested},
         );
     }

@@ -49,7 +49,14 @@ pub const KeySpec = struct {
     enum_values: ?[]const []const u8 = null,
 };
 
-const approval_modes = [_][]const u8{ "tiered-auto", "manual", "strict" };
+// `default` leads because it is the built-in value
+// (`config.default_approval_mode`): a schema that omitted it described a key
+// whose own default it called invalid. The reference spellings
+// (`acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`) are accepted
+// by `Config.isKnownApprovalMode` too but are listed in `default_modes` /
+// documented separately, so this stays the set of zcode's own spellings plus
+// the baseline.
+const approval_modes = [_][]const u8{ "default", "tiered-auto", "manual", "strict" };
 // ui-dialogs-03: persisted default permission mode set by the AutoMode opt-in
 // dialog's accept-default branch. Mirrors the reference's permissions.defaultMode.
 const default_modes = [_][]const u8{"auto"};
@@ -686,8 +693,14 @@ test "config schema: enum keys carry their value set" {
     const approval = props.get("approval_mode").?.object;
     const en = approval.get("enum") orelse return error.MissingEnum;
     try testing.expect(en == .array);
-    try testing.expectEqual(@as(usize, 3), en.array.items.len);
-    try testing.expectEqualStrings("tiered-auto", en.array.items[0].string);
+    try testing.expectEqual(@as(usize, 4), en.array.items.len);
+    // The built-in value leads: a schema that omitted it would call the key's
+    // own default invalid.
+    try testing.expectEqualStrings(
+        @import("config.zig").default_approval_mode,
+        en.array.items[0].string,
+    );
+    try testing.expectEqualStrings("tiered-auto", en.array.items[1].string);
 
     // A free-form string key must NOT carry an enum.
     const base_url = props.get("provider_base_url").?.object;
