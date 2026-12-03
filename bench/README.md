@@ -105,7 +105,8 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 467 / 467 = 100%** (zcode 0.12.88, reference `claude` 2.1.333).
+**Current score: 491 / 491 = 100%** (zcode 0.12.89, reference `claude` 2.1.333).
+The interactive tier (`bench/tui/`) scores **19 / 25 = 76%** separately.
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -412,6 +413,33 @@ gate had been measuring only the stable head of the message packet rather than
 the cumulative tools + system + messages prefix the API caches, so a request
 with a small message head got no `cache_control` at all. See the 0.12.88
 section of `CHANGELOG.md`.
+
+A twelfth completeness pass then added 24 more scenarios, all of which the
+reference passes, taking the suite to 491 and the score to 483/491. The 8
+failures clustered in five places: four documented keys and flags with no
+reader anywhere in the tree (`--bare` left the `Skill` tool advertised although
+the listing was already suppressed, an `@path` import chain loaded five hops
+rather than the documented four, a `--disallowedTools` parameter rule on an
+`mcp__` tool was stored as a tool literally named after the whole rule string
+and so could never match, and `sandbox.filesystem.disabled` had neither a
+`Policy` field nor a reader), a `--mcp-config` server judged by its *scope*
+instead of by *who wrote it* (so its `headersHelper` never ran in an untrusted
+workspace, and `--bare` dropped the flag's servers while falling through to the
+unpoliced legacy registry), the `availableModels` / `enforceAvailableModels`
+pair (no settings.json reader, and a refusal where the docs describe a
+constraint on selection), `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` with no reader at
+all, and headless `--output-format json` publishing its `modelUsage` breakdown
+in the wrong schema with no `errors[]` on the error arm. Round 13 closed all 8
+across six lanes, reaching **491/491 = 100%**. The ratchet went from 483 to 491
+ids and nothing was removed. Two lanes carried no scripted scenario: one opened
+the interactive tier described under "The other tiers" above (25 scenarios, the
+reference 25/25 and zcode 19/25, six product findings left failing on purpose),
+and the other cut a flat 0.43s of pure per-turn overhead by memoizing the
+repository root the agent loop was asking git for fifteen times a turn, and
+fixed three places where a tool's description contradicted its own schema. A
+seventh lane fixed `zcode version` reporting a stale commit hash after an
+incremental rebuild — Zig 0.17 caches the configure phase, where the stamp used
+to be computed. See the 0.12.89 section of `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,

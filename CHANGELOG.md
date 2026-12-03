@@ -4,6 +4,366 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 13 (0.12.89)
+
+Round 13 of the parity loop, seven lanes. A twelfth completeness pass had taken
+the scripted suite to 491 scenarios and the score to 483/491; this round closes
+all 8 remaining gaps -- four documented keys and flags with no reader at all,
+a `--mcp-config` server judged by its scope instead of by who wrote it, the
+`availableModels` / `enforceAvailableModels` model-selection policies, the
+subagent model-force environment variable, and the headless JSON result's
+half-written per-model breakdown and error arm -- reaching **491/491 = 100%**.
+It also opens a second, interactive benchmark tier (`bench/tui/`, 25 scenarios
+through a real pseudo-terminal, reference 25/25 and zcode 19/25), removes a flat
+0.43s of per-turn overhead from the agent loop, and fixes `zcode version`
+reporting a stale commit hash. The ratchet in `bench/baseline.json` went from
+483 to 491 ids and nothing was removed. Every item below is a zcode behaviour
+change unless its bullet names a benchmark, CI or documentation file.
+
+#### Documented keys and flags with no reader
+
+- `--bare` now keeps the `Skill` tool out of the request, not just the skills
+  listing. `prompt_engine.zig` already suppressed the listing, but `Skill` sits
+  in `ALWAYS_LOADED_TOOL_NAMES` and `ToolRemoval` had no bare-mode arm, so a
+  bare run advertised a tool whose arguments the model had no way to learn and
+  paid for its schema on every turn. The new arm lives on `ToolRemoval.removes`,
+  so it reaches the advertised set and the two name-only seams derived from it
+  (`ToolSearch`, the deferred-MCP name list) and not the dispatch gate -- bare
+  mode is not an authority switch. `Agent`, `ListAgents` and the MCP tools stay,
+  because `--agents`/`--mcp-config`/`--plugin-dir` are the documented way to
+  load those things in a bare run.
+- An `@path` import chain now loads four hops and stops, matching "a maximum
+  depth of four hops". The cap was 5, and because the root file enters the walk
+  at depth 0 it loaded five. Both defaults move to 4
+  (`DiscoverOptions.import_max_depth` and the `instruction_import_max_depth`
+  config default). The existing recursive-chain coverage only walks three hops,
+  inside either cap, which is why the off-by-one was invisible.
+- `--disallowedTools` now accepts a parameter rule on an MCP tool.
+  `addSettingsRule` applied the `mcp__` whole-name bypass unconditionally, so
+  `--disallowedTools "mcp__srv__tool(param:value)"` was stored as a tool
+  literally named `mcp__srv__tool(param:value)` -- a name no invoked tool can
+  equal -- and the deny rule was inert and silent. The bypass is now conditioned
+  on provenance: an `mcp__` rule from the flag whose content parses as the
+  parameter form goes through the rule-string grammar, while a settings file
+  keeps the documented skip and any non-parameter form keeps the whole-name
+  behaviour byte for byte. Fail-closed: `paramRuleMatches` refuses `allow`
+  outright, so this can only make a deny match more. `splitParamRuleContent` is
+  extracted so the store and the matcher share one definition of the form.
+- `sandbox.filesystem.disabled` is now honoured: "Skip filesystem isolation
+  while keeping network isolation." The key had no reader at all -- `load`
+  iterated only denyRead/allowRead/denyWrite/allowWrite and `Policy` had no
+  field -- so the escape hatch did nothing and every `denyRead` beside it stayed
+  in force. Seatbelt now emits `(allow file-read*)`/`(allow file-write*)` and no
+  operator entry, with the network still shut by `(deny default)`; bwrap binds
+  the host root `--bind / /` instead of `--ro-bind` and skips the filesystem
+  policy, with `--unshare-net` unconditional. This is not `excludedCommands`,
+  which leaves the sandbox altogether and takes network isolation with it. The
+  key is a pure grant, so it sits behind the same workspace-trust verdict as
+  `allowRead`/`allowWrite` -- a cloned `.claude/settings.json` must not switch
+  host filesystem isolation off -- and it is read on `sourceOrder()` where
+  managed policy wins, not in the array loop whose order is reversed.
+  `--sandbox read-only` still holds the write half shut.
+- src/core/sandbox_settings.zig: added `Policy.filesystemDisabled()`, which ANDs
+  the settings-file value with `!managed_locked`, so an admin lock on the
+  `sandbox` key refuses `filesystem.disabled` the way `excludesCommand` already
+  refuses every exclusion. Spent at read time, not during `load`, because
+  `installManagedLock` runs afterwards (the lock comes from the TOML Config).
+- src/core/sandbox_settings.zig: added `FsEntry.is_credential` (defaulted false)
+  and set it only in the `credentials.files` loop, so the two provenances
+  sharing the `deny_read` kind are distinguishable.
+- src/tools/shell.zig: added the `EntrySelection` enum (`all` /
+  `credentials_only`) with a `covers(entry)` predicate, threaded through
+  `appendFilesystemPolicy` and `appendLinuxFilesystemPolicy`.
+- src/tools/shell.zig: `buildMacosProfile` now reads
+  `policy.filesystemDisabled()` and, under the key, emits the credential denies
+  with `.credentials_only` AFTER the `(allow file-read*)` / `(allow file-write*)`
+  lines, so the deny outranks the blanket grant under SBPL last-rule-wins.
+- src/tools/shell.zig: `appendLinuxBwrapArgv` now reads
+  `policy.filesystemDisabled()` for the `--bind` vs `--ro-bind` root decision
+  and always calls `appendLinuxFilesystemPolicy`, with `.credentials_only` under
+  the key, so the credential cover lands after the read-write root bind.
+- Four regression tests, red before the fix: the lock in `sandbox_settings` and
+  in both shell backends, the `credentials.files` tagging in `load`, and
+  credential survival asserting the Seatbelt ordering (`grant < deny`) and the
+  bwrap cover position (`root < covered`).
+- docs/guides/permissions-and-sandbox.md: the `filesystem.disabled` row now says
+  a `credentials.files` deny keeps applying and that an admin lock refuses the
+  key; the `credentials.files` row says it survives `filesystem.disabled`; the
+  managed-lock bullet now covers both keys and states that every route out of
+  the isolation is gated, with no exceptions.
+- Module and field doc comments updated to match: `filesystem_disabled` is
+  marked read-through-`filesystemDisabled()`-only, `managed_locked` names both
+  readers, and the module header no longer claims the key emits no entry at all.
+
+#### MCP: a `--mcp-config` server is judged by who wrote it
+
+- Fixed a `--mcp-config` server's `headersHelper` never running in a workspace
+  nobody has trusted -- which is every CI job and every `-p` run in a fresh
+  clone, i.e. exactly the case the public docs introduce the feature with. The
+  helper is the documented way an organization gives an http MCP server a
+  short-lived credential without writing it into a config file
+  (`CLAUDE_CODE_MCP_SERVER_NAME` / `_URL` are exported for it so one script can
+  serve several servers), and "Claude Code runs the helper fresh on each
+  connection, at session start and on reconnect". zcode parsed `--mcp-config`
+  entries at `local` scope -- a precedence statement, because CLI-supplied
+  config wins a same-name collision -- and the trust gate read that scope as
+  "possibly attacker-authored, arriving by git clone", so a file the operator
+  named on their own command line was judged as the checkout's and the server
+  was connected with its static `headers` alone. The gate now keys off
+  authorship instead of scope. A repository `.mcp.json` server and a
+  `~/.claude.json` project entry are unchanged: still gated until the workspace
+  is trusted or the explicit opt-in is set.
+- Fixed `--bare` dropping the `--mcp-config` servers it documents, and
+  connecting an unpoliced one instead. Bare mode's contract is a pair --
+  "skipping auto-discovery of your hooks, skills, custom commands, subagents,
+  installed plugins, MCP servers, auto memory, and CLAUDE.md" AND "MCP servers:
+  only servers supplied on the command line connect, for example with
+  `--mcp-config`" -- and zcode answered it by skipping the scoped-config merge
+  entirely. That merge is the only installer of `--mcp-config`, the only caller
+  of the enterprise allow/deny MCP policy, and what makes the merged set
+  authoritative, so `--bare --mcp-config` connected nothing, no managed policy
+  was consulted, and an unknown server fell back to the unpoliced legacy
+  `{zcode_home}/mcp/servers.json` registry -- meaning a `zcode mcp add` server
+  did connect under `--bare`, with every policy check skipped. `--bare` now
+  narrows the merge's sources instead, the same shape `--restricted` uses: the
+  project `.mcp.json`, the user registries and both `~/.claude.json` scopes
+  contribute nothing, while the flag's servers connect, managed policy is
+  enforced, and a name only the legacy registry knows is refused. The
+  `ZCODE_SIMPLE` / `CLAUDE_CODE_SIMPLE` spelling is covered by the same change.
+- src/core/mcp_config.zig: `ServerConfig.from_cli_flag` documented as the one
+  provenance field both the startup-connect policy and the `headersHelper` trust
+  gate key off, with why the scope cannot carry it.
+- src/mcp/headers_helper.zig: `helperGatedOff` takes `*const ServerConfig`
+  instead of `(name, scope)` and returns false for `from_cli_flag` before
+  consulting the scope; new module-level "key invariant 3".
+- src/mcp/client.zig: `loadScopedConfig` gains `bare` / `skip_discovered` and
+  silences the four discovered sources for bare mode as well as restricted mode;
+  the plugin bucket deliberately keeps `restricted` alone, because
+  `core/plugins.zig`'s `list()` already narrows itself under bare mode while
+  keeping the `--plugin-dir`/`--plugin-url` carve-out. `rpcRequestForServer`'s
+  legacy-registry fallback now refuses under bare mode too, so a future switch
+  that turns the load off cannot re-open it. `installCliMcpServerForTest` stamps
+  the provenance the real loader stamps.
+- src/main.zig: `mcpScopedConfigEnabled` is now `!cfg.safe_mode` --
+  `--safe-mode` is "no MCP at all for this run", which is the only one of the
+  three that belongs on a switch over the whole merge.
+- src/core/bare_mode.zig, src/core/config.zig, src/cli/args.zig: the contract
+  docs now say the MCP decision is read from this module at the merge's source
+  list, not from `Config.bare` at the scoped-config switch.
+- bench/baseline.json: +2 ids (`bare-mode-skips-a-project-mcp-json-server`,
+  `mcp-headers-helper-runs-with-the-server-name-and-url-in-its-environment`),
+  481 -> 483.
+
+#### Model-selection policy
+
+- fix(model): settings.json `availableModels` is read -- the allowlist now
+  reaches `Config` from any settings scope (last source wins, since merging
+  could only widen a narrowing policy), not only from config.toml's
+  `available_models`.
+- fix(model): `availableModels` constrains a model SELECTION instead of refusing
+  the run -- `--model`, `default_model`, settings.json's `model`, a managed
+  policy's model, `small_fast_model`, an agent definition's `model:` field, the
+  model Claude passes with an `Agent` call and a `fallback_model` hop all fall
+  back to the first listed entry when they name something outside the list, with
+  the substitution named on stderr. `/model <id>` outside the list still
+  refuses, with a message.
+- fix(model): `enforceAvailableModels` / `enforce_available_models` is read (it
+  previously had neither a reader nor a schema entry) and closes the one path a
+  bare list leaves open: a model that reaches the pre-call gate outside the list
+  is narrowed to a listed one instead of ending the call, so nothing outside the
+  list can be put on a request by any route.
+- fix(subagent): `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is read -- set alongside
+  `CLAUDE_CODE_SUBAGENT_MODEL` it outranks both an agent definition's `model:`
+  field and the model Claude passes with an `Agent` call, which is ignored
+  outright rather than merely outranked. A `/subtask` fork keeps its documented
+  exemption and still runs on the conversation's model, and a force with no
+  usable `CLAUDE_CODE_SUBAGENT_MODEL` changes nothing.
+- fix(subagent): a model that arrives after config load is alias-resolved -- the
+  `model` field of an `Agent` call, an agent definition's `model:` and a
+  `fallback_model` hop used to reach the provider as the literal alias
+  (`"sonnet"`), a client-side shorthand the Messages API does not know.
+- src/core/config_parse.zig: new `constrainModelOverridesToAllowlist`, called
+  from `constrainModelsToAllowlist` at the end of `load()`. Under
+  `enforceAvailableModels` with a non-empty list it drops every
+  `cfg.model_overrides` entry whose `provider_model_id` the allowlist does not
+  permit, freeing both halves and warning on stderr. An `isAllowed` allocation
+  failure reads as "not permitted" so an enforcement gate that cannot answer
+  never approves.
+- src/core/config_parse.zig: `availableModels` and `enforceAvailableModels` in
+  the settings.json bridge now sit behind the existing `repo_restricted` guard
+  with `warnRestrictedSettingsJson`, so a `.project`/`.local` file in an
+  untrusted tree is named and dropped instead of choosing the session's model.
+  The `repo_restricted` key inventory comment lists them.
+- src/core/config_parse.zig: `isRestrictedWorkspaceKey` gained the TOML
+  spellings `available_models` and `enforce_available_models` (same hole via
+  `<cwd>/.zcode/config.toml`). `default_model` deliberately stays unrestricted.
+- src/core/model_allowlist.zig: new `warnDroppedOverride`; `decideForWire`'s doc
+  comment no longer claims the gate covers `modelOverrides` and points at where
+  that route is closed instead.
+- src/core/config.zig, src/agent_history.zig: the two "by any route" doc claims
+  replaced with what the gate actually decides plus the cross-reference to the
+  config-load narrowing.
+- src/agent_history.zig: `activateAgentByNameImpl` takes
+  `apply_frontmatter_model`; when false the definition's `model:` is never
+  applied (no provider move, no previous-model capture) and the activation line
+  reports `model=<ignored>`.
+- src/agent_runtime.zig: new `activateSpawnedAgentByName` (passes
+  `forcedModelFromEnv() == null`) and private
+  `activateAgentByNameApplyingModel`; `activateAgentByName` keeps its signature
+  and always applies. Both subagent spawn sites -- foreground `spawnChildAgent`
+  and the background agent thread -- switched to the spawned variant.
+- src/core/subagent_scope.zig, src/agent_runtime.zig: `forcedModelFromEnv` and
+  `applySubagentScope` doc comments now explain that "ignores" has to mean
+  never-applied for BOTH inverted sources, and name where each skip lives.
+- docs/reference/configuration.md, docs/guides/coming-from-claude-code.md:
+  `available_models` / `enforce_available_models` rows and the settings.json
+  bullet updated for the trust requirement and the `modelOverrides` narrowing.
+- Tests added: 4 in src/core/config_parse.zig (enforced list drops an escaping
+  override; a listed target survives; a bare list leaves the map alone; an
+  untrusted clone's `availableModels` cannot choose the model) and 1 in
+  src/agent_runtime.zig (the force ignores a definition's provider, with the
+  unforced and main-session arms asserted alongside). The existing
+  `isRestrictedWorkspaceKey` test was updated for the two newly-restricted keys.
+
+#### Headless result envelope
+
+- fix(sdk): `--output-format json`'s `modelUsage.<model>` entry is now written
+  in the documented `ModelUsage` schema (`inputTokens`, `outputTokens`,
+  `cacheCreationInputTokens`, `cacheReadInputTokens`, `webSearchRequests`,
+  `costUSD`, `contextWindow`, `maxOutputTokens`) instead of being a second copy
+  of the snake_case `usage` block. The breakdown previously published no key a
+  documented consumer reads, and carried no context window at all, so it could
+  not be used for the budgeting it exists for. `$.usage` keeps the Messages
+  API's own snake_case shape, unchanged.
+- fix(sdk): the json/stream-json result envelope's `contextWindow` and
+  `maxOutputTokens` come from the run's own `model_context_window` /
+  `reserved_output_tokens` config, threaded onto `output.Result` by all four
+  result builders -- not inferred from the model name.
+- fix(sdk): the error arm of the json result line now carries its documented
+  `errors: string[]`. A script that branched on `subtype` and iterated `errors`
+  found nothing to iterate on exactly the runs that failed; the array is filled
+  from a caller-supplied list when there is one and otherwise from the run's
+  single terminal message (the existing `error` string stays). The success arm
+  still has no `errors` key.
+
+#### Per-request overhead and tool efficiency
+
+- perf: the agent loop no longer asks git for the repository root fifteen times
+  a turn. `git rev-parse --show-toplevel` is now answered once per directory and
+  memoized for the life of the process, which cuts a flat 0.43s of pure overhead
+  off every single turn (measured 0.483s -> 0.057s per turn between the last
+  response byte arriving and the next request going out, on a ReleaseFast build
+  against a zero-latency endpoint).
+- fix: Write's description no longer tells the model to create the parent
+  directory with `mkdir -p` first. Write has always created missing parent
+  directories itself, and the stale hint cost a wasted Bash call and a whole
+  turn on every write into a new directory -- and could only be refused in a
+  session where Bash is denied.
+- fix: Grep now advertises one output_mode default instead of two contradictory
+  ones. The description claimed `content` was the default while the schema and
+  the implementation both default to `files_with_matches`, and the usage hint
+  steered at Grep only as a file-locator. `output_mode: "content"` is now stated
+  for what it does: return every matching line from every matching file in a
+  single call, instead of reading each file in turn.
+- fix: Edit's description now uses the argument names its own schema advertises
+  (`old_string`, `new_string`, `replace_all`) rather than the undocumented
+  `find`/`replace`/`all=true` synonyms, and states `replace_all` as the way to
+  rename a symbol throughout a file -- one Edit per file rather than one per
+  occurrence.
+- src/core/hooks.zig: resolveProjectDir now returns repo_root.find(cwd) (falling
+  back to cwd), instead of spawning its own `git rev-parse --show-toplevel` once
+  per hook command executed; added the repo_root import and a regression test
+  "CLAUDE_PROJECT_DIR is the same root the rest of the process resolved" plus a
+  gitInitForTest helper.
+- src/core/skills.zig: resolveProjectDir now returns repo_root.find(cwd)
+  (falling back to cwd), instead of spawning its own git child per skill render;
+  added the repo_root import and a regression test "a rendered skill's
+  ${CLAUDE_PROJECT_DIR} is the memoized repo root" driving the public renderRun
+  path.
+- src/core/repo_root.zig: replaced the false "exactly one place that knows the
+  git invocation / a caller cannot accidentally reintroduce the per-turn spawn"
+  claim on spawnGitRevParse with an accurate note that records the two
+  deliberately-uncached callers (session/bundles.zig's checkpoint
+  capture/restore, cli/worktree_launch.zig's separate-checkout refusal) and why
+  each one must ask fresh; extended the module header with the two hook/skill
+  callers the hookless bench profile could not see and the CLAUDE_PROJECT_DIR
+  agreement requirement.
+- build.zig.zon: version 0.12.88 -> 0.12.89.
+
+#### Interactive parity tier
+
+##### Added
+
+- **An interactive parity tier: `bench/tui/`.** The scripted benchmark drives
+  both CLIs through `--print`, and its own "Known limitations" said so: *"No
+  interactive coverage. The TUI, the REPL, slash commands typed at a prompt and
+  interactive permission prompts are out of scope."* The new tier closes that.
+  Both CLIs run inside a real pseudo-terminal against the same
+  `bench/mockapi.py`, reusing `bench/adapters/` for the throwaway `HOME`/config
+  dir, the `env -i` discipline, the dummy credential and the loopback base URL.
+  Python 3 standard library only -- `pty`, `termios`, `select`, `struct`,
+  `fcntl`, `signal` -- plus a VT100/xterm screen model, because a TUI paints its
+  state instead of printing it and asserting on the bytes would be asserting on
+  its layout. 25 scenarios cover startup and `SIGWINCH`, multi-line input,
+  Ctrl-C/Ctrl-D/Esc, history recall, `/help` `/clear` `/model` `/cost` `/exit`
+  and an unknown command, interactive permission prompts and Shift-Tab mode
+  cycling, plan mode, `@file` mentions, `!` shell mode, bracketed paste,
+  `--continue`, a 40-column terminal, `NO_COLOR` with `TERM=dumb`, piped stdin
+  against a TTY stdout, and whether the terminal is handed back usable on exit.
+  Every assertion is on an outcome -- screen text, files on disk, requests the
+  mock received, exit status, the pty's own `termios` after the child is gone --
+  and never on layout or on either CLI's prose. Entry point `bench/tui/run.sh`;
+  `bench/tui/reference_status.json` and `bench/tui/baseline.json` are the
+  calibration and the ratchet, and `.github/workflows/ci.yml`'s
+  `parity-bench-tui` runs the zcode leg non-blocking. **The reference passes all
+  25; zcode passes 19.** See `bench/tui/README.md`.
+
+##### Found, not yet fixed
+
+- The tier's six open failures are product findings and are listed in
+  `bench/tui/README.md`: a `Write` in the *unstated* interactive default runs
+  without asking (passing `--permission-mode default` explicitly does prompt, so
+  the gap is the default); a large bracketed paste is spooled to
+  `$TMPDIR/zcode-pasted-text/` and sent as an unexpanded `@<abs path>`, so none
+  of the pasted text reaches the model; `Esc` does not interrupt a streaming
+  reply; the first `Shift-Tab` lands in plan mode rather than accept-edits;
+  `Ctrl-D` needs three presses where the reference needs two; and auto-memory
+  being on by default makes one interactive turn cost two full tool-set
+  requests. Three further divergences have no scenario because the docs do not
+  speak to them or because a benchmark must not depend on a race: a 60x20
+  minimum before zcode falls back to inline mode (the reference runs its full UI
+  at 40x20), a character typed straight after a dismissed `@` completer can be
+  dropped, and `Enter` is swallowed while that completer is open at end of line.
+- bench/tui/checks.py: Outcome.requests("any") now returns list(self.capture)
+  instead of dropping every unknown_path record, so it matches
+  bench/asserts.py:173-176; added a docstring explaining why the class must stay
+  in and that an endpoint is exempted by asserting on its path, never by
+  discarding a class.
+- bench/tui/selftest.py (new, 7 cases, executable): calibrates the assertion
+  vocabulary with no CLI, pty, model or network. Pins that requests("any")
+  returns every record, that it agrees with bench/asserts.py for all six kinds,
+  that named kinds stay exact, that request_count kind=any equals 0 rejects an
+  off-spec POST, that request_marker/request_no_marker read an unknown-path
+  body, and that every CHECKS entry is callable and documented in the README.
+- bench/tui/README.md: added selftest.py to the tier layout; added the `kind`
+  selector table to the Assertions section with the fail-open rationale for
+  `any` being total; added a "Changing a check" section requiring selftest.py
+  before and after any checks.py edit.
+
+#### Build version stamp
+
+- fix(build): `zcode version` no longer reports a stale commit hash (or a
+  phantom `.dirty`) after an incremental rebuild. Zig 0.17 caches the build's
+  configure phase, where the git hash used to be computed, so the stamp froze
+  until some unrelated input changed; it is now produced in the make phase on
+  every build. `-Dapp_version_override` is no longer needed to get a truthful
+  binary.
+- fix(build): a `.version` bump in `build.zig.zon`, or an edit to
+  `CHANGELOG.md`, now reaches the built binary immediately -- both were read
+  during the cached configure phase without being declared as inputs.
+- fix(build): a release tarball unpacked inside an unrelated git clone reports
+  its plain manifest version instead of picking up that clone's commit hash.
+
 ### Parity benchmark, round 12 (0.12.88)
 
 Round 12 of the parity loop, five lanes. An eleventh completeness pass had taken
