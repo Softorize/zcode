@@ -334,6 +334,58 @@ test "hooks-permissions-02: TaskCompleted fires exactly once on the done transit
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, after_second, "x\n"));
 }
 
+test "a TaskCompleted hook exiting 2 keeps the task open and its stderr is the tool result" {
+    // Docs, hooks#taskcompleted-decision-control: "Exit code 2: the task is
+    // not marked as completed and the stderr message is fed back to the model
+    // as feedback", and for a TaskUpdate call "Claude receives the reason as
+    // the tool result and the turn continues". Both halves are asserted,
+    // because the hook used to fire and have its verdict discarded: the task
+    // was written as completed BEFORE the hook ran, and the result the model
+    // got was the ordinary record dump.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"TaskCompleted":[{"matcher":"*","hooks":[{"type":"command","command":"echo 'the test suite has to pass first' >&2; exit 2"}]}]}}
+    );
+
+    const task = @import("../tools/task.zig");
+    const created = try task.taskCreate(alloc, cwd, "swarm-task", "test task", "");
+    defer alloc.free(created);
+    const id_start = std.mem.indexOf(u8, created, "id=").? + 3;
+    const id_end = std.mem.indexOfScalarPos(u8, created, id_start, '\n').?;
+    const id = created[id_start..id_end];
+
+    const blocked = try task.taskUpdate(alloc, cwd, id, null, null, "completed", null, null);
+    defer alloc.free(blocked);
+
+    // The hook's own feedback is what came back.
+    try testing.expect(std.mem.indexOf(u8, blocked, "the test suite has to pass first") != null);
+    // And the record says the task is still open, both in the result and on
+    // disk -- "is not marked as completed" is about the record.
+    try testing.expect(std.mem.indexOf(u8, blocked, "status=completed") == null);
+    const after = try task.taskGet(alloc, cwd, id);
+    defer alloc.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "status=completed") == null);
+
+    // The transition is still available: with the hook satisfied (here,
+    // removed) the same call closes the task.
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", "{}");
+    const closed = try task.taskUpdate(alloc, cwd, id, null, null, "completed", null, null);
+    defer alloc.free(closed);
+    try testing.expect(std.mem.indexOf(u8, closed, "status=completed") != null);
+}
+
 test "runtime: UserPromptSubmit exit-2 blocks the prompt with its reason" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});

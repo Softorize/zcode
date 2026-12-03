@@ -181,6 +181,19 @@ a non-empty `delta`, is the signal. Output and exit code are ignored.
 stderr to the model as the `TaskCreate` tool's **error** result, not as
 ordinary output - so the model can tell a refusal from a task it just opened.
 
+### A blocking `TaskCompleted` hook keeps the task open
+
+`TaskCompleted` fires on the transition into a resolved status, *before* that
+status is written. Exiting 2 (or printing `{"decision":"block","reason":...}`)
+means the task is **not** marked completed: its status is left as it was, and
+the hook's stderr - or the `reason` - comes back as the `TaskUpdate` tool's
+result. Unlike `TaskCreated`, this is an **ordinary** result and the turn
+continues; the model is told why the task is still open and can fix it and
+close the task again. Any other field the same `TaskUpdate` call edited
+(summary, output, owner) still applies - the veto is about the status only.
+
+`continue: false` is ignored on a `TaskUpdate` call.
+
 ## 2. File hooks (tool events only)
 
 Three events also have a plain-file form, which is often the quickest thing to

@@ -110,6 +110,18 @@ pub const HookContext = struct {
     // payload as `task_id`/`task_subject`; the matcher tests against the subject.
     task_id: []const u8 = "",
     task_subject: []const u8 = "",
+    /// Suppress the universal `continue: false` stop latch for THIS dispatch.
+    ///
+    /// The latch is deliberately event-agnostic (see "the universal
+    /// `continue: false` stop latch" below), and the docs name exactly one
+    /// place where the field is ignored instead: "On a `TaskUpdate` call,
+    /// Claude Code ignores `continue: false`" (hooks#taskcompleted-decision-
+    /// control). That is a property of the CALL the hook fired on, not of the
+    /// event -- the same TaskCompleted hook firing at the end of a teammate's
+    /// turn does honour `continue: false` ("the teammate goes idle with the
+    /// task still in progress") -- so the opt-out lives on the context the
+    /// firing site builds and defaults to off for everything else.
+    ignore_continue_false: bool = false,
     // hooks-permissions-10: Notification's required, separate category field
     // (distinct from `message`, the free-text body). See hook_io.LifecycleFields'
     // doc comment.
@@ -1067,7 +1079,12 @@ pub fn installStopLatch(latch: *StopLatch) StopLatchGuard {
 
 /// Record `continue: false` from a hook result, whatever event produced it,
 /// against the run the hook fired in.
-fn noteStopRequest(result: HookRunResult) void {
+///
+/// `ctx.ignore_continue_false` is the one documented opt-out, set by the
+/// firing site rather than keyed off the event: see its doc comment on
+/// `HookContext`.
+fn noteStopRequest(ctx: HookContext, result: HookRunResult) void {
+    if (ctx.ignore_continue_false) return;
     if ((result.continue_run orelse true) != false) return;
     const latch = current_stop_latch orelse return;
     latch.note(result.stop_reason orelse result.output);
@@ -1134,22 +1151,65 @@ pub fn runTaskCreatedHook(
     return .{ .blocked = true, .message = try allocator.dupe(u8, reason) };
 }
 
+/// Outcome of a `TaskCompleted` hook gate. `blocked` is true when a configured
+/// TaskCompleted hook vetoed the transition (exit 2, or a `decision:"block"`
+/// stdout); `message` is the hook's own feedback, empty when it gave none.
+///
+/// `message` is owned by the caller only when non-empty -- an empty message is
+/// the static `""`, never an allocation -- so `deinit` is safe either way and
+/// `TaskCompletedResult.none` can be a plain constant.
+pub const TaskCompletedResult = struct {
+    blocked: bool,
+    message: []const u8,
+
+    /// No configured hook, or a hook that let the transition through.
+    pub const none: TaskCompletedResult = .{ .blocked = false, .message = "" };
+
+    pub fn deinit(self: *TaskCompletedResult, allocator: std.mem.Allocator) void {
+        if (self.message.len > 0) allocator.free(self.message);
+        self.message = "";
+    }
+};
+
 /// hooks-permissions-02: fire the `TaskCompleted` lifecycle hook when a task
-/// transitions into a resolved (done/completed) status. Unlike
-/// `runTaskCreatedHook` (which can veto the just-created task, mirroring the
-/// reference's create-then-maybe-delete flow), `TaskCompleted` has no
-/// documented block-and-undo semantics of its own -- the task has already
-/// finished, there is nothing left to unwind -- so this is fire-and-forget:
-/// callers do not act on the result, matching `runSetupHook`/
-/// `runStopFailureHook` below.
-pub fn runTaskCompletedHook(allocator: std.mem.Allocator, cwd: []const u8, task_id: []const u8, task_subject: []const u8) void {
-    var result = run(allocator, .{
+/// transitions into a resolved (done/completed) status, and report whether a
+/// hook vetoed that transition.
+///
+/// This used to be fire-and-forget on the premise that "the task has already
+/// finished, there is nothing left to unwind". The docs say otherwise, and
+/// name both halves: "Exit code 2: the task is not marked as completed and the
+/// stderr message is fed back to the model as feedback", and `{"decision":
+/// "block", "reason": ...}` -> "the task stays open. Claude receives `reason`
+/// and keeps working" (hooks#taskcompleted-decision-control). So the verdict
+/// has to reach the caller, and the caller has to run this BEFORE it commits
+/// the resolved status -- "is not marked as completed" is a statement about
+/// what lands on disk, not about what the model is told afterwards.
+///
+/// The message is `result.output`, which is where both documented spellings
+/// land (a blocking hook's stderr when it wrote nothing on stdout; the JSON
+/// `reason` when it did). Deliberately NOT `stop_reason`: that carries
+/// `continue: false`'s `stopReason`, which this call ignores -- see
+/// `HookContext.ignore_continue_false`.
+pub fn runTaskCompletedHook(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    task_id: []const u8,
+    task_subject: []const u8,
+) !TaskCompletedResult {
+    var result = try run(allocator, .{
         .event = .task_completed,
         .cwd = cwd,
         .task_id = task_id,
         .task_subject = task_subject,
-    }) catch return;
-    result.deinit(allocator);
+        // The only firing site is a `TaskUpdate` call, where the docs say
+        // `continue: false` is ignored.
+        .ignore_continue_false = true,
+    });
+    defer result.deinit(allocator);
+
+    if (!result.blocked) return .none;
+    if (result.output.len == 0) return .{ .blocked = true, .message = "" };
+    return .{ .blocked = true, .message = try allocator.dupe(u8, result.output) };
 }
 
 /// Dispatch one hook event, then notify the `--include-hook-events` observer
@@ -1166,7 +1226,7 @@ pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
     });
     // The one funnel every hook event passes through, hence the one place the
     // universal `continue: false` contract can be observed for all of them.
-    noteStopRequest(result);
+    noteStopRequest(ctx, result);
     return result;
 }
 
@@ -3864,8 +3924,18 @@ test "hooks: a continue:false hook with no stopReason falls back to its stdout" 
     // Driven through the private recorder rather than a spawned hook: the
     // point under test is the reason-selection rule, not the dispatch.
     var out = [_]u8{ 'S', 'T', 'D', 'O', 'U', 'T', '-', 'W', 'H', 'Y', '\n' };
-    noteStopRequest(.{ .ran = true, .blocked = false, .output = &out, .continue_run = false });
+    const ctx: HookContext = .{ .event = .stop, .cwd = "" };
+    noteStopRequest(ctx, .{ .ran = true, .blocked = false, .output = &out, .continue_run = false });
     try testing.expectEqualStrings("STDOUT-WHY", stopRequested().?.reason);
+
+    // And the one documented opt-out: a dispatch that was told to ignore
+    // `continue: false` latches nothing, so a later run starts clean.
+    clearStopRequest();
+    noteStopRequest(
+        .{ .event = .task_completed, .cwd = "", .ignore_continue_false = true },
+        .{ .ran = true, .blocked = false, .output = &out, .continue_run = false },
+    );
+    try testing.expect(stopRequested() == null);
 }
 
 test "hooks-04: additionalContext is carried into the result" {

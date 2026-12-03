@@ -447,6 +447,11 @@ pub fn taskUpdate(
     // resolved status, not on every subsequent update of an already-done
     // task (mirrors TaskCreated firing exactly once, at creation).
     const was_resolved = isResolvedStatus(rec.status);
+    // The status to go back to if a hook vetoes the transition. Duped because
+    // `replaceOwned` frees the old string out from under us.
+    const prior_status = try allocator.dupe(u8, rec.status);
+    defer allocator.free(prior_status);
+    const prior_progress = rec.progress;
 
     if (title) |v| try helpers.replaceOwned(allocator, &rec.title, v);
     if (summary) |v| try helpers.replaceOwned(allocator, &rec.summary, v);
@@ -458,14 +463,51 @@ pub fn taskUpdate(
     if (owner) |v| try helpers.replaceOwned(allocator, &rec.owner, v);
     rec.updated_ts = clock.nowSeconds();
 
+    // The TaskCompleted gate runs on the transition and BEFORE the resolved
+    // status is written, because the documented effect of a block is that
+    // "the task is not marked as completed" -- a statement about the record,
+    // not about the sentence the model reads afterwards. Running it after
+    // `writeTaskRecord`/`appendTaskNotification` (which is what this did)
+    // persisted and announced `status=completed` first and then threw the
+    // veto away, so a hook that said "the test suite has to pass first" was
+    // fired, logged, and ignored.
+    //
+    // A block reverts the status and the `done` progress bump ONLY: the task
+    // stays open, while any other field the same call edited (summary, output,
+    // owner) is a legitimate update that the veto says nothing about.
+    var block_reason: ?[]u8 = null;
+    defer if (block_reason) |r| allocator.free(r);
+    if (!was_resolved and isResolvedStatus(rec.status)) {
+        var hook_res = hooks.runTaskCompletedHook(allocator, cwd, rec.id, rec.title) catch
+            hooks.TaskCompletedResult.none;
+        defer hook_res.deinit(allocator);
+        if (hook_res.blocked) {
+            block_reason = try allocator.dupe(u8, if (hook_res.message.len > 0)
+                hook_res.message
+            else
+                "a TaskCompleted hook blocked the transition and gave no reason");
+            try helpers.replaceOwned(allocator, &rec.status, prior_status);
+            rec.progress = prior_progress;
+        }
+    }
+
     try writeTaskRecord(allocator, task_path, &rec);
     try appendTaskNotification(allocator, cwd, rec.id, "updated", rec.status, rec.title);
 
-    if (!was_resolved and isResolvedStatus(rec.status)) {
-        hooks.runTaskCompletedHook(allocator, cwd, rec.id, rec.title);
-    }
+    const formatted = try formatTaskRecord(allocator, &rec);
+    const reason = block_reason orelse return formatted;
 
-    return formatTaskRecord(allocator, &rec);
+    // Documented shape of the answer: "Claude receives the reason as the tool
+    // result and the turn continues, regardless of `continueOnBlock`". So this
+    // is an ORDINARY result, not the tool's error (which is what the sibling
+    // TaskCreated gate returns) and not a failure that ends the run -- the
+    // model is told the task is still open and why, and carries on.
+    defer allocator.free(formatted);
+    return std.fmt.allocPrint(
+        allocator,
+        "task NOT marked completed: a TaskCompleted hook blocked the transition to \"{s}\"\nreason={s}\nThe task is still open at status={s}. Address the reason, then mark it completed again.\n{s}",
+        .{ status orelse rec.status, reason, rec.status, formatted },
+    );
 }
 
 pub fn taskStop(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) ![]u8 {
