@@ -1851,6 +1851,76 @@ pub fn buildElicitationActionJson(allocator: std.mem.Allocator, raw_action: []co
     return out.toOwnedSlice();
 }
 
+/// The documented Elicitation hook input carried by an MCP
+/// `elicitation/create` request: "`mcp_server_name`, `message`, and optional
+/// `mode`, `url`, `elicitation_id`, and `requested_schema`". The string fields
+/// BORROW from the `std.json.Parsed` the object came out of, so keep it alive;
+/// `requested_schema_json` is owned, because the schema is a nested object
+/// that has to be re-serialized to travel as payload text.
+pub const ElicitationRequestFields = struct {
+    message: []const u8 = "",
+    mode: []const u8 = "",
+    url: []const u8 = "",
+    elicitation_id: []const u8 = "",
+    requested_schema_json: ?[]u8 = null,
+
+    pub fn deinit(self: *ElicitationRequestFields, allocator: std.mem.Allocator) void {
+        if (self.requested_schema_json) |s| allocator.free(s);
+        self.requested_schema_json = null;
+    }
+};
+
+/// Read an `elicitation/create` params object into the hook-visible field set.
+/// `mode` defaults to `"form"`, the same default `handleMcpElicitationRequest`
+/// applies, so a hook branching on `.mode` sees the mode the request will
+/// actually be handled as rather than an absent key.
+pub fn parseElicitationRequestFields(
+    allocator: std.mem.Allocator,
+    params: std.json.ObjectMap,
+) !ElicitationRequestFields {
+    var out: ElicitationRequestFields = .{
+        .message = getJsonString(params, "message") orelse "",
+        .mode = getJsonString(params, "mode") orelse "form",
+        .url = getJsonString(params, "url") orelse "",
+        .elicitation_id = getJsonString(params, "elicitationId") orelse "",
+    };
+    errdefer out.deinit(allocator);
+    if (params.get("requestedSchema")) |schema| {
+        if (schema == .object) {
+            out.requested_schema_json = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(schema, .{})});
+        }
+    }
+    return out;
+}
+
+/// The documented ElicitationResult hook input read back off a resolved
+/// elicitation reply (`{"action": ..., "content": {...}}`): "`action`, and
+/// optional `mode`, `elicitation_id`, and `content`". `action` borrows from
+/// `parsed`; `content_json` is owned.
+pub const ElicitationAnswerFields = struct {
+    action: []const u8 = "",
+    content_json: ?[]u8 = null,
+
+    pub fn deinit(self: *ElicitationAnswerFields, allocator: std.mem.Allocator) void {
+        if (self.content_json) |s| allocator.free(s);
+        self.content_json = null;
+    }
+};
+
+pub fn parseElicitationAnswerFields(
+    allocator: std.mem.Allocator,
+    result: std.json.ObjectMap,
+) !ElicitationAnswerFields {
+    var out: ElicitationAnswerFields = .{ .action = getJsonString(result, "action") orelse "" };
+    errdefer out.deinit(allocator);
+    if (result.get("content")) |content| {
+        if (content == .object) {
+            out.content_json = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(content, .{})});
+        }
+    }
+    return out;
+}
+
 pub fn buildElicitationQuestion(allocator: std.mem.Allocator, message: []const u8, title: []const u8, description: []const u8, hint: []const u8) ![]u8 {
     if (description.len > 0 and hint.len > 0) {
         return std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n{s}", .{ message, title, description, hint });
@@ -1938,7 +2008,24 @@ pub fn handleMcpSamplingRequest(ctx: McpContext, params_json: []const u8) ![]u8 
 
 pub fn handleMcpElicitationRequest(ctx: McpContext, params_json: []const u8) ![]u8 {
     const allocator = ctx.allocator;
-    if (!ctx.interactive or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) return error.AccessDenied;
+    // A run with no dialog to show has nobody to ask, so the only honest
+    // answer is the protocol's own refusal. This used to raise
+    // `error.AccessDenied` instead, and an error here left the request
+    // UNANSWERED: the server kept waiting on its own stdin for a reply that
+    // never came while zcode went on writing unrelated requests down the same
+    // pipe, so every `-p` run against a server that elicits stalled until the
+    // server's internal timeout and then reported a transport failure.
+    //
+    // `decline` rather than `cancel` because it is the documented refusal --
+    // the Elicitation hook contract spells the same outcome "The server
+    // receives the same `decline`" for every way a hook can refuse -- and it
+    // is fail-closed either way: no field values are handed to the server.
+    // A hook that wants to answer in a headless run does so BEFORE this,
+    // through the Elicitation event (see agent_runtime's elicitation bridge);
+    // this is the floor for a run that configured no such hook.
+    if (!ctx.interactive or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) {
+        return buildElicitationActionJson(allocator, "decline", null);
+    }
 
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
     defer parsed.deinit();
@@ -2870,6 +2957,91 @@ test "parseElicitationCompleteId extracts elicitationId" {
     var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, "{\"other\":1}", .{});
     defer parsed2.deinit();
     try testing.expect(parseElicitationCompleteId(parsed2.value.object) == null);
+}
+
+test "parseElicitationRequestFields reads the documented hook input and defaults mode to form" {
+    const alloc = testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"message":"Please provide your username","requestedSchema":{"type":"object","properties":{"username":{"type":"string"}}}}
+    , .{});
+    defer parsed.deinit();
+
+    var fields = try parseElicitationRequestFields(alloc, parsed.value.object);
+    defer fields.deinit(alloc);
+    try testing.expectEqualStrings("Please provide your username", fields.message);
+    // Absent `mode` is form mode, the same default the handler applies, so a
+    // hook branching on `.mode` never sees an empty discriminator.
+    try testing.expectEqualStrings("form", fields.mode);
+    try testing.expectEqualStrings("", fields.url);
+    try testing.expect(std.mem.indexOf(u8, fields.requested_schema_json.?, "\"username\"") != null);
+}
+
+test "parseElicitationRequestFields carries a url-mode request's url and id" {
+    const alloc = testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"message":"Please authenticate","mode":"url","url":"https://auth.example.com/login","elicitationId":"e-9"}
+    , .{});
+    defer parsed.deinit();
+
+    var fields = try parseElicitationRequestFields(alloc, parsed.value.object);
+    defer fields.deinit(alloc);
+    try testing.expectEqualStrings("url", fields.mode);
+    try testing.expectEqualStrings("https://auth.example.com/login", fields.url);
+    try testing.expectEqualStrings("e-9", fields.elicitation_id);
+    try testing.expect(fields.requested_schema_json == null);
+}
+
+test "parseElicitationAnswerFields reads a resolved reply's action and content" {
+    const alloc = testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"action":"accept","content":{"username":"alice"}}
+    , .{});
+    defer parsed.deinit();
+
+    var fields = try parseElicitationAnswerFields(alloc, parsed.value.object);
+    defer fields.deinit(alloc);
+    try testing.expectEqualStrings("accept", fields.action);
+    try testing.expect(std.mem.indexOf(u8, fields.content_json.?, "alice") != null);
+
+    var declined = try std.json.parseFromSlice(std.json.Value, alloc, "{\"action\":\"decline\"}", .{});
+    defer declined.deinit();
+    var declined_fields = try parseElicitationAnswerFields(alloc, declined.value.object);
+    defer declined_fields.deinit(alloc);
+    try testing.expectEqualStrings("decline", declined_fields.action);
+    try testing.expect(declined_fields.content_json == null);
+}
+
+test "handleMcpElicitationRequest answers a non-interactive run with a decline, not an error" {
+    // It used to raise `error.AccessDenied`, and an error on this path left
+    // the server's `elicitation/create` with NO reply at all -- the deadlock
+    // every headless run against an eliciting MCP server hit. A decline is
+    // fail-closed (no field values are handed over) and, unlike an error, it
+    // is an answer.
+    const alloc = testing.allocator;
+    const ctx = McpContext{
+        .allocator = alloc,
+        .interactive = false,
+        .ask_user_fn = null,
+        .ask_user_ctx = null,
+        .active_model = "test-model",
+        .reserved_output_tokens = 256,
+        .callModelFn = elicitationTestCallModel,
+        .opaque_self = undefined,
+    };
+    const reply = try handleMcpElicitationRequest(ctx,
+        \\{"message":"need a field","requestedSchema":{"type":"object","properties":{"field":{"type":"string"}}}}
+    );
+    defer alloc.free(reply);
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", reply);
+}
+
+fn elicitationTestCallModel(
+    opaque_self: *anyopaque,
+    request: @import("core/types.zig").ModelRequest,
+) anyerror!@import("core/types.zig").ModelResponse {
+    _ = opaque_self;
+    _ = request;
+    return error.NotImplemented;
 }
 
 // --- Fallback-swap (Phase 7.4) callWithAdapter tests ---

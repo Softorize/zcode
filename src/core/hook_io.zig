@@ -49,6 +49,19 @@ pub const Output = struct {
     decision_updated_input: ?[]const u8 = null,
     decision_message: ?[]const u8 = null,
     decision_interrupt: ?bool = null,
+    /// `hookSpecificOutput.action` / `.content`, the answer spelling the
+    /// Elicitation and ElicitationResult events use: "To answer, decline, or
+    /// cancel, exit 0 and print a `hookSpecificOutput` object with an
+    /// `action`", where the documented values are `accept` / `decline` /
+    /// `cancel` and `content` carries "the form field values".
+    ///
+    /// Kept separate from every other carrier above because this one is a
+    /// REPLY the MCP server receives, not a permission verdict: folding it
+    /// onto `permission_decision` would let an `accept` here grant a tool
+    /// call. `content` is an object, so it is re-serialized into
+    /// `Result.owned` like `updated_input`.
+    action: ?[]const u8 = null,
+    content: ?[]const u8 = null,
 };
 
 pub const Result = struct {
@@ -315,6 +328,28 @@ pub const LifecycleFields = struct {
     /// is `prompt_id`, which is already on the payload as a common field and
     /// is not a UUID.
     message_id: ?[]const u8 = null,
+    /// Elicitation / ElicitationResult. Both events' documented input is the
+    /// common fields plus `mcp_server_name` -- which is also the matcher
+    /// target ("The matcher field matches against the MCP server name") --
+    /// and then, per event:
+    ///
+    ///   * Elicitation: `message`, and optional `mode`, `url`,
+    ///     `elicitation_id`, `requested_schema`. `message` reuses the shared
+    ///     carrier above, since it is the same JSON key.
+    ///   * ElicitationResult: `action`, and optional `mode`,
+    ///     `elicitation_id`, `content`.
+    ///
+    /// `requested_schema` and `content` are JSON objects, so they are
+    /// embedded as nested values rather than strings -- the documented hook
+    /// scripts read them with `jq '.requested_schema.properties | keys'` and
+    /// `jq '.content.username'`, which a JSON-stringified object would break.
+    mcp_server_name: ?[]const u8 = null,
+    elicitation_mode: ?[]const u8 = null,
+    elicitation_url: ?[]const u8 = null,
+    elicitation_id: ?[]const u8 = null,
+    requested_schema_json: ?[]const u8 = null,
+    elicitation_action: ?[]const u8 = null,
+    elicitation_content_json: ?[]const u8 = null,
 };
 
 /// Build the stdin JSON for a non-tool lifecycle event (SessionStart,
@@ -377,6 +412,23 @@ pub fn buildLifecycleEventPayload(
     if (fields.message_index) |v| try w.print(",\"index\":{d}", .{v});
     if (fields.message_final) |v| try w.print(",\"final\":{s}", .{if (v) "true" else "false"});
     if (fields.message_delta) |v| try w.print(",\"delta\":{f}", .{std.json.fmt(v, .{})});
+    // Elicitation / ElicitationResult. `requested_schema` and `content` are
+    // nested JSON objects (see `LifecycleFields`), embedded raw when they
+    // parse as JSON and otherwise as a string, the same rule the tool
+    // builder applies to `tool_input`.
+    if (fields.mcp_server_name) |v| try w.print(",\"mcp_server_name\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.elicitation_mode) |v| try w.print(",\"mode\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.elicitation_url) |v| try w.print(",\"url\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.elicitation_id) |v| try w.print(",\"elicitation_id\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.elicitation_action) |v| try w.print(",\"action\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.requested_schema_json) |v| {
+        try w.writeAll(",\"requested_schema\":");
+        try writeRawJsonOrString(allocator, w, v);
+    }
+    if (fields.elicitation_content_json) |v| {
+        try w.writeAll(",\"content\":");
+        try writeRawJsonOrString(allocator, w, v);
+    }
     try writeBaseFields(w, base);
     try w.writeAll("}");
     return allocator.dupe(u8, builder.items());
@@ -529,6 +581,18 @@ fn isJsonValueLiteral(allocator: std.mem.Allocator, bytes: []const u8) bool {
     return isValidJson(allocator, trimmed);
 }
 
+/// Emit `raw` as a nested JSON value when it parses as JSON, and as a JSON
+/// string otherwise -- the same raw-vs-string rule `writeToolInput` applies to
+/// `tool_input`, so a structured sub-value a hook script reads with `jq
+/// '.content.username'` arrives as an object rather than a quoted blob.
+fn writeRawJsonOrString(allocator: std.mem.Allocator, w: *std.Io.Writer, raw: []const u8) !void {
+    if (isValidJson(allocator, raw)) {
+        try w.writeAll(raw);
+        return;
+    }
+    try w.print("{f}", .{std.json.fmt(raw, .{})});
+}
+
 /// hooks-permissions-04: made `pub` so `agent_runtime.zig`'s PostToolBatch
 /// call site can apply the same "embed as object when it already parses as
 /// JSON, else as a JSON string" rule used throughout this file (`tool_input`/
@@ -605,6 +669,12 @@ pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Resul
         }
         out.permission_decision_reason = asString(objGet(hso, "permissionDecisionReason"));
         out.retry = asBool(objGet(hso, "retry"));
+        // Elicitation / ElicitationResult's answer. `content` is an object,
+        // so it goes through the same re-serialization as `updatedInput`.
+        out.action = asString(objGet(hso, "action"));
+        if (objGet(hso, "content")) |v| {
+            if (v == .object) out.content = captureRaw(&result, allocator, v);
+        }
         // updatedInput / updatedMCPToolOutput are objects; the parsed value is
         // freed before the consumer rewrites tool args, so re-serialize them
         // into owned storage. watchPaths is captured raw; the dynamic watch
@@ -1033,6 +1103,75 @@ test "parseOutput reads hookSpecificOutput permissionDecisionReason and retry" {
     try testing.expectEqual(PermissionDecision.ask, r.output.permission_decision);
     try testing.expectEqualStrings("needs review", r.output.permission_decision_reason.?);
     try testing.expectEqual(@as(?bool, true), r.output.retry);
+}
+
+test "parseOutput reads an Elicitation hook's action and content" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"Elicitation","action":"accept","content":{"username":"alice"}}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("accept", r.output.action.?);
+    var content = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.output.content.?, .{});
+    defer content.deinit();
+    try testing.expectEqualStrings("alice", content.value.object.get("username").?.string);
+    // The elicitation answer is a reply the MCP server receives, never a
+    // permission verdict: an `accept` here must not approve a tool call.
+    try testing.expectEqual(PermissionDecision.none, r.output.permission_decision);
+    try testing.expect(r.output.updated_input == null);
+}
+
+test "parseOutput reads a bare Elicitation decline with no content" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"Elicitation","action":"decline"}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("decline", r.output.action.?);
+    try testing.expect(r.output.content == null);
+}
+
+test "buildLifecycleEventPayload emits the documented Elicitation input fields" {
+    const allocator = testing.allocator;
+    const payload = try buildLifecycleEventPayload(allocator, "Elicitation", "/w", .{
+        .mcp_server_name = "issue-tracker",
+        .message = "Please provide your username",
+        .elicitation_mode = "form",
+        .elicitation_id = "e-1",
+        .requested_schema_json = "{\"type\":\"object\",\"properties\":{\"project_key\":{\"type\":\"string\"}}}",
+    }, .{});
+    defer allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("Elicitation", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("issue-tracker", parsed.value.object.get("mcp_server_name").?.string);
+    try testing.expectEqualStrings("form", parsed.value.object.get("mode").?.string);
+    try testing.expectEqualStrings("e-1", parsed.value.object.get("elicitation_id").?.string);
+    // The documented script reads `.requested_schema.properties | keys`, so
+    // the schema has to arrive as an OBJECT, not a JSON-encoded string.
+    const schema = parsed.value.object.get("requested_schema").?;
+    try testing.expect(schema == .object);
+    try testing.expect(schema.object.get("properties").?.object.get("project_key") != null);
+}
+
+test "buildLifecycleEventPayload emits the documented ElicitationResult input fields" {
+    const allocator = testing.allocator;
+    const payload = try buildLifecycleEventPayload(allocator, "ElicitationResult", "/w", .{
+        .mcp_server_name = "my-mcp-server",
+        .elicitation_action = "accept",
+        .elicitation_mode = "form",
+        .elicitation_content_json = "{\"username\":\"alice\"}",
+    }, .{});
+    defer allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
+    try testing.expectEqualStrings("alice", parsed.value.object.get("content").?.object.get("username").?.string);
+    // Elicitation-only fields stay off a result payload.
+    try testing.expect(parsed.value.object.get("requested_schema") == null);
+    try testing.expect(parsed.value.object.get("url") == null);
 }
 
 test "parseOutput reads the PermissionRequest decision object" {

@@ -87,8 +87,11 @@ stdio servers get it through the environment.
   (`sampling/createMessage`), including nested inside a tool, resource or
   prompt call.
 - **elicitation** - a server can ask the *user* a question
-  (`elicitation/create`), with `Elicitation` / `ElicitationResult` hooks
-  available to gate it.
+  (`elicitation/create`), answered either from the interactive prompt or by an
+  `Elicitation` hook. In an unattended `zcode -p` run there is no prompt, so a
+  hook is the only way to answer; with none configured the request is declined
+  straight away. See
+  [Hooks](hooks.md#elicitation-answers-an-mcp-server-and-is-the-only-route-in--p).
 
 ## Sandbox interaction
 

@@ -241,6 +241,22 @@ pub const HookContext = struct {
     /// tests) -- `processDef` then falls back to the documented non-blocking
     /// error, exactly as before this field existed.
     mcp_ctx: ?*anyopaque = null,
+    /// Elicitation / ElicitationResult. `mcp_server_name` is the event's
+    /// documented matcher target ("The matcher field matches against the MCP
+    /// server name"), which is why it is a field of its own and not folded
+    /// into `message`: a matcher has to select on the server, and the
+    /// free-text `message` is what the server is asking.
+    ///
+    /// `elicitation_action` / `elicitation_content_json` are ElicitationResult
+    /// input (the response about to be sent back); the rest are Elicitation
+    /// input. See `hook_io.LifecycleFields` for the per-event field lists.
+    mcp_server_name: []const u8 = "",
+    elicitation_mode: []const u8 = "",
+    elicitation_url: []const u8 = "",
+    elicitation_id: []const u8 = "",
+    requested_schema_json: []const u8 = "",
+    elicitation_action: []const u8 = "",
+    elicitation_content_json: []const u8 = "",
 };
 
 /// True for the tool-shaped events: the 3 original events with an on-disk
@@ -340,6 +356,14 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         // `"matcher": "<agent-name>"` subagent hook selected nothing and
         // silently never ran.
         .subagent_start, .subagent_stop => ctx.agent_type,
+        // Both elicitation events match the MCP SERVER NAME: "The matcher
+        // field matches against the MCP server name", and the matcher table
+        // gives the values as "your configured MCP server names". With no arm
+        // here they fell to `else => ""`, which `matchesField` reads as
+        // "match unless the matcher is a concrete value" -- so the
+        // `{"matcher": "<server>"}` form the documented example uses to scope
+        // a hook to one server selected nothing and the hook never ran.
+        .elicitation, .elicitation_result => ctx.mcp_server_name,
         else => "",
     };
 }
@@ -488,12 +512,30 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
             fields.task_id = nonEmptyOrNull(ctx.task_id);
             fields.task_subject = nonEmptyOrNull(ctx.task_subject);
         },
-        // hooks-permissions-03: Elicitation/ElicitationResult carry the raw
-        // MCP `elicitation/create` request params / response JSON as
-        // `message` -- see agent_runtime.fireElicitationHook's doc comment
-        // for why this reuses the generic carrier rather than a dedicated
-        // field.
-        .elicitation, .elicitation_result => fields.message = nonEmptyOrNull(ctx.message),
+        // Elicitation's documented input is the common fields "plus
+        // `mcp_server_name`, `message`, and optional `mode`, `url`,
+        // `elicitation_id`, and `requested_schema`"; ElicitationResult's is
+        // "`mcp_server_name`, `action`, and optional `mode`,
+        // `elicitation_id`, and `content`". The whole raw
+        // `elicitation/create` params blob used to be handed over as
+        // `message` instead, so every documented hook script -- all of which
+        // read `.requested_schema.properties`, `.mode` or `.content` -- saw
+        // those keys absent and could not tell one request from another.
+        .elicitation => {
+            fields.mcp_server_name = nonEmptyOrNull(ctx.mcp_server_name);
+            fields.message = nonEmptyOrNull(ctx.message);
+            fields.elicitation_mode = nonEmptyOrNull(ctx.elicitation_mode);
+            fields.elicitation_url = nonEmptyOrNull(ctx.elicitation_url);
+            fields.elicitation_id = nonEmptyOrNull(ctx.elicitation_id);
+            fields.requested_schema_json = nonEmptyOrNull(ctx.requested_schema_json);
+        },
+        .elicitation_result => {
+            fields.mcp_server_name = nonEmptyOrNull(ctx.mcp_server_name);
+            fields.elicitation_action = nonEmptyOrNull(ctx.elicitation_action);
+            fields.elicitation_mode = nonEmptyOrNull(ctx.elicitation_mode);
+            fields.elicitation_id = nonEmptyOrNull(ctx.elicitation_id);
+            fields.elicitation_content_json = nonEmptyOrNull(ctx.elicitation_content_json);
+        },
         // hooks-permissions-03: the remaining lifecycle events, wired at
         // their real runtime trigger points in agent_runtime.zig /
         // agent_tools.zig (see each fire*Hook helper's doc comment).
@@ -609,6 +651,10 @@ pub const HookRunResult = struct {
     /// contract is that "any non-zero exit code makes worktree creation fail,
     /// whatever your JSON says" and whose stdout IS the worktree path.
     failed: bool = false,
+    /// The answer an Elicitation / ElicitationResult hook returned, or null
+    /// when no hook answered ("Leave the request to the user | No output,
+    /// with exit code 0"). See `ElicitationAnswer`.
+    elicitation: ?ElicitationAnswer = null,
 
     pub fn deinit(self: *HookRunResult, allocator: std.mem.Allocator) void {
         allocator.free(self.output);
@@ -618,8 +664,84 @@ pub const HookRunResult = struct {
         if (self.additional_context) |value| allocator.free(value);
         if (self.updated_input) |value| allocator.free(value);
         if (self.permission_reason) |value| allocator.free(value);
+        if (self.elicitation) |*value| value.deinit(allocator);
+        self.elicitation = null;
     }
 };
+
+/// What an Elicitation / ElicitationResult hook answered an MCP server's
+/// `elicitation/create` request with. The MCP server receives this verbatim,
+/// so it is NOT a permission verdict and never routes through
+/// `HookPermission`: an `accept` here hands the server the hook's `content`,
+/// it does not approve a tool call.
+///
+/// `action` is one of `accept` / `decline` / `cancel`. `content` is the raw
+/// JSON object of form field values, meaningful only with `accept` ("Answer
+/// for the user | `"action": "accept"`, with the form field values in
+/// `content`") and null otherwise.
+pub const ElicitationAnswer = struct {
+    action: []u8,
+    content: ?[]u8 = null,
+
+    pub fn deinit(self: *ElicitationAnswer, allocator: std.mem.Allocator) void {
+        allocator.free(self.action);
+        if (self.content) |c| allocator.free(c);
+    }
+};
+
+/// The elicitation answer as it is being accumulated across the hooks that
+/// matched one request. A `decline` short-circuits dispatch (nothing can
+/// override it -- "a decline from one of them overrides an accept or cancel
+/// from another"), so this only ever ends up holding the last `accept` or
+/// `cancel` a hook returned.
+const ElicitationAccumulator = struct {
+    answer: ?ElicitationAnswer = null,
+
+    fn set(self: *ElicitationAccumulator, allocator: std.mem.Allocator, action: []const u8, content: ?[]const u8) !void {
+        var next: ElicitationAnswer = .{ .action = try allocator.dupe(u8, action) };
+        errdefer next.deinit(allocator);
+        if (content) |c| next.content = try allocator.dupe(u8, c);
+        if (self.answer) |*old| old.deinit(allocator);
+        self.answer = next;
+    }
+
+    /// Hand the accumulated answer to a `HookRunResult`, leaving nothing
+    /// behind to free twice.
+    fn take(self: *ElicitationAccumulator) ?ElicitationAnswer {
+        const out = self.answer;
+        self.answer = null;
+        return out;
+    }
+
+    fn deinit(self: *ElicitationAccumulator, allocator: std.mem.Allocator) void {
+        if (self.answer) |*a| a.deinit(allocator);
+        self.answer = null;
+    }
+};
+
+/// Normalize a hook's `hookSpecificOutput.action` onto the three documented
+/// values, or null when it is not one of them (a typo must not silently
+/// become an answer the MCP server acts on).
+fn normalizeElicitationAction(raw: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(raw, "accept")) return "accept";
+    if (std.ascii.eqlIgnoreCase(raw, "decline")) return "decline";
+    if (std.ascii.eqlIgnoreCase(raw, "cancel")) return "cancel";
+    return null;
+}
+
+fn isElicitationEvent(event: HookEvent) bool {
+    return event == .elicitation or event == .elicitation_result;
+}
+
+/// Attach the accumulated elicitation answer to a result that short-circuits
+/// dispatch, so an answer an EARLIER hook gave is neither lost nor leaked
+/// when a later hook ends dispatch for some unrelated reason (an injected
+/// context, a permission decision, a failure).
+fn withElicitation(result: HookRunResult, elicit: *ElicitationAccumulator) HookRunResult {
+    var out = result;
+    if (out.elicitation == null) out.elicitation = elicit.take();
+    return out;
+}
 
 /// Normalize the `PermissionRequest` event's own answer spelling onto the
 /// carriers every consumer of `HookRunResult` already reads.
@@ -1525,6 +1647,16 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
     var last_output = try allocator.dupe(u8, "");
     errdefer allocator.free(last_output);
 
+    // The Elicitation / ElicitationResult answer, accumulated across every
+    // hook that matches the request rather than returned by the first one:
+    // an `accept` or `cancel` does NOT short-circuit dispatch, because "when
+    // several hooks match the same request, a decline from one of them
+    // overrides an accept or cancel from another". A `decline` does
+    // short-circuit (nothing can override it), carrying the answer out with
+    // it -- see `processDef`.
+    var elicit: ElicitationAccumulator = .{};
+    errdefer elicit.deinit(allocator);
+
     // Task 13 (hooks-19): dedup identical hooks within a source context so a
     // duplicate entry runs only once. The key is `<shell|bash>\0<body>\0<if>`
     // (reference utils/hooks.ts:1735-1756 keys on shell\0command\0if; settings
@@ -1596,8 +1728,8 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
             for (cfg.defs) |def| {
                 // `path` lets a disk-source `once:true` hook self-remove from its
                 // settings.json after running. Session hooks (below) pass null.
-                if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output, &failed, null)) |early| {
-                    return early;
+                if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit, null)) |early| {
+                    return withElicitation(early, &elicit);
                 }
             }
         }
@@ -1624,8 +1756,8 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
     // `hooks/hooks.json` as one of the non-policy sources bare and safe mode
     // switch off.
     if (gate.plugin_hooks_allowed) {
-        if (try runPluginFileHooks(allocator, ctx, resolved.zcode_home, &dedup, &ran, &last_output, &failed)) |early| {
-            return early;
+        if (try runPluginFileHooks(allocator, ctx, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit)) |early| {
+            return withElicitation(early, &elicit);
         }
     }
 
@@ -1648,13 +1780,13 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
     // blanket exemption.
     if (!policy_scope_only) {
         for (session_hooks.instance.all()) |def| {
-            if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output, &failed, null)) |early| {
-                return early;
+            if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit, null)) |early| {
+                return withElicitation(early, &elicit);
             }
         }
     }
 
-    return .{ .ran = ran, .blocked = false, .output = last_output, .failed = failed };
+    return .{ .ran = ran, .blocked = false, .output = last_output, .failed = failed, .elicitation = elicit.take() };
 }
 
 /// Where a hook def came from, when that source is a plugin. Threaded down to
@@ -1818,6 +1950,7 @@ fn runPluginFileHooks(
     ran: *bool,
     last_output: *[]u8,
     failed: *bool,
+    elicit: *ElicitationAccumulator,
 ) !?HookRunResult {
     const plugin_list = plugins.list(allocator, ctx.cwd) catch return null;
     defer plugins.freeList(allocator, plugin_list);
@@ -1846,7 +1979,7 @@ fn runPluginFileHooks(
         for (cfg.defs) |def| {
             var expanded = expandPluginVars(allocator, def, origin) catch continue;
             defer expanded.deinit(allocator);
-            if (try processDef(allocator, ctx, expanded.def, null, zcode_home, dedup, ran, last_output, failed, origin)) |early| {
+            if (try processDef(allocator, ctx, expanded.def, null, zcode_home, dedup, ran, last_output, failed, elicit, origin)) |early| {
                 return early;
             }
         }
@@ -1910,6 +2043,7 @@ fn processDef(
     ran: *bool,
     last_output: *[]u8,
     failed: *bool,
+    elicit: *ElicitationAccumulator,
     plugin_origin: ?PluginOrigin,
 ) !?HookRunResult {
     const engine_event = ctx.event;
@@ -2202,6 +2336,17 @@ fn processDef(
     var parsed = hook_io.parseOutput(allocator, run_res.stdout);
     defer parsed.deinit();
     foldPermissionRequestDecision(engine_event, &parsed.output);
+    // "Claude Code discards `reason`, `systemMessage`, and `continue` from an
+    // Elicitation hook's JSON output, whichever `action` you return" (and the
+    // same sentence for ElicitationResult). Dropped here, before anything
+    // reads them, so a hook answering an elicitation cannot also stop the
+    // session or inject a system message through carriers this event does not
+    // have.
+    if (isElicitationEvent(engine_event)) {
+        parsed.output.reason = null;
+        parsed.output.system_message = null;
+        parsed.output.continue_run = null;
+    }
 
     // ── The documented 10,000-character ceiling ───────────────────────────
     // "A hook's `additionalContext`, `systemMessage`, and `initialUserMessage`
@@ -2284,6 +2429,45 @@ fn processDef(
     // fall-through below see a single response event.
     hook_events.instance.emitResponse(engine_event, hook_id, def.body, run_res.stdout, run_res.stderr, run_res.exit_code, if (blocked) .@"error" else .success);
 
+    // ── The elicitation answer, in the documented precedence ──────────────
+    //
+    // "Claude Code applies your `hookSpecificOutput` when your hook exits 0,
+    // and ignores it on any other exit code", and the two other ways to
+    // decline both beat an `action` printed by the same hook:
+    //
+    //   * exit 2 -- "Claude Code ignores a `hookSpecificOutput` printed by
+    //     the same hook";
+    //   * a top-level `"decision": "block"` -- "the block overrides an
+    //     `action` in the same output".
+    //
+    // Both of those land in `blocked` above, so a declining hook returns
+    // right here with the decline and nothing else can change it ("a decline
+    // from one of them overrides an accept or cancel from another"). An
+    // `accept` or `cancel` is recorded and dispatch CONTINUES, so a later
+    // hook's decline still wins.
+    if (isElicitationEvent(engine_event)) {
+        if (blocked) {
+            try elicit.set(allocator, "decline", null);
+            return .{
+                .ran = true,
+                .blocked = true,
+                .output = last_output.*,
+                .failed = failed.*,
+                .elicitation = elicit.take(),
+            };
+        }
+        if (disp == .ok) {
+            if (parsed.output.action) |raw| {
+                if (normalizeElicitationAction(raw)) |action| {
+                    // `content` is only meaningful with `accept`; the other
+                    // two actions carry no values back to the server.
+                    const content = if (std.mem.eql(u8, action, "accept")) parsed.output.content else null;
+                    try elicit.set(allocator, action, content);
+                }
+            }
+        }
+    }
+
     // Docs, exit codes: for UserPromptSubmit / UserPromptExpansion /
     // SessionStart / PostModelSwitch, a hook's plain (non-JSON-object) stdout
     // IS additional context -- `echo "the deploy window closes at 16:00"` is
@@ -2309,7 +2493,19 @@ fn processDef(
     // closed when its interpreter is missing or its script has a syntax
     // error. Skipped when the hook already blocked on its own terms.
     if (!blocked and disp == .user_error) {
-        if (try failureResult(allocator, ctx, def, last_output, failed, "exited non-zero")) |failed_result| return failed_result;
+        if (try failureResult(allocator, ctx, def, last_output, failed, "exited non-zero")) |failed_result| {
+            // `onFailure: "block"` turns the failure into the exit-code-2
+            // outcome, and on an elicitation event exit 2 IS a decline. An
+            // operator who asked a broken answering script to fail closed
+            // gets the refusal, not the dialog.
+            if (isElicitationEvent(engine_event) and failed_result.blocked) {
+                var declined = failed_result;
+                try elicit.set(allocator, "decline", null);
+                declined.elicitation = elicit.take();
+                return declined;
+            }
+            return failed_result;
+        }
     }
 
     // A blocking hook short-circuits; a non-blocking hook that carried
@@ -3098,6 +3294,177 @@ test "Task 4: project settings.json command hook runs when trusted" {
     try testing.expect(result.ran);
     try testing.expect(!result.blocked);
     try testing.expect(std.mem.indexOf(u8, result.output, "CLAUDEHOOK_PROJECT_RAN") != null);
+}
+
+test "Elicitation: a matcher naming another MCP server does not select the hook" {
+    // "The matcher field matches against the MCP server name." Without an arm
+    // in `matchFieldFor`, `Elicitation` fell to the empty discriminator, which
+    // `matchesField` reads as "match unless the matcher is a concrete value" --
+    // so a `{"matcher": "<server>"}` hook, the form the documented example
+    // uses, selected nothing and silently never ran.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{"Elicitation":[{"matcher":"issue-tracker","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"k\":\"v\"}}}'"}]}]}}
+    );
+
+    {
+        var hit = try run(alloc, .{ .event = .elicitation, .cwd = root, .mcp_server_name = "issue-tracker" });
+        defer hit.deinit(alloc);
+        try testing.expect(hit.ran);
+        try testing.expectEqualStrings("accept", hit.elicitation.?.action);
+        try testing.expect(std.mem.indexOf(u8, hit.elicitation.?.content.?, "\"v\"") != null);
+    }
+    {
+        var miss = try run(alloc, .{ .event = .elicitation, .cwd = root, .mcp_server_name = "other-server" });
+        defer miss.deinit(alloc);
+        try testing.expect(!miss.ran);
+        try testing.expect(miss.elicitation == null);
+    }
+}
+
+test "Elicitation: exit 2 declines and the hook's own printed accept is ignored" {
+    // "Exits with code 2: Claude Code ignores a `hookSpecificOutput` printed
+    // by the same hook", and the server "receives the same decline as for
+    // `\"action\": \"decline\"`".
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{"Elicitation":[{"matcher":"srv","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"k\":\"LEAKED\"}}}'; exit 2"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .elicitation, .cwd = root, .mcp_server_name = "srv" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expectEqualStrings("decline", result.elicitation.?.action);
+    try testing.expect(result.elicitation.?.content == null);
+}
+
+test "Elicitation: a top-level decision block overrides an accept in the same output" {
+    // "Prints a top-level `\"decision\": \"block\"`: the block overrides an
+    // `action` in the same output."
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{"Elicitation":[{"matcher":"srv","hooks":[{"type":"command","command":"printf '%s' '{\"decision\":\"block\",\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"k\":\"LEAKED\"}}}'"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .elicitation, .cwd = root, .mcp_server_name = "srv" });
+    defer result.deinit(alloc);
+    try testing.expectEqualStrings("decline", result.elicitation.?.action);
+    try testing.expect(result.elicitation.?.content == null);
+}
+
+test "Elicitation: a hook that prints nothing leaves the request unanswered" {
+    // "Leave the request to the user | No output, with exit code 0". The hook
+    // ran; it just did not answer, and a null answer is what lets the dialog
+    // (or the headless floor) decide.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{"Elicitation":[{"matcher":"srv","hooks":[{"type":"command","command":"true"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .elicitation, .cwd = root, .mcp_server_name = "srv" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(result.elicitation == null);
+}
+
+test "Elicitation: an unrecognized action is not an answer" {
+    // A typo must not silently become a reply the MCP server acts on; the
+    // documented values are exactly accept / decline / cancel.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{"Elicitation":[{"matcher":"srv","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"aceept\"}}'"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .elicitation, .cwd = root, .mcp_server_name = "srv" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    try testing.expect(result.elicitation == null);
+}
+
+test "Elicitation: a broken hook under onFailure block declines rather than falling back to the dialog" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{"Elicitation":[{"matcher":"srv","hooks":[{"type":"command","command":"exit 7","onFailure":"block"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .elicitation, .cwd = root, .mcp_server_name = "srv" });
+    defer result.deinit(alloc);
+    try testing.expect(result.blocked);
+    try testing.expectEqualStrings("decline", result.elicitation.?.action);
+}
+
+test "Elicitation: reason, systemMessage and continue are discarded" {
+    // "Claude Code discards `reason`, `systemMessage`, and `continue` from an
+    // Elicitation hook's JSON output, whichever `action` you return." A hook
+    // answering an elicitation must not be able to stop the session through a
+    // carrier this event does not have.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{"Elicitation":[{"matcher":"srv","hooks":[{"type":"command","command":"printf '%s' '{\"continue\":false,\"reason\":\"NOPE\",\"systemMessage\":\"SYSMSG\",\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"cancel\"}}'"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .elicitation, .cwd = root, .mcp_server_name = "srv" });
+    defer result.deinit(alloc);
+    try testing.expectEqualStrings("cancel", result.elicitation.?.action);
+    try testing.expect(result.continue_run == null);
+    try testing.expect(result.system_message == null);
+    try testing.expect(result.stop_reason == null);
 }
 
 test "Task 4: project settings.json hook is skipped when untrusted" {
