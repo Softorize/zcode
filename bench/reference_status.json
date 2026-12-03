@@ -82,6 +82,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "allowed-tools-kebab-alias-permits-bash": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "always-thinking-enabled-false-omits-the-thinking-parameter": {
       "category": "settings-config",
       "status": "pass"
@@ -442,6 +446,10 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "disable-experimental-betas-env-loads-mcp-tools-upfront": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "disable-git-instructions-env-removes-the-git-status-snapshot": {
       "category": "settings-config",
       "status": "pass"
@@ -459,6 +467,14 @@
       "status": "pass"
     },
     "disable-prompt-caching-env-removes-every-breakpoint": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-prompt-caching-sonnet-env-removes-every-breakpoint": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-sideload-flags-is-ignored-in-user-settings": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -487,6 +503,10 @@
       "status": "pass"
     },
     "disallowed-tools-beats-allowed-tools": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "disallowed-tools-kebab-alias-removes-the-tool": {
       "category": "permissions",
       "status": "pass"
     },
@@ -534,6 +554,18 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "elicitation-hook-answers-a-form-request": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "elicitation-hook-exit-2-declines-the-request": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "elicitationresult-hook-stays-quiet-when-an-elicitation-hook-answered": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "enable-all-project-mcp-servers-approves-the-project-config": {
       "category": "mcp",
       "status": "pass"
@@ -552,6 +584,10 @@
     },
     "env-block-adds-custom-request-header": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "exclude-dynamic-system-prompt-sections-moves-per-user-context": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "extra-body-env-merges-into-the-request-body": {
@@ -830,6 +866,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "max-mcp-output-tokens-env-persists-a-smaller-result": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "max-output-tokens-env-sets-the-request-max-tokens": {
       "category": "settings-config",
       "status": "pass"
@@ -882,11 +922,19 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-elicitation-capability-declares-form-and-url": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-env-expansion-default-and-unset-forms": {
       "category": "mcp",
       "status": "pass"
     },
     "mcp-env-expansion-in-config": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-error-result-keeps-head-and-tail": {
       "category": "mcp",
       "status": "pass"
     },
@@ -914,11 +962,23 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-per-tool-always-load-false-stays-deferred": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-per-tool-always-load-true-loads-upfront": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-project-config-loads": {
       "category": "mcp",
       "status": "pass"
     },
     "mcp-prompt-slash-command": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-reserved-server-name-is-skipped": {
       "category": "mcp",
       "status": "pass"
     },
@@ -930,7 +990,15 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-root-level-anyof-schema-tool-stays-callable": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-sdk-type-server-is-skipped": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-server-errors-names-the-skipped-entry-and-its-category": {
       "category": "mcp",
       "status": "pass"
     },
@@ -958,6 +1026,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-tool-name-over-128-characters-is-left-out": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-tool-roundtrip": {
       "category": "mcp",
       "status": "pass"
@@ -967,6 +1039,10 @@
       "status": "pass"
     },
     "mcp-tool-timeout-no-hang": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-tool-with-an-over-long-property-name-is-excluded": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1024,6 +1100,10 @@
     },
     "notebook-replace-clears-outputs": {
       "category": "file-tools",
+      "status": "pass"
+    },
+    "oauth-token-is-ignored-from-a-project-settings-env-block": {
+      "category": "settings-config",
       "status": "pass"
     },
     "opus-alias-resolves-to-pinned-model-env": {
@@ -1107,6 +1187,10 @@
       "status": "pass"
     },
     "plugin-dirs-env-loads-the-plugin": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-errors-entry-names-the-resolved-plugin-dir-path": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -1286,6 +1370,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "required-maximum-version-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "required-minimum-version-is-ignored-in-user-settings": {
       "category": "settings-config",
       "status": "pass"
@@ -1383,6 +1471,10 @@
       "status": "pass"
     },
     "sandbox-credentials-envvars-deny-removes-the-variable": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-credentials-files-deny-blocks-a-sandboxed-read": {
       "category": "sandbox",
       "status": "pass"
     },
@@ -1636,6 +1728,10 @@
     },
     "taskcreated-hook-exit2-blocks-the-task": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "telemetry-exporter-is-ignored-from-a-project-settings-env-block": {
+      "category": "settings-config",
       "status": "pass"
     },
     "text-mode-prints-plain-text": {

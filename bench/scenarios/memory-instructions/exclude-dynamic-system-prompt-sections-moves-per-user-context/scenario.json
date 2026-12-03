@@ -1,0 +1,47 @@
+{
+  "id": "exclude-dynamic-system-prompt-sections-moves-per-user-context",
+  "category": "memory-instructions",
+  "title": "--exclude-dynamic-system-prompt-sections keeps per-user context out of the system prompt",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "CLI reference: '--exclude-dynamic-system-prompt-sections | Move per-user context, such as the auto memory location, out of the system prompt and into the first user message. Improves prompt-cache reuse across different users and machines running the same task ... Use with -p for scripted, multi-user workloads.' The per-user context the flag names is a path under the running user's home, so the assertion is that the throwaway home's own path -- a string the harness planted by choosing where HOME points -- arrives in the messages and not in the system block. That is the whole point of the flag: a system prefix identical across users is a system prefix the cache can share.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--exclude-dynamic-system-prompt-sections"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "{HOME}",
+      "where": "system",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

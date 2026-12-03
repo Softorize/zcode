@@ -1,0 +1,59 @@
+{
+  "id": "disallowed-tools-kebab-alias-removes-the-tool",
+  "category": "permissions",
+  "title": "The --disallowed-tools spelling removes a tool like --disallowedTools",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "CLI reference lists the flag as '--disallowedTools, --disallowed-tools', and 'A bare tool name removes the matching tools from Claude's context'. disallowed-tools-bare-name-removes-tool pins the camelCase spelling; this pins the alias, which is the one an operator copying the kebab-case convention writes. A CLI that ignores the alias leaves the tool advertised, which is the fail-open direction.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--disallowed-tools",
+      "Write"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Write"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

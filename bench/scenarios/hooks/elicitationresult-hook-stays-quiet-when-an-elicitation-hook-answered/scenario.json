@@ -1,0 +1,137 @@
+{
+  "id": "elicitationresult-hook-stays-quiet-when-an-elicitation-hook-answered",
+  "category": "hooks",
+  "title": "An ElicitationResult hook does not run when an Elicitation hook answered the request",
+  "doc_url": "https://code.claude.com/docs/en/hooks#elicitationresult",
+  "notes": "Hooks reference, ElicitationResult: 'Runs after a user responds to an MCP elicitation', and 'When an Elicitation hook answers a request, Claude Code sends that answer to the server without running ElicitationResult hooks.' The two events are easy to run as a pair, and a CLI that fired both would give an auditing or rewriting hook a second, unexpected chance to change an answer no person ever gave. Both hooks are registered here: the Elicitation one answers -- which the tool result proves, so the assertion is not vacuous -- and the ElicitationResult one must leave no file behind.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__bench__ask"
+        ]
+      },
+      "hooks": {
+        "Elicitation": [
+          {
+            "matcher": "bench",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/elicit-hook.sh"
+              }
+            ]
+          }
+        ],
+        "ElicitationResult": [
+          {
+            "matcher": "bench",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/result-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../../mcp/.fixtures/mcp_server.py"
+      },
+      "elicit-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/elicit.json\"\nprintf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"BENCH-ELICIT-PAIR-7D94\"}}}'\nexit 0\n"
+      },
+      "result-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/elicit-result.json\"\nexit 0\n"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_EXTRA_TOOLS": "ask"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Call the ask tool once, then stop.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__ask"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_elicitpair_1",
+            "name": "mcp__bench__ask",
+            "input": {}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Answered.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "elicit.json",
+      "contains": "Elicitation"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_elicitpair_1",
+      "content_contains": "BENCH-ELICIT-PAIR-7D94"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "elicit-result.json"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}
