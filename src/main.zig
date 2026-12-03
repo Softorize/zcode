@@ -3170,6 +3170,9 @@ fn dispatch(
             // Blocked by enterprise allow/deny MCP policy (mcp-05): the stderr
             // diagnostic is emitted inside cmdMcpAdd; exit 1.
             error.McpServerBlockedByPolicy => std.process.exit(1),
+            // A name reserved for a built-in server: the stderr diagnostic is
+            // emitted inside cmdMcpAdd; exit 1.
+            error.McpReservedServerName => std.process.exit(1),
             else => return err,
         },
         .mcp_remove => session_mgmt.cmdMcpRemove(mcp, opts.subject, stdout) catch |err| switch (err) {

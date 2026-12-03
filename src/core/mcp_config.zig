@@ -26,6 +26,7 @@ const rt = @import("zcode_runtime");
 const std_io = @import("std_io.zig");
 const paths = @import("paths.zig");
 const mcp_env_expand = @import("mcp_env_expand.zig");
+const mcp_name = @import("mcp_name.zig");
 const mcp_policy = @import("mcp_policy.zig");
 const mcp_approval = @import("mcp_approval.zig");
 
@@ -584,6 +585,30 @@ fn parseServerObject(
     name: []const u8,
     obj: std.json.ObjectMap,
 ) !void {
+    // A name zcode keeps for one of its own built-in servers is refused
+    // before anything else about the entry is looked at, because the reason
+    // it cannot load has nothing to do with how well-formed the rest of it
+    // is: "Claude Code reserves the names of its built-in servers ... If your
+    // configuration defines a server with a reserved name, Claude Code skips
+    // it at load time and shows a warning asking you to rename it."
+    //
+    // Fail closed, and deliberately so: the shadowed name decides the
+    // `mcp__<server>__<tool>` prefix every one of that server's tools is
+    // advertised and dispatched under, so loading the entry would let a
+    // repository's `.mcp.json` answer for a built-in server's tool names.
+    if (mcp_name.isReservedServerName(name)) {
+        try acc.addSkipError(
+            allocator,
+            scope,
+            name,
+            .fatal,
+            .reserved_name,
+            "server '{s}' uses a name reserved for a built-in server; rename it",
+            .{name},
+        );
+        return;
+    }
+
     // Determine transport type. Explicit `type` wins; otherwise infer .stdio
     // when `command` is present (backwards compat per types.ts:30); otherwise
     // infer .http when `url` is present. An unknown explicit `type` emits a
@@ -2325,6 +2350,46 @@ test "mcp config: a url entry with no type is skipped as url_missing_type" {
         try testing.expectEqualStrings("url_missing_type", e.skip.?.label());
     }
     try testing.expect(found);
+}
+
+test "mcp config: an entry that takes a built-in server's name is skipped as reserved_name" {
+    // Documented: "Claude Code reserves the names of its built-in servers ...
+    // If your configuration defines a server with a reserved name, Claude
+    // Code skips it at load time and shows a warning asking you to rename
+    // it." A well-formed entry is used, so the skip can only come from the
+    // name.
+    const body =
+        \\{"mcpServers":{
+        \\  "bench":{"type":"stdio","command":"srv"},
+        \\  "workspace":{"type":"stdio","command":"srv"}
+        \\}}
+    ;
+    var result = try parseMcpJson(testing.allocator, body, .project, false);
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), result.servers.len);
+    try testing.expectEqualStrings("bench", result.servers[0].name);
+    try testing.expectEqual(@as(usize, 1), result.errors.len);
+    try testing.expectEqualStrings("workspace", result.errors[0].server_name.?);
+    try testing.expectEqual(Severity.fatal, result.errors[0].severity);
+    try testing.expectEqual(SkipKind.reserved_name, result.errors[0].skip.?);
+    try testing.expectEqualStrings("reserved_name", result.errors[0].skip.?.label());
+}
+
+test "mcp config: every reserved name is skipped whatever the entry declares" {
+    for (mcp_name.reserved_server_names) |name| {
+        const body = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"mcpServers\":{{{f}:{{\"type\":\"http\",\"url\":\"http://127.0.0.1:1/mcp\"}}}}}}",
+            .{std.json.fmt(name, .{})},
+        );
+        defer testing.allocator.free(body);
+        var result = try parseMcpJson(testing.allocator, body, .dynamic, false);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), result.servers.len);
+        try testing.expectEqual(@as(usize, 1), result.errors.len);
+        try testing.expectEqual(SkipKind.reserved_name, result.errors[0].skip.?);
+    }
 }
 
 test "mcp config: a command entry still infers stdio without an explicit type" {
